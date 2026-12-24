@@ -20,7 +20,7 @@ from sglang.srt.models.qwen4_exp import _use_qwen4_varlen_prefill
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 requires_cuda = unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
 
@@ -132,7 +132,7 @@ class TestQwen4ShortConv(CustomTestCase):
         layer.hidden_size = channels
         layer.hc_count = 1
         layer._prefetch_state = None
-        layer.ple_embedding = Mock(return_value=2 * x, enable_ple_fusion=True)
+        layer.ple_embedding = Mock(return_value=2 * x)
         layer.key_proj = layer.value_proj = lambda value: (value, None)
         layer.norm_key = layer.norm_query = layer.norm_conv = torch.nn.Identity()
         layer.short_conv_dilation = 1
@@ -378,16 +378,9 @@ class TestQwen4ShortConv(CustomTestCase):
                 x.float(), weight, state, metadata[3], *metadata[:3], 4
             )
         )
-        with patch.object(
-            qwen4_exp.envs.SGLANG_ENABLE_QWEN4_PLE_FUSION,
-            "get",
-            return_value=False,
-        ):
-            self.assertFalse(
-                _use_qwen4_varlen_prefill(
-                    ForwardMode.EXTEND, metadata[0], *dispatch_args
-                )
-            )
+        self.assertFalse(
+            _use_qwen4_varlen_prefill(ForwardMode.EXTEND, None, *dispatch_args)
+        )
         with patch.object(qwen4_exp, "is_cuda", return_value=False, create=True):
             self.assertFalse(
                 _use_qwen4_varlen_prefill(

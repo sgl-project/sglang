@@ -1,4 +1,5 @@
-"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard."""
+"""AITER backend on CPU: decode workspace, unified-verify metadata, DCP verify shard,
+the deterministic MLA decode startup check."""
 
 import unittest
 from types import SimpleNamespace
@@ -6,6 +7,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention import aiter_backend
 from sglang.srt.layers.dcp import layout as dcp_layout
 from sglang.srt.layers.dcp import planner as dcp_planner
@@ -44,7 +46,6 @@ def _dcp_verify_backend(asm_cprr):
     backend._use_unified_verify = False
     backend.use_sliding_window_kv_pool = False
     backend.use_muse_attention_paths = False
-    backend.muse_reuse_verify_lengths = False
     backend.decode_uses_page_table = False
     backend.skip_prefill = True
     backend.page_size = 1
@@ -72,6 +73,97 @@ def _dcp_verify_backend(asm_cprr):
         max_bs=_BATCH_SIZE, max_num_tokens=_BATCH_SIZE * _DRAFT_TOKENS
     )
     return backend
+
+
+class TestUnifiedAttentionPaths(CustomTestCase):
+    def _backend(
+        self, *, arch="gfx950", model="muse_spark_text", draft_topk=1, **attrs
+    ):
+        backend = SimpleNamespace(
+            use_mla=False,
+            use_triton_unified_attention=True,
+            use_sliding_window_kv_pool=True,
+            kv_cache_is_vectorized_5d=False,
+            topk=1,
+            head_dim=64,
+            num_head=16,
+            num_kv_head=2,
+            page_size=16,
+            needs_cpu_seq_lens=True,
+        )
+        vars(backend).update(attrs)
+        runner = SimpleNamespace(
+            model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type=model))
+        )
+        with (
+            patch.object(
+                aiter_backend,
+                "get_spec",
+                return_value=SimpleNamespace(speculative_eagle_topk=draft_topk),
+            ),
+            patch.object(
+                aiter_backend, "is_gfx95_supported", return_value=arch == "gfx950"
+            ),
+            patch.object(
+                aiter_backend, "is_gfx1250_supported", return_value=arch == "gfx1250"
+            ),
+        ):
+            aiter_backend.AiterAttnBackend._init_unified_attention_paths(
+                backend, runner
+            )
+        return backend
+
+    def test_verify_and_draft_use_configured_topk(self):
+        for topk in (None, 1, 2):
+            backend = self._backend(draft_topk=topk, page_size=1)
+            self.assertEqual(backend._use_unified_draft_extend, topk != 2)
+            self.assertEqual(backend._use_unified_verify, topk != 2)
+            self.assertEqual(backend.use_muse_verify, topk != 2)
+            self.assertEqual(backend.needs_cpu_seq_lens, topk == 2)
+        self.assertFalse(self._backend(topk=2)._use_unified_verify)
+        self.assertFalse(self._backend(use_mla=True)._use_unified_draft_extend)
+        self.assertFalse(
+            self._backend(kv_cache_is_vectorized_5d=True)._use_unified_draft_extend
+        )
+
+    def test_muse_tlx_requires_gfx950(self):
+        with (
+            envs.SGLANG_ROCM_MUSE_VERIFY_TLX.override(True),
+            envs.SGLANG_ROCM_MUSE_EXTEND_TLX.override(True),
+            envs.SGLANG_ROCM_MUSE_EXTEND_FP8_Q.override(True),
+            patch.object(aiter_backend, "muse_extend_attention", object()),
+            patch.object(aiter_backend, "muse_extend_tlx", object()),
+        ):
+            for arch in ("gfx950", "gfx1250"):
+                backend = self._backend(arch=arch)
+                self.assertEqual(backend.muse_verify_tlx, arch == "gfx950")
+                self.assertEqual(backend.muse_extend_tlx, arch == "gfx950")
+            self.assertFalse(self._backend(topk=2).muse_verify_tlx)
+            with patch.object(aiter_backend, "muse_extend_tlx", None):
+                self.assertFalse(self._backend().muse_extend_tlx)
+
+    def test_muse_metadata(self):
+        for arch in ("gfx950", "gfx1250"):
+            backend = self._backend(arch=arch)
+            self.assertTrue(backend._muse_ck_block_prefill)
+            self.assertTrue(backend.use_muse_verify)
+            self.assertFalse(backend.needs_cpu_seq_lens)
+        self.assertFalse(self._backend(page_size=1)._muse_ck_block_prefill)
+        for kwargs in (
+            dict(arch="gfx942"),
+            dict(model="gpt_oss"),
+            dict(topk=2),
+            dict(use_mla=True),
+            dict(kv_cache_is_vectorized_5d=True),
+            dict(head_dim=128),
+            dict(num_head=8),
+            dict(use_sliding_window_kv_pool=False),
+            dict(use_triton_unified_attention=False),
+        ):
+            with self.subTest(**kwargs):
+                backend = self._backend(**kwargs)
+                self.assertFalse(backend.use_muse_verify)
+                self.assertTrue(backend.needs_cpu_seq_lens)
 
 
 class TestAiterDcpVerifyGraphReplay(CustomTestCase):
@@ -136,6 +228,43 @@ class TestAiterDcpVerifyGraphReplay(CustomTestCase):
         self.assertEqual(
             self._replay_shard_lens(asm_cprr=False), _rank0_shard_lens(_DCP_SEQ_LENS)
         )
+
+
+class TestDeterministicMlaDecodeCheck(CustomTestCase):
+    """Deterministic inference runs aiter MLA decode with a fixed split count only
+    where it was measured batch-invariant: 16 heads per GPU after padding, bf16
+    activations and a bf16 KV cache."""
+
+    @staticmethod
+    def _check(heads=16, input_dtype=torch.bfloat16, kv_dtype=torch.bfloat16):
+        aiter_backend._check_deterministic_mla_decode(
+            num_head=heads,
+            kernel_num_head_padded=heads,
+            input_dtype=input_dtype,
+            kv_cache_dtype=kv_dtype,
+        )
+
+    def test_sixteen_heads_bf16_pass(self):
+        self._check()
+
+    def test_other_head_counts_are_refused(self):
+        for heads in (32, 64, 128):
+            with self.subTest(heads=heads):
+                with self.assertRaisesRegex(ValueError, "only with 16 attention heads"):
+                    self._check(heads=heads)
+
+    def test_non_bf16_dtypes_are_refused(self):
+        # --dtype float16 with --kv-cache-dtype auto or bf16, and an fp8 KV cache.
+        for input_dtype, kv_dtype in (
+            (torch.float16, torch.float16),
+            (torch.float16, torch.bfloat16),
+            (torch.bfloat16, torch.float16),
+            (torch.bfloat16, torch.float8_e4m3fn),
+            (torch.bfloat16, torch.float8_e4m3fnuz),
+        ):
+            with self.subTest(input_dtype=input_dtype, kv_dtype=kv_dtype):
+                with self.assertRaisesRegex(ValueError, "bf16 activations"):
+                    self._check(input_dtype=input_dtype, kv_dtype=kv_dtype)
 
 
 if __name__ == "__main__":

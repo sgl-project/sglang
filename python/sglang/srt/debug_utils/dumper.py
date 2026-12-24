@@ -678,7 +678,7 @@ class _NonIntrusiveDumper:
             pre_hook = self._make_forward_pre_hook(
                 module_name=module_name, is_root=is_root
             )
-            hook = self._make_forward_hook(module_name=module_name, is_root=is_root)
+            hook = self._make_forward_hook(module_name=module_name)
             self._handles += _register_forward_hook_or_replace_fn(
                 module,
                 pre_hook=pre_hook,
@@ -735,7 +735,7 @@ class _NonIntrusiveDumper:
 
         return _hook
 
-    def _make_forward_hook(self, *, module_name: str, is_root: bool):
+    def _make_forward_hook(self, *, module_name: str):
         def _hook(_module, input, output):
             if output is not None:
                 self._dump_value(module_name, output, sub_name="output", is_root=False)
@@ -1635,15 +1635,34 @@ def _init_custom_process_group(
     pg_options_param_name = (
         "backend_options" if torch_major_minor >= (2, 6) else "pg_options"
     )
-    pg, _ = _new_process_group_helper(
-        world_size,
-        rank,
-        [],
-        backend_obj,
-        store,
-        group_name=group_name,
-        **{pg_options_param_name: None},
-        timeout=timeout,
+    # The graft group spans independently launched systems, so it must never
+    # be split from this process's default group. Torch splits from the default
+    # group whenever that group is bound to a device, and NCCL2 (the NCCL
+    # default since Torch 2.15) binds it at init. The split cannot reach the
+    # other system's ranks, so this rank comes back as a non-member and every
+    # graft collective silently no-ops. Hide the binding while creating the group.
+    default_pg = _world.default_pg
+    saved_bound_device_id = (
+        default_pg.bound_device_id if default_pg is not None else None
+    )
+    if saved_bound_device_id is not None:
+        default_pg.bound_device_id = None
+    try:
+        pg, _ = _new_process_group_helper(
+            world_size,
+            rank,
+            [],
+            backend_obj,
+            store,
+            group_name=group_name,
+            **{pg_options_param_name: None},
+            timeout=timeout,
+        )
+    finally:
+        if saved_bound_device_id is not None:
+            default_pg.bound_device_id = saved_bound_device_id
+    assert pg is not dist.GroupMember.NON_GROUP_MEMBER, (
+        f"[Grafter] rank={rank} is not a member of the graft group {group_name!r}"
     )
     _world.pg_group_ranks[pg] = {i: i for i in range(world_size)}
     return pg

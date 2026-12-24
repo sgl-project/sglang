@@ -24,7 +24,7 @@ from sglang.srt.multimodal.qwen_vl_media_processing import (
     floor_by_factor,
     round_by_factor,
 )
-from sglang.srt.utils import is_cpu, is_npu, logger
+from sglang.srt.utils import is_npu, logger
 
 _is_npu = is_npu()
 
@@ -188,8 +188,6 @@ async def preprocess_video(
     )
 
     video = video.permute(0, 2, 3, 1)
-    if not is_cpu() and video.device.type == "cpu":
-        video = video.pin_memory()
     video_metadata = {
         "fps": video_fps,
         "duration": total_frames / video_fps,
@@ -222,7 +220,6 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
     def _pixel_values_norm(
         self,
         pixel_values: torch.Tensor,
-        mm_kwargs: object,
     ) -> torch.Tensor:
         hf_config = self.hf_config
         vision_config = hf_config.vision_config
@@ -284,9 +281,11 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
             hasattr(processor, "image_processor")
             and isinstance(processor.image_processor, BaseImageProcessor)
             and not self.disable_fast_image_processor
+            and not _is_npu
         ):
-            if not _is_npu:
-                kwargs["device"] = "cuda"
+            device = self._fast_image_processor_device(processor)
+            if device is not None:
+                kwargs["device"] = device
 
         result = processor.__call__(
             text=[input_text],
@@ -299,7 +298,7 @@ class Ernie4_5_VLImageProcessor(SGLangBaseProcessor):
         if result is not None:
             pixel_values = result["images"]
             if pixel_values is not None:
-                result["images"] = self._pixel_values_norm(pixel_values, kwargs)
+                result["images"] = self._pixel_values_norm(pixel_values)
             for key in list(result.keys()):
                 if result[key] is None:
                     del result[key]

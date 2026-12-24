@@ -7,6 +7,8 @@ SGLang exports request trace data based on the OpenTelemetry Collector. You can 
 
 You can find example screenshots of the visualization in https://github.com/sgl-project/sglang/issues/8965.
 
+Health check requests (`/health`, `/health_generate`) are not traced.
+
 ## Setup Guide
 This section explains how to configure the request tracing and export the trace data.
 1. Install the required packages and tools
@@ -60,6 +62,8 @@ This section explains how to configure the request tracing and export the trace 
     SGLANG_TRACE_LEVEL=2 python -m sglang.launch_server --enable-trace --otlp-traces-endpoint 0.0.0.0:4317 <other options>
     ```
 
+    By default, level `3` traces a `decode_loop` slice for every decode step. To reduce the span volume of long generations, set `SGLANG_TRACE_DECODE_MAX_STEPS=N` before server startup to trace only the first `N` decode steps of each request (e.g. `10`; `0` disables them; the default `-1` traces every step). Decode `schedule` events use the number of completed steps at scheduling time. With overlapping steps, their count can differ slightly from the number of `decode_loop` spans. Prefill and prebuilt scheduling events, metrics, and other spans are unchanged. Retraction does not reset the per-request budget. A step normally produces one token, but speculative decoding can accept multiple tokens per step; the prefill token does not consume this budget.
+
     **At runtime** — dynamically adjust via HTTP API without restarting:
     ```bash Command
     curl http://0.0.0.0:30000/set_trace_level?level=2 \
@@ -68,6 +72,14 @@ This section explains how to configure the request tracing and export the trace 
     Replace `0.0.0.0:30000` with your actual server address, and replace `level=2` with the level you want to set. The header is needed when the server has a key: the admin key if one is set, otherwise the `--api-key`.
 
     **Note**: You must set the parameter `--enable-trace`; otherwise, the trace capability will not be enabled regardless of any dynamic adjustments to the trace level.
+
+7. Set the trace level of one request
+    On a server started with `SGLANG_ENABLE_REQUEST_TRACE_LEVEL=1`, a caller can record one request at its own level by adding `sglang-trace-level=<level>` to the `tracestate` header of the request's W3C trace context; other requests keep the level above. While the level above is 0, the entry is ignored and nothing is traced. For example, to record per-step slices for a few requests only:
+    ```
+    traceparent: 00-<trace id>-<span id>-01
+    tracestate: sglang-trace-level=3
+    ```
+    The value travels with the trace, so every server that handles the request (for example prefill and decode in PD disaggregation) uses it.
 
 ## Async Tracing (Reducing Performance Overhead)
 
@@ -90,6 +102,21 @@ SGLANG_TRACE_ASYNC=1 python -m sglang.launch_server --enable-trace --otlp-traces
 | --- | --- | --- |
 | `SGLANG_TRACE_ASYNC` | Enable async tracing | `false` |
 | `SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD` | Max buffered ops before auto-flush | `100` |
+
+## Request Span Attributes
+
+When a request finishes, its root span gets usage attributes named after the [OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai):
+
+| Attribute | Value |
+| --- | --- |
+| `gen_ai.provider.name` | `sglang` |
+| `gen_ai.usage.input_tokens` | Prompt tokens |
+| `gen_ai.usage.output_tokens` | Generated tokens (not set for embedding requests) |
+| `gen_ai.usage.cache_read.input_tokens` | Prompt tokens served from the prefix cache |
+| `gen_ai.response.model` | Served model name |
+| `gen_ai.response.finish_reasons` | Why generation stopped |
+
+The deprecated names `gen_ai.usage.prompt_tokens`, `gen_ai.usage.completion_tokens` and `gen_ai.usage.cached_tokens` are still set with the same values, so existing dashboards keep working.
 
 ## How to add Tracing for slices you're interested in?(API introduction)
 We have already inserted instrumentation points in the tokenizer and scheduler main threads. If you wish to trace additional request execution segments or perform finer-grained tracing, please use the APIs from the tracing package as described below.
