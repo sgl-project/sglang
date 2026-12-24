@@ -1231,13 +1231,17 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
             if candidates.dtype == torch.int64
             else candidates.to(torch.int64)
         )
+        step_retrieve_next_token = retrieve_next_token.clone()
+        step_retrieve_next_token[:, :-1] = torch.where(
+            candidates_i64[:, 1:] < 0, -1, step_retrieve_next_token[:, :-1]
+        )
         tree_speculative_sampling_target_only(
             predicts=predicts,
             accept_index=accept_index,
             accept_token_num=accept_token_num,
             candidates=candidates_i64,
             retrive_index=retrieve_index,
-            retrive_next_token=retrieve_next_token,
+            retrive_next_token=step_retrieve_next_token,
             retrive_next_sibling=retrieve_next_sibling,
             uniform_samples=coins,
             uniform_samples_for_final_sampling=coins_for_final_sampling,
@@ -1247,7 +1251,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
             threshold_acc=threshold_acc,
             deterministic=True,
         )
-        del target_probs, draft_probs, candidates_i64
+        del target_probs, draft_probs, candidates_i64, step_retrieve_next_token
         del coins, coins_for_final_sampling
 
     correct_len = accept_token_num
@@ -1446,7 +1450,7 @@ def build_speculative_verify_target_probs(
 
 def block_accept_tokens(candidates, num_correct_drafts, bonus_tokens):
     accept_tokens = torch.empty_like(candidates, dtype=torch.int64)
-    accept_tokens[:, :-1].copy_(candidates[:, 1:])
+    accept_tokens[:, :-1].copy_(candidates[:, 1:].clamp(min=0))
     accept_tokens[:, -1].fill_(0)
     accept_tokens.scatter_(
         1, num_correct_drafts.to(torch.int64)[:, None], bonus_tokens[:, None]
