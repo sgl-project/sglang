@@ -4229,7 +4229,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             fp8_activations = (
                 _is_shuffle_moe_mxfp4
                 and gate_up_interleaved is True
-                and swiglu_limit == 0.0
+                and not self.moe_runner_config.swiglu_limit
             )
 
         return AiterMoeQuantInfo(

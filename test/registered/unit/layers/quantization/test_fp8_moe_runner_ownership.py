@@ -427,7 +427,8 @@ class TestFp8MoEAiterQuantInfo(CustomTestCase):
         self.assertEqual(clamped_quant_info.swiglu_limit, 10.0)
         self.assertFalse(clamped_quant_info.fp8_activations)
         self.assertEqual(gemm1_quant_info.swiglu_limit, 7.0)
-        self.assertFalse(gemm1_quant_info.fp8_activations)
+        # AITER's BF16-activation kernels have no clamp, so FP8 stays forced.
+        self.assertTrue(gemm1_quant_info.fp8_activations)
         self.assertEqual(
             clamped_quant_info.fused_moe_kwargs, {"gate_mode": "interleave"}
         )
