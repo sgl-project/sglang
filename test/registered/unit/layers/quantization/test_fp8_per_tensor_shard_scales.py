@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from compressed_tensors.quantization import QuantizationStrategy
+from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 from torch.nn import Parameter
 
 from sglang.srt.layers.quantization import modelopt_quant
@@ -65,11 +65,12 @@ def test_shard_scales_differ(scales, differ):
 
 
 def _ct_scheme():
-    scheme = object.__new__(ct_fp8.CompressedTensorsW8A8Fp8)
-    scheme.strategy = QuantizationStrategy.TENSOR
-    scheme.is_static_input_scheme = True
-    scheme.weight_block_size = None
-    return scheme
+    return ct_fp8.CompressedTensorsW8A8Fp8(
+        weight_quant=QuantizationArgs(
+            num_bits=8, type="float", strategy=QuantizationStrategy.TENSOR
+        ),
+        is_static_input_scheme=True,
+    )
 
 
 def _run_ct(layer, cutlass=True, capability=(9, 0)):
@@ -118,12 +119,18 @@ def test_compressed_tensors_requantizes_for_one_scale(cutlass, capability):
 
 
 def _modelopt_method(cutlass=True, flashinfer_bmm=False):
-    method = object.__new__(modelopt_quant.ModelOptFp8LinearMethod)
-    method.cutlass_fp8_supported = cutlass
-    method.enable_flashinfer_bmm = flashinfer_bmm
-    method.use_sm120_fp8 = False
-    method.use_marlin = False
-    return method
+    with (
+        patch.object(modelopt_quant, "is_cuda", return_value=False),
+        patch.object(modelopt_quant, "cutlass_fp8_supported", return_value=cutlass),
+        patch.object(
+            modelopt_quant,
+            "flashinfer_per_tensor_fp8_supported",
+            return_value=flashinfer_bmm,
+        ),
+    ):
+        return modelopt_quant.ModelOptFp8LinearMethod(
+            modelopt_quant.ModelOptFp8Config(is_checkpoint_fp8_serialized=True)
+        )
 
 
 def _run_modelopt(layer, cutlass=True, flashinfer_bmm=True):
