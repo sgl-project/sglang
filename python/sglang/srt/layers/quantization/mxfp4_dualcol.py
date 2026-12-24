@@ -85,7 +85,10 @@ class Mxfp4DualColMethod(Mxfp4HummingMoEMethod):
             setattr(layer, name, p)
 
     def process_weights_after_loading(self, layer):
-        from sglang.srt.layers.moe.dualcol import HummingProjection
+        from sglang.srt.layers.moe.dualcol import (
+            HummingProjection,
+            prepare_fused_gather,
+        )
 
         layer.dualcol_projections = torch.nn.ModuleList()
         for name in ("w13", "w2"):
@@ -100,6 +103,9 @@ class Mxfp4DualColMethod(Mxfp4HummingMoEMethod):
             delattr(layer, name + "_weight_scale_inv")
             torch.cuda.empty_cache()
         layer._dsv4_mxfp4_backend = "experimental_dualcol_humming_w4a16"
+        self.fused_gather = prepare_fused_gather(
+            layer.dualcol_projections[0].output_size // 2,
+        )
 
     def apply(self, layer, dispatch_output):
         from sglang.srt.layers.moe.dualcol import dualcol_moe
@@ -120,5 +126,6 @@ class Mxfp4DualColMethod(Mxfp4HummingMoEMethod):
             get_parallel().moe_tp_group.device_group,
             layer.moe_tp_size,
             self.moe_runner_config.swiglu_limit,
+            self.fused_gather,
         )
         return StandardCombineInput(y)

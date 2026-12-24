@@ -4,6 +4,10 @@ FC1 partitions intermediate columns, while FC2 partitions output columns.
 The model's existing output reduction assembles the final column contributions.
 """
 
+import logging
+import os
+import socket
+
 import torch
 import torch.distributed as dist
 import triton
@@ -182,7 +186,113 @@ def _gather_activation(a, group, world):
     return output
 
 
-def dualcol_moe(x, ids, weights, projections, group, world, limit):
+@triton.jit
+def _activate_write(
+    X,
+    PEERS,
+    R: tl.constexpr,
+    I: tl.constexpr,
+    WORLD: tl.constexpr,
+    RANK: tl.constexpr,
+    LIMIT: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    ix = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    row, col = ix // I, ix % I
+    up = tl.load(X + row * (2 * I) + col, row < R, other=0).to(tl.float32)
+    gate = tl.load(X + row * (2 * I) + col + I, row < R, other=0).to(tl.float32)
+    if LIMIT is not None:
+        up = tl.minimum(tl.maximum(up, -LIMIT), LIMIT)
+        gate = tl.minimum(gate, LIMIT)
+    activated = (gate * tl.sigmoid(gate)).to(X.dtype.element_ty).to(tl.float32)
+    value = (up * activated).to(X.dtype.element_ty)
+    dst = row * (I * WORLD) + RANK * I + col
+    for peer in tl.static_range(WORLD):
+        tl.store(PEERS[peer] + dst, value, row < R)
+
+
+class FusedActivationGather:
+    """Reuse one symmetric buffer, initialized before CUDA Graph capture.
+
+    This fuses activation and intermediate peer writes; GEMMs remain sequential.
+    All users must run on the same stream so the pre-barrier protects FC2 reads.
+    """
+
+    def __init__(self, max_routes, intermediate, group):
+        import torch.distributed._symmetric_memory as symm
+
+        self.world = dist.get_world_size(group)
+        self.rank = dist.get_rank(group)
+        self.intermediate = intermediate
+        self.max_routes = max_routes
+        self.buffer = symm.empty(
+            max_routes,
+            intermediate * self.world,
+            dtype=torch.bfloat16,
+            device="cuda",
+        )
+        self.handle = symm.rendezvous(self.buffer, group=group)
+        self.peers = tuple(
+            self.handle.get_buffer(peer, self.buffer.shape, self.buffer.dtype)
+            for peer in range(self.world)
+        )
+
+    def __call__(self, z, limit):
+        self.handle.barrier(channel=0)
+        _activate_write[(triton.cdiv(z.shape[0] * self.intermediate, 256),)](
+            z,
+            self.peers,
+            z.shape[0],
+            self.intermediate,
+            self.world,
+            self.rank,
+            limit,
+            256,
+        )
+        self.handle.barrier(channel=1)
+        return self.buffer[: z.shape[0]]
+
+
+_fused_gathers = {}
+
+
+def prepare_fused_gather(intermediate, group=None):
+    """Opt in only for a single-node, fully peer-accessible CUDA TP group."""
+    if os.environ.get("SGLANG_DUALCOL_FUSED_AG") != "1":
+        return None
+    if group is None:
+        from sglang.srt.runtime_context import get_parallel
+
+        group = get_parallel().moe_tp_group.device_group
+    key = (group, intermediate)
+    if key in _fused_gathers:
+        return _fused_gathers[key]
+    world = dist.get_world_size(group)
+    hosts = [None] * world
+    dist.all_gather_object(hosts, socket.gethostname(), group=group)
+    supported = (
+        world > 1
+        and len(set(hosts)) == 1
+        and world == torch.cuda.device_count()
+        and torch.cuda.current_device() == dist.get_rank(group)
+        and all(
+            peer == torch.cuda.current_device()
+            or torch.cuda.can_device_access_peer(torch.cuda.current_device(), peer)
+            for peer in range(world)
+        )
+    )
+    enabled = torch.tensor(int(supported), device="cuda")
+    dist.all_reduce(enabled, op=dist.ReduceOp.MIN, group=group)
+    gather = FusedActivationGather(960, intermediate, group) if enabled.item() else None
+    _fused_gathers[key] = gather
+    logging.getLogger(__name__).info(
+        "DualCol fused activation gather: %s (max routed rows: 960)",
+        "enabled" if gather is not None else "NCCL fallback",
+    )
+    return gather
+
+
+def dualcol_moe(x, ids, weights, projections, group, world, limit, fused_gather=None):
     """Return column contributions for the model's existing output All-reduce.
 
     Tokens and routing must be replicated across this TP group. No tail
@@ -194,9 +304,12 @@ def dualcol_moe(x, ids, weights, projections, group, world, limit):
     ids, weights = ids.contiguous(), weights.contiguous()
     alignments = {}
     z = projections[0](x, ids, alignment_cache=alignments)
-    a = _activate(z, limit)
-    if world > 1:
-        a = _gather_activation(a, group, world)
+    if fused_gather is not None and ids.numel() <= fused_gather.max_routes:
+        a = fused_gather(z, limit)
+    else:
+        a = _activate(z, limit)
+        if world > 1:
+            a = _gather_activation(a, group, world)
     y = projections[1](a, ids, routed=True, alignment_cache=alignments)
     _combine_columns[(triton.cdiv(output.numel(), 256),)](
         y,
