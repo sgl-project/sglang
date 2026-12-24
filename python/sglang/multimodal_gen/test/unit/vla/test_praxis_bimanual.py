@@ -17,13 +17,13 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.p
     commands_to_actions,
     reference_observation,
 )
-from sglang.multimodal_gen.runtime.vla import praxis_bimanual as bm
-from sglang.multimodal_gen.runtime.vla.praxis_geometry import (
+from sglang.multimodal_gen.runtime.vla.praxis import bimanual as bm
+from sglang.multimodal_gen.runtime.vla.praxis.geometry import (
     NormStats,
     pose8_to_10d,
     rot6d,
 )
-from sglang.multimodal_gen.runtime.vla.praxis_policy import PolicyLayout
+from sglang.multimodal_gen.runtime.vla.praxis.policy import PolicyLayout
 
 # fmt: off
 _YAM_NORMALIZATION = {
