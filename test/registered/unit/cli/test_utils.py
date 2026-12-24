@@ -87,9 +87,7 @@ class TestModelPathConfigFallback(CustomTestCase):
             ".yaml", "model_path: yaml-model\nprompt: hello\n"
         )
 
-        self.assertEqual(
-            try_get_model_path([f"--config={config_path}"]), "yaml-model"
-        )
+        self.assertEqual(try_get_model_path([f"--config={config_path}"]), "yaml-model")
 
     def test_explicit_model_path_overrides_config(self):
         config_path = self._write_config(
@@ -97,20 +95,23 @@ class TestModelPathConfigFallback(CustomTestCase):
         )
 
         self.assertEqual(
-            try_get_model_path(
-                ["--config", config_path, "--model-path", "cli-model"]
-            ),
+            try_get_model_path(["--config", config_path, "--model-path", "cli-model"]),
             "cli-model",
         )
         self.assertEqual(
-            try_get_model_path(
-                ["--model=cli-model", f"--config={config_path}"]
-            ),
+            try_get_model_path(["--model=cli-model", f"--config={config_path}"]),
             "cli-model",
         )
 
     def test_malformed_yaml_config_is_ignored(self):
         config_path = self._write_config(".yaml", "model_path: [unterminated\n")
+
+        self.assertIsNone(try_get_model_path(["--config", config_path]))
+
+    def test_unsupported_model_alias_in_config_is_ignored(self):
+        config_path = self._write_config(
+            ".yaml", "model: Qwen/Qwen-Image\nprompt: hello\n"
+        )
 
         self.assertIsNone(try_get_model_path(["--config", config_path]))
 

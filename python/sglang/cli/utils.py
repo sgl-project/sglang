@@ -191,7 +191,8 @@ def try_get_model_path(extra_argv) -> str | None:
     config = _load_cli_config(extra_argv)
     if config is None:
         return None
-    return config.get("model_path") or config.get("model")
+    model_path = config.get("model_path")
+    return model_path if isinstance(model_path, str) and model_path else None
 
 
 def get_model_path(extra_argv):
