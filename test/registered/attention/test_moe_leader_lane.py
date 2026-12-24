@@ -20,10 +20,11 @@ def check_case(rank, rows, enabled):
     from sglang.srt.distributed import parallel_state as ps
     from sglang.srt.layers.dp_attention import DpPaddingMode, dp_gather_replicate
     from sglang.srt.models.deepseek_common.moe_transport import _gather_shared_input
+    from sglang.srt.runtime_context import get_parallel
 
     dp_rank, offset = divmod(rank, 2)
     batch = SimpleNamespace(dp_padding_mode=DpPaddingMode.MAX_LEN)
-    lane = ps.get_dp_lane_group()
+    lane = get_parallel().dp_lane_group
     assert lane is not None
     x = torch.empty((rows, 5120), dtype=torch.bfloat16, device="cuda")
     out = x.new_empty((4 * rows, 5120))

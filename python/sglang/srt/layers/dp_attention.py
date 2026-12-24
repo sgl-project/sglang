@@ -803,10 +803,8 @@ def _dp_gather_via_all_gather(
     *,
     attn_tp_replicated: bool = False,
 ):
-    from sglang.srt.distributed.parallel_state import get_dp_lane_group
-
     use_world = world_dp_gather_enabled()
-    lane = get_dp_lane_group()
+    lane = get_parallel().dp_lane_group
     # Only fixed-layout, already replicated rows may use independent lanes.
     # The partial, CP, elastic and variable-length paths are unchanged.
     if (

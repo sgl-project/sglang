@@ -4,7 +4,6 @@ from contextlib import contextmanager, nullcontext, suppress
 
 import torch
 
-from sglang.srt.distributed.parallel_state import get_dp_lane_group
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.interleave import attn_cp_interleave_gather
 from sglang.srt.layers.cp.utils import is_cp_active
@@ -219,7 +218,7 @@ class MoeRowTransport(ComputeTransport):
                 )
         elif (
             do_shared_local
-            and get_dp_lane_group() is not None
+            and get_parallel().dp_lane_group is not None
             and not _is_hip
             and hidden_states.is_cuda
             and hidden_states.dtype == torch.bfloat16

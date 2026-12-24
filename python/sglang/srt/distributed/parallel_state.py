@@ -2550,10 +2550,6 @@ _DCP: Optional[GroupCoordinator] = None
 _LM_HEAD_VP: Optional[GroupCoordinator] = None
 
 
-def get_dp_lane_group() -> Optional[GroupCoordinator]:
-    return _DP_LANE
-
-
 def _dp_lanes(dp: int, width: int) -> list[list[int]]:
     # Attention TP varies fastest. Each lane contains one rank per DP replica.
     return [list(range(i, dp * width, width)) for i in range(width)]
@@ -3425,7 +3421,9 @@ def initialize_model_parallel(
         "lm_head_vp_group": _LM_HEAD_VP,
     }
     get_parallel().override_permanently(
-        **{name: group for name, group in built.items() if group is not None}
+        # Gather callers check for None to fall back when lanes are disabled.
+        dp_lane_group=_DP_LANE,
+        **{name: group for name, group in built.items() if group is not None},
     )
 
 
@@ -3576,6 +3574,7 @@ def patch_tensor_parallel_group(tp_group: GroupCoordinator, *, owns_attention: b
             attn_tp_group=tp_group,
             attn_dp_size=1,
             attn_dp_rank=0,
+            dp_lane_group=None,
             attn_cp_size=1,
             attn_cp_rank=0,
             attn_cp_group=None,

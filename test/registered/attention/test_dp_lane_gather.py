@@ -17,6 +17,7 @@ WORLD = 4
 def worker():
     from sglang.srt.distributed import parallel_state as ps
     from sglang.srt.layers.dp_attention import _dp_gather_via_all_gather
+    from sglang.srt.runtime_context import get_parallel
     from sglang.test.test_utils import publish_build_topology
 
     rank = int(os.environ["LOCAL_RANK"])
@@ -29,7 +30,7 @@ def worker():
         world_rank=rank, tp_size=WORLD, attn_dp_size=2, ep_size=WORLD
     )
     ps.initialize_model_parallel()
-    assert ps.get_dp_lane_group() is not None
+    assert get_parallel().dp_lane_group is not None
     dp_rank, offset = divmod(rank, 2)
     rows = torch.arange(32, device="cuda", dtype=torch.bfloat16).reshape(4, 8)
     replica = torch.empty_like(rows)

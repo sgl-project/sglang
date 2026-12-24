@@ -1,13 +1,13 @@
 """Check the replicated DP gather mapping and its fallback on CPU."""
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.layers import dp_attention
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
@@ -52,17 +52,17 @@ class TestDpLane(unittest.TestCase):
         local = torch.arange(8, dtype=torch.bfloat16).reshape(2, 4)
         output = torch.empty((4, 4), dtype=local.dtype)
         lane = Mock(world_size=2)
-        state = SimpleNamespace(
-            attn_tp_rank=0,
-            attn_cp_size=1,
-            attn_dp_size=2,
-            attn_tp_size=2,
-            tp_size=4,
-            tp_group=Mock(),
-        )
+        tp = Mock(world_size=4)
         with (
-            patch.object(parallel_state, "_DP_LANE", lane),
-            patch.object(dp_attention, "get_parallel", return_value=state),
+            get_parallel().override(
+                dp_lane_group=lane,
+                attn_tp_rank=0,
+                attn_cp_size=1,
+                attn_dp_size=2,
+                attn_tp_size=2,
+                tp_size=4,
+                tp_group=tp,
+            ),
             patch.object(dp_attention, "world_dp_gather_enabled", return_value=False),
             patch.object(dp_attention, "attn_tp_reduce_scatter_tensor") as scatter,
         ):
@@ -73,7 +73,13 @@ class TestDpLane(unittest.TestCase):
             scatter.assert_not_called()
             dp_attention._dp_gather_via_all_gather(output, local, None, True)
             scatter.assert_called_once()
-            state.tp_group.all_gather_into_tensor.assert_called_once()
+            tp.all_gather_into_tensor.assert_called_once()
+            with get_parallel().override(dp_lane_group=None):
+                dp_attention._dp_gather_via_all_gather(
+                    output, local, None, False, attn_tp_replicated=True
+                )
+            self.assertEqual(scatter.call_count, 2)
+            self.assertEqual(tp.all_gather_into_tensor.call_count, 2)
             lane.all_gather_into_tensor.assert_called_once()
 
 
