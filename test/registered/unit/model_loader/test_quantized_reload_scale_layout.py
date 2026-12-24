@@ -334,7 +334,7 @@ class TestQuantizedReloadScaleLayout(CustomTestCase):
         model = build_model("qwen3", kv_heads=1)
         sources = dict(checkpoint(13, "qwen3", 1))
         snapshot = {
-            n: (p.data_ptr(), p.contiguous().view(torch.uint8).clone())
+            n: (p.data_ptr(), p.contiguous().reshape(-1).view(torch.uint8).clone())
             for n, p in model.named_parameters()
         }
         for canonical in (
@@ -353,7 +353,10 @@ class TestQuantizedReloadScaleLayout(CustomTestCase):
                     pointer, data = snapshot[name]
                     self.assertEqual(param.data_ptr(), pointer)
                     torch.testing.assert_close(
-                        param.contiguous().view(torch.uint8), data, rtol=0, atol=0
+                        param.contiguous().reshape(-1).view(torch.uint8),
+                        data,
+                        rtol=0,
+                        atol=0,
                     )
 
     def test_qwen2_walker_reload_matches_cold_load(self):
