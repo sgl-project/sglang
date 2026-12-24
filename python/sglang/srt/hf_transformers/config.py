@@ -85,9 +85,8 @@ def _gguf_text_config(config: PretrainedConfig) -> PretrainedConfig:
     if len(architectures) != 1 or architectures[0] not in _GGUF_TEXT_ARCHITECTURES:
         return config
     text_config = copy.deepcopy(config.get_text_config())
-    # Gemma4 stops on [1, 106] in the outer config, while its text config has 1;
-    # the outer config has the attribute only when config.json sets it.
-    eos_token_id = config.to_dict().get("eos_token_id")
+    # Gemma4 stops on [1, 106] in the outer config, while its text config has 1.
+    eos_token_id = getattr(config, "eos_token_id", None)
     if eos_token_id is not None:
         text_config.eos_token_id = eos_token_id
     _set_architectures(text_config, _GGUF_TEXT_ARCHITECTURES[architectures[0]])

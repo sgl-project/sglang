@@ -1209,7 +1209,7 @@ class TestGgufMultimodalSidecarConfig(CustomTestCase):
             text_config=dict(num_hidden_layers=4, eos_token_id=248044)
         )
         config.architectures = ["Qwen3_5MoeForConditionalGeneration"]
-        self.assertNotIn("eos_token_id", config.to_dict())
+        self.assertIsNone(getattr(config, "eos_token_id", None))
 
         parsed = self._get_config_next_to_gguf(config)
 
