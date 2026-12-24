@@ -55,34 +55,59 @@ def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool, str]:
     """Make hyphenated LFM2 tool/keyword identifiers valid Python identifiers.
 
     Only call targets and keyword names are rewritten, and only outside
-    string literals. The unique marker is reversed after AST decoding.
+    string literals and comments. The unique marker is reversed after AST
+    decoding.
     """
     marker = "__sglang_hyphen_"
     while marker in text:
         marker = "_" + marker
+
     out: List[str] = []
     quote: Optional[str] = None
+    triple_quoted = False
     last_sig = ""
     index = 0
     changed = False
+
     while index < len(text):
         char = text[index]
+
+        # Preserve comments verbatim. A '#' inside a string is handled by the
+        # string branch below and therefore never reaches this branch.
+        if quote is None and char == "#":
+            end = text.find("\n", index)
+            if end == -1:
+                out.append(text[index:])
+                break
+            out.append(text[index:end])
+            index = end
+            continue
+
         if quote is not None:
-            out.append(char)
+            delimiter = quote * (3 if triple_quoted else 1)
             if char == "\\" and index + 1 < len(text):
-                out.append(text[index + 1])
+                out.append(text[index : index + 2])
                 index += 2
                 continue
-            if char == quote:
+            if text.startswith(delimiter, index):
+                out.append(delimiter)
+                index += len(delimiter)
                 quote = None
-            index += 1
-            continue
-        if char in {"'", '"'}:
-            quote = char
+                triple_quoted = False
+                continue
             out.append(char)
-            last_sig = char
             index += 1
             continue
+
+        if char in {"'", '"'}:
+            triple_quoted = text.startswith(char * 3, index)
+            delimiter = char * (3 if triple_quoted else 1)
+            quote = char
+            out.append(delimiter)
+            index += len(delimiter)
+            last_sig = char
+            continue
+
         if char.isalpha() or char == "_":
             end = index + 1
             while end < len(text) and (
@@ -109,12 +134,13 @@ def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool, str]:
             last_sig = token[-1]
             index = end
             continue
+
         out.append(char)
         if not char.isspace():
             last_sig = char
         index += 1
-    return "".join(out), changed, marker
 
+    return "".join(out), changed, marker
 
 def _restore_hyphenated_identifier(name: str, marker: str) -> str:
     """Restore the private marker introduced by _rename_hyphenated_identifiers."""
