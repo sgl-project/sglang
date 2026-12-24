@@ -17,7 +17,7 @@ from sglang.test.ascend.npu_new_args_test_utils import (
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=300, suite="nightly-test-1-npu-a3", nightly=True)
+register_npu_ci(est_time=1200, suite="nightly-test-1-npu-a3", nightly=True)
 
 DEFERRED_POLICY_REJECTION = (
     "does not yet support transfer backends other than Mooncake and NIXL"
@@ -26,6 +26,22 @@ GRAPH_DISABLED_REJECTION = "CUDA graph capture is disabled"
 ENCODER_DISAGGREGATION_REJECTION = (
     "--enable-token-space-processor does not support encoder disaggregation"
 )
+RADIX_PROMPT_ONLY_REJECTION = (
+    "--disaggregation-decode-radix-cache-prompt-only requires "
+    "--disaggregation-mode decode and --disaggregation-decode-enable-radix-cache"
+)
+MEDIA_URL_TIMEOUT_REJECTION = "media_url_timeout must be positive"
+ALLOWED_LOCAL_MEDIA_PATHS_REJECTION = (
+    "allowed_local_media_paths entries must be non-empty paths"
+)
+HOST_POOL_REJECTION = (
+    "--disaggregation-decode-retraction-backup=host_pool is only supported on a "
+    "PD decode server."
+)
+OVERLAP_CPU_OFFLOAD_REJECTION = "CPU offload is not supported"
+OVERLAP_DTYPE_REJECTION = "FP16 or BF16 only"
+OVERLAP_MULTIMODAL_REJECTION = "multimodal models are not supported"
+OVERLAP_GENERATION_ONLY_REJECTION = "generation models only"
 
 
 class _RejectionCase(unittest.TestCase):
@@ -51,6 +67,31 @@ class _RejectionCase(unittest.TestCase):
             "127.0.0.1",
             "--port",
             str(free_port()),
+        ]
+
+    def overlap_args(self, model, dtype="bfloat16", mem_fraction="0.5"):
+        """Arguments for a launch that would otherwise accept `overlap`.
+
+        Decode graph capture stays enabled because `overlap` requires it, while
+        the prefill graph is disabled because tc_piecewise prefill graphs are
+        rejected before the rules exercised below.
+        """
+        return self.base_args(model) + [
+            "--sampling-backend",
+            "pytorch",
+            "--dtype",
+            dtype,
+            "--mem-fraction-static",
+            mem_fraction,
+            "--context-length",
+            "2048",
+            "--max-total-tokens",
+            "4096",
+            "--cuda-graph-max-bs-decode",
+            "1",
+            "--disable-prefill-cuda-graph",
+            "--startup-weight-load-mode",
+            "overlap",
         ]
 
 
@@ -100,6 +141,22 @@ class TestNpuStartupWeightLoadModeValidation(_RejectionCase):
         ]
         self.assert_rejected(args, GRAPH_DISABLED_REJECTION, wait=900)
 
+    def test_overlap_rejects_cpu_offload(self):
+        args = self.overlap_args(QWEN3_0_6B) + ["--cpu-offload-gb", "1"]
+        self.assert_rejected(args, OVERLAP_CPU_OFFLOAD_REJECTION, wait=900)
+
+    def test_overlap_rejects_fp32(self):
+        args = self.overlap_args(QWEN3_0_6B, dtype="float32")
+        self.assert_rejected(args, OVERLAP_DTYPE_REJECTION, wait=900)
+
+    def test_overlap_rejects_embedding_model(self):
+        args = self.overlap_args(QWEN3_0_6B) + ["--is-embedding"]
+        self.assert_rejected(args, OVERLAP_GENERATION_ONLY_REJECTION, wait=900)
+
+    def test_overlap_rejects_multimodal_model(self):
+        args = self.overlap_args(QWEN2_5_VL_3B, mem_fraction="0.7")
+        self.assert_rejected(args, OVERLAP_MULTIMODAL_REJECTION, wait=900)
+
 
 class TestNpuTokenSpaceProcessorValidation(_RejectionCase):
     def test_encoder_disaggregation_rejected(self):
@@ -108,6 +165,33 @@ class TestNpuTokenSpaceProcessorValidation(_RejectionCase):
             "--encoder-only",
         ]
         self.assert_rejected(args, ENCODER_DISAGGREGATION_REJECTION)
+
+
+class TestNpuPdDecodeRadixCachePromptOnlyValidation(_RejectionCase):
+    def test_requires_decode_mode_and_radix_cache(self):
+        args = self.base_args(QWEN3_0_6B) + [
+            "--disaggregation-decode-radix-cache-prompt-only",
+        ]
+        self.assert_rejected(args, RADIX_PROMPT_ONLY_REJECTION)
+
+
+class TestNpuMediaArgsValidation(_RejectionCase):
+    def test_media_url_timeout_must_be_positive(self):
+        args = self.base_args(QWEN3_0_6B) + ["--media-url-timeout", "0"]
+        self.assert_rejected(args, MEDIA_URL_TIMEOUT_REJECTION)
+
+    def test_allowed_local_media_paths_rejects_empty_entry(self):
+        args = self.base_args(QWEN3_0_6B) + ["--allowed-local-media-paths", ""]
+        self.assert_rejected(args, ALLOWED_LOCAL_MEDIA_PATHS_REJECTION)
+
+
+class TestNpuRetractionBackupValidation(_RejectionCase):
+    def test_host_pool_requires_pd_decode_server(self):
+        args = self.base_args(QWEN3_0_6B) + [
+            "--disaggregation-decode-retraction-backup",
+            "host_pool",
+        ]
+        self.assert_rejected(args, HOST_POOL_REJECTION)
 
 
 if __name__ == "__main__":
