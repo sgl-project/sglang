@@ -62,7 +62,17 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineSta
 from sglang.multimodal_gen.runtime.pipelines_core.stages.condition_encoding import (
     ConditionEncodingStage,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
+    rollout_output_without_decode,
+    skip_decode_if_requested,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising import DenoisingStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.flux3_image_rollout import (
+    finalize_flux3_image_rollout_if_enabled,
+    flux3_image_rollout_step_kwargs_if_enabled,
+    init_flux3_image_rollout_env_if_enabled,
+    prepare_flux3_image_rollout_if_enabled,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.postprocess import (
     PostprocessStage,
 )
@@ -73,6 +83,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     VerificationResult,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import rollout_scope
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import (
@@ -215,6 +226,7 @@ def denoise_packed(
     step_callback: Callable[[], None] | None = None,
     mode: str = "image",
     sequential_cfg: bool = False,
+    transition: Callable[..., Tensor] | None = None,
 ) -> Tensor:
     if packed.num_samples % 2:
         raise ValueError(
@@ -240,7 +252,12 @@ def denoise_packed(
                 else:
                     unconditional, conditional = dit(packed=packed)[mode].chunk(2)
             velocity = unconditional + guidance * (conditional - unconditional)
-            image = packed.data[mode].chunk(2)[0] + delta * velocity
+            if transition is None:
+                image = packed.data[mode].chunk(2)[0] + delta * velocity
+            else:
+                image = transition(
+                    step=step, sample=packed.data[mode].chunk(2)[0], velocity=velocity
+                )
             packed.data[mode] = torch.cat((image, image))
     return packed.data[mode].chunk(2)[0]
 
@@ -579,7 +596,13 @@ class Flux3ImageTextEncodeStage(PipelineStage):
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         return self.run_grouped_requests([batch], server_args)[0]
 
-    def _encode(self, prompts: list[str], negative: set[str]) -> list:
+    def _encode(
+        self,
+        prompts: list[str],
+        negative: set[str],
+        *,
+        encode_misses_individually: bool = False,
+    ) -> list:
         """One conditioning-cache entry per prompt: a negative prompt rarely changes between requests."""
         group = get_tp_group() if model_parallel_is_initialized() else None
         unique = list(dict.fromkeys(prompts))
@@ -587,6 +610,8 @@ class Flux3ImageTextEncodeStage(PipelineStage):
         computed = {}
 
         def compute(prompt: str):
+            if encode_misses_individually:
+                return self.text_encoder.encode_batch([prompt])[0]
             if prompt not in computed:
                 # the first miss encodes every prompt not served yet, one forward per length bucket
                 missing = [text for text in unique if text not in encoded]
@@ -636,7 +661,11 @@ class Flux3ImageTextEncodeStage(PipelineStage):
             phase="text_encode",
         ):
             with torch.inference_mode():
-                encoded = self._encode(prompts, negative)
+                encoded = self._encode(
+                    prompts,
+                    negative,
+                    encode_misses_individually=any(batch.rollout for batch in batches),
+                )
         branches = 1 if self.package_config.dit.flow_map else 2
         for index, batch in enumerate(batches):
             batch.extra["flux3_text"] = encoded[
@@ -819,9 +848,12 @@ class Flux3ImageDenoiseStage(DenoisingStage):
 
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
-        return self._forward_batched([batch], server_args)[0]
+        with rollout_scope(batch):
+            return self._forward_batched([batch], server_args)[0]
 
     def run_grouped_requests(self, batches, server_args):
+        if any(req.rollout for req in batches):
+            return [self.forward(batch, server_args) for batch in batches]
         return self._forward_batched(batches, server_args)
 
     @torch.no_grad()
@@ -873,9 +905,22 @@ class Flux3ImageDenoiseStage(DenoisingStage):
             packed.timesteps = {
                 mode: time[:1] for mode, time in packed.timesteps.items()
             }
-        num_steps = max(0, steps)
         schedule = build_timesteps(steps, alpha)
         batch.timesteps = schedule
+        schedule = prepare_flux3_image_rollout_if_enabled(
+            batch,
+            schedule=schedule,
+            request_images=images[0],
+            flow_map=flow_map,
+            pipeline_config=pipeline_config,
+        )
+        num_steps = len(schedule) - 1
+        init_flux3_image_rollout_env_if_enabled(
+            batch,
+            image_ids=images[0][0][0][1],
+            num_outputs=len(images[0]),
+            pipeline_config=pipeline_config,
+        )
         with self.use_declared_component(
             component_name="transformer",
             module=self.transformer,
@@ -937,7 +982,20 @@ class Flux3ImageDenoiseStage(DenoisingStage):
                             guidance,
                             step_callback=on_step,
                             sequential_cfg=sequential_cfg,
+                            **flux3_image_rollout_step_kwargs_if_enabled(
+                                batch,
+                                schedule=schedule,
+                                device=packed.data["image"].device,
+                                num_outputs=len(images[0]),
+                            ),
                         )
+        finalize_flux3_image_rollout_if_enabled(
+            batch,
+            latents=latents,
+            num_outputs=len(images[0]),
+            num_inference_steps=num_steps,
+            pipeline_config=pipeline_config,
+        )
         counts = [sum(image[0].shape[0] for image, _ in group) for group in images]
         for req, latent, group in zip(batches, latents.split(counts), images):
             req.latents, req.latent_ids = latent, group[0][1]
@@ -950,6 +1008,8 @@ class Flux3ImageDenoiseStage(DenoisingStage):
 
 
 class Flux3ImageDecodeStage(PipelineStage):
+    skip_decode_supported = True
+
     def __init__(self, vae, package_config, separate_postprocess=False) -> None:
         super().__init__()
         self.vae = vae
@@ -977,6 +1037,7 @@ class Flux3ImageDecodeStage(PipelineStage):
             )
         ]
 
+    @skip_decode_if_requested
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req | OutputBatch:
         with (
@@ -996,20 +1057,30 @@ class Flux3ImageDecodeStage(PipelineStage):
                     batch.output = image
                     return batch
                 image = crop_output(image, batch.extra["flux3_crop"])
-        return OutputBatch(output=self._to_display(image), metrics=batch.metrics)
+        return OutputBatch(
+            output=self._to_display(image),
+            metrics=batch.metrics,
+            rollout_trajectory_data=batch.rollout_trajectory_data,
+        )
 
     @torch.no_grad()
     def run_grouped_requests(self, batches, server_args):
         groups = {}
-        for index, batch in enumerate(batches):
-            groups.setdefault((batch.width, batch.height), []).append((index, batch))
         outputs = [None] * len(batches)
+        for index, batch in enumerate(batches):
+            if not batch.rollout_return_generated_output:
+                outputs[index] = rollout_output_without_decode(batch)
+                continue
+            groups.setdefault((batch.width, batch.height), []).append((index, batch))
+        if not groups:
+            return outputs
+        first_decoded = next(iter(groups.values()))[0][1]
         with (
             self.use_declared_component(
                 component_name="vae", module=self.vae, phase="decode"
             ),
-            use_vae_fast_path(self.vae, batches[0].quality != "exact"),
-            exact_vae_convolutions(batches[0].quality == "exact"),
+            use_vae_fast_path(self.vae, first_decoded.quality != "exact"),
+            exact_vae_convolutions(first_decoded.quality == "exact"),
         ):
             for group in groups.values():
                 decoded = vae_decode(
@@ -1033,6 +1104,7 @@ class Flux3ImageDecodeStage(PipelineStage):
                             )
                         ),
                         metrics=req.metrics,
+                        rollout_trajectory_data=req.rollout_trajectory_data,
                     )
         return outputs
 

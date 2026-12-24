@@ -16,6 +16,9 @@ from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
+from sglang.multimodal_gen.configs.post_training.denoising_env import (
+    register_denoising_env_args,
+)
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     MissingSidePolicy,
     SamplingParams,
@@ -182,7 +185,30 @@ class Flux3ImageSamplingParams(SamplingParams):
                 f"got {self.flux3_mode!r}"
             )
 
+    def _validate_with_pipeline_config(self, pipeline_config: Any) -> None:
+        super()._validate_with_pipeline_config(pipeline_config)
+        if not self.rollout:
+            return
+        package = (
+            pipeline_config.flux3_package
+            if isinstance(pipeline_config, Flux3ImagePipelineConfig)
+            else None
+        )
+        if package is not None and package.config.dit.flow_map:
+            raise ValueError(
+                "FLUX.3 image rollout does not support the flow-map (distilled) DiT"
+            )
+        if self.flux3_mode == "i2i" or self.image_path:
+            raise ValueError("FLUX.3 image rollout supports t2i only, not i2i")
 
+
+@register_denoising_env_args(
+    [
+        "encoder_hidden_states",
+        "flux3_txt_4d_rope_pos_ids",
+        "flux3_img_4d_rope_pos_ids",
+    ]
+)
 @dataclass
 class Flux3ImagePipelineConfig(PipelineConfig):
     """Model-level config for the served FLUX.3 pipeline.

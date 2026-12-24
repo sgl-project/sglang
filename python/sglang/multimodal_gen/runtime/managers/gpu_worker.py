@@ -93,7 +93,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBa
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import PipelineStage
 from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import (
     SKIP_DECODE_UNSUPPORTED_ERROR,
-    DecodingStage,
 )
 from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
@@ -278,7 +277,7 @@ def _skip_decode_error(
         # the skip signal is not forwarded between the disaggregated roles yet
         return SKIP_DECODE_UNSUPPORTED_ERROR
     last_stage = stages[-1]
-    if isinstance(last_stage, DecodingStage) and last_stage.skip_decode_supported:
+    if isinstance(last_stage, PipelineStage) and last_stage.skip_decode_supported:
         return None
     return SKIP_DECODE_UNSUPPORTED_ERROR
 
