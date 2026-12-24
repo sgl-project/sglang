@@ -26,10 +26,18 @@ class TestNativeKVMPageMajorMove(CustomTestCase):
         expected_k[tgt] = expected_k[src]
         expected_v[tgt] = expected_v[src]
 
-        move_kv_cache_native([k], [v], tgt, src)
+        move_kv_cache_native([k], [v], tgt, src, page_major_4d=True)
 
         torch.testing.assert_close(k.reshape(-1, heads, dim), expected_k)
         torch.testing.assert_close(v.reshape(-1, heads, dim), expected_v)
+
+    def test_page_major_4d_requires_explicit_flag(self):
+        k = torch.zeros(2, 3, 2, 2)
+        v = torch.zeros_like(k)
+        loc = torch.tensor([0, 1])
+
+        with self.assertRaises(ValueError):
+            move_kv_cache_native([k], [v], loc, loc)
 
 
 if __name__ == "__main__":

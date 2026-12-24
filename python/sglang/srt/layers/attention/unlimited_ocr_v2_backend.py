@@ -55,7 +55,7 @@ from sglang.srt.layers.attention.unlimited_dash_ops.page_state import (
 )
 from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.utils.device import is_device_stream_capturing
+from sglang.srt.utils.device import is_device_stream_capturing, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -583,18 +583,29 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
     def index_kv_view(self, layer_id: int) -> torch.Tensor:
         """Index side cache as ``[num_pages, block_size, idx_head_dim]``."""
         buf = self.kv_pool.get_index_k_buffer(layer_id)
-        # The NPU pool hands back [pages, block, 1, dim] already.
-        if buf.dim() == 4:
-            return buf.reshape(-1, self.block_size, self.idx_head_dim)
-        return buf.view(-1, self.block_size, self.idx_head_dim)
+        # Index K is single-head, so the flat GPU cache and the paged NPU
+        # cache both reshape by total elements into [pages, block, dim].
+        return buf.reshape(-1, self.block_size, self.idx_head_dim)
 
     def main_kv_view(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Main K/V as ``[num_pages, block_size, num_kv_heads, head_dim]``."""
         k, v = self.kv_pool.get_kv_buffer(layer_id)
-        # The NPU paged pool already returns [pages, block, heads, dim].
-        if k.dim() == 4:
+        if is_npu():
+            # NPU paged pools return [pages, block, heads, dim] (FIA uses
+            # [pages*block, 1, heads, dim]); heads/dim are the last two axes.
+            if k.dim() != 4:
+                raise ValueError(
+                    "Unlimited-OCR-2 NPU main KV expects a 4-D paged view, "
+                    f"got shape {tuple(k.shape)}"
+                )
             heads, dim = k.shape[2], k.shape[3]
         else:
+            # Non-NPU NHD pools are per-layer [slots, heads, dim].
+            if k.dim() != 3:
+                raise ValueError(
+                    "Unlimited-OCR-2 main KV expects a 3-D NHD view off NPU, "
+                    f"got shape {tuple(k.shape)}"
+                )
             heads, dim = k.shape[1], k.shape[2]
         shape = (-1, self.block_size, heads, dim)
         return k.reshape(shape), v.reshape(shape)

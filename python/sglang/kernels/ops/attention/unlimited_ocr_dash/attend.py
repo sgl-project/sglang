@@ -900,135 +900,12 @@ def _dash_sparse_attn_decode_ref(
     decode_query_len: int,
     local_blocks: int,
     sparse_block_size: int,
-    real_topk: int | None = None,
 ) -> None:
-    """Torch DASH decode with one gather and one batched matmul.
+    """Torch fallback for DASH decode on Ascend.
 
-    Remote slots and the local tail are pages of the same table, so they are
-    gathered and multiplied as one block list; only the mask and the bias tell
-    them apart. ``real_topk`` trims the router's widened output (16 slots for a
-    budget of 12) to the slots that can be valid.
-    """
-    B, Hq, D = q.shape
-    if decode_query_len != 1 or topk_idx.stride(0) != 0:
-        return _dash_sparse_attn_decode_ref_loop(
-            q,
-            k_cache,
-            v_cache,
-            topk_idx,
-            blk_bias,
-            block_table,
-            seq_lens,
-            num_kv_heads,
-            sm_scale,
-            output,
-            decode_query_len,
-            local_blocks,
-            sparse_block_size,
-        )
-
-    dev = q.device
-    R, H = B, num_kv_heads
-    bs = sparse_block_size
-    gqa = Hq // H
-    n_loc = local_blocks + 1
-    W = topk_idx.shape[-1]
-    if real_topk is not None:
-        W = min(W, int(real_topk))
-    n_blocks = W + n_loc
-    n = n_blocks * bs
-    off_bs = torch.arange(bs, device=dev)
-
-    idx = topk_idx[0][:, :W]
-    # A captured decode graph replays over a padded batch whose spare rows are
-    # never written by the update kernel. On Ascend an out-of-range index is not
-    # an inert gather but a wild GM address (aivec error 0x800000), so bound both
-    # the block index and the page id it resolves to.
-    safe = idx.clamp(min=0, max=block_table.shape[1] - 1)
-    seq_len = seq_lens[:R].to(torch.long)
-    q_pos = seq_len - 1
-    local_start = (q_pos - local_blocks * bs + 1).clamp(min=0)
-    q_blk = q_pos // bs
-
-    pages_r = torch.gather(block_table[:R], 1, safe)
-    lbs = q_blk[:, None] - torch.arange(n_loc, device=dev)[None, :]
-    loc_ok = lbs >= 0
-    safe_l = lbs.clamp(min=0)
-    pages_l = torch.gather(block_table[:R], 1, safe_l)
-    pages = torch.cat([pages_r, pages_l], dim=1).clamp(min=0, max=k_cache.shape[0] - 1)
-
-    k_all = (
-        k_cache.index_select(0, pages.reshape(-1))
-        .reshape(R, n_blocks, bs, H, D)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(R, H, n, D)
-    )
-    v_all = (
-        v_cache.index_select(0, pages.reshape(-1))
-        .reshape(R, n_blocks, bs, H, D)
-        .permute(0, 3, 1, 2, 4)
-        .reshape(R, H, n, D)
-    )
-    q3 = q.reshape(R * H, gqa, D)
-    logits = torch.bmm(q3, k_all.reshape(R * H, n, D).transpose(1, 2)).view(
-        R, H, gqa, n
-    )
-    logits = logits.to(torch.float32) * sm_scale
-    if blk_bias is not None:
-        # One bias per block, broadcast over its 32 tokens; local slots carry 0.
-        lb = torch.zeros((R, n_blocks), dtype=torch.float32, device=dev)
-        lb[:, :W] = blk_bias[0][:, :W].to(torch.float32)
-        logits = logits.view(R, H, gqa, n_blocks, bs) + lb[:, None, None, :, None]
-        logits = logits.view(R, H, gqa, n)
-
-    pos_r = safe[:, :, None] * bs + off_bs[None, None, :]
-    keep_r = (
-        (idx[:, :, None] >= 0)
-        & (pos_r < seq_len[:, None, None])
-        & (pos_r < local_start[:, None, None])
-    )
-    pos_l = safe_l[:, :, None] * bs + off_bs[None, None, :]
-    keep_l = (
-        loc_ok[:, :, None]
-        & (pos_l >= local_start[:, None, None])
-        & (pos_l <= q_pos[:, None, None])
-        & (pos_l < seq_len[:, None, None])
-    )
-    keep = torch.cat([keep_r, keep_l], dim=1).reshape(R, 1, 1, n)
-    logits = logits.masked_fill(~keep, float("-inf"))
-
-    # Padded batch rows have no valid key at all; an all -inf row makes softmax
-    # emit NaN, which faults the Ascend vector core instead of staying inert.
-    empty = ~keep.reshape(R, -1).any(dim=1)
-    if logits.shape[0] == empty.shape[0]:
-        logits = logits.masked_fill(empty[:, None, None, None], 0.0)
-    probs = torch.softmax(logits, dim=-1)
-    out = torch.bmm(
-        probs.view(R * H, gqa, n).to(v_all.dtype),
-        v_all.reshape(R * H, n, D),
-    )
-    output.copy_(out.view(B, Hq, D).to(output.dtype))
-
-
-def _dash_sparse_attn_decode_ref_loop(
-    q,
-    k_cache,
-    v_cache,
-    topk_idx,
-    blk_bias,
-    block_table,
-    seq_lens,
-    num_kv_heads: int,
-    sm_scale: float,
-    output,
-    decode_query_len: int,
-    local_blocks: int,
-    sparse_block_size: int,
-) -> None:
-    """Torch reference for DASH decode; Ascend cannot launch the fused kernel.
-
-    Gathers the selected pages first and upcasts only those slices: converting the
-    whole paged pool per layer would dominate the step.
+    Handles GQA, multi-token decode and per-head router indices. Gathers the
+    selected pages first and upcasts only those slices: converting the whole
+    paged pool per layer would dominate the step.
     """
     total_q, num_heads, head_dim = q.shape
     gqa = num_heads // num_kv_heads
@@ -1156,7 +1033,6 @@ def dash_sparse_attn_decode(
             decode_query_len,
             local_blocks,
             sparse_block_size,
-            real_topk=real_topk,
         )
     use_pdl = current_arch().supports_pdl
     bias_t, b_strides = _bias_operand(blk_bias, topk_idx)
