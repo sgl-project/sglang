@@ -62,11 +62,11 @@ from sglang.srt.utils import (
     get_device_core_count,
     is_cuda,
     is_gfx95_supported,
+    is_gfx115_supported,
     is_gfx942_supported,
     is_hip,
     is_xpu,
     next_power_of_2,
-    use_gfx115_kernels,
 )
 
 _is_cuda = is_cuda()
@@ -322,7 +322,7 @@ class TritonAttnBackend(AttentionBackend):
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
-            use_gfx115_kernels()
+            is_gfx115_supported()
             and self.page_size == 1
             and not self.runner_ids.is_translating
         )
@@ -2873,20 +2873,13 @@ class TritonAttnBackend(AttentionBackend):
         # would never activate on the default path. There we key the bake on capture-time-known
         # signals (batch, head-tiles, is_mla) via lean_capture_policy -- Lean's fixed persistent
         # grid still adapts to raggedness on-device at replay. In eager decode, real seq_lens
-        # are known, so lean_decode_seqlen_gate uses them. Deterministic inference requires
-        # the batch-invariant standard path; the SGLANG_DISABLE_LEAN_ATTENTION kill-switch
-        # also forces that path. Otherwise, an explicit True/False override is respected.
-        from sglang.srt.environ import envs
+        # are known, so lean_decode_seqlen_gate uses them. Deterministic inference
+        # always requires the batch-invariant standard path.
         from sglang.srt.model_executor.runner_utils.capture_mode import (
             get_is_capture_mode,
         )
 
-        if (
-            self.enable_deterministic
-            or envs.SGLANG_DISABLE_LEAN_ATTENTION.get()
-            or return_lse
-            or gate_sink is not None
-        ):
+        if self.enable_deterministic or return_lse or gate_sink is not None:
             enable_lean = False
         else:
             enable_lean = self.enable_lean_attention
