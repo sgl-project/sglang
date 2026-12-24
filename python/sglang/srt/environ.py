@@ -700,6 +700,13 @@ class Envs:
     SGLANG_OPT_DSPARK_SPLIT_ACCEPT_MIN_LOGITS = EnvInt(36_000_000)
     SGLANG_DSPARK_ENABLE_MULTI_STREAM = EnvBool(True)
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
+    # Extra uniform verify widths (tokens per request, below gamma + 1) for the static
+    # verify: each gets its own target attention backend, decode graphs and epilogue.
+    SGLANG_DSPARK_VERIFY_WIDTHS = EnvTuple(tuple())
+    # Verify every eligible step at this captured width.
+    SGLANG_DSPARK_FORCE_VERIFY_WIDTH = EnvInt(None)
+    # Largest batch the extra widths capture and serve; larger steps keep the full width.
+    SGLANG_DSPARK_VERIFY_WIDTH_MAX_BS = EnvInt(64)
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
     # the FutureMap's slots; the host skips those scatters for folded accepts.
     SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(_nv_mega_default)

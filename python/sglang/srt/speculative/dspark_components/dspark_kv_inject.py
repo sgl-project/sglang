@@ -205,6 +205,7 @@ class TargetHiddenKvInjector:
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
         batch: Optional[ScheduleBatch] = None,
+        iteration_cols: Optional[Cols] = None,
         precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
         if batch is not None and getattr(self.draft_model, "is_mrope_enabled", False):
@@ -224,6 +225,7 @@ class TargetHiddenKvInjector:
             final_pos=final_pos,
             target_hidden_is_projected=target_hidden_is_projected,
             iteration_ids=iteration_ids,
+            iteration_cols=iteration_cols,
             precomputed_ctx_kv=precomputed_ctx_kv,
         )
 
@@ -241,6 +243,7 @@ class TargetHiddenKvInjector:
         target_hidden_is_projected: bool = False,
         iteration_ids: Optional[IterationIds] = None,
         swa_loc: Optional[torch.Tensor] = None,
+        iteration_cols: Optional[Cols] = None,
         precomputed_ctx_kv: Optional[tuple] = None,
     ) -> None:
         if target_hidden is None or target_hidden.numel() == 0:
@@ -292,7 +295,9 @@ class TargetHiddenKvInjector:
 
         if iteration_ids is not None:
             swa_loc = iteration_ids.write_ids(
-                self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
+                self.draft_model_runner.runner_ids,
+                kind=IdSpaceKind.SLIDING_WINDOW,
+                cols=iteration_cols,
             )
         if swa_loc is not None:
             swa_loc = swa_loc.to(device=device, dtype=torch.int64, non_blocking=True)

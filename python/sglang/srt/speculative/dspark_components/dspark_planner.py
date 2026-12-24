@@ -22,7 +22,7 @@ from sglang.srt.managers.overlap_utils import (
     ResolvedConfidence,
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
-from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dspark_components.dspark_sps import (
@@ -67,6 +67,8 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
+    # The plan's columns a narrower verify writes; None: every column.
+    iteration_cols: Optional[Cols] = None
     # With a draft KV ring, the window's draft pool rows: the draft block and the
     # target-hidden KV writes go there instead of to the plan's ids.
     draft_ring_locs: Optional[torch.Tensor] = None
