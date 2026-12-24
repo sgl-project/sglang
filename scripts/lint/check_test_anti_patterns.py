@@ -119,6 +119,13 @@ def find_base(in_ci: bool) -> str | None:
     return result.stdout.decode().strip() if result.returncode == 0 else None
 
 
+def _call_name(call: ast.Call) -> str:
+    fn = call.func
+    if isinstance(fn, ast.Name):
+        return fn.id
+    return fn.attr if isinstance(fn, ast.Attribute) else ""
+
+
 def _references_mock_inspect(node: ast.AST) -> bool:
     return any(
         isinstance(sub, ast.Attribute) and sub.attr in MOCK_INSPECT_ATTRS
@@ -127,30 +134,22 @@ def _references_mock_inspect(node: ast.AST) -> bool:
 
 
 def _is_mock_only_test(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    mock_asserts = 0
-    real_asserts = 0
+    mock_asserts = real_asserts = 0
     for node in ast.walk(func):
         if isinstance(node, ast.Assert):
-            if _references_mock_inspect(node):
-                mock_asserts += 1
-            else:
-                real_asserts += 1
+            is_mock = _references_mock_inspect(node)
         elif isinstance(node, ast.Call):
-            fn = node.func
-            if isinstance(fn, ast.Attribute):
-                if fn.attr in MOCK_ASSERT_ATTRS:
-                    mock_asserts += 1
-                elif fn.attr.startswith("assert") or fn.attr in REAL_ASSERT_ATTRS:
-                    if _references_mock_inspect(node):
-                        mock_asserts += 1
-                    else:
-                        real_asserts += 1
-            elif isinstance(fn, ast.Name):
-                if fn.id.startswith("assert") or fn.id in REAL_ASSERT_ATTRS:
-                    if _references_mock_inspect(node):
-                        mock_asserts += 1
-                    else:
-                        real_asserts += 1
+            name = _call_name(node)
+            if isinstance(node.func, ast.Attribute) and name in MOCK_ASSERT_ATTRS:
+                is_mock = True
+            elif name.startswith("assert") or name in REAL_ASSERT_ATTRS:
+                is_mock = _references_mock_inspect(node)
+            else:
+                continue
+        else:
+            continue
+        mock_asserts += is_mock
+        real_asserts += not is_mock
     return mock_asserts > 0 and real_asserts == 0
 
 
@@ -158,41 +157,28 @@ def _is_source_read_text(call: ast.Call) -> bool:
     """True when `expr.read_text(...)` reads a Python source file (`__file__` or `.py`)."""
     if not (isinstance(call.func, ast.Attribute) and call.func.attr == "read_text"):
         return False
-    for sub in ast.walk(call.func.value):
-        if isinstance(sub, ast.Attribute) and sub.attr == "__file__":
-            return True
-        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
-            if sub.value.endswith(".py") or "python/sglang/" in sub.value:
-                return True
-    return False
+    return any(
+        (isinstance(sub, ast.Attribute) and sub.attr == "__file__")
+        or (
+            isinstance(sub, ast.Constant)
+            and isinstance(sub.value, str)
+            and (sub.value.endswith(".py") or "python/sglang/" in sub.value)
+        )
+        for sub in ast.walk(call.func.value)
+    )
 
 
 def _is_base_cpu_ci_registration(call: ast.Call) -> bool:
-    fn = call.func
-    name = (
-        fn.id
-        if isinstance(fn, ast.Name)
-        else (fn.attr if isinstance(fn, ast.Attribute) else None)
+    return _call_name(call) == "register_cpu_ci" and any(
+        kw.arg == "suite"
+        and isinstance(kw.value, ast.Constant)
+        and kw.value.value == "base-a-test-cpu"
+        for kw in call.keywords
     )
-    if name != "register_cpu_ci":
-        return False
-    for kw in call.keywords:
-        if (
-            kw.arg == "suite"
-            and isinstance(kw.value, ast.Constant)
-            and kw.value.value == "base-a-test-cpu"
-        ):
-            return True
-    return False
 
 
 def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
-    hits: dict[str, list[int]] = {
-        "dunder_new": [],
-        "mock_only": [],
-        "source_scan": [],
-        "niche_hw_cpu_ci": [],
-    }
+    hits: dict[str, list[int]] = {rule: [] for rule in RULE_MESSAGES}
     tree = ast.parse(source, filename=path)
     in_tests = path.startswith(TEST_ONLY_PATHS)
     in_niche_hw = path.startswith(NICHE_HW_CPU_PATHS)
@@ -205,19 +191,18 @@ def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
                     if (node.module, alias.name) in SOURCE_SCAN_CALLS:
                         direct_scan_names.add(alias.asname or alias.name)
 
-        for node in tree.body:
-            if isinstance(
-                node, (ast.FunctionDef, ast.AsyncFunctionDef)
-            ) and node.name.startswith("test_"):
-                if _is_mock_only_test(node):
-                    hits["mock_only"].append(node.lineno)
-            elif isinstance(node, ast.ClassDef):
-                for item in node.body:
-                    if isinstance(
-                        item, (ast.FunctionDef, ast.AsyncFunctionDef)
-                    ) and item.name.startswith("test_"):
-                        if _is_mock_only_test(item):
-                            hits["mock_only"].append(item.lineno)
+        candidates = [
+            item
+            for node in tree.body
+            for item in (node.body if isinstance(node, ast.ClassDef) else (node,))
+        ]
+        for func in candidates:
+            if (
+                isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and func.name.startswith("test_")
+                and _is_mock_only_test(func)
+            ):
+                hits["mock_only"].append(func.lineno)
 
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -225,9 +210,7 @@ def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
         fn = node.func
         if isinstance(fn, ast.Attribute):
             if fn.attr == "__new__" and not (
-                isinstance(fn.value, ast.Call)
-                and isinstance(fn.value.func, ast.Name)
-                and fn.value.func.id == "super"
+                isinstance(fn.value, ast.Call) and _call_name(fn.value) == "super"
             ):
                 hits["dunder_new"].append(node.lineno)
             elif in_tests and (
