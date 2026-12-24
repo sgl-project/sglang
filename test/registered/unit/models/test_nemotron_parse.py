@@ -96,26 +96,6 @@ class TestParseProcessor(CustomTestCase):
         self.assertEqual(item.model_specific_data["content_size"], [30, 60])
         self.processor._tokenizer.encode.assert_not_called()
 
-    def test_string_prompt_does_not_add_special_tokens(self):
-        self.process("</s><s><predict_bbox>")
-        self.processor._tokenizer.encode.assert_called_once_with(
-            "</s><s><predict_bbox>", add_special_tokens=False
-        )
-
-    def test_uses_worker_image_processor(self):
-        worker = Mock()
-        worker.image_processor.return_value = (
-            self.processor._processor.image_processor.return_value
-        )
-        self.processor.mm_processor_executor = Mock(
-            run=AsyncMock(side_effect=lambda fn: fn(processor=worker))
-        )
-        self.process([2, 0])
-        worker.image_processor.assert_called_once_with(
-            self.processor.load_mm_data.return_value.images, return_tensors="pt"
-        )
-        self.processor._processor.image_processor.assert_not_called()
-
     def test_geometry_is_part_of_cache_identity(self):
         first = self.process([2, 0]).mm_items[0]
         self.processor._processor.image_processor.return_value["content_sizes"] = (

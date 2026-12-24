@@ -29,7 +29,6 @@ from typing import Any, Dict, List, Optional, Tuple, Type, Union
 
 import torch
 
-from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.inkling import InklingForConditionalGeneration
 from sglang.srt.multimodal.inkling import (
@@ -134,22 +133,18 @@ class InklingMultimodalProcessor(SGLangBaseProcessor):
         audio_enabled = _cfg(audio_config, "decoder_dmodel") is not None
 
         patch_size = _cfg(vision_config, "patch_size", 40)
-        if envs.SGLANG_INKLING_RS_MM_PREPROCESS.get():
-            try:
-                from sglang.srt.multimodal.inkling.image_processing_rust import (
-                    InklingRustImageProcessor,
-                )
+        try:
+            from sglang.srt.multimodal.inkling.image_processing_rust import (
+                InklingRustImageProcessor,
+            )
 
-                image_processor = InklingRustImageProcessor(patch_size=patch_size)
-                logger.info("Using Rust-accelerated Inkling image processor")
-            except ImportError:
-                logger.warning(
-                    "SGLANG_INKLING_RS_MM_PREPROCESS=1 but "
-                    "sglang.srt.rust_extensions._multimodal is not available; "
-                    "falling back to the default image processor."
-                )
-                image_processor = InklingImageProcessor(patch_size=patch_size)
-        else:
+            image_processor = InklingRustImageProcessor(patch_size=patch_size)
+            logger.info("Using Rust-accelerated Inkling image processor")
+        except ImportError:
+            logger.warning(
+                "sglang.srt.rust_extensions._multimodal is not available; "
+                "falling back to the default image processor."
+            )
             image_processor = InklingImageProcessor(patch_size=patch_size)
         # The dmel grid used here at encode time must equal what the model de-bins with
         # at decode (InklingAudio reads it from audio_config); require it when audio

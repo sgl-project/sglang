@@ -367,15 +367,15 @@ def swa_gates_tree_prefix_match(token_to_kv_pool_allocator, token_to_kv_pool) ->
     # (DecodePreallocQueue._match_prefix_and_lock). Gating such a match on the
     # tree's SWA values hits only where a kept window ends at or before that cap,
     # i.e. only when a turn adds more than a window past the cached end. The cap
-    # exists only with SWA tail prealloc (DecodePreallocQueue._uses_swa_tail_prealloc:
-    # page_size > 1 and alloc_extend_swa_tail); without it the match could end
-    # where decode holds no SWA KV, so the gate stays.
+    # exists only with paged window preallocation. Otherwise the match
+    # could end where decode holds no SWA KV, so the gate stays.
+    from sglang.srt.mem_cache.decode_prealloc import supports_paged_window_tail
+
     disagg = get_disagg()
     decode_caps_match_below_swa_tail = (
         disagg.disaggregation_mode == "decode"
         and disagg.disaggregation_decode_enable_radix_cache
-        and token_to_kv_pool_allocator.page_size > 1
-        and hasattr(token_to_kv_pool_allocator, "alloc_extend_swa_tail")
+        and supports_paged_window_tail(token_to_kv_pool_allocator)
     )
     return not decode_caps_match_below_swa_tail
 

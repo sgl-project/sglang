@@ -761,7 +761,7 @@ class GenerateReqInput:
             num = self.batch_size * self.parallel_sample_num
 
         # Expand input based on type
-        self._expand_inputs(num)
+        self._expand_inputs()
         self._normalize_rid(num)
         self._normalize_lora_paths(num)
         self._normalize_image_data(num)
@@ -780,7 +780,7 @@ class GenerateReqInput:
         self._normalize_kv_hints(num)
         self._normalize_bootstrap_params(num)
 
-    def _expand_inputs(self, num):
+    def _expand_inputs(self):
         """Expand the main inputs (text, input_ids, input_embeds) for parallel sampling."""
         if self.text is not None:
             if not isinstance(self.text, list):
@@ -2390,6 +2390,24 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
 
     is_pause: bool
     control_id: Optional[str] = None
+
+
+class AbortBroadcastReq(BaseReq, kw_only=True):
+    """Sent from router to tokenizer workers to cancel queued local waiters."""
+
+    abort_all: bool = False
+
+
+class AbortConsumedReq(BaseReq, kw_only=True):
+    """Sent by a tokenizer worker to router after cancelling undispatched rids locally."""
+
+    rids: List[str]
+
+
+class ShmWaiterTrackReq(BaseReq, kw_only=True):
+    """Track a tokenizer worker's live SHM budget waiter on MultiTokenizerRouter."""
+
+    active: bool = True
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):

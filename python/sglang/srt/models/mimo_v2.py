@@ -523,9 +523,7 @@ class MiMoV2MoE(nn.Module):
                 if use_bypassed_topk
                 else TopKOutputFormat.STANDARD
             )
-        self.supports_deferred_finalize = (
-            use_bypassed_topk and envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-        )
+        self.supports_deferred_finalize = use_bypassed_topk
 
         # todo : implement tbo forward needed
         self._enable_a2a_moe = (

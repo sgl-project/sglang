@@ -1171,7 +1171,6 @@ class C4IndexerAscendBackendMixin:
         for i, _end_token in enumerate(end_pos):
             seq_i = int(seqlens_cpu[i])
             kv_indices = _get_kv_indices(
-                forward_batch,
                 seq_i // ratio,
                 page_table,
                 i,
@@ -2800,7 +2799,6 @@ class LowRatioCompressAscendBackendMixin:
         self,
         metadata,
         bs: int,
-        tokens_per_req: int,
         device,
         num_tokens: int,
         *,
@@ -4130,7 +4128,6 @@ class DeepseekV4AscendAttnBackend(
             self._init_dsv41_graph_metadata(
                 metadata,
                 bs,
-                tokens_per_req,
                 device,
                 num_tokens=n_tok,
                 forward_batch=forward_batch,
@@ -5566,7 +5563,7 @@ class DeepseekV4AscendAttnBackend(
                 q, layer, forward_batch, attn_sink, compress_ratio
             )
         elif compress_ratio == 0:
-            out = self._forward_swa(q, layer, forward_batch, attn_sink)
+            out = self._forward_swa(q, layer, attn_sink)
         else:
             out = self._forward_compressed(
                 q, layer, forward_batch, attn_sink, compress_ratio
@@ -5615,7 +5612,6 @@ class DeepseekV4AscendAttnBackend(
         self,
         q: torch.Tensor,
         layer: RadixAttention,
-        forward_batch: ForwardBatch,
         attn_sink: Optional[torch.Tensor],
     ) -> torch.Tensor:
         fm = self.forward_metadata
@@ -5946,7 +5942,6 @@ class DeepseekV4AscendAttnBackend(
 
 
 def _get_kv_indices(
-    forward_batch: ForwardBatch,
     kv_len: int,
     page_table: torch.Tensor,
     req_idx: int,
