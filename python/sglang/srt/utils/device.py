@@ -1454,7 +1454,7 @@ def get_compiler_backend(mode=None) -> str:
         npu_backend = torchair.get_npu_backend(compiler_config=compiler_config)
         return npu_backend
 
-    return "inductor"
+    return envs.SGLANG_COMPILER_BACKEND.get() or "inductor"
 
 
 def set_cuda_arch():
