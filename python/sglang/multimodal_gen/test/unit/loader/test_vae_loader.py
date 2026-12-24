@@ -13,6 +13,7 @@ from sglang.multimodal_gen.configs.models.vaes.minimax_h3_audio import (
     MiniMaxH3AudioVAEConfig,
 )
 from sglang.multimodal_gen.configs.models.vaes.sana import SanaVAEConfig
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
@@ -974,6 +975,42 @@ class TestVAELoader(unittest.TestCase):
                     and m.weight.is_contiguous(memory_format=torch.channels_last_3d)
                 }
                 self.assertEqual(converted, expected)
+
+    def test_channels_last_3d_uses_pipeline_config_hooks(self):
+        class _CustomVAEConfig(PipelineConfig):
+            def supports_vae_channels_last_3d(self, num_gpus: int) -> bool:
+                return num_gpus == 2
+
+            def vae_channels_last_3d_prefix(self, num_gpus: int) -> str:
+                return "decoder." if num_gpus > 1 else ""
+
+        with (
+            patch.dict("os.environ", {}, clear=True),
+            patch.object(vae_loader.current_platform, "is_cuda", return_value=True),
+            patch.object(vae_loader.current_platform, "is_rocm", return_value=False),
+        ):
+            self.assertFalse(
+                _should_use_channels_last_3d(
+                    _FakeServerArgs(_CustomVAEConfig(), num_gpus=1), "vae"
+                )
+            )
+            self.assertTrue(
+                _should_use_channels_last_3d(
+                    _FakeServerArgs(_CustomVAEConfig(), num_gpus=2), "vae"
+                )
+            )
+            self.assertEqual(
+                _channels_last_3d_prefix(
+                    _FakeServerArgs(_CustomVAEConfig(), num_gpus=1)
+                ),
+                "",
+            )
+            self.assertEqual(
+                _channels_last_3d_prefix(
+                    _FakeServerArgs(_CustomVAEConfig(), num_gpus=2)
+                ),
+                "decoder.",
+            )
 
     def test_channels_last_3d_env_override_converts_whole_multi_gpu_wan_vae(self):
         server_args = _FakeServerArgs(Wan2_2_I2V_A14B_Config(), num_gpus=2)

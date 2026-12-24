@@ -11,7 +11,7 @@ in the stages from ``num_frames`` and ``image_path``; T2I overrides
 import functools
 import os
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from sglang.multimodal_gen.configs.models import DiTConfig, VAEConfig
 from sglang.multimodal_gen.configs.models.dits.cosmos3video import Cosmos3VideoConfig
@@ -193,6 +193,27 @@ class Cosmos3Config(PipelineConfig):
         # and action-capable checkpoints. The loaded transformer validates that
         # an action head is actually present when an action request is submitted.
         return True
+
+    def action_metadata(self, server_args: Any) -> dict[str, Any]:
+        from sglang.multimodal_gen.runtime.entrypoints.action.cosmos3 import (
+            cosmos3_action_metadata,
+        )
+
+        return cosmos3_action_metadata(server_args)
+
+    def action_default_num_inference_steps(self) -> int:
+        from sglang.multimodal_gen.configs.sample.cosmos3 import (
+            Cosmos3SamplingParams,
+        )
+
+        return Cosmos3SamplingParams().num_inference_steps
+
+    def supports_vae_channels_last_3d(self, num_gpus: int) -> bool:
+        del num_gpus
+        return True
+
+    def vae_channels_last_3d_prefix(self, num_gpus: int) -> str:
+        return "decoder." if num_gpus > 1 else ""
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         # Keep the DiT and VAE resident when the GPUs have the headroom.

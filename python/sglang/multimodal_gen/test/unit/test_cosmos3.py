@@ -5,6 +5,8 @@ import contextlib
 import dataclasses
 import importlib.util
 import json
+import subprocess
+import sys
 import types
 import unittest
 from unittest import mock
@@ -923,6 +925,33 @@ class TestCosmos3ActionEndpoint(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "/v1/videos"):
             build_action_sampling_params(payload, _cosmos3_server_args())
 
+    def test_policy_request_rejects_rtc_guidance(self):
+        rtc_guidance = {"actions": [[0.0] * 10], "inference_delay": 1}
+        parameters = {"action_mode": "policy", "domain_name": "droid_lerobot"}
+        observation = {"image": "observation.png"}
+        for location, payload in (
+            (
+                "parameters",
+                {
+                    "input": {"task": "pick up the block", "observation": observation},
+                    "parameters": {**parameters, "rtc_guidance": rtc_guidance},
+                },
+            ),
+            (
+                "observation",
+                {
+                    "input": {
+                        "task": "pick up the block",
+                        "observation": {**observation, "rtc_guidance": rtc_guidance},
+                    },
+                    "parameters": parameters,
+                },
+            ),
+        ):
+            with self.subTest(location=location):
+                with self.assertRaisesRegex(ValueError, "rtc_guidance"):
+                    build_action_sampling_params(payload, _cosmos3_server_args())
+
     def test_metadata_describes_cosmos_action_contract(self):
         metadata = action_metadata(_cosmos3_server_args(batching_max_size=4))
 
@@ -941,6 +970,19 @@ class TestCosmos3ActionEndpoint(unittest.TestCase):
 
         self.assertFalse(metadata["capabilities"]["batch_inputs"])
         self.assertEqual(metadata["capabilities"]["max_batch_size"], 1)
+
+    def test_action_router_imports_without_cosmos3_action_adapter(self):
+        """Importing the action router and Cosmos3 configs must not load the Cosmos3 action adapter."""
+        check = """
+import sys
+from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
+import sglang.multimodal_gen.configs.sample.cosmos3
+import sglang.multimodal_gen.runtime.entrypoints.action.api
+assert Cosmos3Config().supports_action_endpoint()
+adapter = "sglang.multimodal_gen.runtime.entrypoints.action.cosmos3"
+assert adapter not in sys.modules, f"{adapter} was imported eagerly"
+"""
+        subprocess.run([sys.executable, "-c", check], check=True, timeout=120)
 
     def test_action_response_includes_cosmos_metadata(self):
         output = {

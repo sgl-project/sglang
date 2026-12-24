@@ -14,7 +14,6 @@ from torch.utils.weak import WeakTensorKeyDictionary
 
 from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.vaes.base import VAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
 from sglang.multimodal_gen.configs.pipeline_configs.ltx_2 import LTX2PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
     MiniMaxH3PipelineConfig,
@@ -185,11 +184,11 @@ def _should_use_channels_last_3d(
     if isinstance(pipeline_config, QwenImagePipelineConfig):
         return True
     # Wan's spatial-parallel decode exchanges halos in either layout
-    if isinstance(pipeline_config, (WanT2V480PConfig, Cosmos3Config)):
+    if isinstance(pipeline_config, WanT2V480PConfig):
         return True
     if isinstance(pipeline_config, LTX2PipelineConfig) and server_args.num_gpus == 1:
         return True
-    return False
+    return pipeline_config.supports_vae_channels_last_3d(server_args.num_gpus)
 
 
 def _channels_last_3d_overridden() -> bool:
@@ -199,17 +198,16 @@ def _channels_last_3d_overridden() -> bool:
 
 def _channels_last_3d_prefix(server_args: ServerArgs | None) -> str:
     """Module-name prefix of the Conv3d weights to convert to channels_last_3d."""
-    # by default multi-GPU Wan / Cosmos3 convert only their decoder:
+    # by default multi-GPU Wan converts only its decoder:
     # channels_last_3d convs round differently, and the encode output seeds I2V
     # sampling; an explicit override converts the whole VAE
-    if (
-        not _channels_last_3d_overridden()
-        and server_args is not None
-        and server_args.num_gpus > 1
-        and isinstance(server_args.pipeline_config, (WanT2V480PConfig, Cosmos3Config))
+    if _channels_last_3d_overridden() or server_args is None:
+        return ""
+    if server_args.num_gpus > 1 and isinstance(
+        server_args.pipeline_config, WanT2V480PConfig
     ):
         return "decoder."
-    return ""
+    return server_args.pipeline_config.vae_channels_last_3d_prefix(server_args.num_gpus)
 
 
 def _decode_dtype_store_path(

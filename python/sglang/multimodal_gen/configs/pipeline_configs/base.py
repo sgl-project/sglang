@@ -381,6 +381,23 @@ class PipelineConfig:
         del server_args
         return None
 
+    def action_default_num_inference_steps(self) -> int | None:
+        """Model-owned denoise step count for action responses; None uses the config default."""
+
+        return None
+
+    def supports_vae_channels_last_3d(self, num_gpus: int) -> bool:
+        """Whether Conv3d VAE weights default to channels_last_3d."""
+
+        del num_gpus
+        return False
+
+    def vae_channels_last_3d_prefix(self, num_gpus: int) -> str:
+        """Module-name prefix for default channels_last_3d conversion; empty converts all."""
+
+        del num_gpus
+        return ""
+
     # Wan2.2 TI2V parameters
     boundary_ratio: float | None = None
 

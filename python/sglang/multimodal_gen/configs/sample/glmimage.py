@@ -1,3 +1,4 @@
+import io
 from dataclasses import dataclass, field
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
@@ -22,6 +23,31 @@ class GlmImageSamplingParams(SamplingParams):
     # the same crop.
     requested_width: int | None = field(default=None, init=False)
     requested_height: int | None = field(default=None, init=False)
+
+    @classmethod
+    def requires_image_response_bytes(cls) -> bool:
+        return True
+
+    def image_response_resize(
+        self, output_image_bytes: bytes | None = None
+    ) -> str | None:
+        if output_image_bytes is not None:
+            from PIL import Image
+
+            try:
+                with Image.open(io.BytesIO(output_image_bytes)) as output_image:
+                    width, height = output_image.size
+                return f"{width}x{height}"
+            except (OSError, ValueError):
+                # Fall back to request metadata if the output cannot be inspected
+                # (for example, for a custom output transport).
+                pass
+
+        width = self.requested_width or self.width
+        height = self.requested_height or self.height
+        if width is None or height is None:
+            return None
+        return f"{width}x{height}"
 
     def _adjust(self, server_args):
         requested_width = self.width

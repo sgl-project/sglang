@@ -41,6 +41,20 @@ class GlmImagePipeline(LoRAPipeline, ComposedPipelineBase):
         "scheduler",
     ]
 
+    def extra_allowed_modules_for_role(
+        self, role: RoleType, task_name: str
+    ) -> set[str]:
+        del task_name
+        if role == RoleType.ENCODER:
+            return {"vae", "transformer"}
+        if (
+            role == RoleType.DENOISER
+            and self.server_args is not None
+            and self.server_args.srt_encoder_url is not None
+        ):
+            return {"text_encoder", "tokenizer", "vae"}
+        return set()
+
     def create_pipeline_stages(self, server_args: ServerArgs):
         is_glm_distributed_mode = (
             self._disagg_role == RoleType.DENOISER
