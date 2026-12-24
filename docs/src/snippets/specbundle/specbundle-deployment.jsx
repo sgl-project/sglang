@@ -216,7 +216,7 @@ export const SpecBundleDeployment = () => {
   const titleStyle = { fontSize: '12.5px', fontWeight: '600', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', lineHeight: '1.35' };
   const contentStyle = { flex: 1, minWidth: 0 };
   const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: '6px', alignItems: 'stretch' };
-  const labelBaseStyle = { padding: '6px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '12.5px', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717' };
+  const labelBaseStyle = { padding: '6px 10px', borderWidth: '1px', borderStyle: 'solid', borderColor: isDark ? '#3f3f3f' : '#d4d4d4', borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '12.5px', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717' };
   const checkedStyle = { background: '#C54E36', color: 'white', borderColor: '#C54E36' };
   const subtitleStyle = { display: 'block', fontSize: '10.5px', marginTop: '1px', lineHeight: '1.25', opacity: 1 };
   // Keep compact parenthetical groups like "(--skip-launch-server)" intact so
@@ -307,12 +307,9 @@ export const SpecBundleDeployment = () => {
               style={inputStyle}
             />
           )}
-          {validationErrors[item.id] && (
-            <div role="alert" style={{ color: isDark ? '#f87171' : '#b91c1c', fontSize: '11.5px', marginTop: '4px', lineHeight: 1.35 }}>
-              {validationErrors[item.id]}
-            </div>
-          )}
-          {item.description && <small style={descStyle}>{item.description}</small>}
+          {validationErrors[item.id]
+            ? <small role="alert" style={{ ...descStyle, color: isDark ? '#f87171' : '#b91c1c' }}>{validationErrors[item.id]}</small>
+            : item.description && <small style={descStyle}>{item.description}</small>}
         </div>
       </div>
     );

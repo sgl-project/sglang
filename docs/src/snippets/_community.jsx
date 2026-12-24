@@ -126,6 +126,7 @@ export const CommunityNotes = () => {
     if (!popup) setError("Allow pop-ups for this site to sign in with GitHub.");
   };
   const submitSeqRef = useRef(0);
+  const voteSeqRef = useRef({});
   const openForm = (note) => {
     submitSeqRef.current += 1;
     setError("");
@@ -174,51 +175,58 @@ export const CommunityNotes = () => {
   };
   const vote = (note, v) => {
     const next = note.mine === v ? "none" : v;
+    const change = (f) => setNotesState((prev) => prev && prev.notes && {
+      ...prev, notes: prev.notes.map((n) => (n.id === note.id ? { ...n, ...f(n) } : n)),
+    });
+    const count = (k) => (typeof note[k] === "number" ? note[k] : 0) - (note.mine === k ? 1 : 0) + (next === k ? 1 : 0);
+    const seq = (voteSeqRef.current[note.id] = (voteSeqRef.current[note.id] || 0) + 1);
+    const isLatest = () => voteSeqRef.current[note.id] === seq;
+    // Show the vote at once. base keeps the last server state for the list order and for a rollback,
+    // and only the latest vote on a note settles it.
+    change((n) => ({ mine: next, up: count("up"), down: count("down"), base: n.base || { mine: n.mine, up: n.up, down: n.down } }));
+    const accept = (data) => change((n) => (isLatest() ? { ...data, base: undefined } : { base: { ...n.base, ...data } }));
+    const undo = () => isLatest() && change((n) => ({ ...n.base, base: undefined }));
     fetch(ENDPOINT, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: `note:${note.id}`, vote: next, fp: "" }),
     })
       .then((r) => (r.ok ? r.json() : null))
-      .then((data) => {
-        if (!data) return;
-        setNotesState((prev) => prev && prev.notes && {
-          ...prev, notes: prev.notes.map((n) => (n.id === note.id ? { ...n, ...data } : n)),
-        });
-      })
-      .catch(() => {});
+      .then((data) => (data ? accept(data) : undo()))
+      .catch(undo);
   };
 
   const forSetup = (notes || []).filter((n) => noteMatches(n.tags || {}, recipe.tags));
   // The reader's own unpublished notes come first, so a note just submitted is
   // on the first page whatever the order.
   const unpublished = (n) => (n.own && n.status !== "approved" ? 1 : 0);
+  const standing = ({ base, up, down }) => (base ? base.up - base.down : up - down);
   const shown = (scope === "setup" ? forSetup : notes || [])
     .slice()
     .sort((a, b) => unpublished(b) - unpublished(a) || (sort === "new"
       ? String(b.createdAt).localeCompare(String(a.createdAt))
-      : (b.up - b.down) - (a.up - a.down) || String(b.createdAt).localeCompare(String(a.createdAt))));
+      : standing(b) - standing(a) || String(b.createdAt).localeCompare(String(a.createdAt))));
 
   // ---- rendering (helpers, not sub-components) ----
-  const text = isDark ? "#e5e7eb" : "#374151";
-  const muted = isDark ? "#9ca3af" : "#6b7280";
-  const line = isDark ? "#374151" : "#e5e7eb";
-  const accent = isDark ? "#FDBA74" : "#C2410C";
+  const text = isDark ? "#ededed" : "#262626";
+  const muted = isDark ? "#a1a1a1" : "#6b6b6b";
+  const line = isDark ? "#323232" : "#e5e5e5";
+  const accent = isDark ? "#E06D53" : "#C54E36";
   const danger = isDark ? "#fca5a5" : "#b91c1c";
   const button = {
     minHeight: "26px", boxSizing: "border-box", padding: "0 10px",
-    border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
-    background: isDark ? "#1f2937" : "#fff", color: text, fontSize: "12px", fontWeight: 500,
+    borderWidth: "1px", borderStyle: "solid", borderColor: isDark ? "#3f3f3f" : "#d4d4d4", borderRadius: "6px",
+    background: isDark ? "#181818" : "#fff", color: text, fontSize: "12px", fontWeight: 500,
     lineHeight: "1", maxWidth: "100%", textAlign: "left",
     fontVariantNumeric: "tabular-nums",
     cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px",
-    transition: "background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1)",
+    transition: "background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 110ms cubic-bezier(0.22, 1, 0.36, 1)",
   };
   const active = {
     borderColor: accent,
-    background: isDark ? "rgba(253, 186, 116, 0.14)" : "rgba(194, 65, 12, 0.10)",
+    background: isDark ? "rgba(212, 93, 68, 0.22)" : "rgba(212, 93, 68, 0.12)",
     fontWeight: 600,
-    boxShadow: isDark ? "inset 0 0 0 1px rgba(253, 186, 116, 0.25)" : "inset 0 0 0 1px rgba(194, 65, 12, 0.18)",
+    boxShadow: isDark ? "inset 0 0 0 1px rgba(224, 109, 83, 0.28)" : "inset 0 0 0 1px rgba(197, 78, 54, 0.18)",
   };
   const primaryButton = {
     ...button,
@@ -229,8 +237,8 @@ export const CommunityNotes = () => {
   };
   const field = {
     width: "100%", height: "34px", boxSizing: "border-box", padding: "0 10px", fontSize: "13px", lineHeight: "normal",
-    border: `1px solid ${isDark ? "#4b5563" : "#d1d5db"}`, borderRadius: "4px",
-    background: isDark ? "#111827" : "#fff", color: isDark ? "#e5e7eb" : "#111827",
+    border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`, borderRadius: "6px",
+    background: isDark ? "#181818" : "#fff", color: isDark ? "#ededed" : "#171717",
   };
   const chip = {
     display: "inline-flex", alignItems: "center", fontSize: "11px", lineHeight: 1.2,
@@ -239,7 +247,7 @@ export const CommunityNotes = () => {
   };
   const card = {
     border: `1px solid ${line}`, borderRadius: "8px", padding: "12px 14px",
-    background: isDark ? "#111827" : "#fff", color: text, fontSize: "13px",
+    background: isDark ? "#242424" : "#fff", color: text, fontSize: "13px",
   };
 
   const renderIcon = (name, size = 14, extraStyle) => {
@@ -346,7 +354,7 @@ export const CommunityNotes = () => {
     const parts = body.split(/```[^\n]*\n?/);
     const visible = clamp ? parts.slice(0, 1).map((p) => (p.length > 280 ? `${p.slice(0, 280)}…` : p)) : parts;
     return visible.map((p, i) => (i % 2 === 1
-      ? <pre key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "12px", padding: "8px", margin: "6px 0", borderRadius: "4px", background: isDark ? "#0b1220" : "#f9fafb", color: text, border: `1px solid ${line}` }}>{p.replace(/\n$/, "")}</pre>
+      ? <pre key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", fontSize: "12px", padding: "8px", margin: "6px 0", borderRadius: "4px", background: isDark ? "#181818" : "#f5f5f5", color: text, border: `1px solid ${line}` }}>{p.replace(/\n$/, "")}</pre>
       : p.trim() && <div key={i} style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", margin: "4px 0" }}>{p.trim()}</div>));
   };
   const statusLine = (n) => {
@@ -451,7 +459,7 @@ export const CommunityNotes = () => {
         </label>
         {f.error && <div role="alert" style={{ color: danger, fontSize: "12px" }}>{f.error}</div>}
         <div style={{ display: "flex", flexWrap: "wrap", gap: "6px" }}>
-          <button type="button" disabled={f.busy} onClick={submit}
+          <button type="button" className="sg-community-primary" disabled={f.busy} onClick={submit}
             style={{ ...primaryButton, opacity: f.busy ? 0.6 : 1 }}>
             <span>{f.editing ? "Submit edit for review" : "Submit for review"}</span>
           </button>
@@ -482,7 +490,7 @@ export const CommunityNotes = () => {
   // A bordered panel: a header that toggles it, then (open) the filters, the
   // form and a list that scrolls inside a fixed height instead of growing the page.
   return (
-    <div className="not-prose sg-community-notes" style={{ border: `1px solid ${line}`, borderRadius: "8px", color: text, background: isDark ? "#0b1220" : "#fafafa", lineHeight: 1.5 }}>
+    <div className="not-prose sg-community-notes" style={{ border: `1px solid ${line}`, borderRadius: "8px", color: text, background: isDark ? "#1e1e1e" : "#fafafa", lineHeight: 1.5 }}>
       <div style={{ display: "flex", gap: "8px", alignItems: "center", flexWrap: "wrap", padding: "10px 14px" }}>
         <button type="button" onClick={() => setOpen(!open)} aria-expanded={open}
           style={{ background: "none", border: "none", padding: "6px 0", minHeight: "36px", cursor: "pointer", color: text, fontSize: "14px", display: "inline-flex", flexWrap: "wrap", gap: "4px 6px", alignItems: "center", textAlign: "left", maxWidth: "100%" }}>
@@ -497,7 +505,7 @@ export const CommunityNotes = () => {
           <>
             <span style={{ fontSize: "12px", color: muted, overflowWrap: "anywhere" }}>@{me.login}</span>
             {me.canPost !== false && !form && (
-              <button type="button" style={primaryButton} onClick={share}>
+              <button type="button" className="sg-community-primary" style={primaryButton} onClick={share}>
                 {renderIcon("plus", 14)}
                 <span>Share a note</span>
               </button>

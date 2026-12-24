@@ -649,8 +649,8 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
     assert.match(calcSource, /whiteSpace:\s*"pre"/);
   }
 
-  assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-side-layout\s*\{[^}]*display:\s*none;/);
-  assert.match(darkDirCss, /body:has\(#chat-assistant-sheet\[aria-hidden="false"\]\) #content-area\s*\{[^}]*width:\s*100%;/);
+  assert.match(darkDirCss, /div:has\(> #chat-assistant-sheet\[aria-hidden="false"\]\) ~ \* #content-side-layout\s*\{[^}]*display:\s*none;/);
+  assert.match(darkDirCss, /div:has\(> #chat-assistant-sheet\[aria-hidden="false"\]\) ~ \* #content-area\s*\{[^}]*width:\s*100%;/);
   assert.match(darkDirCss, /:has\(> #chat-assistant-sheet\[aria-hidden="false"\]\)\s*\{[^}]*max-width:\s*max\(27\.5rem,\s*100vw - 54rem\)/);
 });
 
@@ -1250,7 +1250,7 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sg-command-visualizer\.sg-specbundle :not\(\.sg-checkbox-row\) > input\[type="checkbox"\]\s*\{[^}]*margin:\s*0 !important;/);
   assert.doesNotMatch(cssSource, /input:not\(\[type="checkbox"\]\):not\(\[type="radio"\]\):not\(\[type="range"\]\)/);
   assert.match(cssSource, /#content-container\s*\{[^}]*container-type:\s*inline-size;[^}]*container-name:\s*sg-content-shell;/);
-  assert.match(cssSource, /@container sg-content-shell \(max-width: 54rem\)\s*\{\s*#content-side-layout\s*\{\s*display:\s*none !important;\s*\}/);
+  assert.match(cssSource, /@container sg-content-shell \(max-width: 60rem\)\s*\{\s*#content-side-layout\s*\{\s*display:\s*none !important;\s*\}/);
   assert.match(cssSource, /\.sgd-builder-output-tabs button\s*\{[^}]*border-radius:\s*0;/);
   assert.equal((cssSource.match(/\.sg-command-visualizer \.sg-pg-cmd-title\s*\{\s*display:\s*flex;\s*flex-direction:\s*row;\s*justify-content:\s*flex-start;\s*align-items:\s*baseline;\s*min-height:\s*0;/g) || []).length, 2);
   for (const cls of [".sg-st-ok", ".sg-st-no", ".sg-st-warn", ".sg-st-wip"]) {

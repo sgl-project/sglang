@@ -392,6 +392,7 @@ export const Qwen38MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
+            aria-invalid={L > 0 ? undefined : "true"}
             value={requestLength}
             onChange={(event) => setRequestLength(event.target.value)}
             style={inputStyle}
@@ -413,14 +414,15 @@ export const Qwen38MambaRatioCalculator = () => {
             onChange={(event) => setTargetConcurrency(event.target.value)}
             style={inputStyle}
           />
-          <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
-            Requests in flight (sizes the explicit pin)
-          </span>
           {concurrencyEntered && !concurrencyValid ? (
-            <span role="alert" style={{ color: colors.error, fontSize: "11px", fontWeight: 500 }}>
-              Enter a positive whole number within safe integer range.
+            <span role="alert" style={{ color: colors.error, fontSize: "11px", fontWeight: 400 }}>
+              Enter a positive whole number.
             </span>
-          ) : null}
+          ) : (
+            <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
+              Requests in flight (sizes the explicit pin)
+            </span>
+          )}
         </label>
       </div>
 

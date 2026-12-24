@@ -391,7 +391,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     // is on but --max-running-requests isn't set (SGLang then caps it at 48).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "8px 12px", padding: "8px 12px", borderRadius: "8px",
+      margin: "0 12px 10px", padding: "8px 12px", borderRadius: "8px",
       fontSize: "12px", lineHeight: "1.65",
       background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
@@ -475,9 +475,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         ? {
             background: isDark ? "#333333" : "#ffffff",
             color: isDark ? "#f5f5f5" : "#171717",
-            boxShadow: isDark
-              ? "inset 0 0 0 1px rgba(255,255,255,0.22)"
-              : "inset 0 0 0 1px rgba(0,0,0,0.16), 0 1px 2px rgba(0,0,0,0.06)",
+            boxShadow: isDark ? "none" : "0 1px 2px rgba(0,0,0,0.06)",
           }
         : {}),
     }),
@@ -597,10 +595,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       display: "inline-flex", alignItems: "center", justifyContent: "center",
       height: "24px", padding: "1px 9px 0", boxSizing: "border-box",
       fontSize: "12px", lineHeight: 1, cursor: "pointer",
-      border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
+      borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px",
-      background: isDark ? "#181818" : "#fff",
-      color: isDark ? "#ededed" : "#262626",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
     benchChipActive: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
@@ -637,7 +633,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
     benchLegend: {
-      fontSize: "10px", fontStyle: "italic",
+      fontSize: "11px", fontStyle: "italic",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
       marginTop: "6px",
       fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
@@ -1835,7 +1831,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     e.currentTarget.dataset.press = e.target === e.currentTarget ? "1" : "";
   };
   const onBackdropClick = (e) => {
-    if (e.currentTarget.dataset.press) setModal(null);
+    if (e.currentTarget.dataset.press) closeModal();
   };
 
   const [sel, setSel] = useState(() => initialSelectionFromCells());
@@ -1940,7 +1936,27 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   const [modal, setModal] = useState(null); // 'curl' | 'env' | 'bench' | null
   const modalBoxRef = useRef(null);
   const modalTriggerRef = useRef(null);
+  const [modalSwap, setModalSwap] = useState(false);
+  // Plays the CSS exit on `el`, then commits the state change that unmounts it.
+  const closeWithExit = (el, ms, commit) => {
+    if (!el || !el.isConnected || scrollBehavior() === "instant") {
+      commit();
+      return;
+    }
+    if (el.dataset.closing) return;
+    el.dataset.closing = "true";
+    // Counts from the first painted frame, so a slow page still shows the exit.
+    requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(commit, ms)));
+  };
+  const closeModal = () => {
+    closeWithExit(modalBoxRef.current, 150, () => setModal((cur) => (cur === modal ? null : cur)));
+  };
+  // The backdrop opens in the browser's top layer, above the header and outside page stacking.
+  const [showInTopLayer] = useState(() => (el) => {
+    if (el && typeof el.showPopover === "function" && !el.matches(":popover-open")) el.showPopover();
+  });
   const openModal = (next, triggerEl) => {
+    setModalSwap(modal !== null);
     if (modal === null) {
       modalTriggerRef.current = triggerEl
         || (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
@@ -1966,7 +1982,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     }
     const onKey = (e) => {
       if (e.key === "Escape") {
-        setModal(null);
+        closeModal();
         return;
       }
       if (e.key === "Tab" && modalBoxRef.current) {
@@ -1985,12 +2001,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         }
       }
     };
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+    // Lock the root scroller. Locking body turns it into a scroll container and detaches the sticky header.
+    const page = document.documentElement;
+    const prev = page.style.overflow;
+    page.style.overflow = "hidden";
     window.addEventListener("keydown", onKey);
     return () => {
       window.removeEventListener("keydown", onKey);
-      document.body.style.overflow = prev;
+      page.style.overflow = prev;
     };
   }, [modal]);
 
@@ -2031,6 +2049,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     el.parentElement.dataset.hasHbar = hasHbar ? "true" : "false";
     el.parentElement.dataset.hasVbar = hasVbar ? "true" : "false";
     el.parentElement.dataset.overflowXEnd = more ? "true" : "false";
+    el.parentElement.dataset.overflowXStart = el.scrollLeft > 2 ? "true" : "false";
     el.parentElement.style.setProperty("--sg-hbar-h", `${hbarH}px`);
     el.parentElement.style.setProperty("--sg-vbar-w", `${vbarW}px`);
   };
@@ -2065,7 +2084,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   }, [builderAdvanced, builderScope]);
   useEffect(() => {
     if (!openTopologySelect) return;
-    const menuId = `sgd-builder-topo-${openTopologySelect}`;
+    const menuId = `${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`;
     const optEl = document.getElementById(`${menuId}-opt-${topologyActiveIdx}`);
     if (optEl && typeof optEl.scrollIntoView === "function") {
       optEl.scrollIntoView({ block: "nearest" });
@@ -2078,6 +2097,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       if (benchCopyTimerRef.current) clearTimeout(benchCopyTimerRef.current);
     };
   }, []);
+  const closeTopologySelect = () => {
+    const key = openTopologySelect;
+    const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${key}`);
+    closeWithExit(menu, 110, () => setOpenTopologySelect((cur) => (cur === key ? null : cur)));
+  };
   const syncTopologyMenuLayout = (key, optionCount) => {
     const trig = topologyTriggerRefs.current[key];
     if (!trig || typeof window === "undefined") return;
@@ -2085,7 +2109,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     setTopologyAlignEnd(r.left + 220 > window.innerWidth - 16);
     const nav = typeof document !== "undefined" ? document.getElementById("navbar") : null;
     const topSafe = Math.max(12, Math.ceil(nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0) + 8);
-    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    // Menus stop above the floating assistant bar while it is on screen.
+    const bar = document.querySelector('[data-assistant-bar]:not([data-sg-bar-hidden="true"]) .chat-assistant-floating-input > div > div');
+    const barRect = bar ? bar.getBoundingClientRect() : null;
+    const bottomSafe = barRect && barRect.height ? Math.min(window.innerHeight, barRect.top) : window.innerHeight;
+    const spaceBelow = Math.max(0, bottomSafe - r.bottom - 12);
     const spaceAbove = Math.max(0, r.top - topSafe);
     const estH = Math.min(220, Math.max(1, optionCount) * 32 + 10);
     const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
@@ -2096,17 +2124,23 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     if (!openTopologySelect) return;
     const onPointerDown = (e) => {
       const wrap = topologyFieldRefs.current[openTopologySelect];
-      if (wrap && !wrap.contains(e.target)) setOpenTopologySelect(null);
+      if (wrap && !wrap.contains(e.target)) closeTopologySelect();
     };
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
         const trigger = topologyTriggerRefs.current[openTopologySelect];
-        setOpenTopologySelect(null);
+        closeTopologySelect();
         if (trigger && typeof trigger.focus === "function") trigger.focus();
       }
     };
+    const openWidth = window.innerWidth;
     const onResize = () => {
+      // A rotation or fold moves the trigger, so the menu closes with it.
+      if (window.innerWidth !== openWidth) {
+        setOpenTopologySelect(null);
+        return;
+      }
       const menu = document.getElementById(`${DEPLOYMENT_COMPONENT_ID}-topo-menu-${openTopologySelect}`);
       const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 4;
       syncTopologyMenuLayout(openTopologySelect, count);
@@ -3584,7 +3618,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     };
                     const chooseValue = (value) => {
                       editBuilderTopology(key, value);
-                      setOpenTopologySelect(null);
+                      closeTopologySelect();
                       const trigger = topologyTriggerRefs.current[key];
                       if (trigger && typeof trigger.focus === "function") trigger.focus();
                     };
@@ -3601,7 +3635,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           onClick={() => {
                             const trigger = topologyTriggerRefs.current[key];
                             if (trigger) trigger.focus();
-                            if (isOpen) setOpenTopologySelect(null);
+                            if (isOpen) closeTopologySelect();
                             else openMenu(selectedIdx);
                           }}
                         >{label}</span>
@@ -3617,7 +3651,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                             aria-labelledby={labelId}
                             aria-activedescendant={isOpen ? `${menuId}-opt-${topologyActiveIdx}` : undefined}
                             onClick={() => {
-                              if (isOpen) setOpenTopologySelect(null);
+                              if (isOpen) closeTopologySelect();
                               else openMenu(selectedIdx);
                             }}
                             onKeyDown={(e) => {
@@ -4001,7 +4035,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       <section
         id={DEPLOYMENT_COMPONENT_ID}
         className="not-prose sg-command-visualizer sgd-command-builder"
-        style={{ scrollMarginTop: "104px" }}
         aria-label={`${config.modelName} command builder`}
       >
         <div className="sgd-builder-scope-tabs" role="tablist" aria-label="Command builder scope">
@@ -4055,11 +4088,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         )}
 
         {modal === "env" && (
-          <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
             <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Command variables" className="sg-modal-box" style={s.modalBox} onClick={(event) => event.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Command variables</div>
-                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                   {renderUiIcon("close")}
                 </button>
               </div>
@@ -4094,8 +4127,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               <div className="sg-modal-foot" style={s.modalFooter}>
                 <p style={s.modalFooterNote}>Saved locally in browser storage across cookbooks.</p>
                 <div className="sg-modal-actions" style={s.modalActionGrid}>
-                  <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
-                  <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}><span>Save</span></button>
+                  <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
+                  <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); closeModal(); }}><span>Save</span></button>
                 </div>
               </div>
             </div>
@@ -4117,7 +4150,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
   return (
     <div
       id={DEPLOYMENT_COMPONENT_ID}
-      style={{ ...s.container, scrollMarginTop: "104px" }}
+      style={s.container}
       className="not-prose sg-command-visualizer"
     >
       <div className="sg-visualizer-flow" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
@@ -4378,19 +4411,19 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               style={s.commandPre}
             >{command}</pre>
             {cell && cell.warn && (
-              <div style={s.mtpWarn}>
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
                 <div>{renderWarn(cell.warn)}</div>
               </div>
             )}
             {mtpHint && (
-              <div style={s.mtpWarn}>
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
                 <div>Speculative decoding ({specAlgoName}) is on. SGLang {specDefaultMrr === 48 ? "resets" : "defaults"} <code>--max-running-requests</code> to <strong>{specDefaultMrr}</strong> when it isn't set. Add <code>--max-running-requests &lt;N&gt;</code> sized for your target concurrency.</div>
               </div>
             )}
             {specPinnedHint && (
-              <div style={s.mtpWarn}>
+              <div className="sg-cmd-warn" style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("info")}</span>
                 <div>Speculative decoding ({specAlgoName}) is on and this recipe pins <code>--max-running-requests</code> to <strong>{specMrrValue}</strong>. Adjust it to match your target concurrency. Removing the flag falls back to <strong>{specDefaultMrr}</strong>.</div>
               </div>
@@ -4576,14 +4609,14 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* cURL modal */}
       {modal === "curl" && (
-        <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+        <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
           <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div>
                 <div style={s.modalTitle}>cURL example</div>
                 <div style={s.modalSubtitle}>{modelName || "(unresolved)"}</div>
               </div>
-              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                 {renderUiIcon("close")}
               </button>
             </div>
@@ -4615,7 +4648,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 {curlFooterInfo.kind === "host-only" && (<>Host comes from <span style={s.modalFooterCode}>CURL_HOST</span>.</>)}
                 {curlFooterInfo.kind === "generic" && "Edit placeholder values in the Env panel."}
               </p>
-              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
+              <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
                 {renderUiIcon("env")}
                 <span>Open Env</span>
               </button>
@@ -4626,11 +4659,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* Env modal */}
       {modal === "env" && (
-        <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+        <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
           <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div style={s.modalTitle}>Env / placeholder values</div>
-              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+              <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                 {renderUiIcon("close")}
               </button>
             </div>
@@ -4693,8 +4726,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 Host, port, and token apply to every cookbook page. Other values apply to this page.
               </p>
               <div className="sg-modal-actions" style={s.modalActionGrid}>
-                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
-                <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); setModal(null); }}><span>Save</span></button>
+                <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={closeModal}><span>Cancel</span></button>
+                <button type="button" style={s.primaryBtn} onClick={() => { saveEnv(envDraft); closeModal(); }}><span>Save</span></button>
               </div>
             </div>
           </div>
@@ -4738,11 +4771,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           accCmd = interpolate(selAcc.template, env, modelName);
         }
         return (
-          <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
+          <div className="sg-modal-backdrop" popover="manual" ref={showInTopLayer} data-swap={modalSwap ? "true" : undefined} style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
             <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Benchmark commands</div>
-                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
+                <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={closeModal} aria-label="Close">
                   {renderUiIcon("close")}
                 </button>
               </div>
@@ -4761,6 +4794,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={a.key}
                           type="button"
+                          className="sg-command-visualizer-choice"
                           aria-pressed={a.key === selAcc.key}
                           style={{ ...s.benchChip, ...(a.key === selAcc.key ? s.benchChipActive : {}) }}
                           onClick={() => setBenchAcc(a.key)}
@@ -4804,6 +4838,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                         <button
                           key={c}
                           type="button"
+                          className="sg-command-visualizer-choice"
                           aria-pressed={c === selConc}
                           style={{ ...s.benchChip, ...(c === selConc ? s.benchChipActive : {}) }}
                           onClick={() => setBenchConc(c)}
@@ -4839,7 +4874,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                 <p style={s.modalFooterNote}>
                   Edit <span style={s.modalFooterCode}>CURL_HOST</span> / <span style={s.modalFooterCode}>CURL_PORT</span> in the Env panel.
                 </p>
-                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => setModal("env")}>
+                <button type="button" className="sg-command-action-btn" style={s.iconButton} onClick={() => openModal("env")}>
                   {renderUiIcon("env")}
                   <span>Open Env</span>
                 </button>

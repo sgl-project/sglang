@@ -385,6 +385,7 @@ export const KimiK31MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
+            aria-invalid={length > 0 ? undefined : "true"}
             value={requestLength}
             onChange={(event) => setRequestLength(event.target.value)}
             style={inputStyle}

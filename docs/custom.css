@@ -16,7 +16,7 @@
    Keep scrollbar-width/color at auto in Chromium/Safari for non-Base-UI scrollers;
    apply standard thin scrollbars exclusively for browsers without ::-webkit-scrollbar (Firefox). */
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table),
-:where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table),
 .prose .base-ui-disable-scrollbar:has(table),
 .prose > table:not(.sg-bench-table):not(.not-prose table) {
   scrollbar-width: auto !important;
@@ -26,7 +26,7 @@
 
 @supports not selector(::-webkit-scrollbar) {
   :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table),
-  :where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *,
+  :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table),
   .prose .base-ui-disable-scrollbar:has(table),
   .prose > table:not(.sg-bench-table):not(.not-prose table) {
     scrollbar-width: thin !important;
@@ -34,7 +34,7 @@
   }
 
   :is(html.dark, [data-theme="dark"]) :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table),
-  :is(html.dark, [data-theme="dark"]) :where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *,
+  :is(html.dark, [data-theme="dark"]) :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table),
   :is(html.dark, [data-theme="dark"]) .prose .base-ui-disable-scrollbar:has(table),
   :is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table) {
     scrollbar-color: rgba(255, 255, 255, 0.26) transparent !important;
@@ -42,7 +42,7 @@
 }
 
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar,
-:where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar,
 .prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar {
   display: block !important;
@@ -105,35 +105,35 @@
 }
 
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-track,
-:where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar-track,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-track,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-track,
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-corner,
-:where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar-corner,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-corner,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-corner {
   background: transparent;
 }
 
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb,
-:where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar-thumb,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
   background: rgba(0, 0, 0, 0.24);
   border-radius: 999px;
 }
 
 :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb:hover,
-:where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar-thumb:hover,
+:where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb:hover,
 .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
   background: rgba(0, 0, 0, 0.42);
 }
 
 :is(html.dark, [data-theme="dark"]) :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb,
-:is(html.dark, [data-theme="dark"]) :where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar-thumb,
+:is(html.dark, [data-theme="dark"]) :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb,
 :is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
   background: rgba(255, 255, 255, 0.26);
 }
 
 :is(html.dark, [data-theme="dark"]) :where(pre, code, #request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table)::-webkit-scrollbar-thumb:hover,
-:is(html.dark, [data-theme="dark"]) :where(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose > div:has(> table), .prose div:has(> table), .prose > table) *::-webkit-scrollbar-thumb:hover,
+:is(html.dark, [data-theme="dark"]) :where(:is(#request-example, #response-example, .sg-bench-scroll, .sg-modal-body, .sg-modal-box, .sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-options, .sgc-dir-mobile-select-menu, .sg-community-list, .prose div:where(.prose *):not(.not-prose, .not-prose *):has(> table), .prose div > table, .prose > table) *, .prose div > table)::-webkit-scrollbar-thumb:hover,
 :is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.44);
 }
@@ -212,6 +212,20 @@
     overflow-wrap: anywhere !important;
     white-space: normal !important;
   }
+
+  /* Command flags keep whole words in the first column. */
+  .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(3)) td:first-child:has(code) {
+    min-width: min(9.5rem, 42vw) !important;
+  }
+}
+
+/* Two-column tables fill the content width on large phones and split views, as they do from 768px. */
+@media (min-width: 481px) and (max-width: 767.98px) {
+  .prose table:not(.sg-bench-table):not(.not-prose table):not([data-table-wrapper] table):not(:has(tr > :nth-child(3))) {
+    display: table !important;
+    width: 100% !important;
+    table-layout: fixed !important;
+  }
 }
 
 .prose table:not(.sg-bench-table):not(.not-prose table):has(tr > :nth-child(6)) :is(th, td) {
@@ -239,6 +253,80 @@
   font-weight: 500;
 }
 
+/* Wide tables fade at an edge only while columns are hidden past it. The scrollbar sits at the foot
+   of the table, often thousands of pixels below the fold, so the edge carries the cue. */
+@property --sg-edge-l { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --sg-edge-r { syntax: "<length>"; inherits: false; initial-value: 0px; }
+
+@keyframes sg-table-edges {
+  0% { --sg-edge-l: 0px; --sg-edge-r: 28px; }
+  20% { --sg-edge-l: 28px; }
+  80% { --sg-edge-r: 28px; }
+  100% { --sg-edge-l: 28px; --sg-edge-r: 0px; }
+}
+
+@media screen {
+  @supports (animation-timeline: scroll()) {
+    .prose > table:not(.sg-bench-table):not(.not-prose table):not(:focus-visible) {
+      mask-image: linear-gradient(to right, transparent, #000 var(--sg-edge-l), #000 calc(100% - var(--sg-edge-r)), transparent);
+      animation: sg-table-edges linear both;
+      animation-timeline: scroll(self inline);
+    }
+  }
+
+  /* Markdown tables scroll inside Base UI, which publishes the hidden width on each side. */
+  [data-table-wrapper] > [data-component-part="scroll-area-viewport"][data-has-overflow-x]:not(:focus-visible) {
+    mask-image: linear-gradient(to right, transparent, #000 min(28px, var(--scroll-area-overflow-x-start, 0px)), #000 calc(100% - min(28px, var(--scroll-area-overflow-x-end, 0px))), transparent);
+  }
+}
+
+/* Table scrollbars meet 3:1. Markdown tables show the native bar, like raw tables, and drop the overlay copy. */
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-track {
+  margin-inline: var(--page-padding, 0px);
+}
+
+.prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb,
+.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.44);
+  border-radius: 999px;
+}
+
+.prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.58);
+}
+
+:is(html.dark, [data-theme="dark"]) .prose .base-ui-disable-scrollbar:has(table)::-webkit-scrollbar-thumb,
+:is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.36);
+}
+
+:is(html.dark, [data-theme="dark"]) .prose > table:not(.sg-bench-table):not(.not-prose table)::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.5);
+}
+
+[data-table-wrapper] > [data-component-part="scroll-area-scrollbar"] {
+  display: none;
+}
+
+/* The 8px scrollbar gutter counts toward the space below a Markdown table. */
+.prose [data-table-wrapper] {
+  padding-bottom: calc(1em - 8px);
+}
+
+/* Digits share one width in numeric cells, and a column whose cells are all numeric aligns right with its header. */
+.prose [data-table-wrapper] td[data-numeric] {
+  font-variant-numeric: tabular-nums;
+}
+
+.prose [data-table-wrapper] table:not(:has(tbody td:nth-child(2):not([data-numeric]))) :is(th, td):nth-child(2),
+.prose [data-table-wrapper] table:not(:has(tbody td:nth-child(3):not([data-numeric]))) :is(th, td):nth-child(3),
+.prose [data-table-wrapper] table:not(:has(tbody td:nth-child(4):not([data-numeric]))) :is(th, td):nth-child(4),
+.prose [data-table-wrapper] table:not(:has(tbody td:nth-child(5):not([data-numeric]))) :is(th, td):nth-child(5),
+.prose [data-table-wrapper] table:not(:has(tbody td:nth-child(6):not([data-numeric]))) :is(th, td):nth-child(6),
+.prose [data-table-wrapper] table:not(:has(tbody td:nth-child(7):not([data-numeric]))) :is(th, td):nth-child(7) {
+  text-align: right;
+}
+
 /* Dark mode support for prose tables */
 :is(html.dark, [data-theme="dark"]) .prose table:not(.sg-bench-table):not(.not-prose table) tbody tr {
   border-bottom-color: rgba(255, 255, 255, 0.1) !important;
@@ -253,6 +341,27 @@
 
 :is(html.dark, [data-theme="dark"]) .prose table:not(.sg-bench-table):not(.not-prose table) tbody tr:nth-child(even) td {
   background-color: rgba(255, 255, 255, 0.05) !important;
+}
+
+/* The row under the pointer gets a light tint. */
+.prose table:not(.sg-bench-table):not(.not-prose table) tbody td {
+  transition: background-color 120ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .prose table:not(.sg-bench-table):not(.not-prose table) tbody tr:hover td {
+    background-color: rgba(0, 0, 0, 0.075) !important;
+  }
+
+  :is(html.dark, [data-theme="dark"]) .prose table:not(.sg-bench-table):not(.not-prose table) tbody tr:hover td {
+    background-color: rgba(255, 255, 255, 0.085) !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .prose table:not(.sg-bench-table):not(.not-prose table) tbody td {
+    transition: none;
+  }
 }
 
 /* Muted inline benchmark / table footnotes (WCAG AA/AAA in both themes). */
@@ -277,7 +386,7 @@
   container-name: sg-content-shell;
 }
 
-@container sg-content-shell (max-width: 54rem) {
+@container sg-content-shell (max-width: 60rem) {
   #content-side-layout {
     display: none !important;
   }
@@ -509,7 +618,8 @@ html.dark .sgc-dir-options,
     transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.sgc-pill:active {
+.sgc-pill:active,
+.sgc-dir-btn:active {
   transform: scale(0.985);
 }
 
@@ -520,11 +630,13 @@ html.dark .sgc-dir-options,
   font-weight: 600;
 }
 
-.sgc-pill:hover,
-.sgc-dir-btn:hover {
-  border-color: #a3a3a3;
-  background: #f0f0f0;
-  color: #111111;
+@media (hover: hover) and (pointer: fine) {
+  .sgc-pill:hover,
+  .sgc-dir-btn:hover {
+    border-color: #a3a3a3;
+    background: #f0f0f0;
+    color: #111111;
+  }
 }
 
 .sgc-pill[data-active="true"] {
@@ -533,10 +645,12 @@ html.dark .sgc-dir-options,
   color: #ffffff;
 }
 
-.sgc-pill[data-active="true"]:hover {
-  border-color: #b5452d;
-  background: #b5452d;
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  .sgc-pill[data-active="true"]:hover {
+    border-color: #b5452d;
+    background: #b5452d;
+    color: #ffffff;
+  }
 }
 
 .sgc-pill > svg {
@@ -571,6 +685,7 @@ html.dark .sgc-dir-options,
   gap: 8px;
   min-height: 28px;
   margin: 0 0 12px;
+  scroll-margin-top: 8rem;
 }
 
 .sgc-dir-status {
@@ -769,9 +884,11 @@ html.dark .sgc-dir-options,
   transition: border-color 0.15s ease, background-color 0.15s ease, box-shadow 0.15s ease;
 }
 
-.sgc-model-card:hover {
-  border-color: #D45D44;
-  background: #fafafa;
+@media (hover: hover) and (pointer: fine) {
+  .sgc-model-card:hover {
+    border-color: #D45D44;
+    background: #fafafa;
+  }
 }
 
 .sgc-model-card-link {
@@ -1004,8 +1121,10 @@ html.dark .sgc-dir-options,
   --sgm-label-glass: #cdc6c2;
 }
 
-/* Provider shelf and themed marks on the category overviews. */
+/* Provider shelf and themed marks on the category overviews. The minimum height keeps the
+   search field in place when few results match. */
 .sgc-dir {
+  min-height: calc(100vh - 30rem);
   scroll-margin-top: 8rem;
 }
 
@@ -1117,10 +1236,6 @@ html.dark .sgc-dir-options,
   outline-offset: 2px;
 }
 
-.sgc-provider-more {
-  display: none;
-}
-
 .sgc-provider-head {
   gap: 0.625rem;
 }
@@ -1183,15 +1298,6 @@ html.dark .sgc-dir-options,
 
   .sgc-provider {
     padding-inline: 0.25rem;
-  }
-
-  .sgc-provider-shelf:not([data-expanded="true"]) .sgc-provider-grid > li:nth-child(n + 13) {
-    display: none;
-  }
-
-  .sgc-provider-more {
-    display: inline-flex;
-    margin-top: 0.75rem;
   }
 }
 
@@ -1302,7 +1408,10 @@ html.dark .sgc-dir-options,
 
 .sg-command-visualizer:not(.sgd-command-builder) :where(
   .sg-command-visualizer-choice,
-  .sg-command-visualizer-tab
+  .sg-command-visualizer-tab,
+  .sg-command-action-btn,
+  .sg-recipe-rating-btn,
+  .sg-modal-close-btn
 ):not(:disabled):not([aria-disabled="true"]):active,
 .sg-agentx button[aria-pressed]:not(:disabled):active,
 .sg-specbundle button:not(:disabled):active {
@@ -1336,6 +1445,41 @@ html.dark .sg-command-visualizer .sg-command-visualizer-choice,
 html.dark .sg-command-visualizer .sg-command-visualizer-tab,
 [data-theme="dark"] .sg-command-visualizer .sg-command-visualizer-tab {
   color: #a1a1a1;
+}
+
+/* Snippets learn the theme after the first paint, so the selected tab takes its colours from CSS. */
+:where(.sg-command-visualizer:not(.sg-agentx)) .sg-command-visualizer-tab[aria-selected="true"] {
+  background-color: #ffffff !important;
+  color: #171717 !important;
+}
+
+:where(html.dark, [data-theme="dark"]) :where(.sg-command-visualizer:not(.sg-agentx)) .sg-command-visualizer-tab[aria-selected="true"] {
+  background-color: #333333 !important;
+  color: #f5f5f5 !important;
+}
+
+/* Counts stay out of sight until the first response, and their space is reserved. */
+.sg-command-visualizer .sg-recipe-rating-btn > span {
+  transition: opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sg-command-visualizer .sg-recipe-rating-bar[aria-busy="true"] .sg-recipe-rating-btn:not(:disabled) > span {
+  opacity: 0;
+}
+
+/* Global span weights would otherwise replace the weight declared on the parent. */
+.sg-command-visualizer :is(.sg-dep-cmd-title, .sg-pg-cmd-title, .sg-command-visualizer-tab, .sg-pg-slider-val, .sg-cmd-head-left > div:not([role="tablist"])) > span {
+  font-weight: inherit;
+}
+
+[id^="deployment-configurator"].sg-command-visualizer {
+  scroll-margin-top: 8rem;
+}
+
+@media (min-width: 1024px) {
+  [id^="deployment-configurator"].sg-command-visualizer {
+    scroll-margin-top: 7rem;
+  }
 }
 
 .sg-command-visualizer .sg-command-action-btn {
@@ -1399,7 +1543,7 @@ html.dark .sg-command-visualizer input[type="range"],
   .sg-agentx,
   .sg-mamba-calc,
   .sg-modal-box
-) :is(button, a) :is(span, div):has(> svg) > span:not(:has(*)),
+) :is(button, a) :is(span, div):where(:is(button, a) *):has(> svg) > span:not(:has(*)),
 .sg-command-visualizer .sg-command-select-value,
 .sg-command-visualizer .sg-command-select-option-label,
 .sgd-builder-select-value,
@@ -1665,7 +1809,7 @@ html.dark .sg-command-visualizer .sg-command-action-btn[data-copied="true"],
   top: 0;
   right: 0;
   bottom: calc(6px + var(--sg-hbar-h, 0px));
-  width: 32px;
+  width: 22px;
   background: linear-gradient(to right, transparent, #fafafa);
   content: "";
   pointer-events: none;
@@ -1745,6 +1889,26 @@ html.dark .sg-command-visualizer .sg-command-action-btn[data-copied="true"],
 :is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-table thead th:first-child,
 :is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-table tbody th:first-child {
   background: #181818;
+}
+
+/* Values fade as they pass under the pinned column, so a cut number never reads as a whole one. */
+.sg-command-visualizer .sg-bench-table th:first-child::after {
+  position: absolute;
+  inset: 0 auto 0 100%;
+  width: 24px;
+  background: linear-gradient(to right, #fafafa 20%, rgba(250, 250, 250, 0));
+  content: "";
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-command-visualizer .sg-bench-table th:first-child::after {
+  background: linear-gradient(to right, #181818 20%, rgba(24, 24, 24, 0));
+}
+
+.sg-command-visualizer .sg-bench-scroll-wrap[data-overflow-x-start="true"] .sg-bench-table th:first-child::after {
+  opacity: 1;
 }
 
 .sg-command-visualizer .sg-bench-table tbody th {
@@ -2555,6 +2719,61 @@ html.dark .sg-command-visualizer .sg-modal-head,
 }
 
 /* Container-query collapse for Mintlify desktop squeeze zones (1024-1408px) and large root font-size. */
+@media (min-width: 641px) {
+  /* The badge text changes between two lengths, so its column keeps the longer width. */
+  [data-sg-playground] .sg-cmd-head-left {
+    display: inline-grid !important;
+    grid-template-columns: minmax(94px, max-content) auto;
+    justify-items: start;
+  }
+
+  .sg-command-visualizer .sg-pg-controls {
+    gap: 8px !important;
+  }
+
+  .sg-command-visualizer .sg-pg-row-controls[role="radiogroup"] {
+    column-gap: 6px;
+  }
+
+  .sg-command-visualizer dialog .sg-modal-foot > p {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+}
+
+.sg-command-visualizer .sg-cmd-diff-inner > span {
+  transition: background-color 160ms ease, box-shadow 160ms ease, color 160ms ease;
+}
+
+.sg-command-visualizer .sg-modal-body {
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 640px) {
+  .sg-command-visualizer dialog .sg-modal-foot > p[data-done="true"] {
+    display: none;
+  }
+}
+
+/* Text entry fields need a visible boundary at rest. The fill of a field and its card can match. */
+:is(
+  .sg-command-visualizer .sg-command-input,
+  .sg-mamba-calc input:not([type="checkbox"]),
+  .sg-community-notes :is(input:not([type="checkbox"]), textarea),
+  .sgd-builder-node-fields input
+):not(:focus):not([aria-invalid="true"]) {
+  border-color: #8a8a8a !important;
+}
+
+:is(html.dark, [data-theme="dark"]) :is(
+  .sg-command-visualizer .sg-command-input,
+  .sg-mamba-calc input:not([type="checkbox"]),
+  .sg-community-notes :is(input:not([type="checkbox"]), textarea),
+  .sgd-builder-node-fields input
+):not(:focus):not([aria-invalid="true"]) {
+  border-color: #737373 !important;
+}
+
 @container sg-visualizer (max-width: 605px) {
   .sg-command-visualizer .sg-dep-cmd-card {
     flex-direction: column !important;
@@ -2797,6 +3016,7 @@ html.dark .sg-command-visualizer .sg-modal-head,
 
   .sg-agentx .sg-agentx-card {
     flex-direction: column !important;
+    align-items: stretch !important;
     gap: 6px !important;
   }
 
@@ -2833,13 +3053,26 @@ html.dark .sg-command-visualizer .sg-modal-head,
   }
 }
 
-body:has(.sg-modal-backdrop) #navbar {
-  z-index: 1;
+.sg-command-visualizer .sg-modal-backdrop:popover-open {
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
 }
 
-body:has(.sg-modal-backdrop) #content-area {
-  position: relative;
-  z-index: 60;
+/* Without the top layer, the page content rises above the header to carry the modal. */
+@supports not selector(:popover-open) {
+  body:has(.sg-modal-backdrop) #navbar {
+    z-index: 1;
+  }
+
+  body:has(.sg-modal-backdrop) #content-area {
+    position: relative;
+    z-index: 60;
+  }
 }
 
 @media (max-width: 640px) {
@@ -3546,6 +3779,7 @@ body:has(.sg-modal-backdrop) #content-area {
 
   .sg-agentx .sg-agentx-card {
     flex-direction: column !important;
+    align-items: stretch !important;
     gap: 6px !important;
   }
 
@@ -3642,6 +3876,9 @@ body:has(.sg-modal-backdrop) #content-area {
 
 @media (prefers-reduced-motion: reduce) {
   .sg-command-visualizer:not(.sgd-command-builder) :where(button, label, input[type="checkbox"], .sg-command-visualizer-choice, .sg-command-visualizer-tab),
+  .sg-command-visualizer .sg-recipe-rating-btn > span,
+  .sg-command-visualizer .sg-cmd-diff-inner > span,
+  .sg-command-visualizer .sg-modal-actions > a,
   .sg-command-visualizer .sg-pg-slider-fill,
   .sg-command-visualizer .sg-pg-slider-thumb,
   .sg-command-visualizer .sg-pg-slider-tick,
@@ -3650,14 +3887,462 @@ body:has(.sg-modal-backdrop) #content-area {
   .sgd-builder-hardware,
   .sgd-builder-choice,
   .sg-command-visualizer .sg-bench-scroll-wrap::after,
+  .sg-command-visualizer .sg-bench-table th:first-child::after,
   .sg-command-visualizer .sg-command-select-chevron,
   .sgc-dir-mobile-select-chevron {
     transition: none !important;
   }
   .sg-command-visualizer:not(.sgd-command-builder) :where(button, label, .sg-command-visualizer-choice, .sg-command-visualizer-tab):active,
+  .sg-command-visualizer .sg-modal-actions > :is(button, a):active,
   .sgd-builder-hardware:active,
-  .sgd-builder-choice:active {
+  .sgd-builder-choice:active,
+  .sgd-builder-copy:not(:disabled):active,
+  .sgd-builder-scope-tabs button:active > span {
     transform: none !important;
+  }
+}
+
+/* Enter and exit motion for modals, dialogs, and option menus. An element carries data-closing
+   while its exit plays, then React unmounts it. data-swap marks one modal replacing another,
+   where the dimmed page stays put. */
+@keyframes sg-fade-in {
+  from { opacity: 0; }
+}
+
+@keyframes sg-fade-out {
+  to { opacity: 0; }
+}
+
+@keyframes sg-modal-in {
+  from { transform: translate3d(0, 8px, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+
+@keyframes sg-modal-swap {
+  from { transform: translate3d(0, 4px, 0); }
+  to { transform: translate3d(0, 0, 0); }
+}
+
+@keyframes sg-modal-out {
+  from { transform: translate3d(0, 0, 0); }
+  to { transform: translate3d(0, 4px, 0); }
+}
+
+@keyframes sg-menu-in {
+  from { opacity: 0; transform: translate3d(0, -4px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes sg-menu-in-top {
+  from { opacity: 0; transform: translate3d(0, 4px, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes sg-menu-out {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 0; transform: translate3d(0, -2px, 0); }
+}
+
+@keyframes sg-menu-out-top {
+  from { opacity: 1; transform: translate3d(0, 0, 0); }
+  to { opacity: 0; transform: translate3d(0, 2px, 0); }
+}
+
+.sg-command-visualizer .sg-modal-backdrop,
+.sg-command-visualizer dialog.sg-modal-box::backdrop {
+  animation: sg-fade-in 180ms ease-out;
+}
+
+.sg-command-visualizer .sg-modal-box:not(dialog) {
+  transform: translate3d(0, 0, 0);
+  will-change: transform, opacity;
+  animation: sg-modal-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sg-command-visualizer dialog.sg-modal-box[open] {
+  transform: translate3d(0, 0, 0);
+  will-change: transform, opacity;
+  animation:
+    sg-fade-in 180ms ease-out,
+    sg-modal-in 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sg-command-visualizer .sg-modal-backdrop[data-swap="true"],
+.sg-command-visualizer dialog.sg-modal-box[data-swap="true"]::backdrop {
+  animation: none;
+}
+
+.sg-command-visualizer .sg-modal-backdrop[data-swap="true"] > .sg-modal-box:not([data-closing]),
+.sg-command-visualizer dialog.sg-modal-box[open][data-swap="true"]:not([data-closing]) {
+  animation: sg-modal-swap 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sg-command-visualizer .sg-modal-backdrop:has(> [data-closing]),
+.sg-command-visualizer dialog.sg-modal-box[data-closing]::backdrop {
+  animation: sg-fade-out 150ms ease-in forwards;
+}
+
+.sg-command-visualizer .sg-modal-box[data-closing] {
+  pointer-events: none;
+}
+
+.sg-command-visualizer .sg-modal-box:not(dialog)[data-closing] {
+  animation: sg-modal-out 150ms ease-in forwards;
+}
+
+.sg-command-visualizer dialog.sg-modal-box[open][data-closing] {
+  animation:
+    sg-fade-out 150ms ease-in forwards,
+    sg-modal-out 150ms ease-in forwards;
+}
+
+.sg-command-visualizer .sg-command-select-menu,
+.sgd-builder-select-menu,
+.sgc-dir-mobile-select-menu {
+  transform: translate3d(0, 0, 0);
+  will-change: transform, opacity;
+  animation: sg-menu-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:is(.sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-mobile-select-menu)[data-placement="top"] {
+  animation-name: sg-menu-in-top;
+}
+
+.sg-command-visualizer .sg-command-select-menu[data-closing],
+.sgd-builder-select-menu[data-closing],
+.sgc-dir-mobile-select-menu[data-closing] {
+  pointer-events: none;
+  animation: sg-menu-out 110ms ease-in forwards;
+}
+
+:is(.sg-command-select-menu, .sgd-builder-select-menu, .sgc-dir-mobile-select-menu)[data-placement="top"][data-closing] {
+  animation-name: sg-menu-out-top;
+}
+
+/* The chevron and focus ring change on the click, before the menu exit ends. */
+.sg-command-select-wrap:has(> [data-closing]) .sg-command-select-chevron,
+.sgd-builder-select-wrap:has(> [data-closing]) .sgd-builder-select-chevron,
+.sgc-dir-mobile-select-wrap:has(> [data-closing]) .sgc-dir-mobile-select-chevron {
+  transform: none !important;
+}
+
+/* Stacked button labels (Copy and Copied, Expand and Collapse) crossfade in place. */
+:is(.sg-command-action-btn, .sgd-builder-text-action) > span > span[aria-hidden] {
+  transition: opacity 140ms ease, visibility 140ms;
+}
+
+:is(.sg-command-action-btn, .sgd-builder-text-action) > span > span[aria-hidden="true"] {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sg-command-visualizer .sg-modal-backdrop,
+  .sg-command-visualizer .sg-modal-box,
+  .sg-command-visualizer dialog.sg-modal-box::backdrop,
+  .sg-command-visualizer .sg-command-select-menu,
+  .sgd-builder-select-menu,
+  .sgc-dir-mobile-select-menu {
+    animation: none !important;
+  }
+
+  :is(.sg-command-action-btn, .sgd-builder-text-action) > span > span[aria-hidden] {
+    transition: none;
+  }
+}
+
+/* The first section heading of a modal sits on the body padding, and fields in one row share an input line. */
+.sg-command-visualizer .sg-modal-body > :first-child > :first-child {
+  margin-top: 0 !important;
+}
+
+.sg-command-visualizer .sg-modal-form-grid > div {
+  justify-content: flex-end !important;
+}
+
+.sg-command-visualizer .sg-modal-actions > :is(button, a):last-child {
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sg-command-visualizer .sg-modal-actions > :is(button, a):not(:disabled):not([aria-disabled="true"]):active {
+  transform: scale(0.985);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sg-command-visualizer .sg-modal-actions > :is(button, a):last-child:not(:disabled):not([aria-disabled="true"]):hover {
+    background: #b5452d !important;
+    border-color: #b5452d !important;
+  }
+}
+
+/* Widget controls share one focus ring, one invalid state, and one press response. */
+.sg-mamba-calc input:focus,
+.sg-community-notes :is(input:not([type="checkbox"]), textarea):focus {
+  outline: 2px solid transparent;
+  border-color: #C54E36 !important;
+  box-shadow: 0 0 0 2px rgba(197, 78, 54, 0.22);
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-mamba-calc input:focus,
+:is(html.dark, [data-theme="dark"]) .sg-community-notes :is(input:not([type="checkbox"]), textarea):focus {
+  border-color: #E06D53 !important;
+  box-shadow: 0 0 0 2px rgba(224, 109, 83, 0.28);
+}
+
+.sg-command-visualizer:is(.sg-specbundle, .sg-mamba-calc) input[aria-invalid="true"] {
+  border-color: #b91c1c !important;
+}
+
+.sg-command-visualizer:is(.sg-specbundle, .sg-mamba-calc) input[aria-invalid="true"]:focus {
+  outline: 2px solid transparent;
+  box-shadow: 0 0 0 1px #b91c1c, 0 0 0 4px rgba(185, 28, 28, 0.2);
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-command-visualizer:is(.sg-specbundle, .sg-mamba-calc) input[aria-invalid="true"] {
+  border-color: #f87171 !important;
+}
+
+:is(html.dark, [data-theme="dark"]) .sg-command-visualizer:is(.sg-specbundle, .sg-mamba-calc) input[aria-invalid="true"]:focus {
+  box-shadow: 0 0 0 1px #f87171, 0 0 0 4px rgba(248, 113, 113, 0.26);
+}
+
+.sg-community-notes .sg-community-primary > span {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sg-community-notes .sg-community-primary:not(:disabled):hover {
+    background-color: #b5452d !important;
+    border-color: #b5452d !important;
+  }
+}
+
+/* The list scrollbar sits in the panel padding, so note cards align with the composer. */
+.sg-community-notes .sg-community-list {
+  margin-right: -14px;
+  padding-right: 6px;
+  scrollbar-gutter: stable;
+}
+
+/* On 320px screens the page dots shrink, so the Next arrow stays whole. */
+@media (max-width: 359.98px) {
+  .sg-popular-models button[aria-label^="Show "] {
+    min-width: 20px !important;
+  }
+}
+
+.sg-popular-models button[aria-label$=" model"] {
+  position: relative;
+  transition: background-color 160ms ease, border-color 160ms ease, transform 110ms ease;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .sg-popular-models button[aria-label$=" model"]:hover {
+    background: rgba(255, 255, 255, 0.22) !important;
+    border-color: rgba(255, 255, 255, 0.55) !important;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sg-specbundle label:has(> input[type="radio"]) {
+    transition:
+      background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 110ms cubic-bezier(0.22, 1, 0.36, 1) !important;
+  }
+
+  .sg-specbundle label:has(> input[type="radio"]) small {
+    transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .sg-specbundle label:has(> input[type="radio"]):active,
+  .sg-community-notes :is(.sg-community-btn, .sg-community-primary):not(:disabled):active {
+    transform: scale(0.985);
+  }
+
+  .sg-popular-models button[aria-label$=" model"]:active {
+    transform: scale(0.92);
+  }
+
+  .sg-agentx-panel {
+    animation: sg-fade-in 180ms ease-out;
+  }
+}
+
+/* Touch screens at every width, in both orientations, get 44px targets. Dense chips and toolbar
+   buttons keep a smaller drawn size inside the larger target. */
+@media (pointer: coarse) {
+  .sg-command-visualizer:not(.sgd-command-builder) :is(.sg-hw-choices, .sg-sel-choices, .sg-pg-row-controls) {
+    row-gap: 10px !important;
+  }
+
+  .sg-command-visualizer:not(.sgd-command-builder) :is(.sg-command-visualizer-choice, .sg-command-visualizer-tab, .sg-command-action-btn, .sg-recipe-rating-btn) {
+    position: relative;
+  }
+
+  .sg-command-visualizer:not(.sgd-command-builder) .sg-command-visualizer-choice::after {
+    content: "";
+    position: absolute;
+    inset: -6px -3px;
+  }
+
+  .sg-command-visualizer .sg-cmd-head :is(.sg-command-action-btn, .sg-command-visualizer-tab),
+  .sg-command-visualizer:not(.sgd-command-builder) :is(.sg-hw-choices, .sg-sel-choices, .sg-modal-body) .sg-command-visualizer-choice {
+    min-height: 34px !important;
+  }
+
+  .sg-command-visualizer :is(.sg-bench-repro, .sg-recipe-rating-btn, .sg-cmd-modal-code-head .sg-command-action-btn, .sg-pg-cmd-footer .sg-command-action-btn, .sg-pg-base-actions .sg-command-action-btn) {
+    min-height: 32px !important;
+  }
+
+  .sg-command-visualizer :is(.sg-cmd-head, .sg-cmd-modal-code-head, .sg-pg-cmd-footer, .sg-pg-base-actions, .sg-bench-head) .sg-command-action-btn::after,
+  .sg-command-visualizer .sg-cmd-head .sg-command-visualizer-tab::after,
+  .sg-command-visualizer .sg-recipe-rating-btn::after {
+    content: "";
+    position: absolute;
+    inset: -7px -3px;
+  }
+
+  .sg-command-visualizer :is(.sg-cmd-head .sg-command-visualizer-tab, .sg-recipe-rating-btn)::after {
+    inset-inline: 0;
+  }
+
+  .sg-command-visualizer .sg-pg-field .sg-command-select,
+  .sg-command-visualizer .sg-command-select-option {
+    min-height: 44px !important;
+  }
+
+  .sg-command-visualizer .sg-pg-slider-wrap .sg-pg-slider-input {
+    top: -10px;
+    bottom: auto;
+    height: 44px;
+  }
+
+  /* Neighbouring rows meet edge to edge, so each label is a full target. */
+  .sg-command-visualizer dialog .sg-checkbox-row {
+    padding-block: 14px;
+  }
+
+  .sg-command-visualizer dialog div:has(> .sg-checkbox-row) {
+    gap: 0 !important;
+  }
+
+  .sg-command-visualizer .sg-dep-footer-note > button {
+    padding-block: 16px !important;
+    margin-block: -16px !important;
+  }
+
+  .sg-command-visualizer .sg-modal-head .sg-modal-close-btn {
+    width: 44px !important;
+    height: 44px !important;
+    margin: -8px -10px -8px 0;
+  }
+
+  .sg-command-visualizer .sg-modal-foot .sg-modal-actions > :is(button, a),
+  .sg-command-visualizer .sg-modal-foot > .sg-command-action-btn,
+  .sg-agentx :is(.sg-command-visualizer-choice, .sg-command-visualizer-tab, .sg-command-action-btn),
+  .sg-agentx .sg-agentx-win-actions .sg-command-action-btn,
+  :is(.sg-specbundle, .sg-mamba-calc) .sg-command-action-btn,
+  .sg-community-notes button {
+    min-height: 44px !important;
+  }
+
+  .sg-agentx .sg-command-visualizer-choice,
+  .sg-community-notes button {
+    min-width: 44px;
+  }
+
+  .sg-command-visualizer .sg-modal-body .sg-command-input:not(textarea),
+  .sg-command-visualizer:is(.sg-specbundle, .sg-mamba-calc) input:not([type="checkbox"], [type="radio"]),
+  .sg-community-notes input:not([type="checkbox"]) {
+    height: 44px !important;
+  }
+
+  .sg-specbundle .sg-checkbox-row {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  /* iOS zooms the page when a focused field uses type below 16px. */
+  .sg-command-visualizer .sg-modal-body .sg-command-input,
+  .sg-command-visualizer :is(input:not([type="checkbox"], [type="radio"], [type="range"]), textarea),
+  .sg-community-notes :is(input:not([type="checkbox"]), textarea),
+  .sgc-dir-search {
+    font-size: 16px !important;
+  }
+
+  .sgc-dir .sgc-dir-mobile-select-option {
+    min-height: 44px;
+  }
+
+  .sgc-dir-options [role="option"] {
+    display: flex;
+    align-items: center;
+    min-height: 44px;
+    padding-block: 0;
+  }
+
+  .sgc-model-tag {
+    height: 32px;
+    border-radius: 6px;
+  }
+
+  .sgc-dir-link {
+    position: relative;
+  }
+
+  .sgc-tag-more-btn {
+    overflow: visible;
+  }
+
+  :is(.sgc-dir-link, .sgc-dir-clear-btn, .sgc-tag-more-btn)::after,
+  .sg-popular-models button[aria-label$=" model"]::after {
+    content: "";
+    position: absolute;
+    inset: -13px -8px;
+  }
+
+  .sgc-dir-clear-btn::after {
+    inset: -5px;
+  }
+
+  /* These targets grow away from the tag link, page dot, or slide beside them. */
+  .sgc-tag-more-btn::after {
+    inset: -7px -13px -7px -3px;
+  }
+
+  .sg-popular-models button[aria-label$=" model"]::after {
+    inset: -19px -7px -7px -19px;
+  }
+
+  .sg-popular-models button[aria-label="Next model"]::after {
+    inset: -19px -19px -7px -7px;
+  }
+
+  .sg-community-notes .sg-community-list {
+    margin-right: 0;
+    padding-right: 0;
+    scrollbar-gutter: auto;
+  }
+}
+
+@media (min-width: 641px) and (pointer: coarse) {
+  .sgc-dir-row > .sgc-dir-label {
+    min-height: 44px;
+  }
+
+  .sg-command-visualizer:not(.sgd-command-builder):not(.sg-agentx) :is(.sg-command-visualizer-choice, .sg-dep-row:not(:has(.sg-sel-choices[data-stacked="true"])) > .sg-dep-row-label, .sg-pg-axis-title, [data-fixed="true"]) {
+    min-height: 36px !important;
+  }
+
+  .sg-command-visualizer:not(.sgd-command-builder):not(.sg-agentx) :is(.sg-command-visualizer-choice, [data-fixed="true"]) {
+    align-items: center;
+    align-content: center;
   }
 }
 
@@ -3686,7 +4371,7 @@ body:has(.sg-modal-backdrop) #content-area {
   --sgdb-code-bg: #fafafa;
   --sgdb-ease: cubic-bezier(0.2, 0, 0, 1);
   max-width: 100%;
-  margin: 20px 0 32px;
+  margin: 16px 0 20px;
   overflow: visible;
   border: 1px solid var(--sgdb-line);
   border-radius: 10px;
@@ -3854,7 +4539,7 @@ html.dark .sgd-command-builder,
   border-bottom: 1px solid var(--sgdb-line);
 }
 
-.sgd-builder-section:last-child {
+.sgd-builder-section:last-of-type {
   border-bottom: 0;
   padding-bottom: 10px;
 }
@@ -3877,6 +4562,7 @@ html.dark .sgd-command-builder,
 .sgd-builder-section-heading > span {
   font-size: 12px;
   font-weight: 600;
+  line-height: 1.3;
   color: var(--sgdb-ink);
 }
 
@@ -4207,10 +4893,11 @@ html.dark .sgd-builder-stepper button:disabled,
   line-height: 1.4;
 }
 
-.sgd-builder-topology-toggle {
+.sgd-builder-text-action.sgd-builder-topology-toggle {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 20px;
   margin-top: 2px;
   align-self: flex-start;
 }
@@ -4384,7 +5071,7 @@ html.dark .sgd-builder-select-menu,
   gap: 8px;
   width: 100%;
   min-height: 30px;
-  padding: 5px 8px;
+  padding: 5px 6px;
   border: 0;
   border-radius: 5px;
   background: transparent;
@@ -4405,7 +5092,8 @@ html.dark .sgd-builder-select-menu,
   background: #38383b;
 }
 
-.sgd-builder-select-option[aria-selected="true"] {
+.sgd-builder-select-option[aria-selected="true"],
+:is(html.dark, [data-theme="dark"]) .sgd-builder-select-option[aria-selected="true"] {
   background: var(--sgdb-brand-soft);
   font-weight: 600;
 }
@@ -4420,12 +5108,16 @@ html.dark .sgd-builder-select-menu,
   display: flex;
   align-items: flex-start;
   gap: 8px;
-  margin-top: 4px;
+  margin-top: 0;
   padding: 8px 10px;
   border: 1px solid rgba(217, 119, 6, 0.35);
   border-radius: 6px;
   background: rgba(217, 119, 6, 0.08);
   color: var(--sgdb-ink);
+}
+
+.sgd-builder-scope-panel > .sgd-builder-messages {
+  margin: 2px 0 4px;
 }
 
 .sgd-builder-messages[data-state="error"] {
@@ -4592,7 +5284,24 @@ html.dark .sgd-builder-output-index,
   place-items: center;
   transition: background-color 120ms ease,
     border-color 120ms ease,
-    color 120ms ease;
+    color 120ms ease,
+    transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sgd-builder-copy:not(:disabled):active {
+  transform: scale(0.94);
+}
+
+.sgd-builder-stepper button:not(:disabled):active {
+  background: var(--sgdb-line);
+}
+
+.sgd-builder-scope-tabs button > span {
+  transition: transform 110ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sgd-builder-scope-tabs button:active > span {
+  transform: scale(0.97);
 }
 
 .sgd-builder-copy:disabled {
@@ -4654,6 +5363,7 @@ html.dark .sgd-builder-output-index,
   cursor: pointer;
   font-size: 11px;
   font-weight: 600;
+  transition: color 160ms ease, border-color 160ms ease;
 }
 
 .sgd-builder-output-tabs button[data-selected="true"] {
@@ -4725,6 +5435,10 @@ html.dark .sgd-builder-output-index,
 
 .sgd-builder-code[data-has-vbar="true"]::after {
   right: var(--sg-vbar-w, 8px);
+}
+
+.sgd-builder-code[data-has-hbar="true"]::after {
+  bottom: var(--sg-hbar-h, 8px);
 }
 
 .sgd-builder-code > pre {
@@ -4811,7 +5525,8 @@ html.dark .sgd-builder-docs-tip a,
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .sgd-builder-scope-tabs button:not(:disabled):not([data-active="true"]):hover {
+  .sgd-builder-scope-tabs button:not(:disabled):not([data-active="true"]):hover,
+  .sgd-builder-output-tabs button:not([data-selected="true"]):hover {
     color: var(--sgdb-ink);
   }
   .sgd-builder-hardware:not(:disabled):not([data-selected="true"]):hover,
@@ -4954,31 +5669,82 @@ html.dark .sgd-builder-docs-tip a,
 }
 
 @media (pointer: coarse) {
-  .sgd-builder-stepper {
-    grid-template-columns: 36px 40px 36px;
+  .sgd-builder-hardware-grid,
+  .sgd-builder-choice-grid {
+    row-gap: 8px;
   }
-  .sgd-builder-stepper[data-wide="true"] {
-    grid-template-columns: 36px 76px 36px;
+  .sgd-builder-hardware,
+  .sgd-builder-choice,
+  .sgd-builder-text-action {
+    position: relative;
   }
-  .sgd-builder-stepper button {
-    min-width: 36px;
+  .sgd-builder-hardware,
+  .sgd-builder-choice {
     min-height: 36px;
   }
+  .sgd-builder-hardware::after,
+  .sgd-builder-choice::after,
+  .sgd-builder-text-action::after {
+    content: "";
+    position: absolute;
+    inset: -5px -3px;
+  }
+  .sgd-builder-text-action {
+    min-height: 30px;
+  }
+  .sgd-builder-text-action::after {
+    inset: -9px -6px;
+  }
+  .sgd-builder-text-action.sgd-builder-topology-toggle::after {
+    inset: -12px -6px;
+  }
+  .sgd-builder-scope-tabs button,
+  .sgd-builder-select-trigger,
+  .sgd-builder-select-option {
+    min-height: 44px;
+  }
+  @container command-builder (min-width: 560px) {
+    .sgd-builder-row-section:has(.sgd-builder-stepper-field:not([data-has-unit="false"])) .sgd-builder-section-heading > span {
+      min-height: 56px;
+    }
+    .sgd-builder-row-section:has(.sgd-builder-stepper-field[data-has-unit="false"]) .sgd-builder-section-heading > span {
+      min-height: 46px;
+    }
+  }
+  .sgd-builder-stepper {
+    flex-shrink: 0;
+    grid-template-columns: 44px 44px 44px;
+  }
+  .sgd-builder-stepper[data-wide="true"] {
+    grid-template-columns: 44px 76px 44px;
+  }
+  .sgd-builder-stepper button {
+    min-width: 44px;
+    min-height: 44px;
+  }
   .sgd-builder-stepper input {
-    width: 40px;
-    height: 36px;
+    width: 44px;
+    height: 44px;
     padding: 0;
+    font-size: 16px;
     line-height: normal;
   }
   .sgd-builder-stepper[data-wide="true"] input {
     width: 76px;
   }
-  .sgd-builder-copy {
-    width: 36px;
-    height: 36px;
+  .sgd-builder-node-fields input {
+    height: 44px;
+    min-height: 44px;
+    font-size: 16px;
   }
-  .sgd-builder-select-trigger {
-    min-height: 40px;
+  .sgd-builder-copy {
+    width: 44px;
+    height: 44px;
+  }
+  .sgd-builder-output-tabs button {
+    min-width: 44px;
+    min-height: 43px;
+    justify-content: center;
   }
 }
 
@@ -5041,13 +5807,15 @@ html.dark .sgc-dir-empty-title,
   color: #a1a1a1;
 }
 
-html.dark .sgc-pill:hover,
-[data-theme="dark"] .sgc-pill:hover,
-html.dark .sgc-dir-btn:hover,
-[data-theme="dark"] .sgc-dir-btn:hover {
-  border-color: #575757;
-  background: #2c2c2c;
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  html.dark .sgc-pill:hover,
+  [data-theme="dark"] .sgc-pill:hover,
+  html.dark .sgc-dir-btn:hover,
+  [data-theme="dark"] .sgc-dir-btn:hover {
+    border-color: #575757;
+    background: #2c2c2c;
+    color: #ffffff;
+  }
 }
 
 html.dark .sgc-pill[data-active="true"],
@@ -5057,11 +5825,13 @@ html.dark .sgc-pill[data-active="true"],
   color: #ffffff;
 }
 
-html.dark .sgc-pill[data-active="true"]:hover,
-[data-theme="dark"] .sgc-pill[data-active="true"]:hover {
-  border-color: #b5452d;
-  background: #b5452d;
-  color: #ffffff;
+@media (hover: hover) and (pointer: fine) {
+  html.dark .sgc-pill[data-active="true"]:hover,
+  [data-theme="dark"] .sgc-pill[data-active="true"]:hover {
+    border-color: #b5452d;
+    background: #b5452d;
+    color: #ffffff;
+  }
 }
 
 html.dark .sgc-pill[data-active="true"] .sgc-pill-count,
@@ -5089,6 +5859,11 @@ html.dark .sgc-dir-mobile-select,
   border-color: #3f3f3f;
   background-color: #181818;
   color: #ededed;
+}
+
+html.dark .sgc-dir-mobile-select[aria-expanded="true"],
+[data-theme="dark"] .sgc-dir-mobile-select[aria-expanded="true"] {
+  border-color: #D45D44;
 }
 
 html.dark .sgc-dir-mobile-select-chevron,
@@ -5142,10 +5917,12 @@ html.dark .sgc-model-card,
   border-color: #323232;
 }
 
-html.dark .sgc-model-card:hover,
-[data-theme="dark"] .sgc-model-card:hover {
-  background: #2a2a2a;
-  border-color: #D45D44;
+@media (hover: hover) and (pointer: fine) {
+  html.dark .sgc-model-card:hover,
+  [data-theme="dark"] .sgc-model-card:hover {
+    background: #2a2a2a;
+    border-color: #D45D44;
+  }
 }
 
 html.dark .sgc-model-card:has(.sgc-model-card-link:focus-visible),
@@ -5235,22 +6012,22 @@ html.dark .sgc-model-tag[data-current="true"],
   text-decoration: none;
 }
 
-body:has(#chat-assistant-sheet[aria-hidden="false"]) #content-side-layout {
+div:has(> #chat-assistant-sheet[aria-hidden="false"]) ~ * #content-side-layout {
   display: none;
 }
 
-body:has(#chat-assistant-sheet[aria-hidden="false"]) #content-container {
+div:has(> #chat-assistant-sheet[aria-hidden="false"]) ~ * #content-container {
   column-gap: 0;
   padding-inline: 1.5rem;
 }
 
-body:has(#chat-assistant-sheet[aria-hidden="false"]) #content-area {
+div:has(> #chat-assistant-sheet[aria-hidden="false"]) ~ * #content-area {
   width: 100%;
   max-width: 56rem;
   margin-inline: auto;
 }
 
-body:has(#chat-assistant-sheet[aria-hidden="false"]) #navbar .nav-tabs {
+div:has(> #chat-assistant-sheet[aria-hidden="false"]) ~ * #navbar .nav-tabs {
   overflow-x: auto;
   scrollbar-width: none;
 }
@@ -5563,7 +6340,7 @@ html:has([data-assistant-bar]:not([aria-hidden="true"], :focus-within)) {
 }
 
 @media (min-width: 1024px) and (max-width: 1279.98px) {
-  body:has(#chat-assistant-sheet[aria-hidden="false"]) #sidebar-content {
+  div:has(> #chat-assistant-sheet[aria-hidden="false"]) ~ * #sidebar-content {
     display: none;
   }
 }
@@ -5778,10 +6555,14 @@ html:has(dialog[open]) {
 
 /* Remove press and hover transform jumps under reduced motion. */
 @media (prefers-reduced-motion: reduce) {
-  .sgc-dir-pill:active,
-  .sgc-model-card:hover .sgc-model-card-arrow,
-  .sg-pg-slider-thumb {
+  .sgc-pill:active,
+  .sgc-dir-btn:active,
+  .sgc-model-card:hover .sgc-model-card-arrow {
     transform: none !important;
+  }
+
+  .sg-pg-slider-thumb {
+    transform: translate(-50%, -50%) !important;
   }
 }
 
@@ -6131,6 +6912,22 @@ html.dark :not(pre) > code,
 
 .callout:is([data-callout-type="info"], [data-callout-type="warning"]) > div:first-child {
   margin-top: 0 !important;
+}
+
+.sg-command-visualizer .sg-cmd-pre:has(+ .sg-cmd-warn) {
+  padding-bottom: 8px !important;
+}
+
+.sg-command-visualizer .sg-cmd-warn + .sg-cmd-warn {
+  margin-top: 6px;
+}
+
+:is(.sg-command-visualizer, .sgd-command-builder, .sg-mamba-calc):has(+ .callout) {
+  margin-bottom: 10px !important;
+}
+
+:is(.sg-command-visualizer, .sgd-command-builder, .sg-mamba-calc) + .callout {
+  margin-top: 10px !important;
 }
 
 /* Center CodeGroup tab labels vertically along the header midline. */

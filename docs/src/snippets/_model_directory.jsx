@@ -13,7 +13,6 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
 
   const hasOwn = (obj, key) => Object.prototype.hasOwnProperty.call(obj, key);
   const textPreviewLimit = 24;
-  const phoneProviderLimit = 12; // Matches :nth-child(n + 13) in custom.css.
   // A short section, such as Omni, reads as a plain list: nothing to filter or browse.
   const isShort = Boolean(section) && models.length < 8;
   const tagPage = section && !isShort ? "" : "/cookbook/browse/by-modality";
@@ -28,7 +27,6 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const [query, setQuery] = useState("");
   const [filters, setFilters] = useState([]);
   const [provider, setProvider] = useState(null);
-  const [showAllProviders, setShowAllProviders] = useState(false);
   const [suggestOpen, setSuggestOpen] = useState(false);
   const [cursor, setCursor] = useState(0);
   const [showAllText, setShowAllText] = useState(false);
@@ -55,12 +53,17 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     const trig = mobileSelectTriggerRef.current;
     if (!trig || typeof window === "undefined") return;
     const r = trig.getBoundingClientRect();
-    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    // Menus stop above the floating assistant bar while it is on screen.
+    const bar = document.querySelector('[data-assistant-bar]:not([data-sg-bar-hidden="true"]) .chat-assistant-floating-input > div > div');
+    const barRect = bar ? bar.getBoundingClientRect() : null;
+    const bottomSafe = barRect && barRect.height ? Math.min(window.innerHeight, barRect.top) : window.innerHeight;
+    const spaceBelow = Math.max(0, bottomSafe - r.bottom - 12);
     const spaceAbove = Math.max(0, r.top - getTopSafeInset());
-    const estH = Math.min(280, Math.max(1, optionCount) * 38 + 10);
+    const rowH = window.matchMedia("(pointer: coarse)").matches ? 44 : 36;
+    const estH = Math.min(320, Math.max(1, optionCount) * rowH + 12);
     const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
     setMobileSelectPlaceTop(placeTop);
-    setMobileSelectMenuMaxH(Math.max(88, Math.min(280, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+    setMobileSelectMenuMaxH(Math.max(88, Math.min(320, Math.floor(placeTop ? spaceAbove : spaceBelow))));
   };
   const syncSuggestLayout = () => {
     const inp = searchInputRef.current;
@@ -73,31 +76,45 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     setSuggestPlaceTop(placeTop);
     setSuggestMenuMaxH(Math.max(96, Math.min(288, Math.floor(placeTop ? spaceAbove : spaceBelow))));
   };
+  // Plays the menu's CSS exit, then unmounts it.
+  const closeMobileSelect = () => {
+    const menu = document.getElementById("sgc-dir-mobile-menu");
+    if (!menu || window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setMobileSelectOpen(false);
+      return;
+    }
+    if (menu.dataset.closing) return;
+    menu.dataset.closing = "true";
+    setTimeout(() => setMobileSelectOpen(false), 110);
+  };
   const popoverTimerRef = useRef(null);
   const popoverStateRef = useRef(popoverState);
   popoverStateRef.current = popoverState;
   const lastPointerRef = useRef({ x: null, y: null });
   const lastProviderRef = useRef(null);
+  const focusProviderRef = useRef(false);
 
   useEffect(() => {
     if (!mobileSelectOpen) return;
     const onPointerDown = (e) => {
       if (mobileSelectWrapRef.current && !mobileSelectWrapRef.current.contains(e.target)) {
-        setMobileSelectOpen(false);
+        closeMobileSelect();
       }
     };
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        setMobileSelectOpen(false);
+        closeMobileSelect();
         if (mobileSelectTriggerRef.current && typeof mobileSelectTriggerRef.current.focus === "function") {
           mobileSelectTriggerRef.current.focus();
         }
       }
     };
+    const openWidth = window.innerWidth;
     const onResize = () => {
       const trig = mobileSelectTriggerRef.current;
-      if (!trig || trig.offsetWidth === 0) {
+      // A rotation or fold moves the trigger, so the menu closes with it.
+      if (!trig || trig.offsetWidth === 0 || window.innerWidth !== openWidth) {
         setMobileSelectOpen(false);
         return;
       }
@@ -331,6 +348,16 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     cancelPopoverClose();
     dispatchPopover({ type: "reset" });
   }, [index, query, selected, roleModality, provider, filterSignature, showAllText, mode, section]);
+  // Results fade in when the reader replaces them by filter, provider, or Back. Typing and page load stay instant.
+  const fadeResultsRef = useRef(false);
+  useEffect(() => {
+    if (!fadeResultsRef.current) return;
+    fadeResultsRef.current = false;
+    if (!dirRef.current || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    for (const el of dirRef.current.querySelectorAll(":scope > :not(.sgc-dir-bar)")) {
+      el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: "ease-out" });
+    }
+  }, [provider, selected, roleModality, filterSignature]);
   const hasFilters = Boolean(selected || roleModality || provider || trimmedQuery || filters.length);
   const capabilities = vocab.capabilities || {};
   const tags = [
@@ -364,12 +391,16 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
       setProvider(providers.some((p) => p.name === vendor) ? vendor : null);
       setFilters([...ids].map((id) => tags.find((t) => t.id === id)).filter(Boolean));
     };
+    const onHistory = () => {
+      fadeResultsRef.current = true;
+      sync();
+    };
     sync();
-    window.addEventListener("hashchange", sync);
-    window.addEventListener("popstate", sync);
+    window.addEventListener("hashchange", onHistory);
+    window.addEventListener("popstate", onHistory);
     return () => {
-      window.removeEventListener("hashchange", sync);
-      window.removeEventListener("popstate", sync);
+      window.removeEventListener("hashchange", onHistory);
+      window.removeEventListener("popstate", onHistory);
     };
   }, [isUseCases, index]);
 
@@ -381,6 +412,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     if (nextProvider) url.searchParams.set("provider", nextProvider);
     for (const tag of nextFilters) url.searchParams.append("tag", tag.id);
     if (url.href !== window.location.href) window.history.pushState(window.history.state, "", url);
+    fadeResultsRef.current = true;
     setHash(url.hash);
     setFilters(nextFilters);
     setProvider(nextProvider);
@@ -389,7 +421,15 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   useEffect(() => {
     if (provider) {
       lastProviderRef.current = provider;
-      if (providers.findIndex((p) => p.name === provider) >= phoneProviderLimit) setShowAllProviders(true);
+      if (focusProviderRef.current && dirRef.current) {
+        focusProviderRef.current = false;
+        // On phones the search and filters fill the first screen, so land on the results.
+        const phone = window.matchMedia("(max-width: 639.98px)").matches;
+        const target = (phone && dirRef.current.querySelector(".sgc-dir-status-bar")) || dirRef.current;
+        target.scrollIntoView({ block: "start" });
+        const heading = dirRef.current.querySelector(".sgc-provider-head h2");
+        if (heading) heading.focus({ preventScroll: true });
+      }
       return;
     }
     const name = lastProviderRef.current;
@@ -404,13 +444,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   const openProvider = (event, name) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     event.preventDefault();
+    focusProviderRef.current = true;
     navigate(hash, filters, name);
-    requestAnimationFrame(() => {
-      if (!dirRef.current) return;
-      dirRef.current.scrollIntoView({ block: "start" });
-      const heading = dirRef.current.querySelector(".sgc-provider-head h2");
-      if (heading) heading.focus({ preventScroll: true });
-    });
   };
   const toggleTag = (id) => navigate(selected === id && !roleModality ? "" : id, filters);
   const clearSearch = () => {
@@ -467,6 +502,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
   );
   const matches = available.filter(matchesQuery);
   for (const m of matches) for (const id of m[facetField]) counts[id] += 1;
+  // Counts keep the width of their unfiltered value, so chips hold still while a reader types.
+  const countWidth = (n) => ({ minWidth: `${String(n).length}ch`, textAlign: "right" });
+  const totalFor = (id) => baseModels.filter((m) => m[facetField].includes(id)).length;
   const filtered = matches.filter(inPreset);
 
   const suggestions = [];
@@ -728,6 +766,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                         const hasFocus = typeof document !== "undefined" && e.currentTarget.contains(document.activeElement);
                         dispatchPopover({ type: "leave", key: cardKey, hasFocus });
                         schedulePopoverClose(cardKey);
+                        // Focus from a mouse click would hold the popover open after the pointer leaves.
+                        const focused = document.activeElement;
+                        if (e.currentTarget.contains(focused) && !focused.matches(":focus-visible")) focused.blur();
                       }}
                       onBlur={(e) => {
                         const hasFocus = e.currentTarget.contains(e.relatedTarget);
@@ -806,10 +847,16 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
     );
   };
 
+  // Collapsing removes content above the button, so scroll with it to keep it in place.
+  const holdInPlace = (button) => {
+    const top = button.getBoundingClientRect().top;
+    requestAnimationFrame(() => window.scrollBy({ top: button.getBoundingClientRect().top - top, behavior: "instant" }));
+  };
+
   const renderProviderShelf = () => {
     if (!providers.length || hasFilters) return null;
     return (
-      <section className="sgc-provider-shelf" aria-label="Providers" data-expanded={showAllProviders ? "true" : undefined}>
+      <section className="sgc-provider-shelf" aria-label="Providers">
         <div className="sgc-dir-head">
           <h2 className="sgc-dir-title">Providers</h2>
           <span className="sgc-dir-count">{providers.length}</span>
@@ -825,28 +872,6 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
             </li>
           ))}
         </ul>
-        {providers.length > phoneProviderLimit ? (
-          <button
-            type="button"
-            className="sgc-dir-btn sgc-provider-more"
-            aria-expanded={showAllProviders ? "true" : "false"}
-            onClick={(event) => {
-              const button = event.currentTarget;
-              const top = button.getBoundingClientRect().top;
-              setShowAllProviders(!showAllProviders);
-              // Collapsing removes rows above the button, so scroll with it to keep it in place.
-              if (showAllProviders) {
-                requestAnimationFrame(() => window.scrollBy({ top: button.getBoundingClientRect().top - top, behavior: "instant" }));
-              }
-            }}
-          >
-            <span>{showAllProviders ? "Show fewer providers" : `Show all ${providers.length} providers`}</span>
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"
-              style={{ display: "block", flexShrink: 0, transform: showAllProviders ? "rotate(180deg)" : "none" }}>
-              <path d="M4 6.25 8 10.25l4-4" />
-            </svg>
-          </button>
-        ) : null}
       </section>
     );
   };
@@ -1120,7 +1145,10 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                     type="button"
                     className="sgc-dir-btn"
                     aria-expanded={showAllText ? "true" : "false"}
-                    onClick={() => setShowAllText((v) => !v)}
+                    onClick={(event) => {
+                      if (showAllText) holdInPlace(event.currentTarget);
+                      setShowAllText((v) => !v);
+                    }}
                   >
                     <span>{showAllText ? "Show fewer Text models" : `Show all ${list.length} Text models (${remaining} more)`}</span>
                     <svg
@@ -1264,31 +1292,6 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
           ) : null}
         </div>
 
-        {(filters.length > 0 || provider) && (
-          <div className="sgc-dir-pills" role="group" aria-label={marks ? "Selected filters" : "Selected tags"}>
-            {provider ? (
-              <button type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${provider} filter`}
-                onClick={() => navigate(hash, filters, null)}>
-                <span>{provider}</span>
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M4.25 4.25 11.75 11.75" />
-                  <path d="M11.75 4.25 4.25 11.75" />
-                </svg>
-              </button>
-            ) : null}
-            {filters.map((tag) => (
-              <button key={tag.id} type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${tag.terms[0]} filter`}
-                onClick={() => navigate(hash, filters.filter((f) => f.id !== tag.id))}>
-                <span>{tag.terms[0]}</span>
-                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M4.25 4.25 11.75 11.75" />
-                  <path d="M11.75 4.25 4.25 11.75" />
-                </svg>
-              </button>
-            ))}
-          </div>
-        )}
-
         <div className="sgc-dir-row">
           <span className="sgc-dir-label"><span>{isUseCases ? "Use case" : "Modality"}</span></span>
           {(() => {
@@ -1311,7 +1314,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
             const pickMobileOption = (opt) => {
               if (!opt) return;
               navigate(opt.value, filters);
-              setMobileSelectOpen(false);
+              closeMobileSelect();
               if (mobileSelectTriggerRef.current && typeof mobileSelectTriggerRef.current.focus === "function") {
                 mobileSelectTriggerRef.current.focus();
               }
@@ -1333,7 +1336,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                   aria-activedescendant={mobileSelectOpen ? `sgc-dir-mobile-opt-${mobileSelectIdx}` : undefined}
                   aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
                   onClick={() => {
-                    if (mobileSelectOpen) setMobileSelectOpen(false);
+                    if (mobileSelectOpen) closeMobileSelect();
                     else openMobileMenu();
                   }}
                   onKeyDown={(e) => {
@@ -1435,7 +1438,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
               onClick={() => navigate("", filters)}
             >
               <span>{isUseCases ? "All use cases" : "All"}</span>
-              {!isUseCases ? <span className="sgc-pill-count">{matches.length}</span> : null}
+              {!isUseCases ? <span className="sgc-pill-count" style={countWidth(baseModels.length)}>{matches.length}</span> : null}
             </button>
             {keys.map((tag) => (
               <button
@@ -1447,11 +1450,37 @@ export const ModelDirectory = ({ index, mode = "modalities", section, marks }) =
                 onClick={() => toggleTag(tag)}
               >
                 <span>{labels[tag] || tag}</span>
-                <span className="sgc-pill-count">{counts[tag] || 0}</span>
+                <span className="sgc-pill-count" style={countWidth(totalFor(tag))}>{counts[tag] || 0}</span>
               </button>
             ))}
           </div>
         </div>
+
+        {/* Under the modality row, so choosing a filter never moves the row. */}
+        {(filters.length > 0 || provider) && (
+          <div className="sgc-dir-pills" role="group" aria-label={marks ? "Selected filters" : "Selected tags"}>
+            {provider ? (
+              <button type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${provider} filter`}
+                onClick={() => navigate(hash, filters, null)}>
+                <span>{provider}</span>
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4.25 4.25 11.75 11.75" />
+                  <path d="M11.75 4.25 4.25 11.75" />
+                </svg>
+              </button>
+            ) : null}
+            {filters.map((tag) => (
+              <button key={tag.id} type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${tag.terms[0]} filter`}
+                onClick={() => navigate(hash, filters.filter((f) => f.id !== tag.id))}>
+                <span>{tag.terms[0]}</span>
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4.25 4.25 11.75 11.75" />
+                  <path d="M11.75 4.25 4.25 11.75" />
+                </svg>
+              </button>
+            ))}
+          </div>
+        )}
       </section>
 
       {renderProviderShelf()}
