@@ -405,7 +405,7 @@ class _BaseLTX2Pipeline(LoRAPipeline):
             except (OSError, ValueError):
                 return False
         else:
-            from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+            from sglang.multimodal_gen.runtime.loader.weights.hub import (
                 maybe_download_model_index,
             )
 

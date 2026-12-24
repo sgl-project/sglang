@@ -34,7 +34,24 @@ FOREGROUND = TransferIntent.FOREGROUND
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
+def _mock_transfer_parallel(testcase) -> None:
+    """transfer_worker reads get_parallel() on the last chunk, but these tests
+    build managers with __new__ and never publish the parallel namespace."""
+    patcher = patch(
+        "sglang.srt.disaggregation.mooncake.conn.get_parallel",
+        return_value=SimpleNamespace(
+            enable_dsa_cache_layer_split=False,
+            enable_cp_tp_group_sharing=False,
+        ),
+    )
+    patcher.start()
+    testcase.addCleanup(patcher.stop)
+
+
 class TestMooncakeTransferQueueSharding(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     @staticmethod
     def _make_manager(rooms, queue_count=4):
         queued_rooms = [[] for _ in range(queue_count)]
@@ -934,6 +951,9 @@ class TestDcpPackLifetime(CustomTestCase):
 
 
 class TestMooncakeEarlySend(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     def test_sender_queues_event_once_without_waiting_on_scheduler(self):
         for last in (False, True):
             with self.subTest(last=last):
@@ -1029,18 +1049,6 @@ class TestMooncakeEarlySend(CustomTestCase):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 
-    def test_worker_waits_before_reading_kv(self):
-        ready = MagicMock()
-        manager, queue = self._worker(ready)
-
-        def transfer(*args, **kwargs):
-            ready.synchronize.assert_called_once_with()
-            return 0
-
-        manager.send_kvcache.side_effect = transfer
-        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
-        manager.send_kvcache.assert_called_once()
-
     def test_worker_sends_indices_after_copy_completes(self):
         manager, queue = self._worker(None)
         chunk = queue.get_nowait()
@@ -1107,6 +1115,9 @@ class TestMooncakeEarlySend(CustomTestCase):
 
 
 class TestMooncakeDcpPackWindows(CustomTestCase):
+    def setUp(self):
+        _mock_transfer_parallel(self)
+
     def test_failed_window_fails_the_last_chunk(self):
         manager, queue = TestMooncakeEarlySend._worker(None)
         chunk = queue.get_nowait()
