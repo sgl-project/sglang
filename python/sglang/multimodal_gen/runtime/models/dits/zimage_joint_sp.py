@@ -2,7 +2,7 @@
 
 import torch
 
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import (
     build_shard_plan,
     shard_like,
 )
