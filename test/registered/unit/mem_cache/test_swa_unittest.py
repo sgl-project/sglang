@@ -163,6 +163,38 @@ class TestSWA(unittest.TestCase):
         allocator.free_swa(full_indices[1:2])
         self.assertEqual(allocator.swa_available_size(), 16)
 
+    def test_alloc_decode_partial_oom_does_not_leak_pages(self):
+        page_size = 4
+        for kv_size, kv_size_swa in ((16, 8), (8, 16)):
+            with self.subTest(kv_size=kv_size, kv_size_swa=kv_size_swa):
+                allocator, _ = _build_swa_allocator(
+                    page_size=page_size,
+                    kv_size=kv_size,
+                    kv_size_swa=kv_size_swa,
+                )
+                device = allocator.device
+                prefix_cpu = torch.tensor([0], dtype=torch.int64)
+                seq_cpu = torch.tensor([2 * page_size], dtype=torch.int64)
+                indices = allocator.alloc_extend(
+                    prefix_cpu.to(device),
+                    prefix_cpu,
+                    seq_cpu.to(device),
+                    seq_cpu,
+                    torch.tensor([-1], dtype=torch.int64, device=device),
+                    2 * page_size,
+                )
+                self.assertIsNotNone(indices)
+                full_before = allocator.full_available_size()
+                swa_before = allocator.swa_available_size()
+
+                next_seq_cpu = seq_cpu + 1
+                result = allocator.alloc_decode(
+                    next_seq_cpu.to(device), next_seq_cpu, indices[-1:]
+                )
+                self.assertIsNone(result)
+                self.assertEqual(allocator.full_available_size(), full_before)
+                self.assertEqual(allocator.swa_available_size(), swa_before)
+
     @unittest.skipUnless(torch.cuda.is_available(), "sync detection needs CUDA")
     def test_clearing_the_mapping_does_not_synchronize(self):
         """Clearing the full-to-SWA mapping must not block the stream; writing a
