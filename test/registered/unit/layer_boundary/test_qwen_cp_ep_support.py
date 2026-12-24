@@ -12,12 +12,21 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
-def resolve(ep=2, tp=2, a2a="none", mode="prefill"):
+def resolve(
+    ep=2,
+    tp=2,
+    a2a="none",
+    mode="prefill",
+    arch="Qwen4ExpForConditionalGeneration",
+    cp_strategy="zigzag",
+    aux_hidden_state_capture=None,
+):
     cfg = NS(
         enable_prefill_cp=True,
         tp_size=tp,
-        cp_strategy="zigzag",
+        cp_strategy=cp_strategy,
         speculative_algorithm=None,
+        aux_hidden_state_capture=aux_hidden_state_capture,
         enable_dsa_cache_layer_split=False,
         dcp_size=1,
         enable_mixed_chunk=False,
@@ -28,7 +37,7 @@ def resolve(ep=2, tp=2, a2a="none", mode="prefill"):
         cuda_graph_config=None,
     )
     view = NS(attn_cp_size=tp, ep_size=ep, moe_a2a_backend=a2a)
-    model = NS(hf_config=NS(architectures=["Qwen4ExpForConditionalGeneration"]))
+    model = NS(hf_config=NS(architectures=[arch]))
     linear = NS(linear_num_key_heads=16, linear_num_value_heads=32)
     with (
         patch.object(hook, "resolving_view", return_value=cfg),
@@ -50,6 +59,43 @@ def test_whole_expert_or_tensor_partition(tp, ep):
 def test_mixed_expert_tensor_subgroups_rejected():
     with pytest.raises(ValueError, match="ep-size"):
         resolve(ep=2, tp=4)
+
+
+def test_aux_hidden_state_capture_rejected_on_qwen4_cp():
+    with pytest.raises(
+        ValueError, match="--enable-return-aux-hidden-states with CP-TP group sharing"
+    ):
+        resolve(ep=2, tp=2, aux_hidden_state_capture="dflash")
+
+
+def test_aux_hidden_state_capture_allowed_on_glm5_and_kimi_k31_dflash_cp():
+    resolve(
+        ep=1,
+        tp=2,
+        mode="null",
+        arch="Glm5NextForConditionalGeneration",
+        cp_strategy="interleave",
+        aux_hidden_state_capture="dflash",
+    )
+    resolve(
+        ep=2,
+        tp=2,
+        mode="prefill",
+        arch="KimiK31ForConditionalGeneration",
+        cp_strategy="interleave",
+        aux_hidden_state_capture="dflash",
+    )
+    with pytest.raises(
+        ValueError, match="--enable-return-aux-hidden-states with CP-TP group sharing"
+    ):
+        resolve(
+            ep=1,
+            tp=2,
+            mode="null",
+            arch="Glm5NextForConditionalGeneration",
+            cp_strategy="interleave",
+            aux_hidden_state_capture="eagle3",
+        )
 
 
 class TestWholeExpertCpBoundaries(boundary_fixture.TestTokenOrderAttention):

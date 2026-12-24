@@ -541,6 +541,7 @@ POSITIONAL_FIELD_ORDER = (
     "enable_return_aux_hidden_states",
     "aux_hidden_state_capture",
     "return_aux_hidden_state_layer_ids",
+    "return_aux_hidden_state_source",
     "hicache_storage_key_scheme",
     "hicache_storage_head_partition",
     "hicache_storage_layer_partition",

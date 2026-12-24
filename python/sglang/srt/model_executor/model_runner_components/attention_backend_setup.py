@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import msgspec
 
@@ -49,6 +49,7 @@ def configure_aux_hidden_state_capture(
     dflash_use_aux_hidden_state: bool,
     dflash_target_layer_ids,
     is_dspark: bool,
+    dflash_capture_source: Optional[str] = None,
 ) -> None:
     """Configure auxiliary hidden state capture for speculative decoding.
 
@@ -67,7 +68,21 @@ def configure_aux_hidden_state_capture(
         if is_dspark and hasattr(model, "set_dspark_layers_to_capture"):
             model.set_dspark_layers_to_capture(dflash_target_layer_ids)
         elif hasattr(model, "set_dflash_layers_to_capture"):
-            model.set_dflash_layers_to_capture(dflash_target_layer_ids)
+            if dflash_capture_source is not None:
+                supported_sources = getattr(
+                    model, "supported_dflash_capture_sources", ()
+                )
+                if dflash_capture_source not in supported_sources:
+                    raise ValueError(
+                        f"Model {model.__class__.__name__} does not support "
+                        f"--return-aux-hidden-state-source "
+                        f"({dflash_capture_source!r})."
+                    )
+                model.set_dflash_layers_to_capture(
+                    dflash_target_layer_ids, source=dflash_capture_source
+                )
+            else:
+                model.set_dflash_layers_to_capture(dflash_target_layer_ids)
         else:
             raise ValueError(
                 f"Model {model.__class__.__name__} implements neither "
