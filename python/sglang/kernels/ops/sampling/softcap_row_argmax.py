@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.srt.utils.device import is_hip
 
 
@@ -94,6 +95,7 @@ def _merge_row_argmax_shards_kernel(
     num_rows,
     world,
     WORLD_P2: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
 ):
     # Rank-major [world, rows, 2]; ranks own increasing vocab ranges, so the
     # lowest index among the tied maxima is the lowest rank's.
@@ -101,8 +103,12 @@ def _merge_row_argmax_shards_kernel(
     r = tl.arange(0, WORLD_P2)
     mask = r < world
     base = gathered_ptr + (r.to(tl.int64) * num_rows + row) * 2
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     val = tl.load(base, mask=mask, other=-float("inf"))
     idx = tl.load(base + 1, mask=mask, other=float("inf"))
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
     top = tl.max(val, axis=0)
     best = tl.min(tl.where(val == top, idx, float("inf")), axis=0)
     tl.store(out_ptr + row, best.to(tl.int64))
@@ -118,6 +124,7 @@ def merge_row_argmax_shards(gathered):
         return gathered[..., 1].gather(0, best_rank).squeeze(0).long()
     assert gathered.is_contiguous()
     out = torch.empty(num_rows, dtype=torch.int64, device=gathered.device)
+    pdl_kwargs = {"USE_PDL": True, "launch_pdl": True} if is_arch_support_pdl() else {}
     _merge_row_argmax_shards_kernel[(num_rows,)](
         gathered,
         out,
@@ -125,6 +132,7 @@ def merge_row_argmax_shards(gathered):
         world,
         WORLD_P2=triton.next_power_of_2(world),
         num_warps=1,
+        **pdl_kwargs,
     )
     return out
 
