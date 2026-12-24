@@ -5259,6 +5259,27 @@ class AscendAttnMultiStepDraftBackend:
             )
         self.needs_cpu_seq_lens = any(b.needs_cpu_seq_lens for b in self.attn_backends)
 
+        self.batch_longcat_metadata = False
+        if (
+            envs.SGLANG_NPU_LONGCAT_DECODE.get()
+            and topk == 1
+            and speculative_num_steps > 1
+            and model_runner.is_draft_worker
+            and getattr(model_runner.model_config.hf_config, "model_type", None)
+            == "longcat_flash"
+        ):
+            base = self.attn_backends[0]
+            self.batch_longcat_metadata = (
+                not get_parallel().dcp_enabled
+                and not base.is_hybrid_swa
+                and not base.use_sliding_window_kv_pool
+                and not base.use_flash_mla
+                and not base.use_paged_mtp
+                and not base.use_quant_flash_attn
+                and base.use_dsa
+                and not base.enable_sparsity_driven_kv_offload
+            )
+
     def common_template(self, forward_batch: ForwardBatch, call_fn: int):
         assert forward_batch.spec_info is not None
 
@@ -5278,12 +5299,68 @@ class AscendAttnMultiStepDraftBackend:
             forward_mode=ForwardMode.DECODE,
         )
 
+        if self.batch_longcat_metadata:
+            self._prepare_draft_graph_metadata(inner_fb, in_capture)
+            return
+
         def call_fn(i, _forward_batch):
             self.attn_backends[i].init_forward_metadata_out_graph(
                 inner_fb, in_capture=in_capture
             )
 
         self.common_template(forward_batch, call_fn)
+
+    def _prepare_draft_graph_metadata(self, batch, in_capture):
+        bs = batch.batch_size
+        steps = self.speculative_num_steps - 1
+        active = self.attn_backends[:steps]
+        if in_capture:
+            for i, backend in enumerate(active):
+                meta = backend._init_cuda_graph_metadata(
+                    bs, batch.forward_mode, batch.seq_lens, batch.out_cache_loc
+                )
+                # Every recorded step needs its own visible length and stable address.
+                meta.seq_lens = self.draft_kv_lengths[i, :bs]
+                meta.block_tables = self.draft_page_tables[i, :bs]
+        host_bound = getattr(batch, "max_seq_len_host", None)
+        if self.needs_cpu_seq_lens and batch.seq_lens_cpu is not None:
+            host_bound = int(batch.seq_lens_cpu[:bs].max())
+        self._fill_draft_page_tables(
+            batch.req_pool_indices[:bs], batch.seq_lens[:bs], host_bound
+        )
+        for backend in active:
+            backend.forward_metadata = backend.graph_metadata[bs]
+            backend.graph_mode = True
+
+    def _fill_draft_page_tables(self, rows, base_lengths, host_bound):
+        base = self.attn_backends[0]
+        steps = self.speculative_num_steps - 1
+        width = self.draft_page_tables.shape[2]
+        # No allocations occur between the draft steps. Each step addresses the
+        # same request rows, but its host table bound can cross a page boundary.
+        count = (
+            width
+            if host_bound is None
+            else min(width, (host_bound + steps + base.page_size - 1) // base.page_size)
+        )
+        pages = (
+            base.req_to_token[rows, : count * base.page_size : base.page_size]
+            // base.page_size
+        )
+        output = self.draft_page_tables[:, : rows.numel()]
+        if host_bound is None:
+            output.copy_(pages.unsqueeze(0).expand_as(output))
+        else:
+            visible = self.draft_page_columns[:count][None, :] * base.page_size < (
+                self.draft_step_offsets + host_bound
+            )
+            output[:, :, :count].copy_(
+                torch.where(visible[:, None, :], pages[None, :, :], 0)
+            )
+            output[:, :, count:].zero_()
+        self.draft_kv_lengths[:, : rows.numel()].copy_(
+            base_lengths[None, :] + self.draft_step_offsets
+        )
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
         def call_fn(i, _forward_batch):
@@ -5301,3 +5378,27 @@ class AscendAttnMultiStepDraftBackend:
     def init_cuda_graph_state(self, max_bs, max_num_tokens):
         for i in range(self.speculative_num_steps):
             self.attn_backends[i].init_cuda_graph_state(max_bs, max_num_tokens)
+        if self.batch_longcat_metadata:
+            base = self.attn_backends[0]
+            sample = base.graph_metadata["block_tables"]
+            steps = self.speculative_num_steps - 1
+            width = sample.shape[1]
+            if (
+                width
+                > (base.req_to_token.shape[1] + base.page_size - 1) // base.page_size
+            ):
+                raise ValueError(
+                    "Captured draft page table exceeds request row capacity"
+                )
+            self.draft_page_tables = sample.new_empty((steps, max_bs, width))
+            self.draft_kv_lengths = torch.empty(
+                (steps, max_bs), dtype=torch.int64, device=sample.device
+            )
+            self.draft_step_offsets = torch.arange(
+                1, steps + 1, dtype=torch.int64, device=sample.device
+            )[:, None]
+            self.draft_page_columns = torch.arange(
+                width, dtype=torch.int32, device=sample.device
+            )
+            for i, backend in enumerate(self.attn_backends[:steps]):
+                backend.graph_metadata["block_tables"] = self.draft_page_tables[i]

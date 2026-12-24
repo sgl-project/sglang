@@ -943,6 +943,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.topk == 1
             and topk_index.shape[0] <= self._topk1_parents_prealloc.shape[0]
         )
+        direct_chain = (
+            _is_npu
+            and topk1_chain_fits
+            and self.hot_token_id is None
+            and not needs_draft_probs
+            and envs.SGLANG_NPU_LONGCAT_DECODE.get()
+            and getattr(self.draft_runner.model_config.hf_config, "model_type", None)
+            == "longcat_flash"
+        )
         # Materialize the chain directly only when the Triton kernel can write
         # every subsequent column. Other topk=1 paths retain the token list and
         # assemble it with one final cat instead of launching a copy per step.
@@ -989,7 +998,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             keep_carry_seed=self.seed_dsa_topk_from_draft_extend,
         ):
             for i in range(self.speculative_num_steps):
-                if draft_tokens_topk1 is not None:
+                if direct_chain:
+                    input_ids = topk_index.flatten()
+                    token_list.append(topk_index)
+                elif draft_tokens_topk1 is not None:
                     input_ids = topk_index.flatten()
                 else:
                     input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
@@ -1061,7 +1073,8 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                         topk_index = torch.argmax(
                             logits_output.next_token_logits, dim=-1, keepdim=True
                         )
-                        topk_p = torch.ones_like(topk_index, dtype=torch.float32)
+                        if not direct_chain:
+                            topk_p = torch.ones_like(topk_index, dtype=torch.float32)
                         forward_batch.positions.add_(1)
                 else:
                     probs = renorm_draft_probs(

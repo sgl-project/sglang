@@ -122,7 +122,7 @@ def _backend(
 
 
 class TestForwardNpuDecode(CustomTestCase):
-    def _run(self, indexer, batch, backend, pool, dcp_group=None):
+    def _run(self, indexer, batch, backend, pool, dcp_group=None, indexer_k=None):
         index_k = torch.zeros(_BS, 1, _TOPK, dtype=torch.int32)
         lightning = MagicMock(return_value=(index_k,))
         parallel = SimpleNamespace(
@@ -142,8 +142,29 @@ class TestForwardNpuDecode(CustomTestCase):
                 positions=torch.arange(_BS, dtype=torch.int64),
                 forward_batch=batch,
                 layer_id=0,
+                indexer_k=indexer_k,
             )
         return result, lightning
+
+    def test_joined_projection_skips_wk_and_keeps_k_norm(self):
+        indexer = _Indexer()
+        indexer.wk = MagicMock(side_effect=AssertionError("WK already projected"))
+        indexer.k_norm = lambda x: x + 1
+        indexer.rotary_emb = MagicMock(
+            is_neox_style=False,
+            cos_sin_cache=torch.zeros(_BS, _ROPE_DIM),
+            side_effect=lambda positions, q, k: (q, k),
+        )
+        pool = _Pool(torch.zeros(4, 1, _HEAD_DIM, dtype=torch.bfloat16))
+        pool.start_layer = 0
+        backend = _backend(seq_lens=torch.tensor([3, 3], dtype=torch.int32))
+        joined = torch.randn(_BS, _HEAD_DIM + 4, dtype=torch.bfloat16)
+        indexer_k = joined[:, :_HEAD_DIM]
+        self._run(indexer, _forward_batch(), backend, pool, indexer_k=indexer_k)
+        indexer.wk.assert_not_called()
+        indexer.rotary_emb.assert_called_once()
+        written = pool.set_calls[0][2].reshape_as(indexer_k)
+        self.assertTrue(torch.equal(written, indexer_k + 1))
 
     def test_decode_writes_index_k_and_runs_indexer(self):
         indexer = _Indexer()

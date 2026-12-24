@@ -445,7 +445,7 @@ def forward_dsa_prepare_npu(
 ):
     dynamic_scale = None
     # Resolved here so the core can read the cached plan back.
-    get_dsa_token_shard_plan(forward_batch)
+    shard_plan = get_dsa_token_shard_plan(forward_batch)
     # Prime the first packed prefix before QKV and indexer work is issued.
     if _dsa_dcp_extend_gathers_kv(forward_batch):
         metadata = forward_batch.attn_dcp_metadata
@@ -456,6 +456,42 @@ def forward_dsa_prepare_npu(
         and not forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
     )
     partial, replicate = _dcp_q_mode(m, forward_batch)
+    longcat = getattr(m, "longcat_mla", None)
+    if (
+        longcat is not None
+        and not mla_preprocess_used
+        and not partial
+        and not replicate
+        and not input_on_attn_tp_slices
+        and forward_batch.attn_dcp_metadata is None
+        and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        and not dsa_use_prefill_cp(forward_batch)
+        and shard_plan is None
+    ):
+        prepared = longcat.prepare(
+            m,
+            hidden_states,
+            positions,
+            forward_batch,
+            prev_topk_indices,
+            get_token_to_kv_pool(),
+        )
+        if prepared is not None:
+            q_pe, k_pe, q_nope_out, k_nope, topk_indices = prepared
+            return (
+                q_pe,
+                k_pe,
+                q_nope_out,
+                k_nope,
+                maybe_capture_indexer_topk(m.layer_id, topk_indices),
+                forward_batch,
+                zero_allocator,
+                positions,
+                True,  # KV already written. The attention core must not store it again.
+            )
     if mla_preprocess_used:
         (
             q_pe,
