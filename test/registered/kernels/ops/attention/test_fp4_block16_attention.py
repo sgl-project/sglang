@@ -20,6 +20,7 @@ import sys
 import pytest
 import torch
 
+from sglang.kernels.jit.utils import is_arch_support_pdl
 from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
 from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.kernels.ops.attention.fp4_block16_attention import (
@@ -458,6 +459,114 @@ def test_decode_attention_fp4_block16_cuda_graph_replay():
         1.0,
     )
     torch.testing.assert_close(o, o_ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.skipif(not is_arch_support_pdl(), reason="PDL requires SM90+ CUDA GPU")
+@pytest.mark.parametrize(
+    "q_heads,kv_heads,head_dim",
+    [(8, 8, 128), (16, 8, 128), (40, 8, 128)],
+)
+def test_decode_attention_fp4_block16_pdl_matches_reference(
+    q_heads, kv_heads, head_dim
+):
+    """Exercise Stage 1 -> Stage 2 PDL path right after fresh FP4 KV writes on SM90+."""
+    torch.manual_seed(3)
+    seq_lens = [1, 33, 129, 513]
+    batch = len(seq_lens)
+    total_kv = sum(seq_lens)
+    pool_size = 8192
+    max_kv_splits = 8
+    sm_scale = head_dim**-0.5
+
+    kv_indptr = torch.tensor([0, 1, 34, 163, 676], dtype=torch.int32, device="cuda")
+    active_slots = torch.randperm(pool_size, device="cuda", dtype=torch.int32)[
+        :total_kv
+    ]
+    num_kv_splits = torch.full((batch,), 4, dtype=torch.int32, device="cuda")
+    q = torch.randn((batch, q_heads, head_dim), dtype=torch.bfloat16, device="cuda")
+
+    k_fp4 = torch.zeros(
+        (pool_size, kv_heads, head_dim // 2), dtype=torch.uint8, device="cuda"
+    )
+    v_fp4 = torch.zeros(
+        (pool_size, kv_heads, head_dim // 2), dtype=torch.uint8, device="cuda"
+    )
+    k_scale = torch.zeros(
+        (pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8, device="cuda"
+    )
+    v_scale = torch.zeros(
+        (pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8, device="cuda"
+    )
+    attn_logits = torch.empty(
+        (batch, q_heads, max_kv_splits, head_dim), dtype=torch.float32, device="cuda"
+    )
+    attn_lse = torch.empty(
+        (batch, q_heads, max_kv_splits), dtype=torch.float32, device="cuda"
+    )
+    o_got = torch.empty_like(q)
+    o_ref = torch.empty_like(q)
+
+    for step in range(4):
+        sign = 1.0 if step % 2 == 0 else -1.0
+        src_k = (
+            torch.randn(
+                (total_kv, kv_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+            )
+            + sign * 0.5
+        )
+        src_v = (
+            torch.randn(
+                (total_kv, kv_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+            )
+            + sign * 0.5
+        )
+        qk, sk = FP4MXBlock16KVQuantizeUtil.batched_quantize(src_k)
+        qv, sv = FP4MXBlock16KVQuantizeUtil.batched_quantize(src_v)
+        # Immediately follow KV scatter with PDL decode on the same stream.
+        k_fp4[active_slots] = qk
+        v_fp4[active_slots] = qv
+        k_scale[active_slots] = sk
+        v_scale[active_slots] = sv
+        decode_attention_fp4_block16_fwd(
+            q,
+            k_fp4,
+            k_scale,
+            v_fp4,
+            v_scale,
+            o_got,
+            kv_indptr,
+            active_slots,
+            attn_logits,
+            attn_lse,
+            num_kv_splits,
+            max_kv_splits,
+            sm_scale,
+            use_pdl=True,
+        )
+
+        ref_k = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+            k_fp4, k_scale, dtype=torch.bfloat16
+        )
+        ref_v = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+            v_fp4, v_scale, dtype=torch.bfloat16
+        )
+        decode_attention_fwd(
+            q,
+            ref_k,
+            ref_v,
+            o_ref,
+            kv_indptr,
+            active_slots,
+            torch.empty_like(attn_logits),
+            torch.empty_like(attn_lse),
+            num_kv_splits,
+            max_kv_splits,
+            sm_scale,
+            1.0,
+            1.0,
+            use_pdl=True,
+        )
+        torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":

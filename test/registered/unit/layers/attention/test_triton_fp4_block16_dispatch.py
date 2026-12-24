@@ -434,5 +434,96 @@ def test_non_fp4_pool_caches_disabled_flag_and_pool_swap_refreshes():
     assert backend._fp4_block16_kv_enabled is False
 
 
+@pytest.mark.parametrize(
+    "q_heads,kv_heads,use_pdl,expect_grouped,expect_stage2_pdl",
+    [
+        (16, 8, True, True, True),
+        (16, 8, False, True, False),
+        (8, 8, True, False, False),
+        (8, 8, False, False, False),
+    ],
+)
+def test_decode_attention_fp4_block16_pdl_launch_contract(
+    q_heads, kv_heads, use_pdl, expect_grouped, expect_stage2_pdl
+):
+    """Stage 1 must never launch with launch_pdl=True (it reads upstream Q/KV without
+    gdc_wait); only grouped Stage 1 triggers Stage 2 via USE_PDL/gdc_launch_dependents."""
+    import sglang.kernels.ops.attention.fp4_block16_attention as fp4_attn
+
+    batch, head_dim, pool_size, max_kv_splits = 2, 64, 64, 4
+    q = torch.zeros((batch, q_heads, head_dim), dtype=torch.bfloat16)
+    k_fp4 = torch.zeros((pool_size, kv_heads, head_dim // 2), dtype=torch.uint8)
+    v_fp4 = torch.zeros((pool_size, kv_heads, head_dim // 2), dtype=torch.uint8)
+    k_scale = torch.zeros((pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8)
+    v_scale = torch.zeros((pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8)
+    o = torch.zeros_like(q)
+    kv_indptr = torch.tensor([0, 4, 8], dtype=torch.int32)
+    kv_indices = torch.arange(8, dtype=torch.int32)
+    attn_logits = torch.zeros((batch, q_heads, max_kv_splits, head_dim))
+    attn_lse = torch.zeros((batch, q_heads, max_kv_splits))
+    num_kv_splits = torch.tensor([2, 2], dtype=torch.int32)
+
+    grouped_calls: list[dict] = []
+    mha_calls: list[dict] = []
+    stage2_calls: list[dict] = []
+
+    class _RecordingKernel:
+        def __init__(self, sink: list[dict]):
+            self._sink = sink
+
+        def __getitem__(self, _grid):
+            def _launch(*_args, **kwargs):
+                self._sink.append(kwargs)
+
+            return _launch
+
+    with (
+        patch.object(
+            fp4_attn,
+            "_fwd_grouped_kernel_fp4_block16_stage1",
+            _RecordingKernel(grouped_calls),
+        ),
+        patch.object(
+            fp4_attn,
+            "_fwd_kernel_fp4_block16_stage1",
+            _RecordingKernel(mha_calls),
+        ),
+        patch.object(
+            fp4_attn,
+            "_decode_softmax_reducev_fwd",
+            side_effect=lambda *_args, **kwargs: stage2_calls.append(kwargs),
+        ),
+    ):
+        fp4_attn.decode_attention_fp4_block16_fwd(
+            q,
+            k_fp4,
+            k_scale,
+            v_fp4,
+            v_scale,
+            o,
+            kv_indptr,
+            kv_indices,
+            attn_logits,
+            attn_lse,
+            num_kv_splits,
+            max_kv_splits,
+            head_dim**-0.5,
+            use_pdl=use_pdl,
+        )
+
+    assert len(stage2_calls) == 1
+    assert stage2_calls[0]["use_pdl"] is expect_stage2_pdl
+    if expect_grouped:
+        assert len(grouped_calls) == 1
+        assert len(mha_calls) == 0
+        assert "launch_pdl" not in grouped_calls[0]
+        assert grouped_calls[0]["USE_PDL"] is use_pdl
+    else:
+        assert len(mha_calls) == 1
+        assert len(grouped_calls) == 0
+        assert "launch_pdl" not in mha_calls[0]
+        assert "USE_PDL" not in mha_calls[0]
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

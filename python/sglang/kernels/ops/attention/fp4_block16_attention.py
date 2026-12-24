@@ -696,6 +696,9 @@ def decode_attention_fp4_block16_fwd(
     if kv_group_num > 1:
         head_tiles = _grouped_head_tiles(head_num, kv_group_num)
         grid = (batch, head_tiles, max_kv_splits)
+        # Stage 1 is the PDL primary kernel (matching decode_attention._decode_grouped_att_m_fwd):
+        # do not pass launch_pdl=True here, because Stage 1 reads upstream Q/KV without gdc_wait()
+        # and only signals Stage 2 via gdc_launch_dependents().
         _fwd_grouped_kernel_fp4_block16_stage1[grid](
             q,
             k_fp4,
@@ -740,7 +743,6 @@ def decode_attention_fp4_block16_fwd(
             aux0_len=aux0_len,
             num_warps=4,
             num_stages=2,
-            **({"launch_pdl": True} if use_pdl else {}),
         )
     else:
         grid = (batch, head_num, max_kv_splits)
@@ -789,6 +791,7 @@ def decode_attention_fp4_block16_fwd(
 
     # `_decode_softmax_reducev_fwd` uses `v_buffer` solely for `Lv = v_buffer.shape[-1]`,
     # so passing `o` supplies the full unpacked value head dimension.
+    # Only the grouped Stage-1 kernel emits `gdc_launch_dependents()`, matching `decode_attention.py`.
     _decode_softmax_reducev_fwd(
         attn_logits,
         attn_lse,
@@ -800,7 +803,7 @@ def decode_attention_fp4_block16_fwd(
         num_kv_splits,
         max_kv_splits,
         sinks,
-        use_pdl=use_pdl,
+        use_pdl=use_pdl and kv_group_num > 1,
         stop_at_request_splits=stop_at_request_splits,
         lse_out=lse_out,
         gate_sink=gate_sink,
