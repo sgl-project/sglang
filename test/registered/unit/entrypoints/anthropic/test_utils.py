@@ -255,7 +255,7 @@ class TestRequestGoldens(unittest.TestCase):
             merged["messages"][0], {"role": "system", "content": "s1\ns2"}
         )
         self.assertEqual(
-            merged["messages"][1], {"role": "user", "content": "q\n\ninline"}
+            merged["messages"][1], {"role": "user", "content": "q\n\n<system>inline</system>"}
         )
         self.assertEqual([m["role"] for m in merged["messages"]], ["system", "user"])
 
