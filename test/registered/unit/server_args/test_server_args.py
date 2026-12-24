@@ -391,6 +391,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                 json.dumps({"quantization": quant})
             )
 
+    @patch("sglang.srt.arg_groups.speculative_hook.current_platform", CudaSRTPlatform())
     def test_minimal_local_recipe_resolves_through_the_full_pipeline(self):
         """Omitted flags must reach later validators for both ModelOpt formats."""
         for platform in ("blackwell", "hopper"):
