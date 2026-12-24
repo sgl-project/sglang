@@ -101,18 +101,24 @@ def test_verify_uses_causal_positions(seq_lens, seq_lens_cpu):
 
 
 @pytest.mark.parametrize(
-    "cpu, hint", [(128, 132), (132, 132), (128, None), (132, None)]
+    "spec_input_type,cpu,hint",
+    [
+        (SpecInputType.EAGLE_VERIFY, 128, 132),
+        (SpecInputType.EAGLE_VERIFY, 128, 128),
+        (SpecInputType.EAGLE_VERIFY, 128, None),
+        (SpecInputType.DFLASH_VERIFY, 132, 132),
+        (SpecInputType.DFLASH_VERIFY, 132, 128),
+        (SpecInputType.DFLASH_VERIFY, 132, None),
+    ],
 )
-def test_verify_crosses_page_in_both_kernels(cpu, hint):
+def test_verify_crosses_page_in_both_kernels(spec_input_type, cpu, hint):
     backend = _backend(row_width=384, page_size=128, ndt=4)
     batch = _batch(seq_lens=(128,), seq_lens_cpu=(cpu,), reqs=(0,))
     batch.positions = torch.arange(128, 132)
     batch.max_seq_len_host = hint
     batch.extend_seq_lens_cpu = [4]
     batch.spec_info = SimpleNamespace(
-        spec_input_type=SpecInputType.DFLASH_VERIFY
-        if cpu == 132
-        else SpecInputType.EAGLE_VERIFY,
+        spec_input_type=spec_input_type,
         draft_token_num=4,
     )
     backend.init_forward_metadata(batch)
@@ -137,6 +143,21 @@ def test_verify_crosses_page_in_both_kernels(cpu, hint):
     for kernel in (indexer, attention):
         assert kernel.call_args.kwargs["max_num_blocks"] == 2
         assert kernel.call_args.kwargs["seq_lens"].tolist() == [129, 130, 131, 132]
+
+
+@pytest.mark.parametrize("hint, expected", [(260, 260), (400, 384)])
+def test_verify_preserves_larger_host_bound_within_capacity(hint, expected):
+    backend = _backend(row_width=384, page_size=128, ndt=4)
+    batch = _batch(seq_lens=(128,), seq_lens_cpu=(128,), reqs=(0,))
+    batch.max_seq_len_host = hint
+    batch.spec_info = SimpleNamespace(
+        spec_input_type=SpecInputType.EAGLE_VERIFY,
+        draft_token_num=4,
+    )
+
+    backend.init_forward_metadata_out_graph(batch)
+
+    assert backend._max_seqlen_k == expected
 
 
 @pytest.mark.parametrize("row_width", [16, 17, 19])

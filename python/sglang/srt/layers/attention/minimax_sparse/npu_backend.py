@@ -227,16 +227,17 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
             # allocation rounding. Direct lookup only accepts complete pages.
             self._max_seqlen_k = capacity
         elif forward_batch.forward_mode.is_target_verify():
-            # EAGLE's CPU prefix can exclude the verify window. The host
-            # bound and DFlash/DSpark CPU lengths already include it.
-            bound = forward_batch.max_seq_len_host
+            # Use the largest available host-side bound. EAGLE's CPU lengths
+            # exclude the verify window; DFlash/DSpark lengths include it.
+            bound = forward_batch.max_seq_len_host or 0
             cpu = forward_batch.seq_lens_cpu
-            if not bound and cpu is not None and cpu.numel():
-                bound = int(cpu.max())
+            if cpu is not None and cpu.numel():
+                cpu_bound = int(cpu.max())
                 spec = forward_batch.spec_info
                 if spec is None or spec.spec_input_type != SpecInputType.DFLASH_VERIFY:
                     window = getattr(spec, "draft_token_num", None)
-                    bound += window or self.speculative_num_draft_tokens or capacity
+                    cpu_bound += window or self.speculative_num_draft_tokens or capacity
+                bound = max(bound, cpu_bound)
             self._max_seqlen_k = min(bound or capacity, capacity)
         else:
             self._max_seqlen_k = int(forward_batch.seq_lens_cpu.max().item())
