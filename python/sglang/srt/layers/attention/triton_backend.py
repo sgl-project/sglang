@@ -38,6 +38,10 @@ from sglang.srt.layers.dcp import (
     create_triton_kv_indices_for_dcp_triton,
     get_dcp_lens,
 )
+from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
+    FP4E4M3Block16KVCacheMethod,
+    FP4MXBlock16KVCacheMethod,
+)
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -213,6 +217,17 @@ class TritonAttnBackend(AttentionBackend):
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
+    page_size: int = 1
+    use_mla: bool = False
+    _fp4_block16_kv_enabled: bool = False
+    _fp4_block16_kv_pool: Optional[object] = None
+    _fp4_block16_view_specs: Mapping[int, Tuple[bool, torch.dtype, bool, int]] = (
+        MappingProxyType({})
+    )
+    decode_attention_fp4_block16_fwd: Optional[Callable[..., None]] = None
+    gather_dequant_fp4_block16_kv: Optional[
+        Callable[..., Tuple[torch.Tensor, torch.Tensor]]
+    ] = None
 
     def __init__(
         self,
@@ -238,12 +253,22 @@ class TritonAttnBackend(AttentionBackend):
             extend_attention_fwd,
             extend_attention_fwd_unified,
         )
+        from sglang.kernels.ops.attention.fp4_block16_attention import (
+            decode_attention_fp4_block16_fwd,
+            gather_dequant_fp4_block16_kv,
+        )
         from sglang.kernels.ops.attention.verify_mla import verify_shared_kv_fwd
         from sglang.kernels.ops.attention.verify_splitkv import verify_splitkv_fwd
 
         super().__init__()
 
         self.decode_attention_fwd = torch.compiler.disable(decode_attention_fwd)
+        self.decode_attention_fp4_block16_fwd = torch.compiler.disable(
+            decode_attention_fp4_block16_fwd
+        )
+        self.gather_dequant_fp4_block16_kv = torch.compiler.disable(
+            gather_dequant_fp4_block16_kv
+        )
         # Work-Centric (Lean) Attention activation. None => auto-gate from host-side
         # seqlen metadata in forward_decode; True/False => explicit override.
         self.enable_lean_attention = get_exec().kernel.enable_lean_attention
@@ -502,6 +527,8 @@ class TritonAttnBackend(AttentionBackend):
 
         if self._builds_rails_per_window(model_runner, kv_indptr_buf):
             self.max_window_sub_pools = sys.maxsize
+
+        self._refresh_fp4_block16_kv_cache()
 
     def _window_lengths(self, model_runner: ModelRunner) -> Dict[str, int]:
         """Every window rail, by the sub-pool its layers read, with its window; a
@@ -1997,12 +2024,8 @@ class TritonAttnBackend(AttentionBackend):
                 and forward_batch.forward_mode.is_extend()
                 and cache_loc.numel() < raw_fp4[0].shape[0]
             ):
-                from sglang.kernels.ops.attention.fp4_block16_attention import (
-                    gather_dequant_fp4_block16_kv,
-                )
-
                 k_fp4, v_fp4, k_scale, v_scale, is_ue8m0, out_dtype = raw_fp4
-                k, v = gather_dequant_fp4_block16_kv(
+                k, v = self.gather_dequant_fp4_block16_kv(
                     k_fp4,
                     k_scale,
                     v_fp4,
@@ -2358,38 +2381,91 @@ class TritonAttnBackend(AttentionBackend):
         )
         return (o, lse) if return_lse else o
 
-    def _get_fp4_block16_raw_kv(self, layer_id: int):
-        """Return raw packed FP4 block-16 KV buffers when plain reads would
-        otherwise dequantize the entire KV pool."""
-        kv_layer = self.kv_layers.read(layer_id)
-        view = kv_layer.view
+    @staticmethod
+    def _extract_fp4_block16_view_spec(
+        view: object,
+    ) -> Optional[Tuple[bool, torch.dtype, bool, int]]:
+        if not getattr(view, "is_quantized_kv_cache", False):
+            return None
         quant_method = getattr(view, "quant_method", None)
-        if not (
-            getattr(view, "is_quantized_kv_cache", False)
-            and quant_method is not None
-            and quant_method.needs_plain_kv_dequant_read()
-            and hasattr(view, "get_raw_kv_buffer")
+        if (
+            quant_method is None
+            or not quant_method.needs_plain_kv_dequant_read()
+            or not hasattr(view, "get_raw_kv_buffer")
         ):
             return None
-        from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
-            FP4E4M3Block16KVCacheMethod,
-            FP4MXBlock16KVCacheMethod,
-        )
-
         if isinstance(quant_method, FP4MXBlock16KVCacheMethod):
             is_ue8m0 = True
         elif isinstance(quant_method, FP4E4M3Block16KVCacheMethod):
             is_ue8m0 = False
         else:
             return None
-        if getattr(view, "layer_transfer_counter", None) is not None:
-            view.layer_transfer_counter.wait_until(
-                kv_layer.view_layer_id - getattr(view, "start_layer", 0)
+        out_dtype = quant_method.plain_attention_kv_dtype() or torch.bfloat16
+        has_transfer_counter = hasattr(view, "layer_transfer_counter")
+        start_layer = getattr(view, "start_layer", 0)
+        return is_ue8m0, out_dtype, has_transfer_counter, start_layer
+
+    def _refresh_fp4_block16_kv_cache(self) -> None:
+        pool = self.token_to_kv_pool
+        self._fp4_block16_kv_pool = pool
+        if pool is None or self.use_mla:
+            self._fp4_block16_kv_enabled = False
+            self._fp4_block16_view_specs = MappingProxyType({})
+            return
+        router = getattr(pool, "layer_router", None)
+        views = getattr(router, "_views", None)
+        candidate_views = (
+            tuple(views.values()) if isinstance(views, Mapping) else (pool,)
+        )
+        specs: Dict[int, Tuple[bool, torch.dtype, bool, int]] = {}
+        for view in candidate_views:
+            spec = self._extract_fp4_block16_view_spec(view)
+            if spec is not None:
+                specs[id(view)] = spec
+        self._fp4_block16_view_specs = specs
+        self._fp4_block16_kv_enabled = bool(specs)
+        if self._fp4_block16_kv_enabled and (
+            self.decode_attention_fp4_block16_fwd is None
+            or self.gather_dequant_fp4_block16_kv is None
+        ):
+            from sglang.kernels.ops.attention.fp4_block16_attention import (
+                decode_attention_fp4_block16_fwd,
+                gather_dequant_fp4_block16_kv,
             )
+
+            if self.decode_attention_fp4_block16_fwd is None:
+                self.decode_attention_fp4_block16_fwd = torch.compiler.disable(
+                    decode_attention_fp4_block16_fwd
+                )
+            if self.gather_dequant_fp4_block16_kv is None:
+                self.gather_dequant_fp4_block16_kv = torch.compiler.disable(
+                    gather_dequant_fp4_block16_kv
+                )
+
+    def _get_fp4_block16_raw_kv(self, layer_id: int):
+        """Return raw packed FP4 block-16 KV buffers when plain reads would
+        otherwise dequantize the entire KV pool.
+
+        Gated strictly to ``page_size == 1`` because the fused decode and
+        row-selective gather kernels index flat 3D token slots directly.
+        """
+        if self.token_to_kv_pool is not self._fp4_block16_kv_pool:
+            self._refresh_fp4_block16_kv_cache()
+        if not self._fp4_block16_kv_enabled or self.page_size != 1:
+            return None
+        kv_layer = self.kv_layers.read(layer_id)
+        view = kv_layer.view
+        spec = self._fp4_block16_view_specs.get(id(view))
+        if spec is None:
+            return None
+        is_ue8m0, out_dtype, has_transfer_counter, start_layer = spec
+        if has_transfer_counter:
+            counter = view.layer_transfer_counter
+            if counter is not None:
+                counter.wait_until(kv_layer.view_layer_id - start_layer)
         k_fp4, v_fp4, k_scale, v_scale = view.get_raw_kv_buffer(kv_layer.view_layer_id)
         if k_fp4.ndim != 3 or v_fp4.ndim != 3 or not k_fp4.is_cuda:
             return None
-        out_dtype = quant_method.plain_attention_kv_dtype() or torch.bfloat16
         return k_fp4, v_fp4, k_scale, v_scale, is_ue8m0, out_dtype
 
     def _read_extend_kv_for_indices(
@@ -2404,12 +2480,8 @@ class TritonAttnBackend(AttentionBackend):
             and forward_mode.is_extend()
             and kv_indices.numel() < raw_fp4[0].shape[0]
         ):
-            from sglang.kernels.ops.attention.fp4_block16_attention import (
-                gather_dequant_fp4_block16_kv,
-            )
-
             k_fp4, v_fp4, k_scale, v_scale, is_ue8m0, out_dtype = raw_fp4
-            compact_k, compact_v = gather_dequant_fp4_block16_kv(
+            compact_k, compact_v = self.gather_dequant_fp4_block16_kv(
                 k_fp4,
                 k_scale,
                 v_fp4,
@@ -3004,12 +3076,8 @@ class TritonAttnBackend(AttentionBackend):
             self.forward_metadata.attn_lse.fill_(-float("inf"))
             raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
             if raw_fp4 is not None and not self.use_mla:
-                from sglang.kernels.ops.attention.fp4_block16_attention import (
-                    decode_attention_fp4_block16_fwd,
-                )
-
                 k_fp4, v_fp4, k_scale_buf, v_scale_buf, is_ue8m0, _ = raw_fp4
-                decode_attention_fp4_block16_fwd(
+                self.decode_attention_fp4_block16_fwd(
                     q_for_decode,
                     k_fp4,
                     k_scale_buf,
@@ -3087,12 +3155,8 @@ class TritonAttnBackend(AttentionBackend):
             attn_lse = attn_lse[:, :, :max_kv_splits]
         raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
         if raw_fp4 is not None and not self.use_mla:
-            from sglang.kernels.ops.attention.fp4_block16_attention import (
-                decode_attention_fp4_block16_fwd,
-            )
-
             k_fp4, v_fp4, k_scale_buf, v_scale_buf, is_ue8m0, _ = raw_fp4
-            decode_attention_fp4_block16_fwd(
+            self.decode_attention_fp4_block16_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                 k_fp4,
                 k_scale_buf,
