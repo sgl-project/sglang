@@ -38,10 +38,12 @@
   "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy3": {"order":["tencent/Hy3","tencent/Hy3-FP8"],"4x h200":"tencent/Hy3-FP8","2x b300":"tencent/Hy3-FP8","2x gb300":"tencent/Hy3-FP8","2x gb200":"tencent/Hy3-FP8"},
   "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy4-flash": {"order":["tencent/Hy4-flash-FP8","tencent/Hy4-flash"],"8x h200":"tencent/Hy4-flash"},
   "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy4-Preview": {"order":["tencent/Hy4-preview-FP8","tencent/Hy4-preview"],"8x b300":"tencent/Hy4-preview"},
+  "https://docs.sglang.io/cookbook/autoregressive/Tencent/Hy4.1-flash": {"order":["RadixArk/Hy4.1-flash-NVFP4","tencent/Hy4.1-flash","tencent/Hy4.1-flash-INT4"],"8x h200":"tencent/Hy4.1-flash"},
   "https://docs.sglang.io/cookbook/autoregressive/ThinkingMachines/Inkling-2-Small": {"order":["thinkingmachines/Inkling-2-Small","thinkingmachines/Inkling-2-Small-MXFP8"],"8x b200":"thinkingmachines/Inkling-2-Small-MXFP8"},
   "https://docs.sglang.io/cookbook/autoregressive/ThinkingMachines/Inkling-Small": {"order":["thinkingmachines/Inkling-Small-NVFP4","thinkingmachines/Inkling-Small"],"8x mi350x":"thinkingmachines/Inkling-Small","8x mi355x":"thinkingmachines/Inkling-Small"},
   "https://docs.sglang.io/cookbook/autoregressive/ThinkingMachines/Inkling": {"order":["thinkingmachines/Inkling-NVFP4","thinkingmachines/Inkling"],"8x mi350x":"thinkingmachines/Inkling","8x mi355x":"thinkingmachines/Inkling"},
   "https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2": {"order":["zai-org/GLM-5.2-FP8","zai-org/GLM-5.2","nvidia/GLM-5.2-NVFP4","amd/GLM-5.2-MXFP4"],"4x mi355x":"amd/GLM-5.2-MXFP4"},
-  "https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash": {"order":["zai-org/GLM-5.3-Flash","OneNexus/GLM-5.3-Flash-MXFP4","RadixArk/GLM-5.3-Flash-NVFP4","nvidia/GLM-5.3-Flash-NVFP4"]},
-  "https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3": {"order":["zai-org/GLM-5.3","zai-org/GLM-5.3-BF16","RadixArk/GLM-5.3-NVFP4"]}
+  "https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3-Flash": {"order":["zai-org/GLM-5.3-Flash","amd/GLM-5.3-Flash-Quark-MXFP4","RadixArk/GLM-5.3-Flash-NVFP4","nvidia/GLM-5.3-Flash-NVFP4"]},
+  "https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.3": {"order":["zai-org/GLM-5.3","zai-org/GLM-5.3-BF16","RadixArk/GLM-5.3-NVFP4"]},
+  "https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.4": {"order":["zai-org/GLM-5.4","RadixArk/GLM-5.4-NVFP4","zai-org/GLM-5.4-FP8"],"4x gb200":"RadixArk/GLM-5.4-NVFP4","8x h200":"zai-org/GLM-5.4-FP8"}
 }
