@@ -1277,7 +1277,12 @@ class AnthropicServing:
                     },
                 )
             if oc.effort is not None:
-                chat_request.reasoning_effort = oc.effort
+                effort = oc.effort
+                spec = getattr(self.openai_serving_chat, "chat_encoding_spec", None)
+                if effort == "xhigh" and spec in ("dsv4", "dsv41"):
+                    # Preserve the existing Anthropic tier for the DeepSeek recipe.
+                    effort = "max"
+                chat_request.reasoning_effort = effort
             if oc.task_budget is not None:
                 # Custom params are silently ignored by backends that
                 # don't recognise them; logging it makes the propagation
