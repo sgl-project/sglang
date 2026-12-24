@@ -620,10 +620,10 @@ class TestResolveDeferredReleases(CustomTestCase):
                     ):
                         mgr.note_abort_ack(room, 0, generation - 1)
                         q.resolve_deferred_releases()
-                        q.scheduler.request_retirer.release.assert_not_called()
+                        q.request_retirer.release.assert_not_called()
                         mgr.note_abort_ack(room, 0, generation)
                         q.resolve_deferred_releases()
-                    q.scheduler.request_retirer.release.assert_called_once()
+                    q.request_retirer.release.assert_called_once()
                     self.assertEqual(
                         dreq.req.decode_retirement_drained, remote_released
                     )
@@ -738,7 +738,7 @@ class TestResolveDeferredReleases(CustomTestCase):
                     mgr.note_abort_ack(room, 0, generation)
                 self.assertFalse(q._failed_receive_quiescent(req))
                 q.resolve_deferred_releases()
-                q.scheduler.request_retirer.release.assert_not_called()
+                q.request_retirer.release.assert_not_called()
                 self.assertEqual(q.req_to_metadata_buffer_idx_allocator.freed, [])
 
     def test_drain_ack_for_new_room_generation_does_not_confirm_old_request(self):

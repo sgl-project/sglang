@@ -1,14 +1,14 @@
 //! Process-local opt-in cancellation retirement waits for api.v1 Abort.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use tokio::sync::watch;
 use tokio::time::Instant;
 
-use super::generate::{CaptureError, CapturedGeneration};
+use super::generate::CaptureError;
 use super::handle::{CoreHandle, translate_runtime_error};
 use crate::api_server::core::CoreError;
 use crate::message::config::DisaggregationMode;
@@ -19,69 +19,95 @@ use crate::message::io_struct::{
 };
 use crate::message::request::RequestKind;
 use crate::message::response::ResponseItem;
+use crate::tokenizer_manager::wiring::RequestAdmission;
 
 const CAPACITY: usize = 256;
 const RETENTION: Duration = Duration::from_secs(300);
-pub(super) const ENV_ENABLE: &str = "SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS";
+const INITIAL_RETRY_DELAY_MS: u64 = 50;
+const MAX_RETRY_DELAY_MS: u64 = 1_000;
+const DISABLED: &str =
+    "cancellation retirement receipts require SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1";
 
-/// Narrow outcome for an opt-in retirement wait.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct AbortWaitResult {
-    pub(crate) success: bool,
-    pub(crate) retirement_confirmed: bool,
-}
-
-type SharedOutcome = Arc<watch::Sender<Option<Result<AbortWaitResult, CoreError>>>>;
+type RetirementResult = Result<bool, CoreError>;
+type SharedOutcome = watch::Sender<Option<RetirementResult>>;
 
 struct Operation {
     public_rid: String,
     /// Original admission time; waiting clients must not extend this deadline.
     created: Instant,
     outcome: SharedOutcome,
+    admission: Option<RequestAdmission>,
 }
 
 /// Bounded capture/replay registry owned by [`super::handle::CoreInner`].
 pub(super) struct RetirementRegistry {
-    ops: Mutex<HashMap<String, Operation>>,
-    /// Snapshotted once at core construction (`environ::env_bool`); tests may
-    /// flip only their own core via [`CoreHandle::set_cancel_retirement_receipts_enabled`].
-    enabled: AtomicBool,
+    ops: Mutex<Operations>,
+    /// Published after the embedded scheduler finishes configuring its owners.
+    /// Until then, wait-mode requests fail closed.
+    scope_error: RwLock<Option<&'static str>>,
 }
 
-impl RetirementRegistry {
-    pub(super) fn new(enabled: bool) -> Self {
-        Self {
-            ops: Mutex::new(HashMap::new()),
-            enabled: AtomicBool::new(enabled),
+#[derive(Default)]
+struct Operations {
+    entries: HashMap<Arc<str>, Operation>,
+    // Insertion order is deadline order. Replays never refresh a deadline.
+    expirations: VecDeque<(Instant, Arc<str>)>,
+}
+
+impl Operations {
+    fn insert(&mut self, key: &str, op: Operation) {
+        let key: Arc<str> = key.into();
+        self.expirations
+            .push_back((op.created + RETENTION, Arc::clone(&key)));
+        self.entries.insert(key, op);
+    }
+
+    fn expire(&mut self, now: Instant) {
+        while let Some((deadline, key)) = self.expirations.front() {
+            if *deadline > now {
+                break;
+            }
+            let expired = self.entries.remove(key);
+            self.expirations.pop_front();
+            if let Some(op) = expired {
+                publish_outcome(&op.outcome, op.admission.as_ref(), || {
+                    Some(Err(retirement_expired()))
+                });
+            }
         }
     }
+}
 
-    fn enabled(&self) -> bool {
-        self.enabled.load(Ordering::Acquire)
-    }
-
-    fn expire_locked(ops: &mut HashMap<String, Operation>, now: Instant) {
-        ops.retain(|_, op| {
-            if now.saturating_duration_since(op.created) < RETENTION {
-                return true;
-            }
-            // A waiter may still hold this channel when a retry prunes the
-            // registry before the background timer is polled.
-            op.outcome.send_if_modified(|value| {
-                if value.is_some() {
-                    return false;
-                }
-                *value = Some(Err(retirement_expired()));
-                true
-            });
-            false
-        });
-    }
+/// Publish once across the background operation and expiry pruning. Drop this
+/// operation's claim on the stream convention before waking failed waiters.
+fn publish_outcome(
+    outcome: &SharedOutcome,
+    admission: Option<&RequestAdmission>,
+    result: impl FnOnce() -> Option<RetirementResult>,
+) {
+    outcome.send_if_modified(|value| {
+        if value.is_some() {
+            return false;
+        }
+        let Some(result) = result() else { return false };
+        if result.is_err()
+            && let Some(admission) = admission
+        {
+            admission.release_retirement_request();
+        }
+        *value = Some(result);
+        true
+    });
 }
 
 impl Default for RetirementRegistry {
     fn default() -> Self {
-        Self::new(false)
+        Self {
+            ops: Mutex::new(Operations::default()),
+            scope_error: RwLock::new(Some(
+                "cancellation retirement capability has not been published by the scheduler",
+            )),
+        }
     }
 }
 
@@ -93,7 +119,7 @@ impl CoreHandle {
         public_rid: &str,
         cancellation_id: &str,
         wait_ms: u32,
-    ) -> Result<AbortWaitResult, CoreError> {
+    ) -> RetirementResult {
         if public_rid.is_empty() {
             return Err(CoreError::InvalidArgument(
                 "wait_for_retirement_ms requires an exact nonempty rid".into(),
@@ -111,19 +137,14 @@ impl CoreHandle {
             ));
         }
         if let Some(reason) = self.retirement_scope_error() {
-            return Err(CoreError::Unimplemented(reason));
-        }
-        if !self.inner.retirements.enabled() {
-            return Err(CoreError::Unimplemented(
-                "cancellation retirement receipts require SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1"
-                    .into(),
-            ));
+            return Err(CoreError::Unimplemented(reason.into()));
         }
 
         let rx = {
             let mut ops = self.inner.retirements.ops.lock().unwrap();
-            RetirementRegistry::expire_locked(&mut ops, Instant::now());
-            if let Some(existing) = ops.get(cancellation_id) {
+            let created = Instant::now();
+            ops.expire(created);
+            if let Some(existing) = ops.entries.get(cancellation_id) {
                 if existing.public_rid != public_rid {
                     return Err(CoreError::FailedPrecondition(
                         "cancellation_id is already bound to another request".into(),
@@ -131,44 +152,56 @@ impl CoreHandle {
                 }
                 existing.outcome.subscribe()
             } else {
-                match self.inner.generations.capture_one(public_rid) {
-                    Ok(captured) => {
-                        if ops.len() >= CAPACITY {
-                            return Err(CoreError::Overloaded(
-                                "cancellation receipt capacity reached; retry later".into(),
-                            ));
-                        }
-                        let (tx, rx) = watch::channel(None);
-                        let outcome = Arc::new(tx);
-                        let created = Instant::now();
-                        // Server-minted id, distinct from the client key and from Python
-                        // HTTP receipt operations sharing the scheduler registry.
-                        let scheduler_cancellation_id = format!("rust-{}", Rid::new().as_str());
-                        let request_instance_id = captured.rid.as_str().to_owned();
+                if ops.entries.len() >= CAPACITY {
+                    return Err(CoreError::Overloaded(
+                        "frontend cancellation receipt table is full; retry with a new cancellation_id".into(),
+                    ));
+                }
+                match self.inner.generations.capture_for_retirement(public_rid) {
+                    Ok((captured, admission)) => {
+                        let (outcome, rx) = watch::channel(None);
                         ops.insert(
-                            cancellation_id.to_owned(),
+                            cancellation_id,
                             Operation {
                                 public_rid: public_rid.to_owned(),
                                 created,
                                 outcome: outcome.clone(),
+                                admission: Some(admission.clone()),
                             },
                         );
                         drop(ops);
-                        self.spawn_retirement(
-                            captured,
-                            scheduler_cancellation_id,
-                            request_instance_id,
-                            created,
-                            outcome,
-                        );
+                        self.notify_named_abort(public_rid);
+                        // Decode needs proof from the scheduler and the KV transfer queue.
+                        // Only unified serving can confirm a pending request locally.
+                        // Publish it before answering even a zero-duration poll.
+                        publish_outcome(&outcome, Some(&admission), || {
+                            if Instant::now() >= created + RETENTION {
+                                return Some(Err(retirement_expired()));
+                            }
+                            if self.inner.is_disaggregation {
+                                return None;
+                            }
+                            self.inner
+                                .generations
+                                .notify_retired(&captured, Some(&admission), &self.inner.abort_tx)
+                                .then_some(Ok(true))
+                        });
+                        if outcome.borrow().is_none() {
+                            // Keep the scheduler's key distinct from both the
+                            // client key and Python HTTP receipt operations.
+                            let scheduler_cancellation_id =
+                                format!("rust-{}", uuid::Uuid::new_v4().simple());
+                            self.spawn_retirement(
+                                captured,
+                                scheduler_cancellation_id,
+                                admission,
+                                created,
+                                outcome,
+                            );
+                        }
                         rx
                     }
                     Err(capture_err) => {
-                        if ops.len() >= CAPACITY {
-                            return Err(CoreError::Overloaded(
-                                "cancellation receipt capacity reached; retry later".into(),
-                            ));
-                        }
                         let err = match capture_err {
                             CaptureError::NotFound => CoreError::FailedPrecondition(
                                 "cancellation target is unknown or already finished".into(),
@@ -178,19 +211,20 @@ impl CoreHandle {
                                     .into(),
                             ),
                         };
-                        let (tx, rx) = watch::channel(None);
-                        let outcome = Arc::new(tx);
+                        // Bind the key to the final error before any retry
+                        // can observe the operation, even if the hook blocks.
+                        let (tx, rx) = watch::channel(Some(Err(err)));
                         ops.insert(
-                            cancellation_id.to_owned(),
+                            cancellation_id,
                             Operation {
                                 public_rid: public_rid.to_owned(),
-                                created: Instant::now(),
-                                outcome: outcome.clone(),
+                                created,
+                                outcome: tx,
+                                admission: None,
                             },
                         );
-                        // Retain the failed capture so the same key never selects
-                        // later work under a reused public RID within the window.
-                        outcome.send_replace(Some(Err(err)));
+                        drop(ops);
+                        self.notify_named_abort(public_rid);
                         rx
                     }
                 }
@@ -200,13 +234,16 @@ impl CoreHandle {
         self.wait_retirement(rx, wait_ms).await
     }
 
-    /// Test-only: enable/disable receipts for this core without mutating process env.
+    pub(crate) fn set_cancel_retirement_scope(&self, verdict: &str) {
+        *self.inner.retirements.scope_error.write().unwrap() = (!verdict.is_empty()).then(|| {
+            scheduler_retirement_reason(verdict)
+                .unwrap_or("the scheduler reported an unsupported cancellation retirement scope")
+        });
+    }
+
     #[cfg(test)]
     pub(crate) fn set_cancel_retirement_receipts_enabled(&self, enabled: bool) {
-        self.inner
-            .retirements
-            .enabled
-            .store(enabled, Ordering::Release);
+        self.set_cancel_retirement_scope(if enabled { "" } else { "feature_disabled" });
     }
 
     /// Test-only: whether the shared outcome has been published (no subscribe).
@@ -217,12 +254,10 @@ impl CoreHandle {
 
     /// Test-only: published outcome without expiring or subscribing.
     #[cfg(test)]
-    pub(crate) fn retirement_outcome(
-        &self,
-        cancellation_id: &str,
-    ) -> Option<Result<AbortWaitResult, CoreError>> {
+    pub(crate) fn retirement_outcome(&self, cancellation_id: &str) -> Option<RetirementResult> {
         let ops = self.inner.retirements.ops.lock().unwrap();
-        ops.get(cancellation_id)
+        ops.entries
+            .get(cancellation_id)
             .and_then(|op| op.outcome.borrow().clone())
     }
 
@@ -230,146 +265,148 @@ impl CoreHandle {
     #[cfg(test)]
     pub(crate) fn retirement_receiver_count(&self, cancellation_id: &str) -> usize {
         let ops = self.inner.retirements.ops.lock().unwrap();
-        ops.get(cancellation_id)
+        ops.entries
+            .get(cancellation_id)
             .map(|op| op.outcome.receiver_count())
             .unwrap_or(0)
     }
 
-    fn retirement_scope_error(&self) -> Option<String> {
+    fn retirement_scope_error(&self) -> Option<&'static str> {
+        if let Some(reason) = *self.inner.retirements.scope_error.read().unwrap() {
+            return Some(reason);
+        }
         if self.inner.multimodal {
-            return Some(
-                "cancellation retirement receipts do not support multimodal models".into(),
-            );
+            return Some("cancellation retirement receipts do not support multimodal models");
         }
         if self.inner.is_disaggregation
             && self.inner.metadata.disaggregation_mode != DisaggregationMode::Decode
         {
-            return Some(
-                "disaggregated cancellation retirement is restricted to Decode transfers".into(),
-            );
+            return Some("disaggregated cancellation retirement is restricted to Decode transfers");
         }
         if self.inner.metadata.deployment_info.dp_size > 1 {
-            return Some(
-                "cancellation retirement receipts do not support distributed DP serving".into(),
-            );
+            return Some("cancellation retirement receipts do not support distributed DP serving");
         }
         if !self.inner.peer_endpoints.is_empty() {
-            return Some(
-                "cancellation retirement receipts do not support multi-rank peer fan-out".into(),
-            );
+            return Some("cancellation retirement receipts do not support multi-rank peer fan-out");
         }
         None
     }
 
     fn spawn_retirement(
         &self,
-        captured: CapturedGeneration,
+        captured: Rid,
         scheduler_cancellation_id: String,
-        request_instance_id: String,
+        admission: RequestAdmission,
         created: Instant,
         outcome: SharedOutcome,
     ) {
         let handle = self.clone();
         tokio::spawn(async move {
             let deadline = created + RETENTION;
-            let result = match tokio::time::timeout_at(
+            let result = tokio::time::timeout_at(
                 deadline,
-                handle.run_retirement(
-                    captured,
-                    scheduler_cancellation_id,
-                    request_instance_id,
-                    deadline,
-                ),
+                handle.run_retirement(&captured, scheduler_cancellation_id, deadline),
             )
             .await
-            {
-                Ok(result) if Instant::now() < deadline => result,
-                _ => Err(retirement_expired()),
-            };
-            // Retain the value with zero receivers, but never overwrite an
-            // expiry already published by a pruning client.
-            outcome.send_if_modified(|value| {
-                if value.is_some() {
-                    return false;
+            .unwrap_or_else(|_| Err(retirement_expired()));
+            publish_outcome(&outcome, Some(&admission), || {
+                // Pruning and a ready receipt compete for one final outcome.
+                // Only a winning, timely proof may detach the generation.
+                if Instant::now() >= deadline {
+                    return Some(Err(retirement_expired()));
                 }
-                *value = Some(result);
-                true
+                if matches!(result, Ok(true)) {
+                    handle.inner.generations.notify_retired(
+                        &captured,
+                        None,
+                        &handle.inner.abort_tx,
+                    );
+                }
+                Some(result)
             });
         });
     }
 
     async fn run_retirement(
         &self,
-        captured: CapturedGeneration,
+        captured: &Rid,
         scheduler_cancellation_id: String,
-        request_instance_id: String,
         deadline: Instant,
-    ) -> Result<AbortWaitResult, CoreError> {
-        if Instant::now() >= deadline {
-            return Err(retirement_expired());
-        }
-        // Pending admission can be fenced without a scheduler receipt: Intake
-        // never claimed the request. Decode requires scheduler evidence of
-        // row release and of the corresponding transfer draining.
-        if !self.inner.is_disaggregation && self.inner.generations.fence_pending(&captured.rid) {
-            let _ = self
-                .inner
-                .generations
-                .notify_retired(&captured.rid, &self.inner.abort_tx);
-            return Ok(AbortWaitResult {
-                success: true,
-                retirement_confirmed: true,
-            });
-        }
-
+    ) -> RetirementResult {
         // Already accepted: do not send legacy Abort first — its priority lane
         // can remove the request before the independent receipt observer runs.
-        let correlation = Rid::new();
-        let control = ControlRequest::CancellationRetirementReq(CancellationRetirementReq::new(
-            correlation.as_str().to_owned(),
-            scheduler_cancellation_id.clone(),
-            request_instance_id.clone(),
-            Some(captured.rid.as_str().to_owned()),
-        ));
-        let bytes = self.submit_retirement_control(control).await?;
-        // timeout_at may poll an already-ready response before its timer.
-        // Check explicitly before trusting or acting on a late positive.
-        if Instant::now() >= deadline {
-            return Err(retirement_expired());
-        }
-        let output = CancellationRetirementOutput::decode(&bytes)
-            .map_err(|e| CoreError::InvalidResponse(e.to_string()))?;
-        if output.rid != correlation.as_str()
-            || output.cancellation_id != scheduler_cancellation_id
-            || output.request_instance_id != request_instance_id
-        {
-            return Err(CoreError::FailedPrecondition(
-                "cancellation retirement receipt identity mismatch".into(),
-            ));
-        }
-        match output.status {
-            CancellationRetirementStatus::Retired => {
-                let _ = self
-                    .inner
-                    .generations
-                    .notify_retired(&captured.rid, &self.inner.abort_tx);
-                Ok(AbortWaitResult {
-                    success: true,
-                    retirement_confirmed: true,
-                })
+        let mut jitter = None;
+        let mut retry_ms = INITIAL_RETRY_DELAY_MS;
+        let output = loop {
+            if Instant::now() >= deadline {
+                return Err(retirement_expired());
             }
+            let correlation = Rid::new();
+            let control =
+                ControlRequest::CancellationRetirementReq(CancellationRetirementReq::new(
+                    correlation.as_str().to_owned(),
+                    scheduler_cancellation_id.clone(),
+                    captured.as_str().to_owned(),
+                    Some(captured.as_str().to_owned()),
+                ));
+            match self.submit_retirement_control(control).await {
+                Ok(Some(bytes)) => {
+                    // A reply already ready at the deadline must not prove retirement.
+                    if Instant::now() >= deadline {
+                        return Err(retirement_expired());
+                    }
+                    let output = CancellationRetirementOutput::decode(&bytes)
+                        .map_err(|e| CoreError::InvalidResponse(e.to_string()))?;
+                    if output.rid != correlation.as_str()
+                        || output.cancellation_id != scheduler_cancellation_id
+                        || output.request_instance_id != captured.as_str()
+                    {
+                        return Err(CoreError::FailedPrecondition(
+                            "cancellation retirement receipt identity mismatch".into(),
+                        ));
+                    }
+                    if output.status == CancellationRetirementStatus::Unknown
+                        && output.reason == "receipt_capacity"
+                    {
+                        // A definitive refusal: no cancellation reached the target.
+                        return Err(CoreError::Overloaded(
+                            "scheduler cancellation receipt table is full; retry with a new cancellation_id".into(),
+                        ));
+                    }
+                    break output;
+                }
+                Err(CoreError::Overloaded(_)) | Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+            // Keep the original generation and operation binding across ring
+            // backpressure or lost replies whose scheduler outcome is unknown.
+            let jitter = *jitter.get_or_insert_with(|| {
+                let mut hash = DefaultHasher::new();
+                scheduler_cancellation_id.hash(&mut hash);
+                hash.finish()
+            });
+            let half = retry_ms / 2;
+            tokio::time::sleep(Duration::from_millis(half + jitter % (half + 1))).await;
+            retry_ms = (retry_ms * 2).min(MAX_RETRY_DELAY_MS);
+        };
+        match output.status {
+            CancellationRetirementStatus::Retired => Ok(true),
             CancellationRetirementStatus::Unsupported => {
                 Err(CoreError::Unimplemented(if output.reason.is_empty() {
                     "cancellation retirement is unsupported for this configuration".into()
                 } else {
-                    output.reason
+                    scheduler_retirement_reason(&output.reason)
+                        .map(str::to_owned)
+                        .unwrap_or(output.reason)
                 }))
             }
             CancellationRetirementStatus::Unknown => {
                 Err(CoreError::FailedPrecondition(if output.reason.is_empty() {
                     "cancellation retirement is unknown".into()
                 } else {
-                    output.reason
+                    scheduler_retirement_reason(&output.reason)
+                        .map(str::to_owned)
+                        .unwrap_or(output.reason)
                 }))
             }
         }
@@ -378,26 +415,29 @@ impl CoreHandle {
     async fn submit_retirement_control(
         &self,
         request: ControlRequest,
-    ) -> Result<bytes::Bytes, CoreError> {
+    ) -> Result<Option<bytes::Bytes>, CoreError> {
         // Keep the control call alive independently of any Generate stream.
         let mut call = self.submit(RequestKind::Control(Box::new(request))).await?;
         match call.recv().await {
-            Some(ResponseItem::Control(bytes)) => Ok(bytes),
+            Some(ResponseItem::Control(bytes)) => Ok(Some(bytes)),
             Some(ResponseItem::Error(error)) => Err(translate_runtime_error(error)),
             Some(_) => Err(CoreError::InvalidResponse(
                 "unexpected generation output for cancellation retirement".into(),
             )),
-            None => Err(CoreError::Unavailable),
+            None => Ok(None),
         }
     }
 
     async fn wait_retirement(
         &self,
-        mut rx: watch::Receiver<Option<Result<AbortWaitResult, CoreError>>>,
+        mut rx: watch::Receiver<Option<RetirementResult>>,
         wait_ms: u32,
-    ) -> Result<AbortWaitResult, CoreError> {
+    ) -> RetirementResult {
         if let Some(done) = rx.borrow().clone() {
             return done;
+        }
+        if wait_ms == 0 {
+            return Ok(false);
         }
         let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
         loop {
@@ -409,14 +449,39 @@ impl CoreHandle {
                 }
                 Ok(Err(_)) => return Err(CoreError::Unavailable),
                 Err(_) => {
-                    return Ok(AbortWaitResult {
-                        success: true,
-                        retirement_confirmed: false,
-                    });
+                    return Ok(false);
                 }
             }
         }
     }
+}
+
+fn scheduler_retirement_reason(reason: &str) -> Option<&'static str> {
+    Some(match reason {
+        "feature_disabled" => DISABLED,
+        "distributed_scheduler" => "cancellation retirement requires one scheduler rank",
+        "disaggregated_scheduler" => "cancellation retirement requires unified serving",
+        "unsupported_cache_ownership" => {
+            "cancellation retirement does not support this cache configuration"
+        }
+        "unsupported_mlx_backend" => "cancellation retirement does not support the MLX backend",
+        "unsupported_execution_mode" => {
+            "cancellation retirement does not support this execution mode"
+        }
+        "unsupported_request_ownership" => {
+            "cancellation retirement does not support this request's resource ownership"
+        }
+        "unsupported_request_queue" => {
+            "cancellation retirement does not support this request queue"
+        }
+        "request_instance_not_found" => {
+            "the scheduler could not find the captured request instance"
+        }
+        "too_many_waiters" => "too many callers are already waiting on this cancellation",
+        "operation_conflict" => "the cancellation is already bound to a different request instance",
+        "receipt_expired" => "the scheduler's cancellation receipt expired",
+        _ => return None,
+    })
 }
 
 fn retirement_expired() -> CoreError {
@@ -476,15 +541,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduler_retirement_verdict_rejects_before_capture() {
+        let (core, intake_rx, abort_rx) = handle(false);
+        let _pending = core.hold_generation("fence-me");
+        core.set_cancel_retirement_scope("unsupported_cache_ownership");
+        assert!(matches!(
+            core.abort_and_wait("fence-me", "op-fence", 0).await,
+            Err(CoreError::Unimplemented(reason)) if reason.contains("cache configuration")
+        ));
+        assert!(intake_rx.try_recv().is_err());
+        assert!(abort_rx.try_recv().is_err());
+        core.set_cancel_retirement_scope("");
+        assert!(
+            core.abort_and_wait("fence-me", "op-fence", 0)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_does_not_retry_closed_intake() {
+        let (core, intake_rx, _) = handle(false);
+        drop(intake_rx);
+        let result = tokio::time::timeout(
+            Duration::from_millis(1),
+            core.run_retirement(&Rid::new(), "op-closed".into(), Instant::now() + RETENTION),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(CoreError::Unavailable))));
+    }
+
+    #[tokio::test]
     async fn pending_fence_confirms_retirement_without_scheduler_control() {
         let (core, intake_rx, abort_rx) = handle(false);
         let _pending = core.hold_generation("fence-me");
         let result = core
-            .abort_and_wait("fence-me", "op-fence", 1_000)
+            .abort_and_wait("fence-me", "op-fence", 0)
             .await
             .unwrap();
-        assert!(result.success);
-        assert!(result.retirement_confirmed);
+        assert!(result);
         assert!(intake_rx.try_recv().is_err());
         // Positive proof: Local cleanup only, never Guard/Request.
         assert!(matches!(
@@ -502,27 +597,33 @@ mod tests {
             .abort_and_wait("decode-rid", "decode-cancel", 1_000)
             .await
             .unwrap();
-        assert!(result.success);
-        assert!(!result.retirement_confirmed);
+        assert!(!result);
         assert!(matches!(intake_rx.try_recv(), Ok(TmEvent::Intake { .. })));
         assert!(abort_rx.try_recv().is_err());
     }
 
     #[tokio::test(start_paused = true)]
     async fn pruning_expires_existing_waiters_before_background_timer_runs() {
-        let (tx, rx) = watch::channel(None);
-        let outcome = Arc::new(tx);
+        let (outcome, rx) = watch::channel(None);
+        let admission = RequestAdmission::pending();
+        admission.request_retirement();
         let created = Instant::now();
-        let mut ops = HashMap::from([(
-            "op".into(),
+        let mut ops = Operations::default();
+        ops.insert(
+            "op",
             Operation {
                 public_rid: "request".into(),
                 created,
                 outcome: outcome.clone(),
+                admission: Some(admission.clone()),
             },
-        )]);
-        RetirementRegistry::expire_locked(&mut ops, created + RETENTION);
-        assert!(ops.is_empty());
+        );
+        ops.expire(created + RETENTION);
+        assert!(ops.entries.is_empty());
+        assert!(!admission.retirement_requested());
+        publish_outcome(&outcome, Some(&admission), || {
+            panic!("a late positive must not detach the generation")
+        });
         assert!(matches!(
             rx.borrow().as_ref(),
             Some(Err(CoreError::FailedPrecondition(_)))
@@ -534,12 +635,7 @@ mod tests {
         let (core, _, _) = handle(false);
         let _a = core.hold_generation("a");
         let _b = core.hold_generation("b");
-        assert!(
-            core.abort_and_wait("a", "shared-key", 1_000)
-                .await
-                .unwrap()
-                .retirement_confirmed
-        );
+        assert!(core.abort_and_wait("a", "shared-key", 1_000).await.unwrap());
         let err = core
             .abort_and_wait("b", "shared-key", 1_000)
             .await
@@ -590,22 +686,35 @@ mod tests {
 
     #[tokio::test]
     async fn capacity_retains_unexpired_finals_and_rejects_new() {
-        let (core, _, _) = handle(false);
-        for i in 0..CAPACITY {
+        let (core, intake_rx, abort_rx) = handle(false);
+        let _first = core.hold_generation("retired");
+        assert!(core.abort_and_wait("retired", "bound", 0).await.unwrap());
+        assert!(matches!(abort_rx.try_recv(), Ok(AbortSource::Local(_))));
+        for i in 1..CAPACITY {
             let err = core
                 .abort_and_wait(&format!("gone-{i}"), &format!("cap-{i}"), 0)
                 .await
                 .unwrap_err();
             assert!(matches!(err, CoreError::FailedPrecondition(_)));
         }
+        let mut untouched = core.hold_generation("active");
         let err = core
-            .abort_and_wait("gone-extra", "cap-extra", 0)
+            .abort_and_wait("active", "cap-extra", 0)
             .await
             .unwrap_err();
         assert!(matches!(err, CoreError::Overloaded(_)));
         // An existing key still replays; it was not evicted for capacity.
-        let replay = core.abort_and_wait("gone-0", "cap-0", 0).await.unwrap_err();
-        assert!(matches!(replay, CoreError::FailedPrecondition(_)));
+        assert!(core.abort_and_wait("retired", "bound", 0).await.unwrap());
+        assert!(futures::FutureExt::now_or_never(untouched.cancelled()).is_none());
+        assert!(intake_rx.try_recv().is_err() && abort_rx.try_recv().is_err());
+        assert!(core.abort(
+            Some("active"),
+            super::super::generate::AbortEnding::CancelledError
+        ));
+        assert_eq!(
+            untouched.cancelled().await.ending,
+            super::super::generate::AbortEnding::CancelledError
+        );
     }
 
     #[tokio::test]
@@ -642,7 +751,6 @@ mod tests {
         }
         assert_eq!(core.retirement_receiver_count("op-keep"), 0);
         let confirmed = core.abort_and_wait("keep", "op-keep", 1_000).await.unwrap();
-        assert!(confirmed.success);
-        assert!(confirmed.retirement_confirmed);
+        assert!(confirmed);
     }
 }

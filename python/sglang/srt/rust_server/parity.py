@@ -67,6 +67,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "rl_on_policy_target": "Puts Python's fast image processor on CPU and caps its workers; the Rust resize runs on CPU.",
     "SGLANG_USE_IPC_POOL_HANDLE_CACHE": "Python's CUDA IPC feature transport; Rust pipelines pick their own.",
     "mm_feature_transport": "Python's feature transport; Rust pipelines pick their own.",
+    "mm_feature_shm_budget_mb": "Python's /dev/shm feature transport budget; Rust pipelines pick their own.",
     "SGLANG_DETOKENIZER_MAX_STATES": "Bounds Python's detokenizer state LRU; Rust keeps a request's state for its life.",
     "disable_tokenizer_batch_decode": "Python detokenizer batching.",
     "enable_tokenizer_batch_encode": "Python tokenizer batching.",
@@ -101,6 +102,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
     "otlp_traces_endpoint": "Only with --enable-trace, which is refused.",
     "trace_modules": "Only with --enable-trace, which is refused.",
     "trust_mm_content_hashes": "Only lets Python's preprocessing cache skip reading media it holds; Rust reads every item, with the same result.",
+    "mm_preprocess_cache_admission": "Only with --mm-preprocess-cache-size-mb, which is refused.",
     "SGLANG_ENCODER_DISPATCH_MIN_ITEMS": "Only with --enable-adaptive-dispatch-to-encoder, which is refused with --language-only.",
     "encoder_bootstrap_port": "The Rust server dispatches to no encoder; an external router does.",
     # Logs, tests and debugging.
@@ -118,6 +120,7 @@ RUST_SERVER_IGNORED_BY_DESIGN: Dict[str, str] = {
 # dedicated guard refuses in Rust-server mode. Each reason names that code in
 # parentheses.
 RUST_SERVER_HANDLED_ELSEWHERE: Dict[str, str] = {
+    "SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS": "Published to the Rust listener by the owning scheduler (maybe_init_rust_cancel_retirement_scope).",
     "enable_dp_lm_head": "Checks raw token_indices_to_pool on generation models. Rust refuses that field (check_refused_body_fields).",
     "SGLANG_TOOL_STRICT_LEVEL": "Refused above OFF: the Rust chat route applies only each tool's own strict (rust_server_unsupported_args).",
     "context_length": "Passed as model_config.context_len (_build_server_args).",

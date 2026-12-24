@@ -55,6 +55,9 @@ service SglangService {
   // response IDs are not supported as rid selectors.
   // Duplicate native IDs cancel all matching generations. A later reuse of the
   // ID is unaffected. Internal control/detokenization requests are not targeted.
+  // On an established native Generate stream, an item cancelled by this RPC
+  // ends with GenerateStreamItem.error.error.code = 499. Other items and
+  // generations that finished naturally keep their outcomes.
   rpc Abort(AbortRequest) returns (AbortResponse);
 
   // `/set_internal_state`: override numeric scheduler knobs on every DP rank;
@@ -232,8 +235,13 @@ message AbortRequest {
   // single-rank or single-node TP=DCP=2 or 4 with DP/PP/CP=1. Decode confirms
   // only after the original writers drain and every participating rank completes
   // local release. Prefill retirement is separate. A wait timeout returns
-  // success=true with retirement_confirmed=false; retry the same
-  // cancellation_id within the bounded five-minute retention window.
+  // success=true with retirement_confirmed=false; the operation may still be
+  // awaiting scheduler admission. Poll the same cancellation_id within five
+  // minutes. A full frontend table rejects a new ID before binding it. A full
+  // scheduler receipt table refuses cancellation of the captured generation;
+  // that bound ID replays the refusal. After either RESOURCE_EXHAUSTED,
+  // retry with a new cancellation_id only if the public RID still identifies
+  // the intended generation. A new ID performs a fresh capture.
   optional uint32 wait_for_retirement_ms = 3;
   // Required only with wait_for_retirement_ms; max 128 UTF-8 bytes; scoped to
   // one engine lifetime. Retries bind to the originally captured internal
