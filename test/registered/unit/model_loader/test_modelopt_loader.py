@@ -25,6 +25,7 @@ from sglang.srt.layers.linear import (
 )
 from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.utils import initialize_moe_config
 from sglang.srt.layers.quantization.fp8 import (
     Fp8Config,
     Fp8LinearMethod,
@@ -56,7 +57,7 @@ from sglang.srt.models.minimax_m3 import MiniMaxM3SparseForCausalLM
 from sglang.srt.models.muse_glimmer import MuseGlimmerForConditionalGeneration
 from sglang.srt.models.nano_nemotron_vl import NemotronH_Omni_Reasoning_V3
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 # Note: PYTHONPATH=python should be set when running tests
 
@@ -702,9 +703,12 @@ class TestModelOptMixedPrecisionConfig(CustomTestCase):
                 "packed_modules_mapping": {},
             }
         )
-        # Type dispatch only needs layer instances; skip GPU weight setup.
-        linear = ReplicatedLinear.__new__(ReplicatedLinear)
-        moe = FusedMoE.__new__(FusedMoE)
+        linear = ReplicatedLinear(16, 16)
+        with published_topology():
+            initialize_moe_config()
+            moe = FusedMoE(
+                num_experts=2, hidden_size=16, intermediate_size=16, layer_id=0
+            )
         with self.assertRaisesRegex(ValueError, "FP8_PER_CHANNEL_PER_TOKEN"):
             quant_config.get_quant_method(linear, "model.layers.0.self_attn.o_proj")
         with self.assertRaisesRegex(ValueError, "FP8_PER_CHANNEL_PER_TOKEN"):
