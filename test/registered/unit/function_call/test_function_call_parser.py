@@ -951,7 +951,7 @@ class TestMistralDetector(unittest.TestCase):
         was incorrectly truncating JSON when it contained nested brackets like [City Name].
         """
         # This is the exact problematic text from the original test failure
-        test_text = '[TOOL_CALLS] [{"name":"make_next_step_decision", "arguments":{"decision":"","content":"```\\nTOOL: Access a weather API or service\\nOBSERVATION: Retrieve the current weather data for the top 5 populated cities in the US\\nANSWER: The weather in the top 5 populated cities in the US is as follows: [City Name] - [Weather Conditions] - [Temperature]\\n```"}}]'
+        test_text = '[TOOL_CALLS] [{"name":"make_next_step_decision", "arguments":{"decision":"","content":"```\nTOOL: Access a weather API or service\nOBSERVATION: Retrieve the current weather data for the top 5 populated cities in the US\nANSWER: The weather in the top 5 populated cities in the US is as follows: [City Name] - [Weather Conditions] - [Temperature]\n```"}}]'
 
         result = self.detector.detect_and_parse(test_text, self.tools)
 
@@ -1578,8 +1578,8 @@ def _check_structural_tags(case, named_tool, *, check_dsml=False):
     tag = check(True)
     if check_dsml:
         serialized = tag.model_dump_json()
-        case.assertIn("</｜DSML｜invoke>\\n", serialized)
-        case.assertNotIn("</｜DSML｜invoke>\\n\\n", serialized)
+        case.assertIn("</｜DSML｜invoke>\n", serialized)
+        case.assertNotIn("</｜DSML｜invoke>\n\n", serialized)
     check(False)
     check(True, tool_choice="required")
     check(False, tool_choice="required")
@@ -2625,7 +2625,7 @@ def _check_glm_todo_arguments(case, separator):
     check(
         r'[{"id": "1", "task": "Check file at C:\\Users\\test.txt", "status": "pending"}]'
     )
-    check(r'[{"id": "1", "task": "Print \\n to see newline","status": "pending"}]')
+    check(r'[{"id": "1", "task": "Print \n to see newline","status": "pending"}]')
 
 
 class TestGlm4MoeDetector(CustomTestCase):
@@ -3491,7 +3491,7 @@ class TestGlm47FullAssistantGrammar(unittest.TestCase):
             self.assertEqual(self._accepts(grammar, text), accepted)
 
     def test_escaped_property_names(self):
-        for key in ['a"b', "path\\name", "line\nbreak", "tab\tkey", "control\x01key"]:
+        for key in ['a"b', "path\name", "line\nbreak", "tab\tkey", "control\x01key"]:
             with self.subTest(key=key):
                 grammar = self._compile({"properties": {key: {"type": "string"}}})
                 text = f"<tool_call>alpha<arg_key>{key}</arg_key><arg_value>v</arg_value></tool_call>"
@@ -6112,14 +6112,14 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
 
     def test_hyphens_in_triple_quoted_values_are_preserved(self):
         result = self._parse(
-            'get-weather(query="""front-end tools\\n'
-            'fake-tool(fake-arg=1)\\n'
+            'get-weather(query="""front-end tools\n'
+            'fake-tool(fake-arg=1)\n'
             'Winston-Salem""")'
         )
         self.assertEqual(len(result.calls), 1)
         self.assertEqual(
             json.loads(result.calls[0].parameters),
-            {"query": "front-end tools\\nfake-tool(fake-arg=1)\\nWinston-Salem"},
+            {"query": "front-end tools\nfake-tool(fake-arg=1)\nWinston-Salem"},
         )
 
     def test_hyphenated_text_in_comments_is_not_rewritten(self):
@@ -6128,9 +6128,9 @@ class TestLfm2HyphenatedIdentifiers(CustomTestCase):
         )
 
         source = (
-            "get_weather(\\n"
-            "    # fake-tool(fake-arg=1) must remain a comment\\n"
-            "    city_name=\\"Paris\\"\\n"
+            "get_weather(\n"
+            "    # fake-tool(fake-arg=1) must remain a comment\n"
+            "    city_name=\"Paris\"\n"
             ")"
         )
         rewritten, changed, marker = _rename_hyphenated_identifiers(source)
