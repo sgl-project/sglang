@@ -1883,10 +1883,8 @@ class USPAttention(nn.Module):
         # Some backends own both exchanges as well as attention. A successful
         # call already returned local sequence shards, so skip both SGLang A2As.
         delegate = getattr(type(self.attn_impl), "forward_ulysses", None)
-        if (
-            delegate is not None
-            and not ulysses_fp8_exchange.request_wants_fp8_exchange()
-        ):
+        wants_fp8 = ulysses_fp8_exchange.request_wants_fp8_exchange()
+        if delegate is not None and not wants_fp8:
             output = delegate(
                 self.attn_impl, q, k, v, get_sp_group().ulysses_group, metadata
             )
@@ -1901,7 +1899,7 @@ class USPAttention(nn.Module):
         world = get_ulysses_parallel_world_size()
         if (
             qkv_format is None
-            and ulysses_fp8_exchange.request_wants_fp8_exchange()
+            and wants_fp8
             and ulysses_fp8_exchange.Fp8ExchangeFormat.supports(q, k, v, world)
         ):
             qkv_format = ulysses_fp8_exchange.Fp8ExchangeFormat(

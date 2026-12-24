@@ -103,8 +103,15 @@ def test_reuse_requires_explicit_mxfp8_compute(precision):
 
 @pytest.mark.parametrize("precision", ["mxfp8", "fp8", "mxfp4"])
 @pytest.mark.parametrize("config", [{}, {"comm_dtype": "none"}])
-def test_compute_alone_keeps_sglang_exchange(dispatch, qkv, precision, config):
+def test_compute_alone_keeps_sglang_exchange(
+    monkeypatch, dispatch, qkv, precision, config
+):
+    wants_fp8 = Mock(return_value=False)
+    monkeypatch.setattr(
+        layer.ulysses_fp8_exchange, "request_wants_fp8_exchange", wants_fp8
+    )
     torch.testing.assert_close(run(qkv, {**config, "precision": precision}), qkv[0])
+    wants_fp8.assert_called_once_with()
     dispatch.sdk.ParallelState.assert_not_called()
     dispatch.sdk.supports_mxfp8_usp_reuse.assert_not_called()
     dispatch.vote.assert_not_called()
