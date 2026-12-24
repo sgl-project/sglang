@@ -62,6 +62,7 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_model,
     get_parallel,
+    get_platform,
     get_server_args,
     get_spec,
     is_pure_pd_decode,
@@ -138,6 +139,7 @@ from sglang.srt.model_loader.weight_utils import (
     buffered_multi_thread_safetensors_weights_iterator,
     cooperative_load_unsupported_reason,
     cooperative_safetensors_weights_iterator,
+    cooperative_shard_manifest_digest,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
@@ -932,14 +934,23 @@ class DefaultModelLoader(BaseModelLoader):
 
             # Decided before the per-rank prefetch fallback below: the cooperative
             # loader is collective, so the whole TP group must take it together.
-            cooperative_mode = get_model().weight_loader_cooperative
+            # Only evaluate on compatible safetensors multithreaded paths.
+            cooperative_eligible = (
+                allow_cooperative
+                and use_multithread
+                and self.load_config.load_format != LoadFormat.FASTSAFETENSORS
+                and row_fp8_precision not in ("fp8", "nvfp4")
+            )
+            cooperative_mode = (
+                get_model().weight_loader_cooperative if cooperative_eligible else "off"
+            )
             cooperative_group = (
                 _cooperative_load_group(
                     source=source,
                     hf_weights_files=hf_weights_files,
                     mode=cooperative_mode,
                 )
-                if allow_cooperative and cooperative_mode != "off"
+                if cooperative_eligible and cooperative_mode != "off"
                 else None
             )
 
@@ -1022,6 +1033,8 @@ class DefaultModelLoader(BaseModelLoader):
                         group=group, tensor=tensor, src=src
                     ),
                     max_inflight_bytes=_cooperative_inflight_bytes(extra_config),
+                    drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    cpu_group=getattr(group, "cpu_group", None),
                 )
             elif use_multithread:
                 weights_iterator = buffered_multi_thread_safetensors_weights_iterator(
@@ -1948,7 +1961,7 @@ def _cooperative_load_target() -> Optional[str]:
     """Return the hardware target key for CooperativeLoad, or None if unsupported."""
     if not (torch.cuda.is_available() and current_platform.is_cuda()):
         return None
-    if getattr(current_platform, "is_integrated_gpu", False):
+    if get_platform().is_integrated_gpu:
         return None
     return "cuda"
 
@@ -1971,22 +1984,16 @@ def _matches_cooperative_auto_rules(
     )
 
 
-def _has_group_vram_for_cooperative(group, hf_weights_files: List[str]) -> bool:
-    """True when every rank in ``group`` has enough free VRAM for the largest
-    shard's GPU broadcast buffer plus safety headroom (collective MIN)."""
+def _local_cooperative_vram_headroom(hf_weights_files: List[str]) -> int:
+    """Local free VRAM minus the 2-shard cooperative floor (previous yielded
+    shard + current broadcast receive buffer) and safety margin."""
     if not hf_weights_files:
-        return True
+        return 0
     max_shard_bytes = max(os.path.getsize(path) for path in hf_weights_files)
-    needed = max_shard_bytes + _COOPERATIVE_BROADCAST_VRAM_MARGIN_BYTES
+    needed = 2 * max_shard_bytes + _COOPERATIVE_BROADCAST_VRAM_MARGIN_BYTES
     device = torch.device("cuda", torch.cuda.current_device())
     free_vram, _ = torch.cuda.mem_get_info(device)
-    if group.device_group is not None:
-        free_tensor = torch.tensor([free_vram], dtype=torch.int64, device=device)
-        torch.distributed.all_reduce(
-            free_tensor, op=torch.distributed.ReduceOp.MIN, group=group.device_group
-        )
-        free_vram = int(free_tensor.item())
-    return free_vram >= needed
+    return free_vram - needed
 
 
 def _cooperative_load_group(
@@ -1997,7 +2004,13 @@ def _cooperative_load_group(
 ):
     """The TP group that splits shard reads under --weight-loader-cooperative, or
     None when disabled, not matched in ``auto`` mode, the model does not stream
-    its weights, VRAM is insufficient, or the shards cannot be parsed."""
+    its weights, ranks disagree on the shard manifest, VRAM is insufficient, or
+    the shards cannot be parsed."""
+    if mode not in ("auto", "on", "off"):
+        raise ValueError(
+            f"Invalid --weight-loader-cooperative mode {mode!r}; "
+            "expected 'auto', 'on', or 'off'."
+        )
     if mode == "off":
         return None
     target = _cooperative_load_target()
@@ -2009,22 +2022,58 @@ def _cooperative_load_group(
     # without a collective broadcast.
     if group.world_size <= 1:
         return None
-    if mode == "auto" and not _matches_cooperative_auto_rules(
-        model_class_name=source.model_class_name,
-        tp_size=group.world_size,
-        nnodes=get_parallel().nnodes,
-        target=target,
+    # Fast-reject non-matching models in auto mode before reading headers or
+    # entering any collective. Node-span is checked below once hostnames are
+    # gathered across the TP group.
+    if mode == "auto" and not any(
+        source.model_class_name in rule.model_classes
+        and target in rule.targets
+        and group.world_size >= rule.min_tp_size
+        for rule in _COOPERATIVE_LOAD_AUTO_RULES
     ):
         return None
+
+    local_reason: Optional[str]
     if not (
         source.streams_checkpoint_weights is not None
         and source.streams_checkpoint_weights()
     ):
-        reason = "the model's load_weights does not stream its weights"
+        local_reason = "the model's load_weights does not stream its weights"
     else:
-        reason = cooperative_load_unsupported_reason(hf_weights_files)
-    if reason is None and not _has_group_vram_for_cooperative(group, hf_weights_files):
-        reason = "insufficient free GPU memory for a full-shard broadcast buffer"
+        local_reason = cooperative_load_unsupported_reason(hf_weights_files)
+
+    manifest_digest: Optional[str] = None
+    vram_headroom: Optional[int] = None
+    if local_reason is None:
+        try:
+            manifest_digest = cooperative_shard_manifest_digest(hf_weights_files)
+            vram_headroom = _local_cooperative_vram_headroom(hf_weights_files)
+        except (OSError, ValueError) as exc:
+            local_reason = f"failed to inspect checkpoint shards ({exc})"
+
+    local_info = (local_reason, manifest_digest, vram_headroom, socket.gethostname())
+    cpu_group = getattr(group, "cpu_group", None)
+    if cpu_group is not None:
+        gathered: List[Any] = [None] * group.world_size
+        torch.distributed.all_gather_object(gathered, local_info, group=cpu_group)
+        tp_nnodes = len({hostname for _, _, _, hostname in gathered})
+    else:
+        gathered = [local_info]
+        tp_nnodes = get_parallel().nnodes
+
+    if mode == "auto" and not _matches_cooperative_auto_rules(
+        model_class_name=source.model_class_name,
+        tp_size=group.world_size,
+        nnodes=tp_nnodes,
+        target=target,
+    ):
+        return None
+
+    reason = next((r for r, _, _, _ in gathered if r is not None), None)
+    if reason is None and len({d for _, d, _, _ in gathered}) != 1:
+        reason = "TP ranks disagree on checkpoint shard files or safetensors headers"
+    if reason is None and min(h for _, _, h, _ in gathered) < 0:
+        reason = "insufficient free GPU memory for full-shard cooperative buffers"
     if reason is not None:
         if mode == "on":
             logger.info(
@@ -3708,7 +3757,13 @@ class LiLiCorrGGUFModelLoader(DefaultModelLoader):
         if not os.path.isfile(model_config.model_path):
             raise ValueError("LiLiCorr GGUF loading requires a local file")
 
-    def _get_all_weights(self, model_config: ModelConfig, model: nn.Module):
+    def _get_all_weights(
+        self,
+        model_config: ModelConfig,
+        model: nn.Module,
+        *,
+        allow_cooperative: bool = False,
+    ):
         from sglang.srt.hf_transformers.lilicorr_gguf import lilicorr_gguf_weights
 
         yield from lilicorr_gguf_weights(
@@ -4865,6 +4920,8 @@ class RunaiModelStreamerLoader(BaseModelLoader):
         self,
         model_config: ModelConfig,
         model: nn.Module,
+        *,
+        allow_cooperative: bool = False,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
 
         sources = [self.Source.init_new(model_config, model)]

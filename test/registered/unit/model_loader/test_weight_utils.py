@@ -383,21 +383,48 @@ class TestCooperativeLoadSafetensors(CustomTestCase):
         """Tensors are cut out of the shard by header offsets alone, so a header whose
         tensors share bytes or whose sizes do not match shape and dtype must fail."""
         cases = {
-            "overlap": {
-                "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
-                "b": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
-            },
-            "size": {"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}},
+            "overlap": (
+                {
+                    "a": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+                    "b": {"dtype": "U8", "shape": [4], "data_offsets": [0, 4]},
+                },
+                bytes(4),
+            ),
+            "size": (
+                {"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}},
+                bytes(4),
+            ),
+            "negative_dim": (
+                {"a": {"dtype": "U8", "shape": [-1, 0], "data_offsets": [0, 0]}},
+                b"",
+            ),
+            "reversed_offsets": (
+                {"a": {"dtype": "U8", "shape": [0], "data_offsets": [4, 0]}},
+                bytes(4),
+            ),
         }
         with tempfile.TemporaryDirectory() as tmp:
-            for case, header in cases.items():
+            for case, (header, data) in cases.items():
                 path = os.path.join(tmp, f"{case}.safetensors")
-                _write_raw_safetensors(path, header, data=bytes(4))
+                _write_raw_safetensors(path, header, data=data)
                 with self.subTest(case=case):
                     with self.assertRaises(ValueError):
                         weight_utils._read_safetensors_header(path)
                     with self.assertRaises(Exception):
                         safetensors.safe_open(path, framework="pt")
+            odd_fp4 = os.path.join(tmp, "odd_fp4.safetensors")
+            _write_raw_safetensors(
+                odd_fp4,
+                {"a": {"dtype": "F4", "shape": [0, 3], "data_offsets": [0, 0]}},
+                data=b"",
+            )
+            with self.assertRaises(ValueError):
+                weight_utils._read_safetensors_header(odd_fp4)
+            truncated = os.path.join(tmp, "truncated.safetensors")
+            with open(truncated, "wb") as f:
+                f.write(struct.pack("<Q", 1 << 30))
+            with self.assertRaises(ValueError):
+                weight_utils._read_safetensors_header(truncated)
 
     def test_unparsed_dtype_sends_the_load_to_the_default_loader(self):
         with tempfile.TemporaryDirectory() as tmp:
