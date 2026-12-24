@@ -211,6 +211,145 @@ class TestRadixKey(unittest.TestCase):
                 self.assertEqual(len(key), expected)
                 self.assertEqual(list(key), tokens)
 
+    def test_page_aligned_view_and_match_at_fast_paths(self):
+        """page_aligned_view shares token storage and match_at preserves all edge cases."""
+        tokens = array("q", [10, 20, 30, 40, 50, 60, 70])
+        for bigram in (False, True):
+            key = RadixKey(
+                tokens, "ek", is_bigram=bigram, cache_salt="s", request_cache_salt="u"
+            )
+            view = key.page_aligned_view(2)
+            self.assertIs(view.token_ids, tokens)
+            self.assertEqual(len(view), (len(key) // 2) * 2)
+            self.assertEqual(
+                (view.extra_key, view.cache_salt, view.request_cache_salt),
+                ("ek", "s", "u"),
+            )
+            self.assertEqual(list(view), list(key.page_aligned(2)))
+            # Already-aligned key with limit=None returns self without copying
+            aligned = key.page_aligned(2)
+            self.assertIs(aligned.page_aligned(2), aligned)
+            # Fast-path full match, index-0 mismatch, mid-mismatch with matching tail
+            same = RadixKey(
+                array("q", list(tokens)), "ek", is_bigram=bigram, cache_salt="s"
+            )
+            self.assertEqual(key.match_at(same, 0, page_size=2), (len(key) // 2) * 2)
+            diff0 = RadixKey(
+                array("q", [99] + list(tokens[1:])),
+                "ek",
+                is_bigram=bigram,
+                cache_salt="s",
+            )
+            self.assertEqual(key.match_at(diff0, 0, page_size=1), 0)
+            mid = array("q", list(tokens))
+            mid[3] = 999
+            diff_mid = RadixKey(mid, "ek", is_bigram=bigram, cache_salt="s")
+            expected_mid = 2 if bigram else 3
+            self.assertEqual(key.match_at(diff_mid, 0, page_size=1), expected_mid)
+            self.assertEqual(
+                key.match_at(diff_mid, 0, page_size=2), (expected_mid // 2) * 2
+            )
+
+    def test_radix_walks_avoid_intermediate_key_slices(self):
+        """Multi-hop RadixCache match/insert walks avoid re-slicing RadixKey per hop."""
+        cache = RadixCache.create_simulated(page_size=4)
+        base = list(range(1, 33))
+        for i in range(4):
+            cache.insert(
+                InsertParams(
+                    key=RadixKey(array("q", base[: (i + 1) * 8] + [1000 + i] * 4))
+                )
+            )
+        cache.insert(InsertParams(key=RadixKey(array("q", base))))
+
+        orig_getitem = RadixKey.__getitem__
+        slice_calls = 0
+
+        def counting_getitem(self_key, idx):
+            nonlocal slice_calls
+            slice_calls += 1
+            return orig_getitem(self_key, idx)
+
+        query = RadixKey(array("q", base + [9001, 9002, 9003, 9004, 9005]))
+        with unittest.mock.patch.object(RadixKey, "__getitem__", counting_getitem):
+            mr = cache.match_prefix(MatchPrefixParams(key=query))
+            self.assertEqual(mr.device_prefix_len, 32)
+            self.assertEqual(slice_calls, 0)
+            ir = cache.insert(InsertParams(key=query))
+            self.assertEqual(ir.prefix_len, 32)
+            self.assertEqual(
+                slice_calls, 1
+            )  # only the single tail slice at leaf commit
+            self.assertIsNone(ir.last_device_node.key.limit)
+            self.assertEqual(
+                list(ir.last_device_node.key.token_ids), [9001, 9002, 9003, 9004]
+            )
+
+            from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+            from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+            from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
+            from sglang.srt.mem_cache.unified_cache.unified_tree_core import (
+                UnifiedTreeCore,
+            )
+            from sglang.test.tree_slots import tree_slots_of
+
+            slots = tree_slots_of((ComponentType.FULL,))
+            params = CacheInitParams(
+                disable=False,
+                req_to_token_pool=None,
+                token_to_kv_pool_allocator=None,
+                page_size=4,
+                tree_slots=slots,
+            )
+            core = UnifiedTreeCore(
+                params,
+                {
+                    ComponentType.FULL: FullComponent(
+                        SimpleNamespace(enable_session_radix_cache=False),
+                        params,
+                        slots[0],
+                    )
+                },
+            )
+            for seq in [base[: (i + 1) * 8] + [2000 + i] * 4 for i in range(4)] + [
+                base
+            ]:
+                k = RadixKey(array("q", seq))
+                st = core.begin_insert(
+                    InsertParams(
+                        key=k,
+                        value=torch.arange(len(k), dtype=torch.int64),
+                        rotation_base=0,
+                    )
+                )
+                while st.result is None:
+                    st = core.resume_insert()
+            slice_calls = 0
+            u_query = RadixKey(array("q", base + [9001, 9002, 9003, 9004, 9005]))
+            self.assertEqual(
+                core.match_prefix(MatchPrefixParams(key=u_query)).device_prefix_len, 32
+            )
+            self.assertEqual(core.match_full_device_prefix(u_query)[0], 32)
+            self.assertIsNotNone(
+                core._rotation_conflict(u_query.page_aligned_view(4), rotation_base=1)
+            )
+            self.assertEqual(slice_calls, 0)
+            st = core.begin_insert(
+                InsertParams(
+                    key=u_query,
+                    value=torch.arange(len(u_query), dtype=torch.int64),
+                    prev_prefix_len=32,
+                    rotation_base=0,
+                )
+            )
+            while st.result is None:
+                st = core.resume_insert()
+            self.assertEqual(st.result.prefix_len, 32)
+            self.assertEqual(slice_calls, 1)
+            leaf_node = core.node_by_id(st.result.last_device_node)
+            self.assertIsNone(leaf_node.key.limit)
+            self.assertEqual(list(leaf_node.key.token_ids), [9001, 9002, 9003, 9004])
+
     def test_getitem_int(self):
         """Test __getitem__ with int index."""
         test_cases = [
