@@ -592,6 +592,182 @@ def test_transfer_kv_pf_direct(
     torch.set_default_dtype(original_dtype)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+@pytest.mark.skipif(is_hip(), reason="This test covers the CUDA direct-copy path")
+@pytest.mark.parametrize("page_size", [1, 16])
+@pytest.mark.parametrize("is_mla", [False, True])
+@pytest.mark.parametrize("lf_to_pf", [False, True])
+@pytest.mark.parametrize(
+    "run_lengths,item_size",
+    [
+        pytest.param((3,), 64, id="below_h2d_threshold"),
+        pytest.param((4, 4), 64, id="two_runs"),
+        pytest.param((7,), 64, id="below_d2h_threshold"),
+        pytest.param((8,), 64, id="contiguous"),
+        pytest.param((7, 9), 64, id="two_runs_at_d2h_threshold"),
+        pytest.param((1,) * 8, 64, id="fragmented"),
+        # 1,024 BF16 elements per token give 2 KiB and 32 KiB rows.
+        pytest.param((4,) * 64, 1024, id="many_four_page_runs"),
+        pytest.param((8,) * 32, 1024, id="many_eight_page_runs"),
+        pytest.param((12,) * 17, 1024, id="many_long_runs"),
+    ],
+)
+def test_transfer_kv_pf_direct_page_runs(
+    page_size: int,
+    is_mla: bool,
+    lf_to_pf: bool,
+    run_lengths: tuple[int, ...],
+    item_size: int,
+):
+    dtype = torch.bfloat16
+    device = "cuda"
+    num_layers = 3
+    total_pages = 20 + sum(run_lengths) + len(run_lengths)
+    total_items = total_pages * page_size
+    layer_id = 1
+
+    # The gap between runs must stay zero in the destination.
+    page_pairs = []
+    offset = 0
+    for length in run_lengths:
+        page_pairs.extend((2 + i, 20 + i) for i in range(offset, offset + length))
+        offset += length + 1
+
+    src_indices_host = torch.cat(
+        [
+            torch.arange(
+                src_page * page_size,
+                (src_page + 1) * page_size,
+                dtype=torch.int64,
+            )
+            for src_page, _ in page_pairs
+        ]
+    )
+    dst_indices_host = torch.cat(
+        [
+            torch.arange(
+                dst_page * page_size,
+                (dst_page + 1) * page_size,
+                dtype=torch.int64,
+            )
+            for _, dst_page in page_pairs
+        ]
+    )
+    copy_stream = torch.cuda.Stream()
+    assert copy_stream.cuda_stream != torch.cuda.default_stream().cuda_stream
+
+    if lf_to_pf:
+        src_k = torch.randn(
+            num_layers, total_items, item_size, dtype=dtype, device=device
+        )
+        src_k_ptrs = [src_k[i] for i in range(num_layers)]
+        dst_k = torch.zeros(
+            total_pages, num_layers, page_size, item_size, dtype=dtype
+        ).pin_memory()
+        expected_k = torch.zeros_like(dst_k)
+
+        if is_mla:
+            src_ptrs = src_k_ptrs
+            dst_ptrs = [dst_k]
+        else:
+            src_v = torch.randn_like(src_k)
+            src_v_ptrs = [src_v[i] for i in range(num_layers)]
+            dst_v = torch.zeros_like(dst_k).pin_memory()
+            expected_v = torch.zeros_like(dst_k)
+            src_ptrs = src_k_ptrs + src_v_ptrs
+            dst_ptrs = [dst_k, dst_v]
+
+        copy_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(copy_stream):
+            transfer_kv_all_layer_direct_lf_pf(
+                src_ptrs,
+                dst_ptrs,
+                src_indices_host,
+                dst_indices_host,
+                page_size,
+            )
+        copy_stream.synchronize()
+
+        for current_layer in range(num_layers):
+            ref_copy_with_indices_pf_direct(
+                src_k,
+                expected_k,
+                src_indices_host.to(device),
+                dst_indices_host,
+                page_size,
+                current_layer,
+                lf_to_pf=True,
+            )
+            if not is_mla:
+                ref_copy_with_indices_pf_direct(
+                    src_v,
+                    expected_v,
+                    src_indices_host.to(device),
+                    dst_indices_host,
+                    page_size,
+                    current_layer,
+                    lf_to_pf=True,
+                )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(dst_k, expected_k, rtol=0, atol=0)
+        if not is_mla:
+            torch.testing.assert_close(dst_v, expected_v, rtol=0, atol=0)
+    else:
+        src_k = torch.randn(
+            total_pages, num_layers, page_size, item_size, dtype=dtype
+        ).pin_memory()
+        dst_k = torch.zeros(
+            num_layers, total_items, item_size, dtype=dtype, device=device
+        )
+        expected_k = torch.zeros_like(dst_k)
+
+        if is_mla:
+            src_ptrs = [src_k]
+            dst_ptrs = [dst_k[layer_id]]
+        else:
+            src_v = torch.randn_like(src_k).pin_memory()
+            dst_v = torch.zeros_like(dst_k)
+            expected_v = torch.zeros_like(dst_k)
+            src_ptrs = [src_k, src_v]
+            dst_ptrs = [dst_k[layer_id], dst_v[layer_id]]
+
+        copy_stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(copy_stream):
+            transfer_kv_per_layer_direct_pf_lf(
+                src_ptrs,
+                dst_ptrs,
+                src_indices_host,
+                dst_indices_host,
+                layer_id,
+                page_size,
+            )
+        copy_stream.synchronize()
+
+        ref_copy_with_indices_pf_direct(
+            src_k,
+            expected_k,
+            src_indices_host,
+            dst_indices_host.to(device),
+            page_size,
+            layer_id,
+            lf_to_pf=False,
+        )
+        if not is_mla:
+            ref_copy_with_indices_pf_direct(
+                src_v,
+                expected_v,
+                src_indices_host,
+                dst_indices_host.to(device),
+                page_size,
+                layer_id,
+                lf_to_pf=False,
+            )
+        torch.cuda.synchronize()
+        torch.testing.assert_close(dst_k, expected_k, rtol=0, atol=0)
+        if not is_mla:
+            torch.testing.assert_close(dst_v, expected_v, rtol=0, atol=0)
+
+
 @pytest.mark.skipif(is_hip(), reason="HIP is not supported for this test")
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("num_items_to_transfer", [256, 1024])
