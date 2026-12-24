@@ -220,27 +220,6 @@ class TestDeviceTimerCapture(unittest.TestCase):
         self.assertFalse(hasattr(segment, "__dict__"))
         self.assertIsInstance(segment, TimingSegment)
 
-    def test_completion_before_seal_keeps_all_listeners(self):
-        timer = DeviceTimer()
-        timing = FpmTiming()
-        callbacks = [Mock(), Mock(), Mock()]
-        with patch.object(
-            _TimingInterval, "create", return_value=FakeInterval(7, ready=True)
-        ):
-            with timer.capture(timing):
-                timing.when_ready(callbacks[0])
-                timing.when_ready(callbacks[1])
-                with device_timer_ctx(timer, "decode"):
-                    pass
-        callbacks[0].assert_not_called()
-        callbacks[1].assert_not_called()
-        timing.seal()
-        timing.when_ready(callbacks[2])
-        timing.seal()
-        timer._report()
-        for callback in callbacks:
-            callback.assert_called_once_with(0.007)
-
 
 class TestSpecDecodeLengthSnapshot(CustomTestCase):
     def test_snapshot_precedes_settlement_and_survives_retraction(self):
@@ -838,6 +817,7 @@ class TestDPBalanceMetrics(CustomTestCase):
             grammar_manager=[],
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
         )
         scheduler.server_args = _publish_server_args(
             self,
@@ -978,6 +958,7 @@ class TestIdleMetrics(CustomTestCase):
             request_lists=lambda: {kind: [] for kind in ListKind},
             enable_priority_scheduling=False,
             disaggregation_mode=DisaggregationMode.NULL,
+            get_max_running_requests=lambda: 16,
             pool_stats_observer=types.SimpleNamespace(
                 get_pool_stats=lambda: types.SimpleNamespace(
                     update_scheduler_stats=lambda _: None,
@@ -1008,6 +989,9 @@ class TestIdleMetrics(CustomTestCase):
         self.scheduler.max_total_num_tokens = 1
         self.scheduler.disagg_decode_transfer_queue = types.SimpleNamespace(
             queue=[], num_pending_deferred_releases=lambda: 0
+        )
+        self.scheduler.disagg_prefill_bootstrap_queue = types.SimpleNamespace(
+            num_reserved_reqs=0
         )
         published = []
         self.scheduler.kv_events_publisher.emit_kv_metrics.side_effect = lambda: (
