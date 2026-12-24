@@ -342,16 +342,6 @@ class TestInt8MoEFusion(unittest.TestCase):
         self.w13.apply.assert_called_once()
         apply_activation.assert_called_once_with(self.w13.apply.return_value)
 
-    def test_default_off_skips_fused_operator_lookup(self):
-        with envs.SGLANG_NPU_ENABLE_FUSED_GMM_SWIGLU_QUANT.override(False):
-            runner = self._make_runner()
-        runner_input = ascend.AscendRunnerInput(
-            self.x, self.scale, torch.tensor([2, 0, 1]), 1
-        )
-        runner.run(runner_input, self.info, {})
-        self.loader.assert_not_called()
-        self.w13.apply.assert_called_once()
-
     def test_w4a8_rejects_unsupported_bias(self):
         runner_input = ascend.AscendRunnerInput(
             self.x, self.scale, torch.tensor([2, 0, 1]), 1

@@ -30,10 +30,15 @@ from sglang.srt.layers.moe.utils import (
     is_draft_moe_model,
 )
 from sglang.srt.utils import is_hip, is_npu, is_sail, is_xpu
+from sglang.srt.utils.aiter import use_aiter
 
 _is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
+_use_aiter = use_aiter()
+
+if _use_aiter:
+    from sglang.kernels.ops.moe.rocm_dsv4_tp_router import hash_router_quant
 
 
 class HashTopK(nn.Module):
@@ -242,6 +247,32 @@ class HashTopK(nn.Module):
         assert input_ids.shape[0] == hidden_states.shape[0] == router_logits.shape[0], (
             f"{input_ids.shape=} {hidden_states.shape=} {router_logits.shape=}"
         )
+
+        if (
+            _use_aiter
+            and num_token_non_padded is None
+            and expert_location_dispatch_info is None
+        ):
+            # DeepSeek-V4 TP router: the hash top-k also emits the stage1 quant its sort
+            # takes; the arming caller checked everything after this branch is a no-op
+            routed = hash_router_quant(
+                self,
+                hidden_states,
+                router_logits,
+                input_ids,
+                self.tid2eid,
+                self.routed_scaling_factor,
+            )
+            if routed is not None:
+                topk_weights, topk_ids = routed
+                get_global_expert_distribution_recorder().on_select_experts(
+                    topk_ids=topk_ids[:, :-1]
+                )
+                return StandardTopKOutput(
+                    topk_weights=topk_weights,
+                    topk_ids=topk_ids,
+                    router_logits=router_logits,
+                )
 
         if _is_xpu:
             topk_weights, topk_ids = self._forward_xpu(router_logits, input_ids)

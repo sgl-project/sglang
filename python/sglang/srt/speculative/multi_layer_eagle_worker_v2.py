@@ -74,7 +74,6 @@ from sglang.srt.speculative.multi_layer_eagle_draft_extend_cuda_graph_runner imp
     OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.multi_layer_eagle_utils import (
-    boundary_kv_fix_enabled,
     compute_widened_draft_extend_locs_positions,
     fill_widened_draft_extend_inputs_triton,
     rotate_input_ids,
@@ -109,6 +108,30 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _rotate_mm_input_embeds(
+    mm_input_embeds: torch.Tensor,
+    extend_start_loc: torch.Tensor,
+    extend_seq_lens: torch.Tensor,
+    extend_seq_lens_cpu: Optional[list[int]] = None,
+) -> torch.Tensor:
+    rotated = torch.empty_like(mm_input_embeds)
+    if extend_seq_lens_cpu is not None:
+        start = 0
+        for length in extend_seq_lens_cpu:
+            if length > 1:
+                rotated[start : start + length - 1] = mm_input_embeds[
+                    start + 1 : start + length
+                ]
+            start += length
+        return rotated
+    for start, length in zip(extend_start_loc.tolist(), extend_seq_lens.tolist()):
+        if length > 1:
+            rotated[start : start + length - 1] = mm_input_embeds[
+                start + 1 : start + length
+            ]
+    return rotated
 
 
 def draft_step_capture_mode(
@@ -202,6 +225,9 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
             "InklingForConditionalGenerationMTP",
             "GigaChat35ForCausalLMNextN",
         ]
+        self.draft_consumes_mm_input_embeds = bool(
+            getattr(self.draft_runner.model, "consumes_mm_input_embeds", False)
+        )
         self.tree_mask_mode = default_tree_mask_mode()
         self.plan_stream, self.plan_stream_ctx = get_plan_stream(self.device)
 
@@ -248,6 +274,16 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         ):
             super().init_cuda_graphs()
 
+    def cuda_graph_runners(self) -> list:
+        # The draft-extend runner is a composite: its per-step runners hold the
+        # graphs (the single-graph variant captures into the first of them).
+        extend = self.cuda_graph_runner_for_draft_extend
+        return [
+            *self.draft_worker.cuda_graph_runners(),
+            self.cuda_graph_runner,
+            *(extend.runners if extend is not None else ()),
+        ]
+
     def mtp_model_runner(self, step: int):
         return self.draft_runner_list[step]
 
@@ -259,8 +295,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         self.boundary_kv_stash_hiddens = None
         self.boundary_kv_stash_valid_lens = None
         if not (
-            boundary_kv_fix_enabled()
-            and self.topk == 1
+            self.topk == 1
             and self.speculative_num_steps > 1
             # The fix stashes the mamba/sconv boundary state, so it only applies
             # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
@@ -272,16 +307,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         target_hidden_size = self.target_worker.model_runner.model_config.hidden_size
         if draft_hidden_size != target_hidden_size:
             logger.warning(
-                "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX disabled: draft hidden size %d != "
+                "Skipping boundary KV repair: draft hidden size %d != "
                 "target hidden size %d (the stash holds verify hiddens).",
                 draft_hidden_size,
                 target_hidden_size,
             )
             return
-        if self.req_to_token_pool.holds_state_slots:
-            target_pool = self.target_worker.model_runner.token_to_kv_pool
-            conv_state = target_pool.layer_router.part_view(STATE_PART).mamba_cache.conv
-            self.draft_extend_num_warmup_tokens = min(conv_state[0].shape[2:])
+        target_pool = self.target_worker.model_runner.token_to_kv_pool
+        conv_state = target_pool.layer_router.part_view(STATE_PART).mamba_cache.conv
+        self.draft_extend_num_warmup_tokens = min(conv_state[0].shape[2:])
         self.draft_extend_num_front_tokens = (
             self.speculative_num_steps - 1 + self.draft_extend_num_warmup_tokens
         )
@@ -299,7 +333,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 (req_pool_size,), dtype=torch.int32
             )
         logger.info(
-            "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX on: draft-extend windows widened by "
+            "Boundary KV repair widens draft-extend windows by "
             "%d front rows (%d conv warm-up).",
             front,
             self.draft_extend_num_warmup_tokens,
@@ -437,32 +471,23 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         tic = time.perf_counter()
         before_mem = get_available_gpu_memory(self.device, self.gpu_id)
 
-        if not _is_npu:
-            # Every step must refresh metadata in-graph or stage it before replay.
-            draft_backend = self.draft_runner_list[0].attn_backend
-            backend_supports_single_cg = all(
-                runner.attn_backend.draft_extend_metadata_captured_in_graph()
-                or runner.attn_backend.supports_draft_extend_metadata_staging
-                for runner in self.draft_runner_list
+        # NPU updates lengths in the backend. A combined CUDA graph needs
+        # every step to refresh metadata in-graph or stage it before replay.
+        use_single_graph = not _is_npu and all(
+            runner.attn_backend.draft_extend_metadata_captured_in_graph()
+            or runner.attn_backend.supports_draft_extend_metadata_staging
+            for runner in self.draft_runner_list
+        )
+        if use_single_graph:
+            self.cuda_graph_runner_for_draft_extend = (
+                OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
             )
-            if envs.SGLANG_ENABLE_SINGLE_CG_DRAFT.get() and backend_supports_single_cg:
-                self.cuda_graph_runner_for_draft_extend = (
-                    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-                )
-            else:
-                if envs.SGLANG_ENABLE_SINGLE_CG_DRAFT.get():
-                    logger.warning(
-                        "SGLANG_ENABLE_SINGLE_CG_DRAFT is on but %s cannot refresh "
-                        "its draft-extend metadata for a combined graph; falling back "
-                        "to per-step draft graphs.",
-                        type(draft_backend).__name__,
-                    )
-                self.cuda_graph_runner_for_draft_extend = (
-                    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-                )
         else:
-            # NPU length updates live in the backend. Keep one graph per step;
-            # combined multi-step NPU capture is not enabled here.
+            if not _is_npu:
+                logger.warning(
+                    "A draft backend cannot refresh metadata for a combined graph. "
+                    "Falling back to per-step draft graphs."
+                )
             self.cuda_graph_runner_for_draft_extend = (
                 MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
             )
@@ -638,6 +663,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         target_hidden_states: torch.Tensor,
         next_token_ids: torch.Tensor,
         iteration_ids: Optional[IterationIds] = None,
+        mm_input_embeds: Optional[torch.Tensor] = None,
     ):
         """
         Run draft model extend to correctly fill the KV cache.
@@ -699,6 +725,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 forward_batch.extend_seq_lens,
                 next_token_ids,
             )
+            if self.draft_consumes_mm_input_embeds and mm_input_embeds is not None:
+                forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
+                    mm_input_embeds,
+                    forward_batch.extend_start_loc,
+                    forward_batch.extend_seq_lens,
+                    forward_batch.extend_seq_lens_cpu,
+                )
+                forward_batch.replace_embeds = None
+                forward_batch.replace_positions = None
 
         self._seed_boundary_kv_stash(forward_batch, target_hidden_states)
 
@@ -767,6 +802,21 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                     forward_batch.extend_seq_lens,
                     topk_index,
                 )
+                if (
+                    forward_batch.mm_input_embeds is not None
+                    and step < self.speculative_num_steps - 1
+                ):
+                    source_mm_embeds = (
+                        step_forward_batch.mm_input_embeds
+                        if step_forward_batch.mm_input_embeds is not None
+                        else forward_batch.mm_input_embeds
+                    )
+                    forward_batch.mm_input_embeds = _rotate_mm_input_embeds(
+                        source_mm_embeds[: forward_batch.mm_input_embeds.shape[0]],
+                        forward_batch.extend_start_loc,
+                        forward_batch.extend_seq_lens,
+                        forward_batch.extend_seq_lens_cpu,
+                    )
 
         next_draft_input = EagleDraftInput(
             topk_p=torch.cat(topk_p_list, dim=1),
@@ -1218,6 +1268,7 @@ class MultiLayerEagleWorkerV2(BaseSpecWorker):
                         batch_output.logits_output.hidden_states,
                         batch_output.next_token_ids,
                         iteration_ids=iteration_ids,
+                        mm_input_embeds=batch_output.logits_output.mm_input_embeds,
                     )
                 )
             return batch_output

@@ -147,6 +147,9 @@ class TestMxfp8MoeScaleLayout(CustomTestCase):
             def is_flashinfer_trtllm_routed(self):
                 return False
 
+            def is_flashinfer_prims_ts(self):
+                return False
+
             def is_deep_gemm(self):
                 return False
 
@@ -415,57 +418,6 @@ class TestApplyFp8LinearScaleDispatch(CustomTestCase):
         self.assertEqual(tuple(seen_scales[0].shape), (input.shape[0], 1))
         self.assertEqual(tuple(seen_scales[1].shape), (input.shape[0], 1))
 
-    def test_linear_methods_forward_fused_scalar_tuple(self):
-        import sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 as compressed_fp8
-        import sglang.srt.layers.quantization.fp8 as native_fp8
-
-        input, qinput, weight, input_scale, weight_scale = self._make_inputs(
-            torch.float16
-        )
-
-        class Layer:
-            pass
-
-        layer = Layer()
-        layer.weight = weight
-        layer.weight_scale = weight_scale
-        layer.input_scale = input_scale
-
-        native_method = native_fp8.Fp8LinearMethod.__new__(native_fp8.Fp8LinearMethod)
-        native_method.use_marlin = False
-        native_method.use_mxfp8 = False
-        native_method.block_fp8_as_mxfp8 = False
-        native_method.block_quant = False
-        native_method.cutlass_fp8_supported = True
-        native_method.use_per_token_if_dynamic = False
-
-        compressed_method = compressed_fp8.CompressedTensorsW8A8Fp8.__new__(
-            compressed_fp8.CompressedTensorsW8A8Fp8
-        )
-        compressed_method.weight_block_size = None
-
-        fused_input = (qinput, input_scale, input.dtype)
-        with patch.object(native_fp8, "apply_fp8_linear") as native_apply:
-            native_apply.return_value = torch.empty(
-                (qinput.shape[0], weight.shape[1]), dtype=input.dtype
-            )
-            native_method.apply(layer, fused_input)
-            self.assertIs(native_apply.call_args.kwargs["input_scale"], input_scale)
-            self.assertEqual(
-                native_apply.call_args.kwargs["pre_quant_output_dtype"], input.dtype
-            )
-
-        with patch.object(compressed_fp8, "apply_fp8_linear") as compressed_apply:
-            compressed_apply.return_value = torch.empty(
-                (qinput.shape[0], weight.shape[1]), dtype=input.dtype
-            )
-            compressed_method.apply_weights(layer, fused_input)
-            self.assertIs(compressed_apply.call_args.kwargs["input_scale"], input_scale)
-            self.assertEqual(
-                compressed_apply.call_args.kwargs["pre_quant_output_dtype"],
-                input.dtype,
-            )
-
 
 class TestApplyFp8LinearPrequantOutputDtype(CustomTestCase):
     """apply_fp8_linear with a pre-quantized fp8 activation must emit the
@@ -601,6 +553,8 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
     FP8_DTYPE = torch.float8_e4m3fn
 
     def _run(self, output_dtype):
+        from sglang.srt.hardware_backend.sail.quantization import fp8 as sail_fp8
+
         M, K, N = 4, 128, 64
         qinput = torch.zeros(M, K, dtype=self.FP8_DTYPE, device="cpu")
         # apply_fp8_linear takes the weight as [K, N] and hands its transpose to
@@ -613,13 +567,18 @@ class TestSailDeepGemmPrequantOutputDtype(CustomTestCase):
         gemm_calls = []
 
         def fake_gemm_nt_f8f8bf16(a, a_scale, b, b_scale, out):
+            torch.testing.assert_close(a_scale, input_scale.expand(M, 1))
             gemm_calls.append((a, b, out))
             out.fill_(1.0)
 
         with (
-            patch.object(fp8_utils, "_is_sail", True),
+            patch.object(
+                fp8_utils,
+                "_sail_channelwise_fp8_linear",
+                sail_fp8.try_channelwise_fp8_linear,
+            ),
             patch.object(fp8_utils.deep_gemm_wrapper, "ENABLE_JIT_DEEPGEMM", True),
-            patch.object(fp8_utils, "get_device_sm", lambda: 90),
+            patch.object(sail_fp8, "get_device_sm", return_value=90),
             patch.object(
                 fp8_utils,
                 "get_platform",
