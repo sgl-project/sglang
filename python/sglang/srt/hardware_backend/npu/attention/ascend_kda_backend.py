@@ -38,8 +38,11 @@ class _AscendKDAExtendKernel:
         **kwargs,
     ):
         chunk_size = 64
-        q = l2norm_fwd(q.contiguous())
-        k = l2norm_fwd(k.contiguous())
+        # l2norm_fwd natively handles last-dim-contiguous strided Q/K views
+        # from mixed_qkv.split(...).unflatten(...).unsqueeze(0), avoiding two
+        # full-tensor .contiguous() copies before normalization.
+        q = l2norm_fwd(q)
+        k = l2norm_fwd(k)
         v = v.contiguous()
         g = g.contiguous()
         beta = beta.contiguous()
