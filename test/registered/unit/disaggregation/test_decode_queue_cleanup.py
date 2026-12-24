@@ -2,7 +2,7 @@ import threading
 import unittest
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -1223,21 +1223,36 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         after.send_metadata.assert_called_once_with("d")
 
     def test_saturated_sender_falls_back_inline(self):
+        """A full worker must deliver the next payload before submit returns."""
+        started = threading.Event()
         release = threading.Event()
+        delivered = []
         sender = _AsyncMetadataSender(max_pending=1)
-        stalled = Mock(spec=CommonKVReceiver)
-        stalled._is_send_cancelled.return_value = False
-        stalled.send_metadata.side_effect = lambda *args, **kwargs: release.wait(5)
-        healthy = Mock(spec=CommonKVReceiver)
-        healthy._is_send_cancelled.return_value = False
+
+        def send_stalled(payload, *, timeout_started=False):
+            started.set()
+            release.wait(5)
+            delivered.append(payload)
+
+        def send_healthy(payload, *, timeout_started=False):
+            delivered.append(payload)
+
+        stalled = SimpleNamespace(
+            _is_send_cancelled=lambda: False, send_metadata=send_stalled
+        )
+        healthy = SimpleNamespace(
+            _is_send_cancelled=lambda: False, send_metadata=send_healthy
+        )
 
         try:
             sender.submit(stalled, ("stalled",), {})
+            self.assertTrue(started.wait(5))
             sender.submit(healthy, ("healthy",), {})
-            healthy.send_metadata.assert_called_once_with("healthy")
+            self.assertEqual(delivered, ["healthy"])
         finally:
             release.set()
             sender.close()
+        self.assertEqual(delivered, ["healthy", "stalled"])
 
 
 class TestNonBlockingMetadataPublishStream(CustomTestCase):
