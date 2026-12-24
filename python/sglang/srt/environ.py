@@ -1527,7 +1527,7 @@ class Envs:
     # ModelSlim QuaRot target: use checkpoint-local vocab and fold Q into the FC
     # weights at load time. False preserves the existing loading behavior.
     SGLANG_NPU_GLM_DSPARK_APPLY_QUAROT_TO_DRAFT = EnvBool(False)
-    # Fuse the replicated GLM-5.3-Flash MXFP8 shared expert on Ascend 950.
+    # Fuse a single replicated MXFP8 shared expert into MegaMoE on Ascend 950.
     SGLANG_ENABLE_NPU_MEGA_MOE_SHARED = EnvBool(False)
     # Optional Ascend 950 per-rank prefill ceiling after CP sharding.
     # Zero uses the full prefill budget. Oversized inputs fail before launch.

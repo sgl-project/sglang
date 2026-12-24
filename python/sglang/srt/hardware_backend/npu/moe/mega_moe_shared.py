@@ -60,7 +60,6 @@ def try_mega_moe_forward(moe, hidden_states, forward_batch) -> torch.Tensor | No
         return None
     if (
         not envs.SGLANG_ENABLE_NPU_MEGA_MOE_SHARED.get()
-        or getattr(moe.config, "model_type", None) != "glm5_next_text"
         or moe.is_nextn
         or moe.is_hash
         or moe._fuse_shared_experts_inside_sbo
