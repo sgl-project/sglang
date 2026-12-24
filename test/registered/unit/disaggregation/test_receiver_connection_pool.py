@@ -240,7 +240,11 @@ class TestReceiverControlMessages(CustomTestCase):
             num_draft_entries=0,
         )
         # The mori package imports conn.py, so this needs the stub of setUpClass.
-        from sglang.srt.disaggregation.mori.buffers import BufferKeys, BufferKind
+        from sglang.srt.disaggregation.mori.buffers import (
+            BufferKeys,
+            BufferKind,
+            MoriBufferDesc,
+        )
 
         manager._local_keys = BufferKeys.for_buffers([0x1000], [0x2000], [[0x3000]])
         mori_descs = {
@@ -248,13 +252,17 @@ class TestReceiverControlMessages(CustomTestCase):
             BufferKind.AUX: b"aux-desc",
             BufferKind.STATE: b"state-desc",
         }
-        manager.transport = SimpleNamespace(
+        transport = manager.transport = SimpleNamespace(
             session_id="mooncake-peer",
             agent_name="nixl-peer",
             agent_metadata=b"agent-desc",
             engine_key="mori-peer",
             engine_desc_blob=b"engine-desc",
-            mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
+        )
+        transport.export_buffers = lambda keys: MoriBufferDesc(
+            engine_key=transport.engine_key,
+            engine_desc=transport.engine_desc_blob,
+            mem_descs=[mori_descs[key.kind] for key in keys],
         )
         if backend == "mooncake":
             attach_mooncake_transport(
@@ -294,13 +302,15 @@ class TestReceiverControlMessages(CustomTestCase):
         sender, _ = self._make_receiver("mori")
         prefill = sender.kv_mgr
         prefill.disaggregation_mode = DisaggregationMode.PREFILL
-        prefill.decode_kv_args_table = {}
         prefill._peers = {}
-        prefill.transport.import_registration = Mock()
+        prefill._peer_engines = {}
+        prefill.transport.import_buffers = Mock()
         prefill.transfer_lock = threading.Lock()
         prefill.request_status[17] = KVPoll.WaitingForInput
         prefill.send_kvcache = Mock(return_value=[])
-        prefill.validate_aux_buffers = Mock(wraps=prefill.validate_aux_buffers)
+        prefill.validate_aux_buffers_by_count = Mock(
+            wraps=prefill.validate_aux_buffers_by_count
+        )
         indices = np.array([0], dtype=np.int32)
 
         def register_peer(width):
@@ -312,30 +322,33 @@ class TestReceiverControlMessages(CustomTestCase):
             info = self._parse_mori_registration(
                 decode.build_receiver_registration_message()
             )
-            prefill._add_remote_peer(info)
-            return SimpleNamespace(
-                engine_key=info.engine_key, is_dummy=False, dst_kv_indices=indices
-            )
+            prefill._on_register(info)
+            return prefill._peers[info.engine_key]
 
+        transfer = SimpleNamespace(is_dummy=False, dst_kv_indices=indices)
         with get_context().override_server_args(
             disaggregation_enable_kv_checksum=False
         ):
             good = register_peer(64)
             bad = register_peer(32)
-            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
-            prefill.transfer_infos = {17: {good.engine_key: good}}
+            self.assertIsNone(good.layout_rejection)
+            self.assertIn("metadata buffer layout mismatch", bad.layout_rejection)
+            self.assertEqual(prefill.validate_aux_buffers_by_count.call_count, 2)
+            prefill.transfer_infos = {17: {good: transfer}}
             for _ in range(2):
                 prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
             self.assertEqual(prefill.send_kvcache.call_count, 2)
 
-            prefill.transfer_infos[17][bad.engine_key] = bad
+            prefill.transfer_infos[17][bad] = transfer
             prefill.send_kvcache.reset_mock()
             with self.assertRaisesRegex(ValueError, "metadata buffer layout mismatch"):
                 prefill._submit_kv_transfer(17, indices, slice(0, 1), False)
             prefill.send_kvcache.assert_not_called()
-            self.assertEqual(prefill.validate_aux_buffers.call_count, 2)
+            self.assertEqual(prefill.validate_aux_buffers_by_count.call_count, 2)
 
     def test_mori_rdma_uses_registered_decode_stride(self):
+        from sglang.test.mori_utils import mori_peer
+
         receiver, _ = self._make_receiver("mori")
         decode = receiver.kv_mgr
         decode.kv_args.aux_item_lens = [128]
@@ -345,12 +358,16 @@ class TestReceiverControlMessages(CustomTestCase):
 
         sender, _ = self._make_receiver("mori")
         prefill = sender.kv_mgr
-        prefill._peers = {
-            info.engine_key: SimpleNamespace(keys=decode._local_keys, remote=object())
-        }
+        peer = mori_peer(
+            info.engine_key,
+            addr=info.addr,
+            remote=object(),
+            keys=info.keys,
+            layout=info.layout,
+        )
         prefill._submission_local = SimpleNamespace(statuses=None)
         prefill.transport.write_all = Mock(return_value=[])
-        prefill.send_aux_rdma(info, prefill_aux_index=2, dst_aux_index=3, room=17)
+        prefill.send_aux_rdma(peer, prefill_aux_index=2, dst_aux_index=3, room=17)
         (copy,) = prefill.transport.write_all.call_args.kwargs["copies"]
         self.assertEqual(copy.ranges.tolist(), [[128, 384, 64]])
 
@@ -374,17 +391,26 @@ class TestReceiverControlMessages(CustomTestCase):
         legacy_info = self._parse_mori_registration(
             decode.build_receiver_registration_message()[:-1]
         )
-        legacy_info.dst_aux_mem_descs = [b"aux-0", b"aux-1"]
+        self.assertIsNone(legacy_info.layout.aux_item_lens)
+        legacy_peer = mori_peer(
+            legacy_info.engine_key,
+            addr=legacy_info.addr,
+            remote=object(),
+            num_kv=1,
+            num_aux=2,
+            num_state=[1],
+            layout=legacy_info.layout,
+        )
         sent = []
         prefill._send_multipart_locked = lambda endpoint, parts, is_ipv6=False: (
             sent.append((endpoint, parts))
         )
         prefill.transport.write_all.reset_mock()
         prefill.send_aux_rdma(
-            legacy_info, prefill_aux_index=0, dst_aux_index=3, room=17
+            legacy_peer, prefill_aux_index=0, dst_aux_index=3, room=17
         )
         prefill.send_kv_status_message(
-            targets=[(legacy_info.endpoint, legacy_info.dst_port)],
+            targets=[legacy_info.addr],
             bootstrap_room=17,
             status=KVPoll.Success,
         )
@@ -516,9 +542,9 @@ class TestReceiverControlMessages(CustomTestCase):
                 if backend == "mori":
                     info = self._parse_mori_registration(frames)
                     legacy = self._parse_mori_registration(frames[:-1])
-                    self.assertEqual(info.dst_aux_item_lens, [64])
-                    self.assertIsNone(legacy.dst_aux_item_lens)
-                    self.assertEqual(info.dst_kv_layer_ids, [7])
+                    self.assertEqual(info.layout.aux_item_lens, [64])
+                    self.assertIsNone(legacy.layout.aux_item_lens)
+                    self.assertEqual(info.layout.kv_layer_ids, [7])
                     continue
                 if backend == "nixl":
                     info = nixl_legacy.parse_register(frames[1:])

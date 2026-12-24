@@ -1729,7 +1729,6 @@ class TestQwen4StateWire(unittest.TestCase):
                 expected = [bytearray(x) for x in destinations]
                 manager = object.__new__(MoriKVManager)
                 manager.pp_size = manager.state_tp_size = 1
-                manager._peers = {"decode": SimpleNamespace(remote=None)}
 
                 def write(*, remote, src, dst, plan):
                     for begin, end, count in plan.tolist():
@@ -1740,7 +1739,9 @@ class TestQwen4StateWire(unittest.TestCase):
 
                 manager._submit_batch_transfer_plan = write
                 kwargs = dict(
-                    peer_info=SimpleNamespace(decode_tp_size=1, engine_key="decode"),
+                    peer=SimpleNamespace(
+                        layout=SimpleNamespace(attn_tp_size=1), remote=None
+                    ),
                     src_state_indices=np.array([2], dtype=np.int32),
                     dst_state_indices=np.array([3], dtype=np.int32),
                     src_keys=[0, 1],
@@ -4671,29 +4672,112 @@ class TestMoriLegacyControlMessages(_MoriTestCase):
         )
         self.assertEqual(handled, [AbortNotification(room=2)])
 
-    def test_import_registration_unpacks_descriptors_and_preserves_none_state(self):
-        """MoriTransport.import_registration unpacks engine and buffer blobs
-        without calling MemoryDesc.unpack on an elided None state buffer."""
+    def test_export_buffers_packs_registered_buffers_in_order(self):
+        """MoriTransport.export_buffers packs the engine and each requested
+        key's MemoryDesc in key order, with None for a zero-length key."""
         from sglang.srt.disaggregation.mori import transport as mori_transport
+        from sglang.srt.disaggregation.mori.buffers import MoriBufferDesc
+
+        engine = Mock()
+        engine.get_engine_desc.return_value = SimpleNamespace(
+            key="local", pack=lambda: b"local-engine"
+        )
+        engine.register_memory.side_effect = lambda ptr, length, device, loc: (
+            SimpleNamespace(
+                pack=lambda p=ptr, n=length, d=device, kind=loc: (
+                    f"{p:#x}:{n}:{d}:{kind}".encode()
+                )
+            )
+        )
+        transport = mori_transport.MoriTransport(engine=engine)
+        fake_loc = SimpleNamespace(CPU="cpu", GPU="gpu")
+        with patch.object(mori_transport, "MemoryLocationType", fake_loc):
+            transport.register("kv", 0x1000, 64, 0)
+            transport.register("aux", 0x2000, 16, -1)
+            transport.register("elided", 0x3000, 0, 0)
+            transport.register("state", 0x4000, 32, 0)
+
+        self.assertEqual(engine.register_memory.call_count, 3)
+        self.assertEqual(
+            transport.export_buffers(["kv", "aux", "elided", "state"]),
+            MoriBufferDesc(
+                engine_key="local",
+                engine_desc=b"local-engine",
+                mem_descs=[
+                    b"0x1000:64:0:gpu",
+                    b"0x2000:16:-1:cpu",
+                    None,
+                    b"0x4000:32:0:gpu",
+                ],
+            ),
+        )
+        self.assertEqual(
+            transport.export_buffers(["state", "elided", "kv"]),
+            MoriBufferDesc(
+                engine_key="local",
+                engine_desc=b"local-engine",
+                mem_descs=[b"0x4000:32:0:gpu", None, b"0x1000:64:0:gpu"],
+            ),
+        )
+
+    def test_import_buffers_unpacks_descriptors_and_preserves_none_state(self):
+        """MoriTransport.import_buffers unpacks engine and buffer blobs without
+        calling MemoryDesc.unpack on an elided None state buffer, and registers
+        a peer engine once for all its imports."""
+        from sglang.srt.disaggregation.mori import transport as mori_transport
+        from sglang.srt.disaggregation.mori.buffers import MoriBufferDesc
 
         engine = Mock()
         engine.get_engine_desc.return_value = SimpleNamespace(key="local")
         transport = mori_transport.MoriTransport(engine=engine)
         fake_engine = SimpleNamespace(unpack=lambda b: ("engine", b))
         fake_mem = SimpleNamespace(unpack=lambda b: ("mem", b))
+
+        def desc(*mem_descs, engine_desc=b"peer-engine"):
+            return MoriBufferDesc(
+                engine_key="peer", engine_desc=engine_desc, mem_descs=list(mem_descs)
+            )
+
         with (
             patch.object(mori_transport, "EngineDesc", fake_engine),
             patch.object(mori_transport, "MemoryDesc", fake_mem),
         ):
-            remote = transport.import_registration(
-                engine_desc=b"peer-engine",
-                descs={"kv": b"kv0", "elided": None},
-            )
+            first = transport.import_buffers(desc(b"kv0", None), ["kv", "elided"])
+            # A re-registration of the same engine imports again.
+            second = transport.import_buffers(desc(b"kv1", None), ["kv", "elided"])
+            with self.assertRaisesRegex(ValueError, "different EngineDesc"):
+                transport.import_buffers(
+                    desc(b"kv2", engine_desc=b"other-engine"), ["kv"]
+                )
+            with self.assertRaises(ValueError):
+                transport.import_buffers(desc(b"kv0"), ["kv", "extra"])
 
         engine.register_remote_engine.assert_called_once_with(
             ("engine", b"peer-engine")
         )
-        self.assertEqual(remote.descs, {"kv": ("mem", b"kv0"), "elided": None})
+        self.assertEqual(first.descs, {"kv": ("mem", b"kv0"), "elided": None})
+        self.assertEqual(second.descs, {"kv": ("mem", b"kv1"), "elided": None})
+
+        # The peer engine stays registered until its last import is released.
+        transport.release_remote(first)
+        engine.deregister_remote_engine.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "released twice"):
+            transport.release_remote(first)
+        # A failing deregister keeps the import tracked so the caller can retry.
+        engine.deregister_remote_engine.side_effect = RuntimeError("deregister failed")
+        with self.assertRaisesRegex(RuntimeError, "deregister failed"):
+            transport.release_remote(second)
+        self.assertFalse(second.released)
+        deregister_locked = []
+        engine.deregister_remote_engine.reset_mock(side_effect=True)
+        engine.deregister_remote_engine.side_effect = lambda _desc: (
+            deregister_locked.append(transport._remote_lock.locked())
+        )
+        transport.release_remote(second)
+        self.assertEqual(deregister_locked, [True])
+        engine.deregister_remote_engine.assert_called_once_with(
+            ("engine", b"peer-engine")
+        )
 
         # Unpack every MemoryDesc before mutating the engine with a remote peer.
         engine.register_remote_engine.reset_mock()
@@ -4705,9 +4789,7 @@ class TestMoriLegacyControlMessages(_MoriTestCase):
             patch.object(mori_transport, "MemoryDesc", bad_mem),
         ):
             with self.assertRaisesRegex(ValueError, "corrupt mem desc"):
-                transport.import_registration(
-                    engine_desc=b"peer-engine", descs={"kv": b"bad"}
-                )
+                transport.import_buffers(desc(b"bad"), ["kv"])
         engine.register_remote_engine.assert_not_called()
 
 
@@ -4735,9 +4817,13 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
     def setUpClass(cls):
         super().setUpClass()
         from sglang.srt.disaggregation.mori.buffers import BufferKeys as MoriKeys
+        from sglang.srt.disaggregation.mori.buffers import MoriBufferDesc
+        from sglang.srt.disaggregation.mori.peer import MoriPeer
         from sglang.srt.disaggregation.mori.wire import v1 as mori_v1
 
         cls.mori_keys = MoriKeys
+        cls.mori_desc = MoriBufferDesc
+        cls.mori_peer = MoriPeer
         cls.mori_v1 = mori_v1
         for module in (cls.mori_legacy, mori_v1):
             patcher = patch.object(module, "EngineDesc", _FakeMoriDesc)
@@ -4769,9 +4855,13 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
             keys.state[0][1]: None,
         }
         manager.transport = SimpleNamespace(
+            # A legacy TRANSFER names its decode by engine key.
             engine_key="decode-engine",
-            engine_desc_blob=b"decode-engine",
-            mem_desc_blobs=lambda buffer_keys: [descs[key] for key in buffer_keys],
+            export_buffers=lambda buffer_keys: self.mori_desc(
+                engine_key="decode-engine",
+                engine_desc=b"decode-engine",
+                mem_descs=[descs[key] for key in buffer_keys],
+            ),
         )
         manager.attn_tp_size = 2
         manager.dcp_size = 2
@@ -4779,6 +4869,7 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         manager.local_ip = "10.0.0.2"
         manager.rank_port = 7000
         manager.enable_deferred_decode_kv_release = False
+        manager._peers = {}
         manager._peer_engines = {}
         manager.wire_codec = WireCodec(
             transport=TransportId.MORI,
@@ -4789,7 +4880,10 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
 
     def test_registration_is_the_same_in_both_versions(self):
         manager = self._manager()
-        manager._add_remote_peer = Mock()
+        remote = object()
+        manager.transport.import_buffers = Mock(return_value=remote)
+        manager._prepare_dcp_layout = Mock(return_value=None)
+        manager._validate_peer = lambda peer: peer
         infos = []
         for version in (LEGACY_WIRE, self.HV1_TV1):
             frames = manager.build_registration_frames(version=version)
@@ -4801,26 +4895,81 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         # Mori prefill never reads gpu_id; tv1 omits it from MoriExport.
         self.assertEqual(infos[0].gpu_id, 3)
         self.assertIsNone(infos[1].gpu_id)
-        self.assertEqual(dataclasses.replace(infos[0], gpu_id=None), infos[1])
-        # An hv1 TRANSFER from this rank resolves to its engine key once
-        # _add_remote_peer accepts the registration.
+        self.assertEqual(msgspec.structs.replace(infos[0], gpu_id=None), infos[1])
+        # An hv1 TRANSFER from this rank resolves to its engine key once the
+        # registration is published.
         self.assertEqual(manager._peer_engines, {("10.0.0.2", 7000): "decode-engine"})
         info = infos[1]
         self.assertEqual(info.engine_key, "decode-engine")
-        self.assertEqual(info.engine_desc, b"decode-engine")
-        self.assertEqual(info.dst_kv_mem_descs, [b"kv0", b"kv1"])
-        self.assertEqual(info.dst_aux_mem_descs, [b"aux0"])
-        self.assertEqual(info.dst_aux_item_lens, [64])
-        self.assertEqual(info.dst_state_mem_descs, [[b"state0", None]])
-        self.assertEqual((info.decode_tp_size, info.decode_tp_rank), (2, 1))
-        self.assertEqual((info.dst_dcp_size, info.dst_dcp_rank), (2, 1))
+        self.assertEqual(info.desc.engine_desc, b"decode-engine")
+        self.assertEqual(
+            info.desc.mem_descs, [b"kv0", b"kv1", b"aux0", b"state0", None]
+        )
+        self.assertEqual(info.export_keys, manager._local_keys.flat())
+        self.assertEqual(info.layout.aux_item_lens, [64])
+        self.assertEqual((info.layout.attn_tp_size, info.layout.tp_rank), (2, 1))
+        self.assertEqual((info.layout.dcp_size, info.layout.dcp_rank), (2, 1))
+        manager.transport.import_buffers.assert_called_with(info.desc, info.export_keys)
+        # Each registration publishes a new MoriPeer under the engine key.
+        peer = manager._peers["decode-engine"]
+        self.assertIsInstance(peer, self.mori_peer)
+        self.assertIs(peer.remote, remote)
+        self.assertEqual(
+            (peer.addr, peer.keys, peer.layout),
+            (("10.0.0.2", 7000), info.keys, info.layout),
+        )
+
+    def test_reregistration_keeps_rooms_on_their_peer(self):
+        """A room keeps the MoriPeer current when its TRANSFER arrived; a
+        retry after re-registration neither rebinds nor double-counts it, and
+        a TRANSFER from an unregistered engine fails its room."""
+        from sglang.test.mori_utils import mori_peer
+
+        manager = self._manager()
+        manager.transfer_lock = threading.Lock()
+        manager._status_lock = threading.Lock()
+        manager.request_status = {}
+        manager.transfer_infos = {}
+        manager._closed_rooms = None
+        manager._record_transfer_info_locked = Mock(return_value=None)
+        manager.fail_unregistered_transfer = Mock()
+        old = mori_peer("decode-engine", remote="old")
+        new = mori_peer("decode-engine", remote="new")
+
+        def transfer(engine_key="decode-engine"):
+            return self.mori_conn.TransferInfo(
+                room=5,
+                endpoint="10.0.0.2",
+                dst_port=7000,
+                engine_key=engine_key,
+                dst_kv_indices=np.array([1], dtype=np.int32),
+                dst_aux_index=0,
+                dst_state_indices=[],
+                required_dst_info_num=2,
+                is_dummy=False,
+            )
+
+        manager._publish_peer(old)
+        first = transfer()
+        manager._on_transfer(first)
+        manager._record_transfer_info_locked.assert_called_once_with(5, old, first, 2)
+        manager.transfer_infos = {5: {old: first}}
+
+        manager._publish_peer(new)
+        self.assertIs(manager._peers["decode-engine"], new)
+        manager._on_transfer(transfer())
+        manager._record_transfer_info_locked.assert_called_once()
+        self.assertEqual(manager.transfer_infos, {5: {old: first}})
+
+        manager._on_transfer(transfer(engine_key="unknown"))
+        manager.fail_unregistered_transfer.assert_called_once_with(5, "10.0.0.2", 7000)
 
     def test_rejected_register_leaves_peer_unregistered(self):
-        """A decode whose hv1 REGISTER fails in _add_remote_peer must not enter
+        """A decode whose hv1 REGISTER fails to import must not enter
         _peer_engines or overwrite an earlier valid mapping, so its hv1
         TRANSFER fails through drop_from_unregistered."""
         manager = self._manager()
-        manager._add_remote_peer = Mock(side_effect=RuntimeError("KV geometry differs"))
+        manager._import_peer = Mock(side_effect=RuntimeError("KV geometry differs"))
         manager.drop_from_unregistered = Mock()
         register_frames = manager.build_registration_frames(version=self.HV1_TV1)
         transfer_frames = manager.build_transfer_frames(
