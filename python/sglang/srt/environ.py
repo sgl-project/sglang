@@ -2040,6 +2040,10 @@ class Envs:
     SGLANG_OPT_FREEZE_ENV_READS = EnvBool(
         SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     )
+    # The overlap loop runs the prefill and decode stats reports (log line and
+    # metrics) right after it launches the next batch, not between a result and
+    # that launch.
+    SGLANG_OPT_STATS_AFTER_NEXT_LAUNCH = EnvBool(False)
     # Runtime optimizations that follow SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     # The fused small-field copy gives each field its own blocks and moves aligned fields in 16 B units.
     SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED = EnvBool(

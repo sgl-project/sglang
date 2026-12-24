@@ -1368,6 +1368,7 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         if relay is not None:
             relay.published_seq_lens = accept.new_seq_lens
+            relay.published_static = True  # the verify graph's own buffers
         if on_publish is not None:
             if confidence is not None:
                 on_publish(accept.new_seq_lens, confidence=confidence)

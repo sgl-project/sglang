@@ -322,11 +322,17 @@ class GenerationBatchResult:
                 self.dllm_decision_ready.record()
         self.next_token_ids = _async_d2h(self.next_token_ids)
 
+        accept_lens = self.accept_lens
         if self.accept_lens is not None:
             self.accept_lens = _async_d2h(self.accept_lens)
 
         if self.block_accept_lens is not None:
-            self.block_accept_lens = _async_d2h(self.block_accept_lens)
+            # a worker may pass the accept lengths as both: one copy serves both
+            self.block_accept_lens = (
+                self.accept_lens
+                if self.block_accept_lens is accept_lens
+                else _async_d2h(self.block_accept_lens)
+            )
 
         if self.cap_lens is not None:
             self.cap_lens = _async_d2h(self.cap_lens)

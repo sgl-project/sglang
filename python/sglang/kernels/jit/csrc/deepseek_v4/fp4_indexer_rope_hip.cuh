@@ -3,6 +3,8 @@
 /// the slot axis transposed as a 16 x 4 tile -- the bytes `store_fp4_index_k_cache_split` writes.
 /// With kPage8 the same bytes of a page hold eight 8-slot pages in aiter's row-group layout
 /// (`pack_kv_cache(page_size=8)`): payload `[8, 4 (t % 4), 4 (chunk), 2 (t / 4), 16]`, scales `[8, 4, 8]`.
+/// With kNatural (gfx1250) the same bytes hold the natural layout that aiter's gfx1250 OPUS
+/// MQA-logits kernels read: payload `[npages, kPageSize, 64]` and scales `[npages, kPageSize, 4]`.
 
 #pragma once
 
@@ -33,6 +35,7 @@ template <
     uint32_t kPageSize,
     uint32_t kRatio,
     bool kPage8,
+    bool kNatural,
     typename PosT>
 __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void flash_index_k_split_kernel(
     const IndexKSplitParams params) {
@@ -84,6 +87,19 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void fla
 
   // slot 0 is reserved: padded graph rows and, at ratio > 1, rows completing no group publish nothing
   if (slot_id <= 0) return;
+  if constexpr (kNatural) {
+    // byte j of the slot is byte j of the key: the head pair at byte lane, the tail pair at lane + 32
+    const auto payload_ptr = params.payload + slot_id * (kHeadDim / 2);
+    payload_ptr[lane] = static_cast<uint8_t>(packed.payload[0]);
+    payload_ptr[kWarpThreads + lane] = static_cast<uint8_t>(packed.payload[1]);
+    if (lane % (kWarpThreads / 2) == 0) {
+      const auto scale_ptr = params.scale + slot_id * (kHeadDim / 32);
+      const auto first = lane / (kWarpThreads / 2);
+      scale_ptr[first] = static_cast<uint8_t>(packed.exponent[0]);
+      scale_ptr[2 + first] = static_cast<uint8_t>(packed.exponent[1]);
+    }
+    return;
+  }
   if constexpr (kPage8) {
     constexpr int64_t kP8 = 8;
     const auto page8 = slot_id / kP8;
@@ -120,13 +136,20 @@ __global__ __launch_bounds__(kFp4RopeWarpsPerCTA* device::kWarpThreads) void fla
 }
 
 /// \brief Host side of `flash_index_k_split_kernel`.
-template <int64_t kHeadDim, int64_t kRopeDim, uint32_t kPageSize, uint32_t kRatio, bool kPage8, bool kUsePDL>
+template <
+    int64_t kHeadDim,
+    int64_t kRopeDim,
+    uint32_t kPageSize,
+    uint32_t kRatio,
+    bool kPage8,
+    bool kNatural,
+    bool kUsePDL>
 struct FlashIndexKSplitKernel {
   static constexpr uint32_t kBlockSize = kFp4RopeWarpsPerCTA * device::kWarpThreads;
 
   template <typename PosT>
   static constexpr auto kernel =
-      flash_index_k_split_kernel<kUsePDL, kHeadDim, kRopeDim, kPageSize, kRatio, kPage8, PosT>;
+      flash_index_k_split_kernel<kUsePDL, kHeadDim, kRopeDim, kPageSize, kRatio, kPage8, kNatural, PosT>;
 
   /// `IndexKKernel::run_index_k`'s arguments, the cache replaced by
   /// \param payload `[npages, 1, 4, kPageSize, 16]` uint8 (the pool's

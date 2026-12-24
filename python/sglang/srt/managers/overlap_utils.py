@@ -122,6 +122,9 @@ class FutureRelayBuffers:
         # these very tensors skip their scatter (strong refs, so ids never recycle).
         self.published_seq_lens: Optional[torch.Tensor] = None
         self.published_bonus: Optional[torch.Tensor] = None
+        # the published tensors are graph buffers a later step rewrites, so the next
+        # batch cannot keep them as its own (it gathers its rows instead)
+        self.published_static = False
 
 
 _offered_relay: Optional[FutureRelayBuffers] = None
@@ -410,6 +413,12 @@ class FutureMap:
         # before publish_ready: a gather behind that event reads them.
         self._bonus_before_publish = False
         self._logged_fused_relay_gather = False
+        # (future_indices, tensor) of the last publish's new seq lens and the last stash's
+        # bonus, when the step published fresh tensors of those rows: the next resolve of
+        # the same future indices takes them
+        self._held_seq_lens: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self._held_bonus: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self._logged_pregathered = False
         if (
             _offered_relay is not None
             and _offered_relay.new_seq_lens.shape[0] == self.req_pool_size
@@ -670,6 +679,28 @@ class FutureMap:
             )
         return bonus_tokens
 
+    def _take_held_rows(
+        self, batch: ScheduleBatch, fi: torch.Tensor
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        """The new seq lens and bonus tensors the last step published for exactly these
+        future indices, which equal what the fused gather would read back from the relay
+        buffers; None when it must gather."""
+        seq, bonus = self._held_seq_lens, self._held_bonus
+        self._held_seq_lens = self._held_bonus = None
+        if seq is None or bonus is None or seq[0] is not fi or bonus[0] is not fi:
+            return None
+        if not self._gathers_bonus_with_seq_lens(batch):
+            return None
+        rows = fi.shape
+        if (
+            seq[1].shape != rows
+            or bonus[1].shape != rows
+            or seq[1].dtype != self.new_seq_lens_buf.dtype
+            or bonus[1].dtype != self.output_tokens_buf.dtype
+        ):
+            return None
+        return seq[1], bonus[1]
+
     def _gathers_bonus_with_seq_lens(self, batch: ScheduleBatch) -> bool:
         """The bonus gather of _resolve_spec_extras can run with the length gather,
         behind publish_ready: the bonus rows were relayed in the forward's graph, no
@@ -694,6 +725,7 @@ class FutureMap:
         self.flush_deferred_relay()
         self._bonus_before_publish = False
         self._pregathered_bonus = None
+        self._held_bonus = None
         self.output_tokens_buf[indices] = bonus_tokens.to(self.output_tokens_buf.dtype)
 
     def resolve_mixed_spec_tails(self, batch: ScheduleBatch) -> None:
@@ -768,7 +800,17 @@ class FutureMap:
             else:
                 self.publish_ready.wait()
         self._pregathered_bonus = None
-        if self._gathers_bonus_with_seq_lens(batch):
+        held = self._take_held_rows(batch, fi) if stream_ordered else None
+        if held is not None:
+            batch.seq_lens, bonus_tokens = held
+            self._pregathered_bonus = (fi, bonus_tokens)
+            if not self._logged_pregathered:
+                self._logged_pregathered = True
+                logger.info(
+                    "Spec relay: committed lengths and bonus tokens taken from the "
+                    "step's published tensors, no gather (first step)."
+                )
+        elif self._gathers_bonus_with_seq_lens(batch):
             batch.seq_lens, bonus_tokens = gather_seq_lens_and_bonus(
                 fi, self.new_seq_lens_buf, self.output_tokens_buf
             )
@@ -826,6 +868,12 @@ class FutureMap:
         if indices.shape[0] == 0:
             return  # DP idle
         relay = self._relay
+        held = None
+        if relay is not None and new_seq_lens is relay.published_seq_lens:
+            if not relay.published_static:
+                held = (indices, new_seq_lens)
+            relay.published_static = False
+        self._held_seq_lens = held
         if relay is not None and new_seq_lens is relay.published_seq_lens:
             relay.published_seq_lens = None
         else:
@@ -867,6 +915,9 @@ class FutureMap:
         self._pregathered_bonus = None
         self._bonus_before_publish = (
             relay is not None and payload.bonus_tokens is relay.published_bonus
+        )
+        self._held_bonus = (
+            (indices, payload.bonus_tokens) if self._bonus_before_publish else None
         )
         if self._bonus_before_publish:
             relay.published_bonus = None
