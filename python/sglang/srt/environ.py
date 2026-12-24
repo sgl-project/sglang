@@ -2286,6 +2286,8 @@ class Envs:
     SGLANG_UOCR_CROP_PREFETCH_MAX_MB = EnvInt(1024)
     # Materialize multimodal SHM segments off the scheduler thread.
     SGLANG_ENABLE_UOCR_ASYNC_SHM_MATERIALIZATION = EnvBool(True)
+    # Replay Unlimited-OCR v2 vision batches from CUDA graphs.
+    SGLANG_ENABLE_UOCR_VISION_GRAPHS = EnvBool(True)
     # SHM bytes materializing at once; past it a request materializes inline.
     SGLANG_UOCR_ASYNC_SHM_MAX_MB = EnvInt(4096)
     # Send processor-owned model_specific_data tensors (crops) through SHM.
