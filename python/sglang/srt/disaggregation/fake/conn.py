@@ -58,6 +58,10 @@ class FakeKVSender(BaseKVSender):
         self.inited = False
         self.waiting_since: Optional[float] = None
 
+    def private_decode_vote(self) -> tuple[int, int]:
+        # Fake transfer has no destination cache or reusable prefix.
+        return 0, 1
+
     def poll(self) -> KVPoll:
         if self.conclude_state is not None:
             return self.conclude_state

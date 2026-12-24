@@ -438,6 +438,16 @@ class PrefillBootstrapQueue:
         req.start_send_idx = decode_prefix_len
         # Base of the staging chunk grid (suffix-relative send coordinates).
         req.disagg_decode_prefix_len = decode_prefix_len
+        cfg = getattr(self.scheduler.tree_cache, "swa_recompute_config", None)
+        if cfg is not None and cfg.pd_min_suffix:
+            # Dummy CP ranks have no receiver metadata. All ranks must plan
+            # the same replay even when only CP rank zero sends KV.
+            vote = getattr(req.disagg_kv_sender, "private_decode_vote", None)
+            votes = torch.tensor(vote() if vote else (1, 0), dtype=torch.int32, device="cpu")
+            if self.scheduler.tp_size > 1:
+                torch.distributed.all_reduce(votes, group=self.scheduler.tp_cpu_group)
+            unsafe, participating = votes.tolist()
+            req.pd_private_decode = not unsafe and participating > 0
         num_pages = self._num_pages_to_send(req, decode_prefix_len)
         req.disagg_kv_sender.init(num_pages, req.metadata_buffer_index)
         req.pending_bootstrap = False
@@ -1462,6 +1472,9 @@ class SchedulerDisaggregationPrefillMixin:
     ) -> None:
         if not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get():
             return
+        if getattr(req, "swa_recompute", None) is not None:
+            # The replay page copy is ordered on the forward stream.
+            return
 
         # Staging sends into positional grid slots, so the early-send boundary
         # must stay stable across the request's batches: snapshot the at-rest
@@ -1573,6 +1586,12 @@ class SchedulerDisaggregationPrefillMixin:
             # that decode used to register the destination row.
             seq_len = min(req.extend_end, transfer_input_len)
             c128_seq_len = transfer_input_len
+            plan = getattr(req, "swa_recompute", None)
+            if plan is not None and plan.is_bounded and (
+                seq_len != transfer_input_len
+                or not self.tree_cache.swa_recompute_config.allows_transfer(req, plan.end)
+            ):
+                raise RuntimeError("invalid bounded replay state at PD handoff")
 
             def _mamba_payload():
                 return [

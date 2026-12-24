@@ -73,6 +73,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.runtime_context import (
     get_device,
+    get_disagg,
     get_memory,
     get_observability,
     get_parallel,
@@ -113,6 +114,7 @@ class TransferInfo:
     is_dummy: bool
     decode_prefix_len: Optional[int] = None
     dst_device_kv_indices: Optional[npt.NDArray[np.int32]] = None
+    private_decode: bool = False
     # Note: always put the optional staging field at the final (it will be set through 'STAGING_RSP' pkg when needed)
     staging: Optional[StagingTransferInfo] = None
 
@@ -138,6 +140,7 @@ class TransferInfo:
             dst_state_indices=dst_state_indices,
             required_dst_info_num=int(msg[7].decode("ascii")),
             is_dummy=is_dummy,
+            private_decode=len(msg) > 10 and msg[10] == b"private-decode-v1",
             decode_prefix_len=(
                 int(msg[8].decode("ascii")) if len(msg) > 8 and msg[8] != b"" else None
             ),
@@ -3305,11 +3308,24 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             np.asarray(device_kv_indices, dtype=np.int32).tobytes()
             if not is_dummy and device_kv_indices is not None
             else b"",
+            # Optional trailing capability. Older senders ignore this field.
+            b"" if get_disagg().disaggregation_decode_enable_radix_cache else b"private-decode-v1",
         ]
 
 
 class MooncakeKVSender(CommonKVSender):
     supports_host_tensor_indices = True
+
+    def private_decode_vote(self) -> tuple[int, int]:
+        """(unsafe, participating) for the prefill TP group."""
+        if self.kv_mgr.is_dummy_cp_rank:
+            return 0, 0
+        peers = self.kv_mgr.transfer_infos.get(self.bootstrap_room, {})
+        safe = bool(peers) and all(
+            info.private_decode and info.decode_prefix_len == 0
+            for info in peers.values()
+        )
+        return int(not safe), 1
 
     @mooncake_trace_func(MooncakeRequestStage.MOONCAKE_SEND)
     def send(

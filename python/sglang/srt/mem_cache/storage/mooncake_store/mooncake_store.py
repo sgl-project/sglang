@@ -1057,9 +1057,16 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             prepared.append((transfer, key_multiplier, start, len(all_component_keys)))
 
         all_exists = self._batch_exist(all_component_keys) if all_component_keys else []
+        # A missing SWA window can eliminate every hybrid endpoint before
+        # we reach the KV-derived pools. Their independent boundaries still
+        # matter for bounded replay, and are already in the same RPC result.
+        query_full = extra_info is not None and extra_info.query_full_prefix
         for transfer, key_multiplier, start, end in prepared:
             if not restorable:
-                break
+                if not query_full:
+                    break
+                if transfer.indices_from_pool != PoolName.KV:
+                    continue
             ex = all_exists[start:end]
             if key_multiplier > 0:
                 page_exists = [

@@ -853,24 +853,37 @@ class DSparkWorkerV2(BaseSpecWorker):
         # afterward, invalidating out_cache_loc.
         device = placement.positions.device
         draft_pool = self._kv_injector.draft_model_runner.token_to_kv_pool
-        if (
-            getattr(draft_pool, "swa_valid_from", None) is not None
-            and batch.encoder_swa_reset is not None
-        ):
-            # A newly placed request's ring holds nothing below its cached prefix.
-            placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
-            if placed:
-                # Pinned copies and a device gather: a list index or a pageable
-                # copy here would wait for the whole target forward.
-                placed_rows = async_h2d(placed, dtype=torch.int64, device=device)
-                valid_from = async_h2d(
-                    [batch.prefix_lens[i] for i in placed],
-                    dtype=torch.int64,
-                    device=device,
-                )
+        if getattr(draft_pool, "swa_valid_from", None) is not None:
+            bounded = [
+                i
+                for i, req in enumerate(batch.reqs)
+                if getattr(getattr(req, "swa_recompute", None), "is_bounded", False)
+            ]
+            if bounded:
+                # Bounded recompute's replay rows are ordinary prefill rows and
+                # receive draft KV from target hidden. Clear any stale slot mask
+                # so a reused request slot keeps those rows visible.
+                placed_rows = async_h2d(bounded, dtype=torch.int64, device=device)
                 draft_pool.set_swa_valid_from(
-                    batch.req_pool_indices.index_select(0, placed_rows), valid_from
+                    batch.req_pool_indices.index_select(0, placed_rows),
+                    torch.zeros(len(bounded), dtype=torch.int64, device=device),
                 )
+            if batch.encoder_swa_reset is not None:
+                # A newly placed request's ring holds nothing below its cached prefix.
+                placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
+                if placed:
+                    # Pinned copies and a device gather: a list index or a pageable
+                    # copy here would wait for the whole target forward.
+                    placed_rows = async_h2d(placed, dtype=torch.int64, device=device)
+                    valid_from = async_h2d(
+                        [batch.prefix_lens[i] for i in placed],
+                        dtype=torch.int64,
+                        device=device,
+                    )
+                    draft_pool.set_swa_valid_from(
+                        batch.req_pool_indices.index_select(0, placed_rows),
+                        valid_from,
+                    )
         # Inject under the draft's TP placement, like the draft and decode paths.
         with self._draft_context():
             self._kv_injector.inject_prefill(

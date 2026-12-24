@@ -544,6 +544,20 @@ class TpModelWorker(BaseTpWorker):
         if self.hicache_layer_transfer_counter is not None:
             self.hicache_layer_transfer_counter.set_consumer(consumer_index)
 
+    def _apply_swa_recompute(
+        self, batch: ScheduleBatch, forward_batch: ForwardBatch
+    ) -> None:
+        from sglang.srt.mem_cache import dsv4_swa_recompute
+
+        counter = self.hicache_layer_transfer_counter
+        if counter is not None and batch.hicache_consumer_index >= 0:
+            # The copied pages may be a load-back of this batch; the copy covers
+            # every layer, so it waits for the whole load.
+            counter.wait_until(counter.num_layers - 1)
+        dsv4_swa_recompute.apply_to_forward(
+            batch.swa_recompute_work, forward_batch, self.model_runner
+        )
+
     def register_hisparse_coordinator(self, coordinator):
         self.model_runner.hisparse_coordinator = coordinator
 
@@ -658,6 +672,12 @@ class TpModelWorker(BaseTpWorker):
             )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
+            if (
+                batch.swa_recompute_work is not None
+                and not self.is_draft_worker
+                and forward_batch.forward_mode.is_extend_without_speculative()
+            ):
+                self._apply_swa_recompute(batch, forward_batch)
         else:
             # FIXME(lsyin): unify the interface of forward_batch
             assert forward_batch is not None

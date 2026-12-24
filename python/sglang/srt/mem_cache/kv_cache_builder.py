@@ -37,6 +37,7 @@ from sglang.srt.configs.hybrid_arch import (
 from sglang.srt.configs.model_config import ModelImpl, is_deepseek_dsa
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_schedule import init_mm_embedding_cache
+from sglang.srt.mem_cache import dsv4_swa_recompute
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -459,6 +460,19 @@ def build_kv_cache(
         enabled=enable_hierarchical_cache or retraction_backup == "host_pool",
     ):
         tree_cache = create_tree_cache(tree_context)
+        dsv4_swa_recompute.maybe_enable(
+            tree_cache=tree_cache,
+            token_to_kv_pool=token_to_kv_pool,
+            model_config=model_config,
+            sliding_window_size=sliding_window_size,
+            retain_window=params.swa_retain_window,
+            page_size=params.page_size,
+            chunked_prefill_size=effective_chunked_prefill_size,
+            draft_reads_swa=not spec_algorithm.is_none(),
+            prefill_aware_swa=bool(
+                getattr(tp_worker.model_runner, "prefill_aware_swa", False)
+            ),
+        )
 
         if (
             enable_hierarchical_cache or retraction_backup == "host_pool"

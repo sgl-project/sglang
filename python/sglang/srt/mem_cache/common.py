@@ -12,6 +12,7 @@ from sglang.kernels.ops.memory.common import (
 )
 from sglang.kernels.ops.memory.common import get_last_loc_kernel as get_last_loc_kernel
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache import dsv4_swa_recompute
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,
@@ -260,6 +261,11 @@ def match_kv_cache(
     max_len = req._compute_max_prefix_len(len(token_ids))
     req.num_matched_prefix_tokens = min(req.prefix_len + req.host_hit_length, max_len)
     req.swa_branching_seqlen = match_result.swa_branching_seqlen
+    if dsv4_swa_recompute.get_config(tree_cache) is not None:
+        req.swa_recompute_full_hit = (
+            match_result.full_kv_hit_length,
+            match_result.last_visited_node_id,
+        )
     # A probe match keeps what it did not report; a new round resets both.
     if match_result.mamba_branching_seqlen is not None:
         req.mamba_branching_seqlen = match_result.mamba_branching_seqlen
@@ -276,6 +282,10 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     assert not req.finished(), f"checkpointing finished request {req.rid}"
     if not req.skip_radix_cache_insert:
         tree_cache.checkpoint(req, up_to=req.extend_end)
+    elif getattr(req, "swa_recompute", None) is not None or getattr(
+        req, "swa_full_only_publish", False
+    ):
+        dsv4_swa_recompute.checkpoint_bounded_full(req, tree_cache)
     # The next extend resumes after this one, published or not.
     req.prefix_len = req.extend_end
 
@@ -419,7 +429,9 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         return
 
     owned_kv_len = req.owned_kv_len()
+    requested_checkpoint = checkpoint
     checkpoint = checkpoint and not req.skip_radix_cache_insert
+    publish_free_ranges = None
     if checkpoint:
         # A tree that takes over component state (mamba) must see the request
         # finished, or the insert forks the state and the slot leaks.
@@ -429,8 +441,20 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         # The fill-id array lags output_ids until the next prepare_for_decode.
         req.refresh_fill_ids()
         tree_cache.checkpoint(req, up_to=owned_kv_len)
+    elif requested_checkpoint:
+        # Bounded replay keeps the ordinary request checkpoint disabled, but
+        # an explicit bounded FULL-only policy publishes complete new suffix
+        # pages at normal finish.
+        publish_free_ranges = dsv4_swa_recompute.publish_finished_bounded_full(
+            req, tree_cache, owned_kv_len
+        )
     # The protected prefix is not this req's to free.
-    tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
+    free_ranges = (
+        publish_free_ranges
+        if publish_free_ranges is not None
+        else [(req.kv.cache_protected_len, owned_kv_len)]
+    )
+    tree_cache.free_kv_row(req.kv, free_ranges)
     tree_cache.unlock(req.lock)
     req.lock = None
     _release_overallocated_kv_indices(

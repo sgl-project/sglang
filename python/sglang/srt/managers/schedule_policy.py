@@ -50,6 +50,7 @@ from sglang.srt.managers.schedule_batch import (
     ScheduleBatch,
     split_cached_prefix_by_tier,
 )
+from sglang.srt.mem_cache import dsv4_swa_recompute
 from sglang.srt.mem_cache.allocator.hisparse import (
     DeepSeekV4HiSparseTokenToKVPoolAllocator,
 )
@@ -254,7 +255,7 @@ class SchedulePolicy:
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
                     logger.info(
-                        "Experimental shortest-prefill-first: queue=%d shortest_uncached=%d",
+                        "Experimental shortest-prefill-first: queue=%d shortest_work=%d",
                         len(waiting_queue),
                         self._shortest_prefill_work(waiting_queue[0]),
                     )
@@ -354,6 +355,12 @@ class SchedulePolicy:
             extra_key = r.extra_key
             cache_salt = r.cache_salt
             match_result = match_kv_cache(r, self.tree_cache, prefix_ids)
+            if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
+                # Refresh even on a miss. Sorting and chunk reservation share
+                # this estimate without changing the prefix used for admission.
+                r._shortest_prefill_prefix = self._estimate_prefill_prefix(
+                    r, len(prefix_ids)
+                )
 
             # NOTE(sang): This logic is for in-batch prefix caching;
             # If there are more than 1 request that have small matching prefix from
@@ -395,12 +402,40 @@ class SchedulePolicy:
                     )
         return temporary_deprioritized
 
+    def _estimate_prefill_prefix(self, r: Req, input_len: int) -> int:
+        baseline = r.num_matched_prefix_tokens
+        cfg = dsv4_swa_recompute.get_config(self.tree_cache)
+        if cfg is None or not dsv4_swa_recompute._plannable(r):
+            return baseline
+
+        # match_kv_cache already recorded the deepest FULL hit. Never walk the
+        # tree again to search for a shorter device hit if host load is blocked.
+        hit = getattr(r, "swa_recompute_full_hit", None)
+        if hit is None:
+            return baseline
+        full_len, node = hit
+        end = min(full_len, r._compute_max_prefix_len(input_len))
+        end = end // cfg.page_size * cfg.page_size
+        start = end - cfg.replay_len
+        if node is None or start <= baseline or start - baseline < cfg.min_gain:
+            return baseline
+        if cfg.is_bounded:
+            if not cfg.allows_transfer(r, end):
+                return baseline
+            alloc_start = end - cfg.allocation_len
+            if alloc_start < 0 or alloc_start % cfg.page_size:
+                return baseline
+        if self.tree_cache.tree_core.is_full_device_evicted(node) and (
+            getattr(r, "swa_recompute_no_load", False)
+            or not dsv4_swa_recompute._can_load(self.tree_cache)
+        ):
+            return baseline
+        return start
+
     @staticmethod
     def _shortest_prefill_work(r: Req) -> int:
-        return max(
-            1,
-            len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens,
-        )
+        prefix = getattr(r, "_shortest_prefill_prefix", r.num_matched_prefix_tokens)
+        return max(1, len(r.origin_input_ids) + len(r.output_ids) - prefix)
 
     @staticmethod
     def _sort_by_shortest_prefill(
@@ -902,6 +937,7 @@ class PrefillAdder:
         request_slot_reserve: int = 0,
         is_chunked_continuation: bool = False,
         replay_len: int = 0,
+        alloc_extra_len: int = 0,
     ):
         """Charge one admitted request against the prefill budgets.
 
@@ -920,7 +956,7 @@ class PrefillAdder:
         ) + replay_len
 
         self.memory_budget.reserve(
-            extend_input_len,
+            raw_extend_input_len + alloc_extra_len,
             max_new_tokens,
             # reserve() already charges one page; add the remaining shard pages.
             extra_tokens=(
@@ -1185,15 +1221,22 @@ class PrefillAdder:
         request_slot_reserve = self._request_slot_reserve_for_req(
             req, extend_input_len=new_len
         )
-        if request_slot_reserve and not self.memory_budget.can_allocate_prefill(
+        alloc_extra = dsv4_swa_recompute.allocation_overhead(req)
+        if (
+            request_slot_reserve or alloc_extra
+        ) and not self.memory_budget.can_allocate_prefill(
             paged_input=(
-                self.ceil_paged_tokens(new_len)
+                self.ceil_paged_tokens(new_len + alloc_extra)
                 + self.per_req_token_overhead
                 + request_slot_reserve
             ),
-            extend_input_len=new_len,
+            extend_input_len=new_len + alloc_extra,
             max_new_tokens=self._swa_new_tokens(req),
             chunk_limit=self.rem_chunk_tokens,
+        ):
+            return req
+        if alloc_extra and not dsv4_swa_recompute.first_chunk_covers(
+            req, req.prefix_len, new_len
         ):
             return req
         # The continuing chunk must fit. Keep reservation outside assert for -O.
@@ -1216,6 +1259,7 @@ class PrefillAdder:
             mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
             request_slot_reserve=request_slot_reserve,
             is_chunked_continuation=True,
+            alloc_extra_len=alloc_extra,
         )
 
         # Return if chunked prefill not finished
@@ -1240,8 +1284,10 @@ class PrefillAdder:
 
     def add_one_req_ignore_eos(self, req: Req):
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
+        alloc_extra = dsv4_swa_recompute.allocation_overhead(req)
         paged_input = (
-            self.ceil_paged_tokens(cand_extend_input_len) + self.per_req_token_overhead
+            self.ceil_paged_tokens(cand_extend_input_len + alloc_extra)
+            + self.per_req_token_overhead
         )
         # Shared Mamba pool: fold the new mamba state's shared-gap cost into the
         # budget gate so admission can't over-commit (0 for baseline / non-Mamba).
@@ -1249,7 +1295,7 @@ class PrefillAdder:
         paged_input += self._request_slot_reserve_for_req(req)
         fits = self.memory_budget.can_allocate_prefill(
             paged_input=paged_input,
-            extend_input_len=cand_extend_input_len,
+            extend_input_len=cand_extend_input_len + alloc_extra,
             max_new_tokens=self._swa_new_tokens(req),
             chunk_limit=self.rem_chunk_tokens,
         )
@@ -1348,6 +1394,7 @@ class PrefillAdder:
                 req.retracted_stain,
                 mamba_gap_reserve=self._mamba_gap_budget_for_req(req),
                 request_slot_reserve=self._request_slot_reserve_for_req(req),
+                alloc_extra_len=alloc_extra,
             )
         else:
             if self.rem_chunk_tokens <= 0:
@@ -1378,6 +1425,7 @@ class PrefillAdder:
                 request_slot_reserve=self._request_slot_reserve_for_req(
                     req, extend_input_len=trunc_len
                 ),
+                alloc_extra_len=alloc_extra,
             )
 
         return self.budget_state()
@@ -1409,7 +1457,10 @@ class PrefillAdder:
             CLIP_MAX_NEW_TOKENS,
         )
         cand_extend_input_len = len(req.full_untruncated_fill_ids) - req.prefix_len
-        total_tokens = cand_extend_input_len + max_new + self.per_req_token_overhead
+        alloc_extra = dsv4_swa_recompute.allocation_overhead(req)
+        total_tokens = (
+            cand_extend_input_len + alloc_extra + max_new + self.per_req_token_overhead
+        )
         # Reserve request and load-back state slots before init_load_back binds
         # the request slot. Reuse this reservation when committing admission.
         mamba_gap_reserve = self._mamba_gap_budget_for_req(req, include_host_hit=True)
@@ -1467,7 +1518,32 @@ class PrefillAdder:
                 ):
                     return AddReqResult.OTHER
 
-            if req.needs_host_load_back():
+            plan = req.swa_recompute
+            if plan is not None and plan.needs_load:
+                # FULL-only load of the recompute path: the window is rebuilt,
+                # so no SWA host hit is charged or moved.
+                with self._lock_node(plan.node, lock_host=True):
+                    if not self.memory_budget.prepare_load_back(
+                        full_tokens=(
+                            dsv4_swa_recompute.full_load_tokens(req, self.tree_cache)
+                            + admission.extend_len
+                            + alloc_extra
+                            + min(max_new, admission.max_new_tokens)
+                            + self.page_size
+                            + mamba_gap_reserve
+                        ),
+                        extend_input_len=admission.extend_len + alloc_extra,
+                        max_new_tokens=min(max_new, admission.max_new_tokens),
+                        swa_host_hit_length=0,
+                        chunk_limit=self.rem_chunk_tokens,
+                    ):
+                        self._defer_staged_for_capacity_if_idle(
+                            req, pool="load_back_budget"
+                        )
+                        return AddReqResult.NO_TOKEN
+                    if not dsv4_swa_recompute.load_for_admission(req, self.tree_cache):
+                        return AddReqResult.OTHER
+            elif req.needs_host_load_back():
                 load_max_new = min(max_new, admission.max_new_tokens)
                 # Reclaim can write back device victims and evict host leaves.
                 # Pin the selected host/aux match until load-back owns its locks.
@@ -1602,6 +1678,7 @@ class PrefillAdder:
         """Select a prefill shape without allocating or publishing cached KV."""
         prefix_len = req.prefix_len + host_hit_length
         extend_len = len(req.full_untruncated_fill_ids) - prefix_len
+        alloc_extra = dsv4_swa_recompute.allocation_overhead(req)
         input_tokens = self.ceil_paged_tokens(extend_len)
         # Whether the request fits whole. Against the raw length under
         # exact-chunk-fill, so a request whose ceiled length would spill is
@@ -1616,7 +1693,7 @@ class PrefillAdder:
                 return AddReqResult.OTHER
         can_admit, chunk_tokens_limit = self._check_prefill_budget(
             req,
-            extend_input_len=extend_len,
+            extend_input_len=extend_len + alloc_extra,
             total_tokens=total_tokens,
             swa_host_hit_length=swa_host_hit_length,
             chunk_limit=chunk_limit,
@@ -1675,6 +1752,9 @@ class PrefillAdder:
             max_new_tokens = 0
             tile_tokens = extend_len
 
+        if not dsv4_swa_recompute.first_chunk_covers(req, prefix_len, extend_len):
+            return AddReqResult.OTHER
+
         if (verdict := self._check_prefill_tile_budget(tile_tokens)) is not None:
             return verdict
 
@@ -1701,6 +1781,7 @@ class PrefillAdder:
                 req, extend_input_len=admission.extend_len
             ),
             replay_len=admission.replay_len,
+            alloc_extra_len=dsv4_swa_recompute.allocation_overhead(req),
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 

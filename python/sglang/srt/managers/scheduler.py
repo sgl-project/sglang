@@ -293,7 +293,7 @@ from sglang.srt.managers.utils import (
     is_health_check_generate_req,
     validate_input_length,
 )
-from sglang.srt.mem_cache import kv_cache_builder
+from sglang.srt.mem_cache import dsv4_swa_recompute, kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
 from sglang.srt.mem_cache.common import (
@@ -3113,6 +3113,7 @@ class Scheduler(
             self._add_request_to_queue(req)
             return
 
+        dsv4_swa_recompute.apply_request_namespace(req, self.tree_cache)
         if recv_req.pp_prefetch_ticketed is True:
             self.tree_cache.bind_prefetch_ticket(req.rid)
         self._maybe_namespace_elastic_radix_cache(req)
@@ -4267,6 +4268,12 @@ class Scheduler(
                 req.time_stats.observe_storage_staging_ready(staging_ready)
                 if not staging_ready:
                     continue
+            recompute_cfg = dsv4_swa_recompute.get_config(self.tree_cache)
+            if recompute_cfg is not None and recompute_cfg.decouple:
+                # Namespace cold misses too: otherwise their FULL-only results
+                # could collide with exact/disabled cache entries.
+                dsv4_swa_recompute.apply_request_namespace(req, self.tree_cache)
+            dsv4_swa_recompute.maybe_plan(req, self.tree_cache)
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
