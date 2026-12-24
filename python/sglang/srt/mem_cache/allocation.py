@@ -33,6 +33,7 @@ from sglang.srt.mem_cache.common import (
     available_and_evictable_str,
     evict_from_tree_cache,
 )
+from sglang.srt.mem_cache.host_indices import bookkeeping_req_to_token
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.requests import RequestTable
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
@@ -94,7 +95,7 @@ def write_cache_indices(
             f"write_cache_indices: {len(prefix_tensors)=} and "
             f"{len(prefix_in_place)=} must both equal the {num_reqs} requests"
         )
-    if req_to_token_pool.req_to_token.device.type == "cpu":
+    if bookkeeping_req_to_token(req_to_token_pool).device.type == "cpu":
         _write_cache_indices_host(
             out_cache_loc,
             req_pool_indices_cpu,
@@ -408,7 +409,7 @@ def _prefix_kv_indices(batch: ScheduleBatch, req: Req) -> tuple[torch.Tensor, bo
     and SWA eviction runs before this call).
     """
     if req.kv.holds_kv:
-        row = batch.req_to_token_pool.req_to_token[req.kv.req_pool_idx]
+        row = bookkeeping_req_to_token(batch.req_to_token_pool)[req.kv.req_pool_idx]
         return row[: req.prefix_len], True
     if req.prefix_len == 0:
         return _EMPTY_PREFIX, False
@@ -424,7 +425,8 @@ def _prefix_last_locs(
     it has no prefix. In-place prefixes (int32 views of held rows) are promoted
     to int64, the dtype their copies had: per row for a few held rows, in one
     gather above ``_HELD_LAST_LOC_MAX_PER_ROW``."""
-    device = batch.req_to_token_pool.req_to_token.device
+    table = bookkeeping_req_to_token(batch.req_to_token_pool)
+    device = table.device
     held = [
         i
         for i, (t, in_place) in enumerate(zip(prefix_tensors, prefix_in_place))
@@ -440,8 +442,7 @@ def _prefix_last_locs(
             dtype=torch.int64,
             pin_memory=is_pin_memory_available(device),
         ).to(device, non_blocking=True)
-        req_to_token = batch.req_to_token_pool.req_to_token
-        gathered = req_to_token[rows_cols[0], rows_cols[1]].to(torch.int64)
+        gathered = table[rows_cols[0], rows_cols[1]].to(torch.int64)
         held_last = {i: gathered[j : j + 1] for j, i in enumerate(held)}
     no_prefix = None
     last_locs = []
@@ -541,7 +542,9 @@ def alloc_for_extend(
         # Paged allocation - build last_loc
         last_loc = _prefix_last_locs(batch, prefix_tensors, prefix_in_place)
         # Capacity views are separate from the logical lengths written below.
-        host_table = batch.req_to_token_pool.req_to_token.device.type == "cpu"
+        host_table = (
+            bookkeeping_req_to_token(batch.req_to_token_pool).device.type == "cpu"
+        )
         alloc_prefix_lens = prefix_lens_cpu if host_table else prefix_lens_device
         alloc_prefix_lens_cpu = prefix_lens_cpu
         alloc_seq_lens = batch.seq_lens_cpu if host_table else batch.seq_lens
@@ -801,7 +804,7 @@ def alloc_for_decode_default(batch: ScheduleBatch, token_per_req: int) -> torch.
 
     batch.maybe_evict_swa()
 
-    table = batch.req_to_token_pool.req_to_token
+    table = bookkeeping_req_to_token(batch.req_to_token_pool)
     host_table = table.device.type == "cpu"
     seq_lens = batch.seq_lens_cpu if host_table else batch.seq_lens
     req_pool_indices = (
@@ -1097,6 +1100,13 @@ def alloc_for_spec_decode(
     num_needed_tokens: int,
     batch: Optional[ScheduleBatch] = None,
 ) -> None:
+    if (
+        isinstance(req_to_token_pool, ReqToTokenPool)
+        and req_to_token_pool.req_to_token_host is not None
+    ):
+        raise RuntimeError(
+            "host-side KV index bookkeeping does not support speculative decoding"
+        )
     # Nothing clamps the write below to the row: an allocation past it lands in
     # the next request's row.
     nxt_kv_lens_list = nxt_kv_lens_cpu.tolist()

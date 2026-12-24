@@ -541,6 +541,8 @@ class ReqToTokenPool:
     state: Optional[StateStorage] = None
     # Whether a row names its request's state slot (the hybrid tables).
     holds_state_slots: bool = False
+    # Optional host mirror of ``req_to_token`` enabled by ``use_host_indices``.
+    req_to_token_host: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -574,8 +576,31 @@ class ReqToTokenPool:
         position are sized to this width."""
         return self.req_to_token.shape[1]
 
+    def _enable_host_indices(self) -> None:
+        self.req_to_token_host = torch.zeros(
+            self.req_to_token.shape, dtype=self.req_to_token.dtype
+        )
+
     def write(self, indices, values):
-        self.req_to_token[indices] = values
+        if self.req_to_token_host is None:
+            self.req_to_token[indices] = values
+            return
+        from sglang.srt.utils.device import async_h2d_tensor
+
+        if not isinstance(indices, tuple):
+            indices = (indices,)
+        host_indices = tuple(
+            i.cpu() if isinstance(i, torch.Tensor) else i for i in indices
+        )
+        host_values = torch.as_tensor(values).cpu().to(self.req_to_token.dtype)
+        device = self.req_to_token.device
+        device_indices = tuple(
+            async_h2d_tensor(i, device) if isinstance(i, torch.Tensor) else i
+            for i in host_indices
+        )
+        device_values = async_h2d_tensor(host_values, device)
+        self.req_to_token[device_indices] = device_values
+        self.req_to_token_host[host_indices] = host_values
 
     def available_size(self):
         return len(self.free_slots)

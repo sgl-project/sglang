@@ -1946,7 +1946,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     comp.cleanup_after_caching_req(req, is_finished=True)
             return
 
-        kv_indices_orig = self.req_to_token_pool.req_to_token[
+        from sglang.srt.mem_cache.host_indices import bookkeeping_req_to_token
+
+        kv_indices_orig = bookkeeping_req_to_token(self.req_to_token_pool)[
             req.kv.req_pool_idx, : len(token_ids)
         ]
 

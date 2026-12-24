@@ -41,6 +41,8 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
 
     # alloc_decode accepts req_to_token_write (one-launch alloc + req_to_token write).
     supports_fused_decode_write = False
+    # True when free pages and index tensors live on the host while KV stays on device.
+    host_indices = False
     # Whether every pool takes its rows from one shared memory, so the prefix
     # cache reclaims an allocation's demand as one; else each pool is its own.
     pools_share_memory = False
@@ -60,6 +62,14 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     def request_id_spaces(self) -> Dict[str, IdSpace]:
         """Each request sub-pool's id space; only a unified chain has any."""
         return {}
+
+    @property
+    def index_device(self) -> torch.device:
+        """The device of index tensors this allocator takes and hands out."""
+        return torch.device("cpu") if self.host_indices else torch.device(self.device)
+
+    def supports_host_index_bookkeeping(self) -> bool:
+        return False
 
     @property
     def state_slots(self):
