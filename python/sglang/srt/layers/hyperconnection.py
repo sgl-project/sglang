@@ -258,10 +258,6 @@ class GatedResidual(nn.Module):
                 and config.hc_per_branch_norm
                 and config.params_dtype == torch.bfloat16
             )
-            self._sm120_boundary_ok = (
-                self._sm120_mix_ok
-                and not envs.SGLANG_DISABLE_SM120_HC_BOUNDARY_FUSION.get()
-            )
             self._mix_up_weight_padded = None
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
@@ -451,7 +447,7 @@ class GatedResidual(nn.Module):
         """Fused SM120 mix for one Qwen request's rows (<= 16), applying a pending combine first;
         None when the operands do not fit it."""
         if not (
-            self._sm120_boundary_ok
+            self._sm120_mix_ok
             and hyper_input.ndim == 2
             and 1 <= hyper_input.shape[0] <= min(16, _sm120_qwen_request_rows())
             and not is_batch_invariant_mode_enabled()
