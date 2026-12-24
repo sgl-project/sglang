@@ -7,6 +7,7 @@ and the platform discovery / lazy initialization mechanism.
 
 import os
 from importlib.metadata import PackageNotFoundError
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -843,6 +844,95 @@ class TestCurrentPlatformLazyInit(CustomTestCase):
             _ = plat_mod.nonexistent_attribute
 
 
+class TestMLUDSABackendValidation(CustomTestCase):
+    def test_explicit_dsa_page_size_survives_model_overrides(self):
+        """MLU defaults must not be overwritten by CUDA's 64-token DSA rule."""
+        from sglang.srt.arg_groups.model_override_base import resolving_view
+        from sglang.srt.arg_groups.model_overrides import deepseek_v2
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for page_size in (None, 1, 16, 32, 64, 128):
+            with self.subTest(page_size=page_size):
+                args = ServerArgs(
+                    model_path="unused",
+                    device="mlu",
+                    page_size=page_size,
+                    cuda_graph_config=CudaGraphConfig(),
+                )
+                hf_config = SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                )
+                args._model_config = SimpleNamespace(
+                    dtype=torch.bfloat16, hf_config=hf_config
+                )
+                handle_mlu_backends(args)
+                with patch.object(
+                    deepseek_v2,
+                    "get_platform",
+                    return_value=SimpleNamespace(
+                        is_mlu=True, is_npu=False, is_xpu=False, is_hip=False
+                    ),
+                ):
+                    overrides = deepseek_v2._deepseek_family_overrides(args, hf_config)
+                self.assertEqual(
+                    overrides.get("page_size", resolving_view(args).page_size),
+                    64 if page_size is None else page_size,
+                )
+
+    def test_dsa_backend_overrides_are_rejected(self):
+        """Explicit reference/CUDA backends must not silently run MLU TMO kernels."""
+        from types import SimpleNamespace
+
+        from sglang.srt.arg_groups.platform_hook import handle_mlu_backends
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.server_args import ServerArgs
+
+        for device, architecture in (
+            ("mlu", "GlmMoeDsaForCausalLM"),
+            ("mlu", "LlamaForCausalLM"),
+            ("cuda", "GlmMoeDsaForCausalLM"),
+        ):
+            for option, value in (
+                ("dsa_prefill_backend", "fa3"),
+                ("dsa_decode_backend", "triton"),
+                ("dsa_paged_mqa_logits_backend", "auto"),
+                ("dsa_paged_mqa_logits_backend", "deepgemm"),
+                ("dsa_paged_mqa_logits_backend", "cutedsl"),
+                ("dsa_paged_mqa_logits_backend", "aiter"),
+                ("dsa_topk_backend", "sgl-kernel"),
+                ("dsa_topk_backend", "torch"),
+                ("dsa_topk_backend", "flashinfer"),
+            ):
+                with self.subTest(
+                    device=device, architecture=architecture, **{option: value}
+                ):
+                    args = ServerArgs(
+                        model_path="unused",
+                        device=device,
+                        cuda_graph_config=CudaGraphConfig(),
+                        **{option: value},
+                    )
+                    args._model_config = SimpleNamespace(
+                        dtype=torch.bfloat16,
+                        hf_config=SimpleNamespace(
+                            architectures=[architecture], index_topk=2048
+                        ),
+                    )
+                    if (
+                        device == "mlu"
+                        and architecture == "GlmMoeDsaForCausalLM"
+                        and value not in ("auto", "sgl-kernel")
+                    ):
+                        with self.assertRaisesRegex(
+                            ValueError, option.replace("_", "-")
+                        ):
+                            handle_mlu_backends(args)
+                    else:
+                        handle_mlu_backends(args)
+
+
 class TestMLUGraphBackendValidation(CustomTestCase):
     def test_async_assert_keeps_mlu_graphs_eager(self):
         """CPU assertion fallbacks in KV writes and embeddings cannot be captured."""
@@ -874,6 +964,7 @@ class TestMLUGraphBackendValidation(CustomTestCase):
                         }
                     ),
                 )
+                args._model_config = SimpleNamespace(hf_config=SimpleNamespace())
                 handle_mlu_backends(args)
                 graph_config = resolving_view(args).cuda_graph_config
                 self.assertEqual(
@@ -899,6 +990,7 @@ class TestMLUGraphBackendValidation(CustomTestCase):
                             {"decode": {"backend": backend}}
                         ),
                     )
+                    args._model_config = SimpleNamespace(hf_config=SimpleNamespace())
                     if backend == Backend.FULL:
                         with self.assertRaisesRegex(ValueError, "METADATA_GLUE_GRAPH"):
                             handle_mlu_backends(args)
@@ -923,6 +1015,7 @@ class TestMLUGraphBackendValidation(CustomTestCase):
                         {phase: {"backend": backend}}
                     ),
                 )
+                args._model_config = SimpleNamespace(hf_config=SimpleNamespace())
                 with self.assertRaisesRegex(ValueError, error):
                     handle_mlu_backends(args)
 
