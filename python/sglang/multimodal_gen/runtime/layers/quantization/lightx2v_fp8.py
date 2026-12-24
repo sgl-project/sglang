@@ -8,6 +8,7 @@ import torch
 from safetensors import safe_open
 from torch import nn
 
+from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizeMethodBase,
 )
@@ -16,7 +17,10 @@ from sglang.multimodal_gen.runtime.layers.quantization.rowwise_fp8 import (
     RowwiseFp8Config,
 )
 from sglang.multimodal_gen.runtime.models.parameter import ChannelQuantScaleParameter
-from sglang.srt.layers.quantization.fp8_utils import use_aiter_bpreshuffle_gemm
+from sglang.srt.layers.quantization.fp8_utils import (
+    normalize_e4m3fn_to_e4m3fnuz,
+    use_aiter_bpreshuffle_gemm,
+)
 
 
 class LightX2VFp8LinearMethod(Fp8LinearMethod):
@@ -31,7 +35,9 @@ class LightX2VFp8LinearMethod(Fp8LinearMethod):
         **extra_weight_attrs: Any,
     ) -> None:
         # The inherited rowwise path leaves checkpoint weights unshuffled.
-        if use_aiter_bpreshuffle_gemm(sum(output_partition_sizes)):
+        if use_aiter_bpreshuffle_gemm(
+            sum(output_partition_sizes), input_size_per_partition
+        ):
             raise ValueError(
                 "LightX2V scaled FP8 checkpoints do not support AITER pre-shuffled "
                 "GEMM; set SGLANG_USE_AITER=0."
@@ -64,6 +70,17 @@ class LightX2VFp8LinearMethod(Fp8LinearMethod):
             params_dtype,
             **extra_weight_attrs,
         )
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if is_fp8_fnuz() and layer.weight.dtype == torch.float8_e4m3fn:
+            weight, weight_scale, input_scale = normalize_e4m3fn_to_e4m3fnuz(
+                layer.weight.data, layer.weight_scale.data, layer.input_scale
+            )
+            layer.weight.data = weight
+            layer.weight_scale.data = weight_scale
+            if input_scale is not None:
+                layer.input_scale.data = input_scale
+        super().process_weights_after_loading(layer)
 
 
 class LightX2VFp8Config(RowwiseFp8Config):
