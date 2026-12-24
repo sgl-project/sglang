@@ -66,3 +66,9 @@ class KVArgsRegisterInfo:
     # Decode with a radix cache reuses draft KV beyond the sliding window;
     # a decode that does not say otherwise gets every draft page.
     dst_needs_full_draft_kv: bool = True
+    has_elided_dst_kv: bool = dataclasses.field(init=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.has_elided_dst_kv = bool(
+            self.dst_kv_item_lens and 0 in self.dst_kv_item_lens
+        )

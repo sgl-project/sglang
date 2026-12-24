@@ -13,6 +13,23 @@
 
 export const popularModels = [
   {
+    name: "GLM-5.4",
+    vendor: "Z.ai",
+    href: "/cookbook/autoregressive/GLM/GLM-5.4",
+    logo: "/cards/logos/glm.png",
+    badge: "New",
+    tags: ["11 platforms", "LoopLM + MLA-DSA", "MXFP8 / NVFP4 / FP8 / MXFP4-FP8 / INT8"],
+    hero: {
+      eyebrow: "Featured model \u00b7 New",
+      headline: "Meet GLM-5.4 on SGLang",
+      blurb:
+        "Deploy GLM-5.4 on NVIDIA B300, GB300, B200, GB200, H200 or H100, AMD Instinct MI350X or MI355X, Google Cloud TPU7x, or T-HEAD Zhenwu M890 or Zhenwu 810E. Choose a recipe for interactive chat, high throughput, long context or disaggregated serving.",
+      tags: ["744B / 42B active LoopLM", "1M context", "Text + image + video"],
+      cta: "Open the GLM-5.4 cookbook",
+      caption: "GLM-5.4 deployment guide",
+    },
+  },
+  {
     name: "Qwen4-35B-A3B",
     vendor: "Qwen",
     href: "/cookbook/autoregressive/Qwen/Qwen4-35B-A3B",
@@ -102,10 +119,9 @@ export const popularModels = [
     vendor: "Z.ai",
     href: "/cookbook/autoregressive/GLM/GLM-5.3-Flash",
     logo: "/cards/logos/glm.png",
-    badge: "New",
     tags: ["10 platforms", "MLA + DSA + KDA hybrid", "Multimodal"],
     hero: {
-      eyebrow: "Featured model · New",
+      eyebrow: "Featured model",
       headline: "Meet GLM-5.3-Flash on SGLang",
       blurb:
         "Z.ai's natively multimodal Mixture-of-Experts model: 320B total parameters with 18B active, 45 text layers combining MLA, DSA sparse, and KDA linear attention, a 24-layer vision encoder for image and video input, and a native MTP draft layer for speculative decoding. Recipes cover H100 / H200 / B200 / B300 / GB200 / GB300, AMD MI355X, Google TPU7x, and Ascend A3 / A5.",
