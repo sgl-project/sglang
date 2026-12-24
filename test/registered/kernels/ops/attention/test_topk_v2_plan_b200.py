@@ -405,6 +405,40 @@ def test_no_pool_launch_below_the_plan_floor(width: int) -> None:
 
 
 @requires_b200
+@pytest.mark.parametrize(
+    "batch,topk,width,cluster",
+    [
+        (30, 512, 16385, True),
+        (31, 512, 20480, False),
+        (33, 512, 20481, True),
+        (31, 2048, 16385, True),
+    ],
+)
+@torch.inference_mode()
+def test_small_batch_cluster_floor(
+    batch: int, topk: int, width: int, cluster: bool
+) -> None:
+    """A top-k 512 batch that leaves at most two C8 clusters free streams rows of up
+    to 20480 columns; otherwise the small-batch cluster takes rows past 16384."""
+    seq_lens = torch.full((batch,), width, dtype=torch.int32, device="cuda")
+    # Rows of 16-byte-aligned stride.
+    scores = torch.randn(batch, (width + 3) // 4 * 4, device="cuda")[:, :width]
+    metadata = plan_topk_v2(seq_lens)
+    out = torch.empty(batch, topk, dtype=torch.int32, device="cuda")
+    topk_transform_paged_v2(scores, seq_lens, None, out, PAGE_SIZE, metadata)
+    torch.cuda.synchronize()
+    with torch.profiler.profile(
+        activities=[torch.profiler.ProfilerActivity.CUDA]
+    ) as prof:
+        topk_transform_paged_v2(scores, seq_lens, None, out, PAGE_SIZE, metadata)
+        torch.cuda.synchronize()
+    kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
+    used = any("topk_small_batch_cluster_kernel" in n for n in kernels)
+    assert used == cluster, kernels
+    _assert_topk_values(scores.cpu()[0], out.cpu()[0], topk)
+
+
+@requires_b200
 @pytest.mark.parametrize("mode", [0, 1, 2])
 def test_b200_topk_modes(mode: int) -> None:
     """test_topk_v2's mode check on sm_100: the Blackwell small-batch cluster floor
