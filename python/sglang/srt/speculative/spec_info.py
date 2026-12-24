@@ -51,6 +51,7 @@ class SpeculativeAlgorithm(Enum):
     """
 
     DFLASH = auto()
+    TETHER = auto()
     UNO = auto()
     DSPARK = auto()
     DFLY = auto()
@@ -131,6 +132,9 @@ class SpeculativeAlgorithm(Enum):
     def is_frozen_kv_mtp(self) -> bool:
         return self == SpeculativeAlgorithm.FROZEN_KV_MTP
 
+    def is_tether(self) -> bool:
+        return self == SpeculativeAlgorithm.TETHER
+
     def is_dflash(self) -> bool:
         return self == SpeculativeAlgorithm.DFLASH
 
@@ -141,7 +145,7 @@ class SpeculativeAlgorithm(Enum):
         return self == SpeculativeAlgorithm.DSPARK
 
     def is_dflash_family(self) -> bool:
-        return self.is_dflash() or self.is_dspark()
+        return self.is_dflash() or self.is_dspark() or self.is_tether()
 
     def is_dfly(self) -> bool:
         return self == SpeculativeAlgorithm.DFLY
@@ -195,7 +199,7 @@ class SpeculativeAlgorithm(Enum):
         """Whether this algorithm's verify step may carry a RaggedVerifyLayout
         (per-request verify lengths); gates the token-bucket-keyed verify
         graphs in the decode cuda graph runner."""
-        return self.is_dflash_family()
+        return self.is_dflash_family() and not self.is_tether()
 
     def supports_watermark_block_verify(self) -> bool:
         """Whether this algorithm supports both Gumbel and SynthID block verification."""
@@ -216,7 +220,7 @@ class SpeculativeAlgorithm(Enum):
         """Whether the draft phase writes KV chains. NGRAM does not (its tree
         lives only in the verify mask), so per-decode KV sizing needs no
         per-topk page rounding; see get_decode_ahead."""
-        return not self.is_ngram()
+        return not (self.is_ngram() or self.is_tether())
 
     def carries_draft_hidden_states(self) -> bool:
         """Whether the disagg prefill->decode transfer carries draft hidden
@@ -227,7 +231,11 @@ class SpeculativeAlgorithm(Enum):
         """Whether the worker builds a draft model runner. NGRAM, UNO and DFLY
         propose without a draft model of their own."""
         return not (
-            self.is_none() or self.is_ngram() or self.is_uno() or self.is_dfly()
+            self.is_none()
+            or self.is_ngram()
+            or self.is_uno()
+            or self.is_dfly()
+            or self.is_tether()
         )
 
     def draft_builds_with_own_moe_backends(self) -> tuple[bool, bool]:
@@ -313,7 +321,11 @@ class SpeculativeAlgorithm(Enum):
 
         read_ragged_verify_mode()
 
-        if self.is_dflash():
+        if self.is_tether():
+            from sglang.srt.arg_groups.speculative_hook import _handle_tether
+
+            _handle_tether(server_args)
+        elif self.is_dflash():
             _handle_dflash(server_args)
         elif self.is_dfly():
             _handle_dfly(server_args)
@@ -382,6 +394,11 @@ class SpeculativeAlgorithm(Enum):
         platform_worker_cls = self.get_platform_worker_cls()
         if platform_worker_cls is not None:
             return platform_worker_cls
+
+        if self.is_tether():
+            from sglang.srt.speculative.tether_worker import TetherSpecWorkerV2
+
+            return TetherSpecWorkerV2
 
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it

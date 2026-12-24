@@ -88,6 +88,9 @@ class TestCustomSpecAlgoInterface(_RegistryIsolated):
 
         self.algo = SpeculativeAlgorithm.from_string("MY_FOO")
 
+    def test_custom_worker_does_not_request_tether_state(self):
+        self.assertFalse(self.algo.is_tether())
+
     def test_create_worker_raises_on_overlap_mismatch(self):
         server_args = MagicMock()
         server_args.disable_overlap_schedule = False
