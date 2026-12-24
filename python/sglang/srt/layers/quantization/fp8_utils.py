@@ -1987,7 +1987,7 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
         and k == weight.shape[1]
         and input.device == weight.device == input_scale.device == weight_scale.device
         and input_scale.shape == (m, packed_groups)
-        and input_scale.stride() == (1, padded_m)
+        and (m == 0 or input_scale.stride() == (1, padded_m))
         and input.data_ptr() % 16 == 0
         and input_scale.data_ptr() % 16 == 0
     )
@@ -2112,6 +2112,13 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         # Pre-quantized activations retain their group size and scale format.
         # DeepGEMM aligns fp32 scale storage for TMA when needed.
         input_2d = input.view(-1, input.shape[-1])
+        if input_2d.shape[0] == 0:
+            result = torch.empty(
+                (*input.shape[:-1], weight.shape[0]),
+                dtype=output_dtype,
+                device=input.device,
+            )
+            return _finish(result)
         result = w8a8_block_fp8_matmul_deepgemm(
             input_2d,
             weight,

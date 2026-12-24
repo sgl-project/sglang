@@ -1856,10 +1856,7 @@ def _uses_shm_transport() -> bool:
 
 
 def _wraps_model_specific_data(mm_inputs) -> bool:
-    return bool(
-        mm_inputs.shm_model_specific_data
-        and envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.get()
-    )
+    return bool(mm_inputs.shm_model_specific_data)
 
 
 def _iter_cpu_field_tensors(val):
