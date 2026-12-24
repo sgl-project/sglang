@@ -283,7 +283,7 @@ class Engine:
             [],
         )
         self.asked = []  # what this engine asked the prefill engine to recompute
-        self.error, self.cut_after = None, None
+        self.error, self.cut_after, self.aborts_after = None, None, None
         self.permits, self.parked = (
             None,
             False,
@@ -482,6 +482,18 @@ class Engine:
                 break
             if self.cut_after is not None and told >= self.cut_after:
                 return
+            if self.aborts_after is not None and told >= self.aborts_after:
+                # The request's wait in B's queue runs out (Scheduler._poll_timeout_aborts), new there or retracted:
+                # the chunk of TokenizerManager._handle_abort_req, no token with it and the count as it stands.
+                reason = {
+                    "type": "abort",
+                    "status_code": 503,
+                    "message": "Request waiting timeout reached.",
+                }
+                meta = dict(chunks[-1]["meta_info"], finish_reason=reason)
+                chunk = {"text": "", "output_ids": [], "meta_info": meta}
+                yield b"data: " + json.dumps(chunk).encode()
+                break
             if self.permits is not None:
                 self.parked = True
                 self.permits.acquire()
@@ -723,12 +735,16 @@ class HandOver(Case):
         def restarts(b):
             b.patched = False  # an engine that ignores the resumed tokens
 
+        def gives_up(b):
+            b.aborts_after = 1  # it queues the request and aborts it there
+
         for at, incremental in ((1, False), (1, True), (4, False)):
             for breaks, told, text in (
                 (down, at, "refused the connection"),
                 (says_no, at, "needs SGLANG_PD_REQUEST"),
                 (cut, at + 1, "ended without a finish reason"),
                 (restarts, at, "did not continue"),
+                (gives_up, at, "aborted before a token: Request waiting timeout"),
             ):
                 with self.subTest(
                     breaks=breaks.__name__, at=at, incremental=incremental
@@ -765,8 +781,11 @@ class HandOver(Case):
         def restarts(b):
             b.patched = False  # an engine that ignores the resumed tokens
 
+        def gives_up(b):
+            b.aborts_after = 1  # it queues the request and aborts it there
+
         want = view(alone(sampling()))
-        for breaks in (down, says_no, restarts):
+        for breaks in (down, says_no, restarts, gives_up):
             with (
                 self.subTest(breaks=breaks.__name__),
                 mock.patch.object(migrate, "_room", iter(range(1001, 1010)).__next__),
@@ -792,6 +811,20 @@ class HandOver(Case):
                 )
                 wait(lambda: b.aborted == ["m1-r"])
                 self.assertFalse(migrate.relaying(a.s))
+
+    def test_a_target_that_aborts_after_a_token_of_its_own_ends_the_request(self):
+        a, b = Engine(30000, SCRIPT), Engine(30001, SCRIPT)
+        b.aborts_after = 2  # after its first token
+        a.run(request("r"), until=3)
+        migrate.migrate_out(a.s, command(b))
+        finish(a, a.relays[0])
+        client = a.clients["r"]
+        self.assertEqual(
+            (client.finish["status_code"], client.finish["message"], client.ids),
+            (503, "Request waiting timeout reached.", SCRIPT[:4]),
+        )
+        # the tokens are with the client: nobody else is asked, this engine neither
+        self.assertEqual([target for target, _ in POSTS], [b.url])
 
     def test_calls_to_the_target_carry_this_engines_keys(self):
         """/generate on the target takes the API key; /abort_request, an admin endpoint, the admin key when the

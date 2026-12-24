@@ -311,6 +311,9 @@ class Relay:
                 self.have = done
                 finish = meta.get("finish_reason")
                 if new or finish:
+                    if not new and self.payload and finish.get("type") == "abort":
+                        # B gave it up before a token of its own (its queue's timeout, its refusal): as if not taken
+                        return f"it aborted before a token: {finish.get('message')}"
                     # B has gone on with it: no other target is asked, the prompt is not kept, the room is done
                     self.payload = self.receiver = None
                     self.events.put((self, ids[len(ids) - new :], finish, meta))
