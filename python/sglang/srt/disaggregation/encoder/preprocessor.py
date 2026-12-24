@@ -909,6 +909,10 @@ class EncoderPreprocessor:
         self, grid: Union[torch.Tensor, List[int]], modality: Modality
     ) -> int:
         """Calculate number of raw patches (before merge/sampling). Used for pixel_values slicing."""
+        if self.model_type == "deepseek_v41" and modality == Modality.IMAGE:
+            raise ValueError(
+                "DeepSeek-V4.1 encoder grids do not carry raw ViT patch counts."
+            )
         if modality == Modality.AUDIO:
             return int(grid.item())
         if self.model_type == "kimi_vl" and modality == Modality.IMAGE:
@@ -945,6 +949,13 @@ class EncoderPreprocessor:
         self, grid: Union[torch.Tensor, List[int]], modality: Modality
     ) -> int:
         """Compatibility helper for callers that still provide patch grids."""
+        if self.model_type == "deepseek_v41" and modality == Modality.IMAGE:
+            from sglang.srt.multimodal.deepseek_v41_image_processing import (
+                num_image_tokens,
+            )
+
+            g = grid.tolist() if isinstance(grid, torch.Tensor) else list(grid)
+            return num_image_tokens(int(g[-2]), int(g[-1]))
         if (
             self.model_type in ("inkling2", "inkling2_loop")
             and modality == Modality.IMAGE

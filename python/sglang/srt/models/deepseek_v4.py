@@ -147,7 +147,11 @@ from sglang.srt.managers.mm_utils import (
     embed_mm_inputs,
     pad_mm_tokens,
 )
-from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE, MultimodalInputs
+from sglang.srt.managers.req_types import (
+    MM_PAD_SHIFT_VALUE,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -224,7 +228,10 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
     materialize_image_gpu,
+    patchify_image,
 )
+from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_device,
     get_exec,
@@ -5056,6 +5063,14 @@ def _is_mxfp_checkpoint(config: DeepSeekV4Config) -> bool:
     return False
 
 
+def _v41_supports_image_inputs(config) -> bool:
+    return (
+        getattr(config, "model_type", None) == "deepseek_v41"
+        and getattr(config, "vision_n_layers", 0) > 0
+        and not getattr(config, "language_model_only", False)
+    )
+
+
 def _v41_vision_a2a_supported() -> bool:
     backend = get_moe_a2a_backend()
     return backend.is_none() or (_is_cuda and backend.is_megamoe())
@@ -5065,6 +5080,9 @@ class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
     supports_cuda_vmm_feature_transport = True
+    encoder_media_processor_config = EncoderMediaProcessorConfig(
+        preprocess_off_event_loop=True
+    )
 
     @classmethod
     def get_hf_to_sglang_mapper(cls, config) -> Optional[WeightsMapper]:
@@ -5111,11 +5129,9 @@ class DeepseekV4ForCausalLM(
         # The weight loader reads this after the build.
         self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.vision = None
-        if (
-            config.model_type == "deepseek_v41"
-            and config.vision_n_layers > 0
-            and not getattr(config, "language_model_only", False)
-        ):
+        if _v41_supports_image_inputs(config):
+            # Visual MoE routing runs on language-only servers too, so validate
+            # the backend even when the local ViT is not built.
             if (
                 get_parallel().pp_group.world_size != 1
                 or not _v41_vision_a2a_supported()
@@ -5124,13 +5140,31 @@ class DeepseekV4ForCausalLM(
                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
                     "MoE A2A requires CUDA MegaMoE"
                 )
-
-            args = SimpleNamespace(**vars(config), dim=config.hidden_size)
-            self.vision = ViT(args)
-            self.aligner = Aligner(args)
-            self.image_start = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_end = nn.Parameter(torch.empty(config.hidden_size))
-            self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+            if not getattr(config, "language_only", False):
+                args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+                self.vision = ViT(args)
+                self.aligner = Aligner(args)
+                self.image_start = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_end = nn.Parameter(torch.empty(config.hidden_size))
+                self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
+        if getattr(config, "encoder_only", False):
+            if self.vision is None:
+                raise ValueError(
+                    "--encoder-only requires a DeepSeek-V4.1 vision checkpoint "
+                    "(model_type=deepseek_v41 with vision_n_layers > 0)."
+                )
+            # Serve only the ViT/aligner; building DeepseekV4Model would
+            # allocate the decoder's quantized MoE weights on the encoder GPU.
+            self.model = None
+            self.pp_group = get_parallel().pp_group
+            self.lm_head = None
+            self.logits_processor = None
+            self.capture_aux_hidden_states = False
+            self._routed_experts_weights_of_layer = LazyValue(dict)
+            self.start_layer = 0
+            self.end_layer = 0
+            self._mhc_prewarmed_at_load = False
+            return
         self.model = DeepseekV4Model(
             config, quant_config, prefix=add_prefix("model", prefix)
         )
@@ -5244,8 +5278,45 @@ class DeepseekV4ForCausalLM(
     def pad_input_ids(self, input_ids: array, mm_inputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
 
+    def preprocess_mm_for_encoder(self, mm_data, modality, config, **kwargs):
+        """Encoder-side hook: CPU image load into ViT patches for --encoder-only."""
+        from sglang.srt.multimodal.encoder_preprocessing import (
+            EncoderPreprocessOutput,
+        )
+
+        if modality != Modality.IMAGE:
+            raise ValueError(
+                "DeepSeek-V4.1 encoder preprocessing supports images only, "
+                f"got {modality}"
+            )
+        if not isinstance(mm_data, (list, tuple)):
+            mm_data = [mm_data]
+        mm_items, grids = [], []
+        for image in mm_data:
+            patches, n_vit_h, n_vit_w, n_llm_h, n_llm_w = patchify_image(
+                image, self.config
+            )
+            mm_items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=patches,
+                    model_specific_data={"n_vit_h": n_vit_h, "n_vit_w": n_vit_w},
+                )
+            )
+            grids.append([1, n_llm_h, n_llm_w])
+        return EncoderPreprocessOutput(
+            {"image_grid_thw": torch.tensor(grids, dtype=torch.int64)},
+            mm_items=mm_items,
+        )
+
     def get_image_feature(self, items):
         """Return complete spans for the shared MM cache and chunk scheduler."""
+        if self.vision is None:
+            raise ValueError(
+                "Local image encoding is unavailable on this DeepSeek server."
+            )
+        if not items:
+            raise ValueError("DeepSeek image encoding requires at least one image.")
 
         spans = []
         device, dtype = self.image_start.device, self.image_start.dtype
@@ -5270,6 +5341,10 @@ class DeepseekV4ForCausalLM(
             span[types == 2] = self.image_newline
             span[types == 3] = self.image_end
             spans.append(span)
+        if getattr(self.config, "encoder_only", False):
+            # The encoder server slices per item by token count and needs one
+            # flat [sum(span_len), hidden] tensor; colocate consumers keep spans.
+            return torch.cat(spans, dim=0)
         return spans
 
     def _prepare_mm_embeddings(self, input_ids, forward_batch):
@@ -5366,8 +5441,9 @@ class DeepseekV4ForCausalLM(
         Scheduler hash IDs stay intact for multimodal cache keys; the language
         model uses image_token_id for Engram masking and visual MoE routing.
         """
+        supports_image_inputs = _v41_supports_image_inputs(self.config)
         if (
-            getattr(self, "vision", None) is not None
+            supports_image_inputs
             and not forward_batch.forward_mode.is_decode()
             and not forward_batch.forward_mode.is_target_verify()
             and forward_batch.mm_inputs is not None
@@ -5376,7 +5452,7 @@ class DeepseekV4ForCausalLM(
             if input_embeds is not None:
                 raise ValueError("Cannot combine input_embeds and image inputs")
             input_embeds = self._prepare_mm_embeddings(input_ids, forward_batch)
-        if getattr(self, "vision", None) is not None and not (
+        if supports_image_inputs and not (
             forward_batch.forward_mode.is_decode_or_idle()
             or forward_batch.forward_mode.is_target_verify()
         ):
@@ -5563,6 +5639,8 @@ class DeepseekV4ForCausalLM(
                 attn.wo_a.weight_scale_inv.format_ue8m0 = False
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if self.model is None:
+            return
         if self.wo_a_fp8:
             self._setup_fp8_wo_a_scales(is_nextn)
 
@@ -5692,7 +5770,30 @@ class DeepseekV4ForCausalLM(
             time.perf_counter() - tic - compile_secs,
         )
 
+    def _load_encoder_only_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]]
+    ) -> None:
+        """--encoder-only: load ViT/aligner/image_* weights and skip text tensors."""
+        params_dict = dict(self.named_parameters())
+        loaded_params: Set[str] = set()
+        for name, loaded_weight in weights:
+            if not name.startswith(("vision.", "aligner.", "image_")):
+                continue
+            name = remap_weight_name_to_dpsk_hf_format(name)
+            param = params_dict[name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            weight_loader(param, loaded_weight)
+            loaded_params.add(name)
+        unloaded = params_dict.keys() - loaded_params
+        if unloaded:
+            logger.warning(
+                f"Some weights are not initialized from checkpoints: {unloaded}"
+            )
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
+        if getattr(self.config, "encoder_only", False):
+            self._load_encoder_only_weights(weights)
+            return
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
 
@@ -5796,8 +5897,10 @@ class DeepseekV4ForCausalLM(
                         ("vision.", "aligner.", "image_")
                     ):
                         skip_group = "vision"
-                    elif self.vision is None and name.endswith(
-                        ".gate.e_score_correction_bias_vl"
+                    elif (
+                        self.vision is None
+                        and name.endswith(".gate.e_score_correction_bias_vl")
+                        and name not in params_dict
                     ):
                         skip_group = "gate.bias_vl"
                     if skip_group is not None:

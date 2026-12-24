@@ -7,11 +7,15 @@ from functools import partial
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.managers.req_types import (
+    MultimodalDataItem,
+    MultimodalProcessorOutput,
+)
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.multimodal.deepseek_v41_image_processing import (
     GPU_PLAN_KEY,
     image_token_types,
+    num_image_tokens,
     patchify_image,
     patchify_image_rust,
     prepare_image_gpu,
@@ -135,5 +139,66 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
         return MultimodalProcessorOutput(
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
+            im_token_id=self.image_token_id,
+        )
+
+    def get_mm_data(self, prompt, embeddings, *, img_grid_thw=None, **kwargs):
+        """EPD P-side rebuild: splice encoder embedding spans into the prompt."""
+        image_embeddings = (
+            embeddings.get(Modality.IMAGE)
+            if isinstance(embeddings, dict)
+            else embeddings
+        )
+        if image_embeddings is None:
+            raise ValueError(
+                "DeepSeek-V4.1 EPD get_mm_data received no image embeddings"
+            )
+        if img_grid_thw is None:
+            raise ValueError("DeepSeek-V4.1 EPD get_mm_data requires img_grid_thw")
+
+        ids = prompt if isinstance(prompt, list) else self._processor.encode(prompt)
+        grid = torch.as_tensor(img_grid_thw).reshape(-1, 3)
+        num_placeholders = sum(1 for token in ids if token == self.image_token_id)
+        if num_placeholders != grid.shape[0]:
+            raise ValueError(
+                f"Found {num_placeholders} image placeholders but got "
+                f"{grid.shape[0]} image grids"
+            )
+
+        tokens, items = [], []
+        image_index = 0
+        cursor = 0
+        for token in ids:
+            if token != self.image_token_id:
+                tokens.append(token)
+                continue
+            lh, lw = int(grid[image_index][-2]), int(grid[image_index][-1])
+            count = num_image_tokens(lh, lw)
+            block = image_embeddings[cursor : cursor + count]
+            cursor += count
+            if block.shape[0] != count:
+                raise ValueError(
+                    f"DeepSeek-V4.1 EPD block length mismatch: expected {count} "
+                    f"rows for grid ({lh}, {lw}), got {block.shape[0]}"
+                )
+            start = len(tokens)
+            tokens.extend([self.image_token_id] * count)
+            items.append(
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    offsets=[(start, start + count - 1)],
+                    precomputed_embeddings=block,
+                )
+            )
+            image_index += 1
+        if cursor != image_embeddings.shape[0]:
+            raise ValueError(
+                f"DeepSeek-V4.1 EPD embeddings not fully consumed: used {cursor} "
+                f"of {image_embeddings.shape[0]} rows"
+            )
+
+        return MultimodalProcessorOutput(
+            input_ids=tokens,
+            mm_items=items,
             im_token_id=self.image_token_id,
         )

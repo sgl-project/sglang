@@ -1052,6 +1052,11 @@ class MMEncoder:
                 item.bind_processor_fingerprint(self.cache_namespace)
             return selected
 
+        if self.model_type == "deepseek_v41" and modality == Modality.IMAGE:
+            raise ValueError(
+                "DeepSeek-V4.1 encoder requires item-wise preprocessing output."
+            )
+
         split_kimi_k3_images = (
             self.model_type == "kimi_k3" and modality == Modality.IMAGE
         )
@@ -1163,7 +1168,10 @@ class MMEncoder:
         mm_inputs = preprocess_result.mm_inputs
         grid_thw = preprocess_result.grid_thw
         token_counts = preprocess_result.token_counts
-        mm_feature = _convert(_get_mm_feature(mm_inputs, modality))
+        if get_encoder_preprocessed_items(mm_inputs) is not None:
+            mm_feature = None
+        else:
+            mm_feature = _convert(_get_mm_feature(mm_inputs, modality))
         num_items = len(grid_thw)
         if num_items != sum(items_per_req):
             raise InternalError(

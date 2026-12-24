@@ -403,6 +403,7 @@ def handle_encoder_disaggregation(server_args: Any):
         "Qwen2AudioForConditionalGeneration",
         "Qwen2_5OmniForConditionalGeneration",
         "Dots3NoteForCausalLM",
+        "DeepseekV4ForCausalLM",
         "KimiVLForConditionalGeneration",
         "KimiK25ForConditionalGeneration",
         "KimiK3ForConditionalGeneration",
@@ -417,7 +418,18 @@ def handle_encoder_disaggregation(server_args: Any):
             f"Model type {model_arch} is not supported for encoder disaggregation. "
             f"Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
             f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark, "
-            f"Inkling2."
+            f"Inkling2, DeepSeek-V4.1."
+        )
+
+    if (
+        model_arch == "DeepseekV4ForCausalLM"
+        and (cfg.encoder_only or cfg.language_only)
+        and attn_dp_enabled_of(resolved_view(server_args))
+    ):
+        raise ValueError(
+            "DeepSeek-V4.1 encoder disaggregation does not support "
+            "attention DP (--attn-dp-size > 1) yet: scheduler-side receiver "
+            "collectives still use the TP group."
         )
 
     if (

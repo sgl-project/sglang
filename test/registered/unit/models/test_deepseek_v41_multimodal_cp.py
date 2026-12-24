@@ -210,7 +210,11 @@ class TestDSV41MultimodalCP(CustomTestCase):
                     batch.mm_inputs = [None, MultimodalInputs(mm_items=[])]
                     model = _PreparedModel(
                         vision=object(),
-                        config=NS(image_token_id=IMAGE_ID),
+                        config=NS(
+                            model_type="deepseek_v41",
+                            vision_n_layers=1,
+                            image_token_id=IMAGE_ID,
+                        ),
                         get_input_embeddings=Mock(
                             side_effect=AssertionError(
                                 "Raw image hashes entered text embeddings"
@@ -267,7 +271,11 @@ class TestDSV41MultimodalCP(CustomTestCase):
                 ids = torch.tensor([4, 5, 6])
                 model = NS(
                     vision=object(),
-                    config=NS(image_token_id=IMAGE_ID),
+                    config=NS(
+                        model_type="deepseek_v41",
+                        vision_n_layers=1,
+                        image_token_id=IMAGE_ID,
+                    ),
                     _prepare_mm_embeddings=Mock(),
                 )
                 batch = NS(forward_mode=ForwardMode.EXTEND, mm_inputs=mm_inputs)
@@ -284,7 +292,11 @@ class TestDSV41MultimodalCP(CustomTestCase):
                 ids = torch.tensor([4, IMAGE_ID, 6])
                 model = NS(
                     vision=object(),
-                    config=NS(image_token_id=IMAGE_ID),
+                    config=NS(
+                        model_type="deepseek_v41",
+                        vision_n_layers=1,
+                        image_token_id=IMAGE_ID,
+                    ),
                     _prepare_mm_embeddings=Mock(),
                 )
                 batch = NS(forward_mode=mode, mm_inputs=None)
@@ -326,7 +338,11 @@ class TestDSV41MultimodalInputs(CustomTestCase):
         self.embeds = torch.arange(15, dtype=torch.float32).reshape(5, 3)
         self.model = _PreparedModel(
             vision=object(),
-            config=NS(image_token_id=129264),
+            config=NS(
+                model_type="deepseek_v41",
+                vision_n_layers=1,
+                image_token_id=129264,
+            ),
             _prepare_mm_embeddings=Mock(return_value=self.embeds),
         )
         self.batch = NS(
