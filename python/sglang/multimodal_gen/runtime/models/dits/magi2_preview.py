@@ -6,6 +6,7 @@ sequence over a 4-stream (mHC) residual; ``mm_layers`` are dense, the rest MoE.
 from __future__ import annotations
 
 import math
+from typing import NamedTuple
 
 import torch
 import triton
@@ -63,8 +64,15 @@ MAGI2_PREVIEW_FORWARD_KWARGS = frozenset(
         "timestep",
         "ref_patches",
         "ref_special",
+        "ssa2_sparsity",
     }
 )
+
+
+class _VideoPartition(NamedTuple):
+    grid: tuple[int, int, int]
+    valid_tokens: int
+    sparsity: float
 
 
 class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -149,6 +157,12 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         # segment so real tokens cannot attend to them.
         cu_seqlens, max_seqlen = sharded_cu_seqlens(plan=plan, device=streams.device)
 
+        sparsity = kwargs.get("ssa2_sparsity")
+        partition = (
+            _VideoPartition(layout.video_latent_thw, layout.total_tokens, sparsity)
+            if sparsity is not None
+            else None
+        )
         for block in self.blocks:
             streams = block(
                 streams,
@@ -156,6 +170,7 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 modality_ids=modality_ids,
                 cu_seqlens=cu_seqlens,
                 max_seqlen=max_seqlen,
+                partition=partition,
             )
 
         projected = self.post_adapter.project(streams.reshape(streams.shape[0], -1))
@@ -211,6 +226,7 @@ class Magi2PreviewBlock(nn.Module):
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        partition: _VideoPartition | None = None,
     ) -> torch.Tensor:
         flat = streams.reshape(streams.shape[0], -1)
         # fp32 out: project() upcasts anyway, so bf16 here would round twice.
@@ -223,6 +239,7 @@ class Magi2PreviewBlock(nn.Module):
             modality_ids=modality_ids,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
+            partition=partition,
         )
         streams = self.mhc_attn.mix_output(streams, attn_out, h_post, h_res)
 
@@ -344,6 +361,7 @@ class Magi2PreviewAttention(nn.Module):
         modality_ids: torch.Tensor,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        partition: _VideoPartition | None = None,
     ) -> torch.Tensor:
         normed = self.pre_norm(x, modality_ids)
         qkv = self.linear_qkv(normed, modality_ids)
@@ -364,7 +382,9 @@ class Magi2PreviewAttention(nn.Module):
         # FlashAttention requires q, k and v to share a dtype.
         q = q.to(v.dtype)
         k = k.to(v.dtype)
-        out = self.attn(q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)
+        out = self.attn(
+            q, k, v, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen, partition=partition
+        )
         out = out * torch.sigmoid(gate).unsqueeze(-1)
         out = out.reshape(tokens, self.num_heads * self.head_dim)
         return self.linear_proj(out, modality_ids)
@@ -697,6 +717,7 @@ class Magi2SinkAttention(nn.Module):
         *,
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
+        partition: _VideoPartition | None = None,
     ) -> torch.Tensor:
         from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
             _usp_input_all_to_all_packed_qkv,
@@ -704,7 +725,9 @@ class Magi2SinkAttention(nn.Module):
             ulysses_head_group_pipelined_attention,
         )
 
-        groups = self._pipeline_groups()
+        # Use all local heads together so the sampled statistics have a
+        # stable head index, independent of the communication pipeline.
+        groups = self._pipeline_groups() if partition is None else 1
         if groups > 1:
             pending = iter(self._ensure_group_impls(q.dtype, groups))
 
@@ -725,13 +748,29 @@ class Magi2SinkAttention(nn.Module):
             q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
         self._ensure_impl(q.dtype)
-        out = self._impl.forward_varlen(
-            q,
-            k,
-            v,
-            cu_seqlens=cu_seqlens,
-            max_seqlen=max_seqlen,
-        )
+        out = None
+        if partition is not None:
+            from sglang.multimodal_gen.runtime.layers.attention.backends.subblock_sparse.ssa2 import (
+                video_attention,
+            )
+
+            out = video_attention(
+                q,
+                k,
+                v,
+                grid=partition.grid,
+                valid_tokens=partition.valid_tokens,
+                sparsity=partition.sparsity,
+                dense=self._impl,
+            )
+        if out is None:
+            out = self._impl.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+            )
 
         if ulysses:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]

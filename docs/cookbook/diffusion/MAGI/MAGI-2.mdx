@@ -413,6 +413,45 @@ To skip loading the refiner weights altogether rather than skipping the pass,
 turn the refiner off in the pipeline configuration. There is no CLI flag for it;
 see the configuration notes below.
 
+### Optional SSA2 video attention
+
+SSA2 sparsifies the video-to-video part of Preview attention. Enable it with
+`--quality high` and `--attention-backend-config '{"ssa2":true}'`. The default
+sparsity is **75%**. Leave the attention backend on FlashAttention for dense
+steps, audio, text, reference images and the refiner. Requests at `exact` or
+`lossless` keep dense attention.
+
+```bash
+sglang generate \
+  --model-path sand-ai/MAGI-2-preview \
+  --num-gpus 4 --ulysses-degree 4 \
+  --width 896 --height 512 --num-inference-steps 100 \
+  --quality high --attention-backend fa \
+  --attention-backend-config '{"ssa2":true,"sparsity":0.75}' \
+  --prompt "The camera follows a basketball player weaving through a busy gym." \
+  --seed 42 --save-output
+```
+
+Both guidance branches use dense attention for the first ten denoising steps.
+On subsequent steps SSA2 fits a shared pair of Ritz projections for each local
+head, then sorts individual queries and keys within windows of 512 video tokens.
+Each query block of 64 scores key blocks of 64 using four groups of 16 on each
+side. Up to twelve temporal neighbors have priority within the block budget.
+At 57,344 video tokens and 75% sparsity, each query block selects 224 of 896
+key blocks for token-level attention.
+
+For each query, SSA2 approximates the mass and value of the remaining blocks
+using their key and value means. Residual second moments come from one group
+of 16 original tokens per 16 groups. The final kernel combines the selected
+blocks, the approximation and the dense context using their log-sum-exp
+weights, counts the attention sink once and restores the original query order.
+
+The eager BF16 path uses 128-dimensional heads. SM100 and SM103 use FlashInfer
+Sage FP8, SM120 uses INT8 queries and keys with FP8 values, and SM90 uses
+BF16 block-sparse FlashAttention. Video grids need whole groups of 16 tokens
+per frame and whole blocks of 64 per video. Unsupported grids, including
+budgets below 12 blocks or with no omitted blocks, use dense attention.
+
 ## 6. Offload
 
 The preview DiT's expert weights are the memory driver. There are 256 experts
