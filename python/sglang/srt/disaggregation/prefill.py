@@ -1949,8 +1949,7 @@ class SchedulerDisaggregationPrefillMixin:
                         if not result.skipped_output_comm:
                             self.send_kv(req)
                         else:
-                            # Off the PP output ring the token is a placeholder.
-                            self.send_kv(req, send_aux=False)
+                            self._pp_pd_send_last_kv_without_aux(req)
                     else:
                         held_final_sends.append(req)
                 req.time_stats.set_prefill_transfer_queue_entry_time()
@@ -2408,12 +2407,7 @@ class SchedulerDisaggregationPrefillMixin:
             local_result = []
             if bootstrap_queue.pp_rank == 0:
                 local_result = [
-                    all(
-                        bootstrap_queue.kv_manager.request_status.collect(
-                            pp_local_result_key(req.bootstrap_room)
-                        )
-                    )
-                    for req in queued
+                    self._pp_pd_local_result_eligible(req) for req in queued
                 ]
         queued_polls, waiting_polls, launched_polls, parked_polls = (
             poll_and_all_reduce_prefill_pp_sections(
@@ -2435,10 +2429,22 @@ class SchedulerDisaggregationPrefillMixin:
         bootstrapped = bootstrap_queue.move_bootstrapped(dst, polls=queued_polls)
         if local_result is not None:
             for req, eligible in zip(queued, local_result, strict=True):
-                req.disagg_pp_local_result = eligible and not req.pending_bootstrap
+                req.disagg_pp_local_result = eligible
         self._resolve_launched_bootstrap(launched=launched, polls=launched_polls)
         self._resolve_parked_bootstrap(parked=parked, polls=parked_polls)
         return bootstrapped
+
+    def _pp_pd_local_result_eligible(self: Scheduler, req: Req) -> bool:
+        """PP0: whether the last stage alone can write req's aux. Once decode has
+        answered every stage votes; a request that starts before that relies on the
+        decodes registered here, and _pp_pd_send_last_kv_without_aux checks it."""
+        kv_manager = self.disagg_prefill_bootstrap_queue.kv_manager
+        votes = kv_manager.request_status.collect(
+            pp_local_result_key(req.bootstrap_room)
+        )
+        if None not in votes:
+            return all(votes)
+        return False not in votes and kv_manager.registered_decodes_pull_last_pp_stage()
 
     def _drop_failed_waiting_bootstrap(
         self: Scheduler, *, waiting: List[Req], polls: List[int]
@@ -2498,7 +2504,27 @@ class SchedulerDisaggregationPrefillMixin:
                     req.disagg_kv_sender._next_send_wait_event = (
                         self.disagg_prefill_result_wait_event
                     )
-                self.send_kv(req)
+                if req.disagg_pp_local_result and not self.pp_group.is_last_rank:
+                    self._pp_pd_send_last_kv_without_aux(req)
+                else:
+                    self.send_kv(req)
+
+    def _pp_pd_send_last_kv_without_aux(self: Scheduler, req: Req) -> None:
+        """An earlier stage's last send for a result that stayed off the PP output
+        ring: its token is a placeholder, so only the last stage writes the aux."""
+        # An early send can conclude the room before the request's result.
+        if not self._pp_pd_last_stage_sends_aux(req, when_concluded=True):
+            # A decode of another layout registered after the request started. No
+            # stage can write its aux now; PP0's transfer poll fails it everywhere.
+            sender = req.disagg_kv_sender
+            sender.kv_mgr.record_failure(
+                sender.bootstrap_room,
+                "decode does not pull the last prefill PP stage, which holds the "
+                "first token",
+            )
+            sender.kv_mgr.update_status(sender.bootstrap_room, KVPoll.Failed)
+            return
+        self.send_kv(req, send_aux=False)
 
     def process_prefill_chunk(
         self: Scheduler,

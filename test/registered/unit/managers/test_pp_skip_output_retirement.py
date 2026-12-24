@@ -775,9 +775,10 @@ class _BroadcastGroup:
 
 
 class TestLocalResultBootstrap(CustomTestCase):
-    def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
+    def _decisions(self, votes, *, registered=False, tp_cp_vote=True, enabled=True):
         """Each stage's choice for room 7, whose vote on PP stage i is votes[i]
-        (None: that stage has no decode registration yet)."""
+        (None: decode has not answered that stage). ``registered``: every decode
+        PP0 knows pulls the last stage."""
         group = _BroadcastGroup()
         stores = [
             PPConsensusStore(len(votes), rank, group) for rank in range(len(votes))
@@ -819,14 +820,17 @@ class TestLocalResultBootstrap(CustomTestCase):
 
             def admit(dst, polls):
                 self.assertEqual(polls, [KVPoll.WaitingForInput])
-                req.pending_bootstrap = pending
+                req.pending_bootstrap = None in votes
                 return [req]
 
             stage.disagg_prefill_bootstrap_queue = SimpleNamespace(
                 queue=[req],
                 pp_rank=rank,
                 pp_size=len(votes),
-                kv_manager=SimpleNamespace(request_status=stores[rank]),
+                kv_manager=SimpleNamespace(
+                    request_status=stores[rank],
+                    registered_decodes_pull_last_pp_stage=lambda: registered,
+                ),
                 admit_room_waiters=lambda: None,
                 move_bootstrapped=admit,
                 pp_poll_send_window=mock.Mock(),
@@ -854,8 +858,18 @@ class TestLocalResultBootstrap(CustomTestCase):
             with self.subTest(votes=votes):
                 self.assertEqual(self._decisions(votes), [False] * 3)
 
-    def test_unknown_registration_keeps_ring(self):
-        self.assertEqual(self._decisions([None, True, True]), [False] * 3)
+    def test_unanswered_request_follows_the_registered_decodes(self):
+        for votes in ([None, None, None], [None, True, True]):
+            for registered in (True, False):
+                with self.subTest(votes=votes, registered=registered):
+                    self.assertEqual(
+                        self._decisions(votes, registered=registered), [registered] * 3
+                    )
+
+    def test_partial_answer_against_local_result_keeps_ring(self):
+        self.assertEqual(
+            self._decisions([None, False, True], registered=True), [False] * 3
+        )
 
     def test_decode_registration_must_prove_it_pulls_last_stage(self):
         manager = mock.Mock(spec=MooncakeKVManager)
@@ -879,8 +893,21 @@ class TestLocalResultBootstrap(CustomTestCase):
         manager.transfer_infos.clear()
         self.assertFalse(pulls_last(7, range(4, 8)))
 
-    def test_pending_admission_keeps_ring(self):
-        self.assertEqual(self._decisions([True, True], pending=True), [False] * 2)
+    def test_every_registered_decode_must_pull_last_stage(self):
+        manager = mock.Mock(spec=MooncakeKVManager)
+        manager.is_mla_backend = False
+        manager.pp_local_result_last_stage_layers = range(4, 8)
+        manager.decode_kv_args_table = {}
+
+        def pull_last():
+            return MooncakeKVManager.registered_decodes_pull_last_pp_stage(manager)
+
+        self.assertFalse(pull_last())
+        peers = manager.decode_kv_args_table
+        peers["whole"] = SimpleNamespace(dst_kv_layer_ids=list(range(8)))
+        self.assertTrue(pull_last())
+        peers["first half"] = SimpleNamespace(dst_kv_layer_ids=list(range(4)))
+        self.assertFalse(pull_last())
 
     def test_tp_cp_disagreement_keeps_ring(self):
         self.assertEqual(self._decisions([True, True], tp_cp_vote=False), [False] * 2)

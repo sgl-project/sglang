@@ -405,7 +405,7 @@ class TestPrefillCompleteResult(CustomTestCase):
         req.bootstrap_host = "10.0.0.1"
         req.disagg_kv_sender = SimpleNamespace(signal_decode_readiness=Mock())
         req.time_stats.set_prefill_transfer_queue_entry_time = Mock()
-        # Registration was unknown at admission, so its result used the ring.
+        # No decode was registered at admission, so its result used the ring.
         result = GenerationBatchResult(next_token_ids=torch.tensor([11]))
         move([req], scheduler.prefill_launched_reqs)
         with get_context().override_server_args(
@@ -422,6 +422,18 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(req.output_ids, [11])
         scheduler._send_kv.assert_called_once_with(
             req, len(req.origin_input_ids), send_aux=True
+        )
+
+        # A local result left this stage a placeholder token.
+        scheduler._send_kv.reset_mock()
+        scheduler.pp_group = SimpleNamespace(is_last_rank=False)
+        scheduler._pp_pd_last_stage_sends_aux = lambda req, **_: True
+        req.pending_bootstrap = req.disagg_pp_local_result = True
+        scheduler._resolve_parked_bootstrap(
+            parked=[req], polls=[KVPoll.WaitingForInput]
+        )
+        scheduler._send_kv.assert_called_once_with(
+            req, len(req.origin_input_ids), send_aux=False
         )
 
 

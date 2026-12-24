@@ -284,6 +284,19 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
     return (1 if mla_backend else 2) * num_layers
 
 
+def _peer_pulls_last_pp_stage(
+    peer: KVArgsRegisterInfo, last_stage_layers: range, is_mla_backend: bool
+) -> bool:
+    if peer.dst_kv_layer_ids:
+        return any(layer_id in last_stage_layers for layer_id in peer.dst_kv_layer_ids)
+    # Positional pairing: decode PP is 1 or matches prefill's, so a peer with
+    # exactly every layer's pointers runs no PP and pulls every stage. Any other
+    # count (extra per-layer or draft pointers) keeps the aux on this stage.
+    return len(peer.dst_kv_ptrs) == _positional_kv_entries(
+        is_mla_backend, last_stage_layers.stop
+    )
+
+
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
     supported_versions = {0: (0, 0), 1: (1, 1)}
@@ -4623,35 +4636,42 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def decode_pulls_last_pp_stage(
-        self, bootstrap_room: int, last_stage_layers: range
+        self,
+        bootstrap_room: int,
+        last_stage_layers: range,
+        *,
+        when_concluded: bool = False,
     ) -> bool:
         """Whether every decode peer of this room also pulls the last prefill PP
         stage, which writes the aux when this stage leaves it out. A decode rank
-        that runs PP may hold only earlier stages' layers and needs aux from here."""
+        that runs PP may hold only earlier stages' layers and needs aux from here.
+        A room that has concluded forgot its peers and answers when_concluded."""
         infos = self.transfer_infos.get(bootstrap_room)
         if not infos:
-            return False
+            return when_concluded
         for info in list(infos.values()):
             if info.is_dummy:
                 continue
             peer = self.decode_kv_args_table.get(info.mooncake_session_id)
-            if peer is None:
-                return False
-            if peer.dst_kv_layer_ids:
-                pulls_last = any(
-                    layer_id in last_stage_layers for layer_id in peer.dst_kv_layer_ids
-                )
-            else:
-                # Positional pairing: decode PP is 1 or matches prefill's, so a
-                # peer with exactly every layer's pointers runs no PP and pulls
-                # every stage. Any other count (extra per-layer or draft pointers)
-                # keeps the aux here.
-                pulls_last = len(peer.dst_kv_ptrs) == _positional_kv_entries(
-                    self.is_mla_backend, last_stage_layers.stop
-                )
-            if not pulls_last:
+            if peer is None or not _peer_pulls_last_pp_stage(
+                peer, last_stage_layers, self.is_mla_backend
+            ):
                 return False
         return True
+
+    def registered_decodes_pull_last_pp_stage(self) -> bool:
+        """decode_pulls_last_pp_stage for a room no decode has answered yet: true
+        when it holds for every decode registered so far, one of which will."""
+        last_stage_layers = self.pp_local_result_last_stage_layers
+        peers = list(self.decode_kv_args_table.values())
+        return (
+            last_stage_layers is not None
+            and bool(peers)
+            and all(
+                _peer_pulls_last_pp_stage(peer, last_stage_layers, self.is_mla_backend)
+                for peer in peers
+            )
+        )
 
     def add_transfer_request(
         self,

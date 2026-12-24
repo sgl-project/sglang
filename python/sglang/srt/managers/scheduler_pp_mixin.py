@@ -482,7 +482,9 @@ class SchedulerPPMixin:
         elif self.pp_group.is_last_rank or self._pp_pd_last_stage_sends_aux(req):
             self._pp_pd_send_last_chunk_early(req, wait_event, first_output_id)
 
-    def _pp_pd_last_stage_sends_aux(self: Scheduler, req: Req) -> bool:
+    def _pp_pd_last_stage_sends_aux(
+        self: Scheduler, req: Req, *, when_concluded: bool = False
+    ) -> bool:
         """A decode rank that never pulls the last stage (decode runs PP) reads its
         aux from this stage, so the request keeps the result path."""
         last_stage_layers = get_last_pp_stage_layers(
@@ -492,7 +494,7 @@ class SchedulerPPMixin:
         )
         sender = req.disagg_kv_sender
         return sender.kv_mgr.decode_pulls_last_pp_stage(
-            sender.bootstrap_room, last_stage_layers
+            sender.bootstrap_room, last_stage_layers, when_concluded=when_concluded
         )
 
     def _pp_pd_send_last_chunk_early(

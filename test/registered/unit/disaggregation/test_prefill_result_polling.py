@@ -1,5 +1,6 @@
 """CPU coverage for continuous input polling and coordinated prefill completion."""
 
+import functools
 import itertools
 import multiprocessing
 import tempfile
@@ -1105,7 +1106,9 @@ def _early_req(
 ):
     kv_mgr = SimpleNamespace(
         request_status={room: status},
-        decode_pulls_last_pp_stage=lambda bootstrap_room, layers: pulls_every_stage,
+        decode_pulls_last_pp_stage=lambda bootstrap_room, layers, **_: (
+            pulls_every_stage
+        ),
         kv_shard_size=1,
         enable_all_cp_ranks_for_transfer=False,
     )
@@ -1405,7 +1408,7 @@ class TestPPPrefillEarlySend(CustomTestCase):
         asked = []
         req = _early_req("done", 1)
         req.disagg_kv_sender.kv_mgr.decode_pulls_last_pp_stage = (
-            lambda bootstrap_room, layers: asked.append(layers)
+            lambda bootstrap_room, layers, **_: asked.append(layers)
         )
         stage = _PPEarlySendScheduler(is_last_rank=False)
         stage._pp_kv_source_layers = [0, 1, 2, 3, 4, 3, 6, 3]
@@ -1667,6 +1670,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         self.paused = paused
         # Rid -> iteration its bootstrap completes in; the others arrive bootstrapped.
         self.bootstrapped_at = bootstrapped_at or {}
+        self.local_result = local_result
         self.iteration = -1
         self.forward_ct = 0
         self.launched_earlier = 0
@@ -1746,7 +1750,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
             deferred_bootstrap=None,
             # Every room has a decode, and it pulls the last stage.
             transfer_infos={},
-            decode_pulls_last_pp_stage=lambda room, last_stage_layers: True,
+            decode_pulls_last_pp_stage=lambda room, last_stage_layers, **_: True,
         )
         self.disagg_prefill_bootstrap_queue = SimpleNamespace(
             queue=[],
@@ -1863,7 +1867,7 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         req.lock = self.tree_cache.lock(req.last_node)
         req.metadata_buffer_index = 0
         req.pending_bootstrap = rid in self.bootstrapped_at
-        req.disagg_pp_local_result = not req.pending_bootstrap
+        req.disagg_pp_local_result = self.local_result
         sender = req.disagg_kv_sender = object.__new__(CommonKVSender)
         sender.kv_mgr = self.kv_manager
         sender.bootstrap_room = rid
@@ -2083,7 +2087,7 @@ class TestPPResultSend(CustomTestCase):
         )
         return stage
 
-    def _check_send_matrix(self, *, parked=None):
+    def _check_send_matrix(self, *, parked=None, local_result=False):
         for (pp_size, depth), read_done_fastpath in itertools.product(
             self.LOOPS, (True, False)
         ):
@@ -2093,7 +2097,11 @@ class TestPPResultSend(CustomTestCase):
                 read_done_fastpath=read_done_fastpath,
             ):
                 self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, parked=parked
+                    pp_size,
+                    depth,
+                    read_done_fastpath,
+                    parked=parked,
+                    local_result=local_result,
                 )
 
     def test_sends_follow_the_forwards_that_wrote_their_kv(self):
@@ -2159,19 +2167,58 @@ class TestPPResultSend(CustomTestCase):
         self._check_send_matrix(parked="write_back_at_bootstrap")
 
     def test_local_result_sends_follow_the_forwards_that_wrote_their_kv(self):
-        """A bootstrapped request's local result sends without aux, ordered after
-        the forwards that wrote its KV. Parked requests keep the ring."""
-        for (pp_size, depth), read_done_fastpath in itertools.product(
-            self.LOOPS, (True, False)
+        """A local result sends without aux, ordered after the forwards that wrote
+        its KV, whether or not decode answered before it."""
+        for parked in (
+            None,
+            "idle",
+            "busy",
+            "write_through",
+            "write_back_at_bootstrap",
         ):
-            with self.subTest(
-                pp_size=pp_size,
-                async_batch_depth=depth,
-                read_done_fastpath=read_done_fastpath,
-            ):
-                self._check_shared_prefix_sends(
-                    pp_size, depth, read_done_fastpath, None, local_result=True
+            with self.subTest(parked=parked):
+                self._check_send_matrix(parked=parked, local_result=True)
+
+    def test_local_result_fails_only_a_decode_known_to_skip_the_last_stage(self):
+        """Such a decode reads aux from this stage, whose token is a placeholder. A
+        room that has concluded forgot its decodes, which says nothing about them:
+        an early send can finish a request before its result is processed."""
+        self.enterContext(published_topology(pp_size=2))
+        info = SimpleNamespace(is_dummy=False, mooncake_session_id="decode")
+        for case, infos, layers, early_sent in (
+            ("pulls every stage", {7: {"decode": info}}, range(8), False),
+            ("early send in flight", {7: {"decode": info}}, range(8), True),
+            ("early send concluded", {}, range(8), True),
+            ("failed", {}, range(8), False),
+            ("skips the last stage", {7: {"decode": info}}, range(4), False),
+        ):
+            with self.subTest(case=case):
+                kv_mgr = Mock(
+                    is_mla_backend=False,
+                    transfer_infos=infos,
+                    decode_kv_args_table={
+                        "decode": SimpleNamespace(dst_kv_layer_ids=list(layers))
+                    },
                 )
+                kv_mgr.decode_pulls_last_pp_stage = functools.partial(
+                    MooncakeKVManager.decode_pulls_last_pp_stage, kv_mgr
+                )
+                stage = _PPEarlySendScheduler(is_last_rank=False)
+                req = _early_req("r", 7)
+                req.disagg_kv_sender.kv_mgr = kv_mgr
+                if early_sent:
+                    stage.disagg_prefill_early_sent_rids.add("r")
+                stage._pp_pd_send_last_kv_without_aux(req)
+                self.assertFalse(stage.disagg_prefill_early_sent_rids)
+                if case == "skips the last stage":
+                    self.assertEqual(stage.sent, [])
+                    kv_mgr.record_failure.assert_called_once()
+                    kv_mgr.update_status.assert_called_once_with(7, KVPoll.Failed)
+                else:
+                    sent = [("r", 8, dict(send_aux=False), None)]
+                    self.assertEqual(stage.sent, [] if early_sent else sent)
+                    kv_mgr.record_failure.assert_not_called()
+                    kv_mgr.update_status.assert_not_called()
 
 
 if __name__ == "__main__":
