@@ -478,6 +478,34 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
             components={ComponentType.FULL},
         )
 
+    def test_m31_nvfp4_stores_one_copy_of_the_index_across_tp(self):
+        from sglang.srt.mem_cache.storage.mooncake_store.mooncake_direct_linker import (
+            _storage_sharing,
+        )
+
+        pools = self._dspark_m31_nvfp4_group(target_layers=2, draft_layers=1).entry_map
+
+        def sharing(tp_rank):
+            return _storage_sharing(
+                pools,
+                rank_replicated=False,
+                tp_rank=tp_rank,
+                tp_size=4,
+                attn_cp_rank=None,
+                pp_rank=0,
+                offload_owner=True,
+                dcp_size=1,
+                dcp_rank=0,
+            )
+
+        # Every rank reads the index under one key and only rank 0 writes it.
+        suffixes, writes, shared = sharing(0)
+        self.assertEqual(shared, {PoolName.INDEXER})
+        self.assertEqual(writes, {PoolName.KV, PoolName.INDEXER, PoolName.DRAFT})
+        other_suffixes, other_writes, _ = sharing(3)
+        self.assertEqual(other_suffixes, suffixes)
+        self.assertEqual(other_writes, {PoolName.KV, PoolName.DRAFT})
+
     def test_dspark_sidecar_loads_with_the_last_transfer_layer_groups(self):
         from concurrent.futures import ThreadPoolExecutor
 
