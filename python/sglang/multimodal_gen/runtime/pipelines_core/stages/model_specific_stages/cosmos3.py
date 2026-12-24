@@ -1890,7 +1890,7 @@ class Cosmos3DenoisingStage(PipelineStage):
         prepare_rollout_if_enabled(
             batch=batch, pipeline_config=server_args.pipeline_config
         )
-        init_rollout_env_if_enabled(
+        rollout_env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs={},
             pos_cond_kwargs={
@@ -2275,6 +2275,7 @@ class Cosmos3DenoisingStage(PipelineStage):
 
         finalize_rollout_if_enabled(
             batch=batch,
+            env=rollout_env,
             latents=latents,
             num_inference_steps=len(timesteps),
             final_timestep=timesteps.new_zeros(()),
