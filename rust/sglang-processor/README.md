@@ -459,6 +459,8 @@ ChatResponseProcessor::new(tool_parser, reasoning_parser, tools, tool_choice, us
     .process_stream(Stream<DecodedChatEvent>) -> Stream<ChatEvent>
 split_reasoning(reasoning_parser, &options, text, token_ids) -> (reasoning, normal)
 ReasoningStreamSplitter::new(reasoning_parser, options).split(text, token_ids)
+prompt_starts_in_reasoning(reasoning_parser, prompt) -> bool  // Dynamo-backed parsers (gemma4, qwen4, deepseek-v4, deepseek-v41, minimax-m3)
+GEMMA4_REASONING_START: &str
 tool_constraint(tool_parser, &dynamo_tool_choice(&tool_choice), &tools, parallel_tool_calls)
     -> Result<Option<ToolConstraint>, ProcessorError>
 tool_call_stream(tool_parser, tool_choice, tools, uses_tool_call_structural_tag, Stream<chunk>) -> Stream<chunk>
@@ -493,6 +495,11 @@ SGLang additions:
 - **Parser names** from SGLang are mapped onto Dynamo's before construction,
   mirroring `parser/reasoning_parser.py` and
   `function_call/function_call_parser.py`.
+- **`prompt_starts_in_reasoning`** inspects the rendered prompt for
+  Dynamo-backed parsers whose opening marker can already appear in the prompt
+  (`gemma4`, `qwen4`, `deepseek-v4`, `deepseek-v41`, `minimax-m3`); native
+  `think/models/` parsers decide initial reasoning state from template kwargs
+  via `ChatModel::request_thinking`.
 - **Special tokens after a tool call** (qwen25 and glm47 terminators) are
   dropped.
 - **`parallel_tool_calls=false`** keeps only the first call.
