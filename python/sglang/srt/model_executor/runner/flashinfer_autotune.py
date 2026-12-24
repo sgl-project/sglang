@@ -167,7 +167,7 @@ def _kernels_take_flashinfer_tactics(
         resolve_mxfp8_dense_gemm_backend,
     )
 
-    if model_quantization == "mxfp8" or model_quantization == "minimax_m3_nvfp4":
+    if model_quantization in ("mxfp8", "minimax_m3_nvfp4", "mistral5_mx"):
         fp8_gemm_needs_autotune = resolve_mxfp8_dense_gemm_backend().is_flashinfer()
     elif model_quantization in ("modelopt", "modelopt_fp8", "modelopt_mixed"):
         fp8_gemm_needs_autotune = flashinfer_per_tensor_fp8_supported()
