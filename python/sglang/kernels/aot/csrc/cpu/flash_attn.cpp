@@ -39,15 +39,21 @@
 //  * Tri Dao FA2/FA3 compatible signature with entry checks for unsupported options.
 //  * Bottom-right causal mask alignment matching FA2/FA3 (all-masked rows emit 0).
 //  * Adaptive L1/L2 tiling: (BLOCK_M, BLOCK_N) chosen from {(32, 64), (64, 512), (128, 512)}.
-//  * Uses cpu::Workspace (64B-aligned, 2 MB hugepage-backed) for thread-local scratch
-//    and prepacked K/V buffers.
+//  * Uses cpu::Workspace (64B-aligned, 2 MB hugepage-backed); M-invariant per-thread scratch
+//    is reserved first, followed by varlen metadata, prepacked K/V, and Split-KV partials.
+//  * 16-element alignment across D/Dv, per-sequence KV length, and BRGEMM N/K tails to avoid
+//    oneDNN AMX BRGEMM odd/unaligned tail slow paths (e.g., D=72, SigLIP2 tail 217).
 //  * Cost-model-driven global K/V VNNI-2 prepacking + GQA KV-head grouping:
-//    - Prepack K ([Hkv, total_k, D] per-block VNNI-2 with ld=kv_block_len) and
-//      V ([Hkv, total_v_padded, Dv] with minimal even-row padding) once in parallel
-//      when effective KV reuse >= 2 and memory footprint <= 256 MB.
+//    - Prepack K ([Hkv, total_kv_padded, D_pad]) and V ([Hkv, total_kv_padded, Dv_pad]) once
+//      in parallel when effective KV reuse >= 2, max_seqlen_k > 64, and footprint <= 256 MB.
 //    - Compute loops order (bs, head_kv_id, group_id, mb) / (head_kv_id, group_id, q_blk)
 //      so each core reuses the same KV head in L2 across Q blocks and GQA groups.
-//    - Fallback on-the-fly path packs K/V into per-thread Btmp with minimal even-K pad.
+//    - Fallback on-the-fly path packs K/V into per-thread Btmp with 16-aligned tails.
+//  * Softmax (`flash_attn.h`) decouples FP32 s_i and BF16 s_delta and uses 2-way AVX-512
+//    exp2 (premultiplied by log2(e)), 512-bit BF16 stores, and skips rescale on n=0 / unchanged max.
+//  * Split-KV (`flash_attn_split_kv_impl`): for under-saturated fixed-length calls
+//    (batches * num_heads * MB < num_threads and max_seqlen_k > 512), prepacks K/V once,
+//    splits KV across threads in a single wave, and reduces partial (O, m, l).
 
 namespace {
 
@@ -88,7 +94,10 @@ void flash_attn_kernel_impl(
     bool causal) {
   const int o_strideM = num_heads * head_size_v;
   const int o_strideH = head_size_v;
-  const int ldb_tmp = std::max(head_size, head_size_v);
+  const int padded_head_size = (head_size + 15) & ~15;
+  const int padded_head_size_v = (head_size_v + 15) & ~15;
+  const bool pad_d = (head_size != padded_head_size);
+  const int ldb_tmp = std::max(padded_head_size, padded_head_size_v);
 
   const int num_groups = num_heads / num_heads_kv;
   TORCH_CHECK(num_groups * num_heads_kv == num_heads);
@@ -129,7 +138,7 @@ void flash_attn_kernel_impl(
         const int k_ldb = (kv_block_len + 15) & ~15;
 
         scalar_t* __restrict__ k_dst =
-            k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size;
+            k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size;
         pack_vnni<scalar_t>(
             /*    dst */ k_dst,
             /*    src */ k + (seq_k_start_loc + n) * k_strideN + head_kv_id * k_strideH,
@@ -137,22 +146,29 @@ void flash_attn_kernel_impl(
             /*     K  */ head_size,
             /* ld_src */ k_strideN,
             /* ld_dst */ k_ldb);
+        if (pad_d) {
+          fill_stub(k_dst + static_cast<int64_t>(head_size) * k_ldb, 0.f, (padded_head_size - head_size) * k_ldb);
+        }
 
         scalar_t* __restrict__ v_dst =
-            v_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size_v;
+            v_packed +
+            (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size_v;
         pack_vnni2<scalar_t>(
             /*    dst */ v_dst,
             /*    src */ v + (seq_k_start_loc + n) * v_strideN + head_kv_id * v_strideH,
             /*     K  */ kv_block_len,
             /*     N  */ head_size_v,
             /* ld_src */ v_strideN,
-            /* ld_dst */ head_size_v);
+            /* ld_dst */ padded_head_size_v);
         // Zero-pad tail V rows to multiple of 16 (matching k_ldb) so P @ V BRGEMM K stays 16-aligned.
         if (kv_block_len < k_ldb) {
           const int64_t packed_rows = (kv_block_len + 1) >> 1;
           const int64_t target_rows = k_ldb >> 1;
           if (packed_rows < target_rows) {
-            fill_stub(v_dst + packed_rows * head_size_v * 2, 0.f, (target_rows - packed_rows) * head_size_v * 2);
+            fill_stub(
+                v_dst + packed_rows * padded_head_size_v * 2,
+                0.f,
+                (target_rows - packed_rows) * padded_head_size_v * 2);
           }
         }
 
@@ -179,14 +195,18 @@ void flash_attn_kernel_impl(
     // Separate s_i (FP32) and s_delta (scalar_t) to avoid store-forwarding stalls during softmax.
     float* __restrict__ s_i = reinterpret_cast<float*>(static_cast<char*>(buffer) + tid * buffer_size_per_thread);
 
-    // v_prime: [BLOCK_M, head_size_v]
+    // v_prime: [BLOCK_M, padded_head_size_v]
     float* __restrict__ v_prime = s_i + BLOCK_M * BLOCK_N;
 
     // s_delta: [BLOCK_M, BLOCK_N]
-    scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * head_size_v);
+    scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * padded_head_size_v);
 
-    // Btmp: [BLOCK_N, max(head_size, head_size_v)] (only needed when !USE_PREPACK)
-    scalar_t* __restrict__ Btmp = USE_PREPACK ? nullptr : (s_delta + BLOCK_M * BLOCK_N);
+    // q_pad: [BLOCK_M, padded_head_size] (only needed when head_size % 16 != 0)
+    scalar_t* __restrict__ q_pad = pad_d ? (s_delta + BLOCK_M * BLOCK_N) : nullptr;
+
+    // Btmp: [BLOCK_N, max(padded_head_size, padded_head_size_v)] (only needed when !USE_PREPACK)
+    scalar_t* __restrict__ Btmp =
+        USE_PREPACK ? nullptr : (pad_d ? (q_pad + BLOCK_M * padded_head_size) : (s_delta + BLOCK_M * BLOCK_N));
     if constexpr (!USE_PREPACK) {
       fill_stub(Btmp, 0.f, BLOCK_N * ldb_tmp);
     }
@@ -224,9 +244,21 @@ void flash_attn_kernel_impl(
       const int m_size = std::min(BLOCK_M, seqlen_q - m);
       assert(m_size > 0);
 
-      const scalar_t* __restrict__ q_ptr = q + (seq_q_start_loc + m) * q_strideM + head_id * q_strideH;
+      const scalar_t* __restrict__ q_src = q + (seq_q_start_loc + m) * q_strideM + head_id * q_strideH;
+      const scalar_t* __restrict__ q_ptr = q_src;
+      int q_lda = q_strideM;
+      if (pad_d) {
+        const int d_pad_tail = padded_head_size - head_size;
+        for (int row = 0; row < m_size; ++row) {
+          scalar_t* __restrict__ dst_row = q_pad + row * padded_head_size;
+          std::memcpy(dst_row, q_src + row * q_strideM, static_cast<size_t>(head_size) * sizeof(scalar_t));
+          fill_stub(dst_row + head_size, 0.f, d_pad_tail);
+        }
+        q_ptr = q_pad;
+        q_lda = padded_head_size;
+      }
 
-      fill_stub(v_prime, 0.f, m_size * head_size_v);
+      fill_stub(v_prime, 0.f, m_size * padded_head_size_v);
       fill_stub(s_prime, 0.f, m_size);
       fill_stub(m_prime, -std::numeric_limits<scalar_t>::infinity(), m_size);
 
@@ -244,8 +276,8 @@ void flash_attn_kernel_impl(
         if constexpr (USE_PREPACK) {
           const int kv_block_len = std::min(BLOCK_N, seqlen_k - n);
           k_ldb = (kv_block_len + 15) & ~15;
-          k_blk_ptr =
-              k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size;
+          k_blk_ptr = k_packed +
+                      (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size;
         } else {
           k_ldb = padded_n_size;
           pack_vnni<scalar_t>(
@@ -255,6 +287,9 @@ void flash_attn_kernel_impl(
               /*     K  */ head_size,
               /* ld_src */ k_strideN,
               /* ld_dst */ k_ldb);
+          if (pad_d) {
+            fill_stub(Btmp + static_cast<int64_t>(head_size) * k_ldb, 0.f, (padded_head_size - head_size) * k_ldb);
+          }
           k_blk_ptr = Btmp;
         }
 
@@ -262,8 +297,8 @@ void flash_attn_kernel_impl(
         at::native::cpublas::brgemm(
             /* M     */ m_size,
             /* N     */ padded_n_size,
-            /* K     */ head_size,
-            /* lda   */ q_strideM,
+            /* K     */ padded_head_size,
+            /* lda   */ q_lda,
             /* ldb   */ k_ldb,
             /* ldc   */ BLOCK_N,
             /* add_C */ false,
@@ -294,7 +329,7 @@ void flash_attn_kernel_impl(
               m_size,
               n_size,
               padded_n_size,
-              head_size_v,
+              padded_head_size_v,
               sm_scale,
               row,
               is_first);
@@ -302,8 +337,8 @@ void flash_attn_kernel_impl(
 
         const scalar_t* __restrict__ v_blk_ptr;
         if constexpr (USE_PREPACK) {
-          v_blk_ptr =
-              v_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * head_size_v;
+          v_blk_ptr = v_packed +
+                      (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size_v;
         } else {
           pack_vnni2<scalar_t>(
               /*    dst */ Btmp,
@@ -311,18 +346,18 @@ void flash_attn_kernel_impl(
               /*     K  */ n_size,
               /*     N  */ head_size_v,
               /* ld_src */ v_strideN,
-              /* ld_dst */ head_size_v);
+              /* ld_dst */ padded_head_size_v);
           v_blk_ptr = Btmp;
         }
 
         // calculate V' <- s_delta @ V + V'
         at::native::cpublas::brgemm(
             /* M     */ m_size,
-            /* N     */ head_size_v,
+            /* N     */ padded_head_size_v,
             /* K     */ padded_n_size,
             /* lda   */ BLOCK_N,
-            /* ldb   */ head_size_v,
-            /* ldc   */ head_size_v,
+            /* ldb   */ padded_head_size_v,
+            /* ldc   */ padded_head_size_v,
             /* add_C */ n > 0,
             /* A     */ s_delta,
             /* B     */ v_blk_ptr,
@@ -332,7 +367,7 @@ void flash_attn_kernel_impl(
       scalar_t* __restrict__ out_ptr = out + (seq_q_start_loc + m) * o_strideM + head_id * o_strideH;
       for (int row = 0; row < m_size; ++row) {
         float s = s_prime[row] > 0.f ? 1.f / s_prime[row] : 0.f;
-        copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
+        copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * padded_head_size_v, s, head_size_v);
       }
 
       if constexpr (IS_VARLEN) {
@@ -342,6 +377,296 @@ void flash_attn_kernel_impl(
       }
     }
     at::native::cpublas::brgemm_release();
+  });
+}
+
+// Split-KV path for under-saturated fixed-length calls (batches * num_heads * MB < num_threads).
+// Prepacks K/V once in parallel (avoiding GQA/Q-block repack amplification), splits the KV sequence
+// across num_splits workers in a single wave, then reduces partial (O, m, l).
+template <typename scalar_t, int BLOCK_M, int BLOCK_N>
+void flash_attn_split_kv_impl(
+    scalar_t* __restrict__ out,
+    const scalar_t* __restrict__ q,
+    const scalar_t* __restrict__ k,
+    const scalar_t* __restrict__ v,
+    void* __restrict__ buffer,
+    scalar_t* __restrict__ k_packed,
+    scalar_t* __restrict__ v_packed,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_m,
+    float* __restrict__ partial_l,
+    int seqlen_q,
+    int seqlen_k,
+    int batches,
+    int num_heads,
+    int num_heads_kv,
+    int head_size,
+    int head_size_v,
+    int q_strideM,
+    int q_strideH,
+    int k_strideN,
+    int k_strideH,
+    int v_strideN,
+    int v_strideH,
+    float sm_scale,
+    size_t buffer_size_per_thread,
+    int num_splits,
+    bool causal) {
+  const int o_strideM = num_heads * head_size_v;
+  const int o_strideH = head_size_v;
+  const int padded_head_size = (head_size + 15) & ~15;
+  const int padded_head_size_v = (head_size_v + 15) & ~15;
+  const bool pad_d = (head_size != padded_head_size);
+  const int num_groups = num_heads / num_heads_kv;
+  const int mb_per_seq = div_up(seqlen_q, BLOCK_M);
+  const int total_kv_blocks = div_up(seqlen_k, BLOCK_N);
+  const int64_t kv_padded_seqlen = (static_cast<int64_t>(seqlen_k) + 15) & ~int64_t(15);
+  const int64_t total_kv_padded_tokens = static_cast<int64_t>(batches) * kv_padded_seqlen;
+  const int kv_per_split = div_up(total_kv_blocks, num_splits) * BLOCK_N;
+  const int causal_offset = seqlen_k - seqlen_q;
+
+  // Phase 1: Parallel single-pass K/V VNNI-2 prepacking across [batches, num_heads_kv, total_kv_blocks]
+  parallel_for(batches * num_heads_kv * total_kv_blocks, [&](int begin, int end) {
+    int bs{0}, head_kv_id{0}, nb{0};
+    data_index_init(begin, bs, batches, head_kv_id, num_heads_kv, nb, total_kv_blocks);
+
+    for (int i = begin; i < end; ++i) {
+      const int64_t seq_k_start_loc = static_cast<int64_t>(bs) * seqlen_k;
+      const int64_t kv_seq_off = static_cast<int64_t>(bs) * kv_padded_seqlen;
+      const int n = nb * BLOCK_N;
+      const int kv_block_len = std::min(BLOCK_N, seqlen_k - n);
+      const int k_ldb = (kv_block_len + 15) & ~15;
+
+      scalar_t* __restrict__ k_dst =
+          k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size;
+      pack_vnni<scalar_t>(
+          /*    dst */ k_dst,
+          /*    src */ k + (seq_k_start_loc + n) * k_strideN + head_kv_id * k_strideH,
+          /*     N  */ kv_block_len,
+          /*     K  */ head_size,
+          /* ld_src */ k_strideN,
+          /* ld_dst */ k_ldb);
+      if (pad_d) {
+        fill_stub(k_dst + static_cast<int64_t>(head_size) * k_ldb, 0.f, (padded_head_size - head_size) * k_ldb);
+      }
+
+      scalar_t* __restrict__ v_dst =
+          v_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size_v;
+      pack_vnni2<scalar_t>(
+          /*    dst */ v_dst,
+          /*    src */ v + (seq_k_start_loc + n) * v_strideN + head_kv_id * v_strideH,
+          /*     K  */ kv_block_len,
+          /*     N  */ head_size_v,
+          /* ld_src */ v_strideN,
+          /* ld_dst */ padded_head_size_v);
+      if (kv_block_len < k_ldb) {
+        const int64_t packed_rows = (kv_block_len + 1) >> 1;
+        const int64_t target_rows = k_ldb >> 1;
+        if (packed_rows < target_rows) {
+          fill_stub(
+              v_dst + packed_rows * padded_head_size_v * 2, 0.f, (target_rows - packed_rows) * padded_head_size_v * 2);
+        }
+      }
+
+      data_index_step(bs, batches, head_kv_id, num_heads_kv, nb, total_kv_blocks);
+    }
+  });
+
+  // Phase 2: Parallel over [batches, num_heads_kv, num_groups, mb_per_seq, num_splits]
+  const int total_tasks = batches * num_heads * mb_per_seq * num_splits;
+  parallel_for(total_tasks, [&](int begin, int end) {
+    int bs{0}, head_kv_id{0}, group_id{0}, mb{0}, split{0};
+    data_index_init(
+        begin, bs, batches, head_kv_id, num_heads_kv, group_id, num_groups, mb, mb_per_seq, split, num_splits);
+
+    int tid = get_thread_num();
+    float* __restrict__ s_i = reinterpret_cast<float*>(static_cast<char*>(buffer) + tid * buffer_size_per_thread);
+    float* __restrict__ v_prime = s_i + BLOCK_M * BLOCK_N;
+    scalar_t* __restrict__ s_delta = reinterpret_cast<scalar_t*>(v_prime + BLOCK_M * padded_head_size_v);
+    scalar_t* __restrict__ q_pad = pad_d ? (s_delta + BLOCK_M * BLOCK_N) : nullptr;
+
+    alignas(64) float s_prime[BLOCK_M];
+    alignas(64) float m_prime[BLOCK_M];
+
+    for (int i = begin; i < end; ++i) {
+      const int head_id = head_kv_id * num_groups + group_id;
+      const int64_t seq_q_start_loc = static_cast<int64_t>(bs) * seqlen_q;
+      const int64_t kv_seq_off = static_cast<int64_t>(bs) * kv_padded_seqlen;
+      const int m = mb * BLOCK_M;
+      const int m_size = std::min(BLOCK_M, seqlen_q - m);
+      const int num_keys = causal ? std::min(m + m_size + causal_offset, seqlen_k) : seqlen_k;
+      const int k_start = split * kv_per_split;
+      const int k_end = std::min(k_start + kv_per_split, num_keys);
+
+      const int64_t row_base = ((static_cast<int64_t>(bs) * num_heads + head_id) * seqlen_q + m) * num_splits;
+      if (k_start >= k_end) {
+        for (int row = 0; row < m_size; ++row) {
+          partial_m[row_base + static_cast<int64_t>(row) * num_splits + split] =
+              -std::numeric_limits<float>::infinity();
+          partial_l[row_base + static_cast<int64_t>(row) * num_splits + split] = 0.f;
+        }
+        data_index_step(bs, batches, head_kv_id, num_heads_kv, group_id, num_groups, mb, mb_per_seq, split, num_splits);
+        continue;
+      }
+
+      const scalar_t* __restrict__ q_src = q + (seq_q_start_loc + m) * q_strideM + head_id * q_strideH;
+      const scalar_t* __restrict__ q_ptr = q_src;
+      int q_lda = q_strideM;
+      if (pad_d) {
+        const int d_pad_tail = padded_head_size - head_size;
+        for (int row = 0; row < m_size; ++row) {
+          scalar_t* __restrict__ dst_row = q_pad + row * padded_head_size;
+          std::memcpy(dst_row, q_src + row * q_strideM, static_cast<size_t>(head_size) * sizeof(scalar_t));
+          fill_stub(dst_row + head_size, 0.f, d_pad_tail);
+        }
+        q_ptr = q_pad;
+        q_lda = padded_head_size;
+      }
+
+      fill_stub(v_prime, 0.f, m_size * padded_head_size_v);
+      fill_stub(s_prime, 0.f, m_size);
+      fill_stub(m_prime, -std::numeric_limits<float>::infinity(), m_size);
+
+      for (int n = k_start; n < k_end; n += BLOCK_N) {
+        const int n_size = std::min(BLOCK_N, k_end - n);
+        const int padded_n_size = (n_size + 15) & ~15;
+        const int kv_block_len = std::min(BLOCK_N, seqlen_k - n);
+        const int k_ldb = (kv_block_len + 15) & ~15;
+        const scalar_t* __restrict__ k_blk_ptr =
+            k_packed + (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size;
+
+        at::native::cpublas::brgemm(
+            /* M     */ m_size,
+            /* N     */ padded_n_size,
+            /* K     */ padded_head_size,
+            /* lda   */ q_lda,
+            /* ldb   */ k_ldb,
+            /* ldc   */ BLOCK_N,
+            /* add_C */ false,
+            /* A     */ q_ptr,
+            /* B     */ k_blk_ptr,
+            /* C     */ s_i);
+
+        if (causal && n + n_size - 1 > m + causal_offset) {
+          for (int row = 0; row < m_size; ++row) {
+            int last_col = m + row + causal_offset - n;
+            last_col = std::max(last_col, -1);
+            if (last_col + 1 < n_size) {
+              float* row_ptr = s_i + row * BLOCK_N;
+              fill_stub(row_ptr + last_col + 1, -std::numeric_limits<float>::infinity(), n_size - last_col - 1);
+            }
+          }
+        }
+
+        const bool is_first = (n == k_start);
+        for (int row = 0; row < m_size; ++row) {
+          flash_attn_softmax<scalar_t, BLOCK_M, BLOCK_N>::apply(
+              s_i,
+              s_delta,
+              v_prime,
+              s_prime,
+              m_prime,
+              m_size,
+              n_size,
+              padded_n_size,
+              padded_head_size_v,
+              sm_scale,
+              row,
+              is_first);
+        }
+
+        const scalar_t* __restrict__ v_blk_ptr =
+            v_packed +
+            (static_cast<int64_t>(head_kv_id) * total_kv_padded_tokens + kv_seq_off + n) * padded_head_size_v;
+
+        at::native::cpublas::brgemm(
+            /* M     */ m_size,
+            /* N     */ padded_head_size_v,
+            /* K     */ padded_n_size,
+            /* lda   */ BLOCK_N,
+            /* ldb   */ padded_head_size_v,
+            /* ldc   */ padded_head_size_v,
+            /* add_C */ !is_first,
+            /* A     */ s_delta,
+            /* B     */ v_blk_ptr,
+            /* C     */ v_prime);
+      }
+
+      for (int row = 0; row < m_size; ++row) {
+        const int64_t slot = row_base + static_cast<int64_t>(row) * num_splits + split;
+        partial_m[slot] = m_prime[row];
+        partial_l[slot] = s_prime[row];
+        std::memcpy(
+            partial_o + slot * padded_head_size_v,
+            v_prime + row * padded_head_size_v,
+            static_cast<size_t>(head_size_v) * sizeof(float));
+      }
+
+      data_index_step(bs, batches, head_kv_id, num_heads_kv, group_id, num_groups, mb, mb_per_seq, split, num_splits);
+    }
+    at::native::cpublas::brgemm_release();
+  });
+
+  // Phase 3: LSE reduction across num_splits into output
+  parallel_for(batches * num_heads * seqlen_q, [&](int begin, int end) {
+    int bs{0}, head_id{0}, row{0};
+    data_index_init(begin, bs, batches, head_id, num_heads, row, seqlen_q);
+
+    for (int i = begin; i < end; ++i) {
+      const int64_t row_base = ((static_cast<int64_t>(bs) * num_heads + head_id) * seqlen_q + row) * num_splits;
+      float global_m = -std::numeric_limits<float>::infinity();
+      for (int s = 0; s < num_splits; ++s) {
+        global_m = std::max(global_m, partial_m[row_base + s]);
+      }
+
+      scalar_t* __restrict__ out_ptr =
+          out + (static_cast<int64_t>(bs) * seqlen_q + row) * o_strideM + head_id * o_strideH;
+      if (global_m == -std::numeric_limits<float>::infinity()) {
+        fill_stub(out_ptr, 0.f, head_size_v);
+        data_index_step(bs, batches, head_id, num_heads, row, seqlen_q);
+        continue;
+      }
+
+      float global_l = 0.f;
+      // Stack-friendly weights for typical split counts (num_splits <= num_threads)
+      constexpr int kMaxStackSplits = 128;
+      alignas(64) float stack_w[kMaxStackSplits];
+      std::vector<float> heap_w;
+      float* __restrict__ w = stack_w;
+      if (num_splits > kMaxStackSplits) {
+        heap_w.resize(num_splits);
+        w = heap_w.data();
+      }
+      for (int s = 0; s < num_splits; ++s) {
+        const float ms = partial_m[row_base + s];
+        const float ws = (ms == -std::numeric_limits<float>::infinity()) ? 0.f : std::exp(ms - global_m);
+        w[s] = ws;
+        global_l += ws * partial_l[row_base + s];
+      }
+
+      alignas(64) float acc[512];
+      std::vector<float> heap_acc;
+      float* __restrict__ acc_ptr = acc;
+      if (head_size_v > 512) {
+        heap_acc.resize(head_size_v);
+        acc_ptr = heap_acc.data();
+      }
+      fill_stub(acc_ptr, 0.f, head_size_v);
+      for (int s = 0; s < num_splits; ++s) {
+        const float ws = w[s];
+        if (ws == 0.f) {
+          continue;
+        }
+        const float* __restrict__ po = partial_o + (row_base + s) * padded_head_size_v;
+        for (int d = 0; d < head_size_v; ++d) {
+          acc_ptr[d] += ws * po[d];
+        }
+      }
+      const float inv_l = global_l > 0.f ? 1.f / global_l : 0.f;
+      copy_stub<scalar_t>(out_ptr, acc_ptr, inv_l, head_size_v);
+
+      data_index_step(bs, batches, head_id, num_heads, row, seqlen_q);
+    }
   });
 }
 
@@ -368,14 +693,17 @@ inline bool has_varlen_sequences(
 }
 
 template <int BLOCK_M, int BLOCK_N>
-inline size_t per_thread_buffer_bytes(int head_size, int head_size_v, bool use_prepack) {
+inline size_t per_thread_buffer_bytes(int padded_head_size, int padded_head_size_v, bool pad_d, bool use_prepack) {
   static_assert(BLOCK_M <= BLOCK_N, "Make sure BLOCK_M <= BLOCK_N to prevent buffer overflows during causal masking");
+  const size_t qpad_bytes = pad_d ? static_cast<size_t>(BLOCK_M) * padded_head_size * sizeof(uint16_t) : 0;
   const size_t btmp_bytes =
-      use_prepack ? 0 : static_cast<size_t>(BLOCK_N) * std::max(head_size, head_size_v) * sizeof(uint16_t);
+      use_prepack ? 0
+                  : static_cast<size_t>(BLOCK_N) * std::max(padded_head_size, padded_head_size_v) * sizeof(uint16_t);
   const size_t raw_bytes =
       /* s_i     */ static_cast<size_t>(BLOCK_M) * BLOCK_N * sizeof(float) +
-      /* v_prime */ static_cast<size_t>(BLOCK_M) * head_size_v * sizeof(float) +
+      /* v_prime */ static_cast<size_t>(BLOCK_M) * padded_head_size_v * sizeof(float) +
       /* s_delta */ static_cast<size_t>(BLOCK_M) * BLOCK_N * sizeof(uint16_t) +
+      /* q_pad   */ qpad_bytes +
       /* Btmp    */ btmp_bytes;
   return cpu::align_up_bytes(raw_bytes, cpu::kWorkspaceAlign);
 }
@@ -550,14 +878,73 @@ at::Tensor flash_attn_varlen_func(
     }                                                                                                                \
                                                                                                                      \
     /* Cost model for global K/V prepacking: effective_reuse = Q-block x GQA-group visits per KV block. */           \
+    const int padded_head_size = (head_size + 15) & ~15;                                                             \
+    const int padded_head_size_v = (head_size_v + 15) & ~15;                                                         \
+    const bool pad_d = (head_size != padded_head_size);                                                              \
+    const int total_q_tasks = total_q_blocks * num_heads;                                                            \
+    const int kv_blocks_per_seq = (!is_varlen && max_seqlen_k > 512) ? div_up<int>(max_seqlen_k, BLOCK_N) : 0;       \
+    const int num_splits = (!is_varlen && max_seqlen_k > 512 && total_q_tasks > 0 && total_q_tasks < num_threads)    \
+                               ? std::min({num_threads / total_q_tasks, kv_blocks_per_seq, num_threads})             \
+                               : 1;                                                                                  \
+    if (num_splits >= 2) {                                                                                           \
+      const size_t k_pe = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size;             \
+      const size_t v_pe = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size_v;           \
+      const size_t prepack_sz = (k_pe + v_pe) * sizeof(uint16_t);                                                    \
+      if (prepack_sz <= kMaxPrepackBytes) {                                                                          \
+        const size_t sz =                                                                                            \
+            per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(padded_head_size, padded_head_size_v, pad_d, true);            \
+        const int64_t num_rows_splits = static_cast<int64_t>(num_seqs) * num_heads * max_seqlen_q * num_splits;      \
+        cpu::Workspace ws;                                                                                           \
+        const size_t off_buf = ws.reserve_bytes(static_cast<size_t>(num_threads) * sz);                              \
+        const size_t off_kp = ws.reserve_bytes(k_pe * sizeof(uint16_t));                                             \
+        const size_t off_vp = ws.reserve_bytes(v_pe * sizeof(uint16_t));                                             \
+        const size_t off_po = ws.reserve<float>(num_rows_splits * padded_head_size_v);                               \
+        const size_t off_pm = ws.reserve<float>(num_rows_splits);                                                    \
+        const size_t off_pl = ws.reserve<float>(num_rows_splits);                                                    \
+        ws.allocate();                                                                                               \
+        AT_DISPATCH_REDUCED_FLOATING_TYPES(q.scalar_type(), "flash_attn_varlen_func_split_kv", [&] {                 \
+          flash_attn_split_kv_impl<scalar_t, BLOCK_M, BLOCK_N>(                                                      \
+              out.data_ptr<scalar_t>(),                                                                              \
+              q.data_ptr<scalar_t>(),                                                                                \
+              k.data_ptr<scalar_t>(),                                                                                \
+              v.data_ptr<scalar_t>(),                                                                                \
+              ws.ptr<void>(off_buf),                                                                                 \
+              ws.ptr<scalar_t>(off_kp),                                                                              \
+              ws.ptr<scalar_t>(off_vp),                                                                              \
+              ws.ptr<float>(off_po),                                                                                 \
+              ws.ptr<float>(off_pm),                                                                                 \
+              ws.ptr<float>(off_pl),                                                                                 \
+              static_cast<int>(max_seqlen_q),                                                                        \
+              static_cast<int>(max_seqlen_k),                                                                        \
+              num_seqs,                                                                                              \
+              num_heads,                                                                                             \
+              num_heads_kv,                                                                                          \
+              head_size,                                                                                             \
+              head_size_v,                                                                                           \
+              q_strideM,                                                                                             \
+              q_strideH,                                                                                             \
+              k_strideN,                                                                                             \
+              k_strideH,                                                                                             \
+              v_strideN,                                                                                             \
+              v_strideH,                                                                                             \
+              _sm_scale,                                                                                             \
+              sz,                                                                                                    \
+              num_splits,                                                                                            \
+              causal);                                                                                               \
+        });                                                                                                          \
+        break;                                                                                                       \
+      }                                                                                                              \
+    }                                                                                                                \
+                                                                                                                     \
     const double avg_mb = static_cast<double>(total_q_blocks) / std::max(num_seqs, 1);                               \
     const double effective_reuse = causal ? 0.5 * (avg_mb + 1.0) * num_groups : avg_mb * num_groups;                 \
-    const size_t k_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * head_size;            \
-    const size_t v_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * head_size_v;          \
+    const size_t k_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size;     \
+    const size_t v_packed_elems = static_cast<size_t>(num_heads_kv) * total_kv_padded_tokens * padded_head_size_v;   \
     const size_t prepack_bytes = (k_packed_elems + v_packed_elems) * sizeof(uint16_t);                               \
     const bool use_prepack = (effective_reuse >= 2.0) && (max_seqlen_k > 64) && (prepack_bytes <= kMaxPrepackBytes); \
                                                                                                                      \
-    const size_t sz = per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(head_size, head_size_v, use_prepack);                \
+    const size_t sz =                                                                                                \
+        per_thread_buffer_bytes<BLOCK_M, BLOCK_N>(padded_head_size, padded_head_size_v, pad_d, use_prepack);         \
     cpu::Workspace ws;                                                                                               \
     /* 1. M-invariant per-thread scratch first (64B aligned, NUMA first-touch) */                                    \
     const size_t off_buf = ws.reserve_bytes(static_cast<size_t>(num_threads) * sz);                                  \
