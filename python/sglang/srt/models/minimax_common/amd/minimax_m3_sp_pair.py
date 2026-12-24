@@ -8,12 +8,13 @@ from threading import Event
 
 import torch
 
+MIN_BATCH = 2048  # The prefill graph covers what is below.
 MAX_BATCH = 32768
 ALIGN = 4 * 32  # Every TP rank needs whole 32-row UE8M0 groups.
 
 
 def partitions(tokens: int, paired: bool) -> tuple[slice, ...]:
-    if not 4096 <= tokens <= MAX_BATCH:
+    if not MIN_BATCH <= tokens <= MAX_BATCH:
         return ()
     if not paired or tokens < 16384:
         return (slice(0, tokens),)
