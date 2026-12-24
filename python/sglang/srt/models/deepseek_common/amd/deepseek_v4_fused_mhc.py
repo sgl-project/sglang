@@ -19,10 +19,11 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.device import is_gfx1250_supported
+from sglang.srt.utils.device import cpu_has_amx_support, is_cpu, is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
+_is_cpu = is_cpu() and cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
@@ -76,6 +77,8 @@ _AITER_MHC_IMPORT_WARNED = False
 
 
 def _is_fused_mhc_post_pre_enabled() -> bool:
+    if _is_cpu:
+        return True
     # gfx1250: TileLang doesn't compile; the fused cross-layer path routes
     # entirely through the Triton mhc_post_pre (try_fused_hc_post_pre).
     # Gate only on SGLANG_OPT_FUSE_MHC_POST_PRE; TileLang switches don't apply.

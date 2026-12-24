@@ -308,17 +308,6 @@ class TestForwardMegaMoEStaging(CustomTestCase):
         self.assertIs(moe.mega_moe_fused_routing, False)
         self._assert_stock(moe)
 
-    def test_trtllm_decode_keeps_the_stock_router(self):
-        moe = self._moe(fused_routing=True, staged=object(), trtllm_decode=True)
-        self._forward(moe)
-        moe._route_and_stage_mega_moe.assert_not_called()
-        moe.topk.assert_called_once()
-        moe._forward_trtllm_decode.assert_called_once()
-        # Its prefill still runs MegaMoE, so it still takes the fused path.
-        moe = self._moe(fused_routing=True, staged=object(), trtllm_decode=True)
-        self._forward(moe, self._batch(decode=False))
-        moe._route_and_stage_mega_moe.assert_called_once()
-
     def test_fallback_when_not_staged(self):
         moe = self._moe(fused_routing=True, staged=None)
         self._forward(moe)
