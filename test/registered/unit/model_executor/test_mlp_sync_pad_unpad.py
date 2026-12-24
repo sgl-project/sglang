@@ -18,13 +18,19 @@ import torch
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.parallel_state import GroupCoordinator
+from sglang.srt.layers import dp_attention
 from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+from sglang.srt.layers.moe import mega_moe_flydsl
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.managers.scheduler_components.dp_attn import MLPSyncBatchInfo
 from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
     DecodeCudaGraphRunner,
+)
+from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+    PrefillCudaGraphRunner,
 )
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
@@ -57,6 +63,64 @@ def _logits_output(num_rows: int) -> SimpleNamespace:
 
 
 class TestMlpSyncPadUnpad(CustomTestCase):
+    def test_equal_size_padding_borrows_input(self):
+        """An already-sized input keeps its storage, including strided views."""
+        inputs = (
+            torch.empty(0, 3, dtype=torch.int64),
+            torch.arange(6, dtype=torch.int32),
+            torch.arange(30, dtype=torch.float32).reshape(5, 6)[1:, ::2],
+        )
+        for tensor in inputs:
+            for value in (0, 7):
+                with self.subTest(
+                    shape=tensor.shape, stride=tensor.stride(), value=value
+                ):
+                    result = ForwardBatch._pad_tensor_to_size(
+                        None, tensor, tensor.shape[0], value=value
+                    )
+                    self.assertIs(result, tensor)
+
+    def test_real_padding_allocates_and_preserves_input(self):
+        """Borrowing the no-op path must not alias a genuinely padded output."""
+        tensor = torch.arange(30, dtype=torch.float32).reshape(5, 6)[1:, ::2]
+        original = tensor.clone()
+        for value in (0, 7):
+            with self.subTest(value=value):
+                result = ForwardBatch._pad_tensor_to_size(None, tensor, 7, value=value)
+                torch.testing.assert_close(result[:4], original)
+                torch.testing.assert_close(result[4:], tensor.new_full((3, 3), value))
+                self.assertEqual(result.dtype, tensor.dtype)
+                self.assertEqual(result.device, tensor.device)
+                result[0, 0] = -1
+                torch.testing.assert_close(tensor, original)
+
+    def test_equal_size_pad_unpad_does_not_mutate_borrowed_inputs(self):
+        """The forward round-trip leaves scheduler-owned tensor values intact."""
+        inputs = {
+            "input_ids": torch.tensor([11, 12, 13]),
+            "req_pool_indices": torch.tensor([5, 6, 7]),
+            "seq_lens": torch.tensor([7, 8, 9]),
+            "out_cache_loc": torch.tensor([0, 1, 2]),
+            "positions": torch.tensor([6, 7, 8]),
+            "seq_lens_cpu": torch.tensor([7, 8, 9]),
+        }
+        originals = {name: tensor.clone() for name, tensor in inputs.items()}
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.DECODE,
+            batch_size=3,
+            seq_lens_sum=24,
+            lora_ids=[None, None, None],
+            **inputs,
+        )
+        fb._original_batch_size = fb.batch_size
+        fb._pad_inputs_to_size(_mock_model_runner(), num_tokens=3, bs=3)
+        for name, tensor in inputs.items():
+            self.assertIs(getattr(fb, name), tensor)
+        fb.post_forward_mlp_sync_batch(_logits_output(3))
+        for name, tensor in inputs.items():
+            torch.testing.assert_close(tensor, originals[name])
+            torch.testing.assert_close(getattr(fb, name), originals[name])
+
     def test_idle_rank_does_not_index_dummy_last_token(self):
         # MLP-sync turns an idle rank into a dummy zero-token EXTEND batch.
         empty = torch.empty(0, dtype=torch.int64)
@@ -460,6 +524,142 @@ class TestDraftScopeMlpSync(CustomTestCase):
         self.assertEqual(fb.global_num_tokens_cpu, [9, 9, 9, 9])
         self._assert_token_rows(fb, rows=9)
         torch.testing.assert_close(fb.mm_input_embeds[6:], torch.zeros(3, self.HIDDEN))
+
+
+class _RoutedMegaMoE:
+    """The part of aiter's MegaMoEV2 that marks it as routing per call."""
+
+    def forward(self, x, weights, ids, *, slice_output=True, max_tokens=None):
+        raise NotImplementedError
+
+
+class TestAiterMegaMoEPrefillGraphBucket(CustomTestCase):
+    """An aiter MegaMoEv2 prefill graph bakes the route of its bucket's rows:
+    small-input up to 512 rows, large-input above. Every DP rank of a step must
+    therefore replay one bucket, or the ranks enter one call on different routes."""
+
+    BUCKETS = [256, 512, 1024]
+    MTPR = 16384
+
+    def setUp(self):
+        override = get_context().override_server_args(
+            tp_size=2,
+            attn_dp_size=2,
+            cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig(bs=self.BUCKETS)),
+        )
+        override.install()
+        self.addCleanup(override.restore)
+
+    def _sync(self, counts, rank, *, aiter_v2=True):
+        """DP rank ``rank``'s batch after the MLP sync of a prefill step."""
+        rows = counts[rank]
+        bs = 1 if rows else 0
+        fb = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND if rows else ForwardMode.IDLE,
+            batch_size=bs,
+            input_ids=torch.arange(rows),
+            req_pool_indices=torch.arange(bs),
+            seq_lens=torch.full((bs,), rows),
+            orig_seq_lens=torch.full((bs,), rows),
+            out_cache_loc=torch.arange(rows),
+            seq_lens_sum=rows,
+            positions=torch.arange(rows),
+            seq_lens_cpu=torch.full((bs,), rows),
+            extend_seq_lens=torch.full((bs,), rows, dtype=torch.int32),
+            extend_prefix_lens=torch.zeros(bs, dtype=torch.int64),
+            extend_seq_lens_cpu=[rows] * bs,
+            extend_prefix_lens_cpu=[0] * bs,
+            extend_logprob_start_lens_cpu=[0] * bs,
+            is_extend_in_batch=True,
+            can_run_dp_prefill_cuda_graph=True,
+            global_num_tokens_cpu=list(counts),
+            global_num_tokens_for_logprob_cpu=[max(n, 1) for n in counts],
+            global_num_tokens_gpu=torch.zeros(len(counts), dtype=torch.int32),
+            global_num_token_non_padded_cpu=rows,
+        )
+        runner = _mock_model_runner()
+        runner.attn_backend.get_cpu_graph_seq_len_fill_value.return_value = 1
+        runner.attn_backend.late_layer_num_tokens.return_value = None
+        runner.is_draft_worker = False
+        runner.attn_tp_sequence_sharded.return_value = False
+        group = SimpleNamespace(world_size=1, rank_in_group=0, ca_comm=None)
+        with (
+            get_flags().dp.override(
+                enabled=True, buffer_hidden_size=8, buffer_dtype=torch.bfloat16
+            ),
+            get_parallel().override(tp_rank=rank, attn_tp_rank=0, attn_dp_rank=rank),
+            patch.object(parallel_state, "_TP", group),
+            patch("sglang.srt.model_executor.forward_batch_info._is_cpu", True),
+            patch(
+                "sglang.srt.model_executor.forward_batch_info.mambaish_config",
+                return_value=None,
+            ),
+            patch(
+                "sglang.srt.layers.moe.utils.get_moe_a2a_backend",
+                return_value=MoeA2ABackend.MEGAMOE,
+            ),
+            patch.object(dp_attention, "_is_hip", aiter_v2),
+            patch.object(dp_attention, "_is_gfx1250", False),
+            parallel_state.patch_tensor_parallel_group(group, owns_attention=True),
+        ):
+            fb.prepare_mlp_sync_batch(runner)
+        return fb
+
+    def _graph_bucket(self, fb):
+        """The prefill graph this rank replays for its padded rows."""
+        return PrefillCudaGraphRunner._pad_to_bucket(
+            fb.input_ids.shape[0], self.BUCKETS
+        )
+
+    def _baked_bound(self, bucket):
+        """The row bound MegaMoEv2 planned its route from when ``bucket`` was
+        captured, on the DP counts of the capture batch."""
+        with (
+            patch.object(
+                mega_moe_flydsl, "get_dp_global_num_tokens", lambda: [bucket] * 2
+            ),
+            patch.object(mega_moe_flydsl, "is_dsa_enable_prefill_cp", lambda: False),
+        ):
+            return mega_moe_flydsl._row_bound_kwargs(
+                _RoutedMegaMoE(), bucket, self.MTPR
+            )["max_tokens"]
+
+    def test_ranks_of_uneven_prefills_replay_the_widest_ranks_bucket(self):
+        # Their own buckets, 256 and 1024, bake small-input and large-input.
+        ranks = [self._sync([256, 1024], rank) for rank in range(2)]
+        for fb in ranks:
+            self.assertTrue(fb.dp_padding_mode.is_max_len())
+            self.assertEqual(fb.global_num_tokens_cpu, [1024, 1024])
+            self.assertEqual(fb.input_ids.shape[0], 1024)
+            self.assertEqual(self._baked_bound(self._graph_bucket(fb)), 1024)
+        # The narrow rank's padding stays masked out of the routing.
+        self.assertEqual(ranks[0].global_num_token_non_padded_cpu, 256)
+
+    def test_an_idle_rank_replays_the_prefilling_ranks_bucket(self):
+        idle, prefilling = (self._sync([0, 1024], rank) for rank in range(2))
+        for fb in (idle, prefilling):
+            self.assertEqual(fb.global_num_tokens_cpu, [1024, 1024])
+            self.assertEqual(self._graph_bucket(fb), 1024)
+        # The idle rank carries a fabricated extend whose rows are all masked.
+        self.assertEqual(idle.forward_mode, ForwardMode.EXTEND)
+        self.assertEqual(idle.logical_forward_mode, ForwardMode.EXTEND)
+        self.assertEqual(idle.input_ids.shape[0], 1024)
+        self.assertEqual(idle.global_num_token_non_padded_cpu, 0)
+
+    def test_an_idle_rank_kept_at_zero_rows_leaves_the_step_eager(self):
+        with patch.dict(
+            "os.environ", {"SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER": "1"}
+        ):
+            ranks = [self._sync([0, 1024], rank) for rank in range(2)]
+        for fb in ranks:
+            # Every rank reads the zero and refuses the graph (_has_inactive_dp_rank).
+            self.assertEqual(fb.global_num_tokens_cpu, [0, 1024])
+        self.assertEqual(ranks[0].forward_mode, ForwardMode.IDLE)
+
+    def test_a_megamoe_without_routes_keeps_per_rank_buckets(self):
+        ranks = [self._sync([256, 1024], rank, aiter_v2=False) for rank in range(2)]
+        self.assertEqual([fb.global_num_tokens_cpu for fb in ranks], [[256, 1024]] * 2)
+        self.assertEqual([self._graph_bucket(fb) for fb in ranks], [256, 1024])
 
 
 class TestLazyMlpSyncGpuTransfers(CustomTestCase):
