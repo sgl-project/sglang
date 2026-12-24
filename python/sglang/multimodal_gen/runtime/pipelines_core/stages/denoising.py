@@ -2237,7 +2237,7 @@ class DenoisingStage(PipelineStage):
         Run the denoising loop.
         """
         ctx = self._prepare_denoising_loop(batch, server_args)
-        init_rollout_env_if_enabled(
+        rollout_env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs=ctx.image_kwargs,
             pos_cond_kwargs=ctx.pos_cond_kwargs,
@@ -2249,6 +2249,12 @@ class DenoisingStage(PipelineStage):
         # collect rollout outputs before finalization gathers or replaces latents
         finalize_rollout_if_enabled(
             batch=batch,
+            env=rollout_env,
+            rotary_emb=(
+                self._get_transformer_attr("rotary_emb")
+                if rollout_env is not None
+                else None
+            ),
             latents=ctx.latents,
             num_inference_steps=len(timesteps_cpu),
             final_timestep=ctx.timesteps.new_zeros(()),
