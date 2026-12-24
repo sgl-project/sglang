@@ -8,22 +8,35 @@ from typing import Any, Iterable, Optional
 
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
+    ep_offset_joiner_of,
     model_config_of,
     resolved_view,
     resolving_view,
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution, resolution_result
-from sglang.srt.configs.hybrid_arch import mambaish_config
+from sglang.srt.configs.hybrid_arch import mambaish_config, tracks_exact_state_depth
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv_cache_dtype import mxfp8_kv_via_bf16
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE,
+    KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+    mxfp8_kv_via_bf16,
+)
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.device import (
+    get_device_sm,
+    local_worker_gpu_id,
+    local_worker_rank_ranges,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -451,11 +464,12 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
 
 def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
-    """Check the DSA lightning-indexer INT8 cache recipe.
+    """Check the DSA lightning-indexer quantization recipes (INT8 / v2).
 
-    npu_quant_lightning_indexer is a CANN op, so an explicitly requested
-    indexer recipe only makes sense on Ascend NPU and on a model that
-    actually has a DSA lightning indexer. The recipe itself is resolved
+    Both the INT8 recipe (v1 npu_quant_lightning_indexer) and the
+    quant_lightning_indexer (v2) recipes are CANN ops, so an explicitly
+    requested indexer recipe only makes sense on Ascend NPU and on a model
+    that actually has a DSA lightning indexer. The recipe itself is resolved
     against the resolved KV cache dtype later, at pool-build time.
     """
     cfg = resolving_view(server_args)
@@ -466,8 +480,26 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
     if not get_platform().is_npu:
         raise RuntimeError(
             "--indexer-kv-cache-dtype is only supported on Ascend NPU "
-            "(npu_quant_lightning_indexer is a CANN op)."
+            "(the quantized lightning indexer is a CANN op)."
         )
+
+    # The v2 quant_lightning_indexer recipes exist only in the arch35 CANN
+    # ops-transformer bundle; refuse them on other NPUs, where the pool
+    # would build v2 buffers no kernel can read.
+    if _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE.get(cfg.indexer_kv_cache_dtype) in (
+        QUANT_MODE_TOKEN_FP8,
+        QUANT_MODE_MXFP8,
+        QUANT_MODE_MXFP4,
+    ):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35():
+            raise ValueError(
+                f"--indexer-kv-cache-dtype={cfg.indexer_kv_cache_dtype} "
+                "(quant_lightning_indexer v2) requires an Ascend arch35 NPU "
+                "(950/A5); the CANN ops-transformer kernels are unavailable "
+                "on this device."
+            )
 
     if getattr(model_config_of(server_args), "index_head_dim", None) is None:
         raise ValueError(
@@ -506,8 +538,140 @@ def handle_prefill_only_disable_kv_cache(server_args: Any) -> None:
         )
 
 
+# Attention backends that read the KV dtype per layer, as
+# --kv-cache-dtype-skip-layers needs. A backend that reads one dtype for all
+# layers would treat the unquantized sliding-window rows as FP8.
+KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS: frozenset = frozenset({"trtllm_mha"})
+
+
+def _swa_shares_full_kv_geometry(model_config: Any) -> bool:
+    """Whether sliding-window layers store K/V rows shaped like the full
+    layers'. The hybrid pool allocates both sub-pools with the full geometry."""
+    return (
+        model_config.get_swa_num_kv_heads(1) == model_config.get_num_kv_heads(1)
+        and model_config.swa_head_dim == model_config.head_dim
+        and model_config.swa_v_head_dim == model_config.v_head_dim
+    )
+
+
+def _validate_kv_cache_dtype_skip_layers(server_args: Any) -> None:
+    cfg = resolving_view(server_args)
+    skip_layers = cfg.kv_cache_dtype_skip_layers
+    if not skip_layers:
+        return
+    flag = "--kv-cache-dtype-skip-layers"
+
+    layer_ids = set()
+    for entry in skip_layers:
+        if entry == KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW:
+            continue
+        if str(entry).isdecimal():
+            layer_ids.add(int(entry))
+        else:
+            raise ValueError(
+                f"{flag} accepts '{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' or "
+                f"0-based layer indices, got {entry!r}."
+            )
+
+    if cfg.kv_cache_dtype != "fp8_e4m3":
+        # trtllm_mha, the only backend that supports the flag, quantizes Q and
+        # applies the k/v descales for E4M3 only.
+        raise ValueError(
+            f"{flag} requires --kv-cache-dtype fp8_e4m3, got {cfg.kv_cache_dtype!r}."
+        )
+    if cfg.disable_hybrid_swa_memory:
+        raise ValueError(
+            f"{flag} needs the sliding-window KV pool and does not support "
+            "--disable-hybrid-swa-memory."
+        )
+    if cfg.enable_unified_memory:
+        raise ValueError(f"{flag} does not support --enable-unified-memory.")
+    if cfg.enable_hierarchical_cache:
+        raise ValueError(f"{flag} does not support --enable-hierarchical-cache.")
+    if cfg.disaggregation_mode != "null":
+        raise ValueError(
+            f"{flag} does not support PD disaggregation: prefill and decode "
+            "servers agree on a single KV cache dtype."
+        )
+
+    model_config = model_config_of(server_args)
+    swa_layer_ids = set(model_config.swa_attention_layer_ids or ())
+    if (
+        not model_config.is_hybrid_swa
+        or not swa_layer_ids
+        or use_mla_backend(server_args)
+        or mambaish_config(model_config) is not None
+        or model_config.is_hybrid_swa_compress
+        or not _swa_shares_full_kv_geometry(model_config)
+    ):
+        raise ValueError(
+            f"{flag} supports only hybrid sliding-window models with "
+            "multi-head attention, whose sliding-window layers share the "
+            "full-attention layers' head geometry."
+        )
+    if layer_ids and layer_ids != swa_layer_ids:
+        raise ValueError(
+            f"{flag} layer indices must be exactly the model's sliding-window "
+            f"layers {sorted(swa_layer_ids)}, got {sorted(layer_ids)}. Pass "
+            f"'{KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW}' to select them."
+        )
+
+    backends = set(attention_backends_of(resolved_view(server_args)))
+    unsupported = sorted(
+        str(backend) for backend in backends - KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS
+    )
+    if unsupported:
+        raise ValueError(
+            f"{flag} is not supported by attention backend(s) "
+            f"{', '.join(unsupported)}; supported: "
+            f"{sorted(KV_CACHE_DTYPE_SKIP_LAYERS_BACKENDS)}."
+        )
+    # trtllm_mha picks its kernels from the platform probe and runs XQA /
+    # FMHA-v2 off SM100, which this flag has not been validated on. The GPUs
+    # the workers are placed on must be SM100 as well.
+    if not get_platform().is_sm100 or any(
+        sm // 10 != 10 for sm in _local_worker_gpu_sms(cfg)
+    ):
+        raise ValueError(f"{flag} with trtllm_mha requires Blackwell SM100.")
+
+
+def _local_worker_gpu_sms(cfg: Any) -> list[int]:
+    """Compute capability (SM) of each local GPU the launcher places a worker
+    on: every local PP stage and TP rank, per DP replica (attention DP is one
+    TP group). Ray places its workers itself, so there is nothing to probe here."""
+    if cfg.use_ray:
+        return []
+    pp_rank_range, tp_rank_range, pp_per_node, tp_per_node = local_worker_rank_ranges(
+        nnodes=cfg.nnodes,
+        node_rank=cfg.node_rank,
+        pp_size=cfg.pp_size,
+        tp_size=cfg.tp_size,
+    )
+    if ep_offset_joiner_of(cfg):
+        # Offset joiners enumerate their full local TP span.
+        tp_rank_range, tp_per_node = range(cfg.tp_size), cfg.tp_size
+    num_dp_groups = 1 if attn_dp_enabled_of(cfg) else cfg.dp_size
+    dp_stride = cfg.tp_size * cfg.pp_size * cfg.gpu_id_step
+    gpu_ids = {
+        local_worker_gpu_id(
+            cfg.base_gpu_id,
+            cfg.gpu_id_step,
+            tp_per_node,
+            tp_rank,
+            pp_rank,
+            pp_per_node,
+            dp_gpu_offset=dp_rank * dp_stride,
+        )
+        for dp_rank in range(num_dp_groups)
+        for pp_rank in pp_rank_range
+        for tp_rank in tp_rank_range
+    }
+    return [get_device_sm(gpu_id) for gpu_id in sorted(gpu_ids)]
+
+
 def handle_cache_compatibility(server_args: Any) -> None:
     cfg = resolving_view(server_args)
+    _validate_kv_cache_dtype_skip_layers(server_args)
     if (
         cfg.disaggregation_decode_retraction_backup == "host_pool"
         and cfg.disaggregation_mode != "decode"
@@ -860,16 +1024,33 @@ def handle_unified_memory_pool(server_args: Any) -> None:
     #
     # The FULL backend is the one exception, and not for a unified reason: its
     # metadata path (`_init_full_cg_prefill_metadata`) exists only on the
-    # fa3/fa4 family. Any other backend lands in the decode-shaped
+    # fa3/fa4 family and backends registered with `full_prefill_cuda_graph=True`.
+    # fa3/fa4 count only on models without linear-attention layers: no in-tree
+    # linear-attention backend can run its extend inside a full prefill graph
+    # (#48593), and the capture runs it alongside fa3/fa4.
+    # Any other backend lands in the decode-shaped
     # `_apply_cuda_graph_metadata`, which has no EXTEND branch at all. Inkling
     # declares FULL as a MODEL default, indistinguishable here from a flag the
     # user typed, so warn and fall back rather than refuse to boot.
     _cg_cfg = cfg.cuda_graph_config
     if _cg_cfg is not None and _cg_cfg.prefill.backend == Backend.FULL:
-        full_cg_backends = {"fa3", "fa4"}
-        backends = set(attention_backends_of(resolved_view(server_args)))
-        backends.discard(None)
-        if not backends <= full_cg_backends:
+        from sglang.srt.layers.attention.attention_registry import (
+            FULL_PREFILL_CUDA_GRAPH_BACKENDS,
+        )
+
+        # Only EXTEND is captured, which HybridAttnBackend routes to prefill.
+        prefill_attention_backend, _ = attention_backends_of(resolved_view(server_args))
+        keeps_full = prefill_attention_backend in FULL_PREFILL_CUDA_GRAPH_BACKENDS
+        if not keeps_full and prefill_attention_backend in ("fa3", "fa4"):
+            model_config = model_config_of(server_args)
+            # Inkling keeps only short convs in the Mamba pool and runs full
+            # attention in every layer. Checking it first also skips its cache
+            # params, which need the `exec` namespace not yet published here.
+            keeps_full = (
+                tracks_exact_state_depth(model_config)
+                or mambaish_config(model_config) is None
+            )
+        if not keeps_full:
             declare_resolution(
                 server_args,
                 "handle_unified_memory_pool",
@@ -880,11 +1061,12 @@ def handle_unified_memory_pool(server_args: Any) -> None:
             logger.warning(
                 "--enable-unified-memory: disabling the FULL prefill "
                 "cuda-graph backend. It builds its block table in "
-                "_init_full_cg_prefill_metadata, which only %s implement; the "
-                "resolved attention backends are %s. Decode capture and the "
-                "other prefill backends are unaffected.",
-                sorted(full_cg_backends),
-                sorted(backends),
+                "_init_full_cg_prefill_metadata, which only fa3/fa4 (on models "
+                "without linear-attention layers) and backends registered with "
+                "full_prefill_cuda_graph=True implement; the resolved prefill "
+                "attention backend is %s. Decode capture and the other prefill "
+                "backends are unaffected.",
+                prefill_attention_backend,
             )
 
 
@@ -1067,6 +1249,12 @@ def handle_page_major_kv_layout(server_args: Any):
             "flashinfer",
             "trtllm_mha",
         }
+    from sglang.srt.layers.attention.attention_registry import (
+        PAGE_MAJOR_KV_LAYOUT_BACKENDS,
+    )
+
+    # Backends registered outside SGLang that declare they read these views.
+    allowed_full |= PAGE_MAJOR_KV_LAYOUT_BACKENDS
     backends = set(attention_backends_of(resolved_view(server_args)))
     backends.discard(None)
     assert backends <= allowed_full, (
