@@ -2069,9 +2069,144 @@ class AutoencoderKLWan(ParallelTiledVAE):
         enc = torch.cat([first_frame, enc], dim=2)
         return enc
 
+    def _decode_causal_spatial_tiled(
+        self, z: torch.Tensor, on_frames=None
+    ) -> torch.Tensor:
+        """Spatial-tiled causal decode bounding per-tile feature cache memory."""
+        (
+            tile_latent_min_h,
+            tile_latent_min_w,
+            tile_latent_stride_h,
+            tile_latent_stride_w,
+        ) = self._spatial_tile_geometry()
+        blend_h = self.tile_sample_min_height - self.tile_sample_stride_height
+        blend_w = self.tile_sample_min_width - self.tile_sample_stride_width
+        _, _, iter_, height, width = z.shape
+
+        x = self.post_quant_conv(z)
+        rows = []
+        with disable_spatial_parallel_decode():
+            for row_start in range(0, height, tile_latent_stride_h):
+                row = []
+                for col_start in range(0, width, tile_latent_stride_w):
+                    tile_x = x[
+                        :,
+                        :,
+                        :,
+                        row_start : row_start + tile_latent_min_h,
+                        col_start : col_start + tile_latent_min_w,
+                    ]
+                    with self._fresh_feature_cache():
+                        with forward_context(
+                            feat_cache_arg=self._feat_map, feat_idx_arg=self._conv_idx
+                        ):
+                            tile_chunks = []
+                            for i in range(iter_):
+                                feat_idx.set(0)
+                                first_chunk.set(i == 0)
+                                tile_chunks.append(
+                                    self.decoder(tile_x[:, :, i : i + 1, :, :])
+                                )
+                            tile_out = (
+                                torch.cat(tile_chunks, 2)
+                                if len(tile_chunks) > 1
+                                else tile_chunks[0]
+                            )
+                    if self.config.patch_size is not None:
+                        tile_out = unpatchify(
+                            tile_out, patch_size=self.config.patch_size
+                        )
+                    row.append(tile_out)
+                rows.append(row)
+
+        out = self._merge_spatial_tiles(
+            rows,
+            blend_h,
+            blend_w,
+            self.tile_sample_stride_height,
+            self.tile_sample_stride_width,
+        )
+        out = out.float()
+        out.clamp_(min=-1.0, max=1.0)
+        if on_frames is not None:
+            t_frames = out.shape[2]
+            step = self.temporal_compression_ratio
+            on_frames(out[:, :, :1])
+            for start in range(1, t_frames, step):
+                on_frames(out[:, :, start : start + step])
+        return out
+
+    def _decode_temporal_tiled_with_callback(
+        self, z: torch.Tensor, on_frames=None
+    ) -> torch.Tensor:
+        """Temporal-tiled decode that emits each finalized chunk to ``on_frames``."""
+        _, _, num_frames, _, _ = z.shape
+        tile_latent_min_h = (
+            self.tile_sample_min_height // self.spatial_compression_ratio
+        )
+        tile_latent_min_w = self.tile_sample_min_width // self.spatial_compression_ratio
+        tile_latent_min_num_frames = (
+            self.tile_sample_min_num_frames // self.temporal_compression_ratio
+        )
+        tile_latent_stride_num_frames = (
+            self.tile_sample_stride_num_frames // self.temporal_compression_ratio
+        )
+        num_sample_frames = (num_frames - 1) * self.temporal_compression_ratio + 1
+        start_frame_idx = self.temporal_compression_ratio - 1
+        blend_num_frames = self.blend_num_frames * 2
+
+        result_slices = []
+        emitted = 0
+        prev_decoded = None
+        for idx, start in enumerate(
+            range(0, num_frames, tile_latent_stride_num_frames)
+        ):
+            tile = z[:, :, start : start + tile_latent_min_num_frames + 1, :, :]
+            if self.use_tiling and (
+                tile.shape[-1] > tile_latent_min_w or tile.shape[-2] > tile_latent_min_h
+            ):
+                decoded = self.spatial_tiled_decode(tile)
+            else:
+                decoded = self._decode(tile)
+            if idx > 0:
+                decoded = decoded[:, :, 1:, :, :]
+                decoded = self.blend_t(prev_decoded, decoded, blend_num_frames)
+                finalized = decoded[:, :, : self.tile_sample_stride_num_frames, :, :]
+            else:
+                finalized = decoded[
+                    :, :, : self.tile_sample_stride_num_frames + 1, :, :
+                ]
+            prev_decoded = decoded
+            if idx == 0:
+                finalized = finalized[:, :, start_frame_idx:, :, :]
+            remaining = num_sample_frames - emitted
+            if remaining <= 0:
+                break
+            if finalized.shape[2] > remaining:
+                finalized = finalized[:, :, :remaining, :, :]
+            result_slices.append(finalized)
+            emitted += finalized.shape[2]
+            if on_frames is not None:
+                on_frames(finalized)
+        return (
+            torch.cat(result_slices, dim=2)
+            if len(result_slices) > 1
+            else result_slices[0]
+        )
+
     def decode(self, z: torch.Tensor, on_frames=None) -> torch.Tensor:
         """``on_frames`` receives every returned frame once, in order, as soon as it is final."""
         if self.use_feature_cache:
+            (
+                tile_latent_min_h,
+                tile_latent_min_w,
+                _,
+                _,
+            ) = self._spatial_tile_geometry()
+            if self.use_tiling and (
+                z.shape[-2] > tile_latent_min_h or z.shape[-1] > tile_latent_min_w
+            ):
+                return self._decode_causal_spatial_tiled(z, on_frames=on_frames)
             with self._fresh_feature_cache():
                 iter_ = z.shape[2]
                 x = self.post_quant_conv(z)
@@ -2105,8 +2240,24 @@ class AutoencoderKLWan(ParallelTiledVAE):
                 out = out.float()
                 out.clamp_(min=-1.0, max=1.0)
         else:
+            tile_latent_min_num_frames = (
+                self.tile_sample_min_num_frames // self.temporal_compression_ratio
+            )
+            if (
+                on_frames is not None
+                and self.use_tiling
+                and self.use_temporal_tiling
+                and not (
+                    self.parallel_decode_mode == "tiled"
+                    and self.use_parallel_tiling
+                    and get_sp_world_size() > 1
+                )
+                and not self._should_use_spatial_parallel_decode(z)
+                and z.shape[2] > tile_latent_min_num_frames
+            ):
+                return self._decode_temporal_tiled_with_callback(z, on_frames=on_frames)
             out = ParallelTiledVAE.decode(self, z)
-            # tiled and whole-clip decodes only finish frames at the end
+            # whole-clip decodes only finish frames at the end
             if on_frames is not None:
                 on_frames(out)
 
@@ -2134,8 +2285,12 @@ class AutoencoderKLWan(ParallelTiledVAE):
         return out
 
     def tiled_decode(self, z: torch.Tensor) -> torch.Tensor:
-        self.blend_num_frames *= 2
-        dec = ParallelTiledVAE.tiled_decode(self, z)
+        orig_blend = self.blend_num_frames
+        self.blend_num_frames = orig_blend * 2
+        try:
+            dec = ParallelTiledVAE.tiled_decode(self, z)
+        finally:
+            self.blend_num_frames = orig_blend
         start_frame_idx = self.temporal_compression_ratio - 1
         dec = dec[:, :, start_frame_idx:]
         return dec
