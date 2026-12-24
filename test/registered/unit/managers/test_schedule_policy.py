@@ -358,6 +358,16 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         ]:
             with self.subTest(name):
                 self.assertEqual(limit(waiting, budget), budget)
+        with self.subTest("a request that awaits its prefetch"):
+            loading, ready = self.make_req("loading", 512), self.make_req("ready", 256)
+            loading.cache_request_handle = "loading"
+            with patch.object(
+                self.planner.tree_cache,
+                "awaits_prefetch",
+                side_effect=lambda handle: handle == "loading",
+            ):
+                self.assertEqual(limit([loading], 4096), 4096)
+                self.assertEqual(limit([loading, ready], 4096), 4096 - 256)
         with self.subTest("aging ranks the old continuation ahead"):
             aging = _make_planner(
                 "shortest-prefill-first", shortest_prefill_aging_factor=0.5

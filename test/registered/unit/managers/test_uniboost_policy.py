@@ -80,6 +80,9 @@ class FakeTreeCache:
     def staged_storage_prefix_end(self, handle):
         return 0
 
+    def awaits_prefetch(self, handle):
+        return False
+
 
 def make_planner(policy_name="uniboost", tree_cache=None, **kwargs):
     return SchedulePlanner(
