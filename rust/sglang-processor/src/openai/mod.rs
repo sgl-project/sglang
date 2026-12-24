@@ -20,7 +20,7 @@ pub use chat::{
     ChatModel, ChatResponder, DeepSeekOutputError, ReasoningToggle, has_reasoning_alias,
     lower_chat, lower_chat_value,
 };
-pub use completions::{CompletionResponder, lower_completion};
+pub use completions::{lower_completion, CompletionResponder};
 pub use pieces::TokenPieces;
 pub use sglang_api_types::api::v1::GenerateRequest;
 pub use wire::Reply;
@@ -94,6 +94,8 @@ impl Responder {
 #[serde(default)]
 pub struct OpenAiSettings {
     pub allow_auto_truncate: bool,
+    /// The engine's resolved chat encoder, reported by `/server_info`.
+    pub chat_encoding_spec: Option<String>,
     pub completion_template: Option<String>,
     /// Worker-side chat template override, when reported by `/server_info`.
     pub chat_template: Option<String>,
