@@ -917,6 +917,44 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
         for tag in ("qkv", "gate_up", "down"):
             self.assertEqual(seen_types[tag], tuple, tag)
 
+        # 4. Global PyTorch forward hooks must also bypass fusion and fire on all 3 modules.
+        target_mods = {
+            layer.input_layernorm: "in_norm",
+            layer.post_attention_layernorm: "post_norm",
+            layer.mlp.act_fn: "act",
+        }
+        global_calls = {"in_norm": 0, "post_norm": 0, "act": 0}
+
+        def _global_hook(mod, _inp, out):
+            tag = target_mods.get(mod)
+            if tag is None:
+                return out
+            global_calls[tag] += 1
+            if isinstance(out, tuple):
+                return (out[0] * 0.5, *out[1:])
+            return out * 0.5
+
+        global_handle = torch.nn.modules.module.register_module_forward_hook(
+            _global_hook
+        )
+        try:
+            out_gref, res_gref = _run(det=True)
+            global_calls = {k: 0 for k in global_calls}
+            seen_types.clear()
+            out_ghooked, res_ghooked = _run(det=False)
+            self.assertEqual(global_calls, {"in_norm": 1, "post_norm": 1, "act": 1})
+            for tag in ("qkv", "gate_up", "down"):
+                self.assertEqual(seen_types[tag], torch.Tensor, tag)
+            torch.testing.assert_close(out_ghooked, out_gref, rtol=0, atol=0)
+            torch.testing.assert_close(res_ghooked, res_gref, rtol=0, atol=0)
+        finally:
+            global_handle.remove()
+
+        seen_types.clear()
+        _run(det=False)
+        for tag in ("qkv", "gate_up", "down"):
+            self.assertEqual(seen_types[tag], tuple, tag)
+
 
 if __name__ == "__main__":
     unittest.main()

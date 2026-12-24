@@ -7,6 +7,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 import torch
+import torch.nn as nn
 
 from sglang.kernels.fused_op import get_fused_op_backend
 from sglang.srt.layers import layernorm_sp
@@ -353,7 +354,12 @@ class DenseSiluAndMulQuant:
         is_decode: bool = True,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         """Try fused activation+FP8 quantization; fall back to ``act_fn(x)``."""
-        if act_fn._forward_hooks or act_fn._forward_pre_hooks:
+        if (
+            act_fn._forward_hooks
+            or act_fn._forward_pre_hooks
+            or nn.modules.module._global_forward_hooks
+            or nn.modules.module._global_forward_pre_hooks
+        ):
             return act_fn(x)
         # On ROCm, enabled marks a per-tensor down_proj; the aiter group-quant
         # path is for block-FP8 ones, so the two never apply to the same layer.

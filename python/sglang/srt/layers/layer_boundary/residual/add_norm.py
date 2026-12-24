@@ -19,6 +19,7 @@ from enum import Enum, auto
 from typing import Optional
 
 import torch
+import torch.nn as nn
 
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import (
@@ -276,6 +277,13 @@ def _update_and_read_residual_cuda_fp8_group(
         is_supported_rmsnorm_fp8_group_quant_hidden_size,
     )
 
+    has_overlapping_residual = (
+        residual is not None
+        and residual.ndim == 2
+        and residual.shape[0] > 1
+        and residual.stride(0) < residual.shape[1]
+    )
+
     if (
         post_residual_addition is not None
         or type(norm) is not RMSNorm
@@ -288,6 +296,8 @@ def _update_and_read_residual_cuda_fp8_group(
         or norm.is_torch_compile
         or bool(norm._forward_hooks)
         or bool(norm._forward_pre_hooks)
+        or bool(nn.modules.module._global_forward_hooks)
+        or bool(nn.modules.module._global_forward_pre_hooks)
         or getattr(norm, "x_pad_to_multiple", 0) > 0
         or get_fused_op_backend() is not None
         or norm.weight.dtype != torch.bfloat16
@@ -308,10 +318,14 @@ def _update_and_read_residual_cuda_fp8_group(
                 or residual.stride(1) != 1
                 or residual.data_ptr() % 32 != 0
                 or residual.stride(0) % 16 != 0
-                or (residual.shape[0] > 1 and residual.stride(0) < residual.shape[1])
+                or has_overlapping_residual
             )
         )
     ):
+        if has_overlapping_residual:
+            # Plain RMSNorm.forward_cuda also updates residual in place per row,
+            # so materialize independent row storage before falling back.
+            residual = residual.contiguous()
         return _update_and_read_residual_plain(
             norm, hidden_states, residual, post_residual_addition
         )

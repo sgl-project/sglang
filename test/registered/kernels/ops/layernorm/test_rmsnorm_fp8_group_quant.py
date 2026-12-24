@@ -307,30 +307,35 @@ class TestRMSNormFP8GroupQuant(CustomTestCase):
             set_fused_op_backend(old_backend)
 
         # Broadcast residual (stride(0) == 0 < D) must be rejected by the kernel
-        # and fall back cleanly at the layer boundary without aliasing writes.
-        broadcast_res = torch.zeros(1, dim, device="cuda", dtype=torch.bfloat16).expand(
-            2, -1
-        )
+        # and materialize independent storage on fallback so distinct rows do not alias.
+        x_bcast = torch.ones((2, dim), device="cuda", dtype=torch.bfloat16)
+        x_bcast[1].fill_(2.0)
+        broadcast_res = torch.zeros_like(x_bcast[:1]).expand(2, -1)
         with self.assertRaises(RuntimeError):
             fused_rmsnorm_fp8_group_quant_ue8m0(
-                x[:2], norm.weight.data, norm.variance_epsilon, residual=broadcast_res
+                x_bcast, norm.weight.data, norm.variance_epsilon, residual=broadcast_res
             )
         out_bcast, _ = NORM_QUANT_READOUT.update_and_read(
             PLAIN_ADD,
-            x[:2].clone(),
+            x_bcast.clone(),
             broadcast_res.clone(),
             norm,
             quant_format="fp8_ue8m0",
         )
         self.assertIsInstance(out_bcast, tuple)
-        out_bcast_view, _ = NORM_QUANT_READOUT.update_and_read(
+        out_bcast_view, res_bcast_view = NORM_QUANT_READOUT.update_and_read(
             PLAIN_ADD,
-            x[:2].clone(),
+            x_bcast.clone(),
             broadcast_res,
             norm,
             quant_format="fp8_ue8m0",
         )
         self.assertIsInstance(out_bcast_view, torch.Tensor)
+        self.assertEqual(res_bcast_view.stride(), (dim, 1))
+        torch.testing.assert_close(res_bcast_view, x_bcast, rtol=0, atol=0)
+        torch.testing.assert_close(
+            out_bcast_view, norm(x_bcast.clone()), rtol=0, atol=0
+        )
 
         # Kernel registry lookup must resolve the registered JIT op.
         from sglang.kernels import select_kernel
