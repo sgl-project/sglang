@@ -54,6 +54,9 @@ class MoeRunnerConfig:
     # With no_combine: still apply the router weight, leaving only the top-k sum to
     # the caller (triton and marlin runners).
     no_combine_keep_router_weight: bool = False
+    # With no_combine, preserve expert-sorted rows for indexed model finalization;
+    # route indices of -1 denote experts owned by another rank.
+    no_combine_rows: bool = False
     routed_scaling_factor: Optional[float] = None
     gemm1_alpha: Optional[float] = None
     gemm1_beta: Optional[float] = None
@@ -68,6 +71,9 @@ class MoeRunnerConfig:
     # Request FP32 SiLU/multiply intermediates until FP8 quantization.
     # False preserves backend defaults, including their existing FP32 paths.
     silu_mul_keep_fp32: bool = False
+    # Paged experts, fused host copy: an empty tensor whose ``info`` holds, for w13 and for w2,
+    # the arguments with which their MoE kernel launch pages experts in itself; else None.
+    paged_expert_info: Optional[torch.Tensor] = None
 
     # The MoE placement a fused func needs is the layer's own, not the
     # deployment's: DWDP's `FusedMoE.bind_full_expert_weights` collapses a

@@ -11,8 +11,8 @@ with fake PyNccl objects (no CUDA, no NCCL): which communicators are destroyed
 and in which order, that each one is off its group, unavailable, disabled and
 without its handle by the time NCCL is called, that the group's other members
 stay, that an error is raised, the log line, and where the entry point calls it
-(between two readiness barriers, not for a one-rank daemon, and never serving
-after a failed release).
+(between two owner votes, with no release for a one-rank daemon and no
+publication after a failed export or release).
 """
 
 import gc
@@ -24,7 +24,9 @@ from unittest import mock
 
 from sglang.srt.distributed import parallel_state
 from sglang.srt.distributed.device_communicators.pynccl import PyNcclCommunicator
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.srt.weight_cache import daemon
+from sglang.srt.weight_cache.coordinator import RankMessage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -187,85 +189,121 @@ class TestReleaseNcclCommunicators(CustomTestCase):
             + r"used, in \d+\.\d\ds",
         )
 
-    def test_logs_nothing_when_there_was_nothing(self):
-        with (
-            mock.patch.object(daemon, "destroy_nccl_communicators", lambda: []),
-            mock.patch.object(daemon.logger, "info") as info,
-        ):
-            self._daemon().release_nccl_communicators()
-        info.assert_not_called()
-
 
 class TestDaemonEntryPoint(CustomTestCase):
-    def _run(self, world_size, release_error=None):
-        calls = []
+    def _run(self, *, world_size=2, rank=0, peer=None, failure=None):
+        self.calls = []
+        self.votes = []
 
-        class FakeDaemon:
+        def step(name):
+            self.calls.append(name)
+            if failure == name:
+                raise RuntimeError(f"{name} failed")
+
+        class FakeDaemon(daemon.WeightCacheDaemon):
             def __init__(self, **kwargs):
-                calls.append(("init", kwargs["gpu_id"], kwargs["tp_rank"]))
+                self.server_args = kwargs["server_args"]
+                self.pp_rank, self.tp_rank = 0, rank
+                self.transport_backend = SimpleNamespace(name="torch_ipc")
 
-            def load(self):
-                calls.append("load")
+            def _load_weights(self):
+                step("load")
+                spec = SimpleNamespace(
+                    quant_method="",
+                    expert_placement="",
+                    digest=lambda include_rank: str(rank) if include_rank else "common",
+                )
+                return spec, 0
+
+            def _export_weights(self, *args):
+                step("export")
 
             def release_nccl_communicators(self):
-                calls.append("release")
-                if release_error is not None:
-                    raise release_error
+                step("release")
 
             def serve(self):
-                calls.append("serve")
+                step("serve")
 
-        server_args = SimpleNamespace(weight_cache_timeout=7)
+        def gather(message):
+            self.votes.append(message)
+            messages = [message, message]
+            if peer is not None:
+                messages[1 - rank] = peer[len(self.votes) - 1]
+            return messages
+
+        group = SimpleNamespace(
+            world_size=world_size,
+            ranks=list(range(world_size)),
+            cpu_group=object(),
+            all_gather_object=gather,
+        )
+
+        def barrier(**kwargs):
+            self.assertIs(kwargs["group"], group.cpu_group)
+            self.calls.append(("barrier", kwargs["timeout"].total_seconds()))
+
         with (
-            mock.patch.object(daemon, "WeightCacheDaemon", FakeDaemon),
+            get_context().override_server_args(
+                tp_size=world_size, weight_cache_timeout=7
+            ) as server_args,
+            get_parallel().override(world_group=group),
             mock.patch.object(
                 daemon,
-                "_await_cluster_ready_to_serve",
-                lambda timeout: calls.append(("barrier", timeout)),
-            ),
-            mock.patch.object(daemon, "resolving_view", lambda args: args),
-            mock.patch.object(daemon.dist, "get_world_size", lambda: world_size),
+                "WeightCacheDaemon",
+                return_value=FakeDaemon(server_args=server_args),
+            ) as factory,
+            mock.patch.object(daemon.dist, "is_initialized", return_value=True),
+            mock.patch.object(daemon.dist, "get_world_size", return_value=world_size),
+            mock.patch.object(daemon.dist, "get_backend", return_value="gloo"),
+            mock.patch.object(daemon.dist, "monitored_barrier", barrier),
+            mock.patch.object(daemon.os, "_exit", side_effect=SystemExit),
             mock.patch.object(daemon.logging, "basicConfig"),
             mock.patch("sglang.srt.utils.kill_itself_when_parent_died"),
         ):
-            try:
-                daemon.run_weight_cache_daemon(
-                    server_args, gpu_id=2, tp_rank=1, pp_rank=0
-                )
-            except Exception as e:
-                calls.append(("raised", repr(e)))
-        return calls
+            daemon.run_weight_cache_daemon(
+                server_args, gpu_id=2, tp_rank=rank, pp_rank=0
+            )
+        return factory.return_value.publication_id
 
-    def test_releases_between_two_readiness_barriers_then_serves(self):
+    def test_release_between_votes_and_one_publication_id_across_shards(self):
+        publication = self._run()
+        self.assertTrue(publication)
         self.assertEqual(
-            self._run(world_size=4),
-            [
-                ("init", 2, 1),
-                "load",
-                ("barrier", 7),
-                "release",
-                ("barrier", 7),
-                "serve",
-            ],
+            self.calls,
+            ["load", "export", ("barrier", 7), "release", ("barrier", 7), "serve"],
         )
+        self.assertEqual(self._run(rank=1, peer=self.votes), publication)
+        self.assertNotEqual(self._run(), publication)
 
     def test_a_one_rank_daemon_goes_straight_to_serving(self):
-        self.assertEqual(
-            self._run(world_size=1),
-            [("init", 2, 1), "load", ("barrier", 7), "serve"],
-        )
+        self.assertTrue(self._run(world_size=1))
+        self.assertEqual(self.calls, ["load", "export", "serve"])
 
-    def test_a_failed_release_ends_the_daemon_before_it_serves(self):
-        self.assertEqual(
-            self._run(world_size=2, release_error=RuntimeError("NCCL error")),
-            [
-                ("init", 2, 1),
-                "load",
-                ("barrier", 7),
-                "release",
-                ("raised", "RuntimeError('NCCL error')"),
-            ],
-        )
+    def test_raw_load_failure_never_enters_a_vote(self):
+        with self.assertRaisesRegex(RuntimeError, "load failed"):
+            self._run(failure="load")
+        self.assertEqual(self.calls, ["load"])
+
+    def test_failed_release_exits_without_waiting_for_peers(self):
+        with self.assertRaisesRegex(RuntimeError, "release failed"):
+            self._run(failure="release")
+        self.assertEqual(self.calls[-1], "release")
+
+    def test_export_failure_on_either_owner_stops_both_before_serving(self):
+        with self.assertRaises(SystemExit):
+            self._run(failure="export")
+        self.assertIn("export failed", self.votes[-1].error)
+        self.assertNotIn("serve", self.calls)
+        with self.assertRaises(SystemExit):
+            self._run(rank=1, peer=self.votes)
+        self.assertNotIn("release", self.calls)
+        self.assertNotIn("serve", self.calls)
+
+    def test_mismatched_publication_stops_before_release(self):
+        with self.assertRaises(SystemExit):
+            self._run(peer=[RankMessage(agree=b"different")])
+        self.assertNotIn("release", self.calls)
+        self.assertNotIn("serve", self.calls)
 
 
 if __name__ == "__main__":

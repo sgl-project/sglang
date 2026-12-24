@@ -6,6 +6,8 @@ modalities: [action]
 use_cases: [robotics]
 ---
 
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#action">Action</a><a href="/cookbook/browse/by-modality?tag=vla">VLA</a></div>
+
 ## 1. Model Introduction
 
 [RDT2](https://github.com/thu-ml/RDT2) predicts bimanual robot actions from two wrist-camera images and a language instruction. RDT2-FM pairs the RDT2-VQ vision-language backbone (adapted from Qwen2.5-VL-7B-Instruct) with a 0.49B flow-matching action expert. The expert cross-attends to the keys and values of the backbone's first 14 decoder layers and integrates 5 Euler steps into a `24 × 20` action chunk. SGLang runs the vision tower and those 14 layers only; the rest of the backbone serves token generation and is not loaded.

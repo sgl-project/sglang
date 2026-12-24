@@ -60,6 +60,7 @@ from sglang.srt.managers.io_struct import (
     UpdateWeightsFromTensorReqInput,
     UpdateWeightsFromTensorReqOutput,
 )
+from sglang.srt.managers.mm_schedule import drop_held_video_tails
 from sglang.srt.managers.scheduler_components.request_list import (
     PD_KINDS,
     ListKind,
@@ -67,6 +68,9 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     unwrap_local_serialized_tensors,
+)
+from sglang.srt.model_executor.runner_utils.pool import (
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.model_executor.weight_checker import overall_checksum
 from sglang.srt.platforms import current_platform
@@ -167,6 +171,8 @@ class SchedulerWeightUpdaterManager:
     ) -> Tuple[bool, str]:
         """Flush the cache the old weights produced. A flush refused because
         requests are still running or queued fails the update call."""
+        # Held encoder rows came from the old weights, flush or not.
+        drop_held_video_tails()
         if recv_req.flush_cache and not self.flush_cache(
             empty_cache=recv_req.torch_empty_cache
         ):
@@ -177,11 +183,23 @@ class SchedulerWeightUpdaterManager:
             )
         return success, message
 
+    def _refresh_draft_weight_copies(self) -> None:
+        """Let the draft re-copy weights it derived from the model (a DFlash2
+        draft's hot lm_head rows). Runs on the stage that hosts the draft after
+        any update path that may have written weights, failed ones included."""
+        refresh = getattr(self.draft_worker, "refresh_weight_copies", None)
+        if refresh is not None:
+            refresh()
+
     def record_weight_version_after_update(self, weight_version: Optional[str]) -> None:
         self.scheduler.record_weight_version_change(new_version=weight_version)
 
     def update_weights_from_disk(self, recv_req: UpdateWeightFromDiskReqInput):
         """In-place update of the weights from disk."""
+        if error := self._weight_update_error("update_weights_from_disk"):
+            return UpdateWeightFromDiskReqOutput(
+                success=False, message=error, num_paused_requests=0
+            )
         with self._observe_weight_load("disk"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
@@ -195,6 +213,7 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
+            self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
@@ -230,6 +249,46 @@ class SchedulerWeightUpdaterManager:
             runners += self.draft_worker.weight_update_runners()
         return runners
 
+    def _derived_copy_write_error(
+        self,
+        runners: List[Tuple[str, Any]],
+        named_tensors: List[Tuple[str, Any]],
+        load_format: Optional[str],
+        selector: str,
+    ) -> Optional[str]:
+        """A direct write of a weight the draft only derives from the target is
+        dropped on the draft and re-derived after the update, so writing the draft
+        without the target would silently keep the old weights."""
+        if load_format != "direct" or "target" in _parse_runner_selector(selector):
+            return None
+        from sglang.srt.model_executor.model_runner_components.weight_updater import (
+            derived_weight_copy_names,
+        )
+
+        sent = {name for name, _ in named_tensors}
+        for _, runner in runners:
+            derived = derived_weight_copy_names(runner.model) & sent
+            if derived:
+                return (
+                    f"update_weights_from_tensor: {', '.join(sorted(derived))} "
+                    "is derived from the target weights, so a draft-only direct "
+                    "update cannot change it; send it with selector='all'."
+                )
+        return None
+
+    def _weight_update_error(self, op: str, selector: str = "all") -> Optional[str]:
+        if "draft" in _parse_runner_selector(selector):
+            error = getattr(self.draft_worker, "_draft_weight_update_error", None)
+            if error is not None:
+                return error
+        # Validate every selected runner before the first restore or write.
+        # Shared modules carry their dependent model's constraints as well.
+        for _, runner in self._select_runners(selector):
+            error = runner.weight_updater.load_rejection(op)
+            if error is not None:
+                return error
+        return None
+
     def update_weights_from_distributed(
         self,
         recv_req: UpdateWeightsFromDistributedReqInput,
@@ -241,6 +300,10 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_distributed must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        if error := self._weight_update_error(
+            "update_weights_from_distributed", recv_req.selector
+        ):
+            return UpdateWeightsFromDistributedReqOutput(success=False, message=error)
         with self._observe_weight_load("distributed"):
             self.scheduler.wait_for_launched_forward()
             # only the target runner joined the update group; drafts load its receive
@@ -293,12 +356,20 @@ class SchedulerWeightUpdaterManager:
                 message="update_weights_from_tensor must run between "
                 "begin_weight_update() and end_weight_update()",
             )
+        if error := self._weight_update_error(
+            "update_weights_from_tensor", recv_req.selector
+        ):
+            return UpdateWeightsFromTensorReqOutput(success=False, message=error)
         with self._observe_weight_load("tensor"):
             self.scheduler.wait_for_launched_forward()
             named_tensors = self.tp_worker.deserialize_own_rank(
                 recv_req.serialized_named_tensors
             )
             runners = self._select_runners(recv_req.selector)
+            if error := self._derived_copy_write_error(
+                runners, named_tensors, recv_req.load_format, recv_req.selector
+            ):
+                return UpdateWeightsFromTensorReqOutput(success=False, message=error)
             # A PP stage hosting none of the selected runners must not open the handles.
             if runners and recv_req.load_format != "flattened_bucket":
                 named_tensors = unwrap_local_serialized_tensors(
@@ -329,6 +400,8 @@ class SchedulerWeightUpdaterManager:
 
     def update_weights_from_ipc(self, recv_req: UpdateWeightsFromIPCReqInput):
         """Update the online model parameter from IPC for checkpoint-engine integration."""
+        if error := self._weight_update_error("update_weights_from_ipc"):
+            return UpdateWeightsFromIPCReqOutput(success=False, message=error)
         with self._observe_weight_load("ipc"):
             self.scheduler.wait_for_launched_forward()
             success, message = True, "Succeeded to update model weights."
@@ -340,6 +413,7 @@ class SchedulerWeightUpdaterManager:
                 if not success:
                     break
                 target_updated |= role == "target"
+            self._refresh_draft_weight_copies()
             if success:
                 self.record_weight_version_after_update(recv_req.weight_version)
             # the served weights changed even if a draft runner failed afterwards
@@ -364,16 +438,10 @@ class SchedulerWeightUpdaterManager:
                 message="a weight-update session is already open; "
                 "call end_weight_update() first",
             )
-        runners = self._select_runners(recv_req.selector)
-        # Restoring packed weights already mutates storage. Check every runner
-        # before touching any of them, including sessions used by P2P/RDMA
-        # writers which bypass update_weights_from_tensor/distributed.
-        for _, runner in runners:
-            rejection = runner.weight_updater.load_rejection("begin_weight_update")
-            if rejection is not None:
-                return BeginWeightUpdateReqOutput(success=False, message=rejection)
+        if error := self._weight_update_error("begin_weight_update", recv_req.selector):
+            return BeginWeightUpdateReqOutput(success=False, message=error)
         self.scheduler.wait_for_launched_forward()
-        for _, runner in runners:
+        for _, runner in self._select_runners(recv_req.selector):
             runner.weight_updater.begin_weight_update()
         self._session = _WeightUpdateSession(selector=recv_req.selector)
         control_request_barrier()
@@ -394,6 +462,8 @@ class SchedulerWeightUpdaterManager:
             if error is not None:
                 errors.append(f"{role}: {error}")
         self._session = None
+        # Session writes (tensor, distributed, plugin) all land before this point.
+        self._refresh_draft_weight_copies()
         error = " | ".join(errors) or None
         if error is not None:
             logger.error(error)
@@ -521,6 +591,8 @@ class SchedulerWeightUpdaterManager:
                     queue = getattr(scheduler, "disagg_prefill_bootstrap_queue", None)
                     if queue is not None:
                         queue.release_memory_occupation()
+            # A retraction backup may still read the KV arena on the device.
+            torch.get_device_module().synchronize()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
             # Cannot be refused: its idle gate is the check at the top.
             self.flush_cache()
@@ -536,6 +608,7 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.add(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_CUDA_GRAPH in tags:
+            sync_graph_pool_reader_events()
             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_CUDA_GRAPH)
             self.offload_tags.add(GPU_MEMORY_TYPE_CUDA_GRAPH)
 
