@@ -82,9 +82,10 @@ class SlotGuard:
         self.deadlines: list[tuple[float, str]] = []
         self.deferred: dict[tuple, tuple[torch.Tensor, dict]] = {}
         self.releasers: dict[PoolName, object] = {}
-        # Scheduler-thread state set by unpublishing_keys: slots of evicted keys
-        # still pinned by remote readers, keyed by pool. None outside eviction.
-        self._evict_pinned_by_pool: dict[PoolName, set[int]] | None = None
+        # Unpublishing a key and freeing its physical slots can span several
+        # evictions. Keep unmatched pins until release or the last unpin.
+        self._pending_release_by_pool: dict[PoolName, set[int]] = defaultdict(set)
+        # Only suppress repeated frees within the current eviction scope.
         self._evict_deferred_by_pool: dict[PoolName, set[int]] | None = None
         self._publish_gen: int = 0
         self._key_gen: dict[str, int] = {}
@@ -193,6 +194,7 @@ class SlotGuard:
                 self.refs[slot] -= 1
                 if self.refs[slot] == 0:
                     del self.refs[slot]
+                    self._pending_release_by_pool[slot[0]].discard(slot[1])
                     self.pinned_slots_by_pool[slot[0]] -= 1
                     if slot in self.by_slot:
                         self.resident_pinned_slots_by_pool[slot[0]] -= 1
@@ -217,7 +219,6 @@ class SlotGuard:
         Slots still pinned by remote readers are remembered per pool, letting
         release() filter them on-device instead of copying batches to host.
         """
-        pinned_by_pool: dict[PoolName, set[int]] = defaultdict(set)
         with self.lock:
             changes = set()
             for key in keys:
@@ -234,7 +235,7 @@ class SlotGuard:
                             if not orphan_keys:
                                 self._orphan_keys_by_slot.pop(old_slot, None)
                         if self.refs[old_slot] > 0:
-                            pinned_by_pool[old_slot[0]].add(old_slot[1])
+                            self._pending_release_by_pool[old_slot[0]].add(old_slot[1])
                     if keep:
                         self._orphaned_by_key[key] = keep
                     else:
@@ -256,28 +257,23 @@ class SlotGuard:
                                 self.resident_pinned_slots_by_pool[slot[0]] -= 1
                     changes.add(key)
                     if self.refs[slot] > 0:
-                        pinned_by_pool[slot[0]].add(slot[1])
+                        self._pending_release_by_pool[slot[0]].add(slot[1])
             if changes:
                 self.on_change(changes)
-        prev_pinned = self._evict_pinned_by_pool
         prev_deferred = self._evict_deferred_by_pool
-        self._evict_pinned_by_pool = pinned_by_pool
-        self._evict_deferred_by_pool = {pool: set() for pool in pinned_by_pool}
+        self._evict_deferred_by_pool = defaultdict(set)
         try:
             yield
         finally:
-            self._evict_pinned_by_pool = prev_pinned
             self._evict_deferred_by_pool = prev_deferred
 
     def release(self, pool: PoolName, batches, kwargs) -> None:
         release = self.releasers[pool]
-        if self._evict_pinned_by_pool is not None:
-            # Keys of this eviction were unpublished on entry, so nothing here
-            # needs the catalog scan; only pinned slots are filtered on-device.
-            pinned_ids = self._evict_pinned_by_pool.get(pool)
-            deferred_here = self._evict_deferred_by_pool.get(pool)
-            if deferred_here is None:
-                deferred_here = self._evict_deferred_by_pool[pool] = set()
+        if self._evict_deferred_by_pool is not None:
+            # Only the scheduler adds IDs. The control thread can remove them
+            # on unpin, so snapshot a nonempty set under the lock.
+            deferred_here = self._evict_deferred_by_pool[pool]
+            pinned_ids = self._pending_release_by_pool[pool]
             if not pinned_ids and not deferred_here:
                 release(*batches, **kwargs)
                 return
@@ -285,17 +281,7 @@ class SlotGuard:
             if sample is None:
                 return
             with self.lock:
-                active_candidates = (
-                    [pid for pid in sorted(pinned_ids) if self.refs[(pool, pid)] > 0]
-                    if pinned_ids
-                    else []
-                )
-                if pinned_ids:
-                    pinned_ids.intersection_update(active_candidates)
-                already_deferred = sorted(deferred_here)
-            if not active_candidates and not already_deferred:
-                release(*batches, **kwargs)
-                return
+                active_candidates = sorted(pinned_ids)
             matched_candidates: list[int] = []
             if active_candidates:
                 cand_t = torch.tensor(
@@ -369,6 +355,7 @@ class SlotGuard:
                                 self._key_gen.pop(key, None)
                             changes.add(key)
                     if self.refs[slot]:
+                        self._pending_release_by_pool[pool].discard(value)
                         if slot not in self.deferred:
                             self.deferred[slot] = (
                                 batch[position : position + 1],

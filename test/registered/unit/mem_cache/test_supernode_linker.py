@@ -932,6 +932,49 @@ class TestZeroSyncRelease(CustomTestCase):
         self.assertEqual(freed, [0, 1])
         self._assert_slot_guard_invariants(guard, PoolName.KV)
 
+    def test_partial_release_protects_slot_across_evictions(self):
+        guard = self._guard()
+        pool = PoolName.KV
+        for lease in ("first", "second"):
+            guard.pin(lease, 15.0, {pool: ["k2"]})
+
+        with guard.unpublishing_keys(["k0", "k1", "k2"]):
+            guard.release(pool, [torch.tensor([0, 1])], {})
+        self.assertNotIn((pool, 2), guard.deferred)
+        guard.unpin("first", 15.0)
+        guard.drain()
+
+        # k2 has left the catalog, but its slot still has a reader.
+        with guard.unpublishing_keys(["k2", "k3"]):
+            guard.release(pool, [torch.tensor([2, 3])], {})
+        self.assertEqual([batch.tolist() for batch in self.released], [[0, 1], [3]])
+        self.assertIn((pool, 2), guard.deferred)
+        self.assertFalse(guard._pending_release_by_pool[pool])
+        guard.unpin("second", 15.0)
+        guard.drain()
+        guard.drain()
+        self.assertEqual(
+            [batch.tolist() for batch in self.released], [[0, 1], [3], [2]]
+        )
+        self.assertFalse(guard.deferred)
+        self._assert_slot_guard_invariants(guard, pool)
+
+    def test_unpin_between_evictions_releases_inline(self):
+        pool = PoolName.MAMBA
+        guard = self._guard(pool=pool)
+        guard.pin("lease", 15.0, {pool: ["k2"]})
+        with guard.unpublishing_keys(["k2"]):
+            pass
+        guard.unpin("lease", 15.0)
+        self.assertFalse(guard._pending_release_by_pool[pool])
+        guard.drain()
+        self.assertFalse(self.released)
+        with guard.unpublishing_keys(["k2"]):
+            guard.release(pool, [torch.tensor([2])], {})
+        guard.drain()
+        self.assertEqual([batch.tolist() for batch in self.released], [[2]])
+        self._assert_slot_guard_invariants(guard, pool)
+
     def test_empty_batch_release_preserves_pinned_ids(self):
         guard = self._guard()
         guard.pin("lease-empty", 15.0, {PoolName.KV: ["k2"]})
@@ -966,8 +1009,7 @@ class TestZeroSyncRelease(CustomTestCase):
             patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy,
             guard.unpublishing_keys(["k0"], max_gen=gen1),
         ):
-            self.assertIsNotNone(guard._evict_pinned_by_pool)
-            self.assertIn(0, guard._evict_pinned_by_pool[PoolName.KV])
+            self.assertIn(0, guard._pending_release_by_pool[PoolName.KV])
             guard.release(PoolName.KV, [torch.tensor([0])], {})
         self.assertEqual(cpu_spy.call_count, 0)
         self.assertEqual(guard.catalog["k0"][PoolName.KV][1], (PoolName.KV, 10))
@@ -1105,8 +1147,8 @@ class TestZeroSyncRelease(CustomTestCase):
         self.addCleanup(linker.close)
         self.assertEqual(linker.publish_generation(), peer_tier.guard.current_gen())
         with linker.unpublishing_evicted_keys(["k0"]):
-            self.assertIsNotNone(peer_tier.guard._evict_pinned_by_pool)
-        self.assertIsNone(peer_tier.guard._evict_pinned_by_pool)
+            self.assertIsNotNone(peer_tier.guard._evict_deferred_by_pool)
+        self.assertIsNone(peer_tier.guard._evict_deferred_by_pool)
 
     def test_pin_rejects_mismatched_deadline_identity_and_expired_deadline(self):
         guard = self._guard()
