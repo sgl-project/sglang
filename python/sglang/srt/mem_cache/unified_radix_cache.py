@@ -3754,7 +3754,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
     @rank_consensus(same_params=True, same_results=True)
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
-        if self.linker is not None and self.linker.load_mode == "prefetch":
+        if self.linker is not None and (
+            self.linker.load_mode == "prefetch" or self.linker.loads_ahead
+        ):
             return self.linker.check_prefetch_progress(request)
         if self._is_pp_ticketed(request):
             return self._check_pp_prefetch_progress(request)
@@ -5589,7 +5591,7 @@ class UnifiedRadixCache(BasePrefixCache):
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
             if self.pp_size > 1:
-                self._commit_pp_linker_offloads()
+                self._commit_pp_linker_transfers()
             # Every rank queues the same offloads in the same step, so all ranks
             # skip this per-step CPU all-reduce together when none is in flight.
             elif self.linker.pending_offloads:
@@ -5663,31 +5665,39 @@ class UnifiedRadixCache(BasePrefixCache):
                 [bool(success) for success in successes.tolist()]
             )
 
-    def _commit_pp_linker_offloads(self) -> None:
-        # PP0 commits the offloads every rank of every stage acked and sends the
-        # decision down the pipeline, so all stages unlock the same nodes.
+    def _commit_pp_linker_transfers(self) -> None:
+        # PP0 commits the offloads and loads every rank of every stage acked and
+        # sends the decision down the pipeline, so all stages unlock the same
+        # nodes and publish the same prefixes in the same step.
         self._bound_async_work()
         linker = self.linker
         linker.publish_completed_offloads()
-        decision = torch.zeros(2, dtype=torch.int64, device="cpu")
+        linker.publish_completed_loads()
+        decision = torch.zeros(4, dtype=torch.int64, device="cpu")
         if self.pp_rank == 0:
-            count, mask = linker.pp_offload_consensus()
-            counts = torch.tensor([count], dtype=torch.int64, device="cpu")
+            acks = [linker.pp_offload_consensus(), linker.pp_load_consensus()]
+            counts = torch.tensor([count for count, _ in acks], dtype=torch.int64)
             self._all_reduce_attn_groups(counts, torch.distributed.ReduceOp.MIN)
-            count = int(counts.item())
-            if count:
-                bits = torch.tensor(
-                    [(mask >> index) & 1 for index in range(count)],
-                    dtype=torch.int64,
-                    device="cpu",
-                )
+            bits = torch.tensor(
+                [
+                    (mask >> index) & 1
+                    for count, (_, mask) in zip(counts.tolist(), acks)
+                    for index in range(count)
+                ],
+                dtype=torch.int64,
+            )
+            if bits.numel():
                 self._all_reduce_attn_groups(bits, torch.distributed.ReduceOp.MIN)
-                mask = sum(bit << index for index, bit in enumerate(bits.tolist()))
-            decision[0] = count
-            decision[1] = mask if count else 0
+            values = iter(bits.tolist())
+            for kind, count in enumerate(counts.tolist()):
+                decision[2 * kind] = count
+                decision[2 * kind + 1] = sum(
+                    next(values) << index for index in range(count)
+                )
         self._pp_sync(decision, tag=P2PTag.LINKER_OFFLOAD_PP_SYNC)
-        count, mask = (int(value) for value in decision.tolist())
-        linker.commit_pp_offloads(count, mask)
+        offloads, offload_mask, loads, load_mask = decision.tolist()
+        linker.commit_pp_offloads(offloads, offload_mask)
+        linker.commit_pp_loads(loads, load_mask)
 
     def transfers_in_flight(self) -> bool:
         # The buffer-mode pipeline (storage without a host pool) tracks its

@@ -502,7 +502,43 @@ class TestStagedLoad(CustomTestCase):
         self.assert_rows_landed()
 
 
-class TestLinkerDevicePrefetch(CustomTestCase):
+class _LinkerCacheHelpers:
+    def _request(self, rid="prefetch", start=1, attempt=0):
+        req = Req(
+            rid=rid,
+            origin_input_text=None,
+            origin_input_ids=array("q", range(start, start + 7)),
+            sampling_params=SamplingParams(max_new_tokens=1),
+        )
+        req.cache_request_handle = CacheRequestHandle(rid, attempt)
+        return req
+
+    def _match(self, cache, req):
+        return cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]))
+        )
+
+    def _assert_balanced(self, cache, allocator):
+        full = getattr(allocator, "full_attn_allocator", allocator)
+        free = full.available_size()
+        assert free + cache.full_evictable_size() + cache.full_protected_size() == 32
+        if ComponentType.SWA in cache.components:
+            free = allocator.swa_attn_allocator.available_size()
+            window = cache.window_sub_pool_of_slot(ComponentType.SWA)
+            assert (
+                free
+                + cache.window_evictable_size(window)
+                + cache.window_protected_size(window)
+                == 32
+            )
+        if ComponentType.MAMBA in cache.components:
+            free = allocator.state_slots.available_size()
+            assert (
+                free + cache.mamba_evictable_size() + cache.mamba_protected_size() == 20
+            )
+
+
+class TestLinkerDevicePrefetch(_LinkerCacheHelpers, CustomTestCase):
     def _fixture(
         self,
         *,
@@ -573,40 +609,6 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             lambda: [f.set_result([]) for f in backend.lookup_futures if not f.done()]
         )
         return cache, backend, self._request(), allocator
-
-    def _request(self, rid="prefetch", start=1, attempt=0):
-        req = Req(
-            rid=rid,
-            origin_input_text=None,
-            origin_input_ids=array("q", range(start, start + 7)),
-            sampling_params=SamplingParams(max_new_tokens=1),
-        )
-        req.cache_request_handle = CacheRequestHandle(rid, attempt)
-        return req
-
-    def _match(self, cache, req):
-        return cache.match_prefix(
-            MatchPrefixParams(key=RadixKey(req.origin_input_ids[:-1]))
-        )
-
-    def _assert_balanced(self, cache, allocator):
-        full = getattr(allocator, "full_attn_allocator", allocator)
-        free = full.available_size()
-        assert free + cache.full_evictable_size() + cache.full_protected_size() == 32
-        if ComponentType.SWA in cache.components:
-            free = allocator.swa_attn_allocator.available_size()
-            window = cache.window_sub_pool_of_slot(ComponentType.SWA)
-            assert (
-                free
-                + cache.window_evictable_size(window)
-                + cache.window_protected_size(window)
-                == 32
-            )
-        if ComponentType.MAMBA in cache.components:
-            free = allocator.state_slots.available_size()
-            assert (
-                free + cache.mamba_evictable_size() + cache.mamba_protected_size() == 20
-            )
 
     def _enqueue(self, cache, req, *, complete_lookup=True):
         # Exercise the real scheduler hook without simulating its entire loop.
@@ -1157,6 +1159,240 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert full.session_ref(cache.tree_core.node_by_id(published)) == 0
         self._assert_balanced(cache, allocator)
         cache.sanity_check()
+
+
+class _ConsensusMap(dict):
+    """One PP stage's view of a PPConsensusStore whose acks arrive at once."""
+
+    def __init__(self, stages):
+        super().__init__()
+        self.stages = stages
+        stages.append(self)
+
+    def collect(self, key):
+        return [stage.get(key) for stage in self.stages]
+
+
+class TestLinkerPPLoadAhead(_LinkerCacheHelpers, CustomTestCase):
+    """Two PP stages read the store tail of a queued request before admission."""
+
+    def _stages(self, count=2):
+        views, stages = [], []
+        for rank in range(count):
+            cache, allocator = self._pp_stage(rank, views)
+            stages.append((cache, cache.linker.cache_linker, allocator))
+        return stages
+
+    def _pp_stage(self, rank, views):
+        cfg = CacheConfig(page_size=2, kv_size=32, num_layers=2)
+        with patch.object(shared_cache_suite, "get_device", return_value="cpu"):
+            cache, allocator, _ = build_fixture(cfg, tree_core_backend="python")
+        cache.pp_size, cache.pp_rank = 2, rank
+        backend = _FakeLinker()
+        backend.supports_load_ahead = True
+        backend.ahead = []
+
+        def load_ahead(transfers):
+            backend.ahead.append((Future(), transfers))
+            return backend.ahead[-1][0]
+
+        backend.load_ahead = load_ahead
+        with (
+            patch(
+                "sglang.srt.disaggregation.pp_consensus_store.PPConsensusStore",
+                lambda *args: _ConsensusMap(views),
+            ),
+            patch(
+                "sglang.srt.mem_cache.unified_radix_cache.get_parallel",
+                return_value=SimpleNamespace(pp_group=None),
+            ),
+        ):
+            cache.init_cache_linker(backend)
+        assert cache.linker.loads_ahead
+        return cache, allocator
+
+    def _arrive(self, stages, rid="queued", start=1):
+        reqs = []
+        for cache, _, _ in stages:
+            req = self._request(rid, start)
+            req.external_cache_hit_length = 6
+            req.external_cache_store_start = 0
+            req.external_cache_store_prefix = 6
+            req.pp_external_boundary_frozen = True
+            req.init_next_round_input(cache, cow_mamba=False)
+            reqs.append(req)
+        return reqs
+
+    def _step(self, stages):
+        """One scheduling step: PP0 decides on the acks it has, then the later
+        stages ack and follow."""
+        sent = []
+        for cache, _, _ in stages:
+
+            def sync(decision, tag=None, rank=cache.pp_rank):
+                if rank == 0:
+                    sent.append(decision.clone())
+                else:
+                    decision.copy_(sent[0])
+
+            with patch.object(cache, "_pp_sync", sync):
+                cache.check_hicache_events()
+
+    def test_stages_publish_together_once_every_stage_has_the_tail(self):
+        stages = self._stages()
+        offloads = []
+        for _, backend, _ in stages:
+            backend.offload = lambda transfers, session_id=None: (
+                offloads.append(transfers) or True
+            )
+        reqs = self._arrive(stages)
+        for (cache, _, _), req in zip(stages, reqs):
+            req.pp_linker_verdict_end = 6
+            assert cache.linker.load_ahead(req) == 6
+            assert not cache.linker.has_hit(req.rid)
+
+        for landed, matched in ((1, 0), (0, 6)):
+            stages[landed][1].ahead[0][0].set_result(True)
+            self._step(stages)
+            for (cache, _, allocator), req in zip(stages, reqs):
+                handle = req.cache_request_handle
+                assert cache.check_prefetch_progress(handle) == bool(matched)
+                assert self._match(cache, req).device_prefix_len == matched
+                self._assert_balanced(cache, allocator)
+
+        for (cache, backend, _), req in zip(stages, reqs):
+            assert req.pp_linker_verdict_end == 0
+            req.init_next_round_input(cache, cow_mamba=False)
+            assert (req.prefix_len, req.host_hit_length) == (6, 0)
+            assert not cache.linker.has_hit(req.rid)
+            assert not cache.linker.pp_offload_store
+        assert offloads == []
+
+    def test_a_read_that_failed_on_one_stage_is_recomputed_on_all(self):
+        stages = self._stages()
+        reqs = self._arrive(stages)
+        for (cache, _, _), req in zip(stages, reqs):
+            req.linker_load_ahead_tokens = cache.linker.load_ahead(req)
+        stages[0][1].ahead[0][0].set_result(True)
+        stages[1][1].ahead[0][0].set_result(False)
+        self._step(stages)
+        self._step(stages)
+        for (cache, _, allocator), req in zip(stages, reqs):
+            assert not cache.linker.prefetches
+            assert (req.linker_load_ahead_tokens, req.pp_linker_verdict_end) == (0, 0)
+            req.init_next_round_input(cache, cow_mamba=False)
+            assert (req.prefix_len, req.host_hit_length) == (0, 0)
+            assert allocator.available_size() == 32
+
+    def test_an_aborted_request_keeps_its_slots_until_every_stage_stopped(self):
+        stages = self._stages()
+        reqs = self._arrive(stages)
+        for (cache, _, _), req in zip(stages, reqs):
+            cache.linker.load_ahead(req)
+        for _, backend, _ in stages:
+            backend.ahead[0][0].set_running_or_notify_cancel()
+        # One stage has read everything, and acked it, before the abort.
+        stages[1][1].ahead[0][0].set_result(True)
+        self._step(stages)
+        for (cache, _, allocator), req in zip(stages, reqs):
+            cache.linker.release_request(req.cache_request_handle)
+            assert allocator.available_size() == 26
+        self._step(stages)
+        assert all(stage[2].available_size() == 26 for stage in stages)
+        stages[0][1].ahead[0][0].set_result(True)
+        self._step(stages)
+        for cache, _, allocator in stages:
+            assert allocator.available_size() == 32
+            assert not cache.linker.prefetches
+
+    def test_reset_forgets_acked_loads_on_every_stage(self):
+        stages = self._stages()
+        for (cache, _, _), req in zip(stages, self._arrive(stages)):
+            cache.linker.load_ahead(req)
+        stages[1][1].ahead[0][0].set_result(True)
+        self._step(stages)
+        stages[0][1].ahead[0][0].set_result(True)
+        for cache, _, allocator in stages:
+            cache.reset()
+            assert not cache.linker.pp_offload_store
+        for (cache, backend, _), req in zip(stages, self._arrive(stages, "next")):
+            assert cache.linker.load_ahead(req) == 6
+            backend.ahead[1][0].set_result(True)
+        self._step(stages)
+        self._step(stages)
+        for cache, _, _ in stages:
+            assert not cache.linker.prefetches
+
+    def test_no_room_leaves_the_request_as_it_was(self):
+        ((cache, backend, allocator),) = stages = self._stages(1)
+        held = allocator.alloc(28)
+        (req,) = self._arrive(stages)
+        assert cache.linker.load_ahead(req) is None
+        assert cache.linker.has_hit(req.rid) and not backend.ahead
+        allocator.free(held)
+        assert cache.linker.load_ahead(req) == 6
+
+    def _scheduler(self, cache, queue, *, pool=32, batches=(None, None)):
+        scheduler = SimpleNamespace(
+            tree_cache=cache,
+            waiting_queue=queue,
+            max_total_num_tokens=pool,
+            mbs=list(batches),
+            chunked_req=None,
+            pause_state=SimpleNamespace(may_launch=lambda: True),
+            _drop_unreachable_draft=lambda req: False,
+            _linker_loads_in_forward=True,
+        )
+        scheduler.start = lambda: Scheduler._start_linker_loads_ahead(scheduler)
+        scheduler.must_load = lambda req: Scheduler._must_load_ahead(scheduler, req)
+        return scheduler
+
+    def test_only_requests_behind_a_running_batch_load_ahead(self):
+        ((cache, backend, _),) = stages = self._stages(1)
+        (req,) = self._arrive(stages)
+        scheduler = self._scheduler(cache, [req])
+        scheduler.start()
+        assert scheduler._linker_loads_in_forward and not backend.ahead
+        assert cache.linker.has_hit(req.rid) and not scheduler.must_load(req)
+        assert req.pp_linker_verdict_end == 6
+        scheduler.mbs[0] = object()
+        scheduler.start()
+        assert not scheduler._linker_loads_in_forward and len(backend.ahead) == 1
+        assert req.linker_load_ahead_tokens == 6
+
+    def test_loads_ahead_stop_at_their_share_of_the_pool(self):
+        ((cache, backend, _),) = stages = self._stages(1)
+        queue = [
+            req
+            for index in range(3)
+            for req in self._arrive(stages, f"queued-{index}", start=1 + 100 * index)
+        ]
+        scheduler = self._scheduler(cache, queue, batches=(object(),))
+        scheduler.start()
+        assert [req.linker_load_ahead_tokens for req in queue] == [6, 6, None]
+        for future, _ in backend.ahead:
+            future.set_result(True)
+        self._step(stages)
+        scheduler.start()
+        assert queue[2].linker_load_ahead_tokens is None
+        # An admitted request leaves the queue and its share with it.
+        del scheduler.waiting_queue[0]
+        scheduler.start()
+        assert queue[1].linker_load_ahead_tokens == 6
+
+    def test_a_tail_evicted_before_admission_is_loaded_ahead_again(self):
+        ((cache, backend, _),) = stages = self._stages(1)
+        (req,) = self._arrive(stages)
+        scheduler = self._scheduler(cache, [req], batches=(object(),))
+        scheduler.start()
+        backend.ahead[0][0].set_result(True)
+        self._step(stages)
+        cache.evict(EvictParams(num_tokens=6))
+        req.init_next_round_input(cache, cow_mamba=False)
+        assert req.host_hit_length == 6 and scheduler.must_load(req)
+        assert req.linker_load_ahead_tokens is None
+        scheduler.start()
+        assert len(backend.ahead) == 2
 
 
 class _InMemoryUnifiedCacheLinker(UnifiedCacheLinker):

@@ -573,6 +573,9 @@ class Req(ReqDllmMixin):
         # loads once its device prefix is evicted before admission. None when
         # PP0 did not probe it.
         self.external_cache_store_prefix: Optional[int] = None
+        # Tokens the PP stages read from the store for this request before it is
+        # admitted; None until the scheduler has looked for a store tail.
+        self.linker_load_ahead_tokens: Optional[int] = None
         # Prefix end whose load verdict the PP ring still owes this request.
         self.pp_linker_verdict_end = 0
         self.pp_linker_verdict_pending = False
@@ -1257,6 +1260,22 @@ class Req(ReqDllmMixin):
             return 0
         return self.external_cache_hit_length or 0
 
+    def drop_external_cache_tail(self) -> None:
+        """Recompute what the store failed to supply. Under PP every stage calls
+        this in the same step."""
+        self.external_cache_hit_length = 0
+        self.external_cache_store_start = None
+        self.external_cache_store_prefix = 0
+        self.pp_linker_verdict_end = 0
+        if self.m31_draft_restore_tokens:
+            from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
+                rebuild_at,
+            )
+
+            # The checkpoint sits at the end of the lost tail.
+            self.m31_draft_restore_tokens = 0
+            self.m31_draft_prefix_cap = rebuild_at(len(self.origin_input_ids))
+
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
@@ -1591,6 +1610,7 @@ class Req(ReqDllmMixin):
         self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
         self.pp_linker_verdict_pending = False
         self.pp_linker_load_failed = False
+        self.linker_load_ahead_tokens = None
         self.launched_prefill_kv = None
 
         # When using input_embeds, we cannot easily mix the original input embeddings

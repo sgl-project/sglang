@@ -15,7 +15,6 @@ from sglang.srt.disaggregation.prefill import (
 )
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
-    build_staging_slot_metadata,
     build_transfer_entry_pairs,
     check_stage_state_wires,
     setup_state_kv_args,
@@ -26,7 +25,6 @@ from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
 from sglang.srt.mem_cache.memory_pool import (
     HybridLinearKVPool,
-    MHATokenToKVPool,
     MiniMaxSparseKVPool,
     MLATokenToKVPool,
 )

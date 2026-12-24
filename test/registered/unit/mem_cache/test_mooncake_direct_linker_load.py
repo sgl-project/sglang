@@ -469,6 +469,44 @@ class TestLoadFence(CustomTestCase):
                     self.assertEqual(linker.layer_done_counter.order, [])
 
 
+class TestLoadAhead(CustomTestCase):
+    def test_reads_for_queued_requests_resolve_in_order_and_can_be_cancelled(self):
+        """A read ahead of admission reports only once all its layers are written,
+        and one cancelled in the queue writes nothing."""
+        store = FakeStore(fail_key="lost")
+        linker = make_linker(
+            store,
+            num_layers=3,
+            layer_group=1,
+            threads=2,
+            pools={PoolName.KV: FakePool()},
+        )
+        self.addCleanup(linker.load_io_executor.shutdown)
+        linker.load_queue, linker.stats = Queue(), {"load": 0}
+        linker.load_thread = SimpleNamespace(is_alive=lambda: True)
+        linker.freeze_gc_once = lambda: None
+        event = SimpleNamespace(synchronize=lambda: None)
+        linker.record_transfer_ready = lambda: TransferReady(event)
+        linker.pool_group = SimpleNamespace(
+            resolve_transfers=lambda transfers, **kwargs: transfers
+        )
+        landed, cancelled, failed, last = (
+            linker.load_ahead([transfer(PoolName.KV, [key])])
+            for key in ("k0", "k1", "lost", "k2")
+        )
+        self.assertTrue(cancelled.cancel())
+        linker.load_queue.put(None)
+        linker.load_thread_func()
+        self.assertEqual(
+            [future.result(timeout=0) for future in (landed, failed, last)],
+            [True, False, True],
+        )
+        self.assertNotIn("k1", {key for key, _, _ in store.ranges})
+        self.assertEqual(linker.layer_done_counter.futures, {})
+        # A forward that loads its own tail next gets a batch index of its own.
+        self.assertEqual(linker.layer_done_counter.update_producer(), 4)
+
+
 class TestOffloadOrder(CustomTestCase):
     def test_offloads_with_nothing_to_write_ack_after_earlier_offloads(self):
         """An offload with nothing to write on this rank used to ACK before earlier
