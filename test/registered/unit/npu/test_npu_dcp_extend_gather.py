@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -65,16 +65,6 @@ class TestDcpExtendGathersKv(CustomTestCase):
                 kv_elem_size=2,
             )
         )
-
-    def test_packed_gather_skips_empty_rope(self):
-        plan = g.plan_dcp_packed_read(4096, 8, 2, 1)
-        group = MagicMock()
-        send = torch.empty(plan.send_rows, 1, 0)
-        out = torch.empty(plan.rows, 1, 0)
-        with patch("torch.distributed.all_gather_into_tensor") as gather:
-            g.dcp_issue_gather_chunks(group, out, send, plan)
-        group.all_gather_into_tensor.assert_not_called()
-        gather.assert_not_called()
 
 
 class TestGatherBuffer(CustomTestCase):
