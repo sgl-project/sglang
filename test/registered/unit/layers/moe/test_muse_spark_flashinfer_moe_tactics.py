@@ -9,6 +9,7 @@ register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-s
 import ast
 import importlib.util
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,16 +58,14 @@ def _parse_tactic_key(key: str):
     """Parse a FlashInfer autotune cache key string without executing arbitrary code.
 
     Partitioned ``flashinfer_prims_ts`` keys embed ``PreparedWeightLayout(...)`` repr
-    nodes inside ``extras``; replace non-literal call expressions with their source text
-    so ``ast.literal_eval`` can still parse the enclosing tuple safely.
+    expressions inside ``extras``; replace those call reprs with quoted strings so
+    ``ast.literal_eval`` can safely parse the enclosing tuple.
     """
-    tree = ast.parse(key, mode="eval")
-
-    class _SanitizeCalls(ast.NodeTransformer):
-        def visit_Call(self, node: ast.Call) -> ast.AST:
-            return ast.Constant(value=ast.unparse(node))
-
-    sanitized = ast.fix_missing_locations(_SanitizeCalls().visit(tree))
+    sanitized = re.sub(
+        r"PreparedWeightLayout\([^()]*\)",
+        lambda m: repr(m.group(0)),
+        key,
+    )
     return ast.literal_eval(sanitized)
 
 
@@ -136,15 +135,22 @@ class TestShippedMoeTactics(CustomTestCase):
             patch.object(
                 autotune, "_process_managed_cache_root", return_value=managed_root
             ),
-            patch.object(autotune, "get_flashinfer_autotune_skip_ops", return_value=set()),
+            patch.object(
+                autotune, "get_flashinfer_autotune_skip_ops", return_value=set()
+            ),
             patch.object(
                 autotune,
                 "get_exec",
-                return_value=SimpleNamespace(moe=SimpleNamespace(moe_runner_backend=_BACKEND)),
+                return_value=SimpleNamespace(
+                    moe=SimpleNamespace(moe_runner_backend=_BACKEND),
+                    deterministic=SimpleNamespace(enable_deterministic_inference=False),
+                ),
             ),
             patch.object(AutoTuner, "_profile_single_kernel", fake_profile),
             # TP 4 like the shipped file; a None CPU group keeps the timing reduction local.
-            get_parallel().override(tp_group=SimpleNamespace(world_size=4, cpu_group=None)),
+            get_parallel().override(
+                tp_group=SimpleNamespace(world_size=4, cpu_group=None)
+            ),
         ):
             # 1. Seed the managed store on disk with auto-tuned winner tactic=1 (no shipped file).
             with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True):
@@ -198,6 +204,81 @@ class TestShippedMoeTactics(CustomTestCase):
                     )
                 self.assertEqual(chosen, 1)
                 self.assertTrue(profiled)
+
+    def test_disable_autotune_still_serves_shipped_tactics(self):
+        from flashinfer import autotune_v2_reload
+        from flashinfer.autotuner import AutoTuner, TuningConfig
+
+        runner = _runner()
+        inputs = [torch.zeros(8, 16)]
+        uncovered_inputs = [torch.zeros(16, 16)]
+        config = TuningConfig()
+        dummy_key = AutoTuner._get_cache_key(
+            _DUMMY_OP,
+            _dummy_runner(),
+            tuple(self.tuner._get_input_sizes(inputs)),
+            config,
+            _dummy_runner().get_cache_key_extras(inputs),
+        ).file_key
+        self._write(self.file, self.metadata, {dummy_key: ["DummyRunner", 2]})
+
+        def _exec_cfg(*, deterministic: bool = False):
+            return SimpleNamespace(
+                moe=SimpleNamespace(moe_runner_backend=_BACKEND),
+                kernel=SimpleNamespace(disable_flashinfer_autotune=True),
+                deterministic=SimpleNamespace(
+                    enable_deterministic_inference=deterministic
+                ),
+            )
+
+        # 1. --disable-flashinfer-autotune with cache reuse on: shipped tactics load
+        #    for covered shapes; uncovered shapes fall back to default (-1).
+        with (
+            patch.object(autotune, "_process_managed_cache_root", return_value=None),
+            patch.object(autotune, "get_exec", return_value=_exec_cfg()),
+            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True),
+        ):
+            autotune.attach_flashinfer_managed_autotune_cache(runner)
+            _, chosen = self.tuner.choose_one(
+                _DUMMY_OP, [_dummy_runner()], config, inputs
+            )
+            _, fallback = self.tuner.choose_one(
+                _DUMMY_OP, [_dummy_runner()], config, uncovered_inputs
+            )
+        self.assertEqual(chosen, 2)
+        self.assertEqual(fallback, -1)
+
+        # 2. Deterministic inference skips shipped tactics even with cache reuse on.
+        self._reset_tuner()
+        autotune_v2_reload()
+        shipped._tried.clear()
+        with (
+            patch.object(autotune, "_process_managed_cache_root", return_value=None),
+            patch.object(
+                autotune, "get_exec", return_value=_exec_cfg(deterministic=True)
+            ),
+            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True),
+        ):
+            autotune.attach_flashinfer_managed_autotune_cache(runner)
+            _, chosen = self.tuner.choose_one(
+                _DUMMY_OP, [_dummy_runner()], config, inputs
+            )
+        self.assertEqual(chosen, -1)
+
+        # 3. SGLANG_FLASHINFER_AUTOTUNE_CACHE=0 skips shipped tactics too.
+        self._reset_tuner()
+        autotune_v2_reload()
+        shipped._tried.clear()
+        with (
+            patch.object(autotune, "_process_managed_cache_root", return_value=None),
+            patch.object(autotune, "get_exec", return_value=_exec_cfg()),
+            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
+        ):
+            autotune.attach_flashinfer_managed_autotune_cache(runner)
+            _, chosen = self.tuner.choose_one(
+                _DUMMY_OP, [_dummy_runner()], config, inputs
+            )
+        self.assertEqual(chosen, -1)
 
     def test_metadata_mismatch_falls_back_to_autotune(self):
         self._write(
