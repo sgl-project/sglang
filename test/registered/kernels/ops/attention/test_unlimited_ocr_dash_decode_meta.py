@@ -228,6 +228,26 @@ def test_page2d_rope_is_bit_identical_to_torch(tokens, heads_x, heads_y, head_di
     assert torch.equal(oy, page2d_rope_reference(y, cos, sin, head_dim))
 
 
+@pytest.mark.parametrize("tokens,heads_x,heads_y,head_dim", [(33, 16, 2, 128)])
+def test_page2d_rope_pair_reads_column_slices(tokens, heads_x, heads_y, head_dim):
+    """q/k slices of a packed projection output are rotated like dense copies."""
+    gen = torch.Generator().manual_seed(tokens)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=gen).to(torch.bfloat16).cuda()
+
+    width = (heads_x + 2 * heads_y) * head_dim
+    packed = rand(tokens, width)
+    x = packed[:, : heads_x * head_dim]
+    y = packed[:, heads_x * head_dim : (heads_x + heads_y) * head_dim]
+    assert not x.is_contiguous() and not y.is_contiguous()
+    cos, sin = rand(tokens, head_dim), rand(tokens, head_dim)
+    ox, oy = apply_page2d_rope_pair(x, y, cos, sin, head_dim)
+    assert ox.is_contiguous() and oy.is_contiguous()
+    assert torch.equal(ox, page2d_rope_reference(x.contiguous(), cos, sin, head_dim))
+    assert torch.equal(oy, page2d_rope_reference(y.contiguous(), cos, sin, head_dim))
+
+
 def _decode_backend(prompts, page_state, coord_state, bt, *, graph: bool):
     """A backend holding only the decode-metadata state, on a prefilled batch."""
     b = object.__new__(UnlimitedOCRV2AttnBackend)

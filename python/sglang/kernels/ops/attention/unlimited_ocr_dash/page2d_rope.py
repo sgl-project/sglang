@@ -129,6 +129,7 @@ def _get_rope_kernel_pair():
             x_ptr,
             o_ptr,
             base,
+            obase,
             cos_ptr,
             sin_ptr,
             crow,
@@ -156,7 +157,7 @@ def _get_rope_kernel_pair():
             u = v.to(tl.uint32, bitcast=True)
             u = u + 0x7FFF + ((u >> 16) & 1)
             o = (u & 0xFFFF0000).to(tl.float32, bitcast=True).to(x.dtype)
-            tl.store(o_ptr + base + d, o)
+            tl.store(o_ptr + obase + d, o)
 
         @triton.jit
         def _k2(
@@ -170,6 +171,8 @@ def _get_rope_kernel_pair():
             ny,
             sx,
             sy,
+            sox,
+            soy,
             sc,
             HD: tl.constexpr,
             HALF: tl.constexpr,
@@ -180,12 +183,23 @@ def _get_rope_kernel_pair():
             h = pid % total
             crow = row * sc
             if h < nx:
-                _row(x_ptr, ox_ptr, row * sx + h * HD, cos_ptr, sin_ptr, crow, HD, HALF)
+                _row(
+                    x_ptr,
+                    ox_ptr,
+                    row * sx + h * HD,
+                    row * sox + h * HD,
+                    cos_ptr,
+                    sin_ptr,
+                    crow,
+                    HD,
+                    HALF,
+                )
             else:
                 _row(
                     y_ptr,
                     oy_ptr,
                     row * sy + (h - nx) * HD,
+                    row * soy + (h - nx) * HD,
                     cos_ptr,
                     sin_ptr,
                     crow,
@@ -205,8 +219,10 @@ def _rope_pair_ok(x, y, cos, sin, head_dim, t) -> bool:
         and y.dtype == torch.bfloat16
         and t > 0
         and y.shape[0] == t
-        and x.is_contiguous()
-        and y.is_contiguous()
+        and x.dim() == 2
+        and y.dim() == 2
+        and x.stride(1) == 1
+        and y.stride(1) == 1
         and cos.is_contiguous()
         and sin.is_contiguous()
         and cos.dtype == x.dtype
@@ -236,8 +252,9 @@ def apply_page2d_rope_pair(
         )
     nx = x.shape[1] // head_dim
     ny = y.shape[1] // head_dim
-    ox = torch.empty_like(x)
-    oy = torch.empty_like(y)
+    # Inputs may be column slices of a fused projection; outputs are dense.
+    ox = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+    oy = torch.empty(y.shape, dtype=y.dtype, device=y.device)
     _get_rope_kernel_pair()[(t * (nx + ny),)](
         x,
         ox,
@@ -249,6 +266,8 @@ def apply_page2d_rope_pair(
         ny,
         x.stride(0),
         y.stride(0),
+        ox.stride(0),
+        oy.stride(0),
         cos.stride(0),
         HD=head_dim,
         HALF=head_dim // 2,
