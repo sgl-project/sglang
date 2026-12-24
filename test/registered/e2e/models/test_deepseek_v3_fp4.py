@@ -26,6 +26,8 @@ class TestDeepseekV3FP4SymmetricMemory(GSM8KMixin, DefaultServerBase):
         "modelopt_fp4",
         "--kv-cache-dtype",
         "fp8_e4m3",
+        "--cuda-graph-backend-prefill",
+        "breakable",
         "--model-loader-extra-config",
         '{"enable_multithread_load": true,"num_threads": 64}',
         "--enable-symm-mem",
