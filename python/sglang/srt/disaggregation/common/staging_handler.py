@@ -455,6 +455,14 @@ class DecodeStagingHandler:
             if arrivals is None or (
                 prefill_rank is not None and prefill_rank in arrivals
             ):
+                logger.warning(
+                    "Ignoring duplicate staging CHUNK_READY for room=%s "
+                    "chunk=%d prefill_rank=%s (completed=%s)",
+                    room,
+                    chunk_idx,
+                    prefill_rank,
+                    arrivals is None,
+                )
                 return False
             arrivals.append(prefill_rank)
             num_writers = self.num_writers_for(receiver)
