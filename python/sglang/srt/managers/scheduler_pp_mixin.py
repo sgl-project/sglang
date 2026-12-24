@@ -39,6 +39,7 @@ from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req import LaunchedPrefillKV, Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler_components.pp_launch_window import PPLaunchWindow
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -653,6 +654,11 @@ class SchedulerPPMixin:
                 "own forward ends (SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND)."
             )
 
+        launch_window = PPLaunchWindow.create(
+            envs.SGLANG_PP_PD_PREFILL_LAUNCH_AHEAD.get(),
+            is_first_stage=get_parallel().pp_rank == 0,
+        )
+
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
@@ -671,6 +677,9 @@ class SchedulerPPMixin:
                 # for a checkpoint of this iteration to find.
                 self.disagg_prefill_result_wait_event = self.launch_event
 
+                if launch_window is not None:
+                    # Before the requests are read, so this batch sees the newest.
+                    launch_window.wait()
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
@@ -739,6 +748,8 @@ class SchedulerPPMixin:
                         self.mb_metadata,
                         self.last_rank_comm_queue,
                     )
+                    if launch_window is not None:
+                        launch_window.add(self.launch_event)
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch,

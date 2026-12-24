@@ -943,6 +943,11 @@ class Envs:
     # known before admission to pull the last prefill stage and needs no ring data.
     # Other micro-batches keep the output ring. Set to 0 as a kill switch.
     SGLANG_ENABLE_PP_PD_LOCAL_RESULT = EnvBool(True)
+    # PP PD prefill: how many launched forwards may be unfinished on the first stage
+    # when it picks the next batch. A request that arrives waits behind all of them,
+    # and the PP loop alone allows pp_size + pp_async_batch_depth - 1. 1 keeps the GPU
+    # busy as long as a launch takes less than a forward. 0 leaves the loop's limit.
+    SGLANG_PP_PD_PREFILL_LAUNCH_AHEAD = EnvInt(0)
     SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS = EnvInt(16384)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
