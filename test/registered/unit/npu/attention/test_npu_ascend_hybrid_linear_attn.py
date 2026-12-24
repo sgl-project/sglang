@@ -15,6 +15,7 @@ register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 maybe_stub_npu()
 
+from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.hardware_backend.npu.attention import (  # noqa: E402
     ascend_hybrid_linear_attn_backend as hla_mod,
 )
@@ -23,6 +24,12 @@ from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend
     AscendHybridLinearAttnBackend,
     AscendMambaAttnBackendBase,
     _mamba_scatter_h_block_size,
+)
+from sglang.srt.mem_cache.ple_state_pool import (  # noqa: E402
+    NGRAM_PART,
+    SHORT_CONV_PART,
+    NGramPool,
+    ShortConvPool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.runtime_context import get_context  # noqa: E402
@@ -369,28 +376,61 @@ class TestAscendMambaBackendInitAndReplay(CustomTestCase):
 
 class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
     def test_update_mamba_state_after_mtp_verify_with_and_without_tracking(self):
+        """Check state updates after MTP verify.
+
+        - Mamba calls the state copy and rollback kernels.
+        - PLE reads the right rows with PP speculation on or off.
+        - PLE saves the accepted short-conv and N-gram states.
+        - Tracking saves an extra copy only for selected requests.
+        """
         # 1 layer, 6 state slots, conv channels=2, width=3; intermediate draft_token_num=3
         conv_states = torch.arange(36, dtype=torch.float32).reshape(1, 6, 2, 3)
         ssm_states = torch.zeros((1, 6, 2, 8, 8), dtype=torch.float16)
         intermediate_ssm = torch.zeros((1, 2, 3, 2, 8, 8), dtype=torch.float16)
 
+        # Set up the two PLE history pools.
+        ple_pool_kwargs = dict(
+            size=5, device="cpu", spec_state_size=5, speculative_num_draft_tokens=3
+        )
+        ple_conv = ShortConvPool(
+            state_shape=(2, 3), layer_ids=[0], dtype=torch.float32, **ple_pool_kwargs
+        )
+        ple_ngram = NGramPool(context_len=2, eos_token_id=17, **ple_pool_kwargs)
+        router = SimpleNamespace(
+            part_view={SHORT_CONV_PART: ple_conv, NGRAM_PART: ple_ngram}.get
+        )
+        ple_histories = (
+            (ple_conv.layer_cache(0), ple_conv.layer_intermediate_cache(0)),
+            (ple_ngram.context, ple_ngram.intermediate_context),
+        )
+        # Real N-gram histories overlap between steps, e.g. [8, 9] then [9, 10].
+        # Use unique values here to catch copies from the wrong row or step.
+        for state, draft in ple_histories:
+            state.fill_(-1)
+            draft.copy_(torch.arange(draft.numel()).reshape_as(draft))
+
         backend = object.__new__(AscendHybridLinearAttnBackend)
         backend.linear_attn_backend = SimpleNamespace(
+            # PLE gets its short-conv and N-gram histories through the router.
+            token_to_kv_pool=SimpleNamespace(layer_router=router),
+            # Mamba gets its conv and SSM states from the state pool.
             state_pool=SimpleNamespace(
                 get_speculative_mamba2_params_all_layers=lambda: SimpleNamespace(
                     conv=[conv_states],
                     temporal=ssm_states,
                     intermediate_ssm=intermediate_ssm,
                 )
-            )
+            ),
         )
         slots = SimpleNamespace(
             working=torch.tensor([0, 1, 2], dtype=torch.int32),
             track=torch.tensor([4, 5, 3], dtype=torch.int32),
         )
         backend.forward_state_slots = MagicMock(return_value=slots)
+        req_pool_indices = torch.tensor([3, 2], dtype=torch.int32)
 
         with (
+            envs.SGLANG_ENABLE_PP_SPEC.override(False),
             patch.object(hla_mod, "move_intermediate_cache") as move_mock,
             patch.object(hla_mod, "conv_state_rollback") as rollback_mock,
         ):
@@ -399,6 +439,7 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
                 last_correct_step_indices=torch.tensor([1, 2], dtype=torch.int32),
                 mamba_track_indices=None,
                 mamba_steps_to_track=None,
+                req_pool_indices=req_pool_indices,
                 model=None,
             )
             backend.forward_state_slots.assert_called_once_with(2, None)
@@ -409,8 +450,14 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
                 _mamba_scatter_h_block_size(intermediate_ssm),
             )
             self.assertEqual(rollback_mock.call_args.args[3], 3)
+            # Without PP speculation, PLE reads batch rows 0 and 1.
+            for state, draft in ple_histories:
+                expected = torch.full_like(state, -1)
+                expected[0], expected[1] = draft[0, 1], draft[1, 2]
+                torch.testing.assert_close(state, expected)
 
         with (
+            envs.SGLANG_ENABLE_PP_SPEC.override(True),
             patch.object(hla_mod, "move_intermediate_cache") as move_mock,
             patch.object(hla_mod, "conv_state_rollback") as rollback_mock,
         ):
@@ -420,7 +467,8 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
             backend.update_mamba_state_after_mtp_verify(
                 last_correct_step_indices=torch.tensor([1, 0], dtype=torch.int32),
                 mamba_track_indices=torch.tensor([4, 5], dtype=torch.int32),
-                mamba_steps_to_track=torch.tensor([1, -1], dtype=torch.int32),
+                mamba_steps_to_track=torch.tensor([0, -1], dtype=torch.int32),
+                req_pool_indices=req_pool_indices,
                 model=None,
                 state_slots=slots,
             )
@@ -428,6 +476,12 @@ class TestAscendHybridMtpVerifyUpdate(CustomTestCase):
             self.assertEqual(rollback_mock.call_count, 2)
             torch.testing.assert_close(conv_states[:, 4], expected_working0)
             torch.testing.assert_close(conv_states[:, 5], expected_track5)
+            # With PP speculation, PLE reads request pool rows 3 and 2.
+            for state, draft in ple_histories:
+                expected = torch.full_like(state, -1)
+                expected[0], expected[1] = draft[3, 1], draft[2, 0]
+                expected[4] = draft[3, 0]
+                torch.testing.assert_close(state, expected)
 
 
 if __name__ == "__main__":

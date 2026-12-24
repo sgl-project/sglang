@@ -4,16 +4,23 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups.overrides import resolution_result
-from sglang.srt.arg_groups.speculative_hook import _resolve_dflash_draft_kv_ring
+from sglang.srt.arg_groups.speculative_hook import (
+    _resolve_dflash_draft_kv_ring,
+    _resolve_dspark_draft_kv_ring,
+)
 from sglang.srt.disaggregation.utils import draft_kv_ring_row_pairs
 from sglang.srt.environ import envs
+from sglang.srt.hf_transformers.mistral_utils import _remap_mistral_dspark_args
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    draft_kv_ring_holds_whole_heads,
     draft_kv_ring_paged_rows_per_req,
     draft_kv_ring_pool_rows,
     draft_kv_ring_rows_per_req,
@@ -147,8 +154,9 @@ class TestResolveMHADraftKVRing(CustomTestCase):
     def test_on_for_a_sliding_mha_draft(self):
         cases = {
             "trtllm_mha": _mha_args(),
-            "fa3": _mha_args(speculative_draft_attention_backend="fa3"),
-            "fa4": _mha_args(speculative_draft_attention_backend="fa4"),
+            "trtllm_mha 128-token pages": _mha_args(page_size=128),
+            "fa3": _mha_args(speculative_draft_attention_backend="fa3", page_size=256),
+            "fa4": _mha_args(speculative_draft_attention_backend="fa4", page_size=256),
             "fa3 prefill over nixl": _mha_args(
                 speculative_draft_attention_backend="fa3",
                 disaggregation_mode="prefill",
@@ -172,12 +180,28 @@ class TestResolveMHADraftKVRing(CustomTestCase):
             with self.subTest(name), _switch():
                 self.assertTrue(self._resolve(args))
 
+    def test_trtllm_mha_disables_default_ring_for_split_pages(self):
+        with _switch(None):
+            self.assertFalse(self._resolve(_mha_args(page_size=256)))
+
+    def test_trtllm_mha_rejects_explicit_ring_for_split_pages(self):
+        with (
+            _switch(),
+            self.assertRaisesRegex(
+                ValueError,
+                "SGLANG_ENABLE_DFLASH_DRAFT_KV_RING=1, but trtllm_mha splits "
+                "256-token pages into 64-token kernel pages",
+            ),
+        ):
+            self._resolve(_mha_args(page_size=256))
+
     def test_mha_rejected_by_launch_flags_without_loading_the_draft(self):
         cases = {
             "dcp": _mha_args(dcp_size=8),
             "attn cp": _mha_args(attn_cp_size=2),
             "dp attention": _mha_args(attn_dp_size=2),
             "draft window": _mha_args(speculative_draft_window_size=512),
+            "split pages": _mha_args(page_size=256),
         }
         for name, args in cases.items():
             with self.subTest(name), _switch():
@@ -198,6 +222,95 @@ class TestResolveMHADraftKVRing(CustomTestCase):
                 self._assert_rejected(_mha_args(), draft_cfg=draft_cfg)
 
 
+# The mtp block of Mistral-Large-4-1T-A52B-NVFP4's params.json.
+ML4_MTP = {
+    "n_layers": 3,
+    "depth": 3,
+    "ragged_attention": "2048,2048,2048",
+    "target_activation_layers": "1,18,36,54,71",
+    "norm_strategy": "eagle",
+    "dspark": {
+        "markov_rank": 512,
+        "head_type": "rnn",
+        "draft_input": "position_specific",
+    },
+}
+
+
+def _ml4_config() -> PretrainedConfig:
+    """The Mistral Large 4 config as far as its bundled DSpark draft reads it."""
+    return PretrainedConfig(
+        **_remap_mistral_dspark_args(
+            {"model_type": "mistral_large_4", "num_hidden_layers": 72, "mtp": ML4_MTP}
+        )
+    )
+
+
+class TestResolveDSparkDraftKVRing(CustomTestCase):
+    def _resolve(self, target, *, sm100=True, load_draft=False, **overrides):
+        args = ServerArgs(
+            model_path="dummy",
+            speculative_algorithm="DSPARK",
+            speculative_draft_model_path="dummy",
+            speculative_num_draft_tokens=4,
+            **overrides,
+        )
+        args._model_config = SimpleNamespace(hf_config=target)
+        with (
+            patch(
+                f"{HOOK_MODULE}._load_draft_hf_config",
+                return_value=target,
+                side_effect=None
+                if load_draft
+                else AssertionError("draft config loaded"),
+            ),
+            override_platform(is_sm100=sm100),
+            patch.object(current_platform, "is_cuda", return_value=True),
+        ):
+            _resolve_dspark_draft_kv_ring(args)
+        return (
+            resolution_result(args, "speculative_dflash_draft_kv_ring"),
+            resolution_result(args, "speculative_draft_attention_backend"),
+        )
+
+    def test_on_by_default_for_the_mistral_large_4_draft(self):
+        ml4 = _ml4_config()
+        for switch, overrides in (
+            (None, {}),
+            (True, {"disaggregation_mode": "decode"}),
+        ):
+            with self.subTest(switch=switch), _switch(switch):
+                self.assertEqual(
+                    self._resolve(ml4, load_draft=True, **overrides),
+                    (True, "trtllm_mha"),
+                )
+
+    def test_off_where_it_does_not_fit_with_the_draft_backend_kept(self):
+        ml4 = _ml4_config()
+        with _switch(False):
+            self.assertEqual(self._resolve(ml4), (False, None))
+        for overrides, error in (
+            ({"dcp_size": 2}, "context-parallel"),
+            ({"page_size": 256}, "splits 256-token pages"),
+            ({"sm100": False}, "SM100"),
+            ({"attn_dp_size": 2}, None),
+            ({"speculative_draft_attention_backend": "flashinfer"}, None),
+            ({"disaggregation_mode": "prefill"}, None),
+        ):
+            with self.subTest(**overrides), _switch(None):
+                backend = overrides.get("speculative_draft_attention_backend")
+                self.assertEqual(self._resolve(ml4, **overrides), (False, backend))
+                if error:
+                    with _switch(True), self.assertRaisesRegex(ValueError, error):
+                        self._resolve(ml4, **overrides)
+
+    def test_other_dspark_drafts_keep_a_full_pool(self):
+        other = PretrainedConfig(architectures=["Qwen3ForCausalLM"])
+        for switch in (None, True):
+            with self.subTest(switch=switch), _switch(switch):
+                self.assertEqual(self._resolve(other), (False, None))
+
+
 WINDOW_LEFT = 1023
 BLOCK = 8
 _NO_MEM_POOL = SimpleNamespace(maybe_get_custom_mem_pool=lambda: None)
@@ -215,6 +328,24 @@ def _ring(dcp, req_to_token_rows=4, dcp_rank=0, pool=_NO_MEM_POOL):
         dcp_rank=dcp_rank,
         pool=pool,
     )
+
+
+class TestDraftKVRingWholeHeads(CustomTestCase):
+    def test_rows_hold_every_head_only_when_no_rank_splits_them(self):
+        for local, total, expected in (
+            (1, 1, True),
+            (8, 8, True),
+            (1, 8, False),
+            (None, 1, False),
+        ):
+            with self.subTest(local=local, total=total):
+                cfg = SimpleNamespace(get_total_num_kv_heads=lambda total=total: total)
+                pool = (
+                    SimpleNamespace()
+                    if local is None
+                    else SimpleNamespace(head_num=local)
+                )
+                self.assertEqual(draft_kv_ring_holds_whole_heads(pool, cfg), expected)
 
 
 class TestDraftKVRingLayout(CustomTestCase):
