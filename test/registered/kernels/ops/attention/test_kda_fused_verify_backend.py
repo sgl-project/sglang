@@ -124,20 +124,22 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
         fused,
         ring=True,
         verify_backend=LinearAttnKernelBackend.TRITON,
+        scratch_rows=None,
     ):
+        n = scratch_rows or slots.numel()
+        s = template.conv[0].shape
+        cw = (
+            template.intermediate_conv_window[0].clone()
+            if scratch_rows is None
+            else template.conv[0].new_zeros(s[0], n, steps, *s[2:])
+        )
+        t = template.temporal
         state = MambaPool.SpeculativeState(
             conv=[template.conv[0].clone()],
-            temporal=template.temporal.clone(),
-            intermediate_conv_window=[template.intermediate_conv_window[0].clone()],
+            temporal=t.clone(),
+            intermediate_conv_window=[cw],
             intermediate_ssm=(
-                None
-                if ring
-                else template.temporal.new_zeros(
-                    template.temporal.shape[0],
-                    slots.numel(),
-                    steps,
-                    *template.temporal.shape[2:],
-                )
+                None if ring else t.new_zeros(t.shape[0], n, steps, *t.shape[2:])
             ),
             **{
                 name: getattr(template, name).clone() if ring else None
@@ -403,6 +405,79 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
             ) as run_eager:
                 self._verify(cute, layers, batch, rounds[1])
             self.assertEqual(run_eager.call_count, 0)
+
+    def test_triton_fused_accept_matches_scatter_and_cuda_graph_replay(self):
+        steps, nrows = 4, 5
+        layers, init, _, _, rounds = self._make_case(
+            batch_size=4, heads=2, v_heads=4, lower_bound=-5.0
+        )
+        r0 = torch.tensor([2, 1, 3, 0], device="cuda", dtype=torch.int64)
+        s0 = torch.tensor([5, 4, 2, -1], device="cuda", dtype=torch.int32)
+        r1 = torch.tensor([3, 2, 1, 0], device="cuda", dtype=torch.int64)
+        s1 = torch.tensor([2, 5, 4, -1], device="cuda", dtype=torch.int32)
+        mp = torch.full((nrows,), -1, device="cuda", dtype=torch.int32)
+        mp[r0[:3]] = s0[:3]
+
+        def mk(fused_accept):
+            b, h, s = self._make_backend(
+                init, s0, steps, fused=False, ring=False, scratch_rows=nrows
+            )
+            b.req_to_token_pool = SimpleNamespace(
+                size=nrows - 1, get_mamba_indices=lambda i: mp.index_select(0, i)
+            )
+            b.token_to_kv_pool = SimpleNamespace(
+                layer_router=SimpleNamespace(part_view=lambda _: None)
+            )
+            b._translate_mamba_indices, b._hip_chain_verify_fn = (lambda i: i), None
+            m = b.forward_metadata
+            m.request_rows, m.mamba_cache_indices = r0.clone(), s0.clone()
+            m.fused_accept_state_indices = m.verify_state_indices = None
+            if fused_accept:
+                b.accept_count = torch.zeros(nrows, device="cuda", dtype=torch.int32)
+            return b, h, s
+
+        fa, fa_h, fa_s = mk(True)
+        ref, ref_h, _ = mk(False)
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            ragged_verify_layout=None,
+            req_pool_indices=r0.to(torch.int32),
+            spec_info=SimpleNamespace(draft_token_num=steps),
+        )
+        fa.stage_fused_accept_requests(r0[:3])
+        for a, e in zip(
+            self._verify(fa, layers, batch, rounds[0]),
+            self._verify(ref, layers, batch, rounds[0]),
+        ):
+            self.assertTrue(torch.equal(a[:, :12], e[:, :12]))
+        lc = torch.tensor([0, 3, 1], device="cuda", dtype=torch.int32)
+        for h in (fa_h, ref_h):
+            h.update_mamba_state_after_mtp_verify(
+                lc, None, None, None, req_pool_indices=r0[:3]
+            )
+
+        sv = (fa_s.intermediate_ssm.clone(), fa_s.conv[0].clone())
+        g = torch.cuda.CUDAGraph()
+        fa.init_forward_metadata_in_graph(batch)
+        self._verify(fa, layers, batch, rounds[1])
+        fa_s.intermediate_ssm.copy_(sv[0])
+        fa_s.conv[0].copy_(sv[1])
+        with torch.cuda.graph(g):
+            fa.init_forward_metadata_in_graph(batch)
+            out_g = self._verify(fa, layers, batch, rounds[1])
+        batch.req_pool_indices = r1.to(torch.int32)
+        for b in (fa, ref):
+            m = b.forward_metadata
+            m.request_rows.copy_(r1)
+            m.mamba_cache_indices.copy_(s1)
+            m.fused_accept_state_indices = m.verify_state_indices = None
+        out_r = self._verify(ref, layers, batch, rounds[1])
+        fa_s.intermediate_ssm.copy_(sv[0])
+        fa_s.conv[0].copy_(sv[1])
+        g.replay()
+        torch.cuda.synchronize()
+        for a, e in zip(out_g, out_r):
+            self.assertTrue(torch.equal(a[:, :12], e[:, :12]))
 
 
 if __name__ == "__main__":
