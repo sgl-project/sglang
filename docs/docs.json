@@ -1346,6 +1346,7 @@
                   {
                     "group": "Cloudflare",
                     "pages": [
+                      "cookbook/autoregressive/Cloudflare/clef-2",
                       "cookbook/autoregressive/Cloudflare/clef"
                     ]
                   },
@@ -1368,6 +1369,12 @@
                       "cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2",
                       "cookbook/autoregressive/DeepSeek/DeepSeek-OCR",
                       "cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"
+                    ]
+                  },
+                  {
+                    "group": "DiffuSpace",
+                    "pages": [
+                      "cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview"
                     ]
                   },
                   {
@@ -1627,6 +1634,7 @@
                   {
                     "group": "Tencent",
                     "pages": [
+                      "cookbook/autoregressive/Tencent/Hy4.1-flash",
                       "cookbook/autoregressive/Tencent/Hy4",
                       "cookbook/autoregressive/Tencent/Hy4-flash",
                       "cookbook/autoregressive/Tencent/Hy4-Preview",

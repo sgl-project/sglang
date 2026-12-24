@@ -170,15 +170,24 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (526, "paged_experts_num_resident"),
             (527, "enable_megakernel"),
             (528, "enable_megamoe_for_layernorm_sp"),
+            (590, "prefill_delayer_mode"),
+            (601, "training_free_loop"),
+            (602, "shared_experts_dwdp_size"),
+            (603, "max_running_requests_cap"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
-        positional = [getattr(defaults, field.name) for field in fields[:525]]
+        default_values = msgspec.structs.asdict(defaults)
+        positional = [default_values[field.name] for field in fields[:604]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
         positional[524] = 123.0
+        positional[590] = "coalesce"
+        positional[601] = True
+        positional[602] = 2
+        positional[603] = 32
 
         args = ServerArgs(*positional)
 
@@ -187,6 +196,14 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.grpc_response_timeout_secs, 123.0)
         self.assertFalse(args.enable_megamoe_for_layernorm_sp)
+        self.assertEqual(args.prefill_delayer_mode, "coalesce")
+        self.assertTrue(args.training_free_loop)
+        self.assertEqual(args.shared_experts_dwdp_size, 2)
+        self.assertEqual(args.max_running_requests_cap, 32)
+        self.assertEqual(
+            args.speculative_clover_accept_rule,
+            defaults.speculative_clover_accept_rule,
+        )
 
     def test_builtin_fields_have_explicit_positional_slots(self):
         """New namespace fields cannot shift previously appended built-in options."""
@@ -746,6 +763,24 @@ class TestPrepareServerArgs(CustomTestCase):
                 served_model_name="dummy",
                 enable_multimodal=True,
                 disable_multimodal=True,
+                chunked_prefill_size=-1,
+            ).check_server_args()
+
+    def test_mm_feature_shm_budget_mb_validation(self):
+        for valid in (-1, 0, 256):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                device="cpu",
+                mm_feature_shm_budget_mb=valid,
+                chunked_prefill_size=-1,
+            ).check_server_args()
+        with self.assertRaises(AssertionError):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                device="cpu",
+                mm_feature_shm_budget_mb=-2,
                 chunked_prefill_size=-1,
             ).check_server_args()
 
