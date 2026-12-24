@@ -9,10 +9,10 @@ from sglang.srt.hardware_backend.npu.attention import dsa_index_k
 from sglang.srt.mem_cache import kv_cache_configurator
 from sglang.srt.model_executor import model_runner
 from sglang.srt.runtime_context import get_parallel
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.pool_configurator_fixtures import make_model_runner
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_npu_ci(est_time=2, suite="extra-a-test-npu")
 
 
 class TestNpuDcpIndexK(unittest.TestCase):
