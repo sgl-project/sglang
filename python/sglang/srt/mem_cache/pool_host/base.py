@@ -9,6 +9,7 @@ from contextvars import ContextVar
 from functools import wraps
 from typing import NamedTuple, Optional, Protocol, TypeGuard, Union
 
+import psutil
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
@@ -43,8 +44,11 @@ _is_cuda = is_cuda()
 _is_xpu = is_xpu()
 _is_hip = is_hip()
 
-# Host RAM to leave free when sizing HiCache pools (OS, other processes).
-HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
+# Host RAM to leave free when sizing HiCache pools (OS, other processes);
+# capped at 25% of total RAM so small hosts keep usable headroom.
+HICACHE_HOST_MEMORY_RESERVE_BYTES: int = min(
+    10 * (1024**3), psutil.virtual_memory().total // 4
+)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
