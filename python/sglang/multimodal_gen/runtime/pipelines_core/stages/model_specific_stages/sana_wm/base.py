@@ -27,7 +27,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_c
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.camera import (
     compute_chunk_plucker,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
