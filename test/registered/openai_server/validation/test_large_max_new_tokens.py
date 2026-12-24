@@ -9,9 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import openai
 
+from sglang.srt.hf_transformers import get_tokenizer
 from sglang.srt.utils import kill_process_tree
-from sglang.srt.utils.hf_transformers import get_tokenizer
 from sglang.test.ci.ci_register import (
+    register_amd_ci,
     register_cpu_ci,
     register_cuda_ci,
 )
@@ -23,10 +24,12 @@ from sglang.test.test_utils import (
     STDOUT_FILENAME,
     CustomTestCase,
     popen_launch_server,
+    resolve_test_model_snapshot,
 )
 
-register_cuda_ci(est_time=70, stage="base-b", runner_config="1-gpu-large")
-register_cpu_ci(est_time=101, suite="stage-b-test-cpu-intel")
+register_cuda_ci(est_time=70, stage="base-b", runner_config="1-gpu-small")
+register_cpu_ci(est_time=101, suite="extra-test-cpu-intel")
+register_amd_ci(est_time=75, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class TestLargeMaxNewTokens(CustomTestCase):
@@ -56,7 +59,7 @@ class TestLargeMaxNewTokens(CustomTestCase):
             return_stdout_stderr=(cls.stdout, cls.stderr),
         )
         cls.base_url += "/v1"
-        cls.tokenizer = get_tokenizer(DEFAULT_SMALL_MODEL_NAME_FOR_TEST)
+        cls.tokenizer = get_tokenizer(resolve_test_model_snapshot(cls.model))
 
     @classmethod
     def tearDownClass(cls):

@@ -16,23 +16,22 @@ throughput on a build that got the tokens wrong.
 1K-input / 1K-output is the workload shape the cookbook publishes for MI355X, and
 it weights decode heavily, which is what matters for a reasoning model that
 spends most of its tokens inside `<mm:think>`. That published row is a tp8
-bench_serving run (~1678 output tok/s at concurrency 64) while this sweep is tp4
-under bench_one_batch_server, so treat it as a shape reference, not a target.
+server_traffic run (~1678 output tok/s at concurrency 64) while this sweep is tp4
+under server_batch, so treat it as a shape reference, not a target.
 
-Registry: nightly-perf-4-gpu-mi35x-minimax-m3 suite
+Registry: nightly-perf-test-4-gpu-amd-mi35x-minimax-m3 suite
 """
 
 import os
 import unittest
 
+from sglang.test.amd.server_batch import check_server_batch, setup_server_batch
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.nightly_bench_utils import generate_simple_markdown_report
-from sglang.test.nightly_utils import NightlyBenchmarkRunner
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 
 register_amd_ci(
     est_time=5400,
-    suite="nightly-perf-4-gpu-mi35x-minimax-m3",
+    suite="nightly-perf-test-4-gpu-amd-mi35x-minimax-m3",
     nightly=True,
 )
 
@@ -49,7 +48,7 @@ class TestNightlyMiniMaxM3PerformanceMI35x(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.base_url = DEFAULT_URL_FOR_TEST
-        # bench_one_batch_server already warms every unique batch size before it
+        # server_batch already warms every unique batch size before it
         # times anything, but only at output_len 16. The repeated leading 1 buys
         # one throwaway full-length decode -- the report helper drops it -- so
         # whatever is first touched over 1024 output tokens lands there instead
@@ -104,47 +103,18 @@ class TestNightlyMiniMaxM3PerformanceMI35x(unittest.TestCase):
             },
         }
 
-        cls.runner = NightlyBenchmarkRunner(RESULT_DIR, cls.__name__, cls.base_url)
-        cls.runner.setup_result_directory()
-        cls.runner.full_report = f"## {cls.__name__}\n"
+        setup_server_batch(cls, RESULT_DIR)
 
     def test_bench_minimax_m3(self):
         """Run the MiniMax-M3-MXFP8 batch-size sweep."""
-        old_env = {}
-        for key, value in self.model_config["env_vars"].items():
-            old_env[key] = os.environ.get(key)
-            os.environ[key] = value
-            print(f"Setting env: {key}={value}")
-
-        try:
-            result_tuple = self.runner.run_benchmark_for_model(
-                model_path=self.model_config["model_path"],
-                batch_sizes=self.batch_sizes,
-                input_lens=self.input_lens,
-                output_lens=self.output_lens,
-                other_args=self.model_config["other_args"],
-                variant=self.model_config["name"],
-                extra_bench_args=["--trust-remote-code"],
-                timeout=5400,
-            )
-            results, success = result_tuple[0], result_tuple[1]
-
-            if results:
-                self.runner.full_report += (
-                    generate_simple_markdown_report(results, default_gpu_config="MI35x")
-                    + "\n"
-                )
-
-            self.assertTrue(
-                success, f"Benchmark failed for {MINIMAX_M3_MODEL_PATH} on MI35x"
-            )
-        finally:
-            for key, value in old_env.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-            self.runner.write_final_report()
+        check_server_batch(
+            self,
+            f"Benchmark failed for {MINIMAX_M3_MODEL_PATH} on MI35x",
+            timeout=5400,
+            default_gpu_config="MI35x",
+            guard_itl=True,
+            log_env=True,
+        )
 
 
 if __name__ == "__main__":

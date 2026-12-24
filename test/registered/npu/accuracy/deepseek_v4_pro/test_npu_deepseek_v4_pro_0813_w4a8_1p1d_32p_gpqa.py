@@ -13,7 +13,6 @@ register_npu_ci(
     est_time=4800,
     suite="",
     nightly=True,
-    disabled="accuracy testcase",
 )
 
 # Common environment variables shared by prefill/decode nodes
@@ -23,14 +22,10 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_COMMON_ENVS = {
     "STREAMS_PER_DEVICE": "32",
     "SGLANG_SET_CPU_AFFINITY": "1",
     # skip gpu branch
-    "SGLANG_OPT_USE_OVERLAP_STORE_CACHE": "False",
-    "FORCE_DRAFT_MODEL_NON_QUANT": "1",
     "SGLANG_DSV4_FP4_EXPERTS": "True",
     "SGLANG_OPT_FUSE_WQA_WKV": "0",
     "SGLANG_OPT_BF16_FP32_GEMM_ALGO": "torch",
     "SGLANG_OPT_USE_FUSED_HASH_TOPK": "False",
-    "SGLANG_OPT_USE_TILELANG_MHC_PRE": "False",
-    "SGLANG_OPT_DEEPGEMM_HC_PRENORM": "False",
     "SGLANG_OPT_USE_TILELANG_MHC_POST": "False",
     "SGLANG_OPT_FP8_WO_A_GEMM": "False",
     # deepep
@@ -39,9 +34,9 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_COMMON_ENVS = {
     "HCCL_HOST_SOCKET_PORT_RANGE": "auto",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
+    # mtp
+    "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
     # dspark
-    "SGLANG_DSPARK_FAST_KERNEL": "0",
-    "SGLANG_DSPARK_FAST_SAMPLING": "0",
     "SGLANG_DISAGGREGATION_BOOTSTRAP_TIMEOUT": "1800",
     "SGLANG_DISAGGREGATION_WAITING_TIMEOUT": "1800",
     "SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER": "1",
@@ -57,10 +52,22 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ENVS = {
 DEEPSEEK_V4_PRO_W4A8_PD_SEP_DECODE_ENVS = {
     **DEEPSEEK_V4_PRO_W4A8_PD_SEP_COMMON_ENVS,
     "DEEPEP_HCCL_BUFFSIZE": "1600",
-    # mtp
-    "SGLANG_ENABLE_SPEC_V2": "1",
-    "SGLANG_ENABLE_OVERLAP_PLAN_STREAM": "1",
 }
+
+# DSPARK speculative decoding arguments shared by the prefill and decode nodes:
+# the PD prefill worker prunes the draft to context-KV injection.
+DEEPSEEK_V4_PRO_W4A8_PD_SEP_SPECULATIVE_ARGS = [
+    "--speculative-algorithm",
+    "DSPARK",
+    "--speculative-draft-model-path",
+    DEEPSEEK_V4_PRO_0813_W4A8_MODEL_PATH,
+    "--speculative-draft-model-quantization",
+    "modelslim",
+    "--speculative-draft-attention-backend",
+    "ascend",
+    "--speculative-num-draft-tokens",
+    6,
+]
 
 # Prefill node launch arguments
 DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
@@ -70,9 +77,8 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     16,
     "--pp-size",
     2,
-    "--dp-size",
+    "--attn-dp-size",
     8,
-    "--enable-dp-attention",
     "--enable-dp-lm-head",
     "--load-balance-method",
     "total_tokens",
@@ -90,18 +96,24 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     "--max-running-requests",
     64,
     "--mem-fraction-static",
-    0.82,
+    # 0.82 collapses the profiled KV pool to ~29k tokens (context 27.6k), so
+    # the 125k-token accuracy requests are rejected; keep the 0.84 pool.
+    0.84,
     "--quantization",
     "modelslim",
     "--max-prefill-tokens",
     70000,
+    # attn-dp divides this by 8 -> 4096 tokens per DP rank. The 8192-token
+    # chunk's MoE fp32 upcast needs ~1.9 GiB and OOMs PP1 (only ~1.7 GiB free
+    # at 0.84); 4096 halves that buffer while keeping the KV pool unchanged.
     "--chunked-prefill-size",
-    65536,
+    32768,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
     "auto",
-    "--disable-cuda-graph",
+    "--disable-decode-cuda-graph",
+    "--disable-prefill-cuda-graph",
     "--enable-prefill-cp",
     "--cp-strategy",
     "interleave",
@@ -116,6 +128,7 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     "write_through",
     "--max-total-tokens",
     140000,
+    *DEEPSEEK_V4_PRO_W4A8_PD_SEP_SPECULATIVE_ARGS,
 ]
 
 # Decode node launch arguments
@@ -124,9 +137,8 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_DECODE_ARGS = [
     2,
     "--tp-size",
     32,
-    "--dp-size",
+    "--attn-dp-size",
     4,
-    "--enable-dp-attention",
     "--enable-dp-lm-head",
     "--load-balance-method",
     "round_robin",
@@ -155,17 +167,8 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_DECODE_ARGS = [
     1,
     2,
     8,
-    "--speculative-algorithm",
-    "DSPARK",
-    "--speculative-draft-model-path",
-    DEEPSEEK_V4_PRO_0813_W4A8_MODEL_PATH,
-    "--speculative-draft-model-quantization",
-    "modelslim",
-    "--speculative-draft-attention-backend",
-    "ascend",
-    "--speculative-num-draft-tokens",
-    6,
     "--enable-metrics",
+    *DEEPSEEK_V4_PRO_W4A8_PD_SEP_SPECULATIVE_ARGS,
 ]
 
 # Model config for DSV4-Pro W4A8 32P PD-Sep deployment.
@@ -175,7 +178,7 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_MODEL_CONFIG = {
     "decode_args": DEEPSEEK_V4_PRO_W4A8_PD_SEP_DECODE_ARGS,
     "prefill_envs": DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ENVS,
     "decode_envs": DEEPSEEK_V4_PRO_W4A8_PD_SEP_DECODE_ENVS,
-    "router_args": ["--policy", "cache_aware"],
+    "router_args": [],
     "router_envs": {},
 }
 
@@ -198,6 +201,12 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
     # (reference: Pro W4A8 GPQA Diamond baseline is 0.85).
     accuracy = 0.85
     datasets = ["gpqa_diamond"]
+    # A single attempt: gsm8k's 3-retry budget would exceed the step timeout.
+    max_retries = 1
+    # Weekday nightly overrides this to gsm8k (baseline is provisional).
+    dataset_baselines = {
+        "gsm8k": 0.92,
+    }
     generation_config = DEEPSEEK_V4_PRO_W4A8_GENERATION_CONFIG_HIGH
     eval_batch_size = 64
 

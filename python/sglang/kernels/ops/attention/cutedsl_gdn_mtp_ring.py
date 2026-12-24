@@ -51,6 +51,8 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from sglang.kernels.arch import current_arch
+
 
 def _mark_batch_dynamic(torch_t: torch.Tensor, *, assumed_align: int = 32):
     # mark_layout_dynamic accepts non-compact packed q/k/v (SGLang fused QKV).
@@ -2193,26 +2195,14 @@ def _run_wide_vec(
 
 
 # ==============================================================================
-# PUBLIC API
-# ==============================================================================
-# Number of SMs on target GPU (detected dynamically)
-NUM_SMS = torch.cuda.get_device_properties(0).multi_processor_count
-
-# GPU architecture detected once at import time — avoids per-call
-# torch.cuda.get_device_capability() in the hot path.
-_GPU_MAJOR, _ = torch.cuda.get_device_capability(0)
-_USE_PACKED_FMA = _GPU_MAJOR >= 10
-
-
-# ==============================================================================
 # MTP PUBLIC API
 # ==============================================================================
 _compiled_kernels_mtp: dict = {}
 _compiled_kernels_wide_vec: dict = {}
 
 
-def _select_tile_v_for_mtp(B: int, HV: int, V: int, T: int = 1) -> int:
-    """Select optimal tile_v for the MTP BF16 kernel based on batch size and T.
+def _select_tile_v_for_mtp(B: int, HV: int, V: int) -> int:
+    """Select tile_v for the MTP BF16 kernel from the grid size.
 
     tile_v must be a multiple of 4 * MTP_ILP4_ROWS (= 16) and divide V=128.
     Valid values: 32, 64, 128.
@@ -2223,14 +2213,12 @@ def _select_tile_v_for_mtp(B: int, HV: int, V: int, T: int = 1) -> int:
         num_v_tiles = V // tv
         grid_size = B * HV * num_v_tiles
         # Want at least 4 waves for good occupancy
-        if grid_size >= 4 * NUM_SMS:
+        if grid_size >= 4 * current_arch().num_sms:
             return tv
     return 32  # Minimum tile_v for maximum parallelism
 
 
-def _get_bf16_mtp_config(
-    batch_size: int, seq_len: int, num_v_heads: int, v_dim: int
-) -> tuple:
+def _get_bf16_mtp_config(batch_size: int, num_v_heads: int, v_dim: int) -> tuple:
     """Select ``(tile_v, ilp_rows)`` for the BF16 MTP kernel.
 
     Smaller tile_v + lower ILP gives more CTAs (better SM utilization at small
@@ -2249,7 +2237,7 @@ def _get_bf16_mtp_config(
     if work_units <= 128:
         # Tiny grid: small tile_v gives more CTAs to fill SMs.
         return min(16, v_dim), 4
-    return _select_tile_v_for_mtp(batch_size, num_v_heads, v_dim, seq_len), 4
+    return _select_tile_v_for_mtp(batch_size, num_v_heads, v_dim), 4
 
 
 # Threshold above which `gated_delta_rule_mtp` dispatches to the wide_vec
@@ -2484,7 +2472,7 @@ def gated_delta_rule_mtp_wide_vec(
         effective_disable_final = disable_state_update
 
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    use_packed_fma = _USE_PACKED_FMA
+    use_packed_fma = current_arch().is_sm_at_least(10)
     # Single-pool callers either pass output_state_indices=None (defaults to
     # initial_state_indices below) or pass the same tensor for both. In both
     # cases the kernel can elide write-side base-pointer arithmetic via the
@@ -3006,10 +2994,10 @@ def gated_delta_rule_mtp(
     # the ILP=4 MTP path
     # (mtp_ilp4_kernel), which natively supports both single- and
     # split-pool, so the config picker is independent of pool mode.
-    tile_v, ilp_rows = _get_bf16_mtp_config(B, T, HV, V)
+    tile_v, ilp_rows = _get_bf16_mtp_config(B, HV, V)
 
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    use_packed_fma = _USE_PACKED_FMA
+    use_packed_fma = current_arch().is_sm_at_least(10)
     # Set same_pool=True when reads and writes alias (single-pool); the
     # kernel then DCEs write-side base-pointer arithmetic.
     same_pool = (

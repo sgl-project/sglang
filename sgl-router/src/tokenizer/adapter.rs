@@ -74,7 +74,7 @@ fn engine_keeps_normalizer(class: &str, normalizer: &serde_json::Value) -> bool 
 }
 
 /// Special tokens SGLang's `tokenizer(text)` puts around a prompt and [`encode`] leaves out.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq)]
 pub struct PromptAffixes {
     pub prefix: Vec<u32>,
     pub suffix: Vec<u32>,
@@ -115,7 +115,7 @@ pub fn prompt_affixes(source: &str, files: &ModelFiles) -> Result<PromptAffixes>
     );
     let plain = create_tokenizer_from_file(&path)?;
     let ids = |t: &dyn traits::Tokenizer, text: &str| -> Result<Vec<u32>> {
-        Ok(t.encode(text)?.token_ids().to_vec())
+        Ok(t.encode(text)?.into_token_ids())
     };
     let special = |key: &str| -> Result<Option<u32>> {
         let Some(token) = config[key].as_str().or(config[key]["content"].as_str()) else {
@@ -424,9 +424,17 @@ fn download_tokenizer(repo_id: &str) -> Result<std::path::PathBuf> {
     Ok(path)
 }
 
+/// FIPS builds never contact HuggingFace Hub: hf-hub's HTTP client (ureq)
+/// hardcodes ring for TLS, which is not a FIPS-validated module.
+const FIPS_NO_HUB: &str = "FIPS builds do not download from HuggingFace Hub (its TLS client \
+                           is not FIPS-validated); pass --tokenizer-path with a local tokenizer file";
+
 /// Download `file` from a HuggingFace repo id and return the cached local path.
 fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
     use hf_hub::api::sync::ApiBuilder;
+    if cfg!(feature = "fips") {
+        anyhow::bail!("{FIPS_NO_HUB}");
+    }
     let api = ApiBuilder::from_env()
         .build()
         .context("initialize HuggingFace Hub client")?;
@@ -440,6 +448,9 @@ fn download_repo_file(repo_id: &str, file: &str) -> Result<std::path::PathBuf> {
 /// download individually, which is cache-first.
 fn list_repo_files(repo_id: &str) -> Option<std::collections::HashSet<String>> {
     use hf_hub::api::sync::ApiBuilder;
+    if cfg!(feature = "fips") {
+        return None;
+    }
     let listing = ApiBuilder::from_env()
         .build()
         .context("initialize HuggingFace Hub client")
@@ -556,7 +567,7 @@ impl ModelFiles {
 
 pub fn encode(t: &Tokenizer, text: &str) -> Result<Vec<u32>> {
     let enc = t.encode(text).context("encode")?;
-    Ok(enc.token_ids().to_vec())
+    Ok(enc.into_token_ids())
 }
 
 /// Decode token ids to a complete UTF-8 string.
@@ -676,7 +687,9 @@ mod prompt_affix_tests {
 
     #[test]
     fn matches_the_engines_special_tokens() {
-        let template = json!({"type": "TemplateProcessing", "pair": [], "single": [
+        let template = json!({"type": "TemplateProcessing",
+            "pair": [{"Sequence": {"id": "A", "type_id": 0}}, {"Sequence": {"id": "B", "type_id": 1}}],
+            "single": [
             {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}},
             {"Sequence": {"id": "A", "type_id": 0}}],
             "special_tokens": {"<|endoftext|>": {"id": "<|endoftext|>", "ids": [256], "tokens": ["<|endoftext|>"]}}});

@@ -73,8 +73,10 @@ impl ChatFormatter {
         let jinja = matches!(
             self,
             ChatFormatter::HuggingFace { .. }
-                | ChatFormatter::Glm53(_)
+                | ChatFormatter::Glm53 { .. }
+                | ChatFormatter::MiniMaxM3 { .. }
                 | ChatFormatter::Qwen38 { .. }
+                | ChatFormatter::Step3p5 { .. }
         );
         let request = TemplateArgsRequest {
             request,
@@ -105,16 +107,21 @@ fn jinja_tools(body: &Value) -> Option<Value> {
 }
 
 /// `Tool.model_dump()`, after `_validate_request` normalizes the schema types.
+/// `Tool._serialize` drops an unset `defer_loading`, null included.
 fn tool_model_dump(tool: &Value) -> Option<Value> {
     let defer = match &tool["defer_loading"] {
-        Value::Null => Value::Null,
-        defer => pydantic_bool(defer).ok()?.into(),
+        Value::Null => None,
+        defer => Some(pydantic_bool(defer).ok()?),
     };
     let kind = tool
         .get("type")
         .cloned()
         .unwrap_or_else(|| "function".into());
-    Some(json!({"type": kind, "function": function_dump(tool).ok()?, "defer_loading": defer}))
+    let mut dump = json!({"type": kind, "function": function_dump(tool).ok()?});
+    if let Some(defer) = defer {
+        dump["defer_loading"] = defer.into();
+    }
+    Some(dump)
 }
 
 /// [`split_continuation`] over the request's messages when the last is an
@@ -193,6 +200,13 @@ mod tests {
         let expected = ("<user>Hi<user>Hel<assistant>".into(), String::new());
         assert_eq!(render(&formatter, body, &none), expected);
 
+        // The DeepSeek API spelling of the same continuation.
+        let mut messages = trailing("Hel".into());
+        messages[1]["prefix"] = json!(true);
+        let body = json!({"messages": messages});
+        let expected = ("<user>Hi<assistant>".into(), "Hel".into());
+        assert_eq!(render(&formatter, body, &none), expected);
+
         // A null content is "" first, so the turn is still asked as a user's.
         let mut messages = trailing(Value::Null);
         messages[1]["tool_calls"] =
@@ -215,10 +229,16 @@ mod tests {
     #[test]
     fn jinja_template_sees_dumped_tools() {
         let formatter = jinja("{{ tools | tojson }}");
-        let tool = json!({"type": "function", "function": {"name": "f", "parameters": {}}});
-        let body = json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [tool]});
-        let dumped = r#"[{"type": "function", "function": {"name": "f", "parameters": {}, "description": null}, "defer_loading": null}]"#;
-        assert_eq!(render(&formatter, body, &HashMap::new()).0, dumped);
+        // An unset tool-level `defer_loading`, sent as null or not at all, is left out.
+        let dumped = r#"[{"type": "function", "function": {"name": "f", "parameters": {}, "description": null}}]"#;
+        for tool in [
+            json!({"type": "function", "function": {"name": "f", "parameters": {}}}),
+            json!({"type": "function", "defer_loading": null,
+                "function": {"name": "f", "parameters": {}}}),
+        ] {
+            let body = json!({"messages": [{"role": "user", "content": "Hi"}], "tools": [tool]});
+            assert_eq!(render(&formatter, body, &HashMap::new()).0, dumped);
+        }
         // A set `strict` stays where the client put it; a tool-level flag propagates.
         let tool = json!({"type": "function", "defer_loading": true,
             "function": {"strict": true, "name": "f", "description": "d"}});
@@ -242,6 +262,58 @@ mod tests {
         let (prompt, continuation) = render(&formatter, body, &none);
         assert_eq!(continuation, "Hel");
         assert!(!prompt.contains("Hel"), "{prompt}");
+
+        // The DeepSeek `prefix: true` spelling, through the processor's own
+        // `render_request` path (K3's internal flag read).
+        let body = json!({"model": "m", "messages": trailing("Hel".into()),
+            "continue_final_message": true});
+        let flagged = formatter.render_request(body, &none).unwrap();
+        let mut messages = trailing("Hel".into());
+        messages[1]["prefix"] = json!(true);
+        let body = json!({"model": "m", "messages": messages});
+        let spelled = formatter.render_request(body, &none).unwrap();
+        assert_eq!(spelled.1, flagged.1);
+        assert_eq!(spelled.0.into_text(), flagged.0.into_text());
+    }
+
+    /// The `prefix: true` spelling through every renderer that takes
+    /// `messages` out of the request before reading the flag.
+    #[test]
+    fn prefix_spelling_reaches_every_renderer() {
+        let body = "{%- for m in messages %}<{{ m.role }}>{{ m.content }}{% endfor -%}\
+             {%- if add_generation_prompt %}<assistant>{% endif -%}";
+        let none = HashMap::new();
+        for markers in [
+            // GLM-5.3
+            "[gMASK]<sop> Reasoning Effort: <tool_call><arg_key><arg_value>",
+            // MiniMax-M3
+            "<mm:think>",
+            // Qwen3.8
+            "<|im_start|><function=<parameter= preserve_thinking Reasoning effort is set to",
+            // StepFun
+            "<|im_start|>tool_response <im_patch><function=<parameter=",
+            // Beam
+            "<|channel|><rfl:parameter",
+        ] {
+            let template = format!("{{#- {markers} -#}}{body}");
+            let formatter =
+                ChatFormatter::from_tokenizer_config(&json!({ "chat_template": template }))
+                    .unwrap();
+            assert!(
+                !matches!(formatter, ChatFormatter::HuggingFace { .. }),
+                "{markers}"
+            );
+            let body = json!({"model": "m", "messages": trailing("Hel".into()),
+                "continue_final_message": true});
+            let flagged = formatter.render_request(body, &none).unwrap();
+            let mut messages = trailing("Hel".into());
+            messages[1]["prefix"] = json!(true);
+            let body = json!({"model": "m", "messages": messages});
+            let spelled = formatter.render_request(body, &none).unwrap();
+            assert_eq!(flagged.1, "Hel", "{markers}");
+            assert_eq!(spelled.1, flagged.1, "{markers}");
+            assert_eq!(spelled.0.into_text(), flagged.0.into_text(), "{markers}");
+        }
     }
 
     /// The request's effort and the thinking toggle it implies sit beneath its

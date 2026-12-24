@@ -22,17 +22,21 @@ import requests
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip, kill_process_tree
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
+from sglang.test.eventually import eventually
 from sglang.test.test_utils import (
+    ADMIN_HEADERS_FOR_TEST,
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
+    admin_post,
     is_rust_server_built,
     popen_launch_server,
 )
 
-register_cuda_ci(est_time=115, stage="base-b", runner_config="1-gpu-small")
-register_amd_ci(est_time=120, suite="stage-b-test-1-gpu-small-amd")
+register_cuda_ci(est_time=113, stage="extra-a", runner_config="1-gpu-small")
+register_amd_ci(est_time=120, suite="extra-a-test-1-gpu-small-amd")
 
 OUTPUT_DIR = "./profiler_dir"
 
@@ -61,7 +65,12 @@ class TestStartProfile(CustomTestCase):
         # scheduler in at::cuda::CUDAGraph::replay until the watchdog kills the
         # server. These tests cover the /start_profile request surface rather
         # than graph replay, so run them eagerly on HIP.
-        other_args = ["--disable-cuda-graph"] if is_hip() else []
+        other_args = (
+            ["--disable-decode-cuda-graph", "--disable-prefill-cuda-graph"]
+            if is_hip()
+            else []
+        )
+        other_args += ADMIN_LAUNCH_ARGS_FOR_TEST
         cls.process = popen_launch_server(
             cls.model,
             cls.base_url,
@@ -95,7 +104,7 @@ class TestStartProfile(CustomTestCase):
         self._check_empty_profile_dir()
 
         # Post /stop_profile and check the profile directory is non-empty
-        response = requests.post(
+        response = admin_post(
             f"{DEFAULT_URL_FOR_TEST}/stop_profile",
         )
         self._check_non_empty_profile_dir()
@@ -113,17 +122,19 @@ class TestStartProfile(CustomTestCase):
         a profile runs, are refused with the scheduler's error surfaced as a
         bare 500; the running profile is unaffected and stops normally. Runs
         after test_start_profile_3, whose num_steps profile stopped itself."""
-        self._assert_refused(requests.post(f"{DEFAULT_URL_FOR_TEST}/stop_profile"))
+        self._assert_refused(admin_post(f"{DEFAULT_URL_FOR_TEST}/stop_profile"))
 
         self._start_profile()
         self._assert_refused(
-            requests.post(
+            admin_post(
                 f"{DEFAULT_URL_FOR_TEST}/start_profile",
                 json={"start_step": "1", "num_steps": 1},
             )
         )
         self._post_request()
-        response = requests.get(f"{DEFAULT_URL_FOR_TEST}/stop_profile")
+        response = requests.get(
+            f"{DEFAULT_URL_FOR_TEST}/stop_profile", headers=ADMIN_HEADERS_FOR_TEST
+        )
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.text, "Stop profiling. This will take some time.\n")
         self._check_non_empty_profile_dir()
@@ -134,7 +145,7 @@ class TestStartProfile(CustomTestCase):
 
     def _start_profile(self, **kwargs):
         """Start profiling with optional parameters."""
-        response = requests.post(
+        response = admin_post(
             f"{DEFAULT_URL_FOR_TEST}/start_profile",
             json=kwargs if kwargs else None,
         )
@@ -240,11 +251,8 @@ class TestStartProfileWithNsys(CustomTestCase):
         except (subprocess.TimeoutExpired, FileNotFoundError):
             pass
 
-        # Give nsys a moment to finalize the report
-        time.sleep(3)
-
-        # Verify the .nsys-rep file was created
-        self._verify_nsys_profile_created()
+        # nsys finalizes the .nsys-rep file after the server exits.
+        eventually(timeout=60, interval=0.5)(self._verify_nsys_profile_created)()
 
     def _kill_existing_server(self):
         """Kill any existing server process on our port and orphaned nsys agents"""
@@ -291,6 +299,7 @@ class TestStartProfileWithNsys(CustomTestCase):
             host,
             "--port",
             port,
+            *ADMIN_LAUNCH_ARGS_FOR_TEST,
         ]
 
         # Create output directory if it doesn't exist
@@ -370,7 +379,7 @@ class TestStartProfileWithNsys(CustomTestCase):
 
     def _start_profile(self, **kwargs):
         """Start profiling with optional parameters."""
-        response = requests.post(
+        response = admin_post(
             f"{self.base_url}/start_profile",
             json=kwargs if kwargs else None,
         )

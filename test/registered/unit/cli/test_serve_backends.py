@@ -1,20 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
+import io
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+from sglang.cli import catalog, guide
+from sglang.cli.guide import command_argv
 from sglang.cli.serve import serve
 from sglang.cli.serve_backends import (
     SERVE_BACKEND_API_VERSION,
-    RegisteredServeBackend,
     ServeBackend,
     ServeBackendDetection,
     ServeBackendRegistry,
     ServeRequest,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 def _make_entry_point(name, factory, distribution=None):
@@ -165,84 +171,223 @@ class TestServeBackendRegistry(unittest.TestCase):
             registry.get("future")
 
 
-class TestServeBackendDispatch(unittest.TestCase):
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_explicit_backend_receives_normalized_model_path(
-        self, mock_registry_factory, mock_load_plugins, mock_kill
-    ):
-        backend = _backend()
-        registry = MagicMock()
-        registry.get.return_value = RegisteredServeBackend("omni", backend)
-        mock_registry_factory.return_value = registry
+DIFFUSION_MODELS = {"black-forest-labs/FLUX.1-dev", "Qwen-Image"}
 
-        serve(
-            None,
-            ["Example/Model", "--model-type", "omni", "--pipeline-parallel", "2"],
-        )
 
-        request = backend.run.call_args.args[0]
+DEEPSEEK_V4_H200 = r"""
+sglang serve \
+  --trust-remote-code \
+  --model-path deepseek-ai/DeepSeek-V4-Pro-0813 \
+  --tp 8 \
+  --moe-runner-backend flashinfer_mxfp4 \
+  --speculative-algorithm DSPARK \
+  --mem-fraction-static 0.90 \
+  --host 0.0.0.0 \
+  --port 30000
+"""
+
+QWEN38_GB300_MULTI_NODE = r"""
+SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK=2048 \
+EP_DISABLE_GIN=1 \
+sglang serve \
+  --trust-remote-code \
+  --model-path Qwen/Qwen3.8-2.4T-A95B-FP8 \
+  --tp-size 16 \
+  --attn-dp-size 4 \
+  --nnodes 4 \
+  --node-rank <node-rank> \
+  --dist-init-addr <node0-ip>:20000 \
+  --ep-size 16 \
+  --kv-cache-dtype fp8_e4m3 \
+  --speculative-algorithm NEXTN \
+  --speculative-num-steps 3 \
+  --cuda-graph-bs-decode 1 2 4 8 16 32 \
+  --reasoning-parser qwen3 \
+  --host 0.0.0.0 \
+  --port 30000
+"""
+
+KIMI_K3_B200 = r"""
+sglang serve \
+  --trust-remote-code \
+  --model-path moonshotai/Kimi-K3 \
+  --tp-size 16 \
+  --mem-fraction-static 0.85 \
+  --model-loader-extra-config '{"enable_multithread_load": true}' \
+  --host 0.0.0.0 \
+  --port 30000
+"""
+
+DIRECT_LAUNCH_CASES = {
+    "docs quickstart, positional model": (
+        ["Qwen/Qwen3-0.6B", "--host", "127.0.0.1", "--port", "30000"],
+        "llm",
+        ["--model-path", "Qwen/Qwen3-0.6B", "--host", "127.0.0.1", "--port", "30000"],
+    ),
+    "CI popen_launch_server": (
+        ["--model-path", "meta-llama/Llama-3.1-8B-Instruct"]
+        + ["--host", "127.0.0.1", "--port", "21000"],
+        "llm",
+        None,
+    ),
+    "--model-path=value": (
+        ["--model-path=Qwen/Qwen3-8B", "--tp-size", "2"],
+        "llm",
+        None,
+    ),
+    "--model alias": (["--model", "Qwen/Qwen3-8B", "--tp", "2"], "llm", None),
+    "explicit llm backend": (
+        ["Qwen/Qwen3-8B", "--model-type", "llm", "--tp-size", "2"],
+        "llm",
+        ["--model-path", "Qwen/Qwen3-8B", "--tp-size", "2"],
+    ),
+    "explicit backend, = form": (
+        ["--model-type=llm", "--model-path", "Qwen/Qwen3-8B"],
+        "llm",
+        ["--model-path", "Qwen/Qwen3-8B"],
+    ),
+    "diffusion model detected": (
+        ["black-forest-labs/FLUX.1-dev", "--port", "30000"],
+        "diffusion",
+        ["--model-path", "black-forest-labs/FLUX.1-dev", "--port", "30000"],
+    ),
+    "bare model without a Cookbook command": (
+        ["Qwen/Qwen3-8B"],
+        "llm",
+        ["--model-path", "Qwen/Qwen3-8B"],
+    ),
+    "bare diffusion model": (
+        ["black-forest-labs/FLUX.1-dev"],
+        "diffusion",
+        ["--model-path", "black-forest-labs/FLUX.1-dev"],
+    ),
+    "explicit diffusion backend": (
+        ["black-forest-labs/flux-3-action-droid", "--model-type", "diffusion"],
+        "diffusion",
+        ["--model-path", "black-forest-labs/flux-3-action-droid"],
+    ),
+    "cookbook DeepSeek-V4 on H200": (command_argv(DEEPSEEK_V4_H200), "llm", None),
+    "cookbook Qwen3.8 on GB300, multi-node": (
+        command_argv(QWEN38_GB300_MULTI_NODE),
+        "llm",
+        None,
+    ),
+    "cookbook Kimi-K3 on B200, JSON flag": (command_argv(KIMI_K3_B200), "llm", None),
+}
+
+QWEN = "Qwen/Qwen3.8-Flash-Next"
+H200 = "NVIDIA H200"
+
+GUIDE_CASES = {
+    "bare model": ([QWEN], (QWEN, False)),
+    "--dry-run after the model": ([QWEN, "--dry-run"], (QWEN, True)),
+    "--dry-run before the model": (["--dry-run", QWEN], (QWEN, True)),
+    "short name": (["qwen3.8-flash-next:fp8"], ("Qwen/Qwen3.8-Flash-Next-FP8", False)),
+    "short name with --dry-run": (
+        ["qwen3.8-flash-next:fp8", "--dry-run"],
+        ("Qwen/Qwen3.8-Flash-Next-FP8", True),
+    ),
+}
+
+
+class TestServeDirectLaunch(CustomTestCase):
+    def _run(self, argv, gpus=(H200, 4)):
+        ran = []
+
+        def capture(name):
+            return lambda request: ran.append((name, request.argv))
+
+        def run_guide(model, recipes, dry_run):
+            ran.append(("guide", (model, dry_run)))
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.object(guide, "_detect_gpus", return_value=gpus))
+            stack.enter_context(patch("sglang.cli.serve.run_guide", run_guide))
+            stack.enter_context(patch("sglang.cli.serve._run_llm", capture("llm")))
+            stack.enter_context(
+                patch("sglang.cli.serve._run_diffusion", capture("diffusion"))
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.cli.serve.get_is_diffusion_model",
+                    lambda path: path in DIFFUSION_MODELS,
+                )
+            )
+            stack.enter_context(
+                patch("sglang.cli.serve_backends.entry_points", return_value=[])
+            )
+            stack.enter_context(patch("sglang.srt.plugins.load_plugins"))
+            stack.enter_context(patch("sglang.cli.serve.kill_process_tree"))
+            serve(None, list(argv))
+        return ran
+
+    def _serve(self, argv):
+        ran = self._run(argv)
+        self.assertEqual(len(ran), 1)
+        return ran[0]
+
+    def _assert_cases(self, cases):
+        for name, (argv, backend, received) in cases.items():
+            with self.subTest(name):
+                expected = tuple(argv if received is None else received)
+                self.assertEqual(self._serve(argv), (backend, expected))
+
+    def test_bare_model_opens_guide(self):
+        for name, (argv, expected) in GUIDE_CASES.items():
+            with self.subTest(name):
+                self.assertEqual(self._serve(argv), ("guide", expected))
+
+    def test_diffusion_short_name_reaches_diffusion_backend(self):
         self.assertEqual(
-            request.argv,
-            ("--model-path", "Example/Model", "--pipeline-parallel", "2"),
+            self._serve(["Qwen-Image"]),
+            ("diffusion", ("--model-path", "Qwen-Image")),
         )
-        self.assertEqual(request.model_path, "Example/Model")
-        self.assertTrue(request.model_path_is_positional)
-        mock_load_plugins.assert_called_once_with()
-        mock_kill.assert_called_once()
 
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_explicit_backend_can_support_config_only_requests(
-        self, mock_registry_factory, _mock_load_plugins, _mock_kill
-    ):
-        backend = _backend(requires_model_path=False)
-        registry = MagicMock()
-        registry.get.return_value = RegisteredServeBackend("pipeline", backend)
-        mock_registry_factory.return_value = registry
+    def test_local_defaults_directory_launches_without_reading_metadata(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            Path("_defaults").mkdir()
+            self.assertEqual(
+                self._serve(["_defaults"]),
+                ("llm", ("--model-path", "_defaults")),
+            )
 
-        serve(None, ["--model-type=pipeline", "--config", "pipeline.yaml"])
+    def test_missing_short_name_loads_catalog_once(self):
+        stderr = io.StringIO()
+        with (
+            patch.object(
+                catalog, "load_models", wraps=catalog.load_models
+            ) as load_models,
+            contextlib.redirect_stderr(stderr),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            self._run(["qwen5"])
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(load_models.call_count, 1)
 
-        request = backend.run.call_args.args[0]
-        self.assertIsNone(request.model_path)
-        self.assertEqual(request.argv, ("--config", "pipeline.yaml"))
+    def test_dry_run_with_explicit_args_prints_without_launching(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            ran = self._run(["--model-path", "Qwen/Qwen3-8B", "--tp", "2", "--dry-run"])
+        self.assertEqual(ran, [])
+        self.assertEqual(
+            stdout.getvalue(), "sglang serve --model-path Qwen/Qwen3-8B --tp 2\n"
+        )
 
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_auto_detection_uses_registry(
-        self, mock_registry_factory, _mock_load_plugins, _mock_kill
-    ):
-        backend = _backend()
-        registry = MagicMock()
-        registry.auto_detect.return_value = RegisteredServeBackend("omni", backend)
-        mock_registry_factory.return_value = registry
+    def test_model_without_a_command_for_this_machine_launches_directly(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            ran = self._run([QWEN], gpus=(H200, 8))
+        self.assertEqual(ran, [("llm", ("--model-path", QWEN))])
+        self.assertIn("on 8x NVIDIA H200 (it has", stderr.getvalue())
+        self.assertIn("launching it with the default flags", stderr.getvalue())
 
-        serve(None, ["Example/Model"])
-
-        registry.auto_detect.assert_called_once()
-        backend.run.assert_called_once()
-
-    @patch("sglang.cli.serve.kill_process_tree")
-    @patch("sglang.srt.plugins.load_plugins")
-    @patch("sglang.cli.serve._create_backend_registry")
-    def test_targeted_help_is_forwarded_without_startup_or_model_path(
-        self, mock_registry_factory, mock_load_plugins, mock_kill
-    ):
-        backend = _backend()
-        registry = MagicMock()
-        registry.get.return_value = RegisteredServeBackend("omni", backend)
-        mock_registry_factory.return_value = registry
-
-        serve(None, ["--model-type", "omni", "--help"])
-
-        request = backend.run.call_args.args[0]
-        self.assertEqual(request.argv, ("--help",))
-        self.assertIsNone(request.model_path)
-        mock_load_plugins.assert_not_called()
-        mock_kill.assert_not_called()
+    def test_missing_model_is_rejected(self):
+        for argv in ([], ["--dry-run"]):
+            with (
+                self.subTest(argv),
+                self.assertRaisesRegex(Exception, "--model-path is required"),
+            ):
+                self._run(argv)
 
 
 if __name__ == "__main__":
