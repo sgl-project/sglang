@@ -28,6 +28,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
+from sglang.srt.layers.quantization.vision import resolve_vision_quant_config
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import (
@@ -683,12 +684,14 @@ class KimiK25ForConditionalGeneration(nn.Module):
             self.mm_projector = None
         else:
             # Create vision tower
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                preserved_types=(ModelSlimConfig,),
+            )
             self.vision_tower = MoonViT3dPretrainedModel(
                 config.vision_config,
                 use_data_parallel=self.use_data_parallel,
-                quant_config=(
-                    quant_config if isinstance(quant_config, ModelSlimConfig) else None
-                ),
+                quant_config=vision_quant_config,
                 prefix="vision_tower",
             )
             # Create mm projector

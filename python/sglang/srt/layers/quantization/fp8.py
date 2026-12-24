@@ -291,6 +291,7 @@ class Fp8Config(QuantizationConfig):
         is_fp4_experts: bool = False,
         kv_cache_quant_algo: Optional[str] = None,
         scale_fmt: Optional[str] = None,
+        require_online_alignment_16: bool = False,
     ) -> None:
         super().__init__()
         # DSV4 mxfp4-packed (True) vs converted FP8 (False); injected by
@@ -299,6 +300,7 @@ class Fp8Config(QuantizationConfig):
         self.dequant_fp4_to_fp8 = False
         self.is_dsv4_fp4_experts = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
+        self.require_online_alignment_16 = require_online_alignment_16
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
         if activation_scheme not in ACTIVATION_SCHEMES:
@@ -416,7 +418,12 @@ class Fp8Config(QuantizationConfig):
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
-        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.distributed.utils import get_group_rank_size
+        from sglang.srt.layers.linear import (
+            ColumnParallelLinear,
+            LinearBase,
+            RowParallelLinear,
+        )
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.radix_attention import RadixAttention
 
@@ -425,6 +432,26 @@ class Fp8Config(QuantizationConfig):
                 prefix, self.ignored_layers, fused_mapping=self.packed_modules_mapping
             ):
                 return UnquantizedLinearMethod()
+            if (
+                self.require_online_alignment_16
+                and not self.is_checkpoint_fp8_serialized
+                and not self.use_mxfp8
+                and self.weight_block_size is None
+            ):
+                # online FP8 CUTLASS requires 16-aligned local (K, N); unaligned
+                # shards fall onto slow triton_scaled_mm or fail K % 4 quant
+                _, tp_size = get_group_rank_size(layer.tp_group)
+                if isinstance(layer, RowParallelLinear):
+                    local_k = layer.input_size // tp_size
+                    local_n = layer.output_size
+                elif isinstance(layer, ColumnParallelLinear):
+                    local_k = layer.input_size
+                    local_n = layer.output_size // tp_size
+                else:
+                    local_k = layer.input_size
+                    local_n = layer.output_size
+                if local_k % 16 != 0 or local_n % 16 != 0:
+                    return UnquantizedLinearMethod()
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                     NPUMXFP8LinearMethod,
