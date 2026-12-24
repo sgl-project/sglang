@@ -79,6 +79,7 @@ def forward_dcp_sparse_attention(
         if q_rope.shape[-1] == 0:
             q_rope = torch.zeros_like(q_nope[..., :64])
             k_rope = torch.zeros_like(k_nope[..., :64])
+
         # TND gives each query its own fixed-width segment of dequantized KV.
         local_lens = actual_seq_lengths_query * topk_indices.shape[-1]
         block_tables = None
@@ -145,6 +146,7 @@ def _prepare_dcp_int8_kv(
     indices = sparse_indices.reshape(count, -1).long()
     valid = (indices >= 0) & (indices < actual_seq_lengths_kv[:, None])
     safe_indices = torch.where(valid, indices, 0)
+
     page_size = packed_kv.shape[1]
     pages = block_table.long().gather(1, safe_indices // page_size)
     rows = torch.where(valid, pages * page_size + safe_indices % page_size, 0)
@@ -152,6 +154,7 @@ def _prepare_dcp_int8_kv(
     key, rope = dequantize_dsa_int8_kv(
         selected, q_nope.shape[-1], q_rope.shape[-1], dtype=q_nope.dtype
     )
+
     width = indices.shape[1]
     positions = torch.arange(width, device=indices.device, dtype=torch.int32)
     # Filtering by local KV length can leave holes. SFA stops at the first -1.

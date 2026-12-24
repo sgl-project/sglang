@@ -1900,7 +1900,7 @@ class AscendAttnBackend(AttentionBackend):
             raise NotImplementedError(
                 f"KV cache dtype {self.kv_cache_dtype} with decode context "
                 "parallelism is not supported: the gathered extend path is "
-                "bf16/fp16 only, including INT8 dequantized to BF16."
+                "bf16/fp16/int8 only."
             )
         key_nope, key_rope = dcp_metadata.extend_kv
         if self.qk_rope_head_dim == 0:
@@ -2744,7 +2744,7 @@ class AscendAttnBackend(AttentionBackend):
                         f"KV cache dtype {self.kv_cache_dtype} with decode "
                         "context parallelism is not supported: the DCP sparse "
                         "attention path has no FP8 handling and is validated "
-                        "only with bf16/fp16 KV or INT8 dequantized to BF16."
+                        "only with bf16/fp16/int8 KV."
                     )
                 return forward_dcp_sparse_attention(
                     q_nope=q_nope,
