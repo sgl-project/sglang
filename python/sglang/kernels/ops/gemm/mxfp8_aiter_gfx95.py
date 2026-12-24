@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""gfx950 aiter dense route for 32x32-block ue8m0 fp8 checkpoints: aiter's MXFP8 A8W8 GEMM on the
-plain [N, K] fp8 weight and its compact [N/32, K/32] ue8m0 block scales, with the activation as fp8 +
-ue8m0 [M, K/32]; aiter picks the kernel config from its tuned MXFP8 tables."""
+"""gfx950 aiter dense route for ue8m0 fp8 weights: aiter's MXFP8 A8W8 GEMM on the [N, K] fp8 weight
+and its compact [N/32, K/32] ue8m0 block scales (32x32-block checkpoints) or its per-row [N, K/32]
+ue8m0 scales (native MXFP8), with the activation as fp8 + ue8m0 [M, K/32]; aiter picks the kernel
+config from its tuned MXFP8 tables."""
 
 from __future__ import annotations
 
-import importlib.util
 from functools import cache
 from typing import Optional
 
@@ -17,18 +17,31 @@ from sglang.srt.environ import envs
 
 
 @cache
-def _aiter_has_preshuffled_mxfp8() -> bool:
-    # gemm_a8w8_blockscale forwards preshuffled group32 operands to FlyDSL since ROCm/aiter#5896
-    return importlib.util.find_spec("aiter.ops.flydsl.batched_gemm_a8w8") is not None
+def _aiter_has_preshuffled_mxfp8(w_scale_block: str) -> bool:
+    """Whether aiter's FlyDSL GEMM reads a preshuffled weight with this w_scale block:
+    32x32 since ROCm/aiter#5896, 1x32 since ROCm/aiter#6060."""
+    import aiter
+
+    if hasattr(aiter, "gemm_a8w8_blockscale_group32_supported"):  # ROCm/aiter#8086
+        return aiter.gemm_a8w8_blockscale_group32_supported(
+            w_scale_block, bpreshuffle=True
+        )
+    try:
+        from aiter.ops.flydsl.batched_gemm_a8w8 import bmm_a8w8_mxfp8_supported
+    except ImportError:
+        return False
+    return bmm_a8w8_mxfp8_supported(w_scale_block)
 
 
-def aiter_preshuffle_supported(n: int, k: int) -> bool:
-    """Whether an [N, K] weight of the aiter route is kept (16, 16)-preshuffled."""
+def aiter_preshuffle_supported(n: int, k: int, w_scale_block: str) -> bool:
+    """Whether this aiter route keeps an [N, K] weight (16, 16)-preshuffled."""
+    flag = envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE
+    enabled = flag.get() if flag.is_set() else w_scale_block == "1x32"
     return (
-        envs.SGLANG_ROCM_MXFP8_AITER_PRESHUFFLE.get()
+        enabled
         and n % 16 == 0
         and k % 32 == 0
-        and _aiter_has_preshuffled_mxfp8()
+        and _aiter_has_preshuffled_mxfp8(w_scale_block)
     )
 
 
