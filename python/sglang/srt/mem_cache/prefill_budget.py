@@ -34,7 +34,6 @@ from typing import (
 import msgspec
 
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.ring_swa import ring_regions_of
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
     from_cp_sharded,
@@ -553,10 +552,6 @@ class SWAPrefillBudget(PrefillBudget):
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
-        # Unlimited-OCR v1's prompt+window regions live outside the paged
-        # allocator, so they need their own admission accounting.
-        self.uocr_ring_regions = ring_regions_of(self.allocator)
-        self._uocr_ring_pending_pages: list[int] = []
 
     def _can_write_tokens(self, need: int) -> bool:
         return super()._can_write_tokens(need) and self.remaining_window_tokens >= need
@@ -588,32 +583,11 @@ class SWAPrefillBudget(PrefillBudget):
 
     @property
     def remaining_window_tokens(self):
-        evictable = (
-            0
-            if self.req_ring or self.uocr_ring_regions is not None
-            else self._window_evictable()
-        )
+        evictable = 0 if self.req_ring else self._window_evictable()
         global_swa_available_size = self.allocator.swa_available_size()
         if is_cp_sharded_padded():
             global_swa_available_size = from_cp_sharded(global_swa_available_size)
         return global_swa_available_size + evictable - self.swa_offset
-
-    @property
-    def remaining_total(self):
-        if self.uocr_ring_regions is not None:
-            return self.remaining_window_tokens
-        return super().remaining_total
-
-    @property
-    def remaining_current(self):
-        if self.uocr_ring_regions is not None:
-            return self.remaining_window_tokens
-        return super().remaining_current
-
-    def _uocr_ring_fits(self, prompt_len: int) -> bool:
-        regions = self.uocr_ring_regions
-        need_pages = regions.pages_for(prompt_len)
-        return regions.can_fit_pages(need_pages, self._uocr_ring_pending_pages)
 
     def swa_tokens(
         self,
@@ -683,12 +657,6 @@ class SWAPrefillBudget(PrefillBudget):
         credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> tuple[bool, int | None]:
         self.block_unschedulable = False
-        if self.uocr_ring_regions is not None:
-            if not self.state_slots_fit(state_slots):
-                return False, None
-            if not self._uocr_ring_fits(input_tokens):
-                return False, None
-            return True, chunk_limit
         if not self._future_fits(total_tokens, state_slots, decode_projection):
             return False, None
         prefix_tokens = input_tokens - extend_input_len
@@ -751,9 +719,6 @@ class SWAPrefillBudget(PrefillBudget):
         return super().has_capacity() and self.remaining_window_tokens > 0
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
-        if self.uocr_ring_regions is not None:
-            # The region is sized at admission; prefill chunks write into it.
-            return chunk_limit if chunk_limit > 0 else None
         available_tokens = int(self.remaining_total)
         if is_cp_sharded_padded():
             available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
@@ -787,13 +752,6 @@ class SWAPrefillBudget(PrefillBudget):
         cached_tokens: int = 0,
         credited_window_tokens: Optional[Mapping[str, int]] = None,
     ) -> bool:
-        if self.uocr_ring_regions is not None:
-            if not self.state_slots_fit(state_slots):
-                return False
-            if cached_tokens > 0:
-                # A continuation already owns its region.
-                return True
-            return self._uocr_ring_fits(extend_input_len)
         # The window estimate reads the limit only through min(extend, limit),
         # and the extend is already cut to the admitted limit: keep ``chunk_limit``.
         return (
@@ -844,17 +802,6 @@ class SWAPrefillBudget(PrefillBudget):
             deferred_max_new_tokens=deferred_max_new_tokens,
             commit_unfinished=commit_unfinished and not self.all_swa,
         )
-        if self.uocr_ring_regions is not None:
-            if not is_chunked_continuation:
-                prompt_len = (
-                    raw_extend_input_len
-                    if raw_extend_input_len is not None
-                    else extend_input_len
-                ) + unfinished_input_len
-                need_pages = self.uocr_ring_regions.pages_for(prompt_len)
-                self._uocr_ring_pending_pages.append(need_pages)
-                self.swa_offset += need_pages * self.uocr_ring_regions.page_size
-            return
         # A continuation already owns its ring slot.
         if not (self.req_ring and is_chunked_continuation):
             self.swa_offset += self.swa_tokens(

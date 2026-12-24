@@ -856,6 +856,19 @@ class PureSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
         return self.swa_attn_allocator.available_size()
 
     def create_prefill_budget(self, tree_cache, *, num_mixed_decode_tokens=0):
+        regions = ring_regions_of(self)
+        if regions is not None:
+            from sglang.srt.models.unlimited_ocr_support.ring_swa_budget import (
+                UocrRingSWAPrefillBudget,
+            )
+
+            return UocrRingSWAPrefillBudget(
+                self,
+                tree_cache,
+                num_mixed_decode_tokens=num_mixed_decode_tokens,
+                all_swa=True,
+            )
+
         from sglang.srt.mem_cache.prefill_budget import SWAPrefillBudget
 
         return SWAPrefillBudget(

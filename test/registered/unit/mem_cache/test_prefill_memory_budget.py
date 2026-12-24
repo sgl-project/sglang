@@ -42,6 +42,9 @@ from sglang.srt.mem_cache.prefill_budget import (
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.models.unlimited_ocr_support.ring_swa_budget import (
+    UocrRingSWAPrefillBudget,
+)
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -1197,6 +1200,7 @@ class TestUocrRingPrefillBudget(unittest.TestCase):
         regions = RingRegionAllocator(page_size=4, window=2, total_pages=8)
         allocator = self._allocator(regions)
         budget = create_prefill_budget(allocator, _cache())
+        self.assertIsInstance(budget, UocrRingSWAPrefillBudget)
         self.assertEqual(allocator.swa_available_size(), 7 * 4)
         self.assertEqual(budget.remaining_window_tokens, 7 * 4)
 
