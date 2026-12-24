@@ -2018,7 +2018,21 @@ class HybridCacheController(BaseHiCacheController):
 
     def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
         # KV pools and KV-derived pools first — determines actual completed page count
-        kv_completed_pages = super()._page_transfer(operation)
+        kv_completed_pages = None
+        if self.storage_backend_type == "mooncake" and operation.pool_transfers:
+            from sglang.srt.mem_cache.storage.mooncake_store.native_prefetch import (
+                try_read,
+            )
+
+            kv_completed_pages = try_read(
+                self,
+                operation,
+                batch_pages=STORAGE_BATCH_SIZE,
+                ack_cls=PrefetchAck,
+                make_extra_info=self._storage_read_extra_info,
+            )
+        if kv_completed_pages is None:
+            kv_completed_pages = super()._page_transfer(operation)
 
         # Read non-KV derived sidecar pool, e.g. SWA, Mamba.
         self._page_transfer_sidecar(operation, kv_completed_pages)
