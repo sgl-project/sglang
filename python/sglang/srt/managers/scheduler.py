@@ -402,6 +402,7 @@ from sglang.srt.managers.utils import (
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
 from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.decode_prealloc import binds_window_tails
 from sglang.srt.mem_cache.decode_tracking import decode_tracking_needs_sync
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.demand import window_retirement
@@ -3708,6 +3709,17 @@ class Scheduler(
             if self.dllm_config is not None
             else None
         )
+        # A PD decode binding window tails runs no prefill: each window keeps
+        # its tail plus the decode growth its receive admission charges.
+        growth_clip = (
+            envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+            if self.disaggregation_mode == DisaggregationMode.DECODE
+            and binds_window_tails(
+                self.token_to_kv_pool_allocator.get_kvcache(),
+                self.token_to_kv_pool_allocator,
+            )
+            else None
+        )
         max_new_tokens = self.token_to_kv_pool_allocator.max_new_tokens_for_memory(
             input_tokens=input_len,
             max_new_tokens=blocks.span(requested) if blocks else requested,
@@ -3716,7 +3728,9 @@ class Scheduler(
             sliding_window_size=self.sliding_window_size,
             # Admission never splits a block-bidirectional prompt: price it whole.
             chunk_size=None if req.bidir_prefix_len >= 0 else self.chunked_prefill_size,
-            prefill_retire_lag=retirement.prefill_retire_lag,
+            prefill_retire_lag=(
+                0 if growth_clip is not None else retirement.prefill_retire_lag
+            ),
             decode_retire_lag=retirement.decode_retire_lag,
             eviction_interval=retirement.eviction_interval,
             checkpoint_interval=self.tree_cache.window_checkpoint_interval(),
@@ -3724,6 +3738,7 @@ class Scheduler(
             # Admission cuts a chunk on this alignment, so no smaller chunk runs.
             chunk_align=self.truncation_align_size,
             shares_prefixes=retirement.shares_prefixes,
+            window_growth_clip=growth_clip,
         )
         if blocks is not None and max_new_tokens is not None:
             max_new_tokens = blocks.clip(requested=requested, available=max_new_tokens)
