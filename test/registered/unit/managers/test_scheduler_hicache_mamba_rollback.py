@@ -464,7 +464,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         cache.lock = Mock()
         queue = SimpleNamespace(
             tree_cache=cache,
-            _uses_swa_tail_prealloc=lambda: False,
+            preallocator=Mock(prefix_limit=Mock(return_value=None)),
             _build_decode_prefix_match=Mock(),
         )
         DecodePreallocQueue._match_prefix_and_lock(queue, req)
