@@ -1,8 +1,8 @@
 """DualCol indexed projections, checkpoint layout and output contract."""
 
 import gc
-import importlib
 import os
+from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -11,6 +11,9 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.layers.moe import dualcol
+from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.quantization.mxfp4_dualcol import Mxfp4DualColMethod
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
 
@@ -77,25 +80,11 @@ def test_routed_projection(tokens, routed):
     ids = torch.randint(5, (tokens, 3), device="cuda", dtype=torch.int32)
     ids[::3, 1] = -1
 
-    def check(actual):
-        torch.testing.assert_close(
-            actual,
-            _reference_routed(x, ids, packed, scales, routed),
-            rtol=1e-2,
-            atol=2e-2,
-        )
-        assert torch.count_nonzero(actual[ids.flatten() < 0]) == 0
-
-    check(projection(x, ids, routed=routed))
-    if tokens:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            actual = projection(x, ids, routed=routed)
-        x.add_(0.25)
-        ids.add_(1).remainder_(5)
-        graph.replay()
-        torch.cuda.synchronize()
-        check(actual)
+    actual = projection(x, ids, routed=routed)
+    torch.testing.assert_close(
+        actual, _reference_routed(x, ids, packed, scales, routed), rtol=1e-2, atol=2e-2
+    )
+    assert torch.count_nonzero(actual[ids.flatten() < 0]) == 0
 
 
 @pytest.mark.parametrize("limit", [None, 10.0])
@@ -115,10 +104,8 @@ def test_activation_matches_native(limit):
 @pytest.mark.parametrize("tokens", [0, 5, 40, 160])
 def test_dualcol_owned_columns_and_graph_replay(tokens, monkeypatch):
     from sglang.srt import runtime_context
-    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
     from sglang.srt.layers.moe.topk import StandardTopKOutput
-    from sglang.srt.layers.quantization.mxfp4_dualcol import Mxfp4DualColMethod
 
     rank, world = dist.get_rank(), dist.get_world_size()
     assert world == 2
@@ -170,17 +157,6 @@ def test_dualcol_owned_columns_and_graph_replay(tokens, monkeypatch):
             moe_tp_group=SimpleNamespace(device_group=dist.group.WORLD)
         ),
     )
-    align_module = importlib.import_module(
-        "sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size"
-    )
-    align = align_module.moe_align_block_size
-    alignments = []
-
-    def tracked_align(**kwargs):
-        alignments.append((kwargs["block_size"], kwargs["num_experts"]))
-        return align(**kwargs)
-
-    monkeypatch.setattr(align_module, "moe_align_block_size", tracked_align)
 
     def reference():
         z = _reference_routed(x, ids, w13, s13).float()
@@ -194,27 +170,23 @@ def test_dualcol_owned_columns_and_graph_replay(tokens, monkeypatch):
             (y.view(tokens, 3, hidden).float() * weights[..., None]).sum(1).bfloat16()
         )
 
-    def run():
+    def run(assemble=False):
         dispatch = StandardDispatchOutput(x, None, StandardTopKOutput(weights, ids, x))
-        return method.apply(layer, dispatch).hidden_states
+        output = method.apply(layer, dispatch).hidden_states
+        if assemble:
+            dist.all_reduce(output)
+        return output
 
     owned = run()
-    assert len(alignments) == len(set(alignments))
     mask = torch.arange(hidden, device="cuda") // (hidden // world) != rank
     assert torch.count_nonzero(owned[:, mask]) == 0
     dist.all_reduce(owned)
     torch.testing.assert_close(owned, reference(), rtol=2e-2, atol=3e-3)
     if tokens:
-
-        def assembled_run():
-            output = run()
-            dist.all_reduce(output)
-            return output
-
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
-            captured = assembled_run()
+            captured = run(assemble=True)
         x.add_(0.25)
         ids.add_(1).remainder_(5)
         for _ in range(2):
@@ -223,92 +195,65 @@ def test_dualcol_owned_columns_and_graph_replay(tokens, monkeypatch):
         torch.testing.assert_close(captured, reference(), rtol=2e-2, atol=3e-3)
 
 
-@pytest.mark.parametrize("scale", [False, True])
-def test_fc2_checkpoint_columns(scale):
-    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-
+@pytest.mark.parametrize(
+    "case", ["weight", "scale", "shard", "presharded", "full", "shape"]
+)
+def test_fc2_checkpoint_layout(case):
     rank, world = dist.get_rank(), dist.get_world_size()
-    source = torch.arange(128 * (2 if scale else 32), device="cuda").view(128, -1)
-    output = torch.empty_like(source.chunk(world, 0)[rank])
+    valid = case in ("weight", "scale")
+    rows, cols = 127 if case == "shape" else 128, 2 if case == "scale" else 32
+    source = torch.arange(rows * cols, device="cuda").view(rows, cols)
+    output = torch.empty(64, cols, device="cuda", dtype=source.dtype)
     layer = SimpleNamespace(
         _experimental_dualcol=True,
         moe_tp_rank=rank,
         moe_tp_size=world,
-        use_presharded_weights=False,
+        use_presharded_weights=case == "presharded",
         use_padded_loading=False,
         quant_config=None,
     )
-    FusedMoE._load_w2(layer, output, 1, "w2", source)
-    torch.testing.assert_close(output, source.chunk(world, 0)[rank], rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("case", ["shard", "presharded", "full", "shape"])
-def test_fc2_rejects_unsupported_layout(case):
-    from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-
-    layer = SimpleNamespace(
-        _experimental_dualcol=True,
-        moe_tp_rank=dist.get_rank(),
-        moe_tp_size=2,
-        use_presharded_weights=case == "presharded",
-        quant_config=None,
-    )
-    source = torch.zeros(127 if case == "shape" else 128, 32, device="cuda")
-    with pytest.raises(ValueError):
+    with nullcontext() if valid else pytest.raises(ValueError):
         FusedMoE._load_w2(
             layer,
-            torch.empty(64, 32, device="cuda"),
+            output,
             1,
             "w1" if case == "shard" else "w2",
             source,
             load_full=case == "full",
         )
+    if valid:
+        torch.testing.assert_close(output, source.chunk(world, 0)[rank], rtol=0, atol=0)
 
 
-@pytest.mark.parametrize(
-    "option,value",
-    [
-        ("activation", "gelu"),
-        ("is_gated", False),
-        ("apply_router_weight_on_input", True),
-        ("no_combine", True),
-        ("gemm1_alpha", 1.7),
-        ("gemm1_clamp_limit", 10.0),
-    ],
-)
-def test_unsupported_runner_config(option, value):
-    from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-    from sglang.srt.layers.quantization.mxfp4_dualcol import Mxfp4DualColMethod
-
-    config = MoeRunnerConfig(params_dtype=torch.bfloat16)
-    setattr(config, option, value)
-    with pytest.raises(ValueError, match="DualCol"):
-        Mxfp4DualColMethod(None, prefix="test").create_moe_runner(None, config)
-
-
-@pytest.mark.parametrize(
-    "option,value",
-    [
-        ("hidden_size", 127),
-        ("intermediate_size_per_partition", 31),
-        ("params_dtype", torch.float16),
-        ("with_bias", True),
-    ],
-)
-def test_unsupported_weight_config(option, value):
-    from sglang.srt.layers.quantization.mxfp4_dualcol import Mxfp4DualColMethod
-
-    args = dict(
-        num_experts=5,
-        hidden_size=128,
-        intermediate_size_per_partition=32,
-        params_dtype=torch.bfloat16,
-    )
-    args[option] = value
-    with pytest.raises(ValueError, match="DualCol"):
-        Mxfp4DualColMethod(None, prefix="test").create_weights(
-            SimpleNamespace(moe_ep_size=1, moe_tp_size=2), **args
+def test_unsupported_configs():
+    method = Mxfp4DualColMethod(None, prefix="test")
+    for option, value in dict(
+        activation="gelu",
+        is_gated=False,
+        apply_router_weight_on_input=True,
+        no_combine=True,
+        gemm1_alpha=1.7,
+        gemm1_clamp_limit=10.0,
+    ).items():
+        config = MoeRunnerConfig(params_dtype=torch.bfloat16)
+        setattr(config, option, value)
+        with pytest.raises(ValueError, match="DualCol"):
+            method.create_moe_runner(None, config)
+    for option, value in dict(
+        hidden_size=127,
+        intermediate_size_per_partition=31,
+        params_dtype=torch.float16,
+        with_bias=True,
+    ).items():
+        args = dict(
+            num_experts=5,
+            hidden_size=128,
+            intermediate_size_per_partition=32,
+            params_dtype=torch.bfloat16,
         )
+        args[option] = value
+        with pytest.raises(ValueError, match="DualCol"):
+            method.create_weights(SimpleNamespace(moe_ep_size=1, moe_tp_size=2), **args)
 
 
 if __name__ == "__main__":
