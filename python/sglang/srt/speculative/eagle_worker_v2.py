@@ -873,18 +873,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # `draft_forward` only does sample in this case.
                     self.draft_attn_backend.init_forward_metadata(forward_batch)
                     forward_batch.mark_forward_metadata_ready()
-                # The same outer context the draft graph is captured under, which
-                # draft_forward reads before its per-step contexts.
-                with forward_context(
-                    ForwardContext(attn_backend=self.draft_attn_backend),
-                    forward_batch=forward_batch,
-                ):
-                    parent_list, top_scores_index, draft_tokens, draft_probs = (
-                        self.draft_forward(
-                            forward_batch,
-                            greedy=forward_batch.sampling_info.facts.all_greedy,
-                        )
+                parent_list, top_scores_index, draft_tokens, draft_probs = (
+                    self.draft_forward(
+                        forward_batch,
+                        greedy=forward_batch.sampling_info.facts.all_greedy,
                     )
+                )
                 if draft_probs is not None:
                     # _stack_draft_probs may have written into the buffer it shares
                     # across drafts, and the next draft overwrites it. Copy out at
