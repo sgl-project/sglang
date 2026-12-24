@@ -244,6 +244,7 @@ class TestCPUGraph(CustomTestCase):
         backend.init_forward_metadata_replay_cpu_graph(replay_batch)
         self.assertEqual(backend.swa_out_cache_loc.data_ptr(), buf.data_ptr())
         self.assertTrue(torch.equal(buf[:2], torch.tensor([13, 15])))
+
     def test_cpu_graph_plain_dp_support_allows_replica_dp(self):
         validate_cpu_graph_dp_support(
             attn_dp_enabled=False,
@@ -453,6 +454,71 @@ class TestCPUGraph(CustomTestCase):
             0,
             f"Unexpected graph break(s) detected: {explanation.break_reasons}",
         )
+
+    def test_gemma_cpu_ops_have_fake_tensor_implementations(self):
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        op_names = (
+            "gemma4_fused_routing_cpu",
+            "gemma_routing_post_topk_cpu",
+            "gemma_qkv_rmsnorm_cpu",
+            "gemma_rmsnorm_residual_scalar_cpu",
+            "gemma_dual_rmsnorm_residual_scalar_cpu",
+        )
+        missing_ops = [
+            name for name in op_names if not hasattr(torch.ops.sgl_kernel, name)
+        ]
+        if missing_ops:
+            self.skipTest(f"CPU kernel does not provide Gemma ops: {missing_ops}")
+
+        cpu_graph_runner_module.register_fake_ops(tp_size=1)
+        with FakeTensorMode():
+            gating_output = torch.empty((2, 8), dtype=torch.bfloat16)
+            expert_scale = torch.empty((8,), dtype=torch.bfloat16)
+            weights, ids = torch.ops.sgl_kernel.gemma4_fused_routing_cpu(
+                gating_output, expert_scale, 2
+            )
+            self.assertEqual(weights.shape, (2, 2))
+            self.assertEqual(weights.dtype, torch.float32)
+            self.assertEqual(ids.shape, (2, 2))
+            self.assertEqual(ids.dtype, torch.int32)
+
+            topk_logits = torch.empty((2, 2), dtype=torch.bfloat16)
+            topk_ids = torch.empty((2, 2), dtype=torch.int64)
+            weights, ids = torch.ops.sgl_kernel.gemma_routing_post_topk_cpu(
+                topk_logits, topk_ids, expert_scale
+            )
+            self.assertEqual(weights.shape, (2, 2))
+            self.assertEqual(weights.dtype, torch.float32)
+            self.assertEqual(ids.shape, (2, 2))
+            self.assertEqual(ids.dtype, torch.int32)
+
+            q = torch.empty((2, 32), dtype=torch.bfloat16)
+            k = torch.empty((2, 16), dtype=torch.bfloat16)
+            v = torch.empty_like(k)
+            q_weight = torch.empty((8,), dtype=torch.bfloat16)
+            k_weight = torch.empty_like(q_weight)
+            self.assertIsNone(
+                torch.ops.sgl_kernel.gemma_qkv_rmsnorm_cpu(
+                    q, k, v, q_weight, k_weight, 4, 2, 8, 1e-6
+                )
+            )
+
+            input = torch.empty((2, 16), dtype=torch.bfloat16)
+            weight = torch.empty((16,), dtype=torch.bfloat16)
+            residual = torch.empty_like(input)
+            scalar = torch.ones((1,), dtype=torch.float32)
+            output = torch.ops.sgl_kernel.gemma_rmsnorm_residual_scalar_cpu(
+                input, weight, residual, scalar, 1e-6
+            )
+            self.assertEqual(output.shape, input.shape)
+            self.assertEqual(output.dtype, input.dtype)
+
+            output = torch.ops.sgl_kernel.gemma_dual_rmsnorm_residual_scalar_cpu(
+                input, weight, input, weight, weight, residual, scalar, 1e-6, 1e-6, 1e-6
+            )
+            self.assertEqual(output.shape, input.shape)
+            self.assertEqual(output.dtype, input.dtype)
 
     def test_cpu_graph_dynamic_shapes_have_no_unexpected_recompilation(self):
         model = _MiniTransformerBlock()
