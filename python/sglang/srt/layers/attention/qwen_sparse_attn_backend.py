@@ -1808,9 +1808,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             self._fp8_attention
             and q.dtype == torch.bfloat16
             and k.dtype == v.dtype == torch.float8_e4m3fn
-            and k.ndim == v.ndim == 3
+            and q.ndim == k.ndim == v.ndim == 3
             and k.shape == v.shape
             and q.shape[-1] == k.shape[-1] == 256
+            and q.shape[1] > 0
             and k.shape[1] > 0
             and q.shape[1] % k.shape[1] == 0
             and q.shape[1] // k.shape[1] <= 16

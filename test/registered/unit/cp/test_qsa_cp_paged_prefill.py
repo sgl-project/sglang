@@ -87,17 +87,15 @@ def test_qsa_cp_paged_prefix_matches_full_context(
         get_key_buffer=lambda _: k_cache,
         get_value_buffer=lambda _: v_cache,
     )
-    backend = SimpleNamespace(
-        token_to_kv_pool=routed(pool),
-        kv_layers=pool.layer_router,
-        _kv_shard_pool=object() if sharded else None,
-        _pad_extend_output=QwenSparseAttnBackend._pad_extend_output,
-        _resolve_metadata=lambda _: SimpleNamespace(
-            token_slot_table=slot_table + logical_offset,
-            kv_shard_slot_table=slot_table if sharded else None,
-        ),
-        _cp_kv_pending=None,
+    backend = QwenSparseAttnBackend()
+    backend._fp8_attention = True
+    backend.token_to_kv_pool = routed(pool)
+    backend._kv_shard_pool = object() if sharded else None
+    backend._resolve_metadata = lambda _: SimpleNamespace(
+        token_slot_table=slot_table + logical_offset,
+        kv_shard_slot_table=slot_table if sharded else None,
     )
+    backend._cp_kv_pending = None
     batch = SimpleNamespace(
         attn_cp_metadata=meta,
         seq_lens_cpu=seq_lens,
@@ -132,10 +130,12 @@ def test_qsa_cp_paged_prefix_matches_full_context(
         qwen_sparse_attn_backend, "sparse_gqa_paged_prefill_triton", paged_attention
     )
     layer = SimpleNamespace(layer_id=0, tp_q_head_num=4, head_dim=64, scaling=64**-0.5)
-    actual = QwenSparseAttnBackend._forward_extend_cp(
-        backend, local_q, local_k, local_v, layer, batch, topk, True
+    actual = backend._forward_extend_cp(
+        local_q, local_k, local_v, layer, batch, topk, True
     )
     paged_attention.assert_called_once()
+    # FP8 cache storage alone cannot enable FP8 compute with head_dim=64.
+    assert paged_attention.call_args.kwargs["fp8"] is False
     pool.set_kv_buffer.assert_called_once()
 
     # Independent dense causal reference, including the storage rounding of
