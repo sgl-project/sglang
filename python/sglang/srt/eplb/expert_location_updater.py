@@ -612,8 +612,10 @@ def update_expert_weights_single_layer(
         # tensors into one batch_isend_irecv can deadlock across multi-node
         # EP groups due to cyclic peer dependencies; defaulting to
         # chunk_size=1 restricts each batch to a cycle-free 1-to-N bipartite
-        # exchange per logical expert, and synchronizing after each chunk
-        # prevents HCCL async queue accumulation across deep MoE models.
+        # exchange per logical expert. Because HCCL Work.wait() only records
+        # a stream-wait event on the current stream without host-blocking,
+        # synchronizing current_stream after each chunk drains the HCCL async
+        # queue without stalling unrelated streams.
         batch_chunk_size = envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.get()
         if _is_npu and not envs.SGLANG_EPLB_P2P_BATCH_CHUNK_SIZE.is_set():
             batch_chunk_size = 1
@@ -630,7 +632,7 @@ def update_expert_weights_single_layer(
                 for req in reqs:
                     req.wait()
                 if _is_npu:
-                    torch.npu.synchronize()
+                    torch.npu.current_stream().synchronize()
 
     def _execute_buffer2weight_copies(buffer2weight_copy_infos):
         for (
