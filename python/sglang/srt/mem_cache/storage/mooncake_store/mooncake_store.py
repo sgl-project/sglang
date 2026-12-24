@@ -34,6 +34,11 @@ from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     parse_hbm_segment_size,
     resolve_hbm_segment_bytes,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.mooncake_sharded_client import (
+    MooncakeShard,
+    ShardedMooncakeClient,
+    parse_shards,
+)
 from sglang.srt.observability.metrics_collector import StorageMetrics
 from sglang.srt.runtime_context import get_schedule
 
@@ -209,9 +214,27 @@ class MooncakeStoreConfig:
     # Per-rank device memory lent to the pool: bytes, or "auto" for the free
     # memory beyond total * (1 - mem_fraction_static) once the engine is up.
     hbm_segment_size: int | str = 0
+    # Independent pools that share the keys; replaces the endpoint and NIC above.
+    shards: tuple[MooncakeShard, ...] = ()
 
     def __post_init__(self):
         self.local_buffer_size = _parse_local_buffer_size(self.local_buffer_size)
+        if self.shards:
+            unsupported = [
+                name
+                for name in (
+                    "check_server",
+                    "standalone_storage",
+                    "enable_ssd_offload",
+                    "enable_egm_store_pool",
+                    "hbm_segment_size",
+                )
+                if getattr(self, name)
+            ]
+            if unsupported:
+                raise ValueError(
+                    f"Mooncake shards do not support {', '.join(unsupported)}"
+                )
 
     @staticmethod
     def _resolve_local_hostname(overrides: Optional[dict] = None) -> str:
@@ -364,7 +387,19 @@ class MooncakeStoreConfig:
     @staticmethod
     def load_from_extra_config(extra_config: dict) -> "MooncakeStoreConfig":
         """Load config from extra_config dictionary."""
-        if (
+        shards = parse_shards(extra_config.get("shards"))
+        if shards:
+            replaced = {
+                "master_server_address",
+                "client_server_address",
+                "metadata_server",
+                "device_name",
+            } & extra_config.keys()
+            if replaced:
+                raise ValueError(
+                    f"Mooncake shards replace {', '.join(sorted(replaced))}"
+                )
+        elif (
             "master_server_address" not in extra_config
             and "client_server_address" not in extra_config
         ):
@@ -429,6 +464,7 @@ class MooncakeStoreConfig:
             egm_numa_nodes=_normalize_egm_numa_nodes(
                 extra_config.get("egm_numa_nodes", envs.MOONCAKE_EGM_NUMA_NODES.get())
             ),
+            shards=shards,
         )
 
 
@@ -437,6 +473,7 @@ def load_mooncake_store_config(extra_config: Optional[dict]) -> MooncakeStoreCon
     if extra_config and (
         extra_config.get("master_server_address") is not None
         or extra_config.get("client_server_address") is not None
+        or extra_config.get("shards") is not None
     ):
         config = MooncakeStoreConfig.load_from_extra_config(extra_config)
         logger.info("Mooncake Configuration loaded from extra_config successfully.")
@@ -702,6 +739,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
             self.config = self._load_config(storage_config)
             self._validate_egm_store_pool(store_cls=MooncakeDistributedStore)
+            if self.config.shards:
+                self.store = ShardedMooncakeClient(
+                    [self.store]
+                    + [MooncakeDistributedStore() for _ in self.config.shards[1:]]
+                )
             extra_config = storage_config.extra_config
             self.replica_num = _parse_replica_count(
                 "replica_num",
@@ -784,6 +826,8 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 if extra_config
                 else False
             )
+            if self.enable_group_semantics and self.config.shards:
+                raise ValueError("Mooncake shards do not support group semantics")
             self._use_group_semantics = (
                 self.enable_group_semantics
                 and self._supports_group_ids
@@ -863,6 +907,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 # A TENT engine has no classic engine object for the store to drive.
                 if (
                     envs.SGLANG_HICACHE_MOONCAKE_REUSE_TE.get()
+                    and not self.config.shards
                     and isinstance(
                         self._shared_mooncake_transfer_engine, MooncakeTransferEngine
                     )
@@ -910,42 +955,31 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                         global_segment_size=per_rank_global_segment_size,
                         setup_kwargs=setup_kwargs,
                     )
-                else:
-                    while True:
-                        try:
-                            ret_code = self.store.setup(
-                                client_hostname,
-                                self.config.metadata_server,
-                                per_rank_global_segment_size,
-                                self.config.local_buffer_size,
-                                self.config.protocol,
-                                device_name,
-                                self.config.master_server_address,
-                                transfer_engine,
-                                **setup_kwargs,
-                            )
+                elif self.config.shards:
+                    for client, shard in zip(self.store.clients, self.config.shards):
+                        ret_code = self._setup_client(
+                            client,
+                            client_hostname,
+                            shard.metadata_server,
+                            per_rank_global_segment_size // len(self.config.shards),
+                            shard.device_name,
+                            shard.master_server_address,
+                            transfer_engine,
+                            setup_kwargs,
+                        )
+                        if ret_code:
                             break
-                        except TypeError as e:
-                            unsupported_kwargs = [
-                                key for key in list(setup_kwargs) if key in str(e)
-                            ]
-                            if not unsupported_kwargs:
-                                raise
-                            if "tenant_id" in unsupported_kwargs:
-                                raise RuntimeError(
-                                    "The installed Mooncake version does not support "
-                                    "tenant_id in MooncakeDistributedStore.setup(). "
-                                    "Please upgrade Mooncake to use non-default "
-                                    "Mooncake tenants with SGLang."
-                                ) from e
-                            logger.warning(
-                                "The installed Mooncake version does not support the "
-                                f"{', '.join(unsupported_kwargs)} parameter(s) in setup(). "
-                                f"Retrying without {', '.join(unsupported_kwargs)}. "
-                                "Please upgrade Mooncake to enable SSD offload support."
-                            )
-                            for key in unsupported_kwargs:
-                                setup_kwargs.pop(key, None)
+                else:
+                    ret_code = self._setup_client(
+                        self.store,
+                        client_hostname,
+                        self.config.metadata_server,
+                        per_rank_global_segment_size,
+                        device_name,
+                        self.config.master_server_address,
+                        transfer_engine,
+                        setup_kwargs,
+                    )
             if ret_code:
                 raise RuntimeError(
                     f"Failed to setup Mooncake store, error code: {ret_code}"
@@ -1048,6 +1082,50 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Please upgrade Mooncake to 0.3.14 or later."
             )
 
+    def _setup_client(
+        self,
+        client,
+        local_hostname: str,
+        metadata_server: str,
+        global_segment_size: int,
+        device_name: str,
+        master_server_address: str,
+        transfer_engine,
+        setup_kwargs: dict,
+    ) -> int:
+        while True:
+            try:
+                return client.setup(
+                    local_hostname,
+                    metadata_server,
+                    global_segment_size,
+                    self.config.local_buffer_size,
+                    self.config.protocol,
+                    device_name,
+                    master_server_address,
+                    transfer_engine,
+                    **setup_kwargs,
+                )
+            except TypeError as e:
+                unsupported_kwargs = [key for key in setup_kwargs if key in str(e)]
+                if not unsupported_kwargs:
+                    raise
+                if "tenant_id" in unsupported_kwargs:
+                    raise RuntimeError(
+                        "The installed Mooncake version does not support "
+                        "tenant_id in MooncakeDistributedStore.setup(). "
+                        "Please upgrade Mooncake to use non-default "
+                        "Mooncake tenants with SGLang."
+                    ) from e
+                logger.warning(
+                    "The installed Mooncake version does not support the "
+                    f"{', '.join(unsupported_kwargs)} parameter(s) in setup(). "
+                    f"Retrying without {', '.join(unsupported_kwargs)}. "
+                    "Please upgrade Mooncake to enable SSD offload support."
+                )
+                for key in unsupported_kwargs:
+                    setup_kwargs.pop(key, None)
+
     def _setup_egm_store_pool(
         self,
         *,
@@ -1126,6 +1204,11 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             raise ValueError("Launch mooncake store server timeout")
 
     def warmup(self):
+        clients = self.store.clients if self.config.shards else [self.store]
+        self.use_probe_key = all([self._warmup_client(client) for client in clients])
+
+    def _warmup_client(self, client) -> bool:
+        """Write and read one object; return whether batch_probe_key works."""
         warmup_key = "sglang_mooncake_store_warmup_key" + uuid.uuid4().hex
         warmup_value = bytes(4 * 1024)  # 4 KB
 
@@ -1135,11 +1218,9 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         for attempt in range(max_retries):
             if self._use_custom_replica_config:
-                ret = self.store.put(
-                    warmup_key, warmup_value, self._new_replicate_config()
-                )
+                ret = client.put(warmup_key, warmup_value, self._new_replicate_config())
             else:
-                ret = self.store.put(warmup_key, warmup_value)
+                ret = client.put(warmup_key, warmup_value)
             if ret == 0:
                 break
             logger.warning(
@@ -1159,18 +1240,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
                 "Transfer Engine might not be ready"
             )
 
-        assert self.store.is_exist(warmup_key) == 1
-        assert self.store.get(warmup_key) == warmup_value
+        assert client.is_exist(warmup_key) == 1
+        assert client.get(warmup_key) == warmup_value
 
         # A master older than the client fails batch_probe_key with RPC_FAIL,
         # which lookups would read as misses.
-        self.use_probe_key = hasattr(self.store, "batch_probe_key")
-        if self.use_probe_key and self.store.batch_probe_key([warmup_key]) != [1]:
+        if not hasattr(client, "batch_probe_key"):
+            return False
+        if client.batch_probe_key([warmup_key]) != [1]:
             logger.warning(
                 "The Mooncake master does not serve batch_probe_key; upgrade it "
                 "to match the client. Lookups lease every page until then."
             )
-            self.use_probe_key = False
+            return False
+        return True
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)

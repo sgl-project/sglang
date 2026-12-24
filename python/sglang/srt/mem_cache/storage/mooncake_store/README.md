@@ -263,6 +263,13 @@ python -m mooncake.mooncake_store_service --port=8081
     ```bash
     MOONCAKE_DEVICE="{\"0\": \"ib0,ib1\", \"1\": \"ib2,ib3\", \"2\": \"ib4,ib5\"}"
     ```
+* `shards` (extra config only): Several independent pools instead of one, for example one per NIC. Each entry has its own `master_server_address`, `metadata_server` and `device_name`, which replace the top-level ones. A key belongs to one pool, chosen by its hash, so every rank must list the pools in the same order. Each segment is then registered with the NICs of its own pool only, and every rank still reads all of them. Not supported with `check_server`, standalone storage, SSD offload, EGM or HBM segments and group semantics.
+    ```json
+    "shards": [
+        {"master_server_address": "10.0.0.1:50051", "metadata_server": "http://10.0.0.1:8080/metadata", "device_name": "ib0"},
+        {"master_server_address": "10.0.0.1:50052", "metadata_server": "http://10.0.0.1:8081/metadata", "device_name": "ib1"}
+    ]
+    ```
 * `global_segment_size`, `MOONCAKE_GLOBAL_SEGMENT_SIZE`: The amount of memory contributed to the global memory pool. Accepts either bytes (integer) or a string with the `gb` suffix, e.g., `"4294967296"` or `"4gb"`. A larger value allows Mooncake to cache more KV tensors.
 * `local_buffer_size`, `MOONCAKE_LOCAL_BUFFER_SIZE`: Local buffer is used to do request operations such as `Get` or `Put`. In this case, it is set to 0 because the instance functions solely as a storage server, contributing memory to the global pool without issuing any request operations.
 
