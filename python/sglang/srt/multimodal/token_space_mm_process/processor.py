@@ -9,12 +9,16 @@ import transformers
 from PIL import Image
 
 from sglang.srt.multimodal import media_io
-from sglang.srt.multimodal.media_budget import decoding_admitted_media
+from sglang.srt.multimodal.media_budget import (
+    cpu_only_media_tasks,
+    decoding_admitted_media,
+)
 from sglang.srt.multimodal.media_errors import media_load_error
 from sglang.srt.multimodal.media_io import ImageData, VideoData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     MultimodalProcessorMixin,
+    _close_video_decoder,
     _tokenizer_of,
 )
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
@@ -26,7 +30,6 @@ from sglang.srt.multimodal.token_space_mm_process.process_strategy import (
     TokenSpaceProcessStrategy,
 )
 from sglang.srt.multimodal.transport.host_copy import clone_host_tensor
-from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +71,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         return type(
             f"{cls.__name__}[{strategy_class.__name__}]",
             (cls,),
-            {"strategy_class": strategy_class},
+            {
+                "strategy_class": strategy_class,
+                "smart_rgb_conversion": strategy_class.smart_rgb_conversion,
+            },
         )
 
     def __init__(
@@ -156,6 +162,7 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         audio_data=None,
         *,
         input_ids,
+        tokenize_prompt=None,
         mm_token_expansion_start_len=0,
         video_metadata=None,
         image_device=None,
@@ -169,6 +176,8 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         Args:
             image_data, video_data, audio_data: Raw media sources, or None.
             input_ids: The caller's IDs, one placeholder token per media.
+            tokenize_prompt: When input_ids is None, encode the raw serving
+                prompt on an IO worker while preparing the media.
             mm_token_expansion_start_len: Length of an already expanded prefix.
             video_metadata: Per-video frame metadata, in video order.
             image_device, video_device: Preprocessing devices; None keeps defaults.
@@ -176,9 +185,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             gpu_image_decode: Image decode mode; None keeps the class default.
             compute_mrope_positions: Also return M-RoPE positions; off for trainers
                 such as Megatron Bridge that compute them themselves.
-            package_output: Runs on the BatchFeature in the same worker task,
-                concurrently with other requests; it may read only state fixed at
-                construction and the worker's own `processor` clone.
+            package_output: Packages the BatchFeature before adding trainer-only
+                fields. Runs in the same worker task, concurrently with other
+                requests, and may read only state fixed at construction and the
+                worker's own `processor` clone.
 
         Returns:
             The BatchFeature with `mm_modalities` and `mm_spans`, or what
@@ -186,6 +196,41 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         """
         sources = (image_data, video_data, audio_data)
         self._check_media_sources(*sources)
+        media = self._prepare_media(
+            sources, video_metadata, image_device, video_device, gpu_image_decode
+        )
+        if input_ids is not None:
+            media_items, item_features = await media
+        else:
+            # Cancel and drain the sibling on error, including a running encode.
+            with cpu_only_media_tasks():
+                prompt = asyncio.create_task(
+                    self.io_executor.run_to_completion(tokenize_prompt)
+                )
+            prepared = asyncio.create_task(media)
+            try:
+                input_ids, (media_items, item_features) = await asyncio.gather(
+                    prompt, prepared
+                )
+            except BaseException:
+                prompt.cancel()
+                prepared.cancel()
+                await asyncio.gather(prompt, prepared, return_exceptions=True)
+                raise
+        return await self._run_mm_processor(
+            self._build_output,
+            media_items=media_items,
+            item_features=item_features,
+            input_ids=input_ids,
+            mm_token_expansion_start_len=mm_token_expansion_start_len,
+            compute_mrope_positions=compute_mrope_positions,
+            package_output=package_output,
+        )
+
+    async def _prepare_media(
+        self, sources, video_metadata, image_device, video_device, gpu_image_decode
+    ):
+        image_data, video_data, audio_data = sources
         # shortcut: defer only images until lookup, pending video/audio snapshot policies.
         cache_images = self._item_feature_cache is not None and bool(image_data)
         loaded = await self._load_media_lists(
@@ -197,22 +242,17 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             video_decode_device=video_device,
             gpu_image_decode=gpu_image_decode,
         )
-        request_options = dict(image_device=image_device, video_device=video_device)
-        if cache_images:
-            loaded = (image_data, loaded[1], loaded[2])
-        media_items = self._list_media_items(sources, loaded, video_metadata)
-        item_features = await self._process_items(
-            media_items, request_options, gpu_image_decode, len(image_data or ())
-        )
-        return await self._run_mm_processor(
-            self._build_output,
-            media_items=media_items,
-            item_features=item_features,
-            input_ids=input_ids,
-            mm_token_expansion_start_len=mm_token_expansion_start_len,
-            compute_mrope_positions=compute_mrope_positions,
-            package_output=package_output,
-        )
+        try:
+            request_options = dict(image_device=image_device, video_device=video_device)
+            if cache_images:
+                loaded = (image_data, loaded[1], loaded[2])
+            media_items = self._list_media_items(sources, loaded, video_metadata)
+            return media_items, await self._process_items(
+                media_items, request_options, gpu_image_decode, len(image_data or ())
+            )
+        finally:
+            for video in loaded[1]:
+                _close_video_decoder(video)
 
     def _check_media_sources(self, image_data, video_data, audio_data):
         sources = {
@@ -251,34 +291,27 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
     async def _process_items(
         self, media_items, request_options, gpu_image_decode, image_count
     ):
-        """One worker task per item; decoders are closed once every task has finished."""
-        tasks = (
-            self._item_feature_cache.background(
-                self._process_cached_image(
-                    item, request_options, gpu_image_decode, image_count
+        """Run one worker task per item and wait for all workers before cleanup."""
+        item_features = await asyncio.gather(
+            *(
+                self._item_feature_cache.background(
+                    self._process_cached_image(
+                        item, request_options, gpu_image_decode, image_count
+                    )
                 )
-            )
-            if self._item_feature_cache is not None and modality == Modality.IMAGE
-            else self._run_mm_processor(
-                self._process_item,
-                modality=modality,
-                item=item,
-                preprocess_kwargs=preprocess_kwargs,
-                request_options=request_options,
-                item_kwargs=item_kwargs,
-            )
-            for modality, item, preprocess_kwargs, item_kwargs in media_items
+                if self._item_feature_cache is not None and modality == Modality.IMAGE
+                else self._run_mm_processor(
+                    self._process_item,
+                    modality=modality,
+                    item=item,
+                    preprocess_kwargs=preprocess_kwargs,
+                    request_options=request_options,
+                    item_kwargs=item_kwargs,
+                )
+                for modality, item, preprocess_kwargs, item_kwargs in media_items
+            ),
+            return_exceptions=True,
         )
-        try:
-            item_features = await asyncio.gather(*tasks, return_exceptions=True)
-        finally:
-            for _, item, _, _ in media_items:
-                if isinstance(item, VideoDecoderWrapper):
-                    # One failed close must not leak the rest or hide the request's error.
-                    try:
-                        item.close()
-                    except Exception:
-                        logger.warning("Failed to close a video decoder", exc_info=True)
         failures = [f for f in item_features if isinstance(f, BaseException)]
         for failure in failures:
             # A failed item's GPU tensors can sit in a reference cycle through its
@@ -535,4 +568,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             if mrope_positions is not None:
                 output["mrope_positions"] = mrope_positions
                 output["mrope_position_delta"] = mrope_position_delta
-        return output if package_output is None else package_output(output)
+        if package_output is not None:
+            return package_output(output)
+        if self.strategy.trainer_mm_token_type_ids:
+            output["mm_token_type_ids"] = torch.tensor(
+                processor.create_mm_token_type_ids([expanded_input_ids]),
+                dtype=torch.long,
+            )
+        return output
