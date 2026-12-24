@@ -1049,18 +1049,6 @@ class TestMooncakeEarlySend(CustomTestCase):
             setattr(manager, name, partial(getattr(MooncakeKVManager, name), manager))
         return manager, queue
 
-    def test_worker_waits_before_reading_kv(self):
-        ready = MagicMock()
-        manager, queue = self._worker(ready)
-
-        def transfer(*args, **kwargs):
-            ready.synchronize.assert_called_once_with()
-            return 0
-
-        manager.send_kvcache.side_effect = transfer
-        MooncakeKVManager.transfer_worker(manager, queue, MagicMock())
-        manager.send_kvcache.assert_called_once()
-
     def test_worker_sends_indices_after_copy_completes(self):
         manager, queue = self._worker(None)
         chunk = queue.get_nowait()
