@@ -166,6 +166,28 @@ class AdaptiveStepSlot:
         self.down_hysteresis = cfg.get("down_hysteresis", -0.25)
         self.up_hysteresis = cfg.get("up_hysteresis", 0.0)
         self.ceiling_coeff = cfg.get("ceiling_coeff", 0)
+        self.zero_step_backoff_factor = cfg.get("zero_step_backoff_factor", 2)
+        self.zero_step_max_backoff_intervals = cfg.get(
+            "zero_step_max_backoff_intervals", 16
+        )
+        if (
+            isinstance(self.zero_step_backoff_factor, bool)
+            or not isinstance(self.zero_step_backoff_factor, (int, float))
+            or self.zero_step_backoff_factor < 1
+        ):
+            raise ValueError(
+                "zero_step_backoff_factor must be a number >= 1, "
+                f"got {self.zero_step_backoff_factor!r}"
+            )
+        if (
+            isinstance(self.zero_step_max_backoff_intervals, bool)
+            or not isinstance(self.zero_step_max_backoff_intervals, int)
+            or self.zero_step_max_backoff_intervals < 1
+        ):
+            raise ValueError(
+                "zero_step_max_backoff_intervals must be an int >= 1, "
+                f"got {self.zero_step_max_backoff_intervals!r}"
+            )
 
         if initial_steps in self.candidate_steps:
             self.current_steps = initial_steps
@@ -175,6 +197,9 @@ class AdaptiveStepSlot:
         # Initialize EMA at current steps - 1 (neutral starting point)
         self.ema_accept_len = float(self.current_steps - 1)
         self._batch_count = 0
+        self._zero_step_wait_intervals = 0
+        self._zero_step_backoff_intervals = 1
+        self._probing_from_zero = False
 
     def update(self, num_correct_drafts_per_req: list[int]) -> bool:
         """Update EMA with observed accept lengths. Returns True if params changed.
@@ -208,10 +233,17 @@ class AdaptiveStepSlot:
         current_idx = self.candidate_steps.index(old_steps)
         old_idx = current_idx
 
-        # Probe the smallest positive step after a zero-step nospec interval.
+        # Probe the smallest positive step after a zero-step nospec interval,
+        # backing off exponentially when consecutive probes immediately fall back.
         if old_steps == 0:
-            current_idx = min(current_idx + 1, len(self.candidate_steps) - 1)
-            target = self.candidate_steps[current_idx]
+            if current_idx >= len(self.candidate_steps) - 1:
+                return False
+            self._zero_step_wait_intervals += 1
+            if self._zero_step_wait_intervals < self._zero_step_backoff_intervals:
+                return False
+            self._zero_step_wait_intervals = 0
+            self._probing_from_zero = True
+            target = self.candidate_steps[current_idx + 1]
             if target > 0 and self.ema_accept_len < 0:
                 # A slot initialized at steps=0 has no draft acceptance history;
                 # start the first positive-step probe from that step's neutral EMA.
@@ -249,6 +281,24 @@ class AdaptiveStepSlot:
                 while current_idx > 0 and self.candidate_steps[current_idx] > ceiling:
                     current_idx -= 1
                 target = self.candidate_steps[current_idx]
+
+        if target == 0:
+            if self._probing_from_zero:
+                self._zero_step_backoff_intervals = min(
+                    self.zero_step_max_backoff_intervals,
+                    math.ceil(
+                        self._zero_step_backoff_intervals
+                        * self.zero_step_backoff_factor
+                    ),
+                )
+            else:
+                self._zero_step_backoff_intervals = 1
+            self._zero_step_wait_intervals = 0
+            self._probing_from_zero = False
+        elif self._probing_from_zero:
+            self._zero_step_backoff_intervals = 1
+            self._zero_step_wait_intervals = 0
+            self._probing_from_zero = False
 
         return self._apply_target_steps(old_steps, target)
 
