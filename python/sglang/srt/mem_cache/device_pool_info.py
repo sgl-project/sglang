@@ -420,6 +420,9 @@ class DevicePoolInfo(msgspec.Struct, frozen=True, kw_only=True):
         | DSV4PagedBufferInfo
         | DSV4CheckpointBufferInfo
     )
+    # A packed draft must declare every target pool unless the target allows it
+    # to omit this one (a dense draft beside SDSA's index keys).
+    draft_may_omit: bool = False
 
     def __post_init__(self) -> None:
         # A PP stage may own no checkpoint layers. Buffer validation decides

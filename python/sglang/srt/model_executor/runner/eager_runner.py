@@ -47,6 +47,7 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
+from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
     maybe_publish_prefill_shared_read_done,
 )
@@ -354,7 +355,7 @@ class EagerRunner(BaseRunner):
                     forward_batch,
                     **kwargs,
                 )
-        return ret
+        return pack_mm_input_embeds(output=ret, batch=forward_batch)
 
     def _execute_extend_cp(
         self, forward_batch: ForwardBatch, kwargs: dict
@@ -363,6 +364,13 @@ class EagerRunner(BaseRunner):
         rank-local slice, then gather hidden states before the logits step.
         """
         model = self.model_runner.model
+        # VLM wrappers without a `.model` keep the text body, head and logits
+        # processor on `.language_model` (same order as resolve_language_model).
+        text_model = (
+            model
+            if hasattr(model, "model")
+            else getattr(model, "language_model", model)
+        )
 
         input_ids = forward_batch.input_ids
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
@@ -394,7 +402,7 @@ class EagerRunner(BaseRunner):
             if hasattr(model, "get_cp_language_model"):
                 body = model.get_cp_language_model()
             else:
-                body = model.model
+                body = getattr(model, "model", text_model.model)
                 if hasattr(body, "logits_processor"):
                     # A multimodal wrapper exposes its causal LM as `.model`; run
                     # that LM's text body, as the gather/logits tail below does.
@@ -439,10 +447,10 @@ class EagerRunner(BaseRunner):
             # DSpark aux capture is on, else it overrides the packed aux.
             if aux_hidden_states is None:
                 logits_kwargs["hidden_states_before_norm"] = hidden_states_before_norm
-        return model.logits_processor(
+        return text_model.logits_processor(
             input_ids,
             hidden_states,
-            model.lm_head,
+            text_model.lm_head,
             forward_batch,
             aux_hidden_states,
             **logits_kwargs,
