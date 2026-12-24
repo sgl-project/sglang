@@ -337,7 +337,7 @@ there's no need to add `--quantization` argument when starting the engine. The q
 downloaded Hugging Face or msModelSlim config. For example, DeepSeek V3/R1 models are already in FP8, so do not add redundant parameters.**
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path hugging-quants/Meta-Llama-3.1-8B-Instruct-AWQ-INT4 \
     --port 30000 --host 0.0.0.0
 ```
@@ -345,7 +345,7 @@ python3 -m sglang.launch_server \
 Take note, if your model is **per-channel quantized (INT8 or FP8) with per-token dynamic quantization activation**, you can opt to include `--quantization w8a8_int8` or `--quantization w8a8_fp8` to invoke the corresponding CUTLASS int8_kernel or fp8_kernel in sgl-kernel. This action will ignore the Hugging Face config's quantization settings. For instance, with `neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8-dynamic`, if you execute with `--quantization w8a8_fp8`, the system will use the `W8A8Fp8Config` from SGLang to invoke the sgl-kernel, rather than the `CompressedTensorsConfig` for vLLM kernels.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8-dynamic \
     --quantization w8a8_fp8 \
     --port 30000 --host 0.0.0.0
@@ -586,7 +586,7 @@ tokenizer.save_pretrained(SAVE_DIR)
 Then, you can directly use the quantized model with `SGLang`, by using the following command:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $PWD/Meta-Llama-3-8B-Instruct-FP8-Dynamic \
     --port 30000 --host 0.0.0.0
 ```
@@ -618,7 +618,7 @@ If a model is already quantized (e.g., from Hugging Face), you can load it direc
 * **FP8 Models:**
     Use `--quantization modelopt_fp8`.
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path nvidia/Llama-3.1-8B-Instruct-FP8 \
         --quantization modelopt_fp8 \
         --port 30000
@@ -627,7 +627,7 @@ If a model is already quantized (e.g., from Hugging Face), you can load it direc
 * **FP4 Models:**
     Use `--quantization modelopt_fp4`.
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
         --model-path nvidia/Llama-3.3-70B-Instruct-NVFP4 \
         --quantization modelopt_fp4 \
         --port 30000
@@ -730,7 +730,7 @@ After quantization and export, you can deploy the model with SGLang:
 
 ```bash Command
 # Deploy the exported quantized model
-python -m sglang.launch_server \
+sglang serve \
     --model-path ./quantized_tinyllama_fp8 \
     --quantization modelopt \
     --port 30000 --host 0.0.0.0
@@ -863,7 +863,7 @@ MindStudio-ModelSlim (msModelSlim) is a model offline quantization compression t
 
 - **Usage Example**
     ```bash Command
-    python3 -m sglang.launch_server \
+    sglang serve \
     --model-path $PWD/Qwen3-32B-w8a8 \
     --port 30000 --host 0.0.0.0
     ```
@@ -893,7 +893,7 @@ For more detailed examples of quantization of models, as well as information abo
 To enable online quantization, you can simply specify `--quantization` in the command line. For example, you can launch the server with the following command to enable `FP8` quantization for model `meta-llama/Meta-Llama-3.1-8B-Instruct`:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Meta-Llama-3.1-8B-Instruct \
     --quantization fp8 \
     --port 30000 --host 0.0.0.0
@@ -926,7 +926,7 @@ Only `--moe-runner-backend flashinfer_trtllm` and `--moe-runner-backend flashinf
 FlashInfer TRTLLM MoE backends disable shared-expert fusion, so online quantization applies to routed MoE experts while shared experts stay in the checkpoint precision. Both online modes honor `SGLANG_FP4_IGNORED_LAYERS`; for FP8 source checkpoints, listed experts remain FP8 instead of being converted to NVFP4.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-30B-A3B-Instruct-2507 \
     --tp-size 2 \
     --ep-size 2 \
