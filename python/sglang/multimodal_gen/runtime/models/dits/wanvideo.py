@@ -1882,9 +1882,11 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         entry = cached.get(key)
         if (
             entry is not None
+            and len(entry) == 3
             and entry[0] is source
             and entry[1].device == device
             and entry[1].dtype == orig_dtype
+            and entry[2]
             and entry[2][0][0].device == device
         ):
             if not is_device_stream_capturing(device):
@@ -1914,15 +1916,13 @@ class WanTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         key = (id(self), id(source), req.runtime_lora_scale)
         if cached is not None:
             entry = cached.get(key)
-            if (
-                entry is not None
-                and entry[0] is source
-                and entry[2][0][0].device == context.device
-            ):
-                if not capturing:
-                    cached.pop(key)
-                    cached[key] = entry
-                return entry[2]
+            if entry is not None and entry[0] is source and len(entry) in (2, 3):
+                cached_kvs = entry[-1]
+                if cached_kvs and cached_kvs[0][0].device == context.device:
+                    if not capturing:
+                        cached.pop(key)
+                        cached[key] = entry
+                    return cached_kvs
         if capturing:
             return None
         cached = req.extra.setdefault(DENOISING_LOOP_STATE, {}).setdefault(
