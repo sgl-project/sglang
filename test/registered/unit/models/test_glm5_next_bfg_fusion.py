@@ -424,5 +424,106 @@ class TestGlm5NextKdaFp8Switch(CustomTestCase):
                     )
 
 
+class TestNpuLayerRunwayThrottle(CustomTestCase):
+    """Bounded-runway NPU event throttle for Glm5NextModel eager prefill."""
+
+    def test_ring_records_and_synchronizes_at_window_depth(self):
+        events = []
+
+        class FakeEvent:
+            def __init__(self):
+                self.id = len(events)
+                self.ops = []
+                events.append(self)
+
+            def record(self):
+                self.ops.append("record")
+
+            def synchronize(self):
+                self.ops.append("sync")
+
+        with patch.object(
+            glm5_next.torch,
+            "npu",
+            SimpleNamespace(Event=FakeEvent),
+            create=True,
+        ):
+            throttle = glm5_next._NpuLayerRunwayThrottle(window=3)
+
+            # Layers 0..2 populate the ring without synchronizing.
+            for _ in range(3):
+                throttle.wait_before_layer()
+                throttle.record_after_layer()
+            self.assertEqual(len(events), 3)
+            self.assertEqual([ev.ops for ev in events], [["record"]] * 3)
+
+            # Layer 3 synchronizes event 0 before re-recording it; Layer 4 syncs event 1.
+            throttle.wait_before_layer()
+            self.assertEqual(events[0].ops, ["record", "sync"])
+            throttle.record_after_layer()
+            self.assertEqual(events[0].ops, ["record", "sync", "record"])
+
+            throttle.wait_before_layer()
+            self.assertEqual(events[1].ops, ["record", "sync"])
+            throttle.record_after_layer()
+
+            # Simulate crossing a step boundary up to 8 layers total; ring stays 3 events.
+            for _ in range(3):
+                throttle.wait_before_layer()
+                throttle.record_after_layer()
+
+            self.assertEqual(len(events), 3)
+            self.assertEqual(
+                events[0].ops,
+                ["record", "sync", "record", "sync", "record"],
+            )
+            self.assertEqual(
+                events[1].ops,
+                ["record", "sync", "record", "sync", "record"],
+            )
+            self.assertEqual(events[2].ops, ["record", "sync", "record"])
+
+    def test_model_only_enables_throttle_on_npu(self):
+        cfg = SimpleNamespace(
+            pad_token_id=0,
+            vocab_size=32,
+            first_k_dense_replace=0,
+            num_hidden_layers=0,
+            hidden_size=16,
+            rms_norm_eps=1e-6,
+            full_attention_layer_ids=[],
+        )
+        fake_parallel = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=False, is_last_rank=False)
+        )
+        with (
+            patch.object(glm5_next, "get_parallel", return_value=fake_parallel),
+            patch.object(glm5_next, "make_pp_layers", return_value=([], 0, 0)),
+            patch.object(
+                glm5_next, "is_moe_input_scattered_across_dp_ranks", return_value=False
+            ),
+            patch.object(
+                glm5_next, "cp_moe_fp8_transport_supported", return_value=False
+            ),
+        ):
+            with patch.object(glm5_next, "is_npu", return_value=False):
+                model_cpu = glm5_next.Glm5NextModel(config=cfg)
+                self.assertIsNone(model_cpu._npu_runway_throttle)
+
+            with (
+                patch.object(glm5_next, "is_npu", return_value=True),
+                patch.object(
+                    glm5_next.torch,
+                    "npu",
+                    SimpleNamespace(Event=object),
+                    create=True,
+                ),
+            ):
+                model_npu = glm5_next.Glm5NextModel(config=cfg)
+                self.assertIsInstance(
+                    model_npu._npu_runway_throttle, glm5_next._NpuLayerRunwayThrottle
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
