@@ -620,7 +620,9 @@ class Lfm2Detector(BaseFormatDetector):
         """
         function_name = self._get_function_name(call.func)
         if function_name is not None and hyphen_marker is not None:
-            function_name = _restore_hyphenated_identifier(function_name, hyphen_marker)
+            function_name = _restore_hyphenated_identifier(
+                function_name, hyphen_marker
+            )
         if function_name is None:
             logger.warning(
                 f"Tool call function must be a name or dotted name, got: {type(call.func).__name__}"
@@ -664,7 +666,9 @@ class Lfm2Detector(BaseFormatDetector):
             try:
                 argument_name = keyword.arg
                 if hyphen_marker is not None:
-                    argument_name = _restore_hyphenated_identifier(argument_name, hyphen_marker)
+                    argument_name = _restore_hyphenated_identifier(
+                        argument_name, hyphen_marker
+                    )
                 arguments[argument_name] = self._get_parameter_value(keyword.value)
             except ValueError as e:
                 logger.warning(f"Failed to parse argument {keyword.arg}: {e}")
@@ -767,7 +771,7 @@ class Lfm2Detector(BaseFormatDetector):
                     call_index,
                     tool_indices,
                     restore_reserved_kwarg=kw_renamed,
-                    restore_hyphenated_identifier=hyphen_renamed,
+                    hyphen_marker=hyphen_marker if hyphen_renamed else None,
                 )
                 if item is not None:
                     calls.append(item)
