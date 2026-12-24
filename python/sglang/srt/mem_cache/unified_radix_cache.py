@@ -4204,6 +4204,8 @@ class UnifiedRadixCache(BasePrefixCache):
         host allocation is transport staging rather than a resident L2 hit.
         """
         self._storage_prefetch_wait.pop(request, None)
+        if self.linker is not None:
+            self.linker.finish_admission(request)
         if self.host_memory_mode == "cache":
             self._finish_storage_prefetch(request, fulfilled_tokens, reason)
 
