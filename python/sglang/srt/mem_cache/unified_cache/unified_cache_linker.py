@@ -63,6 +63,7 @@ from sglang.srt.mem_cache.unified_cache.components import (
     TreeComponent,
 )
 from sglang.srt.mem_cache.utils import get_storage_hash_str
+from sglang.srt.runtime_context import get_schedule
 from sglang.srt.session.streaming_session import is_virtual_node
 from sglang.srt.utils import get_device_module
 
@@ -454,6 +455,12 @@ class _ExternalCachePrefetch:
     stop_reason: str = ""
 
 
+class _DeferredPrefetch(NamedTuple):
+    req: Req
+    num_tokens: int
+    first_hash: str
+
+
 class _PendingOffload(NamedTuple):
     lock_node_id: NodeId
     lock_params: DecLockRefParams
@@ -517,6 +524,23 @@ class UnifiedCacheLinkerWrapper:
         # rid -> what match found, consumed by the next init_load_back.
         self.hit_markers: dict[str, ExternalCacheHitMarker] = {}
         self.prefetches: dict[CacheRequestHandle, _ExternalCachePrefetch] = {}
+        # Queued requests whose prefetch has yet to start, oldest first. They hold
+        # no slots or locks and are probed again to start.
+        self.deferred_prefetches: dict[CacheRequestHandle, _DeferredPrefetch] = {}
+        # What prefetches in flight may hold of the pool, and the room they leave
+        # for the next prefill step.
+        self.max_prefetching_tokens = 0
+        self.prefill_reserve_tokens = 0
+        if self.load_mode == "prefetch":
+            schedule = get_schedule()
+            pool_tokens = cache.token_to_kv_pool_allocator.available_size()
+            self.max_prefetching_tokens = pool_tokens // 4
+            self.prefill_reserve_tokens = min(
+                max(
+                    schedule.max_prefill_tokens or 0, schedule.chunked_prefill_size or 0
+                ),
+                pool_tokens // 8,
+            )
         # Requests loading in the batch being built, then its counter index once
         # the batch starts; finish_loads consumes both after its forward.
         self.inflight_load_rids: list[str] = []
@@ -777,11 +801,20 @@ class UnifiedCacheLinkerWrapper:
         if self.load_mode != "prefetch":
             return
         request = req.cache_request_handle
-        for previous in self.prefetches:
+        for previous in [*self.prefetches, *self.deferred_prefetches]:
             if previous.rid == request.rid and previous != request:
                 self._cancel_prefetch(previous, reason="released")
-        if self.cache.disable or request in self.prefetches:
+        if (
+            self.cache.disable
+            or request in self.prefetches
+            or request in self.deferred_prefetches
+        ):
             return
+        self._probe_and_prefetch(req)
+
+    def _probe_and_prefetch(self, req: Req, *, deferred: bool = False) -> None:
+        """Look up what the device lacks; ``deferred`` requests already waited for room."""
+        request = req.cache_request_handle
         req.init_next_round_input(self.cache, match_mode=PrefixMatchMode.PROBE)
         if is_virtual_node(req.last_node) or req.positional_embed_overrides is not None:
             return
@@ -795,6 +828,18 @@ class UnifiedCacheLinkerWrapper:
         start = req.prefix_len
         last_hash = self.cache.get_last_hash_value(req.last_node)
         if len(key) <= start or (start and last_hash is None):
+            return
+        num_tokens = len(key) - start
+        first_hash = get_storage_hash_str(
+            key[start : start + page], last_hash, page_size=page
+        )[0]
+        if self._is_prefetching(first_hash) or (
+            not deferred
+            and (self.deferred_prefetches or not self._has_prefetch_room(num_tokens))
+        ):
+            self.deferred_prefetches[request] = _DeferredPrefetch(
+                req, num_tokens, first_hash
+            )
             return
         hashes = get_storage_hash_str(key[start:], last_hash, page_size=page)
         lookups = [
@@ -865,11 +910,61 @@ class UnifiedCacheLinkerWrapper:
             if state.discard:
                 self.check_prefetch_events()
 
+    def _free_device_tokens(self) -> int:
+        cache = self.cache
+        return (
+            cache.token_to_kv_pool_allocator.available_size()
+            + cache.full_evictable_size()
+        )
+
+    def _is_prefetching(self, first_hash: str) -> bool:
+        """Whether a prefetch in flight brings the page that hashes to ``first_hash``."""
+        return any(
+            state.hashes[0] == first_hash and not state.discard
+            for state in self.prefetches.values()
+        )
+
+    def _has_prefetch_room(self, num_tokens: int) -> bool:
+        """Whether ``num_tokens`` more may load beside the running requests.
+
+        What pending lookups may still allocate is spoken for, and so is KV that
+        landed for a request still in the queue: loading over it would evict it
+        before that request runs. With nothing in flight no wait can help.
+        """
+        if not self.prefetches:
+            return True
+        prefetching = looking_up = 0
+        for state in self.prefetches.values():
+            tokens = len(state.key) - state.device_hit_len
+            prefetching += tokens
+            if state.lookup_future is not None:
+                looking_up += tokens
+        if prefetching + num_tokens > self.max_prefetching_tokens:
+            return False
+        landed = sum(self.cache.prefetch_loaded_tokens_by_reqid.values())
+        needed = num_tokens + looking_up + landed + self.prefill_reserve_tokens
+        return needed <= self._free_device_tokens()
+
+    def _start_deferred_prefetches(self) -> None:
+        for request, deferred in list(self.deferred_prefetches.items()):
+            if self._is_prefetching(deferred.first_hash):
+                continue
+            if not self._has_prefetch_room(deferred.num_tokens):
+                return
+            del self.deferred_prefetches[request]
+            self._probe_and_prefetch(deferred.req, deferred=True)
+
     def check_prefetch_progress(self, request: CacheRequestHandle) -> bool:
+        policy = self.cache.prefetch_stop_policy
+        if request in self.deferred_prefetches:
+            # Its timeout starts with its lookup: a recompute needs the same room.
+            if policy == "best_effort":
+                del self.deferred_prefetches[request]
+                return True
+            return False
         state = self.prefetches.get(request)
         if state is None or state.discard:
             return True
-        policy = self.cache.prefetch_stop_policy
         if policy == "wait_complete":
             return False
         if policy == "timeout":
@@ -885,8 +980,9 @@ class UnifiedCacheLinkerWrapper:
                     state.wait_started = now
                 return False
         # Consume any fully completed read before stopping. Running reads keep
-        # their private slots until every rank has stopped writing to them.
-        self.check_prefetch_events()
+        # their private slots until every rank has stopped writing to them. The
+        # admission pass has promised the free slots, so no load may start here.
+        self.check_prefetch_events(start_loads=False)
         state = self.prefetches.get(request)
         if state is not None and not state.stop_reason:
             state.stop_reason = "stopped"
@@ -894,6 +990,7 @@ class UnifiedCacheLinkerWrapper:
         return True
 
     def _cancel_prefetch(self, request: CacheRequestHandle, reason: str = "") -> None:
+        self.deferred_prefetches.pop(request, None)
         state = self.prefetches.get(request)
         if state is not None:
             if reason and not state.stop_reason:
@@ -964,7 +1061,12 @@ class UnifiedCacheLinkerWrapper:
             completed += 1
         return completed
 
-    def check_prefetch_events(self) -> None:
+    def check_prefetch_events(self, *, start_loads: bool = True) -> None:
+        self._finish_prefetch_events(start_loads)
+        if start_loads:
+            self._start_deferred_prefetches()
+
+    def _finish_prefetch_events(self, start_loads: bool) -> None:
         has_publications = bool(self.pending_publications)
         lookup_pending = []
         load_pending = []
@@ -1011,6 +1113,8 @@ class UnifiedCacheLinkerWrapper:
         ):
             if done:
                 self._finish_prefetch(request, publish=bool(landed))
+        if not start_loads:
+            return
         for (request, _), done in zip(lookup_pending, lookup_ready, strict=True):
             if done:
                 self._finish_prefetch_lookup(request)
@@ -1041,6 +1145,15 @@ class UnifiedCacheLinkerWrapper:
         )
         if not pages:
             self._finish_prefetch(request, publish=False)
+            return
+        num_tokens = pages * self.cache.page_size
+        if len(self.prefetches) > 1 and num_tokens > self._free_device_tokens():
+            # Requests admitted since the lookup took the room.
+            self._finish_prefetch(request, publish=False)
+            self.deferred_prefetches = {
+                request: _DeferredPrefetch(state.req, num_tokens, state.hashes[0]),
+                **self.deferred_prefetches,
+            }
             return
 
         state.lookup_future = None
@@ -1752,6 +1865,7 @@ class UnifiedCacheLinkerWrapper:
         self._clear_state()
 
     def _clear_state(self) -> None:
+        self.deferred_prefetches.clear()
         for request, state in list(self.prefetches.items()):
             state.stop_reason = state.stop_reason or "released"
             self._finish_prefetch(request, publish=False)
