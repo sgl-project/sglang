@@ -848,7 +848,6 @@ MINIMAX_H3_IMAGE_B200_CASES = [
 
 ONE_GPU_B200_CASES = [
     *ONE_GPU_MODELOPT_NVFP4_CASES,
-    *MINIMAX_H3_IMAGE_B200_CASES,
     DiffusionTestCase(
         "flux_2_klein_kv_ti2i",
         DiffusionServerArgs(model_path="black-forest-labs/FLUX.2-klein-9b-kv"),
@@ -865,6 +864,9 @@ ONE_GPU_B200_CASES = [
         run_component_accuracy_check=False,
         reference_quality="exact",
     ),
+    # Keep MINIMAX_H3_IMAGE_B200_CASES at the tail so _run_b200_servers loads
+    # the two H3 checkpoints at opposite ends of the parallel lanes.
+    *MINIMAX_H3_IMAGE_B200_CASES,
 ]
 
 MINIMAX_H3_FOUR_GPU_H100_CASES = [
