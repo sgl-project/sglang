@@ -1786,18 +1786,56 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
   const STORAGE_KEY = "sglang-deploy-env";
   const [env, setEnv] = useState(() => placeholderDefaults(config.placeholders));
+  // Host, port and token apply to every page. Paths and other fields belong to one page.
+  const SHARED_ENV_KEYS = ["HOST_IP", "PORT", "HF_TOKEN", "CURL_HOST", "CURL_PORT"];
+  const pageEnvKey = () => `${STORAGE_KEY}:${window.location.pathname}`;
+  const loadEnvStore = (key) => {
+    try { return JSON.parse(window.localStorage.getItem(key)) || {}; } catch { return {}; }
+  };
+  const readEnv = () => {
+    const defaults = placeholderDefaults(config.placeholders);
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    const out = { ...defaults };
+    for (const key of Object.keys(defaults)) {
+      const value = (SHARED_ENV_KEYS.includes(key) ? shared : own)[key];
+      if (typeof value === "string" && value.trim()) out[key] = value;
+    }
+    if (!shared.CURL_PORT && defaults.CURL_PORT === defaults.PORT) out.CURL_PORT = out.PORT;
+    return out;
+  };
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        setEnv({ ...placeholderDefaults(config.placeholders), ...parsed });
-      }
-    } catch {}
+    const sync = () => setEnv(readEnv());
+    sync();
+    window.addEventListener("sglang-env-change", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("sglang-env-change", sync);
+      window.removeEventListener("storage", sync);
+    };
   }, []);
   const saveEnv = (next) => {
-    setEnv(next);
-    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    for (const key of Object.keys(placeholderDefaults(config.placeholders))) {
+      const value = String(next[key] ?? "").trim();
+      if (value === env[key]) continue;
+      const store = SHARED_ENV_KEYS.includes(key) ? shared : own;
+      if (value) store[key] = value;
+      else delete store[key];
+    }
+    for (const key of Object.keys(shared)) if (!SHARED_ENV_KEYS.includes(key)) delete shared[key];
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(shared));
+      window.localStorage.setItem(pageEnvKey(), JSON.stringify(own));
+    } catch {}
+    window.dispatchEvent(new Event("sglang-env-change"));
+  };
+  const onBackdropPointerDown = (e) => {
+    e.currentTarget.dataset.press = e.target === e.currentTarget ? "1" : "";
+  };
+  const onBackdropClick = (e) => {
+    if (e.currentTarget.dataset.press) setModal(null);
   };
 
   const [sel, setSel] = useState(() => initialSelectionFromCells());
@@ -4017,7 +4055,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
         )}
 
         {modal === "env" && (
-          <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
+          <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
             <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Command variables" className="sg-modal-box" style={s.modalBox} onClick={(event) => event.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Command variables</div>
@@ -4538,7 +4576,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* cURL modal */}
       {modal === "curl" && (
-        <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
+        <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
           <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="cURL example" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div>
@@ -4588,7 +4626,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
 
       {/* Env modal */}
       {modal === "env" && (
-        <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
+        <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
           <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Env and placeholder values" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div style={s.modalTitle}>Env / placeholder values</div>
@@ -4652,7 +4690,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             </div>
             <div className="sg-modal-foot" style={s.modalFooter}>
               <p style={s.modalFooterNote}>
-                Values persist in browser storage across cookbooks.
+                Host, port, and token apply to every cookbook page. Other values apply to this page.
               </p>
               <div className="sg-modal-actions" style={s.modalActionGrid}>
                 <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
@@ -4700,7 +4738,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           accCmd = interpolate(selAcc.template, env, modelName);
         }
         return (
-          <div className="sg-modal-backdrop" style={s.modalBackdrop} onClick={() => setModal(null)}>
+          <div className="sg-modal-backdrop" style={s.modalBackdrop} onPointerDown={onBackdropPointerDown} onClick={onBackdropClick}>
             <div ref={modalBoxRef} role="dialog" aria-modal="true" aria-label="Benchmark commands" className="sg-modal-box" style={s.modalBox} onClick={(e) => e.stopPropagation()}>
               <div className="sg-modal-head" style={s.modalHeader}>
                 <div style={s.modalTitle}>Benchmark commands</div>

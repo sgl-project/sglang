@@ -197,7 +197,9 @@ export const Qwen38MambaRatioCalculator = () => {
   // the speculative verify buffer separately from D, so the pin is C x S,
   // not C x (S + D).
   const pin = Math.ceil(C * slots);
-  const pinValid = valid && Number.isFinite(pin) && pin > 0 && C > 0;
+  const concurrencyEntered = String(targetConcurrency ?? "").trim().length > 0;
+  const concurrencyValid = Number.isSafeInteger(C) && C > 0 && Number.isSafeInteger(pin) && pin > 0;
+  const pinValid = valid && concurrencyValid;
 
   const formatRatio = (value) => {
     if (value < 1) return Number(value.toPrecision(2)).toString();
@@ -223,7 +225,7 @@ export const Qwen38MambaRatioCalculator = () => {
         },
       })
     );
-  }, [ratioStr, valid, baseRatioStr, baseValid]);
+  }, [ratioStr, valid, baseRatioStr, baseValid, cfg]);
 
   const writeClipboard = async (text) => {
     if (!text) return false;
@@ -406,6 +408,7 @@ export const Qwen38MambaRatioCalculator = () => {
             type="number"
             min="1"
             step="1"
+            aria-invalid={concurrencyEntered && !concurrencyValid ? "true" : undefined}
             value={targetConcurrency}
             onChange={(event) => setTargetConcurrency(event.target.value)}
             style={inputStyle}
@@ -413,6 +416,11 @@ export const Qwen38MambaRatioCalculator = () => {
           <span style={{ color: colors.muted, fontSize: "11px", fontWeight: 400 }}>
             Requests in flight (sizes the explicit pin)
           </span>
+          {concurrencyEntered && !concurrencyValid ? (
+            <span role="alert" style={{ color: colors.error, fontSize: "11px", fontWeight: 500 }}>
+              Enter a positive whole number within safe integer range.
+            </span>
+          ) : null}
         </label>
       </div>
 

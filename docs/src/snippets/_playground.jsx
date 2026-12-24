@@ -897,7 +897,7 @@ export const Playground = ({ config }) => {
         // gate is applied to the emit branches, not to `mq` itself.
         const mq = fc.megamoeQuant;
         const mqActive = !!mq && !(mq.hideHw || []).includes(sel && sel.hw);
-        if (mq) {
+        if (mq && (value.backend !== null || value.mmQuant != null)) {
           const quantKeys = [];
           const quantFlagHeads = [];
           for (const o of (mq.options || [])) {
@@ -2365,14 +2365,16 @@ export const Playground = ({ config }) => {
   // ==========================================================================
   // Format a cell object as the cookbook config does, for paste into
   // `cells: [...]`. Keeps {{MODEL_NAME}} etc. as raw placeholders.
+  const activeSelEntries = (sel) => Object.entries(sel || {}).filter(
+    ([k, v]) => v !== undefined && v !== ""
+      && (!pgFeatures.baseSummaryDims || pgFeatures.baseSummaryDims.includes(k))
+      && (!config.resolveRecipe || !(config.overlayDims || []).some(
+        (d) => d.id === k && !rowVisible(d, sel)))
+  );
   const serializeCell = (sel, env, flags) => {
-    const matchEntries = [
-      `hw: ${JSON.stringify(sel.hw)}`,
-      `variant: ${JSON.stringify(sel.variant)}`,
-      `quant: ${JSON.stringify(sel.quant)}`,
-      `strategy: ${JSON.stringify(sel.strategy)}`,
-      `nodes: ${JSON.stringify(sel.nodes)}`,
-    ].join(", ");
+    const matchEntries = activeSelEntries(sel)
+      .map(([k, v]) => `${k}: ${JSON.stringify(v)}`)
+      .join(", ");
     const fmtList = (items) => {
       if (!items || items.length === 0) return "[]";
       const lines = items.map((s) => `        ${JSON.stringify(s)},`).join("\n");
@@ -2397,7 +2399,7 @@ export const Playground = ({ config }) => {
     const repo  = gh.repo  || "sglang";
     const tmpl  = gh.issueTemplate || "3-playground-verified-cell.yml";
     const cookbookModel = gh.cookbookModel || config.modelName || "";
-    const combo = `${sel.hw} / ${sel.variant} / ${sel.quant} / ${sel.strategy} / ${sel.nodes}`;
+    const combo = activeSelEntries(sel).map(([, v]) => String(v)).join(" / ");
     const params = new URLSearchParams({
       template: tmpl,
       title: `[Playground] Verified cell: ${combo}`,
@@ -2816,18 +2818,50 @@ export const Playground = ({ config }) => {
 
   // Env / placeholder values, shared with _deployment.jsx via STORAGE_KEY.
   const [env, setEnv] = useState(() => placeholderDefaults(config.placeholders));
+  // Host, port and token apply to every page. Paths and other fields belong to one page.
+  const SHARED_ENV_KEYS = ["HOST_IP", "PORT", "HF_TOKEN", "CURL_HOST", "CURL_PORT"];
+  const pageEnvKey = () => `${STORAGE_KEY}:${window.location.pathname}`;
+  const loadEnvStore = (key) => {
+    try { return JSON.parse(window.localStorage.getItem(key)) || {}; } catch { return {}; }
+  };
+  const readEnv = () => {
+    const defaults = placeholderDefaults(config.placeholders);
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    const out = { ...defaults };
+    for (const key of Object.keys(defaults)) {
+      const value = (SHARED_ENV_KEYS.includes(key) ? shared : own)[key];
+      if (typeof value === "string" && value.trim()) out[key] = value;
+    }
+    if (!shared.CURL_PORT && defaults.CURL_PORT === defaults.PORT) out.CURL_PORT = out.PORT;
+    return out;
+  };
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        setEnv({ ...placeholderDefaults(config.placeholders), ...parsed });
-      }
-    } catch {}
+    const sync = () => setEnv(readEnv());
+    sync();
+    window.addEventListener("sglang-env-change", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("sglang-env-change", sync);
+      window.removeEventListener("storage", sync);
+    };
   }, []);
   const saveEnv = (next) => {
-    setEnv(next);
-    try { window.localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch {}
+    const shared = loadEnvStore(STORAGE_KEY);
+    const own = loadEnvStore(pageEnvKey());
+    for (const key of Object.keys(placeholderDefaults(config.placeholders))) {
+      const value = String(next[key] ?? "").trim();
+      if (value === env[key]) continue;
+      const store = SHARED_ENV_KEYS.includes(key) ? shared : own;
+      if (value) store[key] = value;
+      else delete store[key];
+    }
+    for (const key of Object.keys(shared)) if (!SHARED_ENV_KEYS.includes(key)) delete shared[key];
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(shared));
+      window.localStorage.setItem(pageEnvKey(), JSON.stringify(own));
+    } catch {}
+    window.dispatchEvent(new Event("sglang-env-change"));
   };
 
   // Base selection — live-linked to the Deployment panel via URL hash + custom event
@@ -2854,7 +2888,6 @@ export const Playground = ({ config }) => {
   };
   const [base, setBase] = useState(() => initialBaseFromHash());
   useEffect(() => {
-    const onHash = () => setBase(initialBaseFromHash());
     const onSelEvent = (e) => {
       const fallback = baseFallback();
       const incoming = (e && e.detail) || {};
@@ -2864,10 +2897,8 @@ export const Playground = ({ config }) => {
       }
       setBase(next);
     };
-    window.addEventListener("hashchange", onHash);
     window.addEventListener("sglang-deploy-sel", onSelEvent);
     return () => {
-      window.removeEventListener("hashchange", onHash);
       window.removeEventListener("sglang-deploy-sel", onSelEvent);
     };
   }, []);
@@ -3009,10 +3040,13 @@ export const Playground = ({ config }) => {
     }
   };
 
+  const onDialogPointerDown = (e) => {
+    e.currentTarget.dataset.press = e.target === e.currentTarget ? "1" : "";
+  };
   // Click-outside-to-close: backdrop clicks hit the dialog element with
   // coordinates outside its rect.
   const onDialogClick = (e) => {
-    if (e.target !== e.currentTarget) return;
+    if (e.target !== e.currentTarget || !e.currentTarget.dataset.press) return;
     const r = e.currentTarget.getBoundingClientRect();
     const { clientX: x, clientY: y } = e;
     if (x < r.left || x > r.right || y < r.top || y > r.bottom) setModal(null);
@@ -3054,19 +3088,14 @@ export const Playground = ({ config }) => {
     if (!hasRunMode) setRunMode(fallbackRunMode);
   }, [hasRunMode, fallbackRunMode]);
 
-  // Submit-verified-cell modal state, reset each time the modal opens.
+  // Submit-verified-cell modal state: persists across accidental close/reopen
+  // and resets only when the active proposed command changes.
   const [submitDraft, setSubmitDraft] = useState({
     sglangVersion: "", benchResult: "", notes: "",
   });
   const [submitAttest, setSubmitAttest] = useState({
     ranCommand: false, reachedReady: false, outputCorrect: false,
   });
-  useEffect(() => {
-    if (modal === "submit") {
-      setSubmitDraft({ sglangVersion: "", benchResult: "", notes: "" });
-      setSubmitAttest({ ranCommand: false, reachedReady: false, outputCorrect: false });
-    }
-  }, [modal]);
 
   // ==========================================================================
   // 10. Derived values
@@ -3130,9 +3159,9 @@ export const Playground = ({ config }) => {
     ? effDpAttn : 1;
   const cpKnobFreeSize = !!(attnKnobs.find((k) => k.id === "cp") || {}).freeSize;
   const cpSizeTarget =
-    (!cpKnobFreeSize && dpDegEff === 1
-     && typeof effTp === "number" && effTp > 0)
-      ? effTp : null;
+    (!cpKnobFreeSize && dpDegEff >= 1
+     && typeof effTp === "number" && effTp > 0 && effTp % dpDegEff === 0)
+      ? effTp / dpDegEff : null;
   const cpSizeStale = (v) => typeof v === "number" && v > 1
     && cpSizeTarget !== null && v !== cpSizeTarget;
   const effCp = (attnDelta.cp !== null && attnDelta.cp !== undefined)
@@ -3251,19 +3280,34 @@ export const Playground = ({ config }) => {
     || pgSpecAlgoValue || "MTP";
   const specDefaultMrr = config.specDefaultMaxRunningRequests ?? 48;
 
-  // Interleave prefill-CP + DP-Attention hint on the EFFECTIVE command:
-  // deliberately allowed (combined support is planned upstream), but current
-  // releases assert attn_dp_size == 1 for the interleave layout at startup.
+  // Interleave prefill-CP + DP-Attention divisibility hint on the EFFECTIVE command:
+  // each attention-DP group owns tp_size / attn_dp_size CP ranks, so warn only when
+  // tp_size is not divisible by attn_dp_size * attn_cp_size.
+  const effectiveCpVal = parseIntFlag(pgFlagsLatest, "--attn-cp-size") || 1;
+  const effectiveDpVal = parseIntFlag(pgFlagsLatest, "--attn-dp-size") || (dpAttnOnIn(pgFlagsLatest) ? dpDegEff : 1);
   const pgCpDpHint =
     cpEnabledIn(pgFlagsLatest)
     && (bakedCpStrategy(pgFlagsLatest) || "interleave") === "interleave"
-    && dpAttnOnIn(pgFlagsLatest);
+    && dpAttnOnIn(pgFlagsLatest)
+    && typeof effTp === "number" && effTp > 0
+    && (effectiveDpVal * effectiveCpVal > effTp || effTp % (effectiveDpVal * effectiveCpVal) !== 0);
 
-  // Submission snippets: proposed cell + existing cell at the same match.
+  // Submission snippets: proposed cell + existing cell at the same match,
+  // preserving any calculator-computed ratio shown in the command above.
+  const proposedFlagsWithRatio = baseCell ? withRatio(pgFlagsLatest, pgRatios.eff) : [];
+  const existingFlagsWithRatio = baseCell ? withRatio(baseCell.flags, pgRatios.base) : [];
   const proposedCellSnippet = baseCell
-    ? serializeCell(base, pgEnvLatest, pgFlagsLatest) : "";
+    ? serializeCell(base, pgEnvLatest, proposedFlagsWithRatio) : "";
   const existingCellSnippet = baseCell
-    ? serializeCell(base, baseCell.env || [], baseCell.flags) : "";
+    ? serializeCell(base, baseCell.env || [], existingFlagsWithRatio) : "";
+  const submitResetRef = useRef("");
+  useEffect(() => {
+    if (submitResetRef.current && submitResetRef.current !== proposedCellSnippet) {
+      setSubmitDraft({ sglangVersion: "", benchResult: "", notes: "" });
+      setSubmitAttest({ ranCommand: false, reachedReady: false, outputCorrect: false });
+    }
+    submitResetRef.current = proposedCellSnippet;
+  }, [proposedCellSnippet]);
   const submitUrl = baseCell ? buildSubmitUrl(base, {
     cellSnippet: proposedCellSnippet,
     existingCell: existingCellSnippet,
@@ -4021,13 +4065,16 @@ export const Playground = ({ config }) => {
                 {diffLines.map((d, i) => (
                   <span
                     key={i}
-                    style={
-                      d.kind === "added" ? s.diffLineAdded :
+                    style={{
+                      ...(d.kind === "added" ? s.diffLineAdded :
                       d.kind === "removed" ? s.diffLineRemoved :
-                      s.diffLineUnchanged
-                    }
+                      s.diffLineUnchanged),
+                      ...(d.kind === "removed" ? { userSelect: "none", WebkitUserSelect: "none" } : {}),
+                    }}
                   >
-                    {d.kind === "added" ? "+ " : d.kind === "removed" ? "- " : "  "}
+                    <span style={{ userSelect: "none", WebkitUserSelect: "none" }} aria-hidden="true">
+                      {d.kind === "added" ? "+ " : d.kind === "removed" ? "- " : "  "}
+                    </span>
                     {d.line}{"\n"}
                   </span>
                 ))}
@@ -4050,7 +4097,7 @@ export const Playground = ({ config }) => {
             <div style={s.mtpWarn}>
               <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>
               <div>
-                Interleave prefill-CP together with DP-Attention: current SGLang releases assert <code>attn_dp_size == 1</code> for the interleave layout, so this command fails at startup. Combined CP + DP-Attention support is planned upstream. Keep one of the two off until it lands.
+                Interleave prefill-CP with DP-Attention requires <code>tp_size</code> to be divisible by <code>attn_dp_size * attn_cp_size</code> (each attention-DP group owns <code>tp_size / attn_dp_size</code> CP ranks). Choose a CP size equal to <code>TP / DP</code> or lower DP-Attention.
               </div>
             </div>
           )}
@@ -4146,7 +4193,7 @@ export const Playground = ({ config }) => {
       {modal === "curl" && (
         <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
                 aria-labelledby="sg-pg-modal-curl-title"
-                onClose={() => setModal(null)} onClick={onDialogClick}>
+                onClose={() => setModal(null)} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
           <div className="sg-modal-head" style={s.modalHeader}>
             <div>
               <div id="sg-pg-modal-curl-title" style={s.modalTitle}>cURL example</div>
@@ -4209,7 +4256,7 @@ export const Playground = ({ config }) => {
       {modal === "env" && (
         <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
                 aria-labelledby="sg-pg-modal-env-title"
-                onClose={() => setModal(null)} onClick={onDialogClick}>
+                onClose={() => setModal(null)} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
           <div className="sg-modal-head" style={s.modalHeader}>
             <div id="sg-pg-modal-env-title" style={s.modalTitle}>Env / placeholder values</div>
             <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
@@ -4266,7 +4313,7 @@ export const Playground = ({ config }) => {
           </div>
           <div className="sg-modal-foot" style={s.modalFooter}>
             <p style={s.modalFooterNote}>
-              Values persist in browser storage and are shared with the Deployment panel.
+              Shared with the Deployment panel. Host, port, and token also apply to other cookbook pages.
             </p>
             <div className="sg-modal-actions" style={s.modalActionGrid}>
               <button type="button" className="sg-command-action-btn" style={{ ...s.iconButton, ...s.modalActionBtn }} onClick={() => setModal(null)}><span>Cancel</span></button>
@@ -4280,7 +4327,7 @@ export const Playground = ({ config }) => {
       {modal === "submit" && (
         <dialog ref={openDialog} className="sg-modal-box" style={s.dialog}
                 aria-labelledby="sg-pg-modal-submit-title"
-                onClose={() => setModal(null)} onClick={onDialogClick}>
+                onClose={() => setModal(null)} onPointerDown={onDialogPointerDown} onClick={onDialogClick}>
             <div className="sg-modal-head" style={s.modalHeader}>
               <div id="sg-pg-modal-submit-title" style={s.modalTitle}>Submit verified cell</div>
               <button type="button" className="sg-modal-close-btn" style={s.modalCloseBtn} onClick={() => setModal(null)} aria-label="Close">
