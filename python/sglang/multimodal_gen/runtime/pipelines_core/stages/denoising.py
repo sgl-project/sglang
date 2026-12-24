@@ -40,6 +40,9 @@ from sglang.kernels.ops.diffusion import (
     VIDU_S3_FUSED_OPS,
     VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
+    WAN_ROCM_QKNORM_ROPE,
+    WAN_XPU_FFN_RESIDUAL_CHAIN,
+    WAN_XPU_QKNORM_ROPE,
     QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
@@ -220,6 +223,13 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("high", FUSED_GATE_RMSNORM),
     # Wan FlyDSL converts FP32 gate/modulation operands and residuals to BF16.
     ("high", WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT),
+    # Wan on XPU: the fp32 sum of squares in another order, and the norm1 LayerNorm
+    # reading the fp32 residual sum before its bf16 rounding
+    ("lossless", WAN_XPU_QKNORM_ROPE),
+    # Wan on ROCm: the same Triton q/k RMSNorm + RoPE in place of aiter's rms_norm
+    # and rope, with the fp32 sum of squares in another order
+    ("lossless", WAN_ROCM_QKNORM_ROPE),
+    ("lossless", WAN_XPU_FFN_RESIDUAL_CHAIN),
     ("lossless", HUNYUAN_QKNORM),
     ("lossless", LINGBOT_VIDEO_RMSNORM),
     ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),

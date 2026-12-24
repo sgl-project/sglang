@@ -238,6 +238,8 @@ tensor copy at each residual site.
 | `ltx2_qknorm_split_rope_cuda` | KDA (JIT CUDA) | close; **validated on B200** |
 | `fused_ltx25_decoder_rope` | JIT CUDA | bit-exact paired 3D RoPE from cached compact axis tables |
 | `apply_rotary_embedding` | Triton (+fallbacks) | close; the generic entry point |
+| `apply_interleaved_rope_qk` | Triton | bit-exact vs `apply_rotary_embedding` on q and on k; one launch for both, reads token-strided q/k slices; Wan self-attention on XPU |
+| `rmsnorm_interleaved_rope_qk` | Triton | XPU and ROCm; RMSNorm across heads (sgl-kernel-xpu `rmsnorm` / aiter `rms_norm`) then interleaved RoPE in one pass, one-ulp flips from the sum-of-squares order; quality-gated at `lossless` (`sites/wan_xpu_block_fusions_site.py`, `sites/wan_rocm_qknorm_rope_site.py`) |
 | `hunyuan_qkv_rope_pack` | Triton | bit-exact; packs QKV and applies RoPE in one pass |
 
 ### MiniMax-H3 / VDN-H3 linear branch

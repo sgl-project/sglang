@@ -12,6 +12,9 @@ import torch.nn as nn
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     NVFP4_BIAS_GELU,
+    WAN_ROCM_QKNORM_ROPE,
+    WAN_XPU_FFN_RESIDUAL_CHAIN,
+    WAN_XPU_QKNORM_ROPE,
     BitExactFusionGate,
     can_use_linear_gelu,
     flashinfer_rmsnorm_diagnostic_hint,
@@ -19,6 +22,7 @@ from sglang.kernels.ops.diffusion import (
     fused_temb_table_slices,
     tensors_equal,
 )
+from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.configs.models.dits import WanVideoConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.distributed import (
@@ -96,6 +100,8 @@ from sglang.srt.utils import is_device_stream_capturing
 
 logger = init_logger(__name__)
 _is_cuda = current_platform.is_cuda()
+_is_xpu = current_platform.is_xpu()
+_is_rocm = current_platform.is_rocm()
 
 if _is_cuda:
     from sglang.kernels.ops.diffusion import (
@@ -103,6 +109,18 @@ if _is_cuda:
         fused_rmsnorm_interleaved_rope_,
         fused_rmsnorm_interleaved_rope_into_blocks,
         rmsnorm_interleaved_rope_block_cols,
+    )
+
+if _is_xpu:
+    from sglang.kernels.ops.diffusion import (
+        apply_interleaved_rope_qk,
+        can_use_interleaved_rope_qk,
+    )
+
+if _is_xpu or _is_rocm:
+    from sglang.kernels.ops.diffusion import (
+        can_use_rmsnorm_interleaved_rope_qk,
+        rmsnorm_interleaved_rope_qk,
     )
 
 if USE_AITER:
@@ -577,8 +595,6 @@ class WanTransformerBlock(nn.Module):
             )
         else:
             # TODO Need to create mxfp8 attention scheme and port the code below
-            from sglang.multimodal_gen import envs
-
             quant_description = getattr(quant_config, "quant_description", {})
             self.use_offline_qk_rotation = (
                 quant_description.get(f"{prefix}.attn1.q_rot") == "FLOAT"
@@ -637,6 +653,24 @@ class WanTransformerBlock(nn.Module):
             and not self.norm_q.cast_x_before_out_mul
             and self.norm_q._forward_method == self.norm_q.forward_cuda
         )
+        # the XPU (sgl-kernel rmsnorm) and ROCm (aiter rms_norm) across-heads q/k
+        # RMSNorm and RoPE can run as one Triton pass; SGLANG_ENABLE_FUSED_QKNORM_ROPE=0
+        # keeps the separate ops
+        qknorm_rope_site = None
+        if _is_xpu and self.norm_q._forward_method == self.norm_q.forward_xpu:
+            qknorm_rope_site = WAN_XPU_QKNORM_ROPE
+        elif _is_rocm and self.norm_q._forward_method == self.norm_q.forward_aiter:
+            qknorm_rope_site = WAN_ROCM_QKNORM_ROPE
+        if (
+            qknorm_rope_site is not None
+            and envs.SGLANG_ENABLE_FUSED_QKNORM_ROPE
+            and qk_norm == "rms_norm_across_heads"
+            and not self.tp_rmsnorm
+            and not self.norm_q.cast_x_before_out_mul
+            and self.norm_q.variance_size_override is None
+            and self.norm_q.variance_epsilon == self.norm_k.variance_epsilon
+        ):
+            qknorm_rope_site.mark(self)
         self.self_attn_residual_norm = ScaleResidualLayerNormScaleShift(
             dim,
             eps=eps,
@@ -709,6 +743,11 @@ class WanTransformerBlock(nn.Module):
         self._qkv_fusion_kind: str | None = None
         # exchange-block addresses -> (q, k) destination tables of _attend_qk_filled
         self._qk_tables: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
+        if all(
+            op._forward_method == op.forward_xpu
+            for op in (self.mlp_residual, self.norm1, self.ffn_residual_norm1)
+        ):
+            WAN_XPU_FFN_RESIDUAL_CHAIN.mark(self)
 
     @staticmethod
     def _qkv_fusion_mode(
@@ -1290,9 +1329,10 @@ class WanTransformerBlock(nn.Module):
 
     @property
     def chains_ffn_residual(self) -> bool:
-        """Whether the FFN residual (MulAdd) and the next norm1 run as one kernel with
-        the same bits: both sides on their CUDA kernels"""
-        return all(
+        """Whether the FFN residual (MulAdd) and the next norm1 run as one kernel: on CUDA
+        with the same bits as the unchained ops; on XPU, when the quality tier mounts
+        it, as the fused residual-norm, whose LayerNorm reads the unrounded fp32 sum"""
+        return WAN_XPU_FFN_RESIDUAL_CHAIN.is_enabled(self) or all(
             op._forward_method == op.forward_cuda
             for op in (self.mlp_residual, self.norm1, self.ffn_residual_norm1)
         )
@@ -1333,6 +1373,9 @@ class WanTransformerBlock(nn.Module):
             norm_hidden_states, hidden_states = self.ffn_residual_norm1(
                 hidden_states, ff_output, ff_gate, shift_msa, scale_msa
             )
+            # the native fallback (e.g. batch > 1 or per-token modulation) returns fp32
+            norm_hidden_states = norm_hidden_states.to(orig_dtype)
+            hidden_states = hidden_states.to(orig_dtype)
         query, key, value = self._project_qkv(norm_hidden_states)
         attn_output = self._attend_qk_filled(query, key, value, rope_cos_sin_cache)
         if attn_output is None:
@@ -1368,14 +1411,30 @@ class WanTransformerBlock(nn.Module):
         *,
         complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        cos, sin = freqs_cis
+        if self._fuses_qk_norm_rope_triton(query, key, cos, sin):
+            query, key, value = (t.squeeze(1) for t in (query, key, value))
+            query, key = rmsnorm_interleaved_rope_qk(
+                q=query,
+                k=key,
+                weight_q=self.norm_q.weight,
+                weight_k=self.norm_k.weight,
+                eps=self.norm_q.variance_epsilon,
+                cos=cos,
+                sin=sin,
+                head_size=self.dim_head,
+            )
+            value = value.unflatten(2, (self.local_num_heads, self.dim_head))
+            return self._attend_roped(query, key, value)
         query, key, value, roped = self._norm_qk(
             query, key, value, self.local_num_heads, rope_cos_sin_cache
         )
 
         # Apply rotary embeddings
-        cos, sin = freqs_cis
         if roped:
             pass
+        elif _is_xpu and can_use_interleaved_rope_qk(query, key, cos, sin):
+            query, key = apply_interleaved_rope_qk(query, key, cos, sin)
         elif USE_AITER:
             query_shape = query.shape
             key_shape = key.shape
@@ -1404,7 +1463,31 @@ class WanTransformerBlock(nn.Module):
                 sin=sin,
                 cos_sin_cache=rope_cos_sin_cache,
             )
+        return self._attend_roped(query, key, value)
 
+    def _fuses_qk_norm_rope_triton(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> bool:
+        return (
+            WAN_XPU_QKNORM_ROPE.is_enabled(self)
+            or WAN_ROCM_QKNORM_ROPE.is_enabled(self)
+        ) and can_use_rmsnorm_interleaved_rope_qk(
+            q=query.squeeze(1),
+            k=key.squeeze(1),
+            weight_q=self.norm_q.weight,
+            weight_k=self.norm_k.weight,
+            cos=cos,
+            sin=sin,
+            head_size=self.dim_head,
+        )
+
+    def _attend_roped(
+        self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor
+    ) -> torch.Tensor:
         if (
             self.use_offline_qk_rotation
             and self.attn1.backend is AttentionBackendEnum.FA
