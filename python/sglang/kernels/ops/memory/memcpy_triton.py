@@ -8,7 +8,7 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["dst_rows", "src_rows"])
 def memcpy_triton_kernel(
     dst_ptr,
     src_ptr,
@@ -18,8 +18,8 @@ def memcpy_triton_kernel(
     chunk_size,  # multiplied for offset and sz
     BLOCK_SIZE: tl.constexpr,
     ZERO_REST: tl.constexpr = False,
-    dst_numel: tl.int64 = 0,
-    src_numel: tl.int64 = 0,
+    dst_rows=0,
+    src_rows=0,
 ):
     pid = tl.program_id(axis=0).to(tl.int64)
     offset = tl.load(offset_ptr).to(tl.int64) * chunk_size
@@ -28,6 +28,8 @@ def memcpy_triton_kernel(
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
 
     if ZERO_REST:
+        dst_numel = tl.cast(dst_rows, tl.int64) * chunk_size
+        src_numel = tl.cast(src_rows, tl.int64) * chunk_size
         dst_mask = offs < dst_numel
         if offset_src:
             src_offs = offs + offset
@@ -74,7 +76,7 @@ def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
         chunk_size,
         BLOCK_SIZE,
         ZERO_REST=zero_rest,
-        dst_numel=dst.numel(),
-        src_numel=src.numel(),
+        dst_rows=dst.shape[0],
+        src_rows=src.shape[0],
         num_warps=8,
     )
