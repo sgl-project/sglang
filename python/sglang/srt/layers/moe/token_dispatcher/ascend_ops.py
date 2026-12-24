@@ -230,13 +230,6 @@ class AscendOpsDispatcher(BaseDispatcher):
             prefill_capacity = (
                 max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
             )
-            if is_arch35:
-                limit = envs.SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK.get()
-                if limit < 0:
-                    raise ValueError(
-                        "SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK must be >= 0"
-                    )
-                self._fused_prefill_limit = limit
             self._fused_prefill_capacity = (
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
@@ -257,11 +250,6 @@ class AscendOpsDispatcher(BaseDispatcher):
         self._update_fused_buffer_capacity()
 
     def _update_fused_buffer_capacity(self) -> None:
-        # Apply the per-rank limit after any automatic TP slicing. Never
-        # divide the explicit limit by the parallel width a second time.
-        limit = getattr(self, "_fused_prefill_limit", 0)
-        if limit:
-            self._fused_prefill_capacity = min(self._fused_prefill_capacity, limit)
         self._fused_buffer_capacity = max(
             capacity
             for capacity in (

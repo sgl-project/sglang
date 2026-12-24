@@ -429,35 +429,6 @@ class TestDispatcherInit(CustomTestCase):
         self.assertEqual(d.ep_size, 2)
         self.assertEqual(d.tp_group, "tp")
 
-    def test_fused_prefill_capacity(self):
-        limit = disp.envs.SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK
-        config = _runner_config(
-            apply_router_weight_on_input=False, no_combine=False, is_gated=True
-        )
-        with (
-            patch.object(disp, "get_parallel", return_value=_parallel()),
-            patch.object(disp, "max_prefill_buffer_tokens", return_value=40960),
-            patch(
-                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35", return_value=True
-            ),
-            patch.object(disp, "is_dp_attention_enabled", return_value=False),
-        ):
-            for cap, expected in (
-                (0, 40960),
-                (65536, 40960),
-                (6144, 6144),
-                (4096, 4096),
-            ):
-                with self.subTest(cap=cap), limit.override(cap):
-                    d = AscendOpsDispatcher(config, _ops_config("fused_op"))
-                    self.assertEqual(d._fused_buffer_capacity, expected)
-                    with self.assertRaisesRegex(ValueError, "exceeding"):
-                        d._dispatch_fused_op(*_topk(expected + 1), is_prefill=True)
-                    d.use_rank_local_prefill_capacity(8)
-                    self.assertEqual(d._fused_buffer_capacity, min(expected, 5120))
-            with limit.override(-1), self.assertRaisesRegex(ValueError, "must be"):
-                AscendOpsDispatcher(config, _ops_config("fused_op"))
-
     def test_allgather_valid(self):
         with patch(
             "sglang.srt.layers.moe.token_dispatcher.ascend_ops.get_parallel",
