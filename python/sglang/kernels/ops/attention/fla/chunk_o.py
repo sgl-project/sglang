@@ -104,7 +104,8 @@ def chunk_fwd_kernel_o(
         use_init_h0 = False
         valid_init_h0 = False
         h0_ptr = h
-    h += (i_tg * H + i_h).to(tl.int64) * V * K
+    if not FUSED_VNEW_SINGLE_CHUNK:
+        h += (i_tg * H + i_h).to(tl.int64) * V * K
 
     b_o = tl.zeros([BT, BV], dtype=tl.float32)
     b_A = tl.zeros([BT, BT], dtype=tl.float32)
@@ -125,7 +126,13 @@ def chunk_fwd_kernel_o(
         # [BK, BT]
         b_k = tl.load(p_k, mask=m_k[:, None] & m_t[None, :], other=0.0)
         # [BV, BK]
-        if USE_INIT_STATE_H0:
+        if FUSED_VNEW_SINGLE_CHUNK:
+            b_h = tl.load(
+                h0_ptr + o_v[:, None] * K + o_k[None, :],
+                mask=(o_v[:, None] < V) & m_k[None, :] & valid_init_h0,
+                other=0.0,
+            ).to(b_q.dtype)
+        elif USE_INIT_STATE_H0:
             if use_init_h0:
                 b_h = tl.load(
                     h0_ptr + o_v[:, None] * K + o_k[None, :],
@@ -295,7 +302,7 @@ def chunk_fwd_o(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    h: torch.Tensor,
+    h: Optional[torch.Tensor],
     g: Optional[torch.Tensor] = None,  # cumsum of log decay
     scale: Optional[float] = None,
     cu_seqlens: Optional[torch.LongTensor] = None,
@@ -323,6 +330,15 @@ def chunk_fwd_o(
 
     if (out is None) != (output_indices is None):
         raise ValueError("out and output_indices must be supplied together")
+    fused_vnew_single_chunk = (
+        w is not None
+        and initial_state is not None
+        and initial_state_indices is not None
+        and cu_seqlens is not None
+        and BT == chunk_size
+    )
+    if h is None and not fused_vnew_single_chunk:
+        raise ValueError("h is required unless fused single-chunk v_new is active")
     o = torch.zeros_like(v) if out is None else out
 
     use_grouped = (
@@ -386,13 +402,7 @@ def chunk_fwd_o(
                 and BT == chunk_size
             ),
             w=w,
-            FUSED_VNEW_SINGLE_CHUNK=(
-                w is not None
-                and initial_state is not None
-                and initial_state_indices is not None
-                and cu_seqlens is not None
-                and BT == chunk_size
-            ),
+            FUSED_VNEW_SINGLE_CHUNK=fused_vnew_single_chunk,
             num_warps=4,
             num_stages=2,
         )

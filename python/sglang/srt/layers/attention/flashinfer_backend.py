@@ -77,6 +77,7 @@ from sglang.srt.utils import (
     is_pin_memory_available,
     next_power_of_2,
 )
+from sglang.srt.utils.device import async_h2d_tensor
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -869,12 +870,7 @@ class FlashInferAttnBackend(AttentionBackend):
 
             token_slice = slice(seq_start + first_delim, seq_end)
             pos_cpu = prefix_len + pos_within_item - 1
-            use_pin = is_pin_memory_available(device)
-            if use_pin:
-                pos_cpu = pos_cpu.pin_memory()
-            forward_batch.positions[token_slice] = pos_cpu.to(
-                device, non_blocking=use_pin
-            )
+            forward_batch.positions[token_slice] = async_h2d_tensor(pos_cpu, device)
             if forward_batch.mrope_positions is not None and (
                 forward_batch.mm_inputs is None or forward_batch.mm_inputs[i] is None
             ):
@@ -914,14 +910,11 @@ class FlashInferAttnBackend(AttentionBackend):
             prefix_len_ptr, dtype=torch.uint32, pin_memory=use_pin
         )
         tok_pos_cpu = torch.cat(token_pos_in_items_ptr, dim=0)
-        if use_pin:
-            tok_pos_cpu = tok_pos_cpu.pin_memory()
-            max_item_len_ptr = max_item_len_ptr.pin_memory()
         return MultiItemScoringParams(
-            prefix_len_ptr=prefix_cpu.to(device, non_blocking=use_pin),
-            token_pos_in_items_ptr=tok_pos_cpu.to(device, non_blocking=use_pin),
+            prefix_len_ptr=prefix_cpu.to(device, non_blocking=True),
+            token_pos_in_items_ptr=async_h2d_tensor(tok_pos_cpu, device),
             token_pos_in_items_len=token_pos_in_items_len & 0xFFFFFFFF,
-            max_item_len_ptr=max_item_len_ptr.to(device, non_blocking=use_pin),
+            max_item_len_ptr=async_h2d_tensor(max_item_len_ptr, device),
         )
 
     def init_forward_metadata_out_graph(

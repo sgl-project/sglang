@@ -138,7 +138,9 @@ def _build_gdn_mis_chunk_tables(lengths: list[int], device: torch.device) -> GDN
     offs = list(accumulate(counts, initial=0))
     idxs = [v for seq, c in enumerate(counts) for ch in range(c) for v in (seq, ch)]
     pin = is_pin_memory_available(device)
-    packed = torch.tensor(cu + idxs + offs, dtype=torch.int32, pin_memory=pin).to(device, non_blocking=pin)
+    packed = torch.tensor(cu + idxs + offs, dtype=torch.int32, pin_memory=pin).to(
+        device, non_blocking=True
+    )
     cu_g, idx_g, off_g = packed.split([len(cu), len(idxs), len(offs)])
     return GDNMISChunkTables(
         cu_seqlens=cu_g,
@@ -160,7 +162,6 @@ class GDNMISMetadata(msgspec.Struct, frozen=True):
     batch_tensors: Optional[GDNMISBatchTensors] = None
     query_chunks: Optional[GDNMISChunkTables] = None
     item_chunks: Optional[GDNMISChunkTables] = None
-    delimiter_token_indices: Optional[torch.Tensor] = None
 
 
 def _build_gdn_mis_batch_tensors(
@@ -224,14 +225,12 @@ def build_gdn_mis_metadata(
     item_token_indices: list[int] = []
     item_seq_lens_cpu: list[int] = []
     item_request_indices: list[int] = []
-    delim_token_indices: list[int] = []
 
     request_start = 0
     for request_idx, (seq_len, request_delimiters) in enumerate(
         zip(seq_lens, delimiter_indices)
     ):
         delimiters = [int(index) for index in request_delimiters.tolist()]
-        delim_token_indices.extend(d + request_start for d in delimiters)
         if len(delimiters) < 2:
             raise ValueError("GDN MIS requires at least two delimiters per request")
         if any(
@@ -270,7 +269,7 @@ def build_gdn_mis_metadata(
 
     def _indices(values: list[int], dtype: torch.dtype) -> torch.Tensor:
         return torch.tensor(values, dtype=dtype, pin_memory=pin).to(
-            device, non_blocking=pin
+            device, non_blocking=True
         )
 
     query_requests = _indices(query_request_indices, torch.int64)
@@ -298,7 +297,6 @@ def build_gdn_mis_metadata(
         batch_tensors=batch_tensors,
         query_chunks=q_chunks,
         item_chunks=i_chunks,
-        delimiter_token_indices=_indices(delim_token_indices, torch.int64),
     )
 
 
@@ -2051,6 +2049,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 conv_cache_indices=batch_tensors.query_cache_indices,
                 has_initial_states=batch_tensors.query_has_initial_states,
                 query_start_loc=metadata.query_cu_seqlens,
+                chunk_tables=metadata.query_chunks,
                 seq_lens_cpu=metadata.query_seq_lens_cpu,
                 ssm_states=ssm_states,
                 ssm_cache_indices=batch_tensors.query_cache_indices,

@@ -91,7 +91,7 @@ def chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=u,
-            h=k.new_empty(1),
+            h=None,
             g=g,
             scale=scale,
             cu_seqlens=cu_seqlens,
