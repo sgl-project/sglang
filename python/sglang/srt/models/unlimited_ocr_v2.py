@@ -437,6 +437,7 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         images_crop: torch.Tensor,
         images_spatial_crop: torch.Tensor,
         has_local_crops: Optional[List[bool]] = None,
+        spatial_crop_shapes: Optional[List[Tuple[int, int]]] = None,
     ):
         """Trim crop padding, encode pages in batches, then assemble each page."""
         n = images_spatial_crop.size(0)
@@ -444,7 +445,11 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         local_tiles = {}
         for j in range(n):
             patches = images_crop[j][0].to(torch.bfloat16)
-            crop_shape = images_spatial_crop[j][0]
+            crop_shape = (
+                spatial_crop_shapes[j]
+                if spatial_crop_shapes is not None
+                else images_spatial_crop[j][0]
+            )
             n_tiles = int(crop_shape[0]) * int(crop_shape[1])
             if 0 < n_tiles < patches.shape[0]:
                 patches = patches[:n_tiles]
@@ -472,9 +477,12 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
                     self.view_seperator[None, :],
                 ]
                 if j in local_feats:
-                    local = self._format_ocr1_local_features(
-                        local_feats[j], images_spatial_crop[j][0]
+                    crop_shape = (
+                        spatial_crop_shapes[j]
+                        if spatial_crop_shapes is not None
+                        else images_spatial_crop[j][0]
                     )
+                    local = self._format_ocr1_local_features(local_feats[j], crop_shape)
                     parts.insert(0, local)
                 pages.append(torch.cat(parts, dim=0))
         return pages
