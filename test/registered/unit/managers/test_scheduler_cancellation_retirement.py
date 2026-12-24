@@ -117,6 +117,7 @@ def make_cpu_scheduler(send_output, *, cache_enabled=False, legacy_cache=False):
     """Run Scheduler's real queue, dispatcher and retirement initialization."""
     model = SimpleNamespace(
         is_multimodal=False,
+        model_is_mrope=False,
         is_generation=True,
         vocab_size=32,
         token_id_vocab_size=32,
