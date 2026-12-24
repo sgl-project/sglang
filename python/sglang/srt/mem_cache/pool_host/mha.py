@@ -206,7 +206,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         self,
         buffer_info: MHABufferInfo,
         host_to_device_ratio: float,
-        host_size: int,
+        host_size: float,
         page_size: int,
         layout: str,
         pin_memory: bool = True,
@@ -225,6 +225,7 @@ class MHATokenToKVPoolHost(HostKVCache):
         page_unified_layout: PageUnifiedLayout | None = None,
         host_token_capacity: int | None = None,
         io_backend: str = "kernel",
+        min_host_tokens: int = 0,
     ):
         self.io_backend = io_backend
         if _is_xpu:
@@ -307,6 +308,7 @@ class MHATokenToKVPoolHost(HostKVCache):
             allocator_type=allocator_type,
             pool_label=pool_label,
             host_token_capacity=host_token_capacity,
+            min_host_tokens=min_host_tokens,
         )
         # HND host pages hold device page bytes: key them apart from NHD in L3.
         if buffer_info.buffers.layout == KVBufferLayout.HND:
