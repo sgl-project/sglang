@@ -16,6 +16,7 @@ maybe_stub_sgl_kernel()
 from sglang.srt.arg_groups import nemotron_shortcut_hook  # noqa: E402
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.layers.attention import sdsa_backend  # noqa: E402
+from sglang.srt.layers.attention.linear import gdp_backend  # noqa: E402
 from sglang.srt.layers.attention.trtllm_mha_backend import (  # noqa: E402
     TRTLLMHAAttnBackend,
 )
@@ -35,6 +36,7 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     _check_clamped_relu2_backend,
     route_logit_space,
 )
+from sglang.srt.runtime_context import override_platform  # noqa: E402
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
@@ -64,10 +66,10 @@ class TestExpertActivation(CustomTestCase):
 
     def test_only_runners_with_the_soft_clamp_are_accepted(self):
         _check_backend(MoeRunnerBackend.FLASHINFER_CUTEDSL)
-        # These would run a plain squared ReLU.
-        for backend in (MoeRunnerBackend.MARLIN, MoeRunnerBackend.FLASHINFER_TRTLLM):
-            with self.assertRaises(ValueError):
-                _check_backend(backend)
+        _check_backend(MoeRunnerBackend.MARLIN)
+        # This would run a plain squared ReLU.
+        with self.assertRaises(ValueError):
+            _check_backend(MoeRunnerBackend.FLASHINFER_TRTLLM)
 
     def test_triton_serves_the_bf16_mtp_experts(self):
         _check_backend(MoeRunnerBackend.TRITON)
@@ -206,7 +208,7 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
 
 
 class TestSdsaAttnBackendInit(CustomTestCase):
-    def _init(self, runner):
+    def _init(self, runner, *, sm90=False):
         def base_init(backend, model_runner):
             backend.data_type = model_runner.kv_cache_dtype
 
@@ -216,8 +218,9 @@ class TestSdsaAttnBackendInit(CustomTestCase):
                 f"{_MODULE}.get_parallel",
                 return_value=SimpleNamespace(attn_tp_size=1),
             ),
+            override_platform(is_sm90=sm90),
         ):
-            sdsa_backend.SdsaAttnBackend(runner)
+            return sdsa_backend.SdsaAttnBackend(runner)
 
     def test_kv_cache_dtypes(self):
         self._init(_runner(kv_dtype=torch.float8_e4m3fn))
@@ -226,10 +229,43 @@ class TestSdsaAttnBackendInit(CustomTestCase):
             with self.assertRaises(NotImplementedError):
                 self._init(_runner(kv_dtype=kv_dtype))
 
+    def test_hopper_attends_on_fa4_over_a_bf16_cache(self):
+        self.assertTrue(self._init(_runner(), sm90=True).fa4_core)
+        self.assertFalse(self._init(_runner()).fa4_core)
+        # FA4 on SM90 dequantizes FP8 K/V only for non-paged caches.
+        with self.assertRaises(NotImplementedError):
+            self._init(_runner(kv_dtype=torch.float8_e4m3fn), sm90=True)
+
     def test_more_than_one_kv_head_per_rank_is_rejected(self):
         # Top-k slots index one-token pages of a single KV head.
         with self.assertRaises(NotImplementedError):
             self._init(_runner(num_kv_heads=2))
+
+
+class TestGdpStateRounding(CustomTestCase):
+    def _config(self, ssm_dtype, prefill_backend="cake", stochastic=True, rounds=0):
+        mamba = SimpleNamespace(
+            enable_mamba_cache_stochastic_rounding=stochastic,
+            mamba_cache_philox_rounds=rounds,
+        )
+        with patch.object(
+            gdp_backend, "get_exec", return_value=SimpleNamespace(mamba=mamba)
+        ):
+            return gdp_backend._state_rounding_config(
+                ssm_dtype=ssm_dtype, prefill_backend=prefill_backend
+            )
+
+    def test_fp16_state_rounds_stochastically_on_cake_only(self):
+        self.assertEqual(self._config(torch.float16), (True, 10))
+        # An FP32 pool takes no seed; the kernels reject one.
+        self.assertEqual(self._config(torch.float32), (False, 10))
+        # cuDNN prefill reads and writes FP32 state only.
+        with self.assertRaises(NotImplementedError):
+            self._config(torch.float16, prefill_backend="cudnn")
+        with self.assertRaises(NotImplementedError):
+            self._config(torch.bfloat16)
+        with self.assertRaises(ValueError):
+            self._config(torch.float16, rounds=4)
 
 
 _PER_TOKEN = envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.name
@@ -242,6 +278,9 @@ def _launch_view(**overrides):
         quantization=None,
         _quantization_explicitly_unset=False,
         moe_runner_backend="auto",
+        attention_backend=None,
+        prefill_attention_backend=None,
+        decode_attention_backend=None,
         speculative_algorithm=None,
         speculative_draft_model_path=None,
         speculative_moe_runner_backend=None,
@@ -263,6 +302,7 @@ class TestLaunchDefaults(CustomTestCase):
         ckpt_quant="modelopt_mixed",
         model_type="nemotron4_text",
         env=None,
+        sm90=False,
         **flags,
     ):
         model_config = SimpleNamespace(
@@ -288,6 +328,7 @@ class TestLaunchDefaults(CustomTestCase):
                 "declare_resolution",
                 side_effect=lambda _args, _source, **fields: declared.update(fields),
             ),
+            override_platform(is_sm90=sm90),
         ):
             if env is None:
                 os.environ.pop(_PER_TOKEN, None)
@@ -310,7 +351,6 @@ class TestLaunchDefaults(CustomTestCase):
     def test_mtp_defaults_to_the_checkpoints_head(self):
         declared, _ = self._apply(speculative_algorithm="EAGLE")
         self.assertEqual(declared["speculative_draft_model_path"], _MODEL_PATH)
-        # The MTP head is unquantized in every checkpoint.
         self.assertEqual(declared["speculative_moe_runner_backend"], "triton")
         self.assertEqual(
             (
@@ -320,6 +360,19 @@ class TestLaunchDefaults(CustomTestCase):
             ),
             (2, 1, 3),
         )
+
+    def test_hopper_runs_nvfp4_experts_on_marlin(self):
+        declared, per_token = self._apply(sm90=True, speculative_algorithm="EAGLE")
+        self.assertEqual(declared["moe_runner_backend"], "marlin")
+        self.assertEqual(declared["speculative_moe_runner_backend"], "marlin")
+        self.assertEqual(declared["attention_backend"], "trtllm_mha")
+        self.assertIsNone(per_token)
+        # CuTe-DSL MXFP8 and Triton BF16 experts have no Hopper-specific runner.
+        self.assertEqual(
+            self._apply(sm90=True, ckpt_quant=None)[0]["moe_runner_backend"], "triton"
+        )
+        declared, _ = self._apply(sm90=True, attention_backend="fa3")
+        self.assertNotIn("attention_backend", declared)
 
     def test_explicit_flags_and_other_models_are_left_alone(self):
         declared, _ = self._apply(

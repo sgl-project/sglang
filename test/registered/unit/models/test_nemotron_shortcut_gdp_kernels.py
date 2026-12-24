@@ -100,6 +100,7 @@ class TestGDPKernels(CustomTestCase):
             cache_indices=self.slots,
             query_start_loc=torch.tensor(cu, device="cuda", dtype=torch.int32),
             backend=backend,
+            state_rounding={},
         )
         for i, slot in enumerate(self.slots.tolist()):
             s, e = cu[i], cu[i + 1]
@@ -133,6 +134,7 @@ class TestGDPKernels(CustomTestCase):
             b=pad(b),
             ssm_states=pool,
             cache_indices=slots,
+            state_rounding={},
         )
         alpha, beta = self._gates(a, b)
         for i, slot in enumerate(self.slots.tolist()):
@@ -166,6 +168,7 @@ class TestGDPKernels(CustomTestCase):
             scratch=scratch,
             scratch_rows=scratch_rows,
             num_draft_tokens=steps,
+            state_rounding={},
         )
         alpha, beta = self._gates(a, b)
         beta = beta.view(rows * steps, N, H)
@@ -185,6 +188,88 @@ class TestGDPKernels(CustomTestCase):
                 self.assertLess(_rel(scratch[scratch_rows[i], t], state), TOL)
         # The accepted prefix is committed after verify, not by the kernel.
         self.assertTrue(torch.equal(pool, self.pool))
+
+    def _decode_fp16(self, q, k, v, a, b, seed):
+        pool = self.pool.half()
+        rounding = {}
+        if seed is not None:
+            rand_seed = torch.tensor([seed], device="cuda", dtype=torch.int64)
+            rounding = dict(rand_seed=rand_seed, philox_rounds=10)
+        out = self.gdp.gdp_decode_flashinfer(
+            layer=self.layer,
+            query=q,
+            key=k,
+            value=v,
+            a=a,
+            b=b,
+            ssm_states=pool,
+            cache_indices=self.slots,
+            state_rounding=rounding,
+        )
+        return out, pool
+
+    def test_fp16_state_decode_rounds_with_the_given_seed(self):
+        rows = self.slots.numel()
+        q, k, v, a, b = _inputs(rows)
+        alpha, beta = self._gates(a, b)
+        out, first = self._decode_fp16(q, k, v, a, b, seed=1)
+        _, again = self._decode_fp16(q, k, v, a, b, seed=1)
+        _, other = self._decode_fp16(q, k, v, a, b, seed=2)
+        slots = self.slots.long()
+        # A fixed seed reproduces the stores; the seed must reach the kernel.
+        self.assertTrue(torch.equal(first[slots], again[slots]))
+        self.assertFalse(torch.equal(first[slots], other[slots]))
+        for i, slot in enumerate(self.slots.tolist()):
+            ref_out, ref_state = _reference(
+                q[i : i + 1],
+                k[i : i + 1],
+                v[i : i + 1],
+                alpha[i : i + 1],
+                beta.view(rows, N, H)[i : i + 1],
+                self.pool[slot].half().float(),
+            )
+            self.assertLess(_rel(out[i], ref_out[0]), TOL)
+            self.assertLess(_rel(first[slot], ref_state), TOL)
+
+    @unittest.skipUnless(
+        _SUPPORTED and torch.cuda.get_device_capability()[0] == 9,
+        "An FP16 GDP state prefills on Cake, SM90 only",
+    )
+    def test_fp16_state_prefill_matches_reference(self):
+        seq_lens = [7, 300]
+        total = sum(seq_lens)
+        q, k, v, a, b = _inputs(total)
+        alpha, beta = self._gates(a, b)
+        slots = self.slots[:2]
+        pool = self.pool.half()
+        cu = [0, seq_lens[0], total]
+        out = self.gdp.gdp_prefill_flashinfer(
+            query=q,
+            key=k,
+            value=v,
+            alpha=alpha,
+            beta=beta,
+            ssm_states=pool,
+            cache_indices=slots,
+            query_start_loc=torch.tensor(cu, device="cuda", dtype=torch.int32),
+            backend="cake",
+            state_rounding=dict(
+                rand_seed=torch.tensor([3], device="cuda", dtype=torch.int64),
+                philox_rounds=10,
+            ),
+        )
+        for i, slot in enumerate(slots.tolist()):
+            s, e = cu[i], cu[i + 1]
+            ref_out, ref_state = _reference(
+                q[s:e],
+                k[s:e],
+                v[s:e],
+                alpha[s:e],
+                beta.view(total, N, H)[s:e],
+                self.pool[slot].half().float(),
+            )
+            self.assertLess(_rel(out[s:e], ref_out), TOL)
+            self.assertLess(_rel(pool[slot], ref_state), TOL)
 
 
 if __name__ == "__main__":

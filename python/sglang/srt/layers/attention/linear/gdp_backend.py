@@ -13,9 +13,9 @@
 """Gated DeltaProduct (GDP) linear-attention backend (Nemotron Shortcut).
 
 Each token applies one per-head decay and then ``n`` beta-gated Householder
-updates to an FP32 ``[H, V, K]`` state; its query reads the state after the
-last update. The conv input row is packed Householder-major as
-``[V_0..V_{n-1}, K_0..K_{n-1}, Q]``; ``b`` is ``[b_0..b_{n-1}]`` per head.
+updates to an ``[H, V, K]`` state, FP32 or (Cake prefill, SM90) FP16; its query
+reads the state after the last update. The conv input row is packed
+Householder-major as ``[V_0..V_{n-1}, K_0..K_{n-1}, Q]``; ``b`` is ``[b_0..b_{n-1}]`` per head.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     mamba_track_aligned_len,
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.runtime_context import get_exec, mamba_cache_chunk_size
 
 
 def gdp_split_conv_output(
@@ -94,6 +94,7 @@ def gdp_prefill_flashinfer(
     cache_indices: torch.Tensor,
     query_start_loc: torch.Tensor,
     backend: str,
+    state_rounding: dict,
 ) -> torch.Tensor:
     """FlashInfer ``chunk_gated_delta_product``; reads and writes the pool
     slots in place."""
@@ -114,6 +115,7 @@ def gdp_prefill_flashinfer(
         use_qk_l2norm_in_kernel=True,
         state_indices=cache_indices.to(torch.int32).contiguous(),
         backend=backend,
+        **state_rounding,
     )
     return out[0] if isinstance(out, tuple) else out
 
@@ -128,6 +130,7 @@ def gdp_decode_flashinfer(
     b: torch.Tensor,
     ssm_states: torch.Tensor,
     cache_indices: torch.Tensor,
+    state_rounding: dict,
 ) -> torch.Tensor:
     """One token per row through FlashInfer's Cake GDP decode kernel, which
     fuses the gates; padding rows carry a negative slot and are skipped."""
@@ -145,6 +148,7 @@ def gdp_decode_flashinfer(
         dt_bias=layer.dt_bias,
         b=b.view(batch, 1, n, num_heads),
         use_qk_l2norm=True,
+        **state_rounding,
     )
     return out.squeeze(1)
 
@@ -162,6 +166,7 @@ def gdp_verify_flashinfer(
     scratch: torch.Tensor,
     scratch_rows: torch.Tensor,
     num_draft_tokens: int,
+    state_rounding: dict,
 ) -> torch.Tensor:
     """Target verify of ``T`` chained draft tokens per row. The state after
     token ``t`` lands in ``scratch[scratch_rows[b], t]``; the live pool slot is
@@ -191,6 +196,7 @@ def gdp_verify_flashinfer(
         ssm_state_indices=(base[:, None] + steps).to(torch.int32),
         disable_state_update=False,
         use_qk_l2norm=True,
+        **state_rounding,
     )
     return out.view(num_tokens, num_heads, head_v_dim)
 
@@ -206,6 +212,32 @@ def _gdp_prefill_backend(device: torch.device) -> str:
     raise NotImplementedError(
         f"Nemotron Shortcut GDP needs an SM90 or SM100-family GPU, got SM{major}x."
     )
+
+
+def _state_rounding_config(
+    *, ssm_dtype: torch.dtype, prefill_backend: str
+) -> tuple[bool, int]:
+    """Whether FP16 state stores round stochastically, and with how many Philox
+    rounds. The Cake kernels take an FP32 or FP16 pool; cuDNN prefill only FP32."""
+    if ssm_dtype not in (torch.float32, torch.float16):
+        raise NotImplementedError(
+            f"GDP state must be float32 or float16, got {ssm_dtype}."
+        )
+    if ssm_dtype == torch.float16 and prefill_backend != "cake":
+        raise NotImplementedError(
+            "An FP16 GDP state needs FlashInfer's Cake prefill kernel (SM90)."
+        )
+    mamba = get_exec().mamba
+    stochastic = (
+        ssm_dtype == torch.float16 and mamba.enable_mamba_cache_stochastic_rounding
+    )
+    # 0 selects FlashInfer's default.
+    philox_rounds = mamba.mamba_cache_philox_rounds or 10
+    if stochastic and not 5 <= philox_rounds <= 16:
+        raise ValueError(
+            f"GDP stochastic rounding takes 5 to 16 Philox rounds, got {philox_rounds}."
+        )
+    return stochastic, philox_rounds
 
 
 class GDPTrackPlan(msgspec.Struct, frozen=True):
@@ -309,6 +341,10 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self.num_householder = text_config.gdp_num_householder
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
+        self.stochastic_rounding, self.philox_rounds = _state_rounding_config(
+            ssm_dtype=self.state_pool.mamba_cache.temporal.dtype,
+            prefill_backend=self.prefill_backend,
+        )
         # Scratch row of each verify batch row (request slot i owns row i).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -353,6 +389,14 @@ class GDPAttnBackend(MambaAttnBackendBase):
             track_dst=forward_batch.mamba_track_indices,
         )
 
+    def _state_rounding(self) -> dict:
+        """A fresh on-device seed per call: the kernels' Philox counter holds no
+        step or layer index, and a CUDA graph replay draws a new one."""
+        if not self.stochastic_rounding:
+            return {}
+        seed = torch.randint(0, 2**63 - 1, (1,), device=self.device)
+        return dict(rand_seed=seed, philox_rounds=self.philox_rounds)
+
     def _layer_dims(self, layer: RadixLinearAttention) -> dict:
         return dict(
             num_householder=self.num_householder,
@@ -393,6 +437,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             b=b,
             ssm_states=ssm_states,
             cache_indices=cache_indices,
+            state_rounding=self._state_rounding(),
         )
         self.track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices, layer.layer_id
@@ -507,6 +552,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             scratch=layer_cache.intermediate_ssm,
             scratch_rows=scratch_rows,
             num_draft_tokens=num_draft_tokens,
+            state_rounding=self._state_rounding(),
         )
 
     def _prefill(
@@ -522,6 +568,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
             cache_indices=cache_indices,
             query_start_loc=cu_seqlens,
             backend=self.prefill_backend,
+            state_rounding=self._state_rounding(),
         )
 
     def _prefill_split(

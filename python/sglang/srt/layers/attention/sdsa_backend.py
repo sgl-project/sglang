@@ -21,7 +21,9 @@ core attends to them:
 2. ``flashinfer.top_k_page_table_transform``: top-k positions mapped through
    ``req_to_token`` to KV slots (-1 padded).
 3. ``trtllm_batch_decode_with_kv_cache(sparse_top_k=...)``: token-sparse MQA,
-   one query row per request over one-token KV pages, in BF16 or FP8.
+   one query row per request over one-token KV pages, in BF16 or FP8. On
+   Hopper, FA4 runs the same attention with the top-k slots as its page table
+   (BF16 only), and step 1 runs FlashInfer's Triton scorer.
 
 With at most ``index_topk`` causal keys every key is kept, so this is exact for
 short contexts too. Decode always takes the sparse path (one graph-safe
@@ -39,7 +41,7 @@ from sglang.srt.layers.attention.trtllm_mha_backend import TRTLLMHAAttnBackend
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.sdsa_kv_pool import SDSA_INDEX_PAGE, SdsaTokenToKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.runtime_context import get_disagg, get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -85,6 +87,13 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         if self.data_type not in (model_config.dtype, torch.float8_e4m3fn):
             raise NotImplementedError(
                 f"SDSA needs a {model_config.dtype} or fp8_e4m3 KV cache, "
+                f"got {self.data_type}."
+            )
+        self.fa4_core = get_platform().is_sm90
+        if self.fa4_core and self.data_type != model_config.dtype:
+            # FA4 on SM90 casts FP8 K/V in-kernel only for non-paged caches.
+            raise NotImplementedError(
+                f"SDSA on Hopper needs a {model_config.dtype} KV cache, "
                 f"got {self.data_type}."
             )
         # Top-k slots index one-token pages of a single KV head.
@@ -306,6 +315,16 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 row_to_batch=forward_batch.req_pool_indices[requests].to(torch.int32),
                 dsa_graph_safe=True,
             )
+            if self.fa4_core:
+                self._fa4_sparse(
+                    q[start:end],
+                    kv_cache,
+                    slots,
+                    context_lens.clamp(max=topk),
+                    softmax_scale=bmm1_scale,
+                    out=out[start:end],
+                )
+                continue
             o = trtllm_batch_decode_with_kv_cache(
                 query=q[start:end],
                 kv_cache=kv_cache,
@@ -323,3 +342,25 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
             )
             out[start:end] = o.reshape(end - start, -1)
         return out
+
+    @staticmethod
+    def _fa4_sparse(q, kv_cache, slots, lengths, *, softmax_scale, out) -> None:
+        """Each query row as an FA4 batch of one token whose page table is its
+        top-k slots over one-token pages."""
+        from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+            _flash_attn_fwd,
+        )
+
+        rows, num_heads, head_dim = q.shape
+        k_cache, v_cache = kv_cache
+        _flash_attn_fwd(
+            q[:, None],
+            k_cache.view(-1, 1, 1, head_dim),
+            v_cache.view(-1, 1, 1, head_dim),
+            page_table=slots,
+            seqused_k=lengths,
+            softmax_scale=softmax_scale,
+            out=out.view(rows, 1, num_heads, head_dim),
+            # Split-KV measured slower than one split on H100.
+            num_splits=1,
+        )
