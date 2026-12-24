@@ -14,6 +14,23 @@ import triton.language as tl
 from sglang.kernels.jit.utils import is_arch_support_pdl
 
 
+# SGLang replaces triton.next_power_of_2 with a Python function at import time.
+@triton.constexpr_function
+def _padded_width(dim):
+    return 1 << (dim - 1).bit_length() if dim > 0 else 1
+
+
+@triton.jit
+def _head_offsets(row_mask, DIM: tl.constexpr):
+    # Only tl.arange needs padding. Keep the logical width for addressing K and V.
+    BLOCK_DIM: tl.constexpr = _padded_width(DIM)
+    cols = tl.arange(0, BLOCK_DIM)
+    mask = row_mask[:, None]
+    if DIM != BLOCK_DIM:
+        mask = mask & (cols[None, :] < DIM)
+    return cols, mask
+
+
 @triton.jit
 def _v0_kernel(
     k_nope_ptr,
@@ -44,35 +61,33 @@ def _v0_kernel(
     pid_h = tl.program_id(1)
     t_idx = pid_s * BLOCK_S + tl.arange(0, BLOCK_S)
     t_mask = t_idx < s_total
-    nope_idx = tl.arange(0, QK_NOPE)
-    rope_idx = tl.arange(0, QK_ROPE)
-    v_idx = tl.arange(0, V_HEAD)
+    nope_idx, nope_mask = _head_offsets(t_mask, QK_NOPE)
+    rope_idx, rope_mask = _head_offsets(t_mask, QK_ROPE)
+    v_idx, v_mask = _head_offsets(t_mask, V_HEAD)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_wait()
     nope_off = (
         t_idx[:, None] * k_nope_stride_t + pid_h * k_nope_stride_h + nope_idx[None, :]
     )
-    k_nope = tl.load(k_nope_ptr + nope_off, mask=t_mask[:, None])
+    k_nope = tl.load(k_nope_ptr + nope_off, mask=nope_mask)
     pe_off = t_idx[:, None] * k_pe_stride_t + rope_idx[None, :]
-    k_pe = tl.load(k_pe_ptr + pe_off, mask=t_mask[:, None])
+    k_pe = tl.load(k_pe_ptr + pe_off, mask=rope_mask)
     v_off = t_idx[:, None] * v_stride_t + pid_h * v_stride_h + v_idx[None, :]
-    v = tl.load(v_ptr + v_off, mask=t_mask[:, None])
+    v = tl.load(v_ptr + v_off, mask=v_mask)
     k_nope_fp8 = (k_nope.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
     k_pe_fp8 = (k_pe.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
     v_fp8 = (v.to(tl.float32) * v_scale_inv).to(FP8_DTYPE)
     k_out_base = t_idx[:, None] * k_out_stride_t + pid_h * k_out_stride_h
-    tl.store(
-        k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=t_mask[:, None]
-    )
+    tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=nope_mask)
     tl.store(
         k_out_ptr + k_out_base + QK_NOPE + rope_idx[None, :],
         k_pe_fp8,
-        mask=t_mask[:, None],
+        mask=rope_mask,
     )
     v_out_off = (
         t_idx[:, None] * v_out_stride_t + pid_h * v_out_stride_h + v_idx[None, :]
     )
-    tl.store(v_out_ptr + v_out_off, v_fp8, mask=t_mask[:, None])
+    tl.store(v_out_ptr + v_out_off, v_fp8, mask=v_mask)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -112,35 +127,35 @@ def _v1_flat_kernel(
     mask = pair_idx < total
     t_idx = pair_idx // num_heads
     h_idx = pair_idx % num_heads
-    nope_idx = tl.arange(0, QK_NOPE)
-    rope_idx = tl.arange(0, QK_ROPE)
-    v_idx_ = tl.arange(0, V_HEAD)
+    nope_idx, nope_mask = _head_offsets(mask, QK_NOPE)
+    rope_idx, rope_mask = _head_offsets(mask, QK_ROPE)
+    v_idx, v_mask = _head_offsets(mask, V_HEAD)
     nope_off = (
         t_idx[:, None] * k_nope_stride_t
         + h_idx[:, None] * k_nope_stride_h
         + nope_idx[None, :]
     )
-    k_nope = tl.load(k_nope_ptr + nope_off, mask=mask[:, None])
+    k_nope = tl.load(k_nope_ptr + nope_off, mask=nope_mask)
     pe_off = t_idx[:, None] * k_pe_stride_t + rope_idx[None, :]
-    k_pe = tl.load(k_pe_ptr + pe_off, mask=mask[:, None])
-    v_off = t_idx[:, None] * v_stride_t + h_idx[:, None] * v_stride_h + v_idx_[None, :]
-    v = tl.load(v_ptr + v_off, mask=mask[:, None])
+    k_pe = tl.load(k_pe_ptr + pe_off, mask=rope_mask)
+    v_off = t_idx[:, None] * v_stride_t + h_idx[:, None] * v_stride_h + v_idx[None, :]
+    v = tl.load(v_ptr + v_off, mask=v_mask)
     k_nope_fp8 = (k_nope.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
     k_pe_fp8 = (k_pe.to(tl.float32) * k_scale_inv).to(FP8_DTYPE)
     v_fp8 = (v.to(tl.float32) * v_scale_inv).to(FP8_DTYPE)
     k_out_base = t_idx[:, None] * k_out_stride_t + h_idx[:, None] * k_out_stride_h
-    tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=mask[:, None])
+    tl.store(k_out_ptr + k_out_base + nope_idx[None, :], k_nope_fp8, mask=nope_mask)
     tl.store(
         k_out_ptr + k_out_base + QK_NOPE + rope_idx[None, :],
         k_pe_fp8,
-        mask=mask[:, None],
+        mask=rope_mask,
     )
     v_out_off = (
         t_idx[:, None] * v_out_stride_t
         + h_idx[:, None] * v_out_stride_h
-        + v_idx_[None, :]
+        + v_idx[None, :]
     )
-    tl.store(v_out_ptr + v_out_off, v_fp8, mask=mask[:, None])
+    tl.store(v_out_ptr + v_out_off, v_fp8, mask=v_mask)
     if ENABLE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
