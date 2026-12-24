@@ -5,20 +5,14 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.layers.moe.fused_moe_triton import layer as moe_layer
-from sglang.srt.layers.quantization.fp8 import Fp8MoEMethod
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
+from sglang.srt.runtime_context import SpawnRanks, publish, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
-
-
-def _fp8_method():
-    method = object.__new__(Fp8MoEMethod)
-    method.block_quant = False
-    method.use_mxfp8 = False
-    method.is_fp4_expert = False
-    return method
 
 
 def _layer(*, gpt_oss):
@@ -35,6 +29,16 @@ def _layer(*, gpt_oss):
 
 
 class TestGluonMoeValidation(CustomTestCase):
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        # Both quant methods read the configured MoE runner when constructed.
+        publish(
+            ServerArgs(model_path="dummy", device="cpu"),
+            role="test",
+            ranks=SpawnRanks(world_rank=0),
+        )
+
     def _validate(self, layer, quant_method):
         with patch.object(
             moe_layer,
@@ -47,17 +51,15 @@ class TestGluonMoeValidation(CustomTestCase):
         """A per-tensor FP8 model that is not GPT-OSS used to pass this check and
         crash after the full weight load; it must raise a clear error up front."""
         with self.assertRaisesRegex(ValueError, "only for GPT-OSS") as raised:
-            self._validate(_layer(gpt_oss=False), _fp8_method())
+            self._validate(_layer(gpt_oss=False), Fp8MoEMethod(Fp8Config()))
         self.assertIn("expert biases", str(raised.exception))
 
     def test_bf16_gpt_oss_is_told_it_needs_fp8(self):
         with self.assertRaisesRegex(ValueError, "per-tensor FP8"):
-            self._validate(
-                _layer(gpt_oss=True), object.__new__(UnquantizedFusedMoEMethod)
-            )
+            self._validate(_layer(gpt_oss=True), UnquantizedFusedMoEMethod())
 
     def test_gpt_oss_fp8_is_accepted(self):
-        self._validate(_layer(gpt_oss=True), _fp8_method())
+        self._validate(_layer(gpt_oss=True), Fp8MoEMethod(Fp8Config()))
 
 
 if __name__ == "__main__":
