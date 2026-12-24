@@ -7,6 +7,11 @@ listener closed."""
 import ctypes
 import os
 import signal
+import socket
+import time
+from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -16,10 +21,12 @@ from sglang.srt.runtime_context import (
     create_context,
     use_context,
 )
+from sglang.srt.rust_server import shutdown as rust_shutdown
 from sglang.srt.rust_server.server import (
     DRAIN_CLOSED,
     DRAIN_DRAINING,
     DRAIN_FORCE_REQUESTED,
+    PDShutdownDrain,
     RustServer,
     claim_sigterm_before_compiles,
 )
@@ -47,12 +54,19 @@ class _FakeServer:
         self.held = False
         self.release_calls = 0
         self.releases = 0
+        self.scheduler_idle = False
+        self.idle_reports = []
+        self.pending = []
         self.read_fd, self.write_fd = os.pipe()
         os.set_blocking(self.read_fd, False)
         os.set_blocking(self.write_fd, False)
 
     def recv_requests(self, limit):
-        return []
+        out, self.pending = self.pending[:limit], self.pending[limit:]
+        return out
+
+    def recv_requests_with_idle_report(self, limit):
+        return self.recv_requests(limit), self.scheduler_idle if self.drains else None
 
     def drain_complete(self):
         return self.complete
@@ -65,6 +79,10 @@ class _FakeServer:
         if any(self.drains):
             state |= DRAIN_FORCE_REQUESTED
         return state | (DRAIN_CLOSED if self.closed else 0)
+
+    def report_scheduler_idle(self, idle):
+        self.scheduler_idle = idle
+        self.idle_reports.append(idle)
 
     def hold_drain_end(self):
         assert not self.drains, "held after the drain began"
@@ -253,6 +271,268 @@ def test_claimed_sigterm_survives_an_llvm_style_restore(restore_sigterm):
     assert handler not in (None, 0), "SIGTERM is back at SIG_DFL"
     os.kill(os.getpid(), signal.SIGTERM)
     assert fake.drains == [False]
+
+
+def _notify(name, payload):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+        sock.sendto(payload, "\0" + name)
+
+
+def _name():
+    return f"sglang-drain-unit-{os.getpid()}-{time.monotonic_ns()}"
+
+
+def test_sigterm_relay_accepts_only_the_drain_notification():
+    name = _name()
+    drain = rust_shutdown.RustServerSigtermDrain([], [], None, name)
+    try:
+        drain._on_sigterm()
+        _notify(name, b"not drained")
+        drain._poll_notify()
+        assert not drain._drain_ended
+        _notify(name, b"drained")
+        drain.wait()
+        assert drain._drain_ended
+        assert not drain._adopted_listener_drain
+    finally:
+        drain._notify.close()
+
+
+def test_unowned_sender_cannot_adopt_rpc_shutdown():
+    name = _name()
+    # The datagrams contain our real SCM_CREDENTIALS, not the registered PID.
+    listener = SimpleNamespace(pid=os.getppid(), exitcode=0)
+    drain = rust_shutdown.RustServerSigtermDrain([], [listener], None, name)
+    try:
+        for payload in (b"rpc-started", b"rpc-drained", b"rpc-unconfirmed", b"drained"):
+            _notify(name, payload)
+        drain.wait()
+        assert not drain._sigterm_received
+        assert not drain._drain_ended
+        assert not drain._rpc_requested
+    finally:
+        drain._notify.close()
+
+
+@pytest.mark.parametrize(
+    "reports,expected_status",
+    [
+        ([b"rpc-drained"], 0),
+        ([b"rpc-unconfirmed"], os.EX_TEMPFAIL),
+        ([], os.EX_TEMPFAIL),
+        ([b"rpc-unconfirmed", b"rpc-drained"], os.EX_TEMPFAIL),
+        ([b"rpc-drained", b"rpc-unconfirmed"], os.EX_TEMPFAIL),
+        ([b"drained"], os.EX_TEMPFAIL),
+    ],
+)
+def test_rpc_requires_owned_clean_terminal_even_after_scheduler_exit(
+    reports, expected_status
+):
+    name = _name()
+    # Already reaped. The last terminal may still be in the notification socket.
+    listener = SimpleNamespace(pid=os.getpid(), exitcode=0, is_alive=lambda: False)
+    drain = rust_shutdown.RustServerSigtermDrain([listener], [listener], None, name)
+    try:
+        _notify(name, b"rpc-started")
+        for payload in reports:
+            _notify(name, payload)
+        if expected_status:
+            with pytest.raises(SystemExit) as error:
+                drain.wait()
+            assert error.value.code == expected_status
+        else:
+            drain.wait()
+    finally:
+        drain._notify.close()
+
+
+def test_rpc_drain_kills_a_wedged_scheduler_and_reports_failure(monkeypatch):
+    class WedgedScheduler:
+        pid = os.getpid()
+        exitcode = None
+
+        def is_alive(self):
+            return self.exitcode is None
+
+        def kill(self):
+            self.exitcode = -signal.SIGKILL
+
+    proc = WedgedScheduler()
+    name = _name()
+    drain = rust_shutdown.RustServerSigtermDrain([proc], [proc], None, name)
+    monkeypatch.setattr(rust_shutdown, "_SCHEDULER_EXIT_TIMEOUT_SECS", 0)
+    # The current process is the credentialled sender; intercept its SIGTERM.
+    monkeypatch.setattr(os, "kill", lambda pid, sig: None)
+    try:
+        _notify(name, b"rpc-started")
+        _notify(name, b"rpc-drained")
+        with pytest.raises(SystemExit) as error:
+            drain.wait()
+        assert error.value.code == os.EX_TEMPFAIL
+        assert proc.exitcode == -signal.SIGKILL
+        assert drain._adopted_listener_drain
+    finally:
+        drain._notify.close()
+
+
+@pytest.mark.parametrize("mode", ["prefill", "decode"])
+@pytest.mark.parametrize("enabled", [False, True])
+def test_listener_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
+
+    def pd_queue():
+        manager = SimpleNamespace(_track_partial_room_quiescence=False)
+        manager.enable_shutdown_drain = partial(
+            MooncakeKVManager.enable_shutdown_drain, manager
+        )
+        return SimpleNamespace(kv_manager=manager)
+
+    prefill, decode = pd_queue(), pd_queue()
+    drain = PDShutdownDrain(lambda: True, Mock(return_value=True)) if enabled else None
+    server = RustServer(pd_fake_server, http_port=0)
+    server.install_sigterm_drain(pd_shutdown=drain)
+    server.bind_pd_queues(DisaggregationMode(mode), prefill, decode)
+
+    for role, queue in (("prefill", prefill), ("decode", decode)):
+        tracking = queue.kv_manager._track_partial_room_quiescence
+        assert tracking is (enabled and role == mode), role
+
+
+@pytest.fixture
+def pd_fake_server(restore_sigterm):
+    fake = _FakeServer()
+    yield fake
+    signal.set_wakeup_fd(-1)
+    os.close(fake.read_fd)
+    os.close(fake.write_fd)
+
+
+def test_pd_drain_reports_scheduler_idle_only_while_draining(pd_fake_server):
+    """Prefill/Decode drain reports idle/busy to the native gate; non-draining
+    polls must not evaluate the heavy callback."""
+    fake = pd_fake_server
+    server = RustServer(fake, http_port=0)
+    scan = Mock(return_value=True)
+    drain = PDShutdownDrain(lambda: True, scan)
+    queue = Mock()
+    queue.kv_manager.is_shutdown_quiescent.return_value = True
+    drain.bind(queue)
+    server.install_sigterm_drain(pd_shutdown=drain)
+    assert server.drain(8) == []
+    scan.assert_not_called()
+    assert fake.idle_reports == []
+
+    fake.begin_drain(False)
+    assert server.drain(8) == []
+    scan.assert_called_once_with(require_empty_request_lists=True)
+    assert fake.idle_reports == [True]
+    assert server.drain(8) == []
+    assert fake.idle_reports == [True]  # unchanged since the last poll
+    fake.scheduler_idle = False  # Rust admitted work and invalidated the report
+    assert server.drain(8) == []
+    assert fake.idle_reports == [True, True]
+
+
+def test_pd_drain_pending_out_and_busy_callback_report_busy(pd_fake_server):
+    fake = pd_fake_server
+    server = RustServer(fake, http_port=0)
+    # The scheduler may still own a request after the API reader disappears.
+    scan = Mock(return_value=False)
+    drain = PDShutdownDrain(lambda: True, scan)
+    queue = Mock()
+    queue.kv_manager.is_shutdown_quiescent.return_value = True
+    drain.bind(queue)
+    server.install_sigterm_drain(pd_shutdown=drain)
+    fake.begin_drain(False)
+    assert server.drain(8) == []
+    assert fake.idle_reports == []  # Rust already knows the scheduler is busy
+
+    scan.return_value = True
+    assert server.drain(8) == []
+    assert fake.idle_reports == [True]
+
+    # A newly received request is not in the scheduler lists yet. An old
+    # idle snapshot must not close the listener before it is admitted.
+    class _Req:
+        header = b""
+        buffers = []
+
+    fake.pending = [_Req()]
+    server._admit = lambda header, buffers: object()
+    out = server.drain(8)
+    assert len(out) == 1
+    assert fake.idle_reports == [True, False]
+
+
+def test_pd_drain_checks_transfers_around_the_idle_scan():
+    batch_empty = Mock(return_value=True)
+    scan = Mock(return_value=True)
+    drain = PDShutdownDrain(batch_empty, scan)
+    assert not drain.is_idle()  # Queue initialization has not completed.
+
+    queue = Mock()
+    drain.bind(queue)
+    manager = queue.kv_manager
+    batch_empty.return_value = False
+    assert not drain.is_idle()
+    manager.is_shutdown_quiescent.assert_not_called()
+
+    batch_empty.return_value = True
+    queue.kv_manager = None
+    assert not drain.is_idle()
+    queue.kv_manager = manager
+    manager.is_shutdown_quiescent.return_value = False
+    assert not drain.is_idle()
+    scan.assert_not_called()
+
+    # A transfer worker becomes busy while the scheduler waits on HiCache.
+    manager.is_shutdown_quiescent.side_effect = [True, False]
+    assert not drain.is_idle()
+    scan.assert_called_once_with(require_empty_request_lists=True)
+
+
+@pytest.mark.parametrize(
+    "mode,options,supported",
+    [
+        ("prefill", {}, True),
+        ("decode", {}, True),
+        ("null", {}, False),
+        ("decode", {"disaggregation_transfer_backend": "nixl"}, False),
+        ("prefill", {"disaggregation_transfer_backend": "mori"}, False),
+        ("prefill", {"tp_size": 2}, False),
+        ("decode", {"tp_size": 2, "attn_cp_size": 2}, False),
+        ("decode", {"pp_size": 2}, False),
+        ("decode", {"dp_size": 2}, False),
+        ("decode", {"nnodes": 2}, False),
+        ("prefill", {"enable_pd_role_switch": True}, False),
+        ("prefill", {"grpc_port": None}, False),
+        ("prefill", {"admin_api_key": None}, False),
+    ],
+)
+def test_pd_shutdown_capability_fails_closed(mode, options, supported):
+    from sglang.srt.environ import envs
+    from sglang.srt.runtime_context import get_context
+    from sglang.srt.rust_server.config import supports_pd_shutdown_drain
+
+    fields = {
+        "disaggregation_mode": mode,
+        "disaggregation_transfer_backend": "mooncake",
+        "grpc_port": 30001,
+        "admin_api_key": "admin",
+        **options,
+    }
+    with (
+        get_context().override_server_args(**fields),
+        envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.override(True),
+        envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(True),
+    ):
+        assert supports_pd_shutdown_drain() is supported
+        if supported:
+            with envs.SGLANG_ENABLE_NATIVE_SHUTDOWN_RPC.override(False):
+                assert not supports_pd_shutdown_drain()
+            with envs.SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE.override(False):
+                assert not supports_pd_shutdown_drain()
 
 
 if __name__ == "__main__":

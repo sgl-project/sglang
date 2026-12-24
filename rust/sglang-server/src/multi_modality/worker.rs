@@ -2222,16 +2222,16 @@ mod tests {
         use crate::message::response::ResponseSink;
         use crate::utils::fsm::RequestState;
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        Request {
-            rid: rid.to_string().into(),
-            state: RequestState::Encoding,
-            sink: ResponseSink::Local(tx),
-            kind: RequestKind::Generate(Box::new(GenerateRequest {
+        Request::for_test(
+            rid.to_string().into(),
+            RequestState::Encoding,
+            ResponseSink::Local(tx),
+            RequestKind::Generate(Box::new(GenerateRequest {
                 rid: rid.to_string().into(),
                 input_ids: Some(input_ids),
                 ..Default::default()
             })),
-        }
+        )
     }
 
     /// The worker loop takes the whole request, like the tokenizer pool: on
@@ -2595,15 +2595,15 @@ mod tests {
         ));
         let (sink_tx, _sink_rx) = tokio::sync::mpsc::channel(4);
         mm_tx
-            .send(Request {
-                rid: "detok".to_string().into(),
-                state: RequestState::Encoding,
-                sink: ResponseSink::Local(sink_tx),
-                kind: RequestKind::Detokenize {
+            .send(Request::for_test(
+                "detok".to_string().into(),
+                RequestState::Encoding,
+                ResponseSink::Local(sink_tx),
+                RequestKind::Detokenize {
                     token_ids: vec![1, 2],
                     skip_special_tokens: true,
                 },
-            })
+            ))
             .unwrap();
         drop(mm_tx);
         MmWorker::new(mm_rx, tm_tx, ctx, Default::default()).run();
