@@ -124,10 +124,15 @@ def _pack_shared_full(moe, shared, tp):
     )
 
 
+def _prefills() -> bool:
+    """A PD decode server takes no prompt, so it holds no full-width weights."""
+    return tp4_enabled() and get_disagg().disaggregation_mode != "decode"
+
+
 @torch.no_grad()
 def pack_before_quant(model):
     """Materialize the SP copies before the decode path transforms its weights."""
-    if not tp4_enabled():
+    if not _prefills():
         return
     tp = _tp()
     _require(
@@ -135,7 +140,6 @@ def pack_before_quant(model):
     )
     _require(model.use_gemma_norm and model.finalize_norm is None, "Gemma norms")
     gemm, moe = require_op(_GEMM), require_op(_MOE)
-    local_shared = get_disagg().disaggregation_mode != "decode"
     for layer in model.layers:
         attn = layer.self_attn
         _require(
@@ -157,7 +161,7 @@ def pack_before_quant(model):
         if layer.is_layer_sparse:
             mlp._m31_sp_shared_full = (
                 _pack_shared_full(moe, mlp.shared_experts, tp)
-                if local_shared and mlp.shared_experts is not None
+                if mlp.shared_experts is not None
                 else None
             )
         else:
@@ -250,7 +254,7 @@ class Prefill:
     """Build the TP group's IPC handoffs before sizing the KV pool."""
 
     def __init__(self, model, paired):
-        self.enabled = tp4_enabled()
+        self.enabled = _prefills()
         if not self.enabled:
             return
         tp = _tp()
