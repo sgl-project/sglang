@@ -300,5 +300,52 @@ class TestQwen4ExpAbortedForward(CustomTestCase):
         self.assertEqual(waited, ["prefetch stream"])
 
 
+class TestQwen4PLENgramHashDispatch(CustomTestCase):
+    def test_prefill_compute_ngram_ids_uses_fused_kernel(self):
+        emb = qwen4_exp.Qwen4ExpNGramEmbedding.__new__(qwen4_exp.Qwen4ExpNGramEmbedding)
+        torch.nn.Module.__init__(emb)
+        emb.ngram_size = 3
+        emb.heads_per_ngram = 8
+        emb.ngram_heads = 16
+        emb.eos_token_id = 17
+        emb.enable_ple_fusion = True
+        emb.register_buffer(
+            "layer_multipliers", torch.tensor([3, 5, 7], dtype=torch.long)
+        )
+        emb.register_buffer(
+            "ngram_heads_vocab_sizes", torch.full((16,), 97, dtype=torch.long)
+        )
+        emb.register_buffer(
+            "ngram_heads_offsets", torch.arange(16, dtype=torch.long) * 97
+        )
+
+        ngram_context = torch.arange(20, dtype=torch.long).reshape(2, 10)
+        batch = SimpleNamespace(
+            mode=ForwardMode.EXTEND,
+            ngram_context=ngram_context,
+            req_indices=torch.tensor([0, 0, 0, 1, 1], dtype=torch.long),
+            token_offsets=torch.tensor([0, 1, 2, 0, 1], dtype=torch.long),
+            use_decode_fast_path=False,
+        )
+        sentinel = torch.full((5, 16), 123, dtype=torch.long)
+        pool = SimpleNamespace(ple_window_cache=None)
+        with (
+            patch.object(qwen4_exp, "get_req_to_token_pool", return_value=pool),
+            patch(
+                "sglang.kernels.ops.embeddings.qwen4_ngram.can_fuse_qwen4_ngram_hash",
+                return_value=True,
+            ),
+            patch(
+                "sglang.kernels.ops.embeddings.qwen4_ngram.fused_qwen4_ngram_hash",
+                return_value=sentinel,
+            ) as mock_fused,
+        ):
+            out = emb.compute_ngram_ids(batch)
+        self.assertIs(out, sentinel)
+        self.assertEqual(mock_fused.call_count, 1)
+        self.assertIsNotNone(pool.ple_window_cache)
+        self.assertIsNone(pool.ple_window_cache[2])
+
+
 if __name__ == "__main__":
     unittest.main()

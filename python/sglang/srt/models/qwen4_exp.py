@@ -922,11 +922,9 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         dp_scatter(local_embeddings, embeddings.contiguous(), forward_batch)
         return local_embeddings[:semantic_tokens]
 
-    def _hash_contexts(
-        self, contexts: torch.Tensor, *, decode_sized: bool = False
-    ) -> torch.Tensor:
+    def _hash_contexts(self, contexts: torch.Tensor) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if self.enable_ple_fusion:
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
@@ -1030,10 +1028,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ]
             contexts = contexts.to(torch.long)
             pool.ple_window_cache = (batch, contexts, None)
-        return self._hash_contexts(
-            contexts,
-            decode_sized=batch.mode.is_decode() or batch.mode.is_target_verify(),
-        )
+        return self._hash_contexts(contexts)
 
 
 @triton.jit
