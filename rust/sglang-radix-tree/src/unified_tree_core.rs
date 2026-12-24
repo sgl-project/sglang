@@ -18,6 +18,7 @@ use crate::components::{
 use crate::components::{
     BASE_COMPONENT_TYPE, ComponentType, FULL, Family, MAMBA, NUM_COMPONENT_TYPES, SWA,
 };
+use crate::node::AccessEvents;
 use crate::node::Node;
 use crate::node::NodeArena;
 use crate::node::NodeSet;
@@ -1120,6 +1121,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
     /// Atoms per radix page.
     pub fn page_size(&self) -> usize {
         self.page_size
+    }
+
+    /// Report issued ticks, from the root's tick 1 on, and Full device evictions to `events`.
+    /// Panics once a tick past the root's was issued or an observer is attached.
+    pub fn set_access_events(&mut self, events: Box<dyn AccessEvents>) {
+        self.arena.set_access_events(events);
     }
 
     /// Rebuild the root, LRUs, sizes, evictable-leaf sets, and the empty
@@ -3768,6 +3775,12 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             && let Some(unbacked_tokens) = self.tracked_unbacked_tokens.as_mut()
         {
             *unbacked_tokens += device_freed;
+        }
+        if component_type == BASE_COMPONENT_TYPE && device_freed > 0 {
+            let last_access = self.arena.node(node_id).last_access_counter;
+            if let Some(events) = &mut self.arena.access_events {
+                events.full_device_release(last_access, device_freed);
+            }
         }
 
         // Detach from the targeted LRU list(s).
