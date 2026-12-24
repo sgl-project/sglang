@@ -36,10 +36,11 @@ class OpenAIServingClassify(OpenAIServingBase):
         super().__init__(tokenizer_manager)
         self.template_manager = template_manager
         self.id2label = self._get_id2label_mapping()
-        self.is_multi_label = (
-            getattr(self.tokenizer_manager.model_config.hf_config, "problem_type", None)
-            == "multi_label_classification"
+        problem_type = getattr(
+            self.tokenizer_manager.model_config.hf_config, "problem_type", None
         )
+        self.is_multi_label = problem_type == "multi_label_classification"
+        self.is_regression = problem_type == "regression"
         self.is_token_classifier = (
             self.tokenizer_manager.model_config.embedding_model_spec.task
             == EmbeddingTask.TOKEN_CLASSIFY
@@ -197,13 +198,20 @@ class OpenAIServingClassify(OpenAIServingBase):
 
     def _classify_scores(self, *, scores: Any, num_tokens: int) -> Dict[str, Any]:
         rows = self._score_rows(scores=scores, num_tokens=num_tokens)
-        probs = (
-            torch.sigmoid(rows) if self.is_multi_label else torch.softmax(rows, dim=-1)
-        ).tolist()
+        probs = self._activate(rows).tolist()
         labels = [self._label(class_id) for class_id in rows.argmax(dim=-1).tolist()]
         if not self.is_token_classifier:
             probs, labels = probs[0], labels[0]
         return {"label": labels, "probs": probs, "num_classes": rows.shape[-1]}
+
+    def _activate(self, rows: torch.Tensor) -> torch.Tensor:
+        if self.is_regression:
+            return rows
+        # Use the score width, not num_labels: reward heads have one output,
+        # but their configs often keep the default two labels.
+        if self.is_multi_label or rows.shape[-1] == 1:
+            return torch.sigmoid(rows)
+        return torch.softmax(rows, dim=-1)
 
     def _score_rows(self, *, scores: Any, num_tokens: int) -> torch.Tensor:
         # one row for a sequence, or one per input token
