@@ -403,7 +403,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 if isinstance(layer_map, dict) and lid in layer_map
                 else (lid - start_layer)
             )
-            if isinstance(k_buf_list, list) and 0 <= local_idx < len(k_buf_list):
+            if isinstance(k_buf_list, (list, tuple)) and 0 <= local_idx < len(k_buf_list):
                 k_buf = k_buf_list[local_idx]
                 v_buf = v_buf_list[local_idx]
             else:
@@ -422,12 +422,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                 kv_mode = 1
                 ks_b = (
                     k_sc_list[local_idx]
-                    if isinstance(k_sc_list, list)
+                    if isinstance(k_sc_list, (list, tuple))
                     else nat_k_sc_list[local_idx]
                 )
                 vs_b = (
                     v_sc_list[local_idx]
-                    if isinstance(v_sc_list, list)
+                    if isinstance(v_sc_list, (list, tuple))
                     else nat_v_sc_list[local_idx]
                 )
                 ks_u8 = ks_b.view(torch.uint8)
@@ -542,11 +542,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         )
 
         decode_cfg = get_exec().graph.cuda_graph_config.decode
-        max_graph_bs = (
-            max(decode_cfg.bs)
-            if (decode_cfg.backend != Backend.DISABLED and decode_cfg.bs)
-            else 32
-        )
+        max_graph_bs = 32
+        if decode_cfg.backend != Backend.DISABLED:
+            if decode_cfg.bs:
+                max_graph_bs = max(int(b) for b in decode_cfg.bs)
+            elif decode_cfg.max_bs:
+                max_graph_bs = int(decode_cfg.max_bs)
         max_sched_bs = int(get_schedule().max_running_requests or 32)
         self._max_bs = max(max_graph_bs, max_sched_bs)
         if target_model.model.config.hidden_size != self.cfg.hidden_size:
@@ -677,7 +678,8 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         self._verify_qsa_idx = torch.full(
             (5, max_ver_rows, 2056), -1, device=self.device, dtype=torch.int32
         )
-        self._verify_qsa_cols: Dict[int, int] = {lid: 512 for lid in self._qsa_lids}
+        self._verify_qsa_cols_graph: Dict[int, int] = {lid: 512 for lid in self._qsa_lids}
+        self._verify_qsa_cols_eager: Dict[int, int] = {lid: 512 for lid in self._qsa_lids}
 
         self._extend_final_hid: Optional[torch.Tensor] = None
         self._extend_aux_taps: Dict[int, torch.Tensor] = {}
@@ -771,7 +773,10 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
                             raise ValueError(f"Unsupported DSPINE2 QSA index width: {cols}")
                         c_lim = cols
                         self._verify_qsa_idx[s_idx, :n, :c_lim].copy_(topk[:, :c_lim])
-                        self._verify_qsa_cols[layer_id] = c_lim
+                        if torch.cuda.is_current_stream_capturing():
+                            self._verify_qsa_cols_graph[layer_id] = c_lim
+                        else:
+                            self._verify_qsa_cols_eager[layer_id] = c_lim
                     else:
                         self._extend_qsa_idx[layer_id] = topk
 
@@ -1033,6 +1038,16 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
     def _commit_extend_states(
         self, batch: ScheduleBatch, aux_hid: torch.Tensor
     ) -> None:
+        try:
+            self._commit_extend_states_impl(batch, aux_hid)
+        finally:
+            self._extend_final_hid = None
+            self._extend_gdn_x.clear()
+            self._extend_qsa_idx.clear()
+
+    def _commit_extend_states_impl(
+        self, batch: ScheduleBatch, aux_hid: torch.Tensor
+    ) -> None:
         ext_lens = batch.extend_lens
         if not ext_lens:
             return
@@ -1155,6 +1170,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         new_seq_lens: torch.Tensor,
         aux_hid: torch.Tensor,
         bs: int,
+        used_cuda_graph: bool = False,
     ) -> None:
         _commit_verify_states_kernel[(bs, 6)](
             self._verify_final_hid,
@@ -1175,7 +1191,12 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
         )
 
         rtt = self.model_runner.req_to_token_pool.req_to_token
-        k_raw = int(self._verify_qsa_cols.get(self._qsa_lids[0], 512))
+        cols_map = (
+            self._verify_qsa_cols_graph
+            if used_cuda_graph
+            else self._verify_qsa_cols_eager
+        )
+        k_raw = int(cols_map.get(self._qsa_lids[0], 512))
         _normalize_qsa_phys_slots_5layer_kernel[(bs, 5)](
             self._verify_qsa_idx,
             commit_lens,
@@ -1786,6 +1807,7 @@ class Qwen4DSpine2Worker(BaseSpecWorker):
             new_seq_lens=new_seq_lens,
             aux_hid=aux_hid,
             bs=bs,
+            used_cuda_graph=bool(can_run_cuda_graph),
         )
         logits_output.hidden_states = None
 
