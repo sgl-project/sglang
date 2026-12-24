@@ -24,6 +24,20 @@ register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=20, suite="base-b-test-1-gpu-large-amd")
 
 
+def _verify_chain(kind: str, *, cuda_graph: bool = False):
+    runner = "runner_cuda_graph" if cuda_graph else "runner"
+    case = LightningAttentionCase(
+        name=f"{runner}_{kind}_verify_lightning_chain",
+        backend="triton",
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        num_heads=2,
+        page_size=16,
+        prefix_lens=(4, 7),
+        extend_lens=(3, 3),
+    )
+    return case, 1, kind
+
+
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
 class TestTritonLightningBackendCorrectness(CustomTestCase):
     CASES = make_lightning_cases("triton")
@@ -48,75 +62,10 @@ class TestTritonLightningBackendCorrectness(CustomTestCase):
     # chain (topk=1) shape is covered. The non-EAGLE chain spec kinds
     # (frozen_kv_mtp, dflash, ngram) match the chain-only contract and
     # pass against the seg_la recurrence reference.
-    EAGLE_VERIFY_CASES = (
-        (
-            LightningAttentionCase(
-                name="runner_eagle_verify_lightning_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-        (
-            LightningAttentionCase(
-                name="runner_frozen_kv_mtp_verify_lightning_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "frozen_kv_mtp",
-        ),
-        (
-            LightningAttentionCase(
-                name="runner_dflash_verify_lightning_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "dflash",
-        ),
-        (
-            LightningAttentionCase(
-                name="runner_ngram_verify_lightning_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "ngram",
-        ),
+    EAGLE_VERIFY_CASES = tuple(
+        _verify_chain(kind) for kind in ("eagle", "frozen_kv_mtp", "dflash", "ngram")
     )
-    EAGLE_VERIFY_CUDA_GRAPH_CASES = (
-        (
-            LightningAttentionCase(
-                name="runner_cuda_graph_eagle_verify_lightning_chain",
-                backend="triton",
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                num_heads=2,
-                page_size=16,
-                prefix_lens=(4, 7),
-                extend_lens=(3, 3),
-            ),
-            1,
-            "eagle",
-        ),
-    )
+    EAGLE_VERIFY_CUDA_GRAPH_CASES = (_verify_chain("eagle", cuda_graph=True),)
 
     def test_projected_lightning_attention_cases(self):
         for case in self.CASES:

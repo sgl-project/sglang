@@ -39,6 +39,7 @@ from sglang.srt.layers.dcp import (
     get_dcp_lens,
 )
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.cuda_graph_config import (
@@ -77,6 +78,7 @@ if _is_cuda:
     from sgl_kernel.utils import is_arch_support_pdl
 if _is_hip:
     from sglang.srt.layers.attention import triton_backend_hip as _hip
+    from sglang.srt.layers.attention import triton_draft_hip as _draft_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
@@ -209,6 +211,8 @@ class TritonAttnBackend(AttentionBackend):
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
+    # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
+    gqa_draft_kv_ring_hip: Optional[DFlashDraftKVRing] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
@@ -307,6 +311,14 @@ class TritonAttnBackend(AttentionBackend):
             self.topk,
             self.use_mla,
             self.use_verify_splitkv,
+        )
+        # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
+        # SWA verify kernel + one-launch verify metadata.
+        self._use_dflash_draft_verify = (
+            _is_hip
+            and model_runner.is_draft_worker
+            and model_runner.spec_algorithm.is_dflash_family()
+            and not self.use_mla
         )
         # gfx1151 verify attention reads full-space slot ids straight from req_to_token
         self.use_verify_gfx115 = (
@@ -713,6 +725,21 @@ class TritonAttnBackend(AttentionBackend):
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
+        ring_rails = (
+            _draft_hip.ring_window_rails(
+                self,
+                req_pool_indices,
+                lens,
+                bs,
+                with_offsets=with_offsets,
+                graph=graph,
+                aligned=aligned,
+            )
+            if _is_hip
+            else None
+        )
+        if ring_rails is not None:
+            return ring_rails
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -853,6 +880,49 @@ class TritonAttnBackend(AttentionBackend):
     ):
         """Fill all cuda-graph buffers for target_verify mode."""
         num_tokens_per_req = self._target_verify_num_tokens_per_req(spec_info)
+        windows = self.window_lengths
+        if (
+            self._use_dflash_draft_verify
+            and not self.verify_reads_window_kv_only
+            and (spec_info is None or spec_info.custom_mask is None)
+            and not self.runner_ids.reads_are_translated
+            and not isinstance(self.token_to_kv_pool, BaseSWAKVPool)
+            and set(windows) <= {IdSpaceKind.FULL.value}
+            and self.dcp_size == 1
+            and seq_lens.shape[0] == bs
+            and bs <= 1024
+        ):
+            from sglang.kernels.ops.attention.dflash_draft_verify_metadata import (
+                fill_draft_verify_metadata,
+            )
+
+            name = IdSpaceKind.FULL.value
+            swa = name in windows
+            fill_draft_verify_metadata(
+                bs=bs,
+                seq_lens=seq_lens,
+                req_pool_indices=req_pool_indices,
+                req_to_token=self.req_to_token,
+                num_tokens_per_req=num_tokens_per_req,
+                qo_indptr=self.qo_indptr,
+                kv_indptr=self.kv_indptr,
+                kv_indices=self.cuda_graph_kv_indices,
+                mask_indptr=self.mask_indptr,
+                window_size=windows[name] if swa else None,
+                window_kv_indptr=self.window_kv_indptr[name] if swa else None,
+                window_kv_indices=(
+                    self.cuda_graph_window_kv_indices[name] if swa else None
+                ),
+                window_kv_offsets=(
+                    self.cuda_graph_window_kv_offsets[name] if swa else None
+                ),
+            )
+            return (
+                self.qo_indptr[: bs + 1],
+                self.kv_indptr[: bs + 1],
+                None,
+                self.mask_indptr[: bs + 1],
+            )
         qo_indptr = self.qo_indptr[: bs + 1]
         qo_indptr[: bs + 1] = torch.arange(
             0,
@@ -1091,8 +1161,12 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read a DFLASH MLA draft's window keys from its per-request KV ring; only
-        ROCm's DCP window verify admits the ring on this backend."""
+        """Read the draft's window keys from its per-request KV ring, on ROCm only;
+        a GQA DSpark draft reads it in window rails, a DFLASH MLA draft in DCP verify."""
+        if _is_hip and not self.use_mla:
+            self.gqa_draft_kv_ring_hip = ring
+            self.verify_reads_window_kv_only = True
+            return
         assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
         self.mla_dcp_window_verify.draft_kv_ring = ring
 
@@ -2091,6 +2165,56 @@ class TritonAttnBackend(AttentionBackend):
             k_descale = 1.0
             v_descale = 1.0
 
+        # ROCm DFlash draft block (TARGET_VERIFY on the draft runner): split-KV
+        # GQA-packed sliding-window kernel; reads the strided q/k/v directly.
+        if (
+            self._use_dflash_draft_verify
+            and k is not None
+            and v is not None
+            and score_mod is None
+            and aux_tensors is None
+            and k_descale == 1.0
+            and v_descale == 1.0
+            and self.forward_metadata.custom_mask is None
+            and forward_batch.forward_mode.is_target_verify()
+        ):
+            from sglang.kernels.ops.attention import dflash_draft_swa_verify as _dsv
+
+            q3 = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
+            k3 = k.view(-1, layer.tp_k_head_num, layer.qk_head_dim)
+            v3 = v.view(-1, layer.tp_v_head_num, layer.v_head_dim)
+            k_buf = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
+            v_buf = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+            if _dsv.can_handle(
+                q3,
+                k3,
+                v3,
+                k_buf,
+                v_buf,
+                self.forward_metadata.qo_indptr,
+                self.forward_metadata.max_extend_len,
+                causal=causal,
+                sinks=sinks,
+                logit_cap=logits_soft_cap,
+                xai_temperature_len=layer.xai_temperature_len,
+                score_mod=score_mod,
+            ):
+                _dsv.draft_swa_verify_fwd(
+                    q3,
+                    k3,
+                    v3,
+                    o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
+                    k_buf,
+                    v_buf,
+                    self.forward_metadata.qo_indptr,
+                    kv_indptr,
+                    kv_indices,
+                    self.forward_metadata.max_extend_len,
+                    layer.scaling,
+                    sliding_window_size,
+                )
+                return o
+
         if (
             self.use_verify_gfx115
             and forward_batch.forward_mode.is_target_verify()
@@ -2370,7 +2494,9 @@ class TritonAttnBackend(AttentionBackend):
             dtype=torch.float32,
         )
 
-        # Select the replicated K/V heads matching this rank's Q shard.
+        # Select the replicated K/V heads matching this rank's Q shard into
+        # separate locals so `k`/`v` keep the full `layer.tp_k_head_num` head
+        # count for `empty_k`/`empty_v` in the prefix attention pass below.
         if k.numel() > 0:
             if layer.tp_k_head_num > 1:
                 kv_head_start = (
@@ -2380,14 +2506,17 @@ class TritonAttnBackend(AttentionBackend):
                     (group.rank_in_group + 1) * layer.tp_k_head_num // group.world_size,
                     kv_head_start + 1,
                 )
-                k = k[:, kv_head_start:kv_head_end]
-                v = v[:, kv_head_start:kv_head_end]
+                k_local = k[:, kv_head_start:kv_head_end]
+                v_local = v[:, kv_head_start:kv_head_end]
+            else:
+                k_local = k
+                v_local = v
 
             empty_kv_indptr = torch.zeros_like(kv_indptr)
             self.extend_attention_fwd(
                 q_local,
-                k.contiguous(),
-                v.contiguous(),
+                k_local.contiguous(),
+                v_local.contiguous(),
                 current_out,
                 k_buffer,
                 v_buffer,

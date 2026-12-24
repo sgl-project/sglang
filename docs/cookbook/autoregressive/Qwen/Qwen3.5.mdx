@@ -3,9 +3,13 @@ title: Qwen3.5
 metatags:
     description: "Deploy Qwen3.5 with SGLang - flagship Qwen model with unified vision-language foundation, hybrid architecture, and scalable reasoning."
 modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
 
-import { Qwen35Deployment } from '/src/snippets/autoregressive/qwen35-deployment.jsx'
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/Qwen/qwen35.jsx";
 
 ## 1. Model Introduction
 
@@ -112,7 +116,7 @@ docker pull lmsysorg/sglang-rocm:v0.5.23-rocm720-mi35x-20261109
 
 For the full Docker setup and other installation methods, please refer to the [official SGLang installation guide](../../../docs/get-started/install).
 
-For the Atlas A3 setup and the quantized checkpoint, see [Ascend NPU deployment](#3-4-ascend-npu-deployment).
+For the Atlas A3 setup and checkpoints, see [Ascend NPU deployment](#3-4-ascend-npu-deployment).
 
 ## 3. Model Deployment
 
@@ -122,7 +126,7 @@ This section provides deployment configurations optimized for different hardware
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform and capabilities.
 
-<Qwen35Deployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
@@ -134,12 +138,12 @@ This section provides deployment configurations optimized for different hardware
 - **Watchdog timeout:** Increase `--watchdog-timeout` to `1200` or higher for this large model, as weight loading can take significant time.
 - **Mamba Radix Cache**: Qwen3.5's hybrid Gated Delta Networks architecture supports two mamba scheduling strategies via `--mamba-radix-cache-strategy`:
   - **V1 (`no_buffer`)**: Default. No overlap scheduler, lower memory usage. Required for AMD MI GPUs.
-  - **V2 (`extra_buffer`)**: Enables overlap scheduling and branching point caching with `--mamba-radix-cache-strategy extra_buffer --page-size 64`. Requires FLA kernel backend (NVIDIA GPUs only). Trades higher mamba state memory for better throughput. Strictly superior in non-KV-cache-bound scenarios; in KV-cache-bound cases, weigh the overlap scheduling benefit against reduced max concurrency. `--page-size` must satisfy `FLA_CHUNK_SIZE % page_size == 0` or `page_size % FLA_CHUNK_SIZE == 0` (`FLA_CHUNK_SIZE` is currently 64).
+  - **V2 (`extra_buffer`)**: Enables overlap scheduling and branching point caching with `--mamba-radix-cache-strategy extra_buffer --page-size 64`. Requires FLA kernel backend (NVIDIA GPUs) or, on Intel Arc Pro B-Series GPUs (BMG), the `intel_xpu` GDN kernels selected per phase (`--linear-attn-decode-backend intel_xpu --linear-attn-prefill-backend intel_xpu`). Trades higher mamba state memory for better throughput. Strictly superior in non-KV-cache-bound scenarios; in KV-cache-bound cases, weigh the overlap scheduling benefit against reduced max concurrency. `--page-size` must satisfy `FLA_CHUNK_SIZE % page_size == 0` or `page_size % FLA_CHUNK_SIZE == 0` (`FLA_CHUNK_SIZE` is currently 64).
 - The `--mem-fraction-static` flag is recommended for optimal memory utilization, adjust it based on your hardware and workload.
 - Context length defaults to 262,144 tokens. If you encounter OOM errors, consider reducing it, but maintain at least 128K to preserve thinking capabilities.
 - To speed up weight loading for this large model, add `--model-loader-extra-config='{"enable_multithread_load": "true","num_threads": 64}'` to the launch command.
 - **CUDA IPC Transport**: Pass `--mm-feature-transport cuda_ipc` to use CUDA IPC for transferring multimodal features, significantly improving TTFT (Time To First Token). Note: this consumes additional memory proportional to image size, so you may need to lower `--mem-fraction-static` or `--max-running-requests`.
-- **Multimodal Attention Backend**: Use `--mm-attention-backend fa3` on H100/H200 for better vision performance, or `--mm-attention-backend fa4` on B200/B300.
+- **Multimodal Attention Backend**: Use `--mm-attention-backend fa3` on H100/H200 for better vision performance, or `--mm-attention-backend fa4` on B200/B300. On SM120 GPUs (RTX PRO 6000, RTX 5090), use `--mm-attention-backend auto`: during the startup warmup it times the available kernels on representative image and video shapes and keeps the fastest per shape. On a 130-frame video it runs the vision tower 1.9x faster than the default on an RTX PRO 6000 and 1.6x faster on an RTX 5090. On an RTX PRO 6000 the first start adds about 62 s while it measures if the kernels' own compile caches are empty too, as in a new container, and about 26 s if they are not; later starts read the cached choices and add under 1 s. Both caches are under `~/.cache` by default, so mount it into the container to keep them across restarts.
 - **B200 (FP8)**: Add `--flashinfer-allreduce-fusion-backend auto` for optimized throughput on Blackwell.
 - **B200 / B300 (FP8 MoE)**: Add `--moe-runner-backend flashinfer_trtllm` to route the fused MoE through the trtllm-gen kernels on Blackwell. This is not picked up automatically — SGLang's auto-selection of `flashinfer_trtllm` is limited to the DeepSeek architecture family, so an FP8 Qwen3.5 MoE run otherwise falls back to the Triton MoE runner. It applies to the MoE sizes (397B-A17B / 122B-A10B / 35B-A3B); the dense sizes have no MoE layers. The NVFP4 recipes already set it.
 - **B200 / B300 (FP8)**: Add `--linear-attn-prefill-backend flashinfer` to run GDN (linear attention) prefill on the FlashInfer CuTe-DSL kernel. SGLang auto-selects it only inside a narrow validated domain (a chunked prefill size of at most 8192 and a bfloat16 mamba state pool, among other conditions), which these FP8 recipes fall outside of, so the override has to be explicit. Requires CUDA 13+ and flashinfer >= 0.6.14 — SGLang raises at startup on SM100 with an older CUDA. Applies to every Qwen3.5 size, since all of them are hybrid GDN models.
@@ -384,26 +388,20 @@ A few notes on the command:
 
 ### 3.4 Ascend NPU deployment
 
-This recipe serves Qwen3.5-397B-A17B in PD mixed mode, with prefill and decode on one Atlas A3 node. Use **8 physical cards** with **16 visible NPU devices** (two dies per card) and tensor parallelism of 16.
+The Atlas A3 recipes use `swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-a3-B060` and run prefill and decode in the same instance; each card exposes two dies:
 
-1. Use an Ascend A3 SGLang image with CANN 9.2.0. Set up the host driver and device mounts using the [Ascend NPU quickstart](/docs/hardware-platforms/ascend-npus/getting-started/quick_start) and [installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation).
-2. Download the [Eco-Tech W4A8 checkpoint with MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp) and make the weight directory available inside the serving environment. Reserve about 236 GB for the weights.
-3. Select **397B** and **Atlas A3** in the [command generator](#3-1-basic-configuration). Set `MODEL_PATH` to the weight directory and run the generated command inside the Ascend environment. Update the two setup script paths if CANN or ATB is installed in a custom location.
-4. When the server is ready, send a [test request](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b#functional-verification) to `127.0.0.1:6688`.
+- **397B-A17B**: 8 cards / 16 dies, W4A8, TP16. Weights: [Eco-Tech W4A8 MTP](https://www.modelscope.cn/models/Eco-Tech/Qwen3.5-397B-A17B-w4a8-mtp).
+- **122B-A10B**: 4 cards / 8 dies, BF16, TP8. Weights: [Qwen/Qwen3.5-122B-A10B](https://www.modelscope.cn/models/Qwen/Qwen3.5-122B-A10B).
+- **35B-A3B**: 4 cards / 8 dies, BF16, TP8 (tutorial also validates a 1-card / 2-die startup). Weights: [Qwen/Qwen3.5-35B-A3B](https://www.modelscope.cn/models/Qwen/Qwen3.5-35B-A3B).
+- **27B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-27B](https://www.modelscope.cn/models/Qwen/Qwen3.5-27B).
+- **9B**: 1 card / 2 dies, BF16, TP2. Weights: [Qwen/Qwen3.5-9B](https://www.modelscope.cn/models/Qwen/Qwen3.5-9B).
+- **4B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-4B](https://www.modelscope.cn/models/Qwen/Qwen3.5-4B).
+- **2B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-2B](https://www.modelscope.cn/models/Qwen/Qwen3.5-2B).
+- **0.8B**: 1 card (single die), BF16, TP1. Weights: [Qwen/Qwen3.5-0.8B](https://www.modelscope.cn/models/Qwen/Qwen3.5-0.8B).
 
-The generator follows the [upstream A3 performance test](https://github.com/sgl-project/sglang/blob/main/test/registered/npu/performance/qwen3_5_397b/test_npu_qwen3_5_397b_w4a8_8p_in3k5_out1k5_50ms.py) for the 3,500-input, 1,500-output token workload. To reproduce the workload, set `MODEL_PATH` to the same weight directory in a second shell and run the following command. The benchmark samples prompts from [ShareGPT](https://huggingface.co/datasets/anon8231489123/ShareGPT_Vicuna_unfiltered/blob/192ab2185289094fc556ec8ce5ce1e8e587154ca/ShareGPT_V3_unfiltered_cleaned_split.json). If the host cannot download the dataset, add `--dataset-path /path/to/ShareGPT_V3_unfiltered_cleaned_split.json` with a local copy.
+The five dense recipes keep multimodal input enabled, matching the validated NPU test configurations. The **Speculative Decoding (MTP)** selector also applies to Atlas A3, and every A3 recipe defaults to NEXTN on.
 
-```bash
-python3 -m sglang.benchmark.serving \
-    --model "$MODEL_PATH" \
-    --host 127.0.0.1 --port 6688 \
-    --backend sglang --dataset-name random \
-    --random-input-len 3500 --random-output-len 1500 --random-range-ratio 1 \
-    --max-concurrency 432 --num-prompts 432 --warmup-requests 16 \
-    --seed 1 --request-rate inf --temperature 0.6 --top-p 0.95
-```
-
-The upstream baselines are 50 ms mean time per output token and 5,415 output tokens per second. See the [Ascend best-practice guide](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b) for host tuning and other workloads.
+Select the size and **Atlas A3** in the [command generator](#3-1-basic-configuration), set `MODEL_PATH`, and run the generated command inside that image. Host setup and verification are in the [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/tutorials/qwen3_5_35b_a3b) tutorials; the dense recipes use the same image and host setup. See the matching [397B-A17B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_397b), [122B-A10B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_122b), and [35B-A3B](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_5_35b_a3b) best-practice pages for tuning and benchmarks.
 
 ## 4. Model Invocation
 
@@ -1090,7 +1088,7 @@ python -m sglang.launch_server \
 #### 5.2.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3.5-397B-A17B \
   --dataset-name random \
@@ -1145,7 +1143,7 @@ Max ITL (ms):                            58.03
 #### 5.2.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang \
   --model Qwen/Qwen3.5-397B-A17B \
   --dataset-name random \
@@ -1204,7 +1202,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation wit
 #### 5.3.1 Latency Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \
@@ -1226,7 +1224,7 @@ TODO
 #### 5.3.2 Throughput Benchmark
 
 ```bash Command
-python3 -m sglang.benchmark.serving \
+python3 -m sglang.benchmark.server_traffic \
   --backend sglang-oai-chat \
   --host 127.0.0.1 \
   --port 30000 \

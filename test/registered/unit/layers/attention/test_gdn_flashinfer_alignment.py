@@ -28,9 +28,10 @@ def _view_with_pointer_mod(
 
 def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     kernel = object.__new__(FlashInferGDNKernel)
-    # Match the SM100 path used by the CPU-only fake prefill tests. Real
-    # instances initialize this from the detected SM architecture in __init__.
+    # Match the SM100 path used by the CPU-only fake prefill and verify tests.
+    # Real instances initialize these from the detected SM architecture in __init__.
     kernel._prefill_needs_fp32_state = False
+    kernel._verify_needs_exact_batch_workspace = True
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._verify_intermediate_buffers = {}
@@ -38,10 +39,29 @@ def _make_kernel_without_flashinfer() -> FlashInferGDNKernel:
     return kernel
 
 
+def _verify_workspace(kernel, workspace, *, batch_size, state_rows):
+    num_tokens = 2 * batch_size
+    return kernel.target_verify(
+        torch.zeros(8),
+        torch.zeros(8, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 1, 4, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 1, 4, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 8, 4, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 8, dtype=torch.bfloat16),
+        torch.empty(1, num_tokens, 8, dtype=torch.bfloat16),
+        ssm_states=torch.zeros(state_rows, 8, 4, 4, dtype=torch.bfloat16),
+        cache_indices=torch.zeros(batch_size, dtype=torch.int32),
+        query_start_loc=torch.arange(0, num_tokens + 2, 2, dtype=torch.int32),
+        intermediate_states_buffer=workspace,
+        intermediate_state_indices=torch.arange(state_rows, dtype=torch.int32),
+        cache_steps=2,
+        retrieve_parent_token=None,
+    )
+
+
 class TestFlashInferGDNAlignment(unittest.TestCase):
     def test_extend_writes_directly_to_preallocated_output(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured = {}
 
         def fake_prefill(**kwargs):
@@ -127,7 +147,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_decode_repairs_read_only_arguments_before_flashinfer(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured = {}
 
         def fake_decode(**kwargs):
@@ -247,7 +266,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mutable_mtp_workspace_falls_back_without_copying(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured = {}
         expected = torch.empty(1)
 
@@ -288,7 +306,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mtp_padded_capture_uses_stable_exact_batch_workspace_and_copies_back(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured_ptrs = []
 
         def fake_mtp(**kwargs):
@@ -303,22 +320,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         workspace = torch.zeros((7, 2, 8, 4, 4), dtype=torch.bfloat16)
 
         def run_once():
-            return kernel.target_verify(
-                torch.zeros(8),
-                torch.zeros(8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                ssm_states=torch.zeros(8, 8, 4, 4, dtype=torch.bfloat16),
-                cache_indices=torch.zeros(8, dtype=torch.int32),
-                query_start_loc=torch.arange(0, 18, 2, dtype=torch.int32),
-                intermediate_states_buffer=workspace,
-                intermediate_state_indices=torch.arange(8, dtype=torch.int32),
-                cache_steps=2,
-                retrieve_parent_token=None,
-            )
+            return _verify_workspace(kernel, workspace, batch_size=8, state_rows=8)
 
         self.assertEqual(run_once().shape, (1, 16, 8, 4))
         for row in range(workspace.shape[0]):
@@ -334,7 +336,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mtp_pool_sized_batch_keeps_zero_copy_fast_path(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         workspace = torch.zeros((7, 2, 8, 4, 4), dtype=torch.bfloat16)
         captured = {}
 
@@ -343,22 +344,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
             return torch.zeros_like(kwargs["v"]), None
 
         kernel._mtp_fn = fake_mtp
-        result = kernel.target_verify(
-            torch.zeros(8),
-            torch.zeros(8, dtype=torch.bfloat16),
-            torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
-            torch.empty(1, 4, 1, 4, dtype=torch.bfloat16),
-            torch.empty(1, 4, 8, 4, dtype=torch.bfloat16),
-            torch.empty(1, 4, 8, dtype=torch.bfloat16),
-            torch.empty(1, 4, 8, dtype=torch.bfloat16),
-            ssm_states=torch.zeros(7, 8, 4, 4, dtype=torch.bfloat16),
-            cache_indices=torch.zeros(2, dtype=torch.int32),
-            query_start_loc=torch.arange(0, 6, 2, dtype=torch.int32),
-            intermediate_states_buffer=workspace,
-            intermediate_state_indices=torch.arange(7, dtype=torch.int32),
-            cache_steps=2,
-            retrieve_parent_token=None,
-        )
+        result = _verify_workspace(kernel, workspace, batch_size=2, state_rows=7)
 
         self.assertEqual(result.shape, (1, 4, 8, 4))
         self.assertEqual(
@@ -368,7 +354,6 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
 
     def test_mtp_padded_workspace_is_reused_across_sequential_layer_pools(self):
         kernel = _make_kernel_without_flashinfer()
-        kernel.use_state_pool = True
         captured_ptrs = []
         call_value = 0
 
@@ -383,22 +368,7 @@ class TestFlashInferGDNAlignment(unittest.TestCase):
         kernel._mtp_fn = fake_mtp
 
         def run(pool):
-            kernel.target_verify(
-                torch.zeros(8),
-                torch.zeros(8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 1, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, 4, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                torch.empty(1, 16, 8, dtype=torch.bfloat16),
-                ssm_states=torch.zeros(8, 8, 4, 4, dtype=torch.bfloat16),
-                cache_indices=torch.zeros(8, dtype=torch.int32),
-                query_start_loc=torch.arange(0, 18, 2, dtype=torch.int32),
-                intermediate_states_buffer=pool,
-                intermediate_state_indices=torch.arange(8, dtype=torch.int32),
-                cache_steps=2,
-                retrieve_parent_token=None,
-            )
+            _verify_workspace(kernel, pool, batch_size=8, state_rows=8)
 
         first_pool = torch.zeros((7, 2, 8, 4, 4), dtype=torch.bfloat16)
         second_pool = torch.zeros_like(first_pool)
