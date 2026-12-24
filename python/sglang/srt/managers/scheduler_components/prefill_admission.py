@@ -814,7 +814,7 @@ class PrefillAdder:
             else None
         )
         try:
-            lock_cm = getattr(self.memory_budget, "lock_prefix", None)
+            lock_cm = getattr(getattr(self, "memory_budget", None), "lock_prefix", None)
             if lock_cm is not None:
                 with lock_cm(last_node):
                     yield None
