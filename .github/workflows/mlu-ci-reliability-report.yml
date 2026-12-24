@@ -46,9 +46,10 @@ jobs:
     needs: test
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       actions: read
+      checks: read
       contents: read
     env:
       REPORT_DAYS: ${{ inputs.days || '7' }}
