@@ -2166,6 +2166,8 @@ class SchedulerDisaggregationPrefillMixin:
                 release_ops.append(partial(self._release_transferred_req, req))
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
+                if getattr(self, "pp_step_trace", None) is not None:
+                    self.pp_step_trace.note("done", r=req.rid[-12:])
             elif poll == KVPoll.Failed:
                 self.handle_inflight_transfer_failure(
                     req, requested_abort=i in requested_aborts
