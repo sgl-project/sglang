@@ -2151,28 +2151,6 @@ class KVCacheConfigurator:
         if mtp_pool is not None:
             return mtp_pool
 
-        # Page-granularity envelope layout for the MHA-shaped (full / SWA) pools,
-        # selected by swapping in the PageMajorMHATokenToKVPool subclass. The
-        # default keeps upstream's per-layer layout. The Mamba state pool is routed
-        # separately via `mamba_envelope_layout` on the req-to-token pool above.
-        enable_page_major = self._page_major_enabled()
-        mha_pool_class = self._resolve_kv_pool_class(
-            kind="mha",
-            used=not self.use_mla_backend,
-            default=(
-                PageMajorMHATokenToKVPool if enable_page_major else MHATokenToKVPool
-            ),
-        )
-        mla_pool_class = self._resolve_kv_pool_class(
-            kind="mla",
-            default=MLATokenToKVPool,
-            used=self.use_mla_backend and (not is_dsa_model or self.is_hybrid_swa),
-        )
-        dsa_pool_class = self._resolve_kv_pool_class(
-            kind="dsa",
-            default=DSATokenToKVPool,
-            used=self.use_mla_backend and is_dsa_model,
-        )
         if (
             is_float4_e2m1fn_x2(self.kv_cache_dtype)
             or self.kv_cache_dtype_str == "mxfp8"
@@ -2225,14 +2203,11 @@ class KVCacheConfigurator:
                 full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                 swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
                 is_dsa_model=is_dsa_model,
-                mla_pool_class=mla_pool_class,
-                dsa_pool_class=dsa_pool_class,
             )
         elif selects_dsa_kv_pool(self):
             token_to_kv_pool = self._build_dsa_kv_pool(
                 max_total_num_tokens=sizes.max_total_num_tokens,
                 max_running_requests=req_to_token_pool.req_to_token.shape[0],
-                dsa_pool_class=dsa_pool_class,
             )
         elif self.use_mla_backend and not self.mambaish_config:
             assert not is_dsa_model
@@ -2243,14 +2218,14 @@ class KVCacheConfigurator:
             else:
                 token_to_kv_pool = self._build_mla_kv_pool(
                     max_total_num_tokens=sizes.max_total_num_tokens,
-                    mla_pool_class=mla_pool_class,
                 )
         else:
             if self.is_hybrid_swa:
+                # The NVFP4 provider also consumes this argument in its SWA hook.
                 token_to_kv_pool = self._build_hybrid_swa_kv_pool(
                     full_max_total_num_tokens=sizes.full_max_total_num_tokens,
                     swa_max_total_num_tokens=sizes.swa_max_total_num_tokens,
-                    mha_pool_class=mha_pool_class,
+                    mha_pool_class=self._resolve_kv_pool_class("mha"),
                 )
             elif is_minimax_sparse(self.model_config.hf_config):
                 reject_out_of_tree_path(
@@ -2271,9 +2246,6 @@ class KVCacheConfigurator:
                     max_total_num_tokens=sizes.max_total_num_tokens,
                     req_to_token_pool=req_to_token_pool,
                     state_pool=None if state is None else state.pool,
-                    mha_pool_class=mha_pool_class,
-                    mla_pool_class=mla_pool_class,
-                    dsa_pool_class=dsa_pool_class,
                 )
             else:
                 quant_method = self._build_mha_quant_method(
@@ -2282,7 +2254,7 @@ class KVCacheConfigurator:
                 if quant_method is not None and is_float4_e2m1fn_x2(
                     self.kv_cache_dtype
                 ):
-                    assert not enable_page_major, (
+                    assert not self._page_major_enabled(), (
                         "page-major KV layout is not supported with fp4 KV cache"
                     )
                 follows_target_swa = self._draft_follows_target_swa()
@@ -2292,7 +2264,6 @@ class KVCacheConfigurator:
                         if follows_target_swa
                         else sizes.max_total_num_tokens
                     ),
-                    mha_pool_class=mha_pool_class,
                     quant_method=quant_method,
                 )
                 if follows_target_swa:
@@ -2585,43 +2556,43 @@ class KVCacheConfigurator:
             enable_page_major = False
         return enable_page_major
 
-    def _resolve_kv_pool_class(
-        self, *, kind: KVPoolKind, default: type, used: bool = True
-    ) -> type:
+    def _resolve_kv_pool_class(self, kind: KVPoolKind) -> type:
+        """Resolve only the kind selected by the pool builder."""
         from sglang.srt.kernel_plugins.megakernel.lifecycle import (
             megakernel_pool_layout,
         )
 
+        # Hybrid full-attention and SWA layers use the block-scaled MHA pool.
+        if kind == "mha" and self.kv_cache_dtype_str == "mxfp8":
+            return MHATokenToKVPoolMXFP8
+
         layout = megakernel_pool_layout(self.model)
         if layout is not None:
-            if not used:
-                return default
             pool_cls = current_platform.get_megakernel_kv_pool_cls(
                 kind=kind, pool_layout=layout
             )
             if pool_cls is None:
-                raise TypeError(f"megakernel pool layout requires a {kind} class")
+                raise TypeError(
+                    f"megakernel pool layout requires a pool class for {kind!r}"
+                )
         else:
             pool_cls = current_platform.get_kv_pool_cls(kind=kind)
+        base = _KV_POOL_BASE_FOR_KIND[kind]
         if pool_cls is None:
-            if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is None:
-                return default
-            # No in-tree pool stores a registered dtype; refuse only when a builder
-            # constructs this kind, so kinds a layout never builds are unaffected.
-            return _platform_kv_pool_required(
-                base=default,
-                message=(
+            if registered_kv_cache_storage_dtype(self.kv_cache_dtype_str) is not None:
+                raise ValueError(
                     f"--kv-cache-dtype {self.kv_cache_dtype_str} needs a platform KV "
                     f"pool of kind {kind!r} for this model, but "
                     f"{type(current_platform).__name__}.get_kv_pool_cls(kind={kind!r}) "
                     "returns None. Choose another --kv-cache-dtype."
-                ),
-            )
-        base = _KV_POOL_BASE_FOR_KIND[kind]
+                )
+            if kind == "mha" and self._page_major_enabled():
+                return PageMajorMHATokenToKVPool
+            return base
         if not (isinstance(pool_cls, type) and issubclass(pool_cls, base)):
             raise TypeError(
-                f"{type(current_platform).__name__}.get_kv_pool_cls(kind={kind!r}) "
-                f"returned {pool_cls!r}; expected a subclass of {base.__name__}"
+                f"{type(current_platform).__name__} returned {pool_cls!r} for "
+                f"{kind!r}; expected a subclass of {base.__name__}"
             )
         return pool_cls
 
@@ -2923,7 +2894,6 @@ class KVCacheConfigurator:
         *,
         max_total_num_tokens: int,
         max_running_requests: int,
-        dsa_pool_class: type,
     ) -> KVCache:
         from sglang.srt.layers.cp.utils import get_glm_dsa_cp_layer_shard_info
 
@@ -2932,6 +2902,7 @@ class KVCacheConfigurator:
             dsa_cp_layer_shard_size,
         ) = get_glm_dsa_cp_layer_shard_info(self)
         pool_kwargs = {}
+        PoolCls = None
         if self.kv_shard_rank is not None:
             if dsa_cp_layer_shard_rank is not None or get_memory().enable_hisparse:
                 raise ValueError(
@@ -2962,8 +2933,15 @@ class KVCacheConfigurator:
             PoolCls = LayerSplitDSATokenToKVPool
             pool_kwargs["layer_shard_rank"] = dsa_cp_layer_shard_rank
             pool_kwargs["layer_shard_size"] = dsa_cp_layer_shard_size
-        else:
-            PoolCls = dsa_pool_class
+
+        if PoolCls is None:
+            PoolCls = self._resolve_kv_pool_class("dsa")
+            if self.post_capture_kv_active:
+                pool_kwargs["post_capture_active"] = True
+        elif self.post_capture_kv_active:
+            raise ValueError(
+                f"Post-capture KV sizing does not support {PoolCls.__name__}."
+            )
         if self.loc_space_scale > 1:
             pool_kwargs["dcp_replicated"] = True
         if _should_elide_dsa_index_k(is_draft_worker=self.is_draft_worker):
@@ -2976,12 +2954,6 @@ class KVCacheConfigurator:
         skip_kv_layers = dsa_shared_kv_layer_flags(self)
         if skip_kv_layers is not None:
             pool_kwargs["skip_kv_layers"] = skip_kv_layers
-        if self.post_capture_kv_active:
-            if PoolCls is not dsa_pool_class:
-                raise ValueError(
-                    f"Post-capture KV sizing does not support {PoolCls.__name__}."
-                )
-            pool_kwargs["post_capture_active"] = True
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3017,8 +2989,6 @@ class KVCacheConfigurator:
         full_max_total_num_tokens: int,
         swa_max_total_num_tokens: int,
         is_dsa_model: bool,
-        mla_pool_class: type,
-        dsa_pool_class: type,
     ) -> KVCache:
         """Build a hybrid MLA pool with independent full/SWA cache geometries.
 
@@ -3026,7 +2996,10 @@ class KVCacheConfigurator:
         layers use MLA storage. The returned ``SWAKVPool`` exposes the common
         MLA and optional DSA-index interfaces independent of model type.
         """
-        full_pool_class = dsa_pool_class if is_dsa_model else mla_pool_class
+        mla_pool_class = self._resolve_kv_pool_class("mla")
+        full_pool_class = (
+            self._resolve_kv_pool_class("dsa") if is_dsa_model else mla_pool_class
+        )
         common = {
             "page_size": get_schedule().page_size,
             "device": self.device,
@@ -3083,9 +3056,8 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
-    def _build_mla_kv_pool(
-        self, *, max_total_num_tokens: int, mla_pool_class: type
-    ) -> KVCache:
+    def _build_mla_kv_pool(self, *, max_total_num_tokens: int) -> KVCache:
+        mla_pool_class = self._resolve_kv_pool_class("mla")
         mla_pool_kwargs = {}
         if self.kv_shard_rank is not None:
             # The striped pool subclasses the plain MLA pool; a vendor pool
@@ -3282,9 +3254,6 @@ class KVCacheConfigurator:
         max_total_num_tokens: int,
         req_to_token_pool: ReqToTokenPool,
         state_pool,
-        mha_pool_class: type,
-        mla_pool_class: type,
-        dsa_pool_class: type,
     ) -> KVCache:
         full_attention_layer_ids = (
             [0]
@@ -3338,11 +3307,6 @@ class KVCacheConfigurator:
         quant_method = self._build_mha_quant_method(
             num_layers=len(full_attention_layer_ids)
         )
-        full_pool_class = self._hybrid_full_attention_pool_class(
-            mha_pool_class=mha_pool_class,
-            mla_pool_class=mla_pool_class,
-            dsa_pool_class=dsa_pool_class,
-        )
         if (
             extra_args.get("use_dsa")
             and not self.is_draft_worker
@@ -3357,6 +3321,9 @@ class KVCacheConfigurator:
             extra_args["host_to_device_ratio"] = (
                 parse_hisparse_config().host_to_device_ratio
             )
+        else:
+            full_pool_class = self._hybrid_full_attention_pool_class()
+
         from sglang.srt.layers.attention.qsa.config import (
             parse_qsa_profile,
         )
@@ -3516,9 +3483,7 @@ class KVCacheConfigurator:
         )
         return nbytes
 
-    def _hybrid_full_attention_pool_class(
-        self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
-    ) -> type:
+    def _hybrid_full_attention_pool_class(self) -> type:
         if self.use_mla_backend and is_deepseek_dsa(self.model_config.hf_config):
             if (
                 _is_npu
@@ -3554,7 +3519,7 @@ class KVCacheConfigurator:
                 ):
                     return partial(NPUDSATokenToKVPool, enable_index_k_sharding=True)
                 return NPUDSATokenToKVPool
-            return dsa_pool_class
+            return self._resolve_kv_pool_class("dsa")
         if _is_npu:
             self._reject_registered_kv_cache_dtype(pool="the NPU KV pool")
             if self.use_mla_backend:
@@ -3572,24 +3537,18 @@ class KVCacheConfigurator:
 
             return NPUMHATokenToKVPool
         if self.use_mla_backend:
-            return mla_pool_class
-        # MXFP8 KV cache needs the block-scaled pool (data + UE8M0 scale
-        # buffers) for the full-attention layers, same as the SWA branch.
-        if self.kv_cache_dtype_str == "mxfp8":
-            return MHATokenToKVPoolMXFP8
-        return mha_pool_class
+            return self._resolve_kv_pool_class("mla")
+        return self._resolve_kv_pool_class("mha")
 
     def _build_mha_kv_pool(
-        self, *, max_total_num_tokens: int, mha_pool_class: type, quant_method=None
+        self, *, max_total_num_tokens: int, quant_method=None
     ) -> KVCache:
         if self.kv_cache_dtype_str == "mxfp8":
             pool_cls = MHATokenToKVPoolMXFP8
+        elif get_schedule().prefill_only_disable_kv_cache:
+            pool_cls = NoOpMHATokenToKVPool
         else:
-            pool_cls = (
-                NoOpMHATokenToKVPool
-                if get_schedule().prefill_only_disable_kv_cache
-                else mha_pool_class
-            )
+            pool_cls = self._resolve_kv_pool_class("mha")
         pool_kwargs = {}
         if quant_method is not None:
             pool_kwargs["quant_method"] = quant_method
@@ -4845,13 +4804,3 @@ def calculate_mla_kv_cache_dim(
         return fp8_ds_mla_row_width(kv_lora_rank, qk_rope_head_dim)
 
     return kv_cache_dim
-
-
-def _platform_kv_pool_required(*, base: type, message: str) -> type:
-    # Still a subclass of the in-tree default, as the resolver promises a pool
-    # class of that kind; constructing it raises before anything is allocated.
-    class PlatformKVPoolRequired(base):
-        def __init__(self, *args, **kwargs):
-            raise ValueError(message)
-
-    return PlatformKVPoolRequired

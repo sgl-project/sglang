@@ -78,6 +78,128 @@ def _actual_memory_used(mr, config):
         return config.max_total_num_tokens * full_pt * (nf + ns)
 
 
+class TestKVPoolSelection(CustomTestCase):
+    """Each provider supplies only the pool kinds it can build."""
+
+    def _config(self, *, layout=None, **options):
+        import torch
+
+        from sglang.srt.model_executor import model_runner
+
+        runner = _make_model_runner(self, num_layers=2, page_size=64, **options)
+        runner.device = "cpu"
+        runner.model = SimpleNamespace()
+        runner.pp_group.world_size = 1
+        runner.kv_cache_dtype = runner.dtype = torch.bfloat16
+        runner.kv_cache_dtype_str = "auto"
+        runner.is_hybrid_swa_compress = False
+        if layout is not None:
+            runner.model._megakernel = SimpleNamespace(pool_layout=layout, built=None)
+        with patch.object(
+            model_runner, "is_post_capture_kv_active", return_value=False
+        ):
+            model_runner.ModelRunner.init_kv_cache_configurator(runner)
+        return runner.kv_cache_configurator
+
+    def _build(self, cfg, *, dsa=False, platform_pools=None):
+        import torch
+
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+
+        if dsa:
+            _configure_dsa_model(cfg)
+        with patch.object(kcc, "current_platform") as platform:
+            platform.get_megakernel_kv_pool_cls.side_effect = lambda kind, pool_layout: (
+                pool_layout[kind]
+            )
+            platform.get_kv_pool_cls.side_effect = lambda kind: (platform_pools or {})[
+                kind
+            ]
+            return cfg._build_token_to_kv_pool(
+                sizes=SimpleNamespace(
+                    max_total_num_tokens=128,
+                    full_max_total_num_tokens=128,
+                    swa_max_total_num_tokens=128,
+                ),
+                is_dsa_model=dsa,
+                is_compressed_kv_model=False,
+                req_to_token_pool=SimpleNamespace(req_to_token=torch.zeros((2, 4))),
+            )
+
+    def test_hybrid_linear_only_needs_mha(self):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        class CustomMHA(MHATokenToKVPool):
+            pass
+
+        cfg = self._config(layout={"mha": CustomMHA})
+        cfg.mambaish_config = SimpleNamespace(full_attention_layer_ids=[0])
+        self.assertIsInstance(self._build(cfg).full_kv_pool, CustomMHA)
+
+    def test_hybrid_swa_reuses_selected_mha(self):
+        from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
+
+        class CustomMHA(MHATokenToKVPool):
+            pass
+
+        cfg = self._config(
+            layout={"mha": CustomMHA},
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+        )
+        pool = self._build(cfg)
+        self.assertIsInstance(pool.full_kv_pool, CustomMHA)
+        self.assertIsInstance(pool.swa_kv_pool, CustomMHA)
+
+    def test_platform_only_needs_the_selected_kind(self):
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+
+        cfg = self._config(use_mla_backend=True)
+        pool = self._build(cfg, platform_pools={"mla": MLATokenToKVPool})
+        self.assertIsInstance(pool, MLATokenToKVPool)
+
+    def test_hybrid_dsa_uses_mla_for_sliding_layers(self):
+        from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MLATokenToKVPool
+
+        cfg = self._config(
+            layout={"mla": MLATokenToKVPool, "dsa": DSATokenToKVPool},
+            use_mla_backend=True,
+            is_hybrid_swa=True,
+            full_attention_layer_ids=[0],
+            swa_attention_layer_ids=[1],
+        )
+        pool = self._build(cfg, dsa=True)
+        self.assertIs(type(pool.full_kv_pool), DSATokenToKVPool)
+        self.assertIs(type(pool.swa_kv_pool), MLATokenToKVPool)
+
+    def test_noop_pool_skips_provider_lookup(self):
+        from sglang.srt.mem_cache.memory_pool import NoOpMHATokenToKVPool
+
+        cfg = self._config(layout={})
+        with get_schedule().override(prefill_only_disable_kv_cache=True):
+            self.assertIsInstance(self._build(cfg), NoOpMHATokenToKVPool)
+
+    def test_missing_or_incompatible_selected_pool_is_rejected(self):
+        with self.assertRaisesRegex(TypeError, "requires a pool class for 'mha'"):
+            self._build(self._config(layout={"mha": None}))
+        with self.assertRaisesRegex(TypeError, "subclass of MHATokenToKVPool"):
+            self._build(self._config(layout={"mha": object}))
+
+    def test_registered_dtype_requires_a_platform_pool(self):
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
+
+        cfg = self._config()
+        cfg.kv_cache_dtype_str = "custom"
+        with patch.object(
+            kcc, "registered_kv_cache_storage_dtype", return_value=cfg.kv_cache_dtype
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "needs a platform KV pool of kind 'mha'"
+            ):
+                self._build(cfg, platform_pools={"mha": None})
+
+
 class TestDefaultConfigurator(CustomTestCase):
     """Default (MHA): available_bytes -> tokens, memory invariant holds."""
 
@@ -1055,9 +1177,7 @@ class TestDflashDraftKvBudget(CustomTestCase):
                 use_mla_backend=True,
                 kv_cache_dtype=torch.float8_e4m3fn,
             )
-            return cfg._build_mla_kv_pool(
-                max_total_num_tokens=8, mla_pool_class=memory_pool.MLATokenToKVPool
-            )
+            return cfg._build_mla_kv_pool(max_total_num_tokens=8)
 
     def test_only_the_dflash_draft_pool_casts_fp8_on_write(self):
         """The saturating FP8 store must never change the target's keys."""
