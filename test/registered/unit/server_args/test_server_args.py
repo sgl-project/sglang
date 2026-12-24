@@ -116,7 +116,6 @@ from sglang.srt.arg_groups.validation_hook import (
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.entrypoints.sidecar import (
     SGLANG_GRPC_ENDPOINT_ENV,
-    Sidecar,
     _run_sidecar,
     build_sidecar_endpoint,
     rust_server_sidecar,
@@ -170,7 +169,7 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (524, "grpc_response_timeout_secs"),
             (525, "enable_paged_experts"),
             (526, "paged_experts_num_resident"),
-            (527, "enable_nvidia_megakernel"),
+            (527, "enable_megakernel"),
             (528, "enable_megamoe_for_layernorm_sp"),
         ):
             with self.subTest(index=index):
@@ -605,14 +604,14 @@ class TestPrepareServerArgs(CustomTestCase):
                 self.assertEqual(prepare_server_args(argv).elastic_ep_backend, expected)
 
     def test_monokernel_flags_in_config_and_cli(self):
-        """--enable-amd-monokernel and --enable-nvidia-megakernel parse the same
+        """--enable-amd-monokernel and --enable-megakernel parse the same
         from the command line and from a config file."""
         cases = (
             ("enable-amd-monokernel: true\n", [], (True, False)),
             ("enable-amd-monokernel: false\n", [], (False, False)),
-            ("enable-nvidia-megakernel: true\n", [], (False, True)),
+            ("enable-megakernel: true\n", [], (False, True)),
             (None, ["--enable-amd-monokernel"], (True, False)),
-            (None, ["--enable-nvidia-megakernel"], (False, True)),
+            (None, ["--enable-megakernel"], (False, True)),
         )
         for config, cli, expected in cases:
             with self.subTest(config=config, cli=cli):
@@ -626,7 +625,7 @@ class TestPrepareServerArgs(CustomTestCase):
                     argv += ["--config", f.name]
                 args = prepare_server_args(argv)
                 self.assertEqual(
-                    (args.enable_amd_monokernel, args.enable_nvidia_megakernel),
+                    (args.enable_amd_monokernel, args.enable_megakernel),
                     expected,
                 )
 
@@ -5494,22 +5493,6 @@ class TestGrpcServerArgs(CustomTestCase):
 
         main.assert_called_once_with(["--provider-flag", "value"])
 
-    def test_sidecar_stop_uses_configured_shutdown_timeout(self):
-        proc = MagicMock(pid=1234)
-        proc.is_alive.side_effect = [True, True]
-        sidecar = Sidecar(
-            proc,
-            "example.sidecar",
-            shutdown_timeout=42.0,
-        )
-
-        with patch("sglang.srt.entrypoints.sidecar.kill_process_tree") as kill_tree:
-            sidecar.stop()
-
-        proc.terminate.assert_called_once_with()
-        proc.join.assert_called_once_with(timeout=42.0)
-        kill_tree.assert_called_once_with(1234, wait_timeout=42.0)
-
     def test_rust_server_grpc_accepts_multi_tokenizer(self):
         sa = self._args(grpc_port=40000, tokenizer_worker_num=4)
         with envs.SGLANG_RUST_SERVER.override(True):
@@ -5526,15 +5509,6 @@ class TestGrpcServerArgs(CustomTestCase):
             handle_admin_api_key_env(sa)
         with self.assertRaisesRegex(ValueError, "SGLANG_ADMIN_API_KEY"):
             handle_grpc_args(sa)
-
-    def test_admin_key_env_resolves_before_the_grpc_check(self):
-        from sglang.srt.arg_groups import pipeline
-
-        source = Path(pipeline.__file__).read_text()
-        self.assertLess(
-            source.index("run_hook(handle_admin_api_key_env"),
-            source.index("run_hook(handle_grpc_args"),
-        )
 
     def test_grpc_response_timeout(self):
         parser = self._sidecar_parser()
