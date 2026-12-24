@@ -379,7 +379,6 @@ void extend_attention_kernel_impl(
         float s = 1 / s_prime[row];
         copy_stub<scalar_t>(out_ptr + row * o_strideM, v_prime + row * head_size_v, s, head_size_v);
       }
-
     }
     at::native::cpublas::brgemm_release();
   }
