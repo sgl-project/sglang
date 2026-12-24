@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.layers.communication.dense_dwdp.store import ShardStore
+from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +123,7 @@ class NpuVmmShardStore(ShardStore):
             if errors:
                 raise RuntimeError("NPU KDA VMM setup failed: " + "; ".join(errors))
 
-        host = socket.gethostname()
+        host = (get_parallel().node_rank, socket.gethostname())
         with setup_phase():
             pid = _value(rt.device_get_bare_tgid(), "device_get_bare_tgid")
         identities = exchange((host, device.index, pid))

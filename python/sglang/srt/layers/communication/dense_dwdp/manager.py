@@ -489,7 +489,10 @@ class DenseDwdp:
         for w in self._families:
             w.commit_registered()
         self._families = [w for w in self._families if w.is_bound]
-        if torch.cuda.is_available() and any(
+        if _is_npu and self._families:
+            # CANN VMM cannot reuse blocks cached by the torch_npu allocator.
+            torch.npu.empty_cache()
+        elif torch.cuda.is_available() and any(
             w._device.type == "cuda" for w in self._families
         ):
             # Rebinding dense parameters frees their storage into PyTorch's
