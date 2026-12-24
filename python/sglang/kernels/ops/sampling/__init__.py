@@ -182,6 +182,7 @@ register_op(
     module="nemotron_diffusion_step_triton",
 )
 register_op("sampling.denoiser_statistics", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("sampling.selected_token_logprobs", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op("sampling.softcap_row_argmax", KernelBackend.TRITON, spec.CUDA_OR_HIP)
 register_op(
     "sampling.radix_topk", KernelBackend.FLASHINFER, spec.CUDA_ONLY, module="topk"

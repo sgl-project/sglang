@@ -9,6 +9,9 @@ import torch
 from typing_extensions import Self
 
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.speculative.dspark_components.dspark_logprobs import (
+    dspark_selected_logprobs,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -148,6 +151,10 @@ class BlockAccept(VerifyAccept):
             f"block layout expects {bs * width} logits rows, got "
             f"{next_token_logits.shape[0]}"
         )
+        fast_logprobs = dspark_selected_logprobs(batch, next_token_logits, self.tokens)
+        if fast_logprobs is not None:
+            logits_output.next_token_logprobs = fast_logprobs
+            return
         compute_spec_logprobs(
             batch,
             logits_output,
