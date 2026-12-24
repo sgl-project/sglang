@@ -74,8 +74,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     XPUCompressedTensorsWNA16,
 )
 from sglang.srt.layers.quantization.compressed_tensors.utils import (
-    _find_first_match,
     check_equal_or_regex_match,
+    find_first_match,
     find_matched_target,
     is_activation_quantization_format,
     should_ignore_layer,
@@ -117,6 +117,7 @@ _LAYER_MLP_PREFIX = re.compile(r"^(?!re:)(.*\.layers\.\d+\.mlp)\.")
 # Layers probed for `ignore` entries that name none (regexes, bare suffixes).
 _FUSION_PROBE_LAYERS = 256
 _EXPERT_PROJS = ("gate_proj", "up_proj", "down_proj")
+_LINEAR_TARGET = "Linear"
 _SHARED_EXPERT_NAMES = ("shared_experts", "shared_expert")
 _EXPERT_PROBE_TAILS = tuple(
     f"mlp.{expert}.{proj}"
@@ -156,7 +157,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # `"Linear"` catch-all) opt in automatically so unmatched layers fall
         # back to unquantized execution.
         self.ignore_unmatched_layers = bool(
-            self.target_scheme_map and "Linear" not in self.target_scheme_map
+            self.target_scheme_map and _LINEAR_TARGET not in self.target_scheme_map
         )
         self.checkpoint_layer_name: Optional[Callable[[str], str]] = None
         self.check_all_experts = False
@@ -230,11 +231,11 @@ class CompressedTensorsConfig(QuantizationConfig):
         # experts + FP8_BLOCK shared experts, or blocklist "Linear" with a
         # per-group override for routed or shared experts).
         if len(self.target_scheme_map) > 1 or any(
-            t != "Linear" for t in self.target_scheme_map
+            t != _LINEAR_TARGET for t in self.target_scheme_map
         ):
             target_prefixes = set(prefixes)
             for target in self.target_scheme_map:
-                if target == "Linear":
+                if target == _LINEAR_TARGET:
                     continue
                 match = _LAYER_MLP_PREFIX.match(target)
                 if match is not None:
@@ -247,24 +248,30 @@ class CompressedTensorsConfig(QuantizationConfig):
                         )
 
             linear_key = (
-                self._loaded_scheme_key("Linear")
-                if "Linear" in self.target_scheme_map
+                self._loaded_scheme_key(_LINEAR_TARGET)
+                if _LINEAR_TARGET in self.target_scheme_map
                 else None
             )
 
-            def resolved_scheme(layer_name: str):
+            def _resolved_scheme(layer_name: str):
+                """Resolve ``(scheme_key, is_explicit)`` for a probed layer name.
+
+                ``is_explicit`` is True when ``layer_name`` matched an entry in
+                ``ignore`` or a non-catch-all target in ``target_scheme_map``,
+                and False when it fell back to ``_LINEAR_TARGET`` (or None).
+                """
                 if ignored(layer_name):
                     return None, True
-                target = _find_first_match(layer_name, self.target_scheme_map.keys())
+                target = find_first_match(layer_name, self.target_scheme_map.keys())
                 if target is not None:
                     return self._loaded_scheme_key(target), True
                 return linear_key, False
 
             for prefix in target_prefixes:
                 for proj in _EXPERT_PROJS:
-                    routed_key, _ = resolved_scheme(f"{prefix}.experts.0.{proj}")
+                    routed_key, _ = _resolved_scheme(f"{prefix}.experts.0.{proj}")
                     shared_results = [
-                        resolved_scheme(f"{prefix}.{name}.{proj}")
+                        _resolved_scheme(f"{prefix}.{name}.{proj}")
                         for name in _SHARED_EXPERT_NAMES
                     ]
                     # Compare against whichever shared-expert name(s) matched
@@ -403,18 +410,18 @@ class CompressedTensorsConfig(QuantizationConfig):
         FusedMoE modules.
         """
         if (
-            "Linear" not in self.target_scheme_map
+            _LINEAR_TARGET not in self.target_scheme_map
             or "FusedMoE" in self.target_scheme_map
         ):
             return
-        self.target_scheme_map["FusedMoE"] = self.target_scheme_map["Linear"]
-        self.target_scheme_map["DeepEPMoE"] = self.target_scheme_map["Linear"]
+        self.target_scheme_map["FusedMoE"] = self.target_scheme_map[_LINEAR_TARGET]
+        self.target_scheme_map["DeepEPMoE"] = self.target_scheme_map[_LINEAR_TARGET]
 
     @property
     def weight_block_size(self) -> Optional[List[int]]:
         """Get the weight block size from the quantization config."""
-        if "Linear" in self.target_scheme_map:
-            weights_config = self.target_scheme_map["Linear"].get("weights")
+        if _LINEAR_TARGET in self.target_scheme_map:
+            weights_config = self.target_scheme_map[_LINEAR_TARGET].get("weights")
             if weights_config and hasattr(weights_config, "block_structure"):
                 return weights_config.block_structure
             return None
@@ -1118,11 +1125,10 @@ class CompressedTensorsConfig(QuantizationConfig):
         self._add_fused_moe_to_target_scheme_map()
         # One scheme serves the whole bank: under unmatched-layer fallback, or
         # when a model opts in, every routed expert must resolve to it.
-        num_experts = getattr(layer, "num_global_routed_experts", None)
         expert_ids = (
-            range(num_experts)
+            range(layer.num_global_routed_experts)
             if (self.ignore_unmatched_layers or self.check_all_experts)
-            and num_experts is not None
+            and hasattr(layer, "num_global_routed_experts")
             else (0,)
         )
         unfused_names = [
