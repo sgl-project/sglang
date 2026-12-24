@@ -1113,6 +1113,7 @@ class Req(ReqDllmMixin):
             for item in self._session_mm_items:
                 item.release_transport_proxies()
                 item.feature = None
+                item.precomputed_embeddings = None
             self._session_mm_items.clear()
         self.multimodal_inputs = None
 
