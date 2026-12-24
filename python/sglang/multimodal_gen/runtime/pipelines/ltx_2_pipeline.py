@@ -263,6 +263,7 @@ def _add_ltx2_stage1_generation_stages(
             ),
             LTX2ImageEncodingStage(
                 vae=pipeline.get_module("vae"),
+                pipeline=pipeline,
             ),
             LTX2AVDenoisingStage(
                 transformer=pipeline.get_module("transformer"),
@@ -1055,6 +1056,7 @@ class LTX2TwoStagePipeline(_BaseLTX2Pipeline):
                 (
                     LTX2ImageEncodingStage(
                         vae=self.get_module("vae"),
+                        pipeline=self,
                     ),
                     "ltx2_image_encoding_stage2",
                 ),

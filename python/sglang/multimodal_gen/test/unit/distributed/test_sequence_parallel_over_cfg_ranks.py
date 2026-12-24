@@ -218,3 +218,51 @@ def test_stage_without_cfg_shards_over_cfg_ranks(tmp_path, monkeypatch):
     monkeypatch.setenv("SGLANG_DIFFUSION_IPC_A2A", "0")
     rendezvous = (tmp_path / "rendezvous").as_uri()
     mp.spawn(_check_folded_topology, args=(rendezvous,), nprocs=2)
+
+
+@pytest.mark.parametrize(
+    "platform,graph,expected_sp",
+    [
+        ("hopper", False, True),
+        ("blackwell", True, True),
+        ("blackwell", False, False),
+    ],
+)
+def test_warmup_exercises_cfg_sp_even_below_steady_state_token_threshold(
+    platform, graph, expected_sp
+):
+    stage = object.__new__(LTX2RefinementStage)
+    stage.server_args = SimpleNamespace(
+        enable_cfg_parallel=True, enable_breakable_cuda_graph=graph
+    )
+    stage.vae = None
+    # 25f warmup shape (1536 tokens = 768/rank < CFG_SP_MIN_TOKENS_PER_RANK=2304)
+    batch = Req(
+        sampling_params=SamplingParams(),
+        latents=torch.empty(1, 1536, 1),
+        is_warmup=True,
+    )
+    with (
+        patch.object(
+            denoising_av.current_platform,
+            "is_hopper",
+            return_value=platform == "hopper",
+        ),
+        patch.object(
+            denoising_av.current_platform,
+            "is_blackwell",
+            return_value=platform == "blackwell",
+        ),
+        patch.object(
+            denoising_av,
+            "get_cfg_sequence_parallel_group",
+            return_value=SimpleNamespace(world_size=2),
+        ),
+    ):
+        result = stage.parallelism_type_for(batch)
+    expected = (
+        StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS
+        if expected_sp
+        else StageParallelismType.MAIN_RANK_ONLY
+    )
+    assert result is expected

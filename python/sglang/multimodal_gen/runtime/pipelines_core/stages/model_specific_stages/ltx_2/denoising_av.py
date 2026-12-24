@@ -189,7 +189,16 @@ class LTX2RefinementStage(LTX2AVDenoisingStage):
             reqs = batch if isinstance(batch, list) else [batch]
             # packed stage-2 video latents [B, S, C], the same shape on every rank
             tokens = min(req.latents.shape[1] for req in reqs)
-            if tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK:
+            # Server warmup caps frame count (e.g. 25f -> 768 tokens/rank) below
+            # the steady-state speedup crossover; still run Ulysses over the CFG
+            # ranks during warmup so IPC-a2a JIT, peer handles, and non-main-rank
+            # stage-2 kernels compile before the first serving request.
+            is_warmup = bool(reqs) and all(
+                getattr(req, "is_warmup", False) for req in reqs
+            )
+            if tokens // cfg_sp_group.world_size >= CFG_SP_MIN_TOKENS_PER_RANK or (
+                is_warmup and tokens >= cfg_sp_group.world_size
+            ):
                 return StageParallelismType.SEQUENCE_PARALLEL_OVER_CFG_RANKS
         return self.parallelism_type
 

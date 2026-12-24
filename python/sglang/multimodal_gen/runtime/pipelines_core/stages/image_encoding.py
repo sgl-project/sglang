@@ -485,9 +485,10 @@ class LTX2ImageEncodingStage(PipelineStage):
         "ltx2_num_image_tokens",
     )
 
-    def __init__(self, vae=None, **kwargs) -> None:
+    def __init__(self, vae=None, pipeline=None, **kwargs) -> None:
         super().__init__()
         self.vae = vae
+        self._pipeline = pipeline
         self._condition_image_encoder = None
         self._condition_image_encoder_dir = None
 
@@ -528,6 +529,19 @@ class LTX2ImageEncodingStage(PipelineStage):
         ):
             return True
 
+        # Reuse a condition encoder already loaded by an earlier stage on the
+        # same pipeline (e.g. LTX2TwoStagePipeline stage 1 -> stage 2) instead
+        # of loading and holding a second copy in VRAM.
+        if self._pipeline is not None:
+            shared = self._pipeline.get_module("condition_image_encoder", None)
+            if (
+                shared is not None
+                and getattr(shared, "_sglang_encoder_dir", None) == encoder_dir
+            ):
+                self._condition_image_encoder = shared
+                self._condition_image_encoder_dir = encoder_dir
+                return True
+
         config_path = os.path.join(encoder_dir, "config.json")
         weights_path = os.path.join(encoder_dir, "model.safetensors")
         if not os.path.exists(config_path) or not os.path.exists(weights_path):
@@ -543,11 +557,21 @@ class LTX2ImageEncodingStage(PipelineStage):
 
         with open(config_path, encoding="utf-8") as f:
             config = json.load(f)
-        self._condition_image_encoder = LTX23VideoConditionEncoder(config)
-        self._condition_image_encoder.load_state_dict(
-            safetensors_load_file(weights_path), strict=True
-        )
+        # Construct on meta device to skip ~1.3s of discarded CPU random init.
+        # Exit inference_mode before assign=True so loaded parameters are normal
+        # tensors (layerwise offload hooks run under no_grad and fail on
+        # inference-mode weights when in-place ops follow convs).
+        with torch.inference_mode(False):
+            with torch.device("meta"):
+                encoder = LTX23VideoConditionEncoder(config)
+            encoder.load_state_dict(
+                safetensors_load_file(weights_path), strict=True, assign=True
+            )
+        encoder._sglang_encoder_dir = encoder_dir
+        self._condition_image_encoder = encoder
         self._condition_image_encoder_dir = encoder_dir
+        if self._pipeline is not None:
+            self._pipeline.add_module("condition_image_encoder", encoder)
         if server_args.should_configure_layerwise_offload_for_lazy_component(
             "condition_image_encoder"
         ):
@@ -721,9 +745,53 @@ class LTX2ImageEncodingStage(PipelineStage):
 
     # -- forward ---------------------------------------------------------
 
+    def _prewarm_condition_encoder_for_warmup(
+        self, batch: Req, server_args: ServerArgs
+    ) -> None:
+        """Pre-load and warm cuDNN plans for the LTX-2.3 condition encoder during
+        T2V server warmup (e.g. under BCG, where synthetic warmup omits images)
+        without modifying ``batch`` so T2V graph signatures remain untouched."""
+        if not self._ensure_condition_image_encoder(server_args):
+            return
+        if self._condition_image_encoder is None:
+            return
+        height = int(getattr(batch, "height", 0) or 0)
+        width = int(getattr(batch, "width", 0) or 0)
+        if height <= 0 or width <= 0:
+            return
+        shape_key = (height, width)
+        warmed = getattr(self._condition_image_encoder, "_sglang_warmed_shapes", None)
+        if warmed is None:
+            warmed = set()
+            self._condition_image_encoder._sglang_warmed_shapes = warmed
+        if shape_key in warmed:
+            return
+        device = get_local_torch_device()
+        encode_dtype = (
+            batch.latents.dtype
+            if isinstance(getattr(batch, "latents", None), torch.Tensor)
+            else torch.bfloat16
+        )
+        with self.use_declared_component(
+            component_name="condition_image_encoder",
+            module=self._condition_image_encoder,
+            target_dtype=encode_dtype,
+        ) as active_encoder:
+            assert active_encoder is not None
+            self._condition_image_encoder = active_encoder
+            if self._pipeline is not None:
+                self._pipeline.add_module("condition_image_encoder", active_encoder)
+            dummy = torch.zeros(
+                (1, 3, 1, height, width), device=device, dtype=encode_dtype
+            )
+            _ = self._condition_encode(dummy, server_args)
+            warmed.add(shape_key)
+
     @torch.no_grad()
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         if batch.image_path is None:
+            if getattr(batch, "is_warmup", False):
+                self._prewarm_condition_encoder_for_warmup(batch, server_args)
             return batch
         image_paths = self._normalize_ltx2_image_paths(batch.image_path)
 
@@ -795,6 +863,8 @@ class LTX2ImageEncodingStage(PipelineStage):
             assert active_encoder is not None
             if use_condition_encoder:
                 self._condition_image_encoder = active_encoder
+                if self._pipeline is not None:
+                    self._pipeline.add_module("condition_image_encoder", active_encoder)
             else:
                 self.vae = active_encoder
 

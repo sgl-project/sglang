@@ -612,5 +612,125 @@ class TestLTX2StepHostOverhead(CustomTestCase):
         self.assertLess(ops.casts(), 100)
 
 
+class TestLTX2BCGUnifiedTI2VAndConditionEncoderSharing(unittest.TestCase):
+    def test_condition_image_encoder_shared_across_pipeline_stages(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
+            LTX2ImageEncodingStage,
+        )
+
+        class _FakePipeline:
+            def __init__(self):
+                self.modules = {}
+
+            def get_module(self, name, default=None):
+                return self.modules.get(name, default)
+
+            def add_module(self, name, module):
+                self.modules[name] = module
+
+        pipe = _FakePipeline()
+        sentinel = torch.nn.Linear(2, 2)
+        sentinel._sglang_encoder_dir = "/fake/vae/ltx23_image_encoder"
+        pipe.add_module("condition_image_encoder", sentinel)
+
+        stage2 = LTX2ImageEncodingStage(vae=object(), pipeline=pipe)
+        server_args = SimpleNamespace(
+            pipeline_config=SimpleNamespace(
+                vae_config=SimpleNamespace(
+                    arch_config=SimpleNamespace(
+                        condition_encoder_subdir="ltx23_image_encoder"
+                    )
+                )
+            ),
+            model_paths={"vae": "/fake/vae"},
+        )
+        self.assertTrue(stage2._ensure_condition_image_encoder(server_args))
+        self.assertIs(stage2._condition_image_encoder, sentinel)
+
+    def test_bcg_lossless_batches_ti2v_stage1_to_match_t2v_signature(self):
+        def _stub_model(**kwargs):
+            prompt = kwargs["encoder_hidden_states"].mean(dim=(1, 2))[:, None, None]
+            return (
+                kwargs["hidden_states"] * 0.25 + prompt,
+                kwargs["audio_hidden_states"] * 0.5 + prompt,
+            )
+
+        runner = Mock(side_effect=_stub_model)
+        # Patch enable_breakable_cuda_graph=True on args in a local run
+        stage = object.__new__(LTX2DenoisingStage)
+        stage.sampler_name = "euler"
+        stage._attention_backend_active_override = None
+        stage._skip_softmax_forced_fa = False
+        stage._maybe_get_bcg_runner = Mock(return_value=runner)
+        stage._ltx2_model_forward_context = lambda *_: nullcontext()
+        stage.post_forward_for_ti2v_task = lambda batch, args, mask, latents, z: latents
+        stage._use_cached_ltx2_prompt_kv = lambda ctx, step, kwargs: kwargs
+        stage._ltx2_stg_shared_prefix_block = lambda *_: None
+        args = SimpleNamespace(
+            enable_cfg_parallel=False,
+            enable_breakable_cuda_graph=True,
+            pipeline_class_name="LTX2TwoStagePipeline",
+        )
+        stage.server_args = args
+        sigmas = torch.tensor([1.0, 0.5])
+        scheduler = SimpleNamespace(
+            sigmas=sigmas,
+            step=lambda output, t, sample, return_dict: (sample - 0.5 * output,),
+        )
+        embeds = torch.ones(1, 2, 4)
+        for warmup, num_img_tokens in ((True, 0), (False, 96)):
+            ctx = SimpleNamespace(
+                latents=torch.ones(1, 2, 4),
+                audio_latents=torch.ones(1, 1, 4),
+                scheduler=scheduler,
+                sigmas_host=sigmas,
+                sigmas_device=sigmas,
+                audio_scheduler=scheduler,
+                stage="stage1",
+                is_warmup=warmup,
+                is_ltx23_variant=True,
+                use_ltx23_legacy_one_stage=False,
+                use_ltx23_hq_timestep_semantics=False,
+                denoise_mask=None,
+                clean_latent=None,
+                last_denoised_video=None,
+                last_denoised_audio=None,
+                reserved_frames_mask=None,
+                z=None,
+            )
+            step = SimpleNamespace(
+                step_index=0, current_model=_stub_model, t_device=torch.tensor(1000.0)
+            )
+            batch = SimpleNamespace(
+                quality="lossless",
+                extra=LTX23SamplingParams(
+                    video_rescale_scale=0.0, audio_rescale_scale=0.0
+                ).build_request_extra(),
+                prompt_embeds=[embeds],
+                audio_prompt_embeds=[embeds],
+                negative_prompt_embeds=[-embeds],
+                negative_audio_prompt_embeds=[-embeds],
+                prompt_attention_mask=torch.ones(1, 2),
+                negative_attention_mask=torch.ones(1, 2),
+                ltx2_num_image_tokens=num_img_tokens,
+                do_classifier_free_guidance=True,
+                guidance_scale=4.0,
+                rollout_controllers={},
+            )
+            stage._prepare_ltx2_model_inputs = lambda *_: SimpleNamespace(
+                latent_model_input=ctx.latents,
+                audio_latent_model_input=ctx.audio_latents,
+            )
+            stage._build_ltx2_base_model_kwargs = lambda *_: {
+                "hidden_states": ctx.latents,
+                "audio_hidden_states": ctx.audio_latents,
+            }
+            stage._run_denoising_step(ctx, step, batch, args)
+        # Both T2V warmup and TI2V serving ran 1 batched call (4 passes combined)
+        self.assertEqual(runner.capture.call_count, 1)
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_args.kwargs["hidden_states"].shape[0], 4)
+
+
 if __name__ == "__main__":
     unittest.main()
