@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from sglang.srt.disaggregation.mooncake import draft_head_packer
+from sglang.srt.disaggregation.mooncake import registered_buffers
 from sglang.srt.disaggregation.mooncake.draft_head_packer import (
     DraftEntryJob,
     DraftHeadPacker,
@@ -34,7 +34,7 @@ class TestDraftHeadPacker(unittest.TestCase):
         self.reg = Mock()
         self.dereg = Mock(return_value=0)
         self.retired = []
-        retired = patch.object(draft_head_packer, "_QUARANTINED", self.retired)
+        retired = patch.object(registered_buffers, "_QUARANTINED", self.retired)
         retired.start()
         self.addCleanup(retired.stop)
 

@@ -597,6 +597,8 @@ class PrefillBootstrapQueue:
             self.is_mla_backend,
         )
         # main_kv_page_row implies the Mooncake manager, the only one that packs.
+        if kv_args.main_kv_page_row:
+            kv_manager.set_main_kv_slab(self.token_to_kv_pool.main_pool.slab)
         if kv_args.main_kv_page_row and kv_args.draft_kv_head_num:
             kv_manager.set_draft_kv_tensors(
                 draft_kv_pool.k_buffer + draft_kv_pool.v_buffer

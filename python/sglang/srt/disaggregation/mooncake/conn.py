@@ -277,6 +277,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     # send_kvcache_page_row_slice / send_kvcache_slice and maybe_send_extra.
     supports_minimax_heterogeneous_tp = True
+    # Set by a prefill rank whose main KV pool is made of page rows.
+    main_kv_slab: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -312,6 +314,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         self.draft_kv_tensors = None
         self._draft_head_packer = None
         self._draft_head_packer_lock = threading.Lock()
+        self._page_row_packer = None
+        self._page_row_packer_lock = threading.Lock()
         self.max_transfer_batch_indices = (
             envs.SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES.get()
         )
@@ -450,7 +454,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         )
         # CPU aux rows, including the checksum, stay in this process.
         # The send-process backend requires the existing TCP aux path.
-        process = getattr(getattr(self, "engine", None), "supports_process_pages", False)
+        process = getattr(
+            getattr(self, "engine", None), "supports_process_pages", False
+        )
         return [
             Registration(
                 key=key,
@@ -557,6 +563,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         self._draft_head_packer.close()
                     except Exception:
                         logger.exception("Failed to deregister draft staging buffers")
+        if hasattr(self, "_page_row_packer_lock"):
+            with self._page_row_packer_lock:
+                if self._page_row_packer is not None:
+                    try:
+                        self._page_row_packer.close()
+                    except Exception:
+                        logger.exception("Failed to deregister page row buffers")
 
         # Deregister memory from the transfer engine, staging buffers included.
         try:
@@ -2636,6 +2649,70 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             return self._draft_head_packer
 
+    def set_main_kv_slab(self, slab: torch.Tensor) -> None:
+        """The ``[layer, page, row bytes]`` page-row pool, for GPU packing."""
+        self.main_kv_slab = slab
+
+    def _get_page_row_packer(self):
+        # Built on the first heterogeneous-TP send, so same-TP serving holds no staging.
+        from sglang.srt.disaggregation.mooncake.page_row_packer import PageRowPacker
+
+        with self._page_row_packer_lock:
+            if self._stopped:
+                raise RuntimeError("KV transfer requested after Mooncake teardown")
+            if self._page_row_packer is None:
+                self._page_row_packer = PageRowPacker(
+                    slab=self.main_kv_slab,
+                    count=len(self.transfer_queues),
+                    register=self.engine.batch_register,
+                    deregister=self.engine.batch_deregister,
+                )
+            return self._page_row_packer
+
+    def _send_packed_page_rows(
+        self,
+        mooncake_session_id: str,
+        jobs: List[dict],
+        src_pages: npt.NDArray[np.int32],
+        dst_pages: npt.NDArray[np.int32],
+    ) -> Optional[int]:
+        """Pack the target rows on GPU and send them; None when they need the
+        direct path, with nothing sent."""
+        if (
+            self.main_kv_slab is None
+            or not jobs
+            or not src_pages.size
+            or getattr(self.engine, "supports_process_pages", False) is True
+            or not envs.SGLANG_M31_PD_PACK_ROWS.get()
+        ):
+            return None
+        packer = self._get_page_row_packer()
+        if not packer.accepts(jobs):
+            return None
+
+        def write(src, dst, lengths) -> int:
+            if (
+                src.size >= MIN_ARRAY_DESCRIPTORS
+                and getattr(self.engine, "supports_array_writes", False) is True
+            ):
+                return self.engine.write_array_batch(
+                    mooncake_session_id, src, dst, lengths
+                )
+            return self.engine.batch_transfer_sync(
+                mooncake_session_id,
+                src.tolist(),
+                dst.tolist(),
+                lengths.tolist(),
+                TransferIntent.FOREGROUND,
+            )
+
+        return packer.send(
+            jobs=jobs,
+            src_page_indices=src_pages,
+            dst_page_indices=dst_pages,
+            write=write,
+        )
+
     def send_kvcache_page_row_slice(
         self,
         *,
@@ -2683,11 +2760,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 mooncake_session_id, src, dst, lengths, TransferIntent.FOREGROUND
             )
 
-        native_pages = (
-            envs.SGLANG_M31_PD_DESCRIPTORS.get()
-            and getattr(self.engine, "supports_array_writes", False) is True
-        )
-        if native_pages and (
+        if (
             prefill_kv_indices.ndim != 1
             or prefill_kv_indices.shape != dst_kv_indices.shape
             or (
@@ -2697,6 +2770,23 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         ):
             logger.error("[%s] invalid page-row transfer indices", mooncake_session_id)
             return -1
+        try:
+            packed = self._send_packed_page_rows(
+                mooncake_session_id, segment_jobs, prefill_kv_indices, dst_kv_indices
+            )
+        except RuntimeError as e:
+            # Allocation, registration or packing; a failed write returns its status.
+            logger.error(f"[{mooncake_session_id}] packed KV send: {e}")
+            return -1
+        if packed is not None:
+            if packed != 0:
+                return packed
+            segment_jobs = []
+
+        native_pages = (
+            envs.SGLANG_M31_PD_DESCRIPTORS.get()
+            and getattr(self.engine, "supports_array_writes", False) is True
+        )
 
         def transfer_segments(job, src_pages, dst_pages) -> int:
             if getattr(self.engine, "supports_process_pages", False) is True:
@@ -2723,7 +2813,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             )
 
-        if segment_jobs and getattr(self.engine, "supports_process_pages", False) is True:
+        if (
+            segment_jobs
+            and getattr(self.engine, "supports_process_pages", False) is True
+        ):
             # Main KV layers share a page layout and page IDs. One IPC request
             # owns their lane through the last synchronous write for this peer.
             futures = [
@@ -3223,9 +3316,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                         getattr(self.kv_args, "m31_ring_heads", 0)
                         and has_heterogeneous_attn_tp
                     ):
-                        rc = self._send_m31_ring(
-                            target_rank_registration_info, i, indices, dst_indices
-                        ) or rc
+                        rc = (
+                            self._send_m31_ring(
+                                target_rank_registration_info, i, indices, dst_indices
+                            )
+                            or rc
+                        )
                         continue
                     # An MHA draft's ring is head-sharded: pairing checked equal
                     # registered TP sizes, so this rank sends its own rows to its
