@@ -27,6 +27,7 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
 from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.utils import logger
+from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 
 def _tokenizer_of(processor):
@@ -38,6 +39,15 @@ def _tokenizer_of(processor):
     goes through here, so a clone cannot resolve differently from the original.
     """
     return processor.tokenizer if hasattr(processor, "tokenizer") else processor
+
+
+def _close_video_decoder(video):
+    if isinstance(video, VideoDecoderWrapper):
+        # One failed close must not leak the rest or hide the request's error.
+        try:
+            video.close()
+        except Exception:
+            logger.warning("Failed to close a video decoder", exc_info=True)
 
 
 class _FastProcessorCudaPools:
@@ -619,6 +629,42 @@ class MultimodalProcessorMixin:
         videos: List[Any] = [None] * len(video_data) if video_data else []
         audios: List[Any] = [None] * len(audio_data) if audio_data else []
 
+        try:
+            await self._collect_loaded_media(futures, images, videos, audios)
+        except BaseException:
+            # No caller takes ownership on failure. Drop queued loads and
+            # reclaim even decoders that finish after cancellation.
+            for _, _, future in futures:
+                future.cancel()
+            # A second cancellation must not cancel the wrappers while the
+            # underlying workers still own their decoders.
+            pending = {
+                asyncio.wrap_future(f)
+                for modality, _, f in futures
+                if modality == Modality.VIDEO and not f.done()
+            }
+            while pending:
+                try:
+                    done, pending = await asyncio.wait(pending)
+                except asyncio.CancelledError:
+                    continue
+                for job in done:
+                    if not job.cancelled():
+                        job.exception()
+            for modality, _, future in futures:
+                if (
+                    modality == Modality.VIDEO
+                    and not future.cancelled()
+                    and future.exception() is None
+                ):
+                    _close_video_decoder(future.result())
+            # The original error's traceback retains this frame.
+            futures = future = pending = done = job = None
+            raise
+        return images, videos, audios
+
+    @staticmethod
+    async def _collect_loaded_media(futures, images, videos, audios):
         group = [future for _, _, future in futures]
         await wait_for_all(group)
         for modality, idx, future in futures:
@@ -658,4 +704,3 @@ class MultimodalProcessorMixin:
             len(videos),
             len(audios),
         )
-        return images, videos, audios
