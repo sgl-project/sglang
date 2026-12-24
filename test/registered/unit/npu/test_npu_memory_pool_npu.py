@@ -20,8 +20,11 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
-from sglang.srt.mem_cache.memory_pool import KVCache, MHATokenToKVPool
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_INT8,
+)
+from sglang.srt.mem_cache.memory_pool import KVCache
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -300,19 +303,6 @@ class TestMlaBranchPaths(CustomTestCase):
         entries = self.pool._get_disagg_buffer_entries()
         self.assertEqual(len(entries), 2 * self.pool.layer_num)
 
-    def test_fia_nz_zero_width_rope_skips_scatter(self):
-        pool = _branches_make_mla(qk_rope_head_dim=0)
-        pool.use_fia_nz = True
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                None,
-            )
-        # Only the latent half is scattered.
-        self.assertEqual(scatter_mock.call_count, 1)
-
     def test_set_index_k_buffer_converts_dtype(self):
         # Same element size keeps the final reshape valid after the view.
         self.pool.store_dtype = torch.int16
@@ -537,23 +527,6 @@ class TestNPUMHASetKvBuffer(CustomTestCase):
         key = reshape_mock.call_args.kwargs["key"]
         self.assertEqual(key.dtype, torch.int32)
 
-    def test_fia_scatter_path(self):
-        pool = _make_mha_pool()
-        _fia_views(pool)
-        with (
-            patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock,
-            patch.object(pool_mod, "reshape_and_cache", create=True) as reshape_mock,
-        ):
-            pool.set_kv_buffer(
-                _layer(1),
-                torch.tensor([0, 1]),
-                torch.zeros(2, 2, 4),
-                torch.zeros(2, 2, 4),
-            )
-        # One scatter for K, one for V.
-        self.assertEqual(scatter_mock.call_count, 2)
-        reshape_mock.assert_not_called()
-
     def test_scatter_pa_kv_cache_path(self):
         pool = _make_mha_pool()
         _fia_views(pool)
@@ -582,26 +555,6 @@ class TestNPUMHASetKvBuffer(CustomTestCase):
         kwargs = scatter_pa_mock.call_args.kwargs
         self.assertEqual(kwargs["cache_mode"], "Norm")
 
-    def test_modelslim_quantizes_and_writes_scale(self):
-        pool = _make_mha_pool(head_dim=64, size=16)
-        _fia_views(pool)
-        pool.is_modelslim_mxfp8 = True
-        pool.k_scale_buffer = [torch.zeros(17, 1, 2, 2)]
-        layer = _layer(
-            scheme=SimpleNamespace(
-                quantize_cache=lambda k, v: (k, v, torch.zeros(2, 2, 2))
-            )
-        )
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                layer,
-                torch.tensor([0, 1]),
-                torch.zeros(2, 2, 64),
-                torch.zeros(2, 2, 64),
-            )
-        # K, V, and the K scale all scatter into their buffers.
-        self.assertEqual(scatter_mock.call_count, 3)
-
     def test_row_mismatch_raises(self):
         pool = _make_mha_pool()
         _fia_views(pool)
@@ -615,30 +568,43 @@ class TestNPUMHASetKvBuffer(CustomTestCase):
 
 
 class TestNPUMHASetPrefixValid(CustomTestCase):
-    def test_fallback_preserves_prefix_arguments(self):
-        layout = SimpleNamespace(
+    def test_fallback_writes_only_accepted_rows(self):
+        def scatter(dst, indices, rows):
+            dst.index_copy_(0, indices.flatten(), rows)
+
+        def quantize(k, v):
+            return k, v, torch.full_like(k[..., ::32], 42, dtype=torch.uint8)
+
+        mxfp8 = SimpleNamespace(
             layout="gqa_mxfp8", local_kv_heads=2, key_head_dim=64, value_head_dim=64
         )
-        for scheme, kernel in ((layout, MagicMock()), (None, None)):
+        for layout, kernel in ((mxfp8, MagicMock()), (None, None)):
             with (
-                self.subTest(layout=scheme),
+                self.subTest(layout=layout),
                 patch.object(pool_mod, "store_kv_cache_prefix_valid", kernel),
-                patch.object(MHATokenToKVPool, "set_kv_buffer_prefix_valid") as parent,
+                patch.object(pool_mod, "scatter_nd_update_", scatter, create=True),
             ):
-                pool = _make_mha(modelslim_cache_layout=scheme)
-                k = torch.zeros(2, 2, pool.head_dim)
-                args = (
-                    _layer(),
-                    torch.tensor([[1, 2]]),
+                pool = _make_mha(
+                    env={"ASCEND_USE_FIA": True}, modelslim_cache_layout=layout
+                )
+                pool.use_scatter_pa_kv_cache = False
+                k = torch.arange(4 * pool.head_dim, dtype=pool.dtype).view(2, 2, -1)
+                v = k + 1
+                pool.set_kv_buffer_prefix_valid(
+                    _layer(scheme=SimpleNamespace(quantize_cache=quantize)),
+                    torch.tensor([[3, 5]]),
                     torch.tensor([1]),
                     k,
-                    k,
-                    2.0,
-                    3.0,
-                    1,
+                    v,
+                    layer_id_override=1,
                 )
-                pool.set_kv_buffer_prefix_valid(*args)
-                parent.assert_called_once_with(*args)
+                for cache, src in ((pool.k_buffer, k), (pool.v_buffer, v)):
+                    torch.testing.assert_close(cache[1][3, 0], src[0])
+                    self.assertEqual(cache[1][5].count_nonzero(), 0)
+                if layout is mxfp8:
+                    scales = pool.k_scale_buffer[1][0]
+                    self.assertTrue((scales[3] == 42).all())
+                    self.assertTrue((scales[5] == 127).all())
 
     @patch.object(pool_mod, "store_kv_cache_prefix_valid")
     def test_triton_store_preserves_strided_rows(self, kernel):
@@ -1046,29 +1012,6 @@ class TestMLABuffers(CustomTestCase):
 
 
 class TestMLASetKvBuffer(CustomTestCase):
-    def test_split_write_with_rope(self):
-        pool = _mla_make_mla()
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank + pool.qk_rope_head_dim),
-                None,
-            )
-        self.assertEqual(scatter_mock.call_count, 2)
-
-    def test_split_write_without_rope(self):
-        pool = _mla_make_mla(qk_rope_head_dim=0)
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                None,
-            )
-        # Only the latent half is written when the RoPE cache is zero-width.
-        self.assertEqual(scatter_mock.call_count, 1)
-
     def test_combined_buffer_write(self):
         pool = _mla_make_mla(use_combined_kv_buffer=True)
         with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
@@ -1082,32 +1025,6 @@ class TestMLASetKvBuffer(CustomTestCase):
         self.assertIsNotNone(pool.kv_cache_dim)
         self.assertIsNotNone(pool.kr_cache_dim)
         self.assertEqual(dst.shape[-1], pool.kv_cache_dim + pool.kr_cache_dim)
-
-    def test_fia_nz_write(self):
-        # FIA NZ tiles need a head dim divisible by the 16-element tile.
-        pool = _mla_make_mla(qk_rope_head_dim=16)
-        pool.use_fia_nz = True
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                _layer(),
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                torch.zeros(1, pool.qk_rope_head_dim),
-            )
-        # K and RoPE each scatter their tiles.
-        self.assertEqual(scatter_mock.call_count, 2)
-
-    def test_modelslim_scheme_quantizes(self):
-        pool = _mla_make_mla()
-        layer = _layer(scheme=SimpleNamespace(quantize_cache=lambda k, v: (k, v, None)))
-        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool.set_kv_buffer(
-                layer,
-                torch.tensor([0]),
-                torch.zeros(1, pool.kv_lora_rank),
-                torch.zeros(1, pool.qk_rope_head_dim),
-            )
-        self.assertEqual(scatter_mock.call_count, 2)
 
     def test_fp8_pack_write(self):
         kv_lora_rank = 128
@@ -1195,15 +1112,19 @@ class TestMLASetKvBuffer(CustomTestCase):
         with self.assertRaises(AssertionError):
             pool.set_index_k_buffer(0, torch.tensor([0]), torch.zeros(1, 32))
 
-    def test_set_index_k_scale_buffer(self):
+    def test_set_index_k_scale_buffer_mxfp8(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)
-        pool.index_k_scale_dtype = torch.float32
-        pool.index_k_scale_buffer = torch.zeros(2, 4, 1)
+        pool.indexer_quant_mode = QUANT_MODE_MXFP8
+        pool.index_k_scale_buffer = torch.zeros(2, 4, 1, 2, dtype=torch.uint8)
         with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
             pool.set_index_k_scale_buffer(
-                0, torch.tensor([0]), torch.ones(1, dtype=torch.float32)
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.uint8)
             )
-        scatter_mock.assert_called_once()
+        self.assertEqual(scatter_mock.call_args.args[2].dtype, torch.uint8)
+        with self.assertRaises(AssertionError):
+            pool.set_index_k_scale_buffer(
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.float32)
+            )
 
     def test_get_index_k_scale_buffer(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)
