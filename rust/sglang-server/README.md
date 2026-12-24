@@ -10,6 +10,20 @@
 4. **Use one representation per semantic stage.** Separate external input, normalized domain data, and wire data, and convert between them once at explicit boundaries; do not keep multiple overlapping representations of the same state.
 5. **Design compatibility and safety explicitly.** Version protocols, reject unsupported or malformed inputs clearly, validate lengths and resource bounds before allocation, preserve invariants in types, and test compatibility across the real Rust and Python codecs.
 
+## api.v1 cancellation retirement
+
+Opt-in `wait_for_retirement_ms` (0..30000) with a nonempty `cancellation_id` (≤128 UTF-8 bytes) waits for exact-request scheduler ownership retirement of one public RID. Absent the wait field, Abort stays the legacy accepted-only cancel (`success` means cancellation was requested; `retirement_confirmed` is always false).
+
+**Supported scope.** Single-rank text serving when `SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1`. Multimodal, PD disaggregation, and distributed DP/peer fan-out return `UNIMPLEMENTED` without claiming retirement. Scheduler receipts still apply the parent retirement predicates (cache ownership, speculative, inflight, resources). Feature-disabled paths do not provide scheduler receipts.
+
+**Semantics.** Capture one internal generation for the public RID. Ambiguous RIDs and `abort_all` are refused in wait mode. The frontend retains each `cancellation_id` for five minutes. With all 256 bindings occupied, a new ID gets `RESOURCE_EXHAUSTED` before capture or cancellation. Existing operations still replay and ordinary Abort stays available. If the scheduler's receipt table refuses the operation after capture, the request keeps running and the bound ID replays `RESOURCE_EXHAUSTED`. After either capacity refusal, wait for capacity and retry with a new `cancellation_id` only if the public RID still identifies the intended generation. A new ID performs a fresh capture. Transport backpressure retries the original binding. A bounded wait returns `success=true, retirement_confirmed=false` if it expires before proof, including when the scheduler has yet to admit the operation. The client can poll with the same ID within retention. After expiry a retry has no old-target guarantee.
+
+An established native Generate stream reports cancellation by the gRPC Abort RPC as a per-item error with code 499, including when the scheduler's abort terminal arrives before the retirement receipt. A generation that finishes normally keeps its terminal. Only `retirement_confirmed=true` proves release from scheduler ownership or that Intake never admitted the captured generation. Unknown or lost receipts return `FailedPrecondition` or `Unavailable`.
+
+The scheduler validates the captured request's cache and resource ownership.
+Set the opt-in flag before launch. Rust HTTP supports accepted-only cancellation.
+Retirement waiting on the Rust server uses native gRPC.
+
 ## api.v1 engine instance identity
 
 **Contract.** `GetServerInfoResponse.instance_id` (proto field 16) is an opaque string owning-runtime boot identity. The embedded Rust serving runtime mints a nonempty random UUIDv4 once when constructing `CoreHandle` / `CoreInner`, stores it on `CoreInner`, and exposes it through typed `ServerInfo` and the gRPC info mapper. HTTP `/server_info` carries the same typed field; typed fields override stale `launch_fields` snapshots, including a stale `launch_fields.instance_id`.
@@ -18,7 +32,7 @@
 
 **Distributed scope.** Scope is the embedded Rust runtime that serves this listener and owns the scheduler process. Multiple protocol listeners sharing one `CoreHandle` share the id. Independent DP/node owning runtimes each have their own id. This is not a cluster-wide epoch and does not prove that every TP follower restarted. Server info still uses its normal scheduler round-trip; this field alone is not a health check or request-cleanup proof. An empty field from an older peer means identity is unsupported/unknown; clients must not replace it with static model metadata.
 
-**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` is bumped to 0.2.0 for the schema change.
+**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. The published crate version follows the API types [release policy](../sglang-api-types/README.md#releases-and-versions).
 
 **Validation.** Deterministic fake-transport coverage lives in the existing Rust unit tests (no GPU/model required):
 
