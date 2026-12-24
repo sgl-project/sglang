@@ -839,8 +839,10 @@ class UnifiedCacheLinkerWrapper:
         ).page_aligned(page)
         start = req.prefix_len
         last_hash = self.cache.get_last_hash_value(req.last_node)
+        # Older requests that wait for room to load come before this one's claim.
+        may_lock = deferred or not self.deferred_prefetches
         if len(key) <= start or (start and last_hash is None):
-            self._keep_prefix(req, req.last_node, start)
+            self._keep_prefix(req, req.last_node, start, may_lock=may_lock)
             return
         num_tokens = len(key) - start
         first_hash = get_storage_hash_str(
@@ -854,7 +856,7 @@ class UnifiedCacheLinkerWrapper:
             ) or not self._has_prefetch_room(num_tokens)
             if must_wait and is_short:
                 # One prefill step computes it sooner than room comes free.
-                self._keep_prefix(req, req.last_node, start)
+                self._keep_prefix(req, req.last_node, start, may_lock=may_lock)
                 return
         if must_wait:
             self.deferred_prefetches[request] = _DeferredPrefetch(
@@ -973,15 +975,18 @@ class UnifiedCacheLinkerWrapper:
             if kept.lock is not None
         )
 
-    def _keep_prefix(self, req: Req, node_id: NodeId, num_tokens: int) -> None:
+    def _keep_prefix(
+        self, req: Req, node_id: NodeId, num_tokens: int, *, may_lock: bool = True
+    ) -> None:
         """Lock the prefix a queued request will reuse until it is admitted.
 
-        LRU would evict it before the leftovers of requests that ran since. Past
-        ``max_kept_tokens`` it stays evictable, and is checked at its turn.
+        LRU would evict it before the leftovers of requests that ran since. Without
+        ``may_lock`` or past ``max_kept_tokens`` it stays evictable, and is checked
+        at its turn.
         """
         if not num_tokens:
             return
-        fits = self._locked_tokens() + num_tokens <= self.max_kept_tokens
+        fits = may_lock and (self._locked_tokens() + num_tokens <= self.max_kept_tokens)
         self.kept_prefixes[req.cache_request_handle] = _KeptPrefix(
             req, num_tokens, self.cache.lock(node_id) if fits else None
         )

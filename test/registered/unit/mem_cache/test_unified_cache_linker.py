@@ -842,6 +842,28 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert not cache.linker.deferred_prefetches
         self._assert_balanced(cache, allocator)
 
+    def test_device_prefix_takes_no_room_from_an_older_waiting_load(self):
+        cache, backend, req, allocator = self._fixture()
+        self._land(cache, backend, req)
+        cache.finish_storage_prefetch_admission(
+            req.cache_request_handle, fulfilled_tokens=6, reason=None
+        )
+        cache.linker.max_prefetching_tokens = 6
+        cache.linker.max_kept_tokens = 12
+        self._enqueue(cache, self._request("loading", 11))
+        waiting = self._request("waiting", 21)
+        self._enqueue(cache, waiting)
+        assert list(cache.linker.deferred_prefetches) == [waiting.cache_request_handle]
+        later = self._request("later", 1)
+        self._enqueue(cache, later)
+        assert cache.check_prefetch_progress(later.cache_request_handle)
+        assert cache.full_evictable_size() == 6
+
+        backend.prefetch_futures[-1].set_result(True)
+        cache.linker.check_prefetch_events()
+        assert list(cache.linker.prefetches) == [waiting.cache_request_handle]
+        self._assert_balanced(cache, allocator)
+
     def test_expired_prefetch_starts_no_load_inside_the_admission_pass(self):
         cache, backend, req, allocator = self._fixture(policy="timeout")
         self._enqueue(cache, req)
