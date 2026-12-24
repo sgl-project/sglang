@@ -105,6 +105,25 @@ if is_cuda() or is_hip() or is_xpu():
     )
 
 MAX_FUSED_QKV_SPLIT_DIM = 8192
+
+
+def _use_fused_prefill_prepare(
+    layer, extend_kernel, *, own_prefill_gates: bool, strided_target_verify_qkv: bool
+) -> bool:
+    # HIP Triton folds Q/K norm and gating into the split; CUDA prepares QKV
+    # inside the FlashInfer backend. A backend with its own _prefill_gates
+    # keeps its gate formula, so it must not take the fused path.
+    return (
+        is_hip()
+        and isinstance(extend_kernel, TritonGDNKernel)
+        and not own_prefill_gates
+        and not strided_target_verify_qkv
+        and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM
+        and layer.num_q_heads == layer.num_k_heads
+        and layer.head_q_dim == layer.head_k_dim
+    )
+
+
 _fused_decode_proj_conv_logged = False
 _fused_decode_proj_conv_fallback_logged = False
 _fused_decode_proj_conv_layers_logged: set[int] = set()
@@ -1646,20 +1665,6 @@ class GDNAttnBackend(MambaAttnBackendBase):
             and not self._use_strided_target_verify_qkv,
         )
 
-    def _use_fused_prefill_prepare(self, layer) -> bool:
-        # HIP Triton folds Q/K norm and gating into the split; CUDA prepares
-        # QKV inside the FlashInfer backend. An overridden _prefill_gates keeps
-        # its own gate formula, so it must not take the fused path.
-        return (
-            is_hip()
-            and isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
-            and type(self)._prefill_gates is GDNAttnBackend._prefill_gates
-            and not self._use_strided_target_verify_qkv
-            and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM
-            and layer.num_q_heads == layer.num_k_heads
-            and layer.head_q_dim == layer.head_k_dim
-        )
-
     def _forward_prefill(
         self,
         layer,
@@ -1674,7 +1679,14 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        use_fused_prepare = self._use_fused_prefill_prepare(layer)
+        use_fused_prepare = _use_fused_prefill_prepare(
+            layer,
+            self.kernel_dispatcher.extend_kernel,
+            own_prefill_gates=(
+                type(self)._prefill_gates is not GDNAttnBackend._prefill_gates
+            ),
+            strided_target_verify_qkv=self._use_strided_target_verify_qkv,
+        )
         if use_fused_prepare:
             query, key, value, g, beta = fused_gdn_prefill_prepare(
                 mixed_qkv,

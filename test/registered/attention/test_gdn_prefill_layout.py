@@ -405,15 +405,7 @@ class TestGdnContracts(CustomTestCase):
             TritonGDNKernel,
         )
 
-        class _OwnGates(gdn_backend.GDNAttnBackend):
-            @staticmethod
-            def _prefill_gates(layer, a, b):
-                raise AssertionError("not called")
-
-        def fused(cls=gdn_backend.GDNAttnBackend, kernel=TritonGDNKernel(), **over):
-            backend = object.__new__(cls)
-            backend.kernel_dispatcher = SimpleNamespace(extend_kernel=kernel)
-            backend._use_strided_target_verify_qkv = over.pop("strided", False)
+        def fused(kernel=TritonGDNKernel(), own_gates=False, strided=False, **over):
             # Qwen3.8-Flash-Next TP2: 8 Q/K heads, 24 V heads, head dim 128.
             heads = dict(num_q_heads=8, num_k_heads=8, num_v_heads=24)
             dims = dict(head_q_dim=128, head_k_dim=128, head_v_dim=128)
@@ -421,11 +413,16 @@ class TestGdnContracts(CustomTestCase):
             layer.q_dim = layer.num_q_heads * layer.head_q_dim
             layer.k_dim = layer.num_k_heads * layer.head_k_dim
             layer.v_dim = layer.num_v_heads * layer.head_v_dim
-            return backend._use_fused_prefill_prepare(layer)
+            return gdn_backend._use_fused_prefill_prepare(
+                layer,
+                kernel,
+                own_prefill_gates=own_gates,
+                strided_target_verify_qkv=strided,
+            )
 
         with mock.patch.object(gdn_backend, "is_hip", return_value=True):
             self.assertTrue(fused())
-            self.assertFalse(fused(cls=_OwnGates))
+            self.assertFalse(fused(own_gates=True))
             self.assertFalse(fused(kernel=object()))
             self.assertFalse(fused(strided=True))
             # Flash-Next TP1: qkv_dim 10240 exceeds the fused split width.
