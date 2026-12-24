@@ -227,6 +227,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
         finalize_cuda_graph_prefill_max_context,
         handle_cuda_graph_config,
         handle_cuda_graph_persistence,
+        trim_dflash_tight_vram_prefill_buckets,
         validate_cuda_graph_persistence,
     )
 
@@ -385,6 +386,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_speculative_decoding, server_args)
     run_post_process_pass(server_args, resolve_ascend_ops_speculative_draft)
+    run_hook(trim_dflash_tight_vram_prefill_buckets, server_args)
 
     from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
 
