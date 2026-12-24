@@ -328,7 +328,7 @@ class EngramHasher(nn.Module):
         )
         self.pad_row = num_req_slots
 
-    def history_row(self, ids: list[int]) -> list[int]:
+    def history_row(self, ids: list[int], req=None) -> list[int]:
         """Left-pad up to n - 1 predecessors into a history row. The hash reads every
         id at or above MM_PAD_SHIFT_VALUE as an image token, so multimodal pad ids
         clamp to it and fit the int32 history."""
@@ -1631,9 +1631,11 @@ class EngramEmbedding(nn.Module):
                     self.rows,
                     dim // FP8_BLOCK_SIZE,
                     # INT8 lookup decodes E8M0 scales from the checkpoint bytes.
-                    dtype=torch.uint8
-                    if weight_dtype == torch.int8
-                    else torch.float8_e8m0fnu,
+                    dtype=(
+                        torch.uint8
+                        if weight_dtype == torch.int8
+                        else torch.float8_e8m0fnu
+                    ),
                 ),
                 requires_grad=False,
             )

@@ -35,16 +35,19 @@ def dfly_query_positions(
     sampled: torch.Tensor,
     query_width: int,
     max_context_len: int,
+    verify_width: Optional[int] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return ``[bs, query_width]`` positions and the ``[bs]`` active mask.
 
     A request drafts only when it sampled a bonus token this step and its whole
-    block fits in the context. Inactive requests get positions ``0..N``, which
-    keep RoPE in range; their writes and reads must be suppressed separately.
+    verify block fits in the context. Inactive requests get positions ``0..N``,
+    which keep RoPE in range; their writes and reads must be suppressed
+    separately.
     """
+    effective_verify_width = query_width if verify_width is None else verify_width
     offsets = torch.arange(query_width, device=anchors.device)
     anchors = anchors.to(torch.int64)
-    active = sampled & (anchors + query_width <= max_context_len)
+    active = sampled & (anchors + effective_verify_width <= max_context_len)
     positions = torch.where(active[:, None], anchors[:, None] + offsets, offsets)
     return positions, active
 
@@ -157,7 +160,13 @@ def dfly_full_width_lengths(
 
 
 def dfly_sparse_attention_metadata(
-    metadata, *, lengths: torch.Tensor, cu_lengths: torch.Tensor
+    metadata,
+    *,
+    lengths: torch.Tensor,
+    cu_lengths: torch.Tensor,
+    verify_width: Optional[int] = None,
+    query_width: Optional[int] = None,
+    cu_seqlens_q: Optional[torch.Tensor] = None,
 ):
     """Draft DSA metadata whose per-row top-k length covers the external rows.
 
@@ -166,9 +175,35 @@ def dfly_sparse_attention_metadata(
     keep valid entries past that bound, so every row scans the full width
     (``dfly_full_width_lengths``); the kernel masks the -1 holes.
     """
-    return dataclasses.replace(
-        metadata, dsa_cache_seqlens_int32=lengths, dsa_cu_seqlens_k=cu_lengths
-    )
+    updates = {
+        "dsa_cache_seqlens_int32": lengths,
+        "dsa_cu_seqlens_k": cu_lengths,
+    }
+    if (
+        verify_width is not None
+        and query_width is not None
+        and verify_width != query_width
+    ):
+        num_rows = lengths.shape[0]
+        bs = num_rows // query_width
+        if getattr(metadata, "dsa_cu_seqlens_q", None) is not None:
+            updates["dsa_cu_seqlens_q"] = metadata.dsa_cu_seqlens_q[: num_rows + 1]
+        page_table_1 = getattr(metadata, "page_table_1", None)
+        if page_table_1 is not None:
+            updates["page_table_1"] = (
+                page_table_1[: bs * verify_width]
+                .view(bs, verify_width, -1)[:, :query_width]
+                .reshape(num_rows, -1)
+            )
+            if cu_seqlens_q is not None:
+                updates["cu_seqlens_q"] = cu_seqlens_q
+            elif getattr(metadata, "cu_seqlens_q", None) is not None:
+                updates["cu_seqlens_q"] = metadata.cu_seqlens_q[: num_rows + 1]
+            if getattr(metadata, "dsa_extend_seq_lens_list", None) is not None:
+                updates["dsa_extend_seq_lens_list"] = [1] * num_rows
+    if isinstance(metadata, msgspec.Struct):
+        return msgspec.structs.replace(metadata, **updates)
+    return dataclasses.replace(metadata, **updates)
 
 
 def split_dfly_drafts_for_verify(
@@ -225,18 +260,21 @@ def plan_dfly_block(
     verify_slots: torch.Tensor,
     mask_token_id: int,
     max_context_len: int,
+    verify_width: Optional[int] = None,
 ) -> DFlyBlock:
-    """Lay out the draft block over the verify slots ``[bs, query_width]``.
+    """Lay out the draft block over the draft slots ``[bs, query_width]``.
 
     Only active requests read their bonus token and write KV; every other row
     (no sample this step, or a block past the context) writes the discard slot.
     """
     bs, query_width = verify_slots.shape
+    effective_verify_width = query_width if verify_width is None else verify_width
     positions, active = dfly_query_positions(
         anchors=anchors,
         sampled=sampled,
         query_width=query_width,
         max_context_len=max_context_len,
+        verify_width=effective_verify_width,
     )
     input_ids = torch.full(
         (bs, query_width), mask_token_id, dtype=torch.int64, device=anchors.device
@@ -246,7 +284,9 @@ def plan_dfly_block(
         input_ids=input_ids.flatten(),
         positions=positions,
         verify_positions=dfly_verify_positions(
-            anchors=anchors, query_width=query_width, max_context_len=max_context_len
+            anchors=anchors,
+            query_width=effective_verify_width,
+            max_context_len=max_context_len,
         ),
         write_slots=dfly_draft_write_slots(verify_slots=verify_slots, active=active),
         anchors=anchors.to(torch.int64),
@@ -365,36 +405,50 @@ def _build_draft_topk_kernel(
     state_topk,
     req_pool_indices,
     verify_slots,
+    live_ptr,
     out_rows,
     out_counts,
     state_layer_stride,
     state_req_stride,
     out_layer_stride,
     out_row_stride,
+    OUT_TOPK: tl.constexpr,
+    OUT_TOPK_POW2: tl.constexpr,
     WIDTH: tl.constexpr,
     TARGET_TOPK: tl.constexpr,
     BLOCK_WIDTH: tl.constexpr,
+    HAS_LIVE: tl.constexpr,
 ):
     req_row = tl.program_id(0)
     layer = tl.program_id(1)
     req = tl.load(req_pool_indices + req_row).to(tl.int64)
+    is_live = tl.load(live_ptr + req_row).to(tl.int1) if HAS_LIVE else True
     cols = tl.arange(0, TARGET_TOPK)
     history = tl.load(
-        state_topk + layer * state_layer_stride + req * state_req_stride + cols
+        state_topk + layer * state_layer_stride + req * state_req_stride + cols,
+        mask=is_live,
+        other=-1,
     )
-    valid = history >= 0
+    valid = (history >= 0) & is_live
     packed = tl.cumsum(valid.to(tl.int32), axis=0) - 1
     num_valid = tl.sum(valid.to(tl.int32), axis=0)
     block = tl.arange(0, BLOCK_WIDTH)
     slots = tl.load(
         verify_slots + req_row * WIDTH + block, mask=block < WIDTH, other=-1
     ).to(tl.int32)
+    out_cols = tl.arange(0, OUT_TOPK_POW2)
     for j in tl.static_range(WIDTH):
         row = req_row * WIDTH + j
         base = out_rows + layer * out_layer_stride + row * out_row_stride
+        count = num_valid + j + 1
         tl.store(base + packed, history, mask=valid)
         tl.store(base + num_valid + block, slots, mask=block <= j)
-        tl.atomic_max(out_counts + row, num_valid + j + 1)
+        tl.store(
+            base + out_cols,
+            -1,
+            mask=(out_cols >= count) & (out_cols < OUT_TOPK),
+        )
+        tl.atomic_max(out_counts + row, count)
 
 
 def build_draft_topk(
@@ -404,25 +458,30 @@ def build_draft_topk(
     verify_slots: torch.Tensor,
     out_rows: torch.Tensor,
     out_counts: torch.Tensor,
+    live: Optional[torch.Tensor] = None,
 ) -> None:
     bs, width = verify_slots.shape
     layers, _, target_topk = state_topk.shape
-    rows = out_rows[:, : bs * width]
-    rows.fill_(-1)
+    out_topk = out_rows.shape[2]
     out_counts[: bs * width].zero_()
+    has_live = live is not None
     _build_draft_topk_kernel[(bs, layers)](
         state_topk,
         req_pool_indices,
         verify_slots,
+        live if has_live else req_pool_indices,
         out_rows,
         out_counts,
         state_topk.stride(0),
         state_topk.stride(1),
         out_rows.stride(0),
         out_rows.stride(1),
+        OUT_TOPK=out_topk,
+        OUT_TOPK_POW2=triton.next_power_of_2(out_topk),
         WIDTH=width,
         TARGET_TOPK=target_topk,
         BLOCK_WIDTH=triton.next_power_of_2(width),
+        HAS_LIVE=has_live,
     )
 
 
@@ -532,7 +591,7 @@ class VLDFlyRequestState(DFlyRequestState):
         current = (self._generation[rows_cpu] == generations) & (
             self._epoch[rows_cpu] == self._current_epoch
         )
-        return current.to(rows.device) & (
+        return current.to(rows.device, non_blocking=True) & (
             self.committed_len[rows] == committed_len.to(torch.int64)
         )
 
@@ -548,7 +607,10 @@ def vl_dfly_buffer_bytes(
     """
     producers = len(dfly_producer_layers(spec.target_index_layers))
     max_requests = num_request_rows - 1
-    verify_rows = max_requests * spec.query_width
+    query_width = spec.query_width
+    verify_width = getattr(spec, "verify_width", query_width)
+    draft_rows = max_requests * query_width
+    verify_rows = max_requests * verify_width
     int32, int64 = 4, 8
     hidden_itemsize = torch.empty((), dtype=hidden_dtype).element_size()
     request_state = (
@@ -560,14 +622,16 @@ def vl_dfly_buffer_bytes(
         producers * verify_rows * spec.target_index_topk * int32
         + (producers + 1) * int64
     )
+    extra_cu_q = (draft_rows + 1) * int32 if verify_width != query_width else 0
     verify_buffers = (
         max_requests
         + verify_rows * int64
-        + producers * verify_rows * spec.draft_index_topk * int32
-        + (2 * verify_rows + 1) * int32
+        + producers * draft_rows * spec.draft_index_topk * int32
+        + (2 * draft_rows + 1) * int32
+        + extra_cu_q
     )
     planning_buffers = (
-        7 * verify_rows * int64
+        (6 * draft_rows + verify_rows) * int64
         + max_requests * (int64 + 1 + hidden_size * hidden_itemsize)
         + max_requests * spec.context_local_window * int64
     )

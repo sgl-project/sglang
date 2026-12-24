@@ -58,8 +58,11 @@ class HostVerifyTree:
         Only the tokens need a copy; the links are fixed by the shape.
         """
         bs, width = draft_tokens.shape
-        next_token = torch.full((bs, width), -1, dtype=torch.int64)
-        next_token[:, :-1] = torch.arange(1, width, dtype=torch.int64)
+        children = torch.arange(1, width, dtype=torch.int64, device=draft_tokens.device)
+        next_token = torch.full(
+            (bs, width), -1, dtype=torch.int64, device=draft_tokens.device
+        )
+        next_token[:, :-1] = torch.where(draft_tokens[:, 1:] < 0, -1, children)
         next_sibling = torch.full((bs, width), -1, dtype=torch.int64)
         return cls.from_device(next_token, next_sibling, draft_tokens)
 

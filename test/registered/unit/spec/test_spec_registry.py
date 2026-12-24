@@ -187,7 +187,7 @@ class TestDecodeRadixCacheOptIn(_RegistryIsolated):
             for algo in SpeculativeAlgorithm
             if algo.supports_decode_radix_cache()
         }
-        self.assertEqual(allowed, {"DFLASH", "DSPARK", "EAGLE", "EAGLE3"})
+        self.assertEqual(allowed, {"DFLASH", "DFLY", "DSPARK", "EAGLE", "EAGLE3"})
 
 
 class TestConformanceGuard(_RegistryIsolated):
