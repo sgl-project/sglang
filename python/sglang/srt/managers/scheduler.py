@@ -32,6 +32,7 @@ from typing import (
     Callable,
     Deque,
     Dict,
+    Iterable,
     List,
     Optional,
     Sequence,
@@ -4848,6 +4849,7 @@ class Scheduler(
         num_allocatable_reqs: int,
         no_token: bool = False,
         running_bs: Optional[int] = None,
+        held_row_limit: Optional[int] = None,
     ) -> None:
         if not (
             self.enable_unified_cache_external_linker
@@ -4858,10 +4860,19 @@ class Scheduler(
         base_limit = self._external_prefetch_lookahead(num_allocatable_reqs)
         if base_limit <= 0 or len(self.waiting_queue) == 0:
             return
+        candidates: Iterable[Req] = self.waiting_queue
+        if held_row_limit is not None:
+            # With no free row, admission skips ordinary requests. Use the same
+            # ranked window for pending checks, displacement and dispatch.
+            candidates = list(
+                islice(
+                    filter(self._holds_or_borrows_req_row, self.waiting_queue),
+                    min(base_limit, held_row_limit),
+                )
+            )
         linker = self.tree_cache.linker
         has_pending = any(
-            req.external_prefetch_pending
-            for req in islice(self.waiting_queue, base_limit)
+            req.external_prefetch_pending for req in islice(candidates, base_limit)
         )
         if not has_pending:
             return
@@ -4880,8 +4891,7 @@ class Scheduler(
                 active = linker.active_prefetch_count()
             elif policy == "best_effort" and active >= window_limit:
                 keep_handles = {
-                    req.cache_request_handle
-                    for req in islice(self.waiting_queue, window_limit)
+                    req.cache_request_handle for req in islice(candidates, window_limit)
                 }
                 linker.stop_displaced_active_prefetches(keep_handles)
                 active = linker.active_prefetch_count()
@@ -4924,7 +4934,7 @@ class Scheduler(
         # Scan only the lookahead head: during NO_TOKEN stalls finished
         # prefetches leave linker.prefetches empty, and an unbounded scan
         # would eagerly prefetch the whole queue into HBM again.
-        for idx, req in enumerate(islice(self.waiting_queue, limit)):
+        for idx, req in enumerate(islice(candidates, limit)):
             if active >= limit:
                 break
             if not req.external_prefetch_pending:
@@ -5838,6 +5848,13 @@ class Scheduler(
             and self.tree_cache.linker.load_mode == "prefetch"
         ):
             running_bs = len(running_batch.reqs)
+            held_row_limit = None
+            if waiting_held_rows and not self.enable_priority_preemption:
+                free_slots = self.get_num_allocatable_reqs(
+                    running_bs, running_batch=running_batch
+                )
+                if free_slots <= 0:
+                    held_row_limit = waiting_held_rows
             self._trigger_deferred_external_prefetches(
                 self.get_num_allocatable_reqs(
                     running_bs,
@@ -5846,6 +5863,7 @@ class Scheduler(
                 ),
                 no_token=prev_no_token,
                 running_bs=running_bs,
+                held_row_limit=held_row_limit,
             )
 
         if TEST_RETRACT and len(running_batch.reqs) > TEST_RETRACT_NO_PREFILL_BS:

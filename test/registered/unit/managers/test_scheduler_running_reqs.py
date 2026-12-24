@@ -40,6 +40,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists
@@ -427,6 +428,74 @@ class TestExternalPrefetchRetryOrdering(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology())
+
+    def _row_limited_scheduler(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        s.req_to_token_pool.available_size.return_value = 0
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        s.get_admission_cap = lambda: 4
+        del s.get_num_allocatable_reqs  # Use the scheduler's real row budget.
+        return s
+
+    def test_deferred_held_row_beyond_ordinary_window_reaches_admission(self):
+        s = self._row_limited_scheduler()
+        held = _prefetch_retry_req("held")
+        held.kv.holds_kv = True
+        held.external_prefetch_pending = True
+        move(
+            [_prefetch_retry_req("first"), _prefetch_retry_req("second"), held],
+            s.waiting_queue,
+        )
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        s._prefetch_kvcache.assert_called_once_with(held)
+        self.assertFalse(held.external_prefetch_pending)
+        held.init_next_round_input.assert_called_once()
+
+    def test_free_row_preserves_ordinary_prefetch_head(self):
+        s = self._row_limited_scheduler()
+        s.req_to_token_pool.available_size.return_value = 1
+        s.tree_cache.linker.prefetch_lookahead = 1
+        first = _prefetch_retry_req("first")
+        held = _prefetch_retry_req("held")
+        held.kv.holds_kv = True
+        first.external_prefetch_pending = held.external_prefetch_pending = True
+        move([first, held], s.waiting_queue)
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        s._prefetch_kvcache.assert_called_once_with(first)
+        self.assertTrue(held.external_prefetch_pending)
+
+    def test_no_token_window_keeps_first_ranked_actual_borrower(self):
+        s = self._row_limited_scheduler()
+        s.prefill_admission_no_token = True
+        stale = _prefetch_retry_req("no-parked-row")
+        borrower = _prefetch_retry_req("borrower")
+        held = _prefetch_retry_req("held")
+        stale.session = borrower.session = SimpleNamespace(streaming=True)
+        held.kv.holds_kv = True
+        borrower.external_prefetch_pending = held.external_prefetch_pending = True
+        s.tree_cache = Mock(spec=UnifiedRadixCache, **vars(s.tree_cache))
+        s.tree_cache.session = SimpleNamespace(will_lend_record=lambda r: r is borrower)
+        move([held, borrower, stale], s.waiting_queue)
+        s.schedule_planner.calc_priority = Mock(return_value=[stale, borrower, held])
+        linker = s.tree_cache.linker
+        linker.prefetches[stale.cache_request_handle] = SimpleNamespace(discard=False)
+        linker.stop_displaced_active_prefetches = Mock(
+            side_effect=lambda keep: linker.prefetches.clear()
+        )
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        linker.stop_displaced_active_prefetches.assert_called_once_with(
+            {borrower.cache_request_handle}
+        )
+        s._prefetch_kvcache.assert_called_once_with(borrower)
+        self.assertTrue(held.external_prefetch_pending)
 
     def test_retry_dispatch_fires_when_nothing_is_admitted(self):
         s = _prefill_retry_scheduler(_scheduler())
