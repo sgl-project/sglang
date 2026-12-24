@@ -346,6 +346,8 @@ class TestDecodeLocalPrefillScheduler(CustomTestCase):
         self.assertEqual(
             set(retract_all.call_args.kwargs["reqs"]), {local, remote, waiting}
         )
+        # The emptied batch reopens for new requests.
+        self.assertFalse(running_batch.batch_is_full)
         scheduler._add_request_to_queue.assert_called_once_with(local)
         self.assertEqual(
             [
