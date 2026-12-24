@@ -1285,6 +1285,10 @@ class Envs:
     # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
     # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
     SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT = EnvBool(False)
+    # GLM-5.x (E=288, top-8, aiter MoE runner, gfx950): for 1..128 rows one launch runs the router
+    # GEMV, top-k, this EP rank's aiter MoE sort, the stage1 FP8 quant and the output zeroing
+    # (kernels/ops/moe/glm_moe_front_gfx950/), in place of 7 launches. Routing is bit-equal.
+    SGLANG_HIP_GLM5_MOE_FRONT = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.

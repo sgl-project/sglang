@@ -1622,6 +1622,7 @@ class DeepseekV2MoE(nn.Module):
         ):
             return self.forward_cpu(hidden_states)
         defer_shared = not self.experts.moe_runner_config.inplace
+        front_armed = False
         # PoC (SGLANG_DP_SHARED_EXPERT_LOCAL): shared expert is computed on the LOCAL
         # hidden in the decoder layer (before the dp gather) and added after the
         # reduce_scatterv. When set, never compute/add it here (on the global buffer).
@@ -1644,11 +1645,14 @@ class DeepseekV2MoE(nn.Module):
                     gemm_output_zero_allocator,
                     pre_quant_input=pre_quant_input,
                 )
-            topk_output = (
-                _hip_moe.smallm_router_topk_output(self, hidden_states)
-                if _use_aiter_gfx95 and not use_vision_topk
-                else None
-            )
+            topk_output = None
+            if _use_aiter_gfx95 and not use_vision_topk:
+                topk_output = _hip_moe.glm_moe_front_topk_output(self, hidden_states)
+                front_armed = topk_output is not None
+                if topk_output is None:
+                    topk_output = _hip_moe.smallm_router_topk_output(
+                        self, hidden_states
+                    )
             if topk_output is None:
                 topk_output = self.gate_and_topk(
                     hidden_states,
@@ -1712,6 +1716,8 @@ class DeepseekV2MoE(nn.Module):
                 hidden_states,
                 topk_output,
             )
+        if front_armed:
+            _hip_moe.glm_moe_front_disarm()
         if (
             not _is_cuda
             and not _is_musa
