@@ -153,7 +153,10 @@ def _synchronize_const_arange_initialization(device: torch.device) -> None:
     # Local import: device.py imports symbols from this module.
     from sglang.srt.utils.device import current_device_stream
 
-    current_device_stream(device).synchronize()
+    try:
+        current_device_stream(device).synchronize()
+    except (AttributeError, NotImplementedError):
+        return
 
 
 def _arange_view(buffer: torch.Tensor, length: int) -> torch.Tensor:
@@ -169,17 +172,24 @@ def cached_const_arange(
 ) -> torch.Tensor:
     """Reuse read-only constant aranges without unbounded cache growth.
 
-    Buffers grow by powers of two and older buffers stay alive because a graph
-    captured against one may still read it on replay. A buffer created during
-    stream capture is not cached: the captured arange only writes on replay, so
-    caching it would hand later callers an uninitialized tensor. A newly
-    created buffer is published only after its initialization completes.
+    Callers must treat the returned tensor as read-only and never mutate it in
+    place, because it aliases a shared process-wide buffer. Buffers grow by
+    powers of two and older buffers stay alive because a graph captured against
+    one may still read it on replay. A buffer created during stream capture or
+    ``torch.compile`` tracing is not cached: the captured arange only writes on
+    replay, so caching it would hand later callers an uninitialized or fake
+    tensor. A newly created buffer is published only after its initialization
+    completes.
     """
     if length < 0:
         raise ValueError(f"length must be non-negative, got {length}")
     resolved_device = _resolve_const_arange_device(device)
     if length == 0:
         return torch.empty(0, dtype=dtype, device=resolved_device)
+    if hasattr(torch, "compiler") and torch.compiler.is_compiling():
+        return torch.arange(
+            start, start + length, dtype=dtype, device=resolved_device
+        )
     key = (start, dtype, resolved_device)
     with _CONST_ARANGE_LOCK:
         buffers = _CONST_ARANGE_BUFFERS.get(key)
@@ -196,6 +206,18 @@ def cached_const_arange(
                 start, start + length, dtype=dtype, device=resolved_device
             )
         size = 1 << max(length - 1, 0).bit_length()
+        if (
+            not dtype.is_floating_point
+            and not dtype.is_complex
+            and dtype != torch.bool
+        ):
+            max_valid_size = torch.iinfo(dtype).max - start + 1
+            if max_valid_size < length:
+                return torch.arange(
+                    start, start + length, dtype=dtype, device=resolved_device
+                )
+            if size > max_valid_size:
+                size = max_valid_size
         buffer = torch.arange(start, start + size, dtype=dtype, device=resolved_device)
         _synchronize_const_arange_initialization(resolved_device)
         _CONST_ARANGE_BUFFERS.setdefault(key, []).append(buffer)

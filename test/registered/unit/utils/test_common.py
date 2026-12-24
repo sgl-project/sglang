@@ -402,26 +402,26 @@ class TestCachedConstArange(CustomTestCase):
             kwargs["device"] = "cpu"
             return real_arange(*args, **kwargs)
 
-        def record_cache_size(sync_device):
-            cache_sizes_at_sync.append(
-                (sync_device, len(sglang_common._CONST_ARANGE_BUFFERS))
-            )
+        class _FakeStream:
+            def synchronize(self):
+                cache_sizes_at_sync.append(
+                    (device, len(sglang_common._CONST_ARANGE_BUFFERS))
+                )
 
         with mock.patch.object(
             sglang_common, "_resolve_const_arange_device", return_value=device
         ), mock.patch(
             "sglang.srt.utils.device.is_device_stream_capturing", return_value=False
-        ), mock.patch.object(
-            sglang_common,
-            "_synchronize_const_arange_initialization",
-            side_effect=record_cache_size,
-        ) as sync_mock, mock.patch.object(
+        ), mock.patch(
+            "sglang.srt.utils.device.current_device_stream",
+            return_value=_FakeStream(),
+        ) as current_stream, mock.patch.object(
             sglang_common.torch, "arange", side_effect=cpu_arange
         ):
             first = cached_const_arange(16, dtype=torch.int32)
             second = cached_const_arange(16, dtype=torch.int32)
 
-        sync_mock.assert_called_once_with(device)
+        current_stream.assert_called_once_with(device)
         self.assertEqual(cache_sizes_at_sync, [(device, 0)])
         self.assertIs(first, second)
         self.assertEqual(first.tolist(), list(range(16)))
@@ -450,30 +450,30 @@ class TestCachedConstArange(CustomTestCase):
         self.assertEqual(captured.tolist(), list(range(16)))
         self.assertFalse(sglang_common._CONST_ARANGE_BUFFERS)
 
-    def test_initialization_sync_waits_on_creating_stream(self):
-        device = torch.device("cuda:0")
-        stream = mock.Mock()
-
-        with mock.patch(
-            "sglang.srt.utils.device.current_device_stream", return_value=stream
-        ) as current_stream:
-            sglang_common._synchronize_const_arange_initialization(device)
-
-        current_stream.assert_called_once_with(device)
-        stream.synchronize.assert_called_once_with()
-
-    def test_initialization_sync_skips_cpu_and_meta(self):
+    def test_cpu_and_meta_arange_do_not_query_device_stream(self):
         with mock.patch(
             "sglang.srt.utils.device.current_device_stream"
         ) as current_stream:
-            sglang_common._synchronize_const_arange_initialization(
-                torch.device("cpu")
-            )
-            sglang_common._synchronize_const_arange_initialization(
-                torch.device("meta")
-            )
+            cpu_out = cached_const_arange(8, dtype=torch.int32, device="cpu")
+            meta_out = cached_const_arange(8, dtype=torch.int32, device="meta")
 
+        self.assertEqual(cpu_out.tolist(), list(range(8)))
+        self.assertEqual(tuple(meta_out.shape), (8,))
+        self.assertEqual(meta_out.device.type, "meta")
         current_stream.assert_not_called()
+
+    def test_narrow_int_dtype_does_not_overflow_power_of_two(self):
+        res = cached_const_arange(28, start=100, dtype=torch.int8, device="cpu")
+        self.assertEqual(res.tolist(), list(range(100, 128)))
+        key = (100, torch.int8, torch.device("cpu"))
+        buffers = sglang_common._CONST_ARANGE_BUFFERS[key]
+        self.assertEqual(buffers[-1].numel(), 28)
+
+    def test_torch_compile_skips_cache(self):
+        with mock.patch.object(torch.compiler, "is_compiling", return_value=True):
+            res = cached_const_arange(8, dtype=torch.int32, device="cpu")
+        self.assertEqual(res.tolist(), list(range(8)))
+        self.assertFalse(sglang_common._CONST_ARANGE_BUFFERS)
 
     def test_failed_initialization_sync_does_not_publish_buffer(self):
         device = torch.device("cuda:0")
