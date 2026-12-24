@@ -240,12 +240,16 @@ def _resolve_default_flash_attn_varlen_func():
     except ImportError:
         pass
     try:
-        from sglang.kernels.ops.attention.flash_attn.cute.interface import (
-            flash_attn_varlen_func as cute_varlen_func,
+        from sglang.kernels.ops.attention.flash_attention_v4 import (
+            interface_flash_attn_varlen_func,
+            is_flash_attention_v4_available,
         )
 
-        def flash_attn_varlen_func(*args, **kwargs):
-            output = cute_varlen_func(*args, **kwargs)
+        if not is_flash_attention_v4_available():
+            raise ImportError("the vendored FA4 CuTe kernels failed to import")
+
+        def flash_attn_varlen_func(*, q, **kwargs):
+            output = interface_flash_attn_varlen_func(q.device)(q=q, **kwargs)
             # The cute interface returns (out, lse); lse is None here.
             return output[0] if isinstance(output, tuple) else output
 
