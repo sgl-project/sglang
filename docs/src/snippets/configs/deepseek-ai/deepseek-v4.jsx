@@ -356,10 +356,10 @@ sgl-eval run mmmu_pro \\
     // NVFP4 checkpoints crash at weight load on v0.5.18 (the MXFP4-packed MTP
     // layer's FP8 delegate needs the #36275 guard, merged 2026-08-26) — route
     // every NVFP4 cell to the nightly until a release contains that fix.
-    "b200|nvfp4":  "lmsysorg/sglang:dev",
-    "b300|nvfp4":  "lmsysorg/sglang:dev",
-    "gb200|nvfp4": "lmsysorg/sglang:dev",
-    "gb300|nvfp4": "lmsysorg/sglang:dev",
+    "b200|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "b300|nvfp4":  "lmsysorg/sglang-nightly:dev",
+    "gb200|nvfp4": "lmsysorg/sglang-nightly:dev",
+    "gb300|nvfp4": "lmsysorg/sglang-nightly:dev",
     h100:  "lmsysorg/sglang:latest",
     h200:  "lmsysorg/sglang:latest",
     b200:  "lmsysorg/sglang:latest",
@@ -657,7 +657,7 @@ sgl-eval run mmmu_pro \\
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb200", "gb300"] } },
@@ -3681,7 +3681,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3711,7 +3710,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",
@@ -3742,7 +3740,6 @@ sgl-eval run mmmu_pro \\
       env: [
         "SGLANG_SM120_FLASHMLA_BACKEND=b12x",
         "B12X_MLA_SM120_DSV4_H16_NATIVE=1",
-        "SGLANG_OPT_FUSE_MHC_POST_PRE=1",
         "SGLANG_OPT_FP8_WO_A_GEMM=1",
         "SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1",
         "SGLANG_B12X_MAX_TOKENS=8192",

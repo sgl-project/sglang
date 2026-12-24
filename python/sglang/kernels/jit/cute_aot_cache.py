@@ -218,6 +218,9 @@ class JITCache:
     def __contains__(self, key: CompileKeyType) -> bool:
         return key in self.cache
 
+    def get(self, key: CompileKeyType) -> CallableFunction | None:
+        return self[key] if key in self else None
+
     def clear(self) -> None:
         """
         Clear in-memory cache of compiled functions
@@ -262,7 +265,11 @@ class JITPersistentCache(JITCache):
         self._try_export_to_storage(key, fn)
 
     def __getitem__(self, key: CompileKeyType) -> CallableFunction:
-        # Use __contains__ to try populating in-memory cache with persistent storage
+        # Every call of a compiled kernel looks it up here: serve the in-memory hit
+        # with one dict lookup, and only otherwise try persistent storage.
+        fn = self.cache.get(key)
+        if fn is not None:
+            return fn
         self.__contains__(key)
         return JITCache.__getitem__(self, key)
 
