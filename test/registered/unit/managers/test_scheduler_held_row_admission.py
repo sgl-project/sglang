@@ -17,6 +17,7 @@ from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
+    PrefillOutcome,
 )
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
@@ -24,6 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
@@ -87,9 +89,10 @@ class _Adder(PrefillAdder):
     def budget_state(self):
         return AddReqResult.CONTINUE
 
-    def add_one_req(self, req, has_chunked_req, truncation_align_size):
+    def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
+        match.keep()
         self._admit(req)
-        return AddReqResult.CONTINUE
+        return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
 
 
 class _BatchBuilt(Exception):
@@ -100,6 +103,7 @@ class TestHeldRowAdmission(CustomTestCase):
     def _scheduler(self, running, final_chunk, waiting, adder_class=_Adder):
         s = Scheduler.__new__(Scheduler)
         s.inflight_prompt_cache = None
+        s.device = "cpu"
         s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
         s.enable_priority_preemption = False
         s.is_hybrid_swa = False
@@ -124,12 +128,11 @@ class TestHeldRowAdmission(CustomTestCase):
         )
         s.get_prefill_adder_class = lambda: adder_class
         s.page_size = 1
-        s.tree_cache = SimpleNamespace(
-            buffer_pipeline=None, storage_prefetch_retries=None
-        )
+        s.tree_cache = RadixCache.create_simulated()
         s.token_to_kv_pool_allocator = SimpleNamespace(
             state_slots=None, pools_share_memory=False
         )
+        s.tree_cache.token_to_kv_pool_allocator = s.token_to_kv_pool_allocator
         s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
         s.max_prefill_tokens = 1 << 20
         s.is_mixed_chunk = False
@@ -214,10 +217,12 @@ class TestHeldRowAdmission(CustomTestCase):
 
     def test_unadmitted_request_is_not_registered(self):
         class RejectAdder(_Adder):
-            def add_one_req(self, req, has_chunked_req, truncation_align_size):
+            def add_one_req(self, req, has_chunked_req, truncation_align_size, *, match):
                 if self.can_run_list:
-                    return AddReqResult.OTHER
-                return super().add_one_req(req, has_chunked_req, truncation_align_size)
+                    return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.OTHER)
+                return super().add_one_req(
+                    req, has_chunked_req, truncation_align_size, match=match
+                )
 
         first = _Req(holds_row=False, rid="first", input_len=64)
         queued = _Req(holds_row=False, rid="queued", input_len=64)

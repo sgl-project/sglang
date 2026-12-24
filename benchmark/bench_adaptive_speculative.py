@@ -50,6 +50,10 @@ def build_phase_plan(workload: str, num_requests: int):
     ]
 
 
+def _accept_length(completion_tokens: int, spec_verify_ct: int) -> float:
+    return completion_tokens / spec_verify_ct if spec_verify_ct > 0 else float("nan")
+
+
 def send_request(base_url: str, prompt: str, max_tokens: int = 256):
     start = time.perf_counter()
     try:
@@ -74,15 +78,12 @@ def send_request(base_url: str, prompt: str, max_tokens: int = 256):
     meta = data.get("meta_info", {})
     completion_tokens = meta.get("completion_tokens", 0)
     spec_verify_ct = meta.get("spec_verify_ct", 0)
-    accept_len = (
-        completion_tokens / spec_verify_ct if spec_verify_ct > 0 else float("nan")
-    )
 
     return {
         "latency": latency,
         "completion_tokens": completion_tokens,
         "spec_verify_ct": spec_verify_ct,
-        "accept_length": accept_len,
+        "accept_length": _accept_length(completion_tokens, spec_verify_ct),
     }
 
 
@@ -116,16 +117,21 @@ def run_phase(
         return {"phase": phase_name, "error": True}
 
     total_tokens = sum(r["completion_tokens"] for r in ok)
-    total_verify = sum(r["spec_verify_ct"] for r in ok)
+    # Keep requests without verify steps in throughput and latency.
+    verified = [r for r in ok if r["spec_verify_ct"] > 0]
+    spec_tokens = sum(r["completion_tokens"] for r in verified)
+    total_verify = sum(r["spec_verify_ct"] for r in verified)
     avg_latency = sum(r["latency"] for r in ok) / len(ok)
     throughput = total_tokens / elapsed
-    avg_accept_len = total_tokens / total_verify if total_verify > 0 else float("nan")
+    avg_accept_len = _accept_length(spec_tokens, total_verify)
 
     stats = {
         "phase": phase_name,
         "num_requests": len(ok),
         "num_errors": len(errors),
         "total_tokens": total_tokens,
+        "spec_tokens": spec_tokens,
+        "total_verify": total_verify,
         "elapsed_s": round(elapsed, 2),
         "throughput_tok_s": round(throughput, 2),
         "avg_latency_s": round(avg_latency, 3),
@@ -151,7 +157,8 @@ def summarize_phases(phase_stats):
     total_requests = sum(s["num_requests"] for s in ok_stats)
 
     weighted_latency = sum(s["avg_latency_s"] * s["num_requests"] for s in ok_stats)
-    weighted_accept = sum(s["avg_accept_length"] * s["num_requests"] for s in ok_stats)
+    spec_tokens = sum(s["spec_tokens"] for s in ok_stats)
+    total_verify = sum(s["total_verify"] for s in ok_stats)
 
     return {
         "num_requests": total_requests,
@@ -159,7 +166,7 @@ def summarize_phases(phase_stats):
         "elapsed_s": round(total_elapsed, 2),
         "throughput_tok_s": round(total_tokens / total_elapsed, 2),
         "avg_latency_s": round(weighted_latency / total_requests, 3),
-        "avg_accept_length": round(weighted_accept / total_requests, 3),
+        "avg_accept_length": round(_accept_length(spec_tokens, total_verify), 3),
     }
 
 
