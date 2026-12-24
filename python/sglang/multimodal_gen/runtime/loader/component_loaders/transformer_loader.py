@@ -7,14 +7,13 @@ from typing import Any
 import torch
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.attention_roles import AttentionRole
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
     get_component_forced_attn_backend,
     get_global_forced_attn_backend,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
     comfy_legacy_fp8_weights,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
@@ -24,16 +23,16 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
     MixedPrecisionConfig,
     quant_sub_configs,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
-    OnlineQuantizationComponentLoader,
-)
-from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weights
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
     comfy_quant_key_filter,
     inspect_minimax_h3_safetensors,
     resolve_minimax_h3_checkpoint_quantization,
     validate_minimax_h3_checkpoint_variant,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
+    OnlineQuantizationComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.gguf_weights import gguf_runtime_weights
 from sglang.multimodal_gen.runtime.loader.replicated_weight_copy import (
     replicated_load_group,
 )
@@ -44,6 +43,9 @@ from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    get_diffusers_component_config,
+)
 from sglang.multimodal_gen.runtime.models.dits.minimax_h3_adaln_cache import (
     MINIMAX_H3_ADALN_MAX_PLAN_WIDTH,
     validate_native_adaln_weights,
@@ -54,9 +56,6 @@ from sglang.multimodal_gen.runtime.platforms import (
     current_platform,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    get_diffusers_component_config,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import get_log_level, init_logger
 
 logger = init_logger(__name__)
@@ -310,36 +309,8 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
         "video_dit",
     ]
     expected_library = "diffusers"
-
-    def component_attention_backend_context(
-        self,
-        attn_backend,
-        component_attn_name: str | None,
-        require_backend_selection: bool,
-        backend_by_role: dict[AttentionRole, AttentionBackendEnum] | None = None,
-    ):
-        return component_attn_backend_context_manager(
-            attn_backend,
-            component_name=component_attn_name,
-            backend_by_role=backend_by_role,
-            allow_global_backend_fallback=False,
-            require_backend_selection=require_backend_selection,
-        )
-
-    def customized_load_kwargs_for_component(
-        self, server_args: ServerArgs, component_name: str
-    ) -> dict[str, bool]:
-        if (
-            current_platform.is_mps()
-            and server_args.should_configure_layerwise_offload_for_lazy_component(
-                component_name
-            )
-        ):
-            logger.info(
-                "Loading %s on CPU first for MPS layerwise offload", component_name
-            )
-            return {"cpu_offload_flag": True}
-        return {}
+    allow_global_backend_fallback = False
+    cpu_first_for_mps_layerwise_offload = True
 
     def should_raise_customized_load_error(
         self, server_args: ServerArgs, component_name: str

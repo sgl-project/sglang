@@ -22,7 +22,11 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
-from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
+    QUANT_MODE_TOKEN_INT8,
+)
 from sglang.srt.mem_cache.memory_pool import KVCache, MHATokenToKVPool
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -1200,6 +1204,7 @@ class TestMLASetKvBuffer(CustomTestCase):
 
     def test_set_index_k_scale_buffer(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)
+        pool.indexer_quant_mode = QUANT_MODE_TOKEN_FP8
         pool.index_k_scale_dtype = torch.float32
         pool.index_k_scale_buffer = torch.zeros(2, 4, 1)
         with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
@@ -1207,6 +1212,20 @@ class TestMLASetKvBuffer(CustomTestCase):
                 0, torch.tensor([0]), torch.ones(1, dtype=torch.float32)
             )
         scatter_mock.assert_called_once()
+
+    def test_set_index_k_scale_buffer_mxfp8(self):
+        pool = _mla_make_mla(index_head_dim=32, index_size=256)
+        pool.indexer_quant_mode = QUANT_MODE_MXFP8
+        pool.index_k_scale_buffer = torch.zeros(2, 4, 1, 2, dtype=torch.uint8)
+        with patch.object(pool_mod, "scatter_nd_update_", create=True) as scatter_mock:
+            pool.set_index_k_scale_buffer(
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.uint8)
+            )
+        self.assertEqual(scatter_mock.call_args.args[2].dtype, torch.uint8)
+        with self.assertRaises(AssertionError):
+            pool.set_index_k_scale_buffer(
+                0, torch.tensor([0]), torch.ones(2, dtype=torch.float32)
+            )
 
     def test_get_index_k_scale_buffer(self):
         pool = _mla_make_mla(index_head_dim=32, index_size=256)

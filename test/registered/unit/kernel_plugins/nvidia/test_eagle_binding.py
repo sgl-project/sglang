@@ -208,7 +208,7 @@ def _init(
     draft_backend=None,
     hot_token_id=None,
 ):
-    """init_eagle_megakernel, with --enable-nvidia-megakernel unless enabled is False,
+    """init_eagle_megakernel, with --enable-megakernel unless enabled is False,
     for a draft worker whose model's megakernel offers these entries; by default its
     target runs GDN and trtllm_mha under a hybrid backend and its draft trtllm_mha."""
     if draft_backend is None:
