@@ -625,6 +625,7 @@ POSITIONAL_FIELD_ORDER = (
     "mscclpp_mode",
     "mscclpp_ep_layout",
     "disable_flash_rebalance",
+    "mm_preprocess_cache_admission",
     "encoder_peer_hosts",
 )
 # fmt: on
