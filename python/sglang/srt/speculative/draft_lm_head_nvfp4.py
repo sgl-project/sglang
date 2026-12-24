@@ -60,7 +60,7 @@ def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
         sm120_qwen_request_rows,
     )
     from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
-    from sglang.srt.runtime_context import get_exec, get_parallel
+    from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
 
     is_qwen = sm120_qwen_request_rows() > 0
     if not is_qwen and draft_arch not in ("Mistral5ForCausalLMMTP", "MistralLarge5MTP"):
@@ -81,6 +81,7 @@ def nvfp4_draft_lm_head_applies(head: nn.Module, *, draft_arch: str) -> bool:
     return is_qwen or (
         weight.shape == (262144, 3072)
         and get_parallel().tp_size == 1
+        and 0 < (get_schedule().max_running_requests or 0) <= 128
         and get_bf16_gemm_backend().is_auto()
         and not get_exec().deterministic.enable_deterministic_inference
     )

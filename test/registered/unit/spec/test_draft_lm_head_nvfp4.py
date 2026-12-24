@@ -262,12 +262,16 @@ class TestDraftHeadPlacement(CustomTestCase):
             ) as backend,
             mock.patch("sglang.srt.runtime_context.get_exec") as execution,
             mock.patch("sglang.srt.runtime_context.get_parallel") as parallel,
+            mock.patch("sglang.srt.runtime_context.get_schedule") as schedule,
             mock.patch("torch.cuda.get_device_capability", return_value=(12, 0)) as sm,
             envs.SGLANG_DISABLE_SM120_DRAFT_LM_HEAD_NVFP4.override(False),
         ):
             deterministic = execution.return_value.deterministic
             deterministic.enable_deterministic_inference = False
             parallel.return_value.tp_size = 1
+            schedule.return_value.max_running_requests = 129
+            self.assertFalse(applies("MistralLarge5MTP"))
+            schedule.return_value.max_running_requests = 128
             self.assertTrue(applies())
             self.assertTrue(applies("MistralLarge5MTP"))
             sm.reset_mock()
