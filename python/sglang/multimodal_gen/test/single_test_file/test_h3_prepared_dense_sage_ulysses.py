@@ -18,15 +18,17 @@ import torch.nn.functional as F
 
 @torch.inference_mode()
 def main():
-    from sglang.multimodal_gen.runtime.distributed import (
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
         sage_ulysses,
-        sage_ulysses_route,
     )
     from sglang.multimodal_gen.runtime.layers.attention.backends.prepared_sage_attn import (
         prepared_dense_sage_attention_forward,
     )
     from sglang.multimodal_gen.runtime.layers.attention.backends.sage_attn import (
         SageAttentionImpl,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.parallel import (
+        sage_ulysses_route,
     )
 
     rank = int(os.environ["LOCAL_RANK"])
