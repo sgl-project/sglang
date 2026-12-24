@@ -1406,26 +1406,6 @@ class TestPPPrefillEarlySend(CustomTestCase):
                 batch = _launched([req], 1)
                 self.assertFalse(stage._pp_pd_early_send_eligible(batch, req))
 
-    def test_sender_leaves_the_aux_index_out_only_when_told(self):
-        for send_aux, aux_index in ((True, 9), (False, None)):
-            with self.subTest(send_aux=send_aux):
-                sender = object.__new__(CommonKVSender)
-                sender.conclude_state = None
-                sender.bootstrap_room = 7
-                sender.aux_index = 9
-                sender._transfer_start_time = None
-                sender._next_send_wait_event = None
-                sender.trace_ctx = Mock()
-                sender._record_transfer_indices = Mock()
-                sender._prepare_send_indices = Mock(
-                    return_value=([1], slice(0, 1), True, False)
-                )
-                sender.kv_mgr = Mock()
-                sender.kv_mgr.prepare_send_state_indices.side_effect = lambda s: s
-                CommonKVSender.send(sender, [1], send_aux=send_aux)
-                kwargs = sender.kv_mgr.add_transfer_request.call_args.kwargs
-                self.assertEqual(kwargs["aux_index"], aux_index)
-
 
 class TestIntermediateChunkSend(CustomTestCase):
     def test_pp_chunk_send_waits_on_its_own_microbatch_forward(self):

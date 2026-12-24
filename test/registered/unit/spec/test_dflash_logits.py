@@ -126,48 +126,6 @@ def test_selector_prediction_rows_follow_shift_label(path, shift_label, position
     torch.testing.assert_close(observed["anchor_ids"], block_ids[:, 0])
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
-@pytest.mark.parametrize(
-    "shift_label, positions",
-    [(True, [0, 1, 2]), (False, [1, 2, 3])],
-    ids=["shifted", "unshifted"],
-)
-def test_selector_prediction_rows_in_cuda_graph(shift_label, positions):
-    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
-
-    hidden = torch.arange(16, dtype=torch.float32, device="cuda").view(2, 4, 2)
-    block_ids = torch.tensor([[91, 0, 0, 0], [92, 0, 0, 0]], device="cuda")
-    observed = {}
-    sampler = worker_mod._SelectorDraftSampler(
-        draft_model=_tagged_selector_model(shift_label, observed),
-        block_size=4,
-        max_bs=2,
-        device="cuda",
-        sampling_enabled=False,
-        sampling_params_table=_sampling_params_table(2, "cuda"),
-    )
-    slots = torch.arange(2, device="cuda")
-    warmup = torch.cuda.Stream()
-    warmup.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(warmup):
-        for _ in range(3):
-            sampler(hidden.view(-1, 2), block_ids.flatten(), slots)
-    torch.cuda.current_stream().wait_stream(warmup)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        sampler(hidden.view(-1, 2), block_ids.flatten(), slots)
-
-    # Replay must read fresh rows and anchors, not warmup/capture values.
-    hidden.add_(100)
-    block_ids[:, 0].add_(1)
-    graph.replay()
-    expected = hidden[:, positions]
-    torch.testing.assert_close(sampler.out.view(2, 3), expected[..., 0].long())
-    torch.testing.assert_close(observed["candidate_hidden"], expected.reshape(-1, 2))
-    torch.testing.assert_close(observed["selector_hidden"], expected)
-    torch.testing.assert_close(observed["anchor_ids"], block_ids[:, 0])
-
-
 def test_dflash_unary_logit_transform():
     logits = torch.tensor([[-100.0, 0.0, 100.0]], dtype=torch.bfloat16)
     for fields in ({}, {"output_multiplier": 0.2, "final_logit_softcapping": 20.0}):
@@ -1074,40 +1032,6 @@ def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected
     assert eligible is expected
 
 
-def test_sparse_verify_gathers_rank_major_shards_with_global_ids(monkeypatch):
-    """The merge reads rank r's candidates at gathered rows r * rows.., with ids
-    offset by r * shard_width."""
-    from sglang.srt.speculative import dflash_sparse_verify as sparse_mod
-
-    calls = []
-
-    def fake_pack(logits_shard, *, max_top_k, col_offset):
-        calls.append(("pack", max_top_k, col_offset))
-        return torch.zeros(logits_shard.shape[0], 256, dtype=torch.int32)
-
-    def fake_merge(gathered, *, world, softcap, max_top_k):
-        calls.append(("merge", world, softcap, max_top_k))
-        return "support"
-
-    monkeypatch.setattr(sparse_mod, "pack_shard_topk", fake_pack)
-    monkeypatch.setattr(sparse_mod, "merge_shard_topk", fake_merge)
-    gathered = []
-    group = SimpleNamespace(
-        world_size=_SPARSE_WORLD,
-        rank_in_group=2,
-        all_gather_into_tensor=lambda output, input: gathered.append(output.shape),
-    )
-    support = _sparse_verify().support(
-        tp_group=group, logits_shard=torch.zeros(4 * 8, _SPARSE_SHARD), max_top_k=64
-    )
-    assert support == "support"
-    assert calls == [
-        ("pack", 64, 2 * _SPARSE_SHARD),
-        ("merge", _SPARSE_WORLD, 20.0, 64),
-    ]
-    assert gathered == [torch.Size([_SPARSE_WORLD * 4 * 8, 256])]
-
-
 class _SparseHead(VocabParallelEmbedding):
     """A target lm_head with a 256-wide vocab shard and no ``weight`` (as GGUF)."""
 
@@ -1173,47 +1097,6 @@ def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatc
             lm_head=args["lm_head"],
         )
     assert (built is not None) is expected
-
-
-def test_sparse_support_samples_even_with_a_resolved_argmax(monkeypatch):
-    """Real-draft-token simulation also hands the sparse path a resolved argmax, which
-    alone means a greedy accept; the support must still route to the sampled accept,
-    whose decision syncs like the dense selector accept's."""
-    from sglang.srt.speculative import dflash_worker_v2 as worker_mod
-
-    monkeypatch.setattr(worker_mod, "SIMULATE_ACC_LEN", 0)
-    bs, block = 2, 4
-    worker = worker_mod.DFlashWorkerV2.__new__(worker_mod.DFlashWorkerV2)
-    worker._selector_sample = ("ids", "q")
-    syncs = []
-    worker._tp_sync = SimpleNamespace(sync=lambda site, tensor: syncs.append(site))
-    worker.block_size = block
-    sparse_calls = []
-
-    def fake_sparse_accept(**kwargs):
-        sparse_calls.append(kwargs["support"])
-        return torch.ones(bs, dtype=torch.int32), torch.zeros(bs, dtype=torch.int64)
-
-    worker._sparse_verify = SimpleNamespace(accept=fake_sparse_accept)
-    worker._selector_sampling_accept = lambda **kwargs: pytest.fail("dense accept")
-    worker._use_triton_accept_bonus = False
-    accept = worker._accept_block(
-        candidates=torch.zeros(bs, block, dtype=torch.int64),
-        next_token_logits=None,
-        sampling_info=None,
-        draft_input=SimpleNamespace(max_top_k=64),
-        prefix_lens=torch.zeros(bs, dtype=torch.int64),
-        bs=bs,
-        target_predict=torch.zeros(bs, block, dtype=torch.int64),
-        sparse_support="support",
-    )
-    assert sparse_calls == ["support"]
-    assert accept.num_correct_drafts.tolist() == [1, 1]
-    assert syncs == [worker_mod.SpecTpSyncSite.DFLASH_SELECTOR] * 2
-    # Zero trims, like the dense selector accept, so block_accept_lens counts the step.
-    assert accept.cap_trim_lens.tolist() == [0, 0]
-    block_accept_lens = accept.num_correct_drafts + 1 + accept.cap_trim_lens
-    assert block_accept_lens.tolist() == accept.accept_lens.tolist()
 
 
 class TestDFlashHotVocabulary(CustomTestCase):

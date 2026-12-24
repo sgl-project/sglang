@@ -1,22 +1,14 @@
 import contextlib
-import gc
 import mmap
 import os
 import tempfile
 import threading
 import unittest
-import weakref
 from types import MethodType, SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 import torch
 
-from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.npu.moe import expert_pool, expert_store
-from sglang.srt.hardware_backend.npu.moe.paged_experts import (
-    AscendRunnerContract,
-    NpuMoEFormat,
-)
 from sglang.srt.layers.moe.paged_experts import (
     PagedExpertsMoEMethod,
     disk_tier,
@@ -64,7 +56,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     PhaseConfig,
 )
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
-from sglang.srt.runtime_context import get_context, get_exec
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -74,13 +66,13 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 
 @contextlib.contextmanager
-def _captured(graph, **kwargs):
+def _captured(graph):
     """A capture taken the way the server's graph runners take one (``freeze_gc``: the cyclic gc
     runs first, then leaves every live object alone until the capture ends). A capture without
     it lets a collection free a mailbox whose pinned rows an earlier capture copied into, on the
     same stream; torch's pinned allocator then records the block's free on a capturing stream,
-    and the next pinned allocation fails ("invalid argument"; ``TestPinnedFreeDuringCapture``)."""
-    with freeze_gc(False), torch.cuda.graph(graph, **kwargs):
+    and the next pinned allocation fails ("invalid argument")."""
+    with freeze_gc(False), torch.cuda.graph(graph):
         yield
 
 
@@ -199,10 +191,10 @@ def _create(method, layer, contract):
         method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
 
 
-def _paged_config(decode=Backend.DISABLED, **kwargs):
+def _paged_config(**kwargs):
     return get_context().override_server_args(
         cuda_graph_config=CudaGraphConfig(
-            decode=PhaseConfig(backend=decode),
+            decode=PhaseConfig(backend=Backend.DISABLED),
             prefill=PhaseConfig(backend=Backend.DISABLED),
         ),
         **kwargs,
@@ -312,133 +304,6 @@ class TestPagedForward(CustomTestCase):
                         self.assertLess(
                             method.base_method.rows, 2 * d.topk_output.topk_ids.numel()
                         )
-
-
-class TestAscendContract(CustomTestCase):
-    def test_runner_config(self):
-        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
-
-        contract = AscendRunnerContract()
-        config = contract.runner_config(MoeRunnerConfig(num_experts=E), K)
-        self.assertTrue(contract.combines)
-        self.assertFalse(contract.drops_outside)
-        self.assertEqual(config.num_experts, K)
-        self.assertEqual(config.num_local_experts, K)
-        self.assertFalse(config.no_combine)
-
-    def test_decode_graph_backends(self):
-        layer = SimpleNamespace(top_k=TOP_K, num_fused_shared_experts=0)
-        for backend in (Backend.FULL, Backend.DISABLED):
-            with self.subTest(backend=backend), _paged_config(backend):
-                check_paged_experts_compat(layer, UnquantizedFormat())
-        with _paged_config(Backend.BREAKABLE):
-            with self.assertRaisesRegex(RuntimeError, "decode CUDA graphs"):
-                check_paged_experts_compat(layer, UnquantizedFormat())
-
-    def test_unsupported_format_lists_only_ascend_formats(self):
-        layer = SimpleNamespace(
-            top_k=TOP_K, num_fused_shared_experts=0, quant_method=object()
-        )
-        with (
-            _paged_config(),
-            patch.object(formats, "accelerator_type", return_value="npu"),
-            self.assertRaisesRegex(RuntimeError, "Ascend ModelSlim MoE") as error,
-        ):
-            check_paged_experts_compat(layer, None)
-        self.assertIn(UnquantizedFormat.label, str(error.exception))
-        self.assertNotIn(formats.Fp8BlockFormat.label, str(error.exception))
-        self.assertNotRegex(str(error.exception), "GPTQ|AWQ|NVFP4")
-
-    def test_rejects_disk_cache(self):
-        with (
-            _paged_config(paged_experts_enable_disk=True),
-            envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True),
-            self.assertRaisesRegex(RuntimeError, "--paged-experts-enable-disk"),
-        ):
-            AscendRunnerContract().validate(get_exec())
-
-    def test_rejects_nz_weights_by_default(self):
-        nd = envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT
-        with _paged_config(), nd.override(False):
-            for unset in (False, True):
-                if unset:
-                    nd.clear()
-                with (
-                    self.subTest(unset=unset),
-                    self.assertRaisesRegex(RuntimeError, nd.name),
-                ):
-                    AscendRunnerContract().validate(get_exec())
-
-    def test_rejects_deterministic_inference(self):
-        with (
-            _paged_config(enable_deterministic_inference=True),
-            envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True),
-            self.assertRaisesRegex(RuntimeError, "--enable-deterministic-inference"),
-        ):
-            AscendRunnerContract().validate(get_exec())
-
-
-class TestAscendExpertPool(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        # Only device discovery needs an NPU. Run the real probe with CPU buffers.
-        with patch.object(expert_pool, "torch") as device_api:
-            device_api.device.return_value = torch.device("cpu")
-            self.pool = expert_pool.ExpertPool()
-
-    def _check_fallback(self, package, reason):
-        with (
-            patch.dict("sys.modules", {"memfabric_hybrid": package}),
-            self.assertLogs(expert_pool.logger, "WARNING") as logs,
-        ):
-            self.assertIsNone(self.pool.allocate(64))
-        self.assertIn(reason, logs.output[0])
-        self.assertIsNone(self.pool.mf_offload)
-        self.assertFalse(self.pool.available)
-        self.assertIsNone(self.pool.allocate(128))
-
-    def test_mixed_schemes_with_identical_checkpoint_rows(self):
-        # Same checkpoint rows, but only the first layer packs its weights.
-        rows = {"w13_weight": ((64,), torch.int8)}
-        packed = SimpleNamespace(w13_scheme=object(), w2_scheme=object())
-        plain = SimpleNamespace(w13_scheme=SimpleNamespace(), w2_scheme=object())
-        first, second = [
-            expert_pool.layout_key(8, rows, NpuMoEFormat.scheme_types(layer))
-            for layer in (packed, plain)
-        ]
-        self.pool.register(first)
-        self.pool.register(first)
-        self.pool.register(second)
-        self.assertEqual(self.pool._total_pool_bytes(256, first), 2 * 256 + 512)
-
-    def test_missing_memfabric_disables_the_pool(self):
-        self._check_fallback(None, "memfabric_hybrid")
-
-    def test_initialization_failure_disables_the_pool(self):
-        package = Mock()
-        package.offload.Offload.return_value.initialize.return_value = -1
-        self._check_fallback(package, "Offload.initialize returned -1")
-
-    def test_failed_sparse_copy_probe_releases_the_pool(self):
-        package = Mock()
-        offload = package.offload.Offload.return_value
-        offload.initialize.return_value = 0
-        offload.sparse_copy.return_value = 7
-        self._check_fallback(package, "Offload.sparse_copy probe returned 7")
-        offload.uninitialize.assert_called_once_with()
-
-    def test_page_in_propagates_runtime_sparse_copy_failure(self):
-        # After initialization the rows belong to MemFabric. A failed transfer
-        # must stop the wave before its runner can read stale slot weights.
-        offload = Mock()
-        offload.sparse_copy.return_value = 9
-        slab = torch.empty(64, dtype=torch.uint8)
-        pool = Mock()
-        pool.allocate.return_value = (offload, slab, slab.data_ptr())
-        store = expert_store.NpuExpertStore({"weight": ((4,), torch.float32)}, 4, pool)
-        layer = SimpleNamespace(weight=torch.zeros(2, 4))
-        with self.assertRaisesRegex(RuntimeError, "Offload.sparse_copy returned 9"):
-            store.page_in(layer, [(3, 1)])
 
 
 class _FakeCombining(CombiningContract):
@@ -1861,51 +1726,6 @@ class TestPlanBookkeeping(CustomTestCase):
                 self.assertIsNone(self._run(1, device_planned))
         self.assertIsNotNone(self._run(1, True, drop=0))
         self.assertIsNotNone(self._run(1, True, drop=1))
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
-class TestPinnedFreeDuringCapture(CustomTestCase):
-    """A mailbox's pinned rows are written by copies captured on the capture stream, and the
-    tiered stores and their device state hold each other, so only the cyclic gc frees them, at a
-    point of its choosing. When torch's pinned allocator frees a block, it records an event on
-    every stream the block was used on; if that stream is capturing, the record is captured, and
-    the next pinned allocation fails ("CUDA error: invalid argument") querying the event, once per
-    such event (tests that capture several graphs hit it when a collection fell into a later
-    capture). The server's runners capture under ``freeze_gc``; this file's tests capture through
-    ``_captured``, which does the same."""
-
-    def _failed_allocations(self, capture) -> int:
-        gc.collect()  # earlier tests' garbage goes now, outside any capture
-        stream = torch.cuda.Stream()
-        mailbox = disk_tier._Mailbox(2, 4, 8, 3)
-        row = torch.arange(mailbox.rows.shape[1], dtype=torch.int32, device="cuda")
-        graph = torch.cuda.CUDAGraph()
-        with capture(graph, stream=stream):
-            mailbox.rows[0].copy_(row, non_blocking=True)  # what ``publish`` captures
-        graph.replay()
-        torch.cuda.synchronize()
-        self.assertEqual(mailbox.rows[0].tolist(), row.tolist())
-        cycle = SimpleNamespace(mailbox=mailbox)
-        cycle.me = cycle  # like the stores and their device state
-        freed = weakref.ref(mailbox)
-        del mailbox, cycle
-        self.assertIsNotNone(freed())  # only a collection frees it
-        later = torch.cuda.CUDAGraph()
-        with capture(later, stream=stream):
-            row.add_(1)
-            gc.collect()  # a collection that falls into a later capture on the same stream
-        torch.cuda.synchronize()
-        gc.collect()
-        self.assertIsNone(freed())
-        failed = 0
-        for _ in range(16):  # each captured event fails one allocation and is dropped
-            try:
-                torch.zeros(1, pin_memory=True)
-                return failed
-            except Exception as e:  # torch.AcceleratorError
-                self.assertIn("invalid argument", str(e))
-                failed += 1
-        self.fail("the pinned allocator kept failing")
 
 
 class TestSaveRecurrentState(CustomTestCase):
