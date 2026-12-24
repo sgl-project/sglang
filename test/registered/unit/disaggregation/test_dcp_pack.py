@@ -224,6 +224,7 @@ class TestTryDcpPack(CustomTestCase):
                 "get_size": lambda self: pack.numel(),
                 "get_gather_stream": lambda self: gather_stream,
                 "producer_stream": lambda self: Mock(),
+                "skips_producer_wait": lambda self: False,
             },
         )()
         src = np.array([1, 5, 9, 13], dtype=np.int64)
@@ -275,6 +276,7 @@ class TestTryDcpPack(CustomTestCase):
                 "get_size": lambda self: pack.numel(),
                 "get_gather_stream": lambda self: gather_stream,
                 "producer_stream": lambda self: Mock(),
+                "skips_producer_wait": lambda self: False,
             },
         )()
         with (

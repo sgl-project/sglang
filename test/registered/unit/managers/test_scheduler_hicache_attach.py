@@ -77,6 +77,39 @@ class TestSchedulerHiCacheAttach(CustomTestCase):
             resolution_result(self.server_args, "hicache_storage_backend"), "file"
         )
 
+    def test_a_deferred_decode_refuses_a_runtime_attach(self):
+        """Startup rejects a storage backend under a deferred decode
+        allocation, because its prefetch runs ahead of the allocation. The
+        runtime attach is the same configuration, so it is refused too."""
+        for policy in ("prefill_complete", "prefill_start"):
+            with self.subTest(policy=policy):
+                scheduler = self._scheduler(
+                    hicache_storage_backend=None,
+                    disaggregation_mode="decode",
+                    disaggregation_decode_allocation_policy=policy,
+                )
+
+                out = scheduler.attach_hicache_storage_wrapped(
+                    AttachHiCacheStorageReqInput(hicache_storage_backend="file")
+                )
+
+                self.assertFalse(out.success)
+                self.assertIn(policy, out.message)
+                self.assertIsNone(get_memory().hicache_storage_backend)
+
+    def test_an_early_decode_still_attaches(self):
+        scheduler = self._scheduler(
+            hicache_storage_backend=None,
+            disaggregation_mode="decode",
+            disaggregation_decode_allocation_policy="early",
+        )
+
+        out = scheduler.attach_hicache_storage_wrapped(
+            AttachHiCacheStorageReqInput(hicache_storage_backend="file")
+        )
+
+        self.assertTrue(out.success)
+
 
 if __name__ == "__main__":
     unittest.main()

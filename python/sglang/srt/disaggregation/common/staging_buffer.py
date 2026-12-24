@@ -453,6 +453,8 @@ class StagingBuffer:
         # Created on first gather; the decode-side allocator's buffer never
         # gathers, so eager creation would leak one device stream per rank.
         self._gather_stream: Optional[torch.Stream] = None
+        # Read once: every gather asks, and the answer cannot change.
+        self._skip_producer_wait: Optional[bool] = None
 
         ptr_type_str = _device_ptr_type_str(self.data_ptr, device.type)
         logger.info(
@@ -484,6 +486,15 @@ class StagingBuffer:
 
     def create_stream(self) -> torch.Stream:
         return create_device_stream(self.device)
+
+    def skips_producer_wait(self) -> bool:
+        """Whether a gather may skip ordering itself after the producer
+        stream, which on the transfer worker waits for the running forward."""
+        if self._skip_producer_wait is None:
+            from sglang.srt.environ import envs
+
+            self._skip_producer_wait = envs.SGLANG_DCP_PACK_SKIP_PRODUCER_WAIT.get()
+        return self._skip_producer_wait
 
     def get_gather_stream(self) -> torch.Stream:
         if self._gather_stream is None:

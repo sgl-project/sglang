@@ -10,7 +10,6 @@ import torch
 
 from sglang.kernels.ops.kvcache.pd_dcp_gather import copy_mla_rows_into_pack
 from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
-from sglang.srt.environ import envs
 from sglang.srt.utils import device_stream_context
 
 logger = logging.getLogger(__name__)
@@ -86,7 +85,7 @@ def try_pack_dcp_src(
         else None
     )
     gather_stream = pack_buffer.get_gather_stream()
-    skip_producer_wait = envs.SGLANG_DCP_PACK_SKIP_PRODUCER_WAIT.get()
+    skip_producer_wait = pack_buffer.skips_producer_wait()
     if not skip_producer_wait:
         gather_stream.wait_stream(pack_buffer.producer_stream())
         row_indices = torch.as_tensor(

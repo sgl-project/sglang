@@ -2027,17 +2027,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 return 0
             return self._transfer_copies(peer, [c.to_copy() for c in index_k_copies])
 
-        entry_copies = (
-            self._dcp_target_copies(
-                plan=plan,
-                pack_buffer=pack_buffer,
-                src_ptrs=src_kv_ptrs[:num_target],
-                token_bytes=dcp_token_item_lens[:num_target],
-                src_keys=src_keys[:num_target],
-                dst_keys=dst_keys[:num_target],
-            )
-            + index_k_copies
+        entry_copies = self._dcp_target_copies(
+            plan=plan,
+            pack_buffer=pack_buffer,
+            src_ptrs=src_kv_ptrs[:num_target],
+            token_bytes=dcp_token_item_lens[:num_target],
+            src_keys=src_keys[:num_target],
+            dst_keys=dst_keys[:num_target],
         )
+        if index_k_copies:
+            entry_copies += index_k_copies
         if (
             dsa_index_k is not None
             and not layout.dsa_index_k_replicated
