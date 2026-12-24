@@ -673,6 +673,9 @@ def _supports_mha_one_shot(
     hf_config,
     attn_dcp_size: int,
     shards_index_k: bool,
+    # Whether the KV pool holds FP8, which decides how a one-shot prefill reads
+    # its cached prefix back.
+    kv_cache_fp8: bool,
     kv_shard_pool,
     deterministic: bool,
 ) -> bool:
@@ -683,6 +686,11 @@ def _supports_mha_one_shot(
         return False
     # Dense MHA expands prefix KV outside the DSA metadata path. Keep
     # sharded prefill on the sparse kernels with explicit scratch addresses.
+    # A sharded index-K also leaves attn_dcp_metadata unset, and the BF16 prefix
+    # read wants its local indices; only the FP8 branch, which dequantizes
+    # straight out of the pool, gets the prefix back without them.
+    if shards_index_k and not kv_cache_fp8:
+        return False
     return (
         dsa_supports_dense_attention(hf_config)
         and (attn_dcp_size == 1 or shards_index_k)
@@ -1040,6 +1048,7 @@ class DeepseekSparseAttnBackend(
             hf_config=hf_config,
             attn_dcp_size=self.attn_dcp_size,
             shards_index_k=self.dsa_shards_index_k,
+            kv_cache_fp8=self.token_to_kv_pool.dtype == torch.float8_e4m3fn,
             kv_shard_pool=self._kv_shard_pool,
             deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
