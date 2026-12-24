@@ -12,7 +12,7 @@ decode path crashes on ``assert conv_state_indices.shape == (batch,)``
 """
 
 import unittest
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -31,7 +31,6 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 class TestEmbeddingServerGenerationGuard(CustomTestCase):
     def setUp(self):
-        self.tm = TokenizerManager.__new__(TokenizerManager)
         override = get_context().override_server_args(
             attention_backend="triton",
             page_size=1,
@@ -44,17 +43,31 @@ class TestEmbeddingServerGenerationGuard(CustomTestCase):
 
         # Minimal attribute set for _validate_one_request to reach the
         # request-type guards: a plain (non-joint-head) model config and
-        # permissive length limits so earlier checks pass.
-        self.tm.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+        # permissive length limits so earlier checks pass. The real validator
+        # methods run unbound against this stub self.
+        self.tm = SimpleNamespace(
+            model_config=SimpleNamespace(joint_head_config=None, pointer_head=None),
+            is_single_token_read=False,
+            max_req_input_len=4096,
+            max_req_len=8192,
+            allow_auto_truncate=False,
+            num_reserved_tokens=0,
+            validate_total_tokens=False,
+            _embedding_preserve_last_token_id=None,
         )
-        self.tm.is_single_token_read = False
-        self.tm.max_req_input_len = 4096
-        self.tm.max_req_len = 8192
-        self.tm.allow_auto_truncate = False
-        self.tm.num_reserved_tokens = 0
-        self.tm.validate_total_tokens = False
-        self.tm._embedding_preserve_last_token_id = None
+        for name in (
+            "_validate_joint_schema_request",
+            "_validate_for_matryoshka_dim",
+            "_validate_token_indices_to_pool",
+            "_validate_token_ids_logprob",
+            "_validate_top_logprobs_num",
+            "_validate_logprob_start_len",
+            "_validate_token_ids_logprob_rows",
+            "_validate_bidir_prefix_len",
+        ):
+            setattr(
+                self.tm, name, MethodType(getattr(TokenizerManager, name), self.tm)
+            )
 
     def _generate_req(self):
         # max_new_tokens > 0 is what makes the request decode (is_prefill_only
@@ -68,7 +81,7 @@ class TestEmbeddingServerGenerationGuard(CustomTestCase):
 
     def _validate(self, obj, is_generation):
         self.tm.is_generation = is_generation
-        self.tm._validate_one_request(obj, [1, 2, 3])
+        TokenizerManager._validate_one_request(self.tm, obj, [1, 2, 3])
 
     def test_generate_rejected_on_embedding_server(self):
         with self.assertRaises(ValueError) as ctx:
