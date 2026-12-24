@@ -68,8 +68,9 @@ struct Params {
   bool renormalize;
   bool apply_scale;
   // kMuseSpark only
-  float logit_scale;                       // router_output_multiplier, applied before the sigmoid
-  const int32_t* __restrict__ expert_map;  // optional [E]: EP global -> local expert id
+  float logit_scale;                    // router_output_multiplier, applied before the sigmoid
+  const void* __restrict__ expert_map;  // optional [E] int32 / int64: logical -> physical/local id
+  bool expert_map_i64;
   // kTokenBias only: rows whose input id is `bias_alt_token_id` rank with `bias_alt`
   const int32_t* __restrict__ input_ids;  // int32 or the low words of int64 ids
   const void* __restrict__ bias_alt;      // [E], same dtype as `bias`
@@ -272,7 +273,6 @@ SGL_DEVICE RouteSlot route_warp_token(
       sum += __shfl_sync(0xffffffffu, w, k);
     }
     w *= ptx::div_full(p.scale, sum + p.renorm_eps);
-    if (lane_id < K && p.expert_map != nullptr) expert = static_cast<uint32_t>(p.expert_map[expert]);
   } else if constexpr (kSoftmax) {
     const auto mx = key_to_float(top_key);
     if (lane_id < K) w = softmax_exp(w, mx);
@@ -291,6 +291,10 @@ SGL_DEVICE RouteSlot route_warp_token(
     w = ptx::div_full(w, norm);
   }
   if (!kMuseSpark && p.apply_scale) w *= p.scale;
+  if (lane_id < K && p.expert_map != nullptr) {
+    expert = p.expert_map_i64 ? static_cast<uint32_t>(static_cast<const int64_t*>(p.expert_map)[expert])
+                              : static_cast<uint32_t>(static_cast<const int32_t*>(p.expert_map)[expert]);
+  }
   if (lane_id >= K) {
     expert = E + (lane_id - K);
     w = p.shared_weight;
@@ -473,15 +477,14 @@ struct RouteWarpKernel {
     if constexpr (kMuseSpark) {
       CHECK_HOST(num_shared == 0) << "route_warp: MuseSpark routing has no fused shared experts";
       p.logit_scale = logit_scale;
-      if (expert_map.has_value()) {
-        TensorMatcher({E})  //
-            .with_dtype<int32_t>()
-            .with_device(device_sym)
-            .verify(expert_map.value());
-        p.expert_map = static_cast<const int32_t*>(expert_map.value().data_ptr());
-      }
-    } else {
-      CHECK_HOST(!expert_map.has_value()) << "route_warp: the expert map is MuseSpark only";
+    }
+    if (expert_map.has_value()) {
+      TensorMatcher({E})  //
+          .with_dtype<int32_t, int64_t>()
+          .with_device(device_sym)
+          .verify(expert_map.value());
+      p.expert_map = expert_map.value().data_ptr();
+      p.expert_map_i64 = is_type<int64_t>(expert_map.value().dtype());
     }
     if constexpr (kTokenBias) {
       CHECK_HOST(input_ids.has_value() && bias_alt.has_value())
