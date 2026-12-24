@@ -59,7 +59,7 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_utils import 
     is_one_nvlink_clique,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.kernel_plugins.nvidia.settings import megakernel_enabled
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import print_info_once

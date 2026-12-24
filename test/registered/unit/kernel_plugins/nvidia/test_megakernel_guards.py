@@ -15,14 +15,12 @@ from msgspec.structs import replace
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.megakernel import install_megakernel
-from sglang.srt.kernel_plugins.megakernel_validation import (
+from sglang.srt.kernel_plugins import megakernel
+from sglang.srt.kernel_plugins.megakernel import binding, install_megakernel
+from sglang.srt.kernel_plugins.megakernel.validation import (
     megakernel_launch_disable_reasons,
 )
-from sglang.srt.kernel_plugins.nvidia import binding
-from sglang.srt.kernel_plugins.nvidia.binding import (
-    megakernel_disable_reasons,
-)
+from sglang.srt.kernel_plugins.nvidia import settings
 from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -30,6 +28,7 @@ from sglang.test.test_utils import CustomTestCase
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _fakes import (  # noqa: E402
     ARCH,
+    FORWARD,
     ISA,
     REPLICATION,
     SPEC,
@@ -48,22 +47,13 @@ class TestMegakernelGuards(CustomTestCase):
         self.addCleanup(registry_patch.stop)
 
     def test_a_disabled_flag_looks_nothing_up_and_keeps_the_forward(self):
-        with patch.object(binding, "plugin_reasons") as plugin:
-            binding.handle_nvidia_megakernel(server_args())
+        with patch.object(settings, "plugin_reasons") as plugin:
+            megakernel.resolve_megakernel(server_args())
         plugin.assert_not_called()
         model = SimpleNamespace()  # any attribute read would raise
-        with patch.object(binding, "megakernel_enabled", return_value=False):
-            runner = SimpleNamespace(
-                model=model,
-                model_config=SimpleNamespace(hf_config=None),
-                server_args=SimpleNamespace(),
-                capture_tail_hooks=[],
-                is_draft_worker=False,
-            )
-            with patch(
-                "sglang.srt.platforms.current_platform.is_cuda", return_value=True
-            ):
-                install_megakernel(runner)
+        with patch.object(FORWARD, "plan") as plan:
+            install_megakernel(SimpleNamespace(model=model, server_args=server_args()))
+        plan.assert_not_called()
         self.assertEqual(vars(model), {})
 
     def test_cuda_rejects_provider_missing_grid_requirements(self):
@@ -73,7 +63,7 @@ class TestMegakernelGuards(CustomTestCase):
         spec = replace(SPEC, requires=requirements)
         registry.register(architecture=ARCH, path="_fakes:SPEC")
         with patch("_fakes.SPEC", spec):
-            selected, reasons = megakernel_disable_reasons(
+            selected, reasons = FORWARD.megakernel_disable_reasons(
                 cfg=server_args(),
                 hf_config=SimpleNamespace(architectures=[ARCH]),
                 isa=ISA,
@@ -91,12 +81,12 @@ class TestMegakernelGuards(CustomTestCase):
             hf_config=SimpleNamespace(architectures=[ARCH]), dtype="bfloat16"
         )
         with (
-            patch.object(binding, "plugin_reasons", return_value=[]),
-            patch.object(binding, "get_device_target", return_value=ISA),
+            patch.object(settings, "plugin_reasons", return_value=[]),
+            patch.object(FORWARD, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
             self.assertRaises(ValueError) as error,
         ):
-            binding.handle_nvidia_megakernel(args)
+            megakernel.resolve_megakernel(args)
         self.assertIn("pp_size=2 is in use", str(error.exception))
         self.assertIn("enable_lora=True is in use", str(error.exception))
         self.assertNotIn("speculative_algorithm", str(error.exception))
@@ -136,7 +126,7 @@ class TestMegakernelGuards(CustomTestCase):
         )
         registry.register(architecture=ARCH, path="_fakes:SPEC")
         with patch.object(binding, "find_spec", return_value=(spec, "")):
-            _, reasons = megakernel_disable_reasons(
+            _, reasons = FORWARD.megakernel_disable_reasons(
                 cfg=server_args(lora_paths=["adapter"], speculative_algorithm=None),
                 hf_config=SimpleNamespace(architectures=[ARCH]),
                 isa=ISA,
@@ -149,7 +139,7 @@ class TestMegakernelGuards(CustomTestCase):
         def tp_reasons(path):
             registry._REGISTRY.clear()
             registry.register(architecture=ARCH, path=path)
-            _, reasons = megakernel_disable_reasons(
+            _, reasons = FORWARD.megakernel_disable_reasons(
                 cfg=server_args(tp_size=8), hf_config=hf_config, isa=ISA
             )
             return [r for r in reasons if "tp_size" in r]
@@ -178,11 +168,11 @@ class TestFlagSetsEnv(CustomTestCase):
         hf_config = SimpleNamespace(architectures=[ARCH], model_type="fake")
         model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
         with (
-            patch.object(binding, "plugin_reasons", return_value=[]),
-            patch.object(binding, "get_device_target", return_value=ISA),
+            patch.object(settings, "plugin_reasons", return_value=[]),
+            patch.object(FORWARD, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
-            binding.handle_nvidia_megakernel(
+            megakernel.resolve_megakernel(
                 server_args(**{"enable_megakernel": True, **kw})
             )
 
@@ -203,25 +193,25 @@ class TestFlagSetsEnv(CustomTestCase):
             return ISA if gpu_id == 1 else "sm_100"
 
         with (
-            patch.object(binding, "plugin_reasons", return_value=[]),
+            patch.object(settings, "plugin_reasons", return_value=[]),
             patch.object(
-                binding, "get_device_target", side_effect=device_target
+                FORWARD, "get_device_target", side_effect=device_target
             ) as target,
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
-            binding.handle_nvidia_megakernel(args)
+            megakernel.resolve_megakernel(args)
 
         target.assert_called_once_with(1)
         self.assertTrue(envs.SGLANG_ENABLE_EMBED_REPLICATION.get())
         child_args = pickle.loads(pickle.dumps(args))
-        provider = child_args._nvidia_megakernel_provider
+        provider = child_args._megakernel_provider
         self.assertEqual(provider, ("_fakes:REPLICATED", SPEC.name, SPEC.api_version))
         with (
             patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=0)),
-            patch.object(binding, "get_device_target", return_value=ISA),
+            patch.object(FORWARD, "get_device_target", return_value=ISA),
             patch.object(binding, "_gather_tp", side_effect=lambda value: [value]),
         ):
-            selected = binding._find_spec_on_every_rank(
+            selected = FORWARD.find_spec_on_every_rank(
                 hf_config=hf_config, is_draft=False, launch_provider=provider
             )
             self.assertEqual(selected.requires.env, {REPLICATION: True})
@@ -229,7 +219,7 @@ class TestFlagSetsEnv(CustomTestCase):
             # Same name and API, but the worker has fallen back to another path.
             del registry._REGISTRY[ARCH, ISA]
             with self.assertRaisesRegex(ValueError, "rank 0:.*but launch validated"):
-                binding._find_spec_on_every_rank(
+                FORWARD.find_spec_on_every_rank(
                     hf_config=hf_config, is_draft=False, launch_provider=provider
                 )
 
@@ -260,7 +250,7 @@ class TestFlagSetsEnv(CustomTestCase):
         self.assertNotIn("SGLANG_DSA_TOPK_BROADCAST", os.environ)
 
     def test_the_flag_sets_only_variables_read_when_a_model_is_built(self):
-        self.assertEqual(binding.FLAG_SETS_ENV, {REPLICATION})
+        self.assertEqual(FORWARD.flag_sets_env, {REPLICATION})
 
 
 class Layer:
@@ -305,10 +295,14 @@ class TestMegakernelHooks(CustomTestCase):
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.device_target = self.start(
-            binding, "_device_target_before_cuda", return_value=ISA
-        )
-        self.msa_serves = self.start(binding, "msa_serves", return_value=False)
+        from sglang.srt import platforms
+        from sglang.srt.kernel_plugins.amd import binding as amd
+        from sglang.srt.platforms.cuda import CudaSRTPlatform
+
+        self.start(platforms, "_current_platform", new=CudaSRTPlatform())
+        self.start(settings, "load_binding", return_value=FORWARD)
+        self.device_target = self.start(FORWARD, "target_before_init", return_value=ISA)
+        self.msa_serves = self.start(amd, "msa_serves", return_value=False)
         self.model_config_of = self.start(
             binding,
             "model_config_of",
@@ -326,11 +320,14 @@ class TestMegakernelHooks(CustomTestCase):
 
     def install(self, spec="HOOKED", enabled=True):
         registry.register(architecture=ARCH, path=f"{__name__}:{spec}")
-        with patch.object(binding, "megakernel_enabled", return_value=enabled):
-            binding.install_megakernel_hooks(server_args=None, gpu_id=0)
+        args = server_args(enable_megakernel=enabled)
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[ARCH])
+        )
+        megakernel.install_megakernel_hooks(args, gpu_id=0)
 
     def test_without_the_flag_no_hook_is_registered(self):
-        with patch.object(binding, "find_spec") as find:
+        with patch.object(binding, "find_spec_with_path") as find:
             self.install(enabled=False)
         find.assert_not_called()
         self.model_config_of.assert_not_called()
@@ -346,7 +343,7 @@ class TestMegakernelHooks(CustomTestCase):
 
     def test_a_model_msa_serves_looks_up_no_nvidia_spec(self):
         self.msa_serves.return_value = True
-        with patch.object(binding, "find_spec") as find:
+        with patch.object(binding, "find_spec_with_path") as find:
             self.install()
         find.assert_not_called()
         self.device_target.assert_not_called()
@@ -359,7 +356,7 @@ class TestMegakernelHooks(CustomTestCase):
         # the first registered hook is the innermost
         self.assertEqual(self.module.Layer().forward(1), [1, "inner", "outer"])
         sources = {src.plugin_name for _, _, src in HookRegistry._hooks[TARGET]}
-        self.assertEqual(sources, {binding.ENTRY_POINT})
+        self.assertEqual(sources, {FORWARD.entry_point})
 
     def test_a_target_patched_at_plugin_load_is_refused(self):
         HookRegistry.register(TARGET, lambda result, *a, **k: result, HookType.AFTER)

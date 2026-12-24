@@ -16,7 +16,7 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
-    from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
+    from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 
 logger = logging.getLogger(__name__)
 

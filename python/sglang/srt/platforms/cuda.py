@@ -104,6 +104,7 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
     """Default in-tree CUDA SRT platform."""
 
     capabilities = PlatformCapabilities(
+        supports_megakernel=True,
         supports_triton=True,
         graph_capture=True,
         piecewise_graph=True,
@@ -111,3 +112,19 @@ class CudaSRTPlatform(CudaDeviceMixin, SRTPlatform):
         supports_pynccl=True,
         supports_flashinfer=True,
     )
+
+    def get_megakernel_binding(self, server_args):
+        from sglang.srt.arg_groups.model_override_base import (
+            model_config_of,
+            resolving_view,
+        )
+        from sglang.srt.kernel_plugins.amd.binding import msa_serves
+        from sglang.srt.kernel_plugins.nvidia.settings import load_binding
+
+        cfg = resolving_view(server_args)
+        if (
+            msa_serves(model_config_of(server_args).hf_config.architectures)
+            and not cfg.enable_amd_monokernel
+        ):
+            return None  # The monokernel pipeline owns this architecture.
+        return load_binding(cfg)

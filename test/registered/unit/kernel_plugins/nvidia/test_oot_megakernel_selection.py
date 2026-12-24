@@ -17,7 +17,8 @@ from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins import megakernel
 from sglang.srt.kernel_plugins.amd.binding import selected_monokernel
-from sglang.srt.kernel_plugins.nvidia import binding
+from sglang.srt.kernel_plugins.megakernel import binding
+from sglang.srt.kernel_plugins.nvidia import settings
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import eager_runner
 from sglang.srt.platforms.interface import (
@@ -91,7 +92,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             )
         stack.enter_context(
             patch.object(
-                binding,
+                settings,
                 "plugin_reasons",
                 side_effect=AssertionError("unexpected NVIDIA entry point check"),
             )
@@ -102,8 +103,37 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
 
     def select(self, *, enabled=True, **options):
         args = server_args(enable_megakernel=enabled, **options)
-        megakernel.select_oot_megakernel(args)
+        megakernel.select_megakernel(args)
         return args
+
+    def test_active_platform_supplies_each_lifecycle_phase(self):
+        provider = Mock(spec=megakernel.ProviderBinding)
+        provider.plan.return_value = None
+        args = server_args(enable_megakernel=True)
+        runner = SimpleNamespace(server_args=args)
+        with patch.object(
+            self.platform, "get_megakernel_binding", return_value=provider
+        ):
+            megakernel.select_megakernel(args)
+            megakernel.resolve_megakernel(args)
+            megakernel.validate_megakernel(args)
+            megakernel.install_megakernel_hooks(args, gpu_id=3)
+            megakernel.install_megakernel(runner)
+        provider.select.assert_called_once_with(args)
+        provider.resolve.assert_called_once_with(args)
+        provider.validate.assert_called_once_with(args)
+        provider.install_hooks.assert_called_once_with(args, gpu_id=3)
+        provider.plan.assert_called_once_with(runner)
+
+    def test_disabled_flag_never_loads_platform_binding(self):
+        args = server_args(enable_megakernel=False)
+        with patch.object(self.platform, "get_megakernel_binding") as get_binding:
+            megakernel.select_megakernel(args)
+            megakernel.resolve_megakernel(args)
+            megakernel.validate_megakernel(args)
+            megakernel.install_megakernel_hooks(args, gpu_id=0)
+            megakernel.install_megakernel(SimpleNamespace(server_args=args))
+        get_binding.assert_not_called()
 
     def test_explicit_selection_records_a_lazy_picklable_identity(self):
         registry.register(architecture=ARCH, path="unused_cuda_provider:SPEC")
@@ -117,7 +147,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
                 ARCH, TARGET, PATH, registry.MEGAKERNEL_API_VERSION
             ),
         )
-        megakernel.validate_oot_megakernel(args)
+        megakernel.validate_megakernel(args)
         child_args = pickle.loads(pickle.dumps(args))
         self.assertIs(
             megakernel.load_selected_oot_megakernel(child_args), self.provider.SPEC
@@ -129,7 +159,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             args = self.select(enabled=False)
         get_target.assert_not_called()
         self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
-        megakernel.validate_oot_megakernel(args)
+        megakernel.validate_megakernel(args)
 
     def test_explicit_request_requires_an_exact_registration(self):
         registry.register(architecture=ARCH, path="unused_cuda_provider:SPEC")
@@ -146,7 +176,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         args = self.select()
         cfg = resolving_view(args)
         self.assertTrue(cfg.enable_megakernel)
-        binding.handle_nvidia_megakernel(args)
+        megakernel.resolve_megakernel(args)
         self.assertIsNone(selected_monokernel(cfg))
 
     def test_platform_without_megakernel_support_rejects_explicit_flag(self):
@@ -156,9 +186,20 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             self.select()
 
     def test_in_tree_selection_leaves_the_flag_for_nvidia_or_msa(self):
-        self.platform._enum = PlatformEnum.CUDA
+        from sglang.srt.platforms.cuda import CudaSRTPlatform
+
         self.register_provider()
-        args = self.select()
+        with (
+            patch.object(platforms, "_current_platform", CudaSRTPlatform()),
+            patch(
+                "sglang.srt.kernel_plugins.amd.binding.msa_serves", return_value=True
+            ),
+            patch(
+                "sglang.srt.arg_groups.model_override_base.model_config_of",
+                return_value=self.model,
+            ),
+        ):
+            args = self.select()
         self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
         self.assertTrue(resolving_view(args).enable_megakernel)
 
@@ -175,18 +216,18 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, f"provider_does_not_exist.*{TARGET}.*does not import"
         ):
-            megakernel.validate_oot_megakernel(self.select())
+            megakernel.validate_megakernel(self.select())
 
     def test_launch_validation_reports_incompatible_config(self):
         self.register_provider()
         with self.assertRaisesRegex(ValueError, "tp_size 8"):
-            megakernel.validate_oot_megakernel(self.select(tp_size=8))
+            megakernel.validate_megakernel(self.select(tp_size=8))
 
     def test_invalid_provider_api_refuses_before_worker_startup(self):
         self.register_provider()
         self.provider.SPEC = replace(self.provider.SPEC, api_version=1)
         with self.assertRaisesRegex(ValueError, "uses megakernel API version 1"):
-            megakernel.validate_oot_megakernel(self.select())
+            megakernel.validate_megakernel(self.select())
 
     def test_child_refuses_missing_registration_changed_path_and_changed_target(self):
         self.register_provider()
@@ -277,7 +318,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             ),
         )
         with getattr(envs, REPLICATION).override(True):
-            megakernel.validate_oot_megakernel(runner.server_args)
+            megakernel.validate_megakernel(runner.server_args)
         self.model.hf_config.model_type = "changed"
         self.parallel.tp_size = 8
         self.graph.cuda_graph_config = SimpleNamespace(

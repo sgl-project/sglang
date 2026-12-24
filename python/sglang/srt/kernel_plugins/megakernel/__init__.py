@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar
 
@@ -21,7 +22,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     find_target_registration,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
-from sglang.srt.kernel_plugins.megakernel_validation import (
+from sglang.srt.kernel_plugins.megakernel.validation import (
     deadline_s,
     megakernel_config_disable_reasons,
     requirement_reasons,
@@ -49,21 +50,90 @@ def get_oot_megakernel_selection(server_args: ServerArgs) -> MegakernelSelection
     return getattr(server_args, "_oot_megakernel_selection", None)
 
 
+class ProviderBinding(ABC):
+    """Integration selected by the active platform. Instances hold no per-model state."""
+
+    def select(self, server_args: ServerArgs) -> None:
+        """Optionally select a provider before final argument resolution."""
+
+    def resolve(self, server_args: ServerArgs) -> None:
+        """Apply provider defaults once graph and speculative settings are resolved."""
+
+    def validate(self, server_args: ServerArgs) -> None:
+        """Validate final launch settings."""
+
+    @abstractmethod
+    def install_hooks(self, server_args: ServerArgs, *, gpu_id: int) -> None:
+        """Apply provider hooks before worker construction."""
+
+    @abstractmethod
+    def plan(self, model_runner: ModelRunner) -> MegakernelBuild | None:
+        """Validate this worker and describe how to build and stage dispatch."""
+
+
+def _provider_binding(server_args: ServerArgs) -> ProviderBinding | None:
+    from sglang.srt.platforms import current_platform
+
+    if not getattr(resolving_view(server_args), "enable_megakernel", False):
+        return None
+    return current_platform.get_megakernel_binding(server_args)
+
+
+def select_megakernel(server_args: ServerArgs) -> None:
+    binding = _provider_binding(server_args)
+    if binding is not None:
+        binding.select(server_args)
+
+
+def resolve_megakernel(server_args: ServerArgs) -> None:
+    binding = _provider_binding(server_args)
+    if binding is not None:
+        binding.resolve(server_args)
+
+
+def validate_megakernel(server_args: ServerArgs) -> None:
+    binding = _provider_binding(server_args)
+    if binding is not None:
+        binding.validate(server_args)
+
+
+def install_megakernel_hooks(server_args: ServerArgs, *, gpu_id: int) -> None:
+    binding = _provider_binding(server_args)
+    if binding is not None:
+        binding.install_hooks(server_args, gpu_id=gpu_id)
+
+
+class PlatformBinding(ProviderBinding):
+    """Whole-step delegate with exact device targeting and platform-owned pools."""
+
+    def select(self, server_args):
+        select_oot_megakernel(server_args)
+
+    def validate(self, server_args):
+        validate_oot_megakernel(server_args)
+
+    def install_hooks(self, server_args, *, gpu_id):
+        selection = get_oot_megakernel_selection(server_args)
+        spec = load_selected_oot_megakernel(server_args)
+        if spec is not None and spec.register_hooks is not None:
+            apply_provider_hooks(
+                spec, HookSource(plugin_name=selection.path, dist_name=None)
+            )
+
+    def plan(self, model_runner):
+        if model_runner.is_draft_worker:
+            return None
+        selection = get_oot_megakernel_selection(model_runner.server_args)
+        if selection is None:
+            raise ValueError("megakernel worker has no launch selection")
+        return _platform_build(model_runner, selection)
+
+
 def select_oot_megakernel(server_args: ServerArgs) -> None:
     """Validate platform support and resolve an exact OOT registration."""
     from sglang.srt.platforms import current_platform
 
     cfg = resolving_view(server_args)
-    if not cfg.enable_megakernel or current_platform.is_cuda():
-        return
-    if not (
-        current_platform.is_out_of_tree()
-        and current_platform.capabilities.supports_megakernel
-    ):
-        raise ValueError(
-            f"--enable-megakernel is unsupported on {current_platform.device_name}"
-        )
-
     target = current_platform.get_megakernel_target()
     if not isinstance(target, str) or not target:
         raise ValueError(
@@ -100,8 +170,7 @@ def load_selected_oot_megakernel(
     from sglang.srt.platforms import current_platform
 
     if not (
-        current_platform.is_out_of_tree()
-        and current_platform.capabilities.supports_megakernel
+        current_platform.capabilities.supports_megakernel
         and current_platform.get_megakernel_target() == selection.target
     ):
         raise ValueError(
@@ -150,21 +219,6 @@ def validate_oot_megakernel(server_args: ServerArgs) -> None:
         raise ValueError(
             f"megakernel {spec.name} cannot serve this setup:\n  - "
             + "\n  - ".join(reasons)
-        )
-
-
-def install_megakernel_hooks(server_args: ServerArgs, *, gpu_id: int) -> None:
-    """Apply hooks for the served provider before the scheduler creates workers."""
-    selection = get_oot_megakernel_selection(server_args)
-    if selection is None:
-        from sglang.srt.kernel_plugins.nvidia import binding
-
-        binding.install_megakernel_hooks(server_args, gpu_id=gpu_id)
-        return
-    spec = load_selected_oot_megakernel(server_args)
-    if spec is not None and spec.register_hooks is not None:
-        apply_provider_hooks(
-            spec, HookSource(plugin_name=selection.path, dist_name=None)
         )
 
 
@@ -341,20 +395,11 @@ class MegakernelBuild(Generic[_Installation]):
 
 def install_megakernel(model_runner: ModelRunner) -> None:
     """Install the selected provider after weight transforms and before KV sizing."""
-    from sglang.srt.platforms import current_platform
-
-    selection = get_oot_megakernel_selection(model_runner.server_args)
-    if selection is not None:
-        if model_runner.is_draft_worker:
-            return
-        plan = _platform_build(model_runner, selection)
-    elif current_platform.is_cuda():
-        from sglang.srt.kernel_plugins.nvidia.binding import plan_megakernel_build
-
-        plan = plan_megakernel_build(model_runner)
-        if plan is None:
-            return
-    else:
+    binding = _provider_binding(model_runner.server_args)
+    if binding is None:
+        return
+    plan = binding.plan(model_runner)
+    if plan is None:
         return
 
     model = model_runner.model
