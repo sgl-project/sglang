@@ -405,11 +405,12 @@ def test_short_sparse_graph_lifecycle(
                         for col in range(width):
                             t = r * width + col
                             visible = lengths[r] - width + col + 1
-                            ids = (
-                                torch.arange(visible)
-                                if lengths[r] < capacity
-                                else source[t].long()
-                            )
+                            # Short requests attend densely only up to TopK;
+                            # longer visible ranges switch to LIM-selected slots.
+                            if lengths[r] < capacity and visible <= 2048:
+                                ids = torch.arange(visible)
+                            else:
+                                ids = source[t].long()
                             ids = ids[(ids >= 0) & (ids < visible)]
                             expected = _reference(
                                 q[t],
