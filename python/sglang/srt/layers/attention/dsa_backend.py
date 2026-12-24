@@ -147,6 +147,7 @@ from sglang.srt.layers.dcp.layout import (
     dsa_shards_index_k_local_draft_extend,
     filter_dcp_local_chunk_kv_indices,
     get_dcp_lens,
+    remap_dcp_sparse_indices,
 )
 from sglang.srt.layers.dcp.prefill_route import DcpOwnedRoute
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
@@ -1674,7 +1675,16 @@ class DeepseekSparseAttnBackend(
         physical_indices = page_table.index_select(
             0, topk_indices.masked_fill(padding, 0).reshape(-1).long()
         ).view_as(topk_indices)
-        return physical_indices.masked_fill(padding, -1)
+        physical_indices = physical_indices.masked_fill(padding, -1)
+        if self.dsa_shards_index_k:
+            # Those are global slots, but a sharded decode reads the seed as its
+            # own rows. Keep this rank's share as local rows, compacted to the
+            # front in score order -- which is what the decode's page table and
+            # adopt_carried_topk_indices' counts both expect.
+            physical_indices = remap_dcp_sparse_indices(
+                physical_indices, self.attn_dcp_size, self.attn_dcp_rank
+            )
+        return physical_indices
 
     def adopt_carried_topk_indices(self, topk_indices: torch.Tensor) -> None:
         """Rebuild the sharded per-row top-k counts for a carried (MTP) top-k.
