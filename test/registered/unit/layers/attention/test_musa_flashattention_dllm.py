@@ -86,7 +86,7 @@ class TestMusaFlashAttentionDllm(unittest.TestCase):
         backend._captured_graph_metadata = {}
         return backend
 
-    def test_dllm_paged_attention_uses_the_planned_left_padding(self):
+    def test_dllm_paged_attention_does_not_use_left_padding(self):
         backend = self._backend()
         backend.use_mla = backend.has_swa = backend.has_local_attention = False
         backend.use_sliding_window_kv_pool = backend.fa_skip_kv_cache = False
@@ -109,7 +109,6 @@ class TestMusaFlashAttentionDllm(unittest.TestCase):
         batch.positions = torch.arange(4)
         batch.seq_lens_sum = 4
         batch.seq_lens = batch.seq_lens_cpu = torch.tensor([4], dtype=torch.int32)
-        pads = torch.tensor([1], dtype=torch.int32)
         layer = fa_backend.RadixAttention(8, 64, 0.125, 2, 0)
         q = torch.arange(4 * 8 * 64, dtype=torch.float32).view(4, 8, 64)
         lse = torch.arange(32, dtype=torch.float32).view(8, 4)
@@ -126,7 +125,7 @@ class TestMusaFlashAttentionDllm(unittest.TestCase):
             patch.object(fa_backend, "get_exec") as execution,
         ):
             execution.return_value.deterministic.enable_deterministic_inference = True
-            backend.init_forward_metadata(batch, cache_leftpad=pads)
+            backend.init_forward_metadata(batch)
             output, actual_lse = backend.forward_extend(
                 q, None, None, layer, batch, return_lse=True
             )
@@ -143,53 +142,18 @@ class TestMusaFlashAttentionDllm(unittest.TestCase):
                 q[:3], None, None, layer, batch, return_lse=True
             )
             self.assertTrue(torch.equal(result, q[:3].flatten(1)))
-            self.assertIsNone(kernel.call_args.kwargs["cache_leftpad"])
+            self.assertNotIn("cache_leftpad", kernel.call_args.kwargs)
             self.assertFalse(kernel.call_args.kwargs["return_softmax_lse"])
             self.assertTrue(kernel.call_args.kwargs["causal"])
         self.assertIs(call["scheduler_metadata"], plan.return_value)
         for args in (planned, call):
-            self.assertIs(args["cache_leftpad"], pads)
+            self.assertNotIn("cache_leftpad", args)
             self.assertEqual(args["cache_seqlens"].tolist(), [4])
             self.assertIsNone(args["cu_seqlens_k_new"])
             self.assertFalse(args["causal"])
         self.assertTrue(call["return_softmax_lse"])
         self.assertTrue(torch.equal(output, q.flatten(1)))
         self.assertTrue(torch.equal(actual_lse, lse.T))
-
-    def test_dllm_graph_leftpad_matches_captured_batch(self):
-        backend = self._backend()
-        backend.forward_metadata = fa_backend.MusaFlashAttentionMetadata()
-        backend.decode_cuda_graph_metadata = {}
-        batch = self._forward_batch(batch_size=2)
-        batch.forward_mode = ForwardMode.DLLM_EXTEND
-        batch.positions = torch.arange(8)
-        batch.seq_lens_sum = 8
-        pads = torch.zeros(2, dtype=torch.int32)
-        with (
-            patch.object(
-                parent_backend.FlashAttentionBackend, "init_forward_metadata_out_graph"
-            ),
-            patch.object(backend, "_prepare_graph_capture_scheduler_metadata"),
-            patch.object(backend, "_prepare_graph_replay_scheduler_metadata"),
-            patch.object(fa_backend, "get_exec") as execution,
-        ):
-            execution.return_value.deterministic.enable_deterministic_inference = True
-            init = backend.init_forward_metadata_out_graph
-            init(batch, in_capture=True, cache_leftpad=pads)
-            for invalid in (
-                torch.tensor([3], dtype=torch.int32),
-                torch.tensor([1.5, 0.9]),
-                None,
-            ):
-                with (
-                    self.subTest(invalid=invalid),
-                    self.assertRaisesRegex(ValueError, "cache_leftpad"),
-                ):
-                    init(batch, cache_leftpad=invalid)
-                self.assertEqual(pads.tolist(), [0, 0])
-            init(batch, cache_leftpad=torch.tensor([3, 0], dtype=torch.int32))
-            self.assertIs(backend.forward_metadata.cache_leftpad, pads)
-            self.assertEqual(pads.tolist(), [3, 0])
 
     def test_dllm_deterministic_rejects_cached_or_unknown_prefix(self):
         backend = self._backend()

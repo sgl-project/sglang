@@ -362,12 +362,16 @@ class TestNemotronLabsDiffusionDefaults(CustomTestCase):
 
 class TestDllmAttentionBackend(CustomTestCase):
     @staticmethod
-    def _overrides(*, is_musa, attention_backend, graph_backend):
+    def _overrides(
+        *, is_musa, attention_backend, graph_backend, required_attention_backend=None
+    ):
         from sglang.srt.arg_groups.overrides import _dllm_attention_backend
 
         algorithm_cls = SimpleNamespace(
-            supported_attention_backends=(),
-            required_attention_backend=None,
+            supported_attention_backends=(
+                ("triton", "fa4") if required_attention_backend else ()
+            ),
+            required_attention_backend=required_attention_backend,
         )
         view = SimpleNamespace(
             dllm_algorithm="TestAlgorithm",
@@ -395,8 +399,16 @@ class TestDllmAttentionBackend(CustomTestCase):
                     is_musa=True,
                     attention_backend="triton",
                     graph_backend=graph_backend,
+                    required_attention_backend="triton",
                 )
-                self.assertEqual(overrides, {"attention_backend": "fa3"})
+                self.assertEqual(
+                    overrides,
+                    {
+                        "attention_backend": "fa3",
+                        "prefill_attention_backend": "fa3",
+                        "decode_attention_backend": "fa3",
+                    },
+                )
 
     def test_non_musa_decode_graph_keeps_flashinfer_fallback(self):
         overrides = self._overrides(

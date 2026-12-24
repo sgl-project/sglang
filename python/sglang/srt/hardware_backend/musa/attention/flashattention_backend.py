@@ -72,7 +72,6 @@ class MusaLocalAttentionMetadata(LocalAttentionMetadata):
 
 @dataclass
 class MusaFlashAttentionMetadata(FlashAttentionMetadata):
-    cache_leftpad: Optional[torch.Tensor] = None
     scheduler_metadata: Optional[MusaSchedulerMetadata] = None
     swa_scheduler_metadata: Optional[torch.Tensor] = None
     encoder_scheduler_metadata: Optional[torch.Tensor] = None
@@ -138,7 +137,6 @@ def flash_attn_with_kvcache(
     rotary_sin: Optional[torch.Tensor] = None,
     cache_seqlens: Optional[Union[int, torch.Tensor]] = None,
     cache_batch_idx: Optional[torch.Tensor] = None,
-    cache_leftpad: Optional[torch.Tensor] = None,
     page_table: Optional[torch.Tensor] = None,
     cu_seqlens_q: Optional[torch.Tensor] = None,
     cu_seqlens_k_new: Optional[torch.Tensor] = None,
@@ -191,7 +189,6 @@ def flash_attn_with_kvcache(
         rotary_sin=rotary_sin,
         cache_seqlens=cache_seqlens,
         cache_batch_idx=cache_batch_idx,
-        cache_leftpad=cache_leftpad,
         page_table=page_table,
         cu_seqlens_q=cu_seqlens_q,
         cu_seqlens_k_new=cu_seqlens_k_new,
@@ -549,7 +546,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
         page_size: int,
         attention_layout: Optional[AttentionLayout] = None,
         num_splits: Optional[int] = None,
-        cache_leftpad: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         if cache_seqlens is None or cu_seqlens_q is None:
             return None
@@ -565,7 +561,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             headdim=head_dim,
             headdim_v=v_head_dim,
             cache_seqlens=cache_seqlens,
-            cache_leftpad=cache_leftpad,
             qkv_dtype=self.kv_cache_dtype,
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k_new=cu_seqlens_k_new,
@@ -1083,7 +1078,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             metadata.scheduler_metadata = self._build_scheduler_metadata(
                 max_seqlen_k=max_seqlen_k,
                 cache_seqlens=metadata.cache_seqlens_int32,
-                cache_leftpad=metadata.cache_leftpad,
                 cu_seqlens_q=metadata.cu_seqlens_q,
                 cu_seqlens_k_new=cu_seqlens_k_new,
                 max_seqlen_q=metadata.max_seq_len_q,
@@ -1448,17 +1442,9 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
     @staticmethod
     def _validate_dllm_inputs(
         forward_batch: ForwardBatch,
-        cache_leftpad: Optional[torch.Tensor],
         *,
         in_capture: bool = False,
     ) -> None:
-        if cache_leftpad is not None and (
-            cache_leftpad.shape != (forward_batch.batch_size,)
-            or cache_leftpad.dtype != torch.int32
-        ):
-            raise ValueError(
-                "dLLM cache_leftpad must be int32 with shape (batch_size,)."
-            )
         # Replay has no prefix list. Each padded row adds one block to both Q and KV.
         if (
             not in_capture
@@ -1472,8 +1458,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
     def init_forward_metadata(
         self,
         forward_batch: ForwardBatch,
-        *,
-        cache_leftpad: Optional[torch.Tensor] = None,
     ):
         super().init_forward_metadata(forward_batch)
         self._ensure_metadata_types()
@@ -1491,32 +1475,21 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
             # of silently reusing another batch's plan.
             return
         if forward_batch.forward_mode.is_dllm_extend():
-            self._validate_dllm_inputs(forward_batch, cache_leftpad)
-            self.forward_metadata.cache_leftpad = cache_leftpad
+            self._validate_dllm_inputs(forward_batch)
         self._init_scheduler_metadata_for_batch(forward_batch)
 
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
         in_capture: bool = False,
-        *,
-        cache_leftpad: Optional[torch.Tensor] = None,
     ):
         """Prepare MUSA scheduler metadata through the v0.5.16 graph hook."""
         super().init_forward_metadata_out_graph(forward_batch, in_capture)
         self._ensure_metadata_types()
         if forward_batch.forward_mode.is_dllm_extend():
             self._validate_dllm_inputs(
-                forward_batch, cache_leftpad, in_capture=in_capture
+                forward_batch, in_capture=in_capture
             )
-            metadata = self.forward_metadata
-            if in_capture:
-                metadata.cache_leftpad = cache_leftpad
-                self.decode_cuda_graph_metadata[forward_batch.batch_size] = metadata
-            elif (metadata.cache_leftpad is None) != (cache_leftpad is None):
-                raise ValueError("dLLM cache_leftpad must match graph capture.")
-            elif cache_leftpad is not None:
-                metadata.cache_leftpad.copy_(cache_leftpad)
         if in_capture:
             self._prepare_graph_capture_scheduler_metadata(
                 forward_batch.batch_size,
@@ -2048,7 +2021,6 @@ class MusaFlashAttentionBackend(FlashAttentionBackend):
                     v_cache=value_cache,
                     page_table=page_table,
                     cache_seqlens=cache_seqlens,
-                    cache_leftpad=metadata.cache_leftpad,
                     cu_seqlens_q=cu_seqlens_q,
                     cu_seqlens_k_new=None
                     if use_local_attn or is_dllm
