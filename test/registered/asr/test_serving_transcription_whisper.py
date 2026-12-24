@@ -45,6 +45,8 @@ class TestServingTranscriptionWhisper(ASRTestBase):
     model = "openai/whisper-large-v3"
     served_model_name = "whisper"
     streaming_exact_match = True
+    # Smaller than the 1500-token encoder, which must still be prefilled as one block.
+    extra_args = ["--chunked-prefill-size", "1024"]
     audio_cases = [
         AudioTestCase(
             url="https://raw.githubusercontent.com/sgl-project/sgl-test-files/refs/heads/main/audios/Trump_WEF_2018_10s.mp3",
