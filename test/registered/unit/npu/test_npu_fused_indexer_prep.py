@@ -322,6 +322,7 @@ class TestNpuFusedIndexerPrep(CustomTestCase):
             indexer_hadamard_128=hadamard,
             index_k_store_dtype=torch.int8,
             index_k_scale_dtype=torch.float16,
+            indexer_quant_mode=npu_indexer.QUANT_MODE_TOKEN_INT8,
             layer_shard_enabled=False,
             get_index_k_buffer=lambda _: k_buf,
             get_index_k_scale_buffer=lambda _: s_buf,
