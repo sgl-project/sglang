@@ -1,6 +1,5 @@
 // Dynamic per-token FP8 E4M3 quantization (CUDA / ROCm, fp16 / bf16 / fp32).
-// Rows up to 128 KB stay register-resident in a single pass; wider rows fall back
-// to a two-pass CTA kernel with L1 carveout. All-zero rows emit scale = 0 and zero codes.
+// Rows <= 128 KB run single-pass in registers; wider rows fall back to two-pass CTA with L1 carveout.
 
 #pragma once
 
@@ -52,8 +51,8 @@ SGL_DEVICE T2 zero_pair() {
 template <typename T2>
 SGL_DEVICE fp32x2_t unpack_to_fp32x2(T2 v) {
   if constexpr (std::is_same_v<T2, bf16x2_t>) {
-    // BF16 shares FP32's sign and 8-bit exponent; shift/mask is bit-identical
-    // to cvt.f32.bf16 across all 65,536 encodings and avoids PRMT + 2x IMAD.
+    // BF16 shares FP32's sign and 8-bit exponent;
+    // shift/mask matches cvt.f32.bf16 across all 65,536 encodings and avoids PRMT + 2x IMAD.
     const uint32_t bits = bit_cast<uint32_t>(v);
     return fp32x2_t{bit_cast<float>(bits << 16), bit_cast<float>(bits & 0xFFFF0000u)};
   } else {
@@ -68,19 +67,16 @@ struct VecStorage {
   using T2 = packed_t<T>;
   static constexpr bool kPackU64 = (sizeof(T2) == 4);
   static_assert(!kPackU64 || kVecSize % 4 == 0);
-  using storage_t =
-      std::conditional_t<kPackU64, AlignedVector<uint64_t, kVecSize / 4>, AlignedVector<T2, kVecSize / 2>>;
+  static_assert(kPackU64 || std::is_same_v<T2, fp32x2_t>);
+  using elem_t = std::conditional_t<kPackU64, uint64_t, T2>;
+  using storage_t = AlignedVector<elem_t, kPackU64 ? kVecSize / 4 : kVecSize / 2>;
 
   SGL_DEVICE void load(const void* ptr, int64_t offset) {
     m_raw.load(ptr, offset);
   }
 
   SGL_DEVICE void zero() {
-    if constexpr (kPackU64) {
-      m_raw.fill(uint64_t{0});
-    } else {
-      m_raw.fill(T2{0.0f, 0.0f});
-    }
+    m_raw.fill(elem_t{});
   }
 
   SGL_DEVICE T2 operator[](uint32_t j) const {
@@ -129,30 +125,32 @@ quantize_store_fp8(const VecStorage<T, kVecSize>& input_vec, float scale_inv, fp
 }
 
 template <uint32_t kThreadsPerRow, uint32_t kRowsPerCTA, typename T2>
-SGL_DEVICE float row_reduce_max(T2 max_pair, uint32_t row_in_cta, uint32_t tid) {
+SGL_DEVICE float reduce_row_scale_inv(
+    T2 max_pair, uint32_t row_in_cta, uint32_t tid, bool valid_row, float* __restrict__ output_s, uint32_t token_id) {
   static_assert(kThreadsPerRow % kWarpThreads == 0);
   constexpr uint32_t kWarpsPerRow = kThreadsPerRow / kWarpThreads;
   static_assert(kWarpsPerRow <= kWarpThreads);
 
   const auto v = unpack_to_fp32x2(max_pair);
-  const float warp_max = warp::reduce_max(math::max(v.x, v.y));
-  if constexpr (kWarpsPerRow == 1) {
-    return warp_max;
-  } else {
+  float max_val = warp::reduce_max(math::max(v.x, v.y));
+  if constexpr (kWarpsPerRow > 1) {
     __shared__ float s_warp_max[kRowsPerCTA][kWarpsPerRow];
     const uint32_t lane_id = get_lane_id();
-    if (lane_id == 0) s_warp_max[row_in_cta][tid / kWarpThreads] = warp_max;
+    if (lane_id == 0) s_warp_max[row_in_cta][tid / kWarpThreads] = max_val;
     __syncthreads();
-    return warp::reduce_max(lane_id < kWarpsPerRow ? s_warp_max[row_in_cta][lane_id] : 0.0f);
+    max_val = warp::reduce_max(lane_id < kWarpsPerRow ? s_warp_max[row_in_cta][lane_id] : 0.0f);
   }
+  const float scale = max_val / math::FP8_E4M3_MAX;
+  if (valid_row && tid == 0) output_s[token_id] = scale;
+  return scale == 0.0f ? 0.0f : 1.0f / scale;
 }
 
 }  // namespace device::per_token_quant
 
-// Single-pass register-cached quantization for rows up to 128 KB.
-// Multi-row 1-warp tiers (kThreadsPerRow == 32) emit 0 barriers and 0 SMEM.
-template <typename T, uint32_t kVecSize, uint32_t kThreadsPerRow, uint32_t kRowsPerCTA, uint32_t kMaxIters>
-__global__ void per_token_quant_fp8_reg_kernel(
+// Single-pass register-cached (kMaxIters > 0) or two-pass (kMaxIters == 0) per-token FP8 quantization.
+// 1-warp rows (kThreadsPerRow == 32) emit 0 barriers and 0 SMEM.
+template <typename T, uint32_t kVecSize, uint32_t kThreadsPerRow, uint32_t kRowsPerCTA, uint32_t kMaxIters = 0>
+__global__ void per_token_quant_fp8_kernel(
     const T* __restrict__ input,
     fp8_e4m3_t* __restrict__ output_q,
     float* __restrict__ output_s,
@@ -160,8 +158,8 @@ __global__ void per_token_quant_fp8_reg_kernel(
     uint32_t num_tokens) {
   using namespace device;
   using namespace device::per_token_quant;
-  static_assert(kVecSize % 2 == 0 && kMaxIters >= 1);
-  static_assert(kThreadsPerRow % kWarpThreads == 0 && kThreadsPerRow * kRowsPerCTA <= 1024);
+  static_assert(kVecSize % 2 == 0 && kThreadsPerRow % kWarpThreads == 0 && kThreadsPerRow * kRowsPerCTA <= 1024);
+  static_assert(kMaxIters > 0 || kRowsPerCTA == 1 || kThreadsPerRow == kWarpThreads);
 
   const uint32_t row_in_cta = (kRowsPerCTA == 1) ? 0u : (threadIdx.x / kThreadsPerRow);
   const uint32_t tid = (kRowsPerCTA == 1) ? threadIdx.x : (threadIdx.x % kThreadsPerRow);
@@ -177,70 +175,51 @@ __global__ void per_token_quant_fp8_reg_kernel(
   const auto token_output = output_q + token_offset;
   const uint32_t num_vecs = hidden_dim / kVecSize;
 
-  // On pre-Blackwell 1-row multi-iter tiers, pre-zeroing OOB slots decouples load and absmax
-  // predicates so ptxas batches all LDG.128 loads in flight instead of serializing per chunk.
-  constexpr bool kZeroFillOOB = !SGL_ARCH_BLACKWELL_OR_GREATER && kRowsPerCTA == 1 && kMaxIters >= 4;
-  VecStorage<T, kVecSize> cache[kMaxIters];
+  if constexpr (kMaxIters > 0) {
+    // On pre-Blackwell 1-row multi-iter tiers,
+    // pre-zeroing OOB slots decouples load/absmax predicates so ptxas batches LDG.128 loads.
+    constexpr bool kZeroFillOOB = !SGL_ARCH_BLACKWELL_OR_GREATER && kRowsPerCTA == 1 && kMaxIters >= 4;
+    VecStorage<T, kVecSize> cache[kMaxIters];
 #pragma unroll
-  for (uint32_t c = 0; c < kMaxIters; ++c) {
-    if constexpr (kZeroFillOOB) cache[c].zero();
-    const uint32_t idx = tid + c * kThreadsPerRow;
-    if (valid_row && idx < num_vecs) cache[c].load(token_input, idx);
-  }
-
-  auto max_pair = zero_pair<packed_t<T>>();
-#pragma unroll
-  for (uint32_t c = 0; c < kMaxIters; ++c) {
-    if constexpr (kZeroFillOOB) {
-      max_pair = vec_absmax(cache[c], max_pair);
-    } else {
+    for (uint32_t c = 0; c < kMaxIters; ++c) {
+      if constexpr (kZeroFillOOB) cache[c].zero();
       const uint32_t idx = tid + c * kThreadsPerRow;
-      if (valid_row && idx < num_vecs) max_pair = vec_absmax(cache[c], max_pair);
+      if (valid_row && idx < num_vecs) cache[c].load(token_input, idx);
     }
-  }
 
-  const float max_val = row_reduce_max<kThreadsPerRow, kRowsPerCTA>(max_pair, row_in_cta, tid);
-  const float scale = max_val / math::FP8_E4M3_MAX;
-  if (valid_row && tid == 0) output_s[token_id] = scale;
-  const float scale_inv = scale == 0.0f ? 0.0f : 1.0f / scale;
-
+    auto max_pair = zero_pair<packed_t<T>>();
 #pragma unroll
-  for (uint32_t c = 0; c < kMaxIters; ++c) {
-    const uint32_t idx = tid + c * kThreadsPerRow;
-    if (valid_row && idx < num_vecs) quantize_store_fp8(cache[c], scale_inv, token_output, idx);
-  }
-}
+    for (uint32_t c = 0; c < kMaxIters; ++c) {
+      if constexpr (kZeroFillOOB) {
+        max_pair = vec_absmax(cache[c], max_pair);
+      } else {
+        const uint32_t idx = tid + c * kThreadsPerRow;
+        if (valid_row && idx < num_vecs) max_pair = vec_absmax(cache[c], max_pair);
+      }
+    }
 
-// Two-pass fallback for rows exceeding the 128 KB register-cached capacity.
-template <typename T, uint32_t kVecSize>
-__global__ void per_token_quant_fp8_cta_kernel(
-    const T* __restrict__ input, fp8_e4m3_t* __restrict__ output_q, float* __restrict__ output_s, uint32_t hidden_dim) {
-  using namespace device;
-  using namespace device::per_token_quant;
-  static_assert(kVecSize % 2 == 0);
+    const float scale_inv =
+        reduce_row_scale_inv<kThreadsPerRow, kRowsPerCTA>(max_pair, row_in_cta, tid, valid_row, output_s, token_id);
+#pragma unroll
+    for (uint32_t c = 0; c < kMaxIters; ++c) {
+      const uint32_t idx = tid + c * kThreadsPerRow;
+      if (valid_row && idx < num_vecs) quantize_store_fp8(cache[c], scale_inv, token_output, idx);
+    }
+  } else {
+    auto max_pair = zero_pair<packed_t<T>>();
+    for (uint32_t i = tid; i < num_vecs; i += kThreadsPerRow) {
+      VecStorage<T, kVecSize> input_vec;
+      input_vec.load(token_input, i);
+      max_pair = vec_absmax(input_vec, max_pair);
+    }
 
-  const uint32_t token_id = blockIdx.x;
-  const auto token_offset = static_cast<int64_t>(token_id) * hidden_dim;
-  const auto token_input = input + token_offset;
-  const auto token_output = output_q + token_offset;
-  const uint32_t num_vecs = hidden_dim / kVecSize;
-
-  auto max_pair = zero_pair<packed_t<T>>();
-  for (uint32_t i = threadIdx.x; i < num_vecs; i += kDefaultBlockSize) {
-    VecStorage<T, kVecSize> input_vec;
-    input_vec.load(token_input, i);
-    max_pair = vec_absmax(input_vec, max_pair);
-  }
-
-  const float max_val = row_reduce_max<kDefaultBlockSize, 1>(max_pair, 0u, threadIdx.x);
-  const float scale = max_val / math::FP8_E4M3_MAX;
-  if (threadIdx.x == 0) output_s[token_id] = scale;
-  const float scale_inv = scale == 0.0f ? 0.0f : 1.0f / scale;
-
-  for (uint32_t i = threadIdx.x; i < num_vecs; i += kDefaultBlockSize) {
-    VecStorage<T, kVecSize> input_vec;
-    input_vec.load(token_input, i);
-    quantize_store_fp8(input_vec, scale_inv, token_output, i);
+    const float scale_inv =
+        reduce_row_scale_inv<kThreadsPerRow, kRowsPerCTA>(max_pair, row_in_cta, tid, true, output_s, token_id);
+    for (uint32_t i = tid; i < num_vecs; i += kThreadsPerRow) {
+      VecStorage<T, kVecSize> input_vec;
+      input_vec.load(token_input, i);
+      quantize_store_fp8(input_vec, scale_inv, token_output, i);
+    }
   }
 }
 
@@ -253,31 +232,35 @@ struct PerTokenQuantFP8Kernel {
     float* output_s;
     uint32_t hidden_dim;
     uint32_t num_tokens;
+
+    uint64_t row_bytes() const {
+      return static_cast<uint64_t>(hidden_dim) * sizeof(T);
+    }
   };
 
   // Single-pass tier parameterized by (threads/row, rows/CTA, cached input bytes/thread).
   template <uint32_t kT, uint32_t kR, uint32_t kBytesPerThread>
   struct Tier {};
 
+  template <uint32_t kT, uint32_t kR, typename Kernel>
+  static void launch(Kernel kernel, const Args& a) {
+    host::LaunchKernel(host::div_ceil(a.num_tokens, kR), kT * kR, a.device)(
+        kernel, a.input, a.output_q, a.output_s, a.hidden_dim, a.num_tokens);
+  }
+
   template <uint32_t kVecSize, uint32_t kT, uint32_t kR, uint32_t kBytesPerThread>
-  static bool try_reg(Tier<kT, kR, kBytesPerThread>, const Args& a) {
+  static bool try_tier(Tier<kT, kR, kBytesPerThread>, const Args& a) {
     constexpr uint32_t kVecBytes = kVecSize * sizeof(T);
     static_assert(kBytesPerThread % kVecBytes == 0);
+    if (a.row_bytes() > uint64_t{kT} * kBytesPerThread) return false;
     constexpr uint32_t kMaxIters = kBytesPerThread / kVecBytes;
-    if (a.hidden_dim / kVecSize > kT * kMaxIters) return false;
-    host::LaunchKernel(host::div_ceil(a.num_tokens, kR), kT * kR, a.device)(
-        per_token_quant_fp8_reg_kernel<T, kVecSize, kT, kR, kMaxIters>,
-        a.input,
-        a.output_q,
-        a.output_s,
-        a.hidden_dim,
-        a.num_tokens);
+    launch<kT, kR>(per_token_quant_fp8_kernel<T, kVecSize, kT, kR, kMaxIters>, a);
     return true;
   }
 
   template <uint32_t kVecSize, typename... Tiers>
   static bool launch_tiers(const Args& a) {
-    return (try_reg<kVecSize>(Tiers{}, a) || ...);
+    return (try_tier<kVecSize>(Tiers{}, a) || ...);
   }
 
   template <uint32_t kVecSize>
@@ -306,7 +289,7 @@ struct PerTokenQuantFP8Kernel {
       }
     }
 
-    // 1-row/CTA single-pass tiers: 64 B/thread up to 64 KB (<=32 regs), 128 B/thread up to 128 KB.
+    // 1-row/CTA single-pass tiers: 64 B/thread up to 64 KB, 128 B/thread up to 128 KB.
     if constexpr (kVecBytes == 16) {
       if (launch_tiers<kVecSize, Tier<256, 1, 16>>(a)) return;
     }
@@ -315,11 +298,9 @@ struct PerTokenQuantFP8Kernel {
       if (launch_tiers<kVecSize, Tier<1024, 1, 128>>(a)) return;
     }
 
-    runtime::init_per_device(a.device, [] {
-      runtime::set_prefer_l1_carveout(per_token_quant_fp8_cta_kernel<T, kVecSize>, kDefaultBlockSize);
-    });
-    LaunchKernel(a.num_tokens, kDefaultBlockSize, a.device)(
-        per_token_quant_fp8_cta_kernel<T, kVecSize>, a.input, a.output_q, a.output_s, a.hidden_dim);
+    static constexpr auto kFallback = per_token_quant_fp8_kernel<T, kVecSize, kDefaultBlockSize, 1>;
+    runtime::init_per_device(a.device, [] { runtime::set_prefer_l1_carveout(kFallback, kDefaultBlockSize); });
+    launch<kDefaultBlockSize, 1>(kFallback, a);
   }
 
   template <uint32_t kVecSize>
