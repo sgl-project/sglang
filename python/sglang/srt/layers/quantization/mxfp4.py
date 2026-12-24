@@ -362,7 +362,18 @@ class Mxfp4Config(QuantizationConfig):
             )
 
             return make_mixed_mxfp4_config(cls, config, is_checkpoint_mxfp4_serialized)
-        return cls(is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized)
+        return cls(
+            ignored_layers=cls.get_from_keys_or(
+                config, ["ignore", "ignored_layers", "modules_to_not_convert"], None
+            ),
+            is_checkpoint_mxfp4_serialized=is_checkpoint_mxfp4_serialized,
+            fp8_channelwise_layers=cls.get_from_keys_or(
+                config, ["fp8_channelwise_layers"], None
+            ),
+            packed_modules_mapping=cls.get_from_keys_or(
+                config, ["packed_modules_mapping"], None
+            ),
+        )
 
     @classmethod
     def get_min_capability(cls) -> int:
