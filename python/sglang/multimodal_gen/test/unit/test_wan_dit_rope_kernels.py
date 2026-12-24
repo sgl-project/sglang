@@ -9,8 +9,10 @@ import torch
 from torch import nn
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.runtime.distributed import cfg_parallel_utils
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGBranch
+from sglang.multimodal_gen.configs.cfg_policy import CFGBranch
+from sglang.multimodal_gen.runtime.distributed.parallelism import (
+    cfg as cfg_parallel_utils,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
     set_forward_context,
