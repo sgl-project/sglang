@@ -14,25 +14,33 @@ import gc
 import time
 import unittest
 import weakref
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 
+from sglang.srt.arg_groups.serving_hook import handle_multimodal_feature_transport
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler as scheduler_module
+from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
+    MultimodalInputs,
     MultimodalProcessorOutput,
 )
 from sglang.srt.multimodal.media_artifacts.base import MediaArtifactCacheMixin
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     _TokenizerGpuRequestGate,
+    attach_task_to_active_gpu_mm_slot,
     gpu_mm_request_slot,
 )
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+    TokenSpaceSGLangProcessor,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     CudaIpcTensorTransportProxy,
@@ -41,10 +49,25 @@ from sglang.srt.multimodal.transport.receive_budget import (
     ReceiveFeatureBudget,
     resolve_receive_feature_gpu_budget_bytes,
 )
+from sglang.srt.runtime_context import get_parallel
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+
+
+@contextmanager
+def _patched_cuda_allocator(*, reserved_mb: int, allocated_mb: int):
+    with (
+        patch("torch.cuda.is_available", return_value=True),
+        patch("torch.cuda.is_initialized", return_value=True),
+        patch("torch.cuda.device", return_value=nullcontext()),
+        patch("torch.cuda.memory_reserved", return_value=reserved_mb << 20),
+        patch("torch.cuda.memory_allocated", return_value=allocated_mb << 20),
+        patch("torch.cuda.empty_cache") as empty_cache,
+    ):
+        yield empty_cache
 
 
 class TestTokenizerGpuRequestGate(CustomTestCase):
@@ -78,19 +101,124 @@ class TestTokenizerGpuRequestGate(CustomTestCase):
         self.assertEqual(sum(isinstance(r, ValueError) for r in results), 7)
         self.assertEqual(sum(isinstance(r, int) for r in results), 41)
 
-    def test_handles_multiple_event_loops(self):
-        gate = _TokenizerGpuRequestGate(slots=2, device_id=0, idle_trim_delay_s=-1)
+    def test_handles_multiple_event_loops_with_contention(self):
+        """Each loop gets its own working semaphore that actually blocks waiters."""
+        gate = _TokenizerGpuRequestGate(slots=1, device_id=0, idle_trim_delay_s=-1)
 
-        async def touch():
-            async with gate.slot():
-                await asyncio.sleep(0)
+        async def contend():
+            active = 0
+            max_active = 0
+            entered = asyncio.Event()
+
+            async def first():
+                nonlocal active, max_active
+                async with gate.slot():
+                    active += 1
+                    max_active = max(max_active, active)
+                    entered.set()
+                    await asyncio.sleep(0.02)
+                    active -= 1
+
+            async def second():
+                nonlocal active, max_active
+                await entered.wait()
+                async with gate.slot():
+                    active += 1
+                    max_active = max(max_active, active)
+                    await asyncio.sleep(0.005)
+                    active -= 1
+
+            await asyncio.gather(first(), second())
+            return max_active
 
         for _ in range(2):
             loop = asyncio.new_event_loop()
             try:
-                loop.run_until_complete(touch())
+                self.assertEqual(loop.run_until_complete(contend()), 1)
             finally:
                 loop.close()
+
+    def test_cancelled_owner_holds_slot_until_shielded_background_task_finishes(self):
+        gate = _TokenizerGpuRequestGate(
+            slots=1,
+            device_id=0,
+            idle_trim_delay_s=0.02,
+            idle_trim_threshold_bytes=128 << 20,
+        )
+        self.addCleanup(gate.shutdown)
+
+        async def scenario():
+            bg_started = asyncio.Event()
+            release_bg = asyncio.Event()
+            second_entered = asyncio.Event()
+            bg_holder = {}
+
+            async def background_work():
+                bg_started.set()
+                await release_bg.wait()
+
+            async def owner():
+                async with gate.slot():
+                    task = asyncio.create_task(background_work())
+                    bg_holder["task"] = task
+                    attach_task_to_active_gpu_mm_slot(task)
+                    await asyncio.shield(task)
+
+            async def waiter():
+                async with gate.slot():
+                    second_entered.set()
+
+            owner_task = asyncio.create_task(owner())
+            await bg_started.wait()
+            owner_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await owner_task
+
+            waiter_task = asyncio.create_task(waiter())
+            await asyncio.sleep(0.05)
+            # Shielded task is still active: waiter must remain blocked and
+            # idle trim must not fire.
+            self.assertFalse(second_entered.is_set())
+            trim_calls_while_shielded = empty_cache.call_count
+
+            release_bg.set()
+            await bg_holder["task"]
+            await asyncio.wait_for(waiter_task, timeout=2.0)
+            self.assertTrue(second_entered.is_set())
+            return trim_calls_while_shielded
+
+        with _patched_cuda_allocator(reserved_mb=512, allocated_mb=128) as empty_cache:
+            self.assertEqual(asyncio.run(scenario()), 0)
+
+    def test_disable_idle_trim_enforces_cap_without_calling_empty_cache(self):
+        gate = _TokenizerGpuRequestGate(
+            slots=1,
+            device_id=0,
+            idle_trim_delay_s=0.02,
+            idle_trim_threshold_bytes=128 << 20,
+        )
+        self.addCleanup(gate.shutdown)
+
+        async def run():
+            active = 0
+            max_active = 0
+
+            async def worker():
+                nonlocal active, max_active
+                async with gate.slot(enable_idle_trim=False):
+                    active += 1
+                    max_active = max(max_active, active)
+                    await asyncio.sleep(0.01)
+                    active -= 1
+
+            await asyncio.gather(worker(), worker())
+            return max_active
+
+        with _patched_cuda_allocator(reserved_mb=512, allocated_mb=128) as empty_cache:
+            self.assertEqual(asyncio.run(run()), 1)
+            self.assertIsNone(gate._trim_timer)
+            time.sleep(0.06)
+            empty_cache.assert_not_called()
 
     def test_idle_cache_trim_fires_only_when_idle_and_over_threshold(self):
         gate = _TokenizerGpuRequestGate(
@@ -105,27 +233,13 @@ class TestTokenizerGpuRequestGate(CustomTestCase):
             async with gate.slot():
                 await asyncio.sleep(0)
 
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.is_initialized", return_value=True),
-            patch("torch.cuda.device", return_value=nullcontext()),
-            patch("torch.cuda.memory_reserved", return_value=512 << 20),
-            patch("torch.cuda.memory_allocated", return_value=128 << 20),
-            patch("torch.cuda.empty_cache") as empty_cache,
-        ):
+        with _patched_cuda_allocator(reserved_mb=512, allocated_mb=128) as empty_cache:
             asyncio.run(touch())
             time.sleep(0.08)
             empty_cache.assert_called_once_with()
 
         # Below threshold: no trim.
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.is_initialized", return_value=True),
-            patch("torch.cuda.device", return_value=nullcontext()),
-            patch("torch.cuda.memory_reserved", return_value=200 << 20),
-            patch("torch.cuda.memory_allocated", return_value=128 << 20),
-            patch("torch.cuda.empty_cache") as empty_cache,
-        ):
+        with _patched_cuda_allocator(reserved_mb=200, allocated_mb=128) as empty_cache:
             asyncio.run(touch())
             time.sleep(0.08)
             empty_cache.assert_not_called()
@@ -139,14 +253,7 @@ class TestTokenizerGpuRequestGate(CustomTestCase):
                 await asyncio.sleep(0.05)
                 return empty_cache.call_count
 
-        with (
-            patch("torch.cuda.is_available", return_value=True),
-            patch("torch.cuda.is_initialized", return_value=True),
-            patch("torch.cuda.device", return_value=nullcontext()),
-            patch("torch.cuda.memory_reserved", return_value=512 << 20),
-            patch("torch.cuda.memory_allocated", return_value=128 << 20),
-            patch("torch.cuda.empty_cache") as empty_cache,
-        ):
+        with _patched_cuda_allocator(reserved_mb=512, allocated_mb=128) as empty_cache:
             calls_while_busy = asyncio.run(reenter_before_trim())
             self.assertEqual(calls_while_busy, 0)
             time.sleep(0.08)
@@ -192,21 +299,28 @@ class TestBaseMultimodalProcessorGpuGate(CustomTestCase):
             cpu_proc = _ConcreteProcessor()
             self.assertIsNone(cpu_proc._get_gpu_mm_request_gate())
 
-            ipc_proc = _ConcreteProcessor(keep_on_device=True, worker_num=2)
+            ipc_proc = _ConcreteProcessor(keep_on_device=True, worker_num=1)
             gate = ipc_proc._get_gpu_mm_request_gate()
             self.assertIsNotNone(gate)
             self.assertEqual(gate.slots, 8)
             gate.shutdown()
 
+            ipc_scaled = _ConcreteProcessor(keep_on_device=True, worker_num=3)
+            scaled_gate = ipc_scaled._get_gpu_mm_request_gate()
+            self.assertIsNotNone(scaled_gate)
+            self.assertEqual(scaled_gate.slots, 12)
+            scaled_gate.shutdown()
+
             decode_proc = _ConcreteProcessor(decodes_on_gpu=True)
             decode_gate = decode_proc._get_gpu_mm_request_gate()
             self.assertIsNotNone(decode_gate)
-            self.assertEqual(decode_gate.slots, 4)
+            self.assertEqual(decode_gate.slots, 16)
             decode_gate.shutdown()
 
             preproc_proc = _ConcreteProcessor(competes=True)
             preproc_gate = preproc_proc._get_gpu_mm_request_gate()
             self.assertIsNotNone(preproc_gate)
+            self.assertEqual(preproc_gate.slots, 16)
             preproc_gate.shutdown()
 
         # Non-CUDA platforms never allocate a GPU gate.
@@ -226,6 +340,53 @@ class TestBaseMultimodalProcessorGpuGate(CustomTestCase):
                 return "ok"
 
         self.assertEqual(asyncio.run(check_helper()), "ok")
+
+    def test_token_space_serving_processor_exposes_gpu_request_gate(self):
+        class _TokenSpaceHarness(TokenSpaceSGLangProcessor):
+            def __init__(
+                self,
+                *,
+                keep_on_device=False,
+                gpu_image_decode=False,
+                image_device=None,
+                video_device=None,
+                worker_num=1,
+            ):
+                self._core = SimpleNamespace(mm_processor_worker_num=worker_num)
+                self._feature_transport = SimpleNamespace(
+                    keep_mm_features_on_device=keep_on_device
+                )
+                self._server_args = SimpleNamespace(base_gpu_id=0)
+                self._gpu_image_decode = gpu_image_decode
+                self._image_device = image_device
+                self._video_preprocessing_device = video_device
+
+        with patch(
+            "sglang.srt.multimodal.token_space_mm_process.serving_processor.is_cuda_alike",
+            return_value=True,
+        ):
+            cpu_only = _TokenSpaceHarness()
+            self.assertIsNone(cpu_only._get_gpu_mm_request_gate())
+
+            ipc_proc = _TokenSpaceHarness(keep_on_device=True, worker_num=2)
+            ipc_gate = ipc_proc._get_gpu_mm_request_gate()
+            self.assertIsNotNone(ipc_gate)
+            self.assertEqual(ipc_gate.slots, 8)
+            ipc_gate.shutdown()
+
+            gpu_decode_proc = _TokenSpaceHarness(
+                gpu_image_decode=None, image_device="cuda:0"
+            )
+            decode_gate = gpu_decode_proc._get_gpu_mm_request_gate()
+            self.assertIsNotNone(decode_gate)
+            self.assertEqual(decode_gate.slots, 16)
+
+            async def use_slot():
+                async with gpu_mm_request_slot(gpu_decode_proc, enable_idle_trim=False):
+                    return "ok"
+
+            self.assertEqual(asyncio.run(use_slot()), "ok")
+            decode_gate.shutdown()
 
 
 class _DecodedPayload:
@@ -361,6 +522,23 @@ class _FakeCudaIpcProxy(CudaIpcTensorTransportProxy):
         self.released = True
 
 
+class _StubScheduler(scheduler_module.Scheduler):
+    """Minimal Scheduler subclass initialized via __init__ (no __new__ bypass)."""
+
+    def __init__(self, *, dp_tp_cpu_group=None, attn_cp_cpu_group=None):
+        self.dp_tp_cpu_group = dp_tp_cpu_group
+        self.attn_cp_cpu_group = attn_cp_cpu_group
+        self.tp_cpu_group = None
+        self.mm_feature_receive_budget = None
+        self.model_config = SimpleNamespace(requires_mm_token_modalities=False)
+        self.dispatched = []
+        self._request_dispatcher = lambda req: self.dispatched.append(req)
+        self._flush_linker_ingress_batch = MagicMock()
+        self.return_health_check_ipcs = []
+        self.is_fully_idle = lambda **_kwargs: True
+        self._rust_control_ack = lambda _req: None
+
+
 class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
     def test_scheduler_enables_budget_for_cuda_ipc_and_cuda_vmm(self):
         for transport, cache_mb, expected_budget in [
@@ -373,7 +551,9 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
                 resolve_receive_feature_gpu_budget_bytes(transport, cache_mb),
                 expected_budget,
             )
-            fake_scheduler = SimpleNamespace(dp_tp_cpu_group=object())
+            fake_scheduler = _StubScheduler(
+                dp_tp_cpu_group=object(), attn_cp_cpu_group=object()
+            )
             with (
                 envs.SGLANG_MM_FEATURE_CACHE_MB.override(cache_mb),
                 patch.object(
@@ -384,9 +564,7 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
                 patch("torch.cuda.current_device", return_value=0),
                 patch.object(scheduler_module, "get_shm_exchange") as get_exchange,
             ):
-                scheduler_module.Scheduler.maybe_init_mm_feature_receive_budget(
-                    fake_scheduler
-                )
+                fake_scheduler.maybe_init_mm_feature_receive_budget()
             if expected_budget is None:
                 self.assertIsNone(fake_scheduler.mm_feature_receive_budget)
                 get_exchange.assert_not_called()
@@ -396,7 +574,82 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
                     fake_scheduler.mm_feature_receive_budget._gpu_budget_bytes,
                     expected_budget,
                 )
-                get_exchange.assert_called_once()
+                self.assertEqual(get_exchange.call_count, 2)
+
+    def test_pp_relay_stays_wire_compatible_after_cuda_ipc_materialization(self):
+        """With PP > 1, local dispatch gets MultimodalInputs while recv_req keeps
+        a stripped MultimodalProcessorOutput that supports map_object_fields."""
+        proxy = _FakeCudaIpcProxy(nbytes=40, value=5.0)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=77,
+            pad_value=77,
+            feature=proxy,
+            offsets=[(1, 2)],
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 4]])},
+        )
+        req = TokenizedGenerateReqInput(
+            rid="pp-req",
+            input_text="",
+            input_ids=[0, 1, 2],
+            input_embeds=None,
+            mm_inputs=MultimodalProcessorOutput(input_ids=[0, 1, 2], mm_items=[item]),
+            token_type_ids=None,
+            sampling_params=SamplingParams(),
+            return_logprob=False,
+            logprob_start_len=0,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+        )
+        sched = _StubScheduler()
+        sched.mm_feature_receive_budget = ReceiveFeatureBudget(
+            device_index=0, gpu_budget_bytes=1024
+        )
+
+        with (
+            get_parallel().override(pp_size=2, pp_rank=0, attn_tp_size=1, tp_size=1),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            sched._process_input_request(req)
+
+        # Local dispatch received the materialized MultimodalInputs.
+        self.assertEqual(len(sched.dispatched), 1)
+        self.assertIsInstance(sched.dispatched[0].mm_inputs, MultimodalInputs)
+        self.assertIsInstance(
+            sched.dispatched[0].mm_inputs.mm_items[0].feature, torch.Tensor
+        )
+
+        # Relayed request still carries wire-compatible MultimodalProcessorOutput.
+        self.assertIsInstance(req.mm_inputs, MultimodalProcessorOutput)
+        self.assertIsNone(req.mm_inputs.mm_items[0].feature)
+        self.assertEqual(req.mm_inputs.mm_items[0].hash, 77)
+        relayed = strip_mm_features_for_pp_relay([req])
+        mapped = relayed[0].mm_inputs.map_object_fields(lambda values: values)
+        self.assertIsInstance(mapped, MultimodalProcessorOutput)
+
+    def test_broadcast_mm_inputs_process_rejects_gpu_feature_transports(self):
+        from sglang.srt.server_args import ServerArgs
+
+        for transport in ("cuda_ipc", "cuda_vmm"):
+            args = ServerArgs(
+                model_path="dummy",
+                mm_feature_transport=transport,
+                enable_broadcast_mm_inputs_process=True,
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.serving_hook.get_platform",
+                    return_value=SimpleNamespace(is_cuda=True),
+                ),
+                self.assertRaisesRegex(
+                    ValueError, "enable-broadcast-mm-inputs-process"
+                ),
+            ):
+                handle_multimodal_feature_transport(args)
 
     def test_cuda_ipc_overflow_stages_to_host_and_keeps_deferred_proxies(self):
         budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=100)

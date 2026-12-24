@@ -791,7 +791,10 @@ class PythonMmFallback:
         )
 
         async def _run():
-            async with gpu_mm_request_slot(self._mm_processor):
+            # PythonMmFallback runs inside the scheduler process; enforce the
+            # request concurrency bound but leave allocator trimming to the
+            # scheduler's own idle path so active decode blocks are not flushed.
+            async with gpu_mm_request_slot(self._mm_processor, enable_idle_trim=False):
                 return await self._mm_processor.process_mm_data_async(
                     image_data=request.image_data,
                     audio_data=request.audio_data,

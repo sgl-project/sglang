@@ -2,13 +2,13 @@
 
 import bisect
 import logging
-import math
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Dict, Hashable, List, Optional, Tuple
 
 import msgspec
+import numpy as np
 import torch
 
 from sglang.srt.environ import envs
@@ -16,9 +16,11 @@ from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
+from sglang.srt.multimodal.mm_utils import get_dp_encoder_lb_assignment
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    DP_ENCODER_RANK_KEY,
     CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
@@ -593,25 +595,45 @@ class PerImageRequestInfo:
 _DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL = 32768
 
 
-def _configured_vit_max_patches_per_call() -> Optional[int]:
-    """Return an explicit positive patch cap, or None when unset/disabled."""
-    max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
-    if max_patches is not None and max_patches > 0:
-        return max_patches
-    return None
-
-
-def _image_vit_max_patches_per_call() -> Optional[int]:
-    """Per-call patch ceiling for per-image ViT batches, scaled for DP encoder."""
+def _image_vit_max_patches_per_rank() -> Optional[int]:
+    """Per-rank patch ceiling for per-image ViT batches, or None when disabled."""
     configured = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
     if configured is None:
-        per_rank = _DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL
-    elif configured <= 0:
+        return _DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL
+    if configured <= 0:
         return None
-    else:
-        per_rank = configured
-    shards = max(1, get_parallel().attn_tp_size) if get_mm().mm_enable_dp_encoder else 1
-    return per_rank * shards
+    return configured
+
+
+def _image_vit_dp_shards() -> int:
+    return max(1, get_parallel().attn_tp_size) if get_mm().mm_enable_dp_encoder else 1
+
+
+def _grid_patch_count(grid: Any) -> Optional[int]:
+    """Sum patch products across rows of a tensor, NumPy array, or sequence grid."""
+    if isinstance(grid, torch.Tensor):
+        if grid.ndim >= 1 and grid.numel() > 0:
+            return max(1, int(grid.prod(dim=-1).sum().item()))
+        return None
+    if isinstance(grid, np.ndarray):
+        if grid.ndim >= 1 and grid.size > 0:
+            return max(1, int(np.prod(grid, axis=-1).sum()))
+        return None
+    if not isinstance(grid, (list, tuple)) or not grid:
+        return None
+    # Match mm_utils.get_new_expanded_mm_items row-product handling for nested
+    # sequences of lists, tuples, NumPy arrays, or tensors, plus flat 1D grids.
+    first = grid[0]
+    if isinstance(first, (int, np.integer)):
+        return max(1, int(np.prod(grid)))
+    total = 0
+    for row in grid:
+        if isinstance(row, torch.Tensor):
+            if row.numel() > 0:
+                total += int(row.prod().item())
+        else:
+            total += int(np.prod(row))
+    return total if total > 0 else None
 
 
 def _item_vision_patches(
@@ -630,53 +652,83 @@ def _item_vision_patches(
             grid = data.get(key)
             if grid is None:
                 continue
-            if isinstance(grid, torch.Tensor):
-                if grid.ndim >= 1 and grid.numel() > 0:
-                    return max(1, int(grid.prod(dim=-1).sum().item()))
-            else:
-                total = 0
-                for row in grid:
-                    if isinstance(row, (list, tuple)):
-                        total += math.prod(int(v) for v in row)
-                    elif isinstance(row, torch.Tensor):
-                        total += int(row.prod().item())
-                    else:
-                        total += int(row)
-                if total > 0:
-                    return total
+            count = _grid_patch_count(grid)
+            if count is not None:
+                return count
     # Non-grid vision models (e.g. InternVL, Gemma, DeepSeek-V4.1, MuseSpark):
     # assume standard 2x2 spatial merge when only placeholder count is known.
     return max(1, expected_token_count * 4)
 
 
+def _dp_chunk_peak_rank_load(
+    costs: List[int],
+    pinned_ranks: Optional[List[Optional[int]]],
+    dp_shards: int,
+) -> int:
+    _, _, loads_per_gpu = get_dp_encoder_lb_assignment(
+        costs, dp_shards, pinned_ranks=pinned_ranks
+    )
+    return max(loads_per_gpu) if loads_per_gpu else 0
+
+
 def _partition_image_miss_chunks(
     miss_items: List[MultimodalDataItem],
     token_counts: List[int],
-    max_patches_per_call: Optional[int],
+    max_patches_per_rank: Optional[int],
+    *,
+    dp_shards: int = 1,
 ) -> List[Tuple[int, int]]:
-    """Return contiguous (start, end) slices whose image patches stay within cap."""
+    """Return contiguous (start, end) slices whose per-rank image patches stay within cap."""
     n = len(miss_items)
-    if n <= 1 or max_patches_per_call is None:
+    if (
+        n <= 1
+        or max_patches_per_rank is None
+        or not any(item.is_image() for item in miss_items)
+    ):
         return [(0, n)] if n > 0 else []
 
     patches = [
-        _item_vision_patches(item, tok_count)
+        _item_vision_patches(item, tok_count) or 0
         for item, tok_count in zip(miss_items, token_counts)
     ]
-    if not any(p is not None for p in patches):
-        return [(0, n)]
 
-    chunks: List[Tuple[int, int]] = []
+    if dp_shards <= 1:
+        chunks: List[Tuple[int, int]] = []
+        start = 0
+        acc = 0
+        for idx, cost in enumerate(patches):
+            if idx > start and acc + cost > max_patches_per_rank:
+                chunks.append((start, idx))
+                start = idx
+                acc = cost
+            else:
+                acc += cost
+        chunks.append((start, n))
+        return chunks
+
+    pinned = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in miss_items]
+    has_pinned = any(rank is not None for rank in pinned)
+
+    chunks = []
     start = 0
-    acc = 0
-    for idx, patch_count in enumerate(patches):
-        cost = patch_count or 0
-        if idx > start and acc + cost > max_patches_per_call:
-            chunks.append((start, idx))
-            start = idx
-            acc = cost
-        else:
-            acc += cost
+    chunk_costs: List[int] = []
+    chunk_pinned: List[Optional[int]] = []
+    for idx, cost in enumerate(patches):
+        if chunk_costs:
+            candidate_costs = [*chunk_costs, cost]
+            candidate_pinned = [*chunk_pinned, pinned[idx]] if has_pinned else None
+            if (
+                _dp_chunk_peak_rank_load(candidate_costs, candidate_pinned, dp_shards)
+                > max_patches_per_rank
+            ):
+                chunks.append((start, idx))
+                start = idx
+                chunk_costs = [cost]
+                chunk_pinned = [pinned[idx]] if has_pinned else []
+                continue
+        chunk_costs.append(cost)
+        if has_pinned:
+            chunk_pinned.append(pinned[idx])
     chunks.append((start, n))
     return chunks
 
@@ -712,8 +764,15 @@ def _encode_image_misses_in_chunks(
     device: torch.device,
 ) -> List[torch.Tensor]:
     """Encode image misses in patch-bounded ViT chunks, preserving item order."""
+    # Skip the planner up front for single misses and non-image modalities.
+    if len(miss_items) <= 1 or not any(item.is_image() for item in miss_items):
+        return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)
+
     chunks = _partition_image_miss_chunks(
-        miss_items, token_counts, _image_vit_max_patches_per_call()
+        miss_items,
+        token_counts,
+        _image_vit_max_patches_per_rank(),
+        dp_shards=_image_vit_dp_shards(),
     )
     if len(chunks) == 1:
         return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)
@@ -1118,7 +1177,7 @@ def _plan_frame_groups(
         if shards is None and eligible and len(items) > 1:
             if (
                 envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                or _configured_vit_max_patches_per_call() is not None
+                or envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is not None
             ):
                 shards = 0
             else:
@@ -1229,7 +1288,7 @@ def _frame_group_packs(
     if not groups:
         return []
     graph = envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-    max_patches = _configured_vit_max_patches_per_call()
+    max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
     if max_patches is not None:
         per_call = max(1, max_patches // group_patches)
     elif graph:

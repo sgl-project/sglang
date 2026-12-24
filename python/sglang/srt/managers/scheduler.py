@@ -83,6 +83,8 @@ except ImportError:
     initialize_mamba_selective_state_update_backend = None
 import traceback
 
+import msgspec
+
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.coordinator import BeamCoordinator
 from sglang.srt.configs.hybrid_arch import tracks_exact_state_depth
@@ -434,6 +436,7 @@ from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
+from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.receive_budget import (
     ReceiveFeatureBudget,
     resolve_receive_feature_gpu_budget_bytes,
@@ -2815,9 +2818,14 @@ class Scheduler(
                     get_device().gpu_id
                 )
 
+        dispatch_req = recv_req
         vmm_errors = None
         if self.mm_feature_receive_budget is not None:
-            vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
+            if get_parallel().pp_size > 1:
+                dispatch_req = self._clone_tokenized_mm_for_local_dispatch(recv_req)
+            vmm_errors = self._materialize_cuda_vmm_inputs(dispatch_req)
+            if dispatch_req is not recv_req:
+                self._sync_pp_relay_mm_inputs(recv_req, dispatch_req)
 
         if (
             not isinstance(
@@ -2839,10 +2847,10 @@ class Scheduler(
             return
 
         if vmm_errors is not None and any(vmm_errors):
-            self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+            self._dispatch_tokenized_mm_requests(dispatch_req, vmm_errors)
             return
 
-        output = self._request_dispatcher(recv_req)
+        output = self._request_dispatcher(dispatch_req)
         if output is None:
             output = self._rust_control_ack(recv_req)
         if output is not None:
@@ -2974,42 +2982,143 @@ class Scheduler(
             return tuple(recv_req)
         return ()
 
-    def _gather_vmm_materialization_errors(
-        self, local_error: Optional[str]
-    ) -> List[Optional[str]]:
-        if not (
-            torch.distributed.is_available()
-            and torch.distributed.is_initialized()
-            and self.dp_tp_cpu_group is not None
-        ):
-            return [local_error]
+    @staticmethod
+    def _clone_single_tokenized_mm(tokenized_req):
+        mm_inputs = tokenized_req.mm_inputs
+        if not isinstance(mm_inputs, MultimodalProcessorOutput):
+            return tokenized_req
+        cloned_items = [
+            msgspec.structs.replace(
+                item, model_specific_data=dict(item.model_specific_data)
+            )
+            for item in mm_inputs.mm_items
+        ]
+        cloned_mm = msgspec.structs.replace(mm_inputs, mm_items=cloned_items)
+        return msgspec.structs.replace(tokenized_req, mm_inputs=cloned_mm)
 
-        world_size = torch.distributed.get_world_size(group=self.dp_tp_cpu_group)
+    def _clone_tokenized_mm_for_local_dispatch(self, recv_req):
+        """Return a shallow request copy so PP stage-0 materialization keeps
+        ``recv_req.mm_inputs`` as a wire-compatible ``MultimodalProcessorOutput``."""
+        if isinstance(
+            recv_req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
+        ):
+            return self._clone_single_tokenized_mm(recv_req)
+        if isinstance(
+            recv_req,
+            (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
+        ):
+            cloned_batch = [
+                self._clone_single_tokenized_mm(sub_req) for sub_req in recv_req.batch
+            ]
+            if all(
+                cloned is orig
+                for cloned, orig in zip(cloned_batch, recv_req.batch, strict=True)
+            ):
+                return recv_req
+            return msgspec.structs.replace(recv_req, batch=cloned_batch)
+        return recv_req
+
+    def _sync_pp_relay_mm_inputs(self, recv_req, dispatch_req) -> None:
+        """Keep ``recv_req.mm_inputs`` wire-compatible with stripped metadata for PP relay."""
+        orig_reqs = self._tokenized_requests(recv_req)
+        local_reqs = self._tokenized_requests(dispatch_req)
+        for orig_req, local_req in zip(orig_reqs, local_reqs, strict=True):
+            if orig_req is local_req:
+                continue
+            local_mm = local_req.mm_inputs
+            if local_mm is None:
+                orig_req.mm_inputs = None
+                continue
+            if isinstance(orig_req.mm_inputs, MultimodalProcessorOutput) and isinstance(
+                local_mm, MultimodalInputs
+            ):
+                relay_items = [
+                    msgspec.structs.replace(
+                        item,
+                        feature=None,
+                        precomputed_embeddings=None,
+                        model_specific_data={
+                            k: v
+                            for k, v in item.model_specific_data.items()
+                            if not isinstance(v, CudaIpcTensorTransportProxy)
+                        },
+                    )
+                    for item in local_mm.mm_items
+                ]
+                orig_req.mm_inputs = msgspec.structs.replace(
+                    orig_req.mm_inputs, mm_items=relay_items
+                )
+
+    def _vmm_error_consensus_groups(self) -> List:
+        """CPU groups whose ranks share a request queue and must reject together."""
+        groups: List = []
+        dp_tp_group = getattr(self, "dp_tp_cpu_group", None)
+        if dp_tp_group is not None:
+            groups.append(dp_tp_group)
+        # Under attention DP + CP (e.g. TP=4, DP=2, CP=2), dp_tp_cpu_group is
+        # attn_tp_cpu_group (world_size=1), so CP peers need their own vote.
+        attn_cp_group = getattr(self, "attn_cp_cpu_group", None)
+        tp_cpu_group = getattr(self, "tp_cpu_group", None)
+        if (
+            attn_cp_group is not None
+            and attn_cp_group is not dp_tp_group
+            and dp_tp_group is not tp_cpu_group
+        ):
+            groups.append(attn_cp_group)
+        return groups
+
+    def _gather_group_vmm_errors(
+        self, group, local_error: Optional[str]
+    ) -> Optional[List[Optional[str]]]:
+        world_size = torch.distributed.get_world_size(group=group)
         if world_size == 1:
             # all_gather_object still pickles and runs two collectives on a
             # one-rank group, on the scheduler thread for every multimodal request.
-            return [local_error]
+            return None
         # One fixed-size flag on every request; the object gather (two
         # collectives plus pickling) runs only when some rank failed.
         failed = int(local_error is not None)
-        exchange = get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
+        exchange = get_shm_exchange(group, kind="vmm_errors")
         if exchange is not None:
             any_failed = any(row[0] for row in exchange.allgather([failed]))
         else:
             flag = torch.tensor([failed], dtype=torch.int32)
             torch.distributed.all_reduce(
-                flag, op=torch.distributed.ReduceOp.MAX, group=self.dp_tp_cpu_group
+                flag, op=torch.distributed.ReduceOp.MAX, group=group
             )
             any_failed = bool(flag.item())
         if not any_failed:
             return [None] * world_size
-        errors = [None] * world_size
+        errors: List[Optional[str]] = [None] * world_size
         torch.distributed.all_gather_object(
             errors,
             local_error,
-            group=self.dp_tp_cpu_group,
+            group=group,
         )
         return errors
+
+    def _gather_vmm_materialization_errors(
+        self, local_error: Optional[str]
+    ) -> List[Optional[str]]:
+        if not (
+            torch.distributed.is_available() and torch.distributed.is_initialized()
+        ):
+            return [local_error]
+        groups = self._vmm_error_consensus_groups()
+        if not groups:
+            return [local_error]
+        active_errors: Optional[List[Optional[str]]] = None
+        propagated_error = local_error
+        for group in groups:
+            group_errors = self._gather_group_vmm_errors(group, propagated_error)
+            if group_errors is None:
+                continue
+            active_errors = group_errors
+            if propagated_error is None:
+                first_err = next((e for e in group_errors if e is not None), None)
+                if first_err is not None:
+                    propagated_error = first_err
+        return active_errors if active_errors is not None else [local_error]
 
     def _materialize_cuda_vmm_inputs(self, recv_req) -> Optional[List[Optional[str]]]:
         """Materialize each request and agree on failures across TP ranks."""
@@ -3143,7 +3252,8 @@ class Scheduler(
             # The error-consensus exchange is collective on first use: create it
             # here, where every rank is in step, so a failure shows at startup
             # instead of hanging the first multimodal request.
-            get_shm_exchange(self.dp_tp_cpu_group, kind="vmm_errors")
+            for group in self._vmm_error_consensus_groups():
+                get_shm_exchange(group, kind="vmm_errors")
 
     def maybe_init_scripted_scheduler_hook(self) -> None:
         if envs.SGLANG_TEST_SCRIPTED_RUNTIME.get():

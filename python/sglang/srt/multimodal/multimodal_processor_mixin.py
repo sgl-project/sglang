@@ -1,5 +1,6 @@
 import asyncio
 import concurrent.futures
+import contextvars
 import threading
 import time
 import weakref
@@ -153,6 +154,66 @@ _TOKENIZER_IDLE_CACHE_TRIM_DELAY_S = 1.0
 _TOKENIZER_IDLE_CACHE_TRIM_THRESHOLD_BYTES = 128 << 20
 
 
+_active_gpu_mm_slot: contextvars.ContextVar[Optional["_GpuMmSlotLease"]] = (
+    contextvars.ContextVar("_active_gpu_mm_slot", default=None)
+)
+
+
+class _GpuMmSlotLease:
+    """Reference-counted permit held by a request and its shielded background tasks."""
+
+    def __init__(
+        self,
+        gate: "_TokenizerGpuRequestGate",
+        sem: asyncio.Semaphore,
+        loop: asyncio.AbstractEventLoop,
+        *,
+        enable_idle_trim: bool,
+    ) -> None:
+        self._gate = gate
+        self._sem = sem
+        self._loop = loop
+        self._enable_idle_trim = enable_idle_trim
+        self._lock = threading.Lock()
+        self._refcount = 1
+
+    def retain(self) -> bool:
+        with self._lock:
+            if self._refcount <= 0:
+                return False
+            self._refcount += 1
+            return True
+
+    def release(self) -> None:
+        with self._lock:
+            if self._refcount <= 0:
+                return
+            self._refcount -= 1
+            if self._refcount > 0:
+                return
+        self._release_permit()
+
+    def _release_permit(self) -> None:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is self._loop:
+            self._sem.release()
+        elif not self._loop.is_closed():
+            self._loop.call_soon_threadsafe(self._sem.release)
+        self._gate._on_exit(enable_idle_trim=self._enable_idle_trim)
+
+
+def attach_task_to_active_gpu_mm_slot(task: asyncio.Task) -> None:
+    """Keep the caller's GPU request slot occupied until a shielded task finishes."""
+    lease = _active_gpu_mm_slot.get()
+    if lease is None or task.done():
+        return
+    if lease.retain():
+        task.add_done_callback(lambda _t: lease.release())
+
+
 class _TokenizerGpuRequestGate:
     """Bound concurrent GPU-backed multimodal requests in a tokenizer process.
 
@@ -186,13 +247,15 @@ class _TokenizerGpuRequestGate:
     def slots(self) -> int:
         return self._slots
 
-    def _semaphore_for_running_loop(self) -> asyncio.Semaphore:
+    def _semaphore_for_running_loop(
+        self,
+    ) -> Tuple[asyncio.AbstractEventLoop, asyncio.Semaphore]:
         loop = asyncio.get_running_loop()
         sem = self._semaphores.get(loop)
         if sem is None:
             sem = asyncio.Semaphore(self._slots)
             self._semaphores[loop] = sem
-        return sem
+        return loop, sem
 
     def _on_enter(self) -> None:
         with self._lock:
@@ -201,10 +264,15 @@ class _TokenizerGpuRequestGate:
                 self._trim_timer.cancel()
                 self._trim_timer = None
 
-    def _on_exit(self) -> None:
+    def _on_exit(self, *, enable_idle_trim: bool = True) -> None:
         with self._lock:
             self._active = max(0, self._active - 1)
-            if self._active == 0 and not self._closed and self._trim_timer is None:
+            if (
+                enable_idle_trim
+                and self._active == 0
+                and not self._closed
+                and self._trim_timer is None
+            ):
                 self._start_trim_timer_locked()
 
     def _start_trim_timer_locked(self) -> None:
@@ -232,14 +300,17 @@ class _TokenizerGpuRequestGate:
             logger.debug("Idle tokenizer CUDA cache trim skipped", exc_info=True)
 
     @asynccontextmanager
-    async def slot(self) -> AsyncIterator[None]:
-        sem = self._semaphore_for_running_loop()
-        async with sem:
-            self._on_enter()
-            try:
-                yield
-            finally:
-                self._on_exit()
+    async def slot(self, *, enable_idle_trim: bool = True) -> AsyncIterator[None]:
+        loop, sem = self._semaphore_for_running_loop()
+        await sem.acquire()
+        self._on_enter()
+        lease = _GpuMmSlotLease(self, sem, loop, enable_idle_trim=enable_idle_trim)
+        token = _active_gpu_mm_slot.set(lease)
+        try:
+            yield
+        finally:
+            _active_gpu_mm_slot.reset(token)
+            lease.release()
 
     def shutdown(self) -> None:
         with self._lock:
@@ -249,14 +320,39 @@ class _TokenizerGpuRequestGate:
                 self._trim_timer = None
 
 
+def build_gpu_mm_request_gate(
+    *,
+    keep_mm_features_on_device: bool,
+    worker_num: int,
+    device_id: int,
+) -> _TokenizerGpuRequestGate:
+    """Size a tokenizer GPU request gate according to feature residency.
+
+    GPU transports (cuda_ipc / cuda_vmm) keep full preprocessed feature tensors
+    resident on GPU until wrapped, so cap tighter (8 base, scaling by 4 per
+    worker). CPU transport only holds small transient GPU decodes/temporaries
+    while running cache hits, tokenization, and SHM transfer on CPU, so allow
+    wider concurrency (16 base, scaling by 8 per worker) to avoid throttling
+    the CPU pipeline at high request rates.
+    """
+    workers = max(1, int(worker_num))
+    if keep_mm_features_on_device:
+        slots = max(8, workers * 4)
+    else:
+        slots = max(16, workers * 8)
+    return _TokenizerGpuRequestGate(slots=slots, device_id=device_id)
+
+
 @asynccontextmanager
-async def gpu_mm_request_slot(processor: Any) -> AsyncIterator[None]:
+async def gpu_mm_request_slot(
+    processor: Any, *, enable_idle_trim: bool = True
+) -> AsyncIterator[None]:
     """Acquire a processor's GPU multimodal request slot when applicable."""
     slot_fn = getattr(processor, "gpu_mm_request_slot", None)
     if slot_fn is None:
         yield
         return
-    async with slot_fn():
+    async with slot_fn(enable_idle_trim=enable_idle_trim):
         yield
 
 

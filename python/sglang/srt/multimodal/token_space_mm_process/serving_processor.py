@@ -1,6 +1,7 @@
 import functools
 import os
-from typing import Optional
+from contextlib import asynccontextmanager
+from typing import AsyncIterator, Optional
 
 import torch
 from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
@@ -11,6 +12,10 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
     with_exact_gpu_image_preprocess,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.multimodal_processor_mixin import (
+    _TokenizerGpuRequestGate,
+    build_gpu_mm_request_gate,
+)
 from sglang.srt.multimodal.processors.base_processor import (
     _pixel_values_transport_dtype,
 )
@@ -340,6 +345,56 @@ class TokenSpaceSGLangProcessor:
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""
 
+    def _uses_gpu_mm_preprocessing(self) -> bool:
+        if not is_cuda_alike():
+            return False
+        image_on_gpu = self._image_device is not None and str(
+            self._image_device
+        ).startswith("cuda")
+        video_on_gpu = self._video_preprocessing_device is not None and str(
+            self._video_preprocessing_device
+        ).startswith("cuda")
+        return (
+            self._feature_transport.keep_mm_features_on_device
+            or self._gpu_image_decode is not False
+            or image_on_gpu
+            or video_on_gpu
+        )
+
+    def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
+        if "_gpu_mm_request_gate" in self.__dict__:
+            return self.__dict__["_gpu_mm_request_gate"]
+        if (
+            "_core" not in self.__dict__
+            or "_feature_transport" not in self.__dict__
+            or not self._uses_gpu_mm_preprocessing()
+        ):
+            self.__dict__["_gpu_mm_request_gate"] = None
+            return None
+        base_gpu_id = getattr(self._server_args, "base_gpu_id", 0) or 0
+        worker_num = int(getattr(self._core, "mm_processor_worker_num", 1))
+        gate = build_gpu_mm_request_gate(
+            keep_mm_features_on_device=self._feature_transport.keep_mm_features_on_device,
+            worker_num=worker_num,
+            device_id=base_gpu_id,
+        )
+        self.__dict__["_gpu_mm_request_gate"] = gate
+        return gate
+
+    @asynccontextmanager
+    async def gpu_mm_request_slot(
+        self, *, enable_idle_trim: bool = True
+    ) -> AsyncIterator[None]:
+        gate = self._get_gpu_mm_request_gate()
+        if gate is None:
+            yield
+            return
+        async with gate.slot(enable_idle_trim=enable_idle_trim):
+            yield
+
     def shutdown(self) -> None:
+        gate = self.__dict__.get("_gpu_mm_request_gate")
+        if gate is not None:
+            gate.shutdown()
         self.hash_executor.shutdown()
         self._core.shutdown()

@@ -65,6 +65,9 @@ from sglang.srt.multimodal.media_io import (
     smart_to_rgb,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.multimodal_processor_mixin import (
+    attach_task_to_active_gpu_mm_slot,
+)
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -812,13 +815,16 @@ class MediaArtifactCacheMixin:
 
     async def _compute_shared_misses(
         self,
-        claimed: Sequence[_ClaimedMiss],
+        claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
         task = self.mm_preprocess_cache.create_background_task(
             self._compute_cache_misses(claimed, resolved_by_key, modality)
         )
+        # Keep the caller's GPU request slot occupied until this shielded task
+        # finishes even if the owner request is cancelled mid-preprocessing.
+        attach_task_to_active_gpu_mm_slot(task)
         # shared work outlives cancellation of this request
         await asyncio.shield(task)
 
@@ -1132,7 +1138,7 @@ class MediaArtifactCacheMixin:
 
     async def _compute_cache_misses(
         self,
-        claimed: Sequence[_ClaimedMiss],
+        claimed: list[_ClaimedMiss],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
     ) -> None:
@@ -1182,19 +1188,9 @@ class MediaArtifactCacheMixin:
             # Drop decoded media (potentially CUDA tensors) from claims and
             # decode futures immediately so only ``entries`` holds them during
             # preprocessing, then clear ``entries`` as soon as artifacts return.
-            if isinstance(claimed, list):
-                for idx, claim in enumerate(claimed):
-                    if claim.media is not None:
-                        claimed[idx] = msgspec.structs.replace(claim, media=None)
-            else:
-                claimed = [
-                    (
-                        msgspec.structs.replace(claim, media=None)
-                        if claim.media is not None
-                        else claim
-                    )
-                    for claim in claimed
-                ]
+            for idx, claim in enumerate(claimed):
+                if claim.media is not None:
+                    claimed[idx] = msgspec.structs.replace(claim, media=None)
             claim = None
             decoded_media.clear()
             decodes.clear()

@@ -53,6 +53,7 @@ from sglang.srt.multimodal.multimodal_processor_mixin import (
     MultimodalProcessorMixin,
     _tokenizer_of,
     _TokenizerGpuRequestGate,
+    build_gpu_mm_request_gate,
 )
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
@@ -525,23 +526,25 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         ):
             self.__dict__["_gpu_mm_request_gate"] = None
             return None
-        # Default 4 concurrent requests keep the 4-thread io_executor and the
-        # single GPU preprocessor saturated while hard-bounding in-flight GPU
-        # decoded/unwrapped tensors regardless of HTTP concurrency.
-        slots = max(4, int(getattr(self, "mm_processor_worker_num", 1)) * 4)
         server_args = getattr(self, "server_args", None)
         base_gpu_id = getattr(server_args, "base_gpu_id", 0) or 0
-        gate = _TokenizerGpuRequestGate(slots=slots, device_id=base_gpu_id)
+        gate = build_gpu_mm_request_gate(
+            keep_mm_features_on_device=self.keep_mm_features_on_device,
+            worker_num=int(getattr(self, "mm_processor_worker_num", 1)),
+            device_id=base_gpu_id,
+        )
         self.__dict__["_gpu_mm_request_gate"] = gate
         return gate
 
     @asynccontextmanager
-    async def gpu_mm_request_slot(self) -> AsyncIterator[None]:
+    async def gpu_mm_request_slot(
+        self, *, enable_idle_trim: bool = True
+    ) -> AsyncIterator[None]:
         gate = self._get_gpu_mm_request_gate()
         if gate is None:
             yield
             return
-        async with gate.slot():
+        async with gate.slot(enable_idle_trim=enable_idle_trim):
             yield
 
     def _worker_task_setup(self):

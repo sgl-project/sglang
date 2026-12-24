@@ -11,6 +11,7 @@ CPU-only: exercises mm_schedule internals directly, no engine or GPU.
 
 from unittest.mock import MagicMock, Mock
 
+import numpy as np
 import pytest
 import torch
 
@@ -1532,6 +1533,9 @@ def test_image_vit_chunking_splits_by_patch_budget_and_matches_unchunked(
         ("image_grid_thw", torch.tensor([[1, 60, 136]]), 8160),
         ("grid_thws", torch.tensor([[1, 48, 64]]), 3072),
         ("image_grid_hws", [[40, 80]], 3200),
+        ("image_grid_hws", np.array([[40, 60]]), 2400),
+        ("image_grid_hws", np.array([40, 60]), 2400),
+        ("image_grid_hws", [np.array([40, 60]), np.array([30, 50])], 3900),
         (None, None, 4000),  # fallback: expected_token_count (1000) * 4
     ],
 )
@@ -1544,8 +1548,28 @@ def test_item_vision_patches_supports_grid_keys_and_fallback(
     )
 
 
-def test_image_vit_chunking_scales_with_dp_encoder_and_handles_oversized_image():
+def test_numpy_image_grid_hws_chunks_without_error():
+    """LocateAnything-style NumPy image_grid_hws arrays partition cleanly."""
+    items = [
+        _sized_image(
+            i,
+            i * 4,
+            3,
+            grid_key="image_grid_hws",
+            grid=np.array([[100, 100]], dtype=np.int64),
+        )
+        for i in range(3)
+    ]
+    assert mm_schedule._partition_image_miss_chunks(items, [3, 3, 3], 15000) == [
+        (0, 1),
+        (1, 2),
+        (2, 3),
+    ]
+
+
+def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_image():
     grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
+    grid_18k = torch.tensor([[1, 144, 128]], dtype=torch.long)  # 18,432 patches
     grid_24k = torch.tensor([[1, 192, 128]], dtype=torch.long)
     items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(5)]
 
@@ -1554,10 +1578,21 @@ def test_image_vit_chunking_scales_with_dp_encoder_and_handles_oversized_image()
         get_mm().override(mm_enable_dp_encoder=True),
         _ranks(2),
     ):
-        assert mm_schedule._image_vit_max_patches_per_call() == 32768
+        assert mm_schedule._image_vit_max_patches_per_rank() == 16384
+        assert mm_schedule._image_vit_dp_shards() == 2
         assert mm_schedule._partition_image_miss_chunks(
-            items, [3] * 5, mm_schedule._image_vit_max_patches_per_call()
+            items,
+            [3] * 5,
+            mm_schedule._image_vit_max_patches_per_rank(),
+            dp_shards=mm_schedule._image_vit_dp_shards(),
         ) == [(0, 4), (4, 5)]
+
+    # Uneven split: three 18,432-patch images fit 2 * 32,768 aggregate, but
+    # greedy DP LB assigns two (36,864 > 32,768) to one rank, so split [2, 1].
+    uneven = [_sized_image(20 + i, i * 4, 3, grid=grid_18k) for i in range(3)]
+    assert mm_schedule._partition_image_miss_chunks(
+        uneven, [3, 3, 3], 32768, dp_shards=2
+    ) == [(0, 2), (2, 3)]
 
     oversized = [
         _sized_image(10, 0, 3, grid=grid_24k),
@@ -1567,6 +1602,47 @@ def test_image_vit_chunking_scales_with_dp_encoder_and_handles_oversized_image()
         (0, 1),
         (1, 2),
     ]
+
+
+def test_non_image_and_single_miss_skip_image_patch_planner(monkeypatch):
+    """Audio/single-miss batches take the direct path without invoking the planner."""
+    planner = Mock(side_effect=AssertionError("planner should not run"))
+    monkeypatch.setattr(mm_schedule, "_partition_image_miss_chunks", planner)
+
+    audio_items = [
+        MultimodalDataItem(
+            modality=Modality.AUDIO, hash=800 + i, feature=torch.ones(2, HIDDEN)
+        )
+        for i in range(3)
+    ]
+    out_audio = mm_schedule._encode_image_misses_in_chunks(
+        lambda items: [item.feature for item in items],
+        audio_items,
+        [2, 2, 2],
+        _CPU,
+    )
+    assert len(out_audio) == 3
+
+    single_img = [_sized_image(99, 0, 3)]
+    out_single = mm_schedule._encode_image_misses_in_chunks(
+        lambda items: [item.feature for item in items],
+        single_img,
+        [3],
+        _CPU,
+    )
+    assert len(out_single) == 1
+    planner.assert_not_called()
+
+
+def test_zero_image_cap_preserves_existing_video_frame_group_packing():
+    """SGLANG_MM_VIT_MAX_PATCHES_PER_CALL=0 disables image chunking without
+    changing video frame-group packing (still 1 group per call)."""
+    with mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(0):
+        assert mm_schedule._image_vit_max_patches_per_rank() is None
+        packs = mm_schedule._frame_group_packs(
+            range(0, 4), num_groups=4, group_patches=100
+        )
+    assert packs == [range(0, 1), range(1, 2), range(2, 3), range(3, 4)]
 
 
 def test_image_vit_chunking_plan_reads_no_feature():
