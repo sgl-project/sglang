@@ -802,12 +802,18 @@ class HandOver(Case):
                 self.assertEqual(reply.migrated, ["r"])
                 finish(a, a.relays[0])
                 self.assertEqual(view(a), want)  # the client sees nothing of it
-                self.assertEqual(c.clients["m1-r"].ids, want[0][3:])
-                # the same request under a room of its own, and the target that failed is told to drop it
+                self.assertEqual(c.clients["m2-r"].ids, want[0][3:])
+                # the same request under a room and a rid of its own (the prefill engine may still run what the
+                # target that failed asked of it), and the target that failed is told to drop it
                 target, body = POSTS[-1]
                 self.assertEqual(
-                    (target, body["pd_migrate_resume_ids"], body["bootstrap_room"]),
-                    (c.url, SCRIPT[:3], 1002),
+                    (
+                        target,
+                        body["rid"],
+                        body["pd_migrate_resume_ids"],
+                        body["bootstrap_room"],
+                    ),
+                    (c.url, "m2-r", SCRIPT[:3], 1002),
                 )
                 wait(lambda: b.aborted == ["m1-r"])
                 self.assertFalse(migrate.relaying(a.s))
