@@ -285,16 +285,22 @@ message GenerationAttached {
   uint64 acknowledged_through = 2;
 }
 
-// One item of the gRPC Generate stream: a frame, or one request's failure
-// (the stream continues — other batch items may still be running). On HTTP
-// the same failure is an in-stream SSE error frame.
+// Non-terminal signal from Prefill for a single request under prefill_start.
+// It precedes output and never advances a Decode replay cursor.
+message PrefillStarted {
+  option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_GRPC_ONLY;
+}
+
+// Control messages and output share the gRPC stream. A per-request failure
+// does not end other items in a batch.
 message GenerateStreamItem {
   option (sglang.json.v1.message_json).shape = MESSAGE_SHAPE_GRPC_ONLY;
   oneof item {
     GenerateResponse frame = 1;
     GenerateStreamError error = 2;
+    PrefillStarted prefill_started = 3;
     // The first message on an opted-in Generate or a successful resume.
-    GenerationAttached attached = 3;
+    GenerationAttached attached = 5;
   }
   // One cursor per frame, including in-stream failures and terminal frames.
   // Starts at 1 on resumable executions. Zero on the handshake and on all

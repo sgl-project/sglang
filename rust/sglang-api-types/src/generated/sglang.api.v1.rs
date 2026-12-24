@@ -1564,9 +1564,12 @@ pub struct GenerationAttached {
     #[prost(uint64, tag = "2")]
     pub acknowledged_through: u64,
 }
-/// One item of the gRPC Generate stream: a frame, or one request's failure
-/// (the stream continues — other batch items may still be running). On HTTP
-/// the same failure is an in-stream SSE error frame.
+/// Non-terminal signal from Prefill for a single request under prefill_start.
+/// It precedes output and never advances a Decode replay cursor.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PrefillStarted {}
+/// Control messages and output share the gRPC stream. A per-request failure
+/// does not end other items in a batch.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GenerateStreamItem {
     /// One cursor per frame, including in-stream failures and terminal frames.
@@ -1574,7 +1577,7 @@ pub struct GenerateStreamItem {
     /// ordinary streams. A frame may contain any number of token IDs.
     #[prost(uint64, tag = "4")]
     pub sequence: u64,
-    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2, 3")]
+    #[prost(oneof = "generate_stream_item::Item", tags = "1, 2, 3, 5")]
     pub item: ::core::option::Option<generate_stream_item::Item>,
 }
 /// Nested message and enum types in `GenerateStreamItem`.
@@ -1585,8 +1588,10 @@ pub mod generate_stream_item {
         Frame(super::GenerateResponse),
         #[prost(message, tag = "2")]
         Error(super::GenerateStreamError),
-        /// The first message on an opted-in Generate or a successful resume.
         #[prost(message, tag = "3")]
+        PrefillStarted(super::PrefillStarted),
+        /// The first message on an opted-in Generate or a successful resume.
+        #[prost(message, tag = "5")]
         Attached(super::GenerationAttached),
     }
 }
@@ -4214,6 +4219,10 @@ pub struct DeploymentInfo {
     /// `KvEvents`: the block size, in tokens, of their block hashes.
     #[prost(uint32, optional, tag = "21")]
     pub grpc_kv_events_block_size: ::core::option::Option<u32>,
+    /// Absent on older listeners. Only prefill_start emits PrefillStarted.
+    #[prost(string, optional, tag = "22")]
+    pub disaggregation_decode_allocation_policy:
+        ::core::option::Option<::prost::alloc::string::String>,
 }
 /// One Rust listener: the HTTP (and native gRPC) server embedded by a DP-group
 /// leader scheduler.
