@@ -703,6 +703,8 @@ class LogitsProcessor(nn.Module):
         # Set before graph capture by a speculative worker that finishes the TP
         # gather itself (see finish_deferred_gather / deferred_argmax).
         self.defer_verify_gather = False
+        # The largest logits buffer a graph left a deferred shard in.
+        self._deferred_logits_buffer: Optional[torch.Tensor] = None
         # Set before graph capture by a megakernel binding that computes the target-verify
         # lm_head itself: hidden -> this rank's vocab-shard logits, or None (SGLang's runs).
         self.verify_lm_head = None
@@ -1602,7 +1604,9 @@ class LogitsProcessor(nn.Module):
                 self.defer_verify_gather
                 and logits_metadata.forward_mode.is_target_verify()
             ):
-                return logits
+                return self._shard_in_logits_buffer(
+                    logits, logits_metadata, use_logits_buffer
+                )
             return self._gather_softcap_fused(
                 logits, logits_metadata, use_logits_buffer
             )
@@ -1624,7 +1628,9 @@ class LogitsProcessor(nn.Module):
                 )
             )
         ):
-            return logits
+            return self._shard_in_logits_buffer(
+                logits, logits_metadata, use_logits_buffer
+            )
 
         used_tp_lm_head_all_to_all = False
         if self.do_tensor_parallel_all_gather:
@@ -1662,7 +1668,7 @@ class LogitsProcessor(nn.Module):
     def _finish_logits(
         self,
         logits: torch.Tensor,
-        logits_metadata: Optional[LogitsMetadata],
+        logits_metadata: LogitsMetadata,
         use_logits_buffer: bool,
     ) -> torch.Tensor:
         """Crop, cast to FP32 and softcap full-vocab logits."""
@@ -1687,6 +1693,28 @@ class LogitsProcessor(nn.Module):
                 )
 
         return self._mask_invalid_vocab_columns(logits)
+
+    def _shard_in_logits_buffer(
+        self,
+        logits: torch.Tensor,
+        logits_metadata: LogitsMetadata,
+        use_logits_buffer: bool,
+    ) -> torch.Tensor:
+        """The deferred shard, moved to the start of the logits buffer that all graphs
+        share: otherwise every captured size keeps its own output shard."""
+        buffer = logits_metadata.next_token_logits_buffer if use_logits_buffer else None
+        if (
+            buffer is None
+            or not buffer.is_contiguous()
+            or buffer.dtype != torch.float32
+            or buffer.shape[0] < logits.shape[0]
+        ):
+            return logits
+        known = self._deferred_logits_buffer
+        if known is None or known.shape[0] < buffer.shape[0]:
+            self._deferred_logits_buffer = buffer
+        shard = buffer.view(logits.dtype).reshape(-1)[: logits.numel()]
+        return shard.view_as(logits).copy_(logits)
 
     def _can_gather_softcap_fused(
         self,
@@ -1741,8 +1769,15 @@ class LogitsProcessor(nn.Module):
         if self.final_logit_softcapping and logits.dtype == torch.float32:
             return self._gather_softcap_fused(logits, None, use_buffer=False)
         if self.final_logit_softcapping:
-            return self._finish_logits(
-                self._logits_gatherer(logits), None, use_logits_buffer=False
+            full = self._logits_gatherer(logits)[:, : self.vocab_size]
+            # The gather was the shard's last reader, so its buffer takes the result.
+            output = self._deferred_logits_buffer
+            if output is not None and output.shape[0] >= full.shape[0]:
+                output = output[: full.shape[0]]
+            else:
+                output = torch.empty_like(full, dtype=torch.float32)
+            return self._mask_invalid_vocab_columns(
+                softcap_to_float32_logits(full, self.final_logit_softcapping, output)
             )
         # The undeferred gather; its symmetric buffer is sized by the first eager
         # full-width call (the prefill logits).

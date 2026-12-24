@@ -403,9 +403,22 @@ def test_verify_defers_the_vocab_shard_in_the_lm_head_dtype(dtype):
             lp.defer_verify_gather = True
             shard = lp._get_logits(hidden, None, meta)
             got = lp.finish_deferred_gather(shard)
+            # A captured graph brings the buffer that all graphs share.
+            buffer = torch.zeros(8, 256, device="cuda")
+            meta = LogitsMetadata(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                next_token_logits_buffer=buffer[:6],
+            )
+            shared = lp._get_logits(hidden, None, meta)
+            same = torch.equal(shared, shards[0])
+            refilled = lp.finish_deferred_gather(shared)
     assert shard.dtype == dtype and shard.data_ptr() == shards.data_ptr()
     assert want.dtype == torch.float32 and want.shape == (6, 256)
     assert torch.equal(got, want)
+    assert same and shared.dtype == dtype and shared.data_ptr() == buffer.data_ptr()
+    assert torch.equal(refilled, want)
+    if dtype != torch.float32:
+        assert refilled.data_ptr() == buffer.data_ptr()
 
 
 if __name__ == "__main__":
