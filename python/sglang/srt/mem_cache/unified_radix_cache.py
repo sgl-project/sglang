@@ -312,6 +312,9 @@ class UnifiedRadixCache(BasePrefixCache):
     # Whether storage can hold Full KV past its last SWA window, a gap the cache
     # then heals: a buffer-mode Full + SWA cache, resolved in init_hicache.
     _heals_storage_swa_gap: bool = False
+    # Whether a request that finishes in its prefill gives up its out-of-window SWA
+    # rows. LMCache still has to store them.
+    _trims_finished_prefill: bool = True
     # Set by defer_device_frees: device frees collect here instead.
     _deferred_free_sink: Optional[list] = None
     # Joins the per-shard residency of a backend that publishes KV events;
@@ -2220,7 +2223,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         An unfinished checkpoint frees the SWA rows behind its end's window, so
         without these points a whole chunk leaves only the window at its end.
-        A finished request's final insert keeps all its live SWA rows; there
+        A finished request's interior inserts keep all its live SWA rows; there
         the points only split the span into grid-sized nodes, so SWA eviction
         tombstones one segment at a time and the other points stay usable.
 
@@ -2363,10 +2366,16 @@ class UnifiedRadixCache(BasePrefixCache):
             is_bigram=self.tree_core.is_eagle,
         )
 
+        # Decode retires rows as it goes; a request that finishes in its prefill
+        # still holds its whole last chunk.
+        trims_window = not is_finished or (
+            self._trims_finished_prefill
+            and req.kv.kv_committed_len <= len(req.origin_input_ids)
+        )
         if (
-            not is_finished
-            # A finished request's final insert keeps every live SWA row; its
-            # interior points only split the span so eviction can drop it piecewise.
+            trims_window
+            # A finished request's interior inserts keep every live SWA row: they
+            # only split the span so eviction can drop it piecewise.
             and not (interior and req.finished())
             and envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
         ):

@@ -2208,7 +2208,7 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             points.assert_not_called()
         hit = match_prefix(cache, forked).device_prefix_len
         if mode == "prefill":
-            # The final insert keeps every live SWA row either way.
+            # The interior inserts keep every live SWA row below the last point.
             self.assertEqual(hit, fork)
         elif interval_windows:
             # At least the point below the fork; a paged retention may keep a
