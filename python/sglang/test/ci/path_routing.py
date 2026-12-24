@@ -8,7 +8,7 @@ import ast
 import functools
 import os
 import re
-from typing import Callable, Dict, Iterable, List, Set
+from typing import Callable, Dict, FrozenSet, Iterable, List
 
 import yaml
 
@@ -147,7 +147,8 @@ def _resolve(name: str, modules: Dict[str, str]) -> str:
     return ""
 
 
-def imported_modules(module: str) -> Set[str]:
+@functools.lru_cache(maxsize=None)
+def imported_modules(module: str) -> FrozenSet[str]:
     """The modules `module` names: every import statement at any depth, and every
     string constant that is a dotted module name (importlib, mock.patch targets)."""
     modules = module_paths()
@@ -172,18 +173,19 @@ def imported_modules(module: str) -> Set[str]:
         ):
             names.append(node.value)
     resolved = {_resolve(name, modules) for name in names}
-    return resolved - {"", module}
+    return frozenset(resolved - {"", module})
 
 
-def string_constants(module: str) -> Set[str]:
+@functools.lru_cache(maxsize=None)
+def string_constants(module: str) -> FrozenSet[str]:
     path = module_paths()[module]
     with open(os.path.join(REPO_ROOT, path), encoding="utf-8") as f:
         tree = ast.parse(f.read(), path)
-    return {
+    return frozenset(
         node.value
         for node in ast.walk(tree)
         if isinstance(node, ast.Constant) and isinstance(node.value, str)
-    }
+    )
 
 
 def under(module: str, package: str) -> bool:
