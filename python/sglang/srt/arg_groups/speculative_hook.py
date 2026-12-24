@@ -21,13 +21,18 @@ from sglang.srt.arg_groups.model_override_base import (
 from sglang.srt.arg_groups.overrides import (
     _speculative_moe_runner_default,
     declare_resolution,
+    flashinfer_a2a_max_dispatch_tokens_per_rank,
+    max_prefill_buffer_tokens,
+    max_speculative_num_draft_tokens,
     record_foreign_defaults,
     run_post_process_pass,
 )
 from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.utils.device import get_device_memory_capacity
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -36,6 +41,112 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+
+_DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS = 48
+_LARGE_VRAM_SPECULATIVE_MAX_RUNNING_REQUESTS = 128
+_LARGE_VRAM_SPECULATIVE_VERIFY_TOKEN_BUDGET = 512
+# matches memory_hook.py's 80 GB+ datacenter GPU tier (H100 reports ~81,559 MiB)
+_LARGE_VRAM_THRESHOLD_MB = 60 * 1024
+_SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN = 8
+
+
+def _a2a_decode_token_cap_per_rank(server_args: ServerArgs, view: Any) -> Optional[int]:
+    """Per-rank verify/decode token cap of the resolved MoE A2A backend, if bounded."""
+    backend = view.moe_a2a_backend
+    if backend == "deepep":
+        return envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    if backend == "deepep_v2":
+        return envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+    if backend == "flashinfer_nvlink_one_sided":
+        return flashinfer_a2a_max_dispatch_tokens_per_rank(
+            max_prefill_buffer_tokens(server_args)
+        )
+    if backend == "megamoe":
+        if get_platform().is_hip:
+            decode_mtpr = envs.SGLANG_AMD_FLYDSL_MEGA_MOE_DECODE_MTPR.get()
+            if 0 < decode_mtpr < envs.SGLANG_AMD_FLYDSL_MEGA_MOE_MTPR.get():
+                return decode_mtpr
+            return None
+        return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    return None
+
+
+def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
+    """Resolve the default speculative max_running_requests without exceeding GPU or A2A budgets.
+
+    Small-VRAM (<60 GiB), non-CUDA, and unknown-capacity devices keep the legacy 48 cap.
+    On >=80 GiB CUDA/ROCm GPUs, scales up to 128 within a 512-token verify budget while
+    staying within decode CUDA graph max_bs and MoE A2A dispatch token limits.
+    """
+    view = resolved_view(server_args)
+    gpu_mem = get_device_memory_capacity(view.device)
+    if (
+        not view.device.startswith("cuda")
+        or gpu_mem is None
+        or gpu_mem < _LARGE_VRAM_THRESHOLD_MB
+    ):
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+
+    # 1. keep total verify tokens bounded so wide drafts (DFLASH 16, NGRAM 12,
+    # large tree topk) do not grow logits and scratch allocations past headroom
+    draft_tokens = (
+        max_speculative_num_draft_tokens(server_args)
+        or view.speculative_num_draft_tokens
+    )
+    if draft_tokens is None or draft_tokens <= 0:
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+    tokens_per_req = max(int(draft_tokens), int(view.speculative_eagle_topk or 1))
+    budget_reqs = (
+        _LARGE_VRAM_SPECULATIVE_VERIFY_TOKEN_BUDGET
+        // tokens_per_req
+        // _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN
+        * _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN
+    )
+    cap = min(_LARGE_VRAM_SPECULATIVE_MAX_RUNNING_REQUESTS, budget_reqs)
+    if cap <= _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS:
+        return _DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS
+
+    attn_dp_size = max(int(view.attn_dp_size or 1), 1)
+
+    # 2. stay inside decode CUDA graph max_bs so default batches never spill to
+    # eager decode or invalidate auto_kv_sizing's recorded graph coverage
+    cg_config = view.cuda_graph_config
+    if (
+        view.disaggregation_mode != "prefill"
+        and cg_config is not None
+        and cg_config.decode.backend != Backend.DISABLED
+        and cg_config.decode.max_bs
+    ):
+        cap = min(cap, int(cg_config.decode.max_bs) * attn_dp_size)
+
+    # 3. stay inside the active MoE A2A per-rank dispatch token budget
+    a2a_token_cap = _a2a_decode_token_cap_per_rank(server_args, view)
+    if a2a_token_cap is not None and view.disaggregation_mode != "prefill":
+        a2a_per_rank = a2a_token_cap // tokens_per_req
+        if view.moe_a2a_backend == "megamoe" and not get_platform().is_hip:
+            attn_tp_size = max(int(view.tp_size or 1) // attn_dp_size, 1)
+            a2a_per_rank = (a2a_per_rank // attn_tp_size) * attn_tp_size
+        cap = min(cap, a2a_per_rank * attn_dp_size)
+
+    return max(_DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS, cap)
+
+
+def _declare_speculative_max_running_requests(
+    server_args: ServerArgs, source: str
+) -> None:
+    if resolving_view(server_args).max_running_requests is not None:
+        return
+    max_running_requests = _default_speculative_max_running_requests(server_args)
+    declare_resolution(
+        server_args,
+        source,
+        max_running_requests=max_running_requests,
+    )
+    logger.warning(
+        "Max running requests is reset to %d for speculative decoding. "
+        "You can override this by explicitly setting --max-running-requests.",
+        max_running_requests,
+    )
 
 
 def _should_auto_enable_hip_rejection_sampling(
@@ -522,15 +633,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
     _resolve_dflash_mla_draft_window(server_args)
     _resolve_dflash_draft_kv_ring(server_args)
 
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_dflash",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_dflash")
 
 
 DEFAULT_DFLY_BLOCK_SIZE = 6
@@ -561,12 +664,7 @@ def _handle_dfly(server_args: ServerArgs) -> None:
     else:
         _handle_hy4_dfly(server_args)
     # Both drafts size the request state and verify buffers before the KV pool.
-    if resolving_view(server_args).max_running_requests is None:
-        declare_resolution(server_args, "_handle_dfly", max_running_requests=48)
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You "
-            "can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_dfly")
 
 
 def _handle_flash_dfly(server_args: ServerArgs) -> None:
@@ -1132,15 +1230,7 @@ def _handle_dspark(server_args: ServerArgs) -> None:
             f"got {cfg.speculative_num_draft_tokens}."
         )
 
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_dspark",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_dspark")
 
     from sglang.srt.speculative.ragged_verify import (
         RaggedVerifyMode,
@@ -1593,15 +1683,7 @@ def _handle_hy4_dfly(server_args: ServerArgs) -> None:
 
 def _handle_frozen_kv_mtp(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_frozen_kv_mtp",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
+    _declare_speculative_max_running_requests(server_args, "_handle_frozen_kv_mtp")
 
     if cfg.enable_mixed_chunk:
         declare_resolution(
@@ -1729,16 +1811,6 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
         # TODO: support dp attention for standalone speculative decoding
         raise ValueError(
             "Currently standalone speculative decoding does not support dp attention."
-        )
-
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_eagle_family",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
         )
 
     _disable_overlap_schedule_for_cpu(server_args)
@@ -1957,6 +2029,8 @@ def _handle_eagle_family(server_args: ServerArgs) -> None:
             f"{view.attention_backend!r}. Use page_size == 1 or one of those backends."
         )
 
+    _declare_speculative_max_running_requests(server_args, "_handle_eagle_family")
+
 
 def _handle_ngram(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
@@ -1966,16 +2040,6 @@ def _handle_ngram(server_args: ServerArgs) -> None:
         )
 
     _disable_overlap_schedule_for_cpu(server_args)
-
-    if cfg.max_running_requests is None:
-        declare_resolution(
-            server_args,
-            "_handle_ngram",
-            max_running_requests=48,
-        )
-        logger.warning(
-            "Max running requests is reset to 48 for speculative decoding. You can override this by explicitly setting --max-running-requests."
-        )
 
     declare_resolution(
         server_args,
@@ -2071,6 +2135,8 @@ def _handle_ngram(server_args: ServerArgs) -> None:
         raise ValueError(
             "Currently ngram speculative decoding does not support dp attention."
         )
+
+    _declare_speculative_max_running_requests(server_args, "_handle_ngram")
 
 
 def _maybe_disable_adaptive(server_args: ServerArgs) -> None:
