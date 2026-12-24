@@ -1873,12 +1873,23 @@ class EngramEmbedding(nn.Module):
             *indices.shape, self.dim, dtype=torch.bfloat16, device=indices.device
         )
 
-    def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
-        """Rows of `indices` this rank's shard holds, zero for the rest."""
+    def uses_tp_all_reduce(self) -> bool:
+        """Whether a pure-TP lookup gathers locally and sums across TP ranks."""
+        return (
+            self.tp_size > 1
+            and self._offload_backend is None
+            and self.peer is None
+            and not self._shared
+        )
+
+    def _owned_rows_into(self, indices: torch.Tensor, out: torch.Tensor) -> None:
+        """Write this rank's owned rows of `indices` into contiguous `out`, zero elsewhere."""
         if self.rows == 0:
-            return self.new_rows(indices).zero_()
+            out.zero_()
+            return
         if self.npu_host_table is not None:
-            return self.npu_host_table.lookup(indices, self.row_start)
+            out.copy_(self.npu_host_table.lookup(indices, self.row_start))
+            return
         if self.host_table is None and not _cuda_kernels(indices):
             local = indices - self.row_start
             owned = (local >= 0) & (local < self.rows)
@@ -1900,8 +1911,8 @@ class EngramEmbedding(nn.Module):
                 weight.float().unflatten(-1, (-1, FP8_BLOCK_SIZE))
                 * scale.float().unsqueeze(-1)
             ).flatten(-2)
-            return values.to(torch.bfloat16).masked_fill(~owned.unsqueeze(-1), 0)
-        out = self.new_rows(indices)
+            out.copy_(values.to(torch.bfloat16).masked_fill(~owned.unsqueeze(-1), 0))
+            return
         engram_gather(
             *self._table_ptrs(),
             indices.reshape(-1),
@@ -1913,6 +1924,11 @@ class EngramEmbedding(nn.Module):
             sort_ids=self._sorts_host_reads(indices),
             mxfp4=self.mxfp4,
         )
+
+    def _owned_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        """Rows of `indices` this rank's shard holds, zero for the rest."""
+        out = self.new_rows(indices)
+        self._owned_rows_into(indices, out)
         return out
 
     def _sorts_host_reads(self, indices: torch.Tensor) -> bool:
@@ -2241,6 +2257,34 @@ class Engram(nn.Module):
             bad,
             hash_ids.shape[0],
         )
+
+
+def batched_tp_engram_lookup(
+    engrams: list[Engram], hash_slices: list[torch.Tensor]
+) -> list[torch.Tensor]:
+    """Look up multiple pure-TP sharded Engram layers with a single TP all-reduce.
+
+    Writes each layer's locally owned rows directly into a contiguous slice of
+    one shared buffer, runs one collective over the combined buffer, and returns
+    per-layer contiguous views matching each individual lookup.
+    """
+    assert len(engrams) == len(hash_slices) and len(engrams) > 0
+    if hash_slices[0].shape[0] == 0:
+        return [e.embed.new_rows(h) for e, h in zip(engrams, hash_slices)]
+    shapes = [(*h.shape, e.embed.dim) for e, h in zip(engrams, hash_slices)]
+    counts = [h.numel() * e.embed.dim for e, h in zip(engrams, hash_slices)]
+    buf = torch.empty(sum(counts), dtype=torch.bfloat16, device=hash_slices[0].device)
+    offset = 0
+    for e, h, shape, count in zip(engrams, hash_slices, shapes, counts):
+        e.embed._owned_rows_into(h, buf[offset : offset + count].view(shape))
+        offset += count
+    reduced = engrams[0].embed._reduce_owned_rows(buf)
+    out: list[torch.Tensor] = []
+    offset = 0
+    for shape, count in zip(shapes, counts):
+        out.append(reduced[offset : offset + count].view(shape))
+        offset += count
+    return out
 
 
 @eager_on_graph

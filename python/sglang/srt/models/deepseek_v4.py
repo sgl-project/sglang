@@ -102,7 +102,12 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
-from sglang.srt.layers.engram import Engram, EngramHasher, EngramLayout
+from sglang.srt.layers.engram import (
+    Engram,
+    EngramHasher,
+    EngramLayout,
+    batched_tp_engram_lookup,
+)
 from sglang.srt.layers.layer_boundary import append_stages, get_attn_tp_context
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
@@ -4361,15 +4366,26 @@ class DeepseekV4Model(nn.Module):
         if not layer_ids:
             return None
         current_stream = torch.cuda.current_stream()
+        engrams = [self.layers[i].engram for i in layer_ids]
+        hash_slices = [hash_ids[:, e.layer_hash_index] for e in engrams]
         # Every rank looks up in layer order: the lookups' TP all-reduces stay here.
-        embs = [
-            self.layers[i].engram.embed_rows(
-                hash_ids[:, self.layers[i].engram.layer_hash_index],
-                forward_batch,
-                False,
+        # Merge multiple pure-TP sharded layers into one contiguous buffer so one
+        # collective replaces N per-layer all-reduces on small-batch decode/verify.
+        if (
+            len(engrams) > 1
+            and getattr(forward_batch, "engram_staged_rows", None) is None
+            and all(
+                (embed := getattr(e, "embed", None)) is not None
+                and embed.uses_tp_all_reduce()
+                for e in engrams
             )
-            for i in layer_ids
-        ]
+        ):
+            embs = batched_tp_engram_lookup(engrams, hash_slices)
+        else:
+            embs = [
+                e.embed_rows(h, forward_batch, False)
+                for e, h in zip(engrams, hash_slices)
+            ]
         side_stream = self.engram_kv_stream
         side_stream.wait_stream(current_stream)
         hoisted = {}
