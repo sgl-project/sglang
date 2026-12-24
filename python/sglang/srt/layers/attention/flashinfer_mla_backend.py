@@ -30,6 +30,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
     AttentionBackend,
 )
+from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.layers.dcp import (
     DecodeContextParallelMetadata,
     update_local_kv_lens_for_dcp,
@@ -80,6 +81,50 @@ class DecodeMetadata:
 class PrefillMetadata:
     prefill_wrapper: BatchMLAPagedAttentionWrapper
     use_ragged: bool
+    paged_planned: bool = True
+
+
+def _to_cpu_i32_prefix(arr, bs: int) -> Optional[torch.Tensor]:
+    if arr is None or bs < 0:
+        return None
+    if isinstance(arr, torch.Tensor):
+        if arr.device.type != "cpu" or arr.dim() != 1 or len(arr) < bs:
+            return None
+        out = arr[:bs].to(dtype=torch.int32)
+        if out.is_pinned() or not out.is_contiguous():
+            out = out.clone(memory_format=torch.contiguous_format)
+        return out
+    if len(arr) < bs:
+        return None
+    return torch.tensor(arr[:bs], dtype=torch.int32, device="cpu")
+
+
+def _build_indptr_cpu(lengths_i32: torch.Tensor) -> torch.Tensor:
+    bs = len(lengths_i32)
+    indptr = torch.empty(bs + 1, dtype=torch.int32, device="cpu")
+    indptr[0] = 0
+    if bs > 0:
+        torch.cumsum(lengths_i32, dim=0, out=indptr[1:])
+    return indptr
+
+
+def _resolve_extend_qo_indptr_cpu(
+    forward_batch: ForwardBatch, bs: int
+) -> Optional[torch.Tensor]:
+    if bs == 0:
+        return torch.zeros(1, dtype=torch.int32, device="cpu")
+    extend_seq_lens_cpu = _to_cpu_i32_prefix(
+        getattr(forward_batch, "extend_seq_lens_cpu", None), bs
+    )
+    if extend_seq_lens_cpu is not None:
+        return _build_indptr_cpu(extend_seq_lens_cpu)
+    seq_lens_cpu = _to_cpu_i32_prefix(getattr(forward_batch, "seq_lens_cpu", None), bs)
+    prefix_lens_cpu = _to_cpu_i32_prefix(
+        getattr(forward_batch, "extend_prefix_lens_cpu", None), bs
+    )
+    if seq_lens_cpu is not None and prefix_lens_cpu is not None:
+        return _build_indptr_cpu(seq_lens_cpu - prefix_lens_cpu)
+    return None
 
 
 # Reuse this workspace buffer across all flashinfer wrappers
@@ -132,6 +177,10 @@ class FlashInferMhaChunkKVRunner:
         qo_indptr = self.qo_indptr
         qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
         qo_indptr = qo_indptr[: bs + 1]
+        qo_indptr_cpu = _resolve_extend_qo_indptr_cpu(forward_batch, bs)
+        prefix_chunk_seq_lens_cpu = getattr(
+            forward_batch, "prefix_chunk_seq_lens_cpu", None
+        )
 
         for chunk_idx in range(forward_batch.num_prefix_chunks):
             # MHA for chunked prefix kv cache when running model with MLA
@@ -140,6 +189,17 @@ class FlashInferMhaChunkKVRunner:
             assert forward_batch.prefix_chunk_max_seq_lens is not None
 
             kv_indptr = forward_batch.prefix_chunk_cu_seq_lens[chunk_idx]
+            chunk_lens_cpu = (
+                _to_cpu_i32_prefix(prefix_chunk_seq_lens_cpu[chunk_idx], bs)
+                if prefix_chunk_seq_lens_cpu is not None
+                and chunk_idx < len(prefix_chunk_seq_lens_cpu)
+                else None
+            )
+            chunk_kv_indptr_cpu = (
+                _build_indptr_cpu(chunk_lens_cpu)
+                if chunk_lens_cpu is not None
+                else None
+            )
             wrapper = self.chunk_ragged_wrappers[chunk_idx]
             wrapper.begin_forward(
                 qo_indptr=qo_indptr,
@@ -150,14 +210,25 @@ class FlashInferMhaChunkKVRunner:
                 head_dim_vo=self.v_head_dim,
                 q_data_type=self.q_data_type,
                 causal=False,
+                qo_indptr_cpu=qo_indptr_cpu,
+                kv_indptr_cpu=chunk_kv_indptr_cpu,
             )
         # ragged prefill
         if not disable_flashinfer_ragged:
-            kv_indptr = (
-                qo_indptr
-                if not forward_batch.mha_one_shot
-                else self.kv_indptr[: bs + 1]
-            )
+            if getattr(forward_batch, "mha_one_shot", False):
+                self.kv_indptr[1 : bs + 1] = torch.cumsum(seq_lens, dim=0)
+                kv_indptr = self.kv_indptr[: bs + 1]
+                seq_lens_cpu = _to_cpu_i32_prefix(
+                    getattr(forward_batch, "seq_lens_cpu", None), bs
+                )
+                ragged_kv_indptr_cpu = (
+                    _build_indptr_cpu(seq_lens_cpu)
+                    if seq_lens_cpu is not None
+                    else None
+                )
+            else:
+                kv_indptr = qo_indptr
+                ragged_kv_indptr_cpu = qo_indptr_cpu
             self.ragged_wrapper.begin_forward(
                 qo_indptr=qo_indptr,
                 kv_indptr=kv_indptr,
@@ -167,6 +238,8 @@ class FlashInferMhaChunkKVRunner:
                 head_dim_vo=self.v_head_dim,
                 q_data_type=self.q_data_type,
                 causal=self.causal,
+                qo_indptr_cpu=qo_indptr_cpu,
+                kv_indptr_cpu=ragged_kv_indptr_cpu,
             )
 
     def forward(
@@ -458,6 +531,32 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             return 0
         return self.speculative_step_id + 1
 
+    def _plan_paged_extend(self, forward_batch: ForwardBatch) -> None:
+        bs = len(forward_batch.seq_lens)
+        qo_indptr_cpu = kv_indptr_cpu = kv_len_arr_cpu = None
+        attn_dcp_metadata = getattr(forward_batch, "attn_dcp_metadata", None)
+        if attn_dcp_metadata is None:
+            kv_len_arr_cpu = _to_cpu_i32_prefix(
+                getattr(forward_batch, "seq_lens_cpu", None), bs
+            )
+            if kv_len_arr_cpu is not None:
+                kv_indptr_cpu = _build_indptr_cpu(kv_len_arr_cpu)
+            qo_indptr_cpu = _resolve_extend_qo_indptr_cpu(forward_batch, bs)
+
+        self.indices_updater_prefill.update(
+            forward_batch.req_pool_indices,
+            forward_batch.seq_lens,
+            forward_batch.seq_lens_sum,
+            forward_batch.extend_prefix_lens,
+            prefill_wrapper_paged=self.prefill_wrapper_paged,
+            use_ragged=False,
+            attn_dcp_metadata=attn_dcp_metadata,
+            qo_indptr_cpu=qo_indptr_cpu,
+            kv_indptr_cpu=kv_indptr_cpu,
+            kv_len_arr_cpu=kv_len_arr_cpu,
+            plan=getattr(forward_batch, "iteration_ids", None),
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         if forward_batch.forward_mode.is_decode_or_idle():
             self.indices_updater_decode.update(
@@ -488,7 +587,12 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             self.forward_metadata = PrefillMetadata(self.prefill_wrapper_verify, False)
         else:
             prefix_lens = forward_batch.extend_prefix_lens
-            extend_no_prefix = not any(forward_batch.extend_prefix_lens_cpu)
+            extend_prefix_lens_cpu = getattr(
+                forward_batch, "extend_prefix_lens_cpu", None
+            )
+            extend_no_prefix = extend_prefix_lens_cpu is not None and not any(
+                extend_prefix_lens_cpu
+            )
             use_ragged = (
                 not get_exec().kernel.flashinfer_mla_disable_ragged
                 and extend_no_prefix
@@ -498,6 +602,46 @@ class FlashInferMLAAttnBackend(AttentionBackend):
                 and not is_in_tc_piecewise_cuda_graph()
                 and not is_in_breakable_cuda_graph()
             )
+
+            if forward_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+                if use_ragged:
+                    bs = len(forward_batch.seq_lens)
+                    qo_indptr_cpu = _resolve_extend_qo_indptr_cpu(forward_batch, bs)
+                    self.indices_updater_prefill.update(
+                        forward_batch.req_pool_indices,
+                        forward_batch.seq_lens,
+                        getattr(forward_batch, "seq_lens_sum", 0),
+                        prefix_lens,
+                        prefill_wrapper_paged=self.prefill_wrapper_paged,
+                        use_ragged=True,
+                        qo_indptr_cpu=qo_indptr_cpu,
+                        plan=getattr(forward_batch, "iteration_ids", None),
+                    )
+                    self.forward_metadata = PrefillMetadata(
+                        self.prefill_wrapper_paged, True, paged_planned=False
+                    )
+                    return
+
+                can_defer_paged_plan = (
+                    self.enable_chunk_kv
+                    and getattr(forward_batch, "tbo_parent_token_range", None) is None
+                    and extend_prefix_lens_cpu is not None
+                    and any(extend_prefix_lens_cpu)
+                    and getattr(forward_batch, "attn_dcp_metadata", None) is None
+                    and not is_cp_active(forward_batch)
+                    and not is_in_tc_piecewise_cuda_graph()
+                    and not is_in_breakable_cuda_graph()
+                )
+                if can_defer_paged_plan:
+                    self.forward_metadata = PrefillMetadata(
+                        self.prefill_wrapper_paged, False, paged_planned=False
+                    )
+                else:
+                    self._plan_paged_extend(forward_batch)
+                    self.forward_metadata = PrefillMetadata(
+                        self.prefill_wrapper_paged, False, paged_planned=True
+                    )
+                return
 
             # build host indptr/len arrays for eager DRAFT_EXTEND_V2 fast plan path
             qo_indptr_cpu = kv_indptr_cpu = kv_len_arr_cpu = None
@@ -752,7 +896,7 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         q_rope: Optional[torch.Tensor] = None,
         k_rope: Optional[torch.Tensor] = None,
     ):
-        if forward_batch.attn_attend_prefix_cache is not None and any(
+        if getattr(forward_batch, "attn_attend_prefix_cache", None) is not None and any(
             forward_batch.extend_prefix_lens_cpu
         ):  # MHA Chunk
             assert self.enable_chunk_kv
@@ -797,8 +941,11 @@ class FlashInferMLAAttnBackend(AttentionBackend):
             )
         else:
             # mla paged prefill
+            if not self.forward_metadata.paged_planned:
+                self._plan_paged_extend(forward_batch)
+                self.forward_metadata.paged_planned = True
             if (
-                forward_batch.attn_dcp_metadata is not None
+                getattr(forward_batch, "attn_dcp_metadata", None) is not None
                 and forward_batch.attn_dcp_metadata.dcp_kv_buffer is not None
             ):
                 k_buf = forward_batch.attn_dcp_metadata.dcp_kv_buffer.to(q.dtype)
@@ -1072,7 +1219,7 @@ class FlashInferMLAIndicesUpdaterPrefill:
     ):
         if use_ragged:
             paged_kernel_lens = prefix_lens
-            paged_kernel_lens_sum = paged_kernel_lens.sum().item()
+            paged_kernel_lens_sum = 0
         else:
             paged_kernel_lens = seq_lens
             paged_kernel_lens_sum = seq_lens_sum
@@ -1123,20 +1270,21 @@ class FlashInferMLAIndicesUpdaterPrefill:
 
         if spec_info is None:
             assert len(seq_lens) == len(req_pool_indices)
-            kv_indptr[1 : bs + 1] = torch.cumsum(paged_kernel_lens, dim=0)
-            kv_indptr = kv_indptr[: bs + 1]
-            kv_indices = torch.empty(
-                paged_kernel_lens_sum,
-                dtype=torch.int32,
-                device=req_pool_indices.device,
-            )
-            self.attn_backend.runner_ids.pack_read_stream(
-                plan,
-                req_pool_indices=req_pool_indices,
-                seq_lens=paged_kernel_lens,
-                indptr=kv_indptr,
-                out=kv_indices,
-            )
+            if not use_ragged:
+                kv_indptr[1 : bs + 1] = torch.cumsum(paged_kernel_lens, dim=0)
+                kv_indptr = kv_indptr[: bs + 1]
+                kv_indices = torch.empty(
+                    paged_kernel_lens_sum,
+                    dtype=torch.int32,
+                    device=req_pool_indices.device,
+                )
+                self.attn_backend.runner_ids.pack_read_stream(
+                    plan,
+                    req_pool_indices=req_pool_indices,
+                    seq_lens=paged_kernel_lens,
+                    indptr=kv_indptr,
+                    out=kv_indices,
+                )
             qo_indptr[1 : bs + 1] = torch.cumsum(seq_lens - prefix_lens, dim=0)
             qo_indptr = qo_indptr[: bs + 1]
             custom_mask = None
@@ -1175,6 +1323,8 @@ class FlashInferMLAIndicesUpdaterPrefill:
                 head_dim_vo=self.v_head_dim,
                 q_data_type=self.q_data_type,
                 causal=self.causal,
+                qo_indptr_cpu=qo_indptr_cpu,
+                kv_indptr_cpu=qo_indptr_cpu,
             )
         elif fast_verify_plan_kwargs is not None:
             fast_mla_decode_plan(
