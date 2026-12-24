@@ -1335,7 +1335,31 @@ def qwen_sparse_fp4_kv_gather_paged_triton(
     )
 
 
+def flashinfer_fp4_qsa(q, kv, req_to_token, requests, positions, lengths, prefill):
+    """Use the slot map as a page-size-one table. The model applies its gate later."""
+    from flashinfer.sparse import qsa_sparse_paged_attention
+
+    k, v, (ks, vs) = kv
+    return qsa_sparse_paged_attention(
+        q,
+        k.unsqueeze(1),
+        v.unsqueeze(1),
+        positions,
+        req_to_token,
+        requests.to(torch.int32).contiguous(),
+        prefill,
+        k_scale=1.0,
+        v_scale=1.0,
+        output_gate=None,
+        seq_lens=lengths.to(torch.int32).contiguous(),
+        k_sf=ks.view(torch.float8_e4m3fn).unsqueeze(1),
+        v_sf=vs.view(torch.float8_e4m3fn).unsqueeze(1),
+        backend="default",
+    )
+
+
 __all__ = [
+    "flashinfer_fp4_qsa",
     "pack_qsa_prefill_kv",
     "qwen_sparse_fa2_cu_seqlens_triton",
     "qwen_sparse_fa3_page_table_triton",
