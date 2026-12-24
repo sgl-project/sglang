@@ -30,7 +30,10 @@ from sglang_simulator.simulation.types import SimulationMode
 from sglang_simulator.time_predictor.base import ScheduleBatch, ScheduleRequest
 
 
-def _local_batch(batch, num_proposed_drafts) -> ScheduleBatch:
+def _local_batch(
+    batch, num_proposed_drafts, *, uses_virtual_event_time: bool = False
+) -> ScheduleBatch:
+    req_ids = getattr(batch, "simulation_req_ids", None)
     if batch.forward_mode.is_extend():
         lengths, prefixes = batch.extend_seq_lens_cpu, batch.extend_prefix_lens_cpu
         if lengths is None or prefixes is None:
@@ -39,20 +42,60 @@ def _local_batch(batch, num_proposed_drafts) -> ScheduleBatch:
                 batch.extend_prefix_lens.cpu(),
             )
         reqs = [
-            ScheduleRequest(int(n), int(prefix))
-            for n, prefix in zip(lengths, prefixes, strict=True)
+            ScheduleRequest(
+                int(n),
+                int(prefix),
+                request_id=req_ids[i] if req_ids and i < len(req_ids) else "",
+            )
+            for i, (n, prefix) in enumerate(zip(lengths, prefixes, strict=True))
         ]
     elif batch.forward_mode.is_decode():
-        lengths = batch.seq_lens_cpu
-        if lengths is None:
-            lengths = batch.seq_lens.cpu()
-        reqs = [ScheduleRequest(1 + num_proposed_drafts, int(n) - 1) for n in lengths]
+        decode_past = (
+            getattr(batch, "simulation_decode_past_lengths", None)
+            if uses_virtual_event_time
+            else None
+        )
+        if uses_virtual_event_time and decode_past is None:
+            raise ValueError("AFD_EXACT_DECODE_CONTEXT_REQUIRED")
+        if decode_past is not None:
+            reqs = [
+                ScheduleRequest(
+                    1 + num_proposed_drafts,
+                    int(past),
+                    request_id=req_ids[i] if req_ids and i < len(req_ids) else "",
+                )
+                for i, past in enumerate(decode_past)
+            ]
+        else:
+            lengths = batch.seq_lens_cpu
+            if lengths is None:
+                lengths = batch.seq_lens.cpu()
+            reqs = [
+                ScheduleRequest(
+                    1 + num_proposed_drafts,
+                    int(n) - 1,
+                    request_id=req_ids[i] if req_ids and i < len(req_ids) else "",
+                )
+                for i, n in enumerate(lengths)
+            ]
     else:
         reqs = []
+    is_mixed = bool(
+        hasattr(batch.forward_mode, "is_mixed") and batch.forward_mode.is_mixed()
+    )
     return ScheduleBatch(
         reqs,
         prefill=batch.forward_mode.is_extend(),
         prefill_count=getattr(batch, "simulation_prefill_count", None),
+        forward_phase=(
+            "mixed"
+            if is_mixed
+            else (
+                "decode"
+                if batch.forward_mode.is_decode()
+                else ("prefill" if batch.forward_mode.is_extend() else None)
+            )
+        ),
     )
 
 
@@ -139,6 +182,18 @@ class C_ForwardBatchHook(BaseHook):
             else:
                 count = 0
             result.simulation_prefill_count = count
+            batch_reqs = getattr(batch, "reqs", None)
+            if batch_reqs:
+                result.simulation_req_ids = [req.rid for req in batch_reqs]
+                if batch.forward_mode.is_decode() and all(
+                    hasattr(req, "origin_input_ids")
+                    and getattr(req, "output_ids", None)
+                    for req in batch_reqs
+                ):
+                    result.simulation_decode_past_lengths = [
+                        len(req.origin_input_ids) + len(req.output_ids) - 1
+                        for req in batch_reqs
+                    ]
             return result
 
         target.init_new = from_schedule_batch
@@ -221,18 +276,29 @@ class C_ModelRunnerHook(BaseHook):
             pp_rank = getattr(self, "simulation_pp_rank", 0)
             pp_size = getattr(self, "simulation_pp_size", 1)
 
+            virtual_events = bool(
+                getattr(self.simulation_predictor, "uses_virtual_event_time", False)
+            )
+            if virtual_events and self.simulation_mode != SimulationMode.OFFLINE:
+                raise ValueError(
+                    "AFD request integration requires OFFLINE logical time"
+                )
             # A blocking prediction consumes part of this device deadline in real time.
             if self.simulation_mode == SimulationMode.BLOCKING:
                 launch_time = time.time()
             start = time.perf_counter()
             local_batch = _local_batch(
-                forward_batch, self.simulation_num_proposed_drafts
+                forward_batch,
+                self.simulation_num_proposed_drafts,
+                uses_virtual_event_time=virtual_events,
             )
             coordinator = self.simulation_coordinator
             load, load_layers, load_fenced = StateManager.pop_hicache_l2_load_timing()
             batches = coordinator.gather_batches(local_batch)
             stage_duration, hop_comm, error = None, 0.0, None
             stage_metrics_local: dict = {}
+            req_completion_offsets: dict[str, float] | None = None
+            afd_step_summary: dict | None = None
             if coordinator.is_root:
                 try:
                     if pp_size > 1:
@@ -249,6 +315,17 @@ class C_ModelRunnerHook(BaseHook):
                         raise ValueError(
                             f"Invalid step latency {stage_duration} for {batches}"
                         )
+                    if virtual_events and local_batch.reqs:
+                        req_completion_offsets = (
+                            self.simulation_predictor.completion_offsets(
+                                [r.request_id for r in local_batch.reqs],
+                                stage_duration,
+                            )
+                        )
+                        if hasattr(self.simulation_predictor, "last_step_summary"):
+                            afd_step_summary = (
+                                self.simulation_predictor.last_step_summary()
+                            )
                     if (
                         pp_rank > 0
                         and upstream_pp is not None
@@ -291,11 +368,12 @@ class C_ModelRunnerHook(BaseHook):
                 if pp_rank > 0 and upstream_pp is not None
                 else 0.0
             )
+            ignore_cpu = self.simulation_ignore_cpu_overhead or virtual_events
             if self.simulation_mode == SimulationMode.BLOCKING:
                 now = launch_time
                 sync_deadlines_fn = coordinator.shared_step_deadlines
             else:
-                now = offline_time(self.simulation_ignore_cpu_overhead)
+                now = offline_time(ignore_cpu)
                 sync_deadlines_fn = None
             # Transfers for this batch can pipeline layer-by-layer with this
             # batch's forward and overlap with PP upstream activation waits.
@@ -309,15 +387,22 @@ class C_ModelRunnerHook(BaseHook):
                 if load > 0 and self.server_args.hicache_io_backend == "kernel"
                 else load_layers
             )
+            prev_ready_at = self.simulation_ready_at
             self.simulation_ready_at, visible_load = compute_pipelined_step_timing(
                 now=now,
-                prev_ready_at=self.simulation_ready_at,
+                prev_ready_at=prev_ready_at,
                 upstream_ready_at=upstream_ready_at,
                 stage_duration=stage_duration,
                 load_duration=load,
                 load_layers=effective_load_layers,
                 load_start=load_start,
                 sync_deadlines_fn=sync_deadlines_fn,
+            )
+            compute_start = (
+                max(prev_ready_at, load_start + load, upstream_ready_at)
+                if sync_deadlines_fn is None
+                and not (load > 0 and effective_load_layers > 1)
+                else max(self.simulation_ready_at - stage_duration, 0.0)
             )
 
             stage_predictor_metrics: tuple[dict, ...] = ()
@@ -361,13 +446,17 @@ class C_ModelRunnerHook(BaseHook):
                 duration=total_duration,
                 ready_at=self.simulation_ready_at,
                 prediction_cost=total_pred_cost,
-                ignore_cpu_overhead=self.simulation_ignore_cpu_overhead,
+                ignore_cpu_overhead=ignore_cpu,
                 mode=self.simulation_mode,
                 load_duration=total_load,
                 visible_load=total_visible_load,
                 stage_durations=stage_durations,
                 comm_duration=comm_duration,
                 stage_predictor_metrics=stage_predictor_metrics,
+                compute_start=compute_start,
+                uses_virtual_event_time=virtual_events,
+                request_completion_offsets=req_completion_offsets,
+                afd_step_summary=afd_step_summary,
             )
 
             pp_group = getattr(self, "pp_group", None)

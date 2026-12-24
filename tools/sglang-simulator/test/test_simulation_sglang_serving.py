@@ -240,6 +240,105 @@ def test_blocking_attention_dp_benchmark(tmp_path, monkeypatch):
     assert_decode_metrics(metrics)
 
 
+def test_offline_afd_serving_e2e(tmp_path):
+    """Single-process native OFFLINE HTTP serving benchmark with AFDTimePredictor."""
+    model_dir = tmp_path / "afd_model"
+    model_dir.mkdir()
+    model_cfg = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "model_type": "qwen3_moe",
+        "hidden_size": 4096,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 4,
+        "head_dim": 128,
+        "num_experts": 128,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 1536,
+        "intermediate_size": 12288,
+        "max_position_embeddings": 40960,
+        "vocab_size": 151936,
+        "torch_dtype": "bfloat16",
+        "bos_token_id": 151643,
+        "eos_token_id": 151645,
+        "rms_norm_eps": 1e-6,
+        "hidden_act": "silu",
+        "rope_theta": 1000000,
+        "tie_word_embeddings": False,
+        "use_cache": True,
+    }
+    (model_dir / "config.json").write_text(json.dumps(model_cfg), encoding="utf-8")
+
+    sim_path = tmp_path / "afd_sim.json"
+    sim_cfg = {
+        "platform": {"accelerator": {"name": "h200_sxm"}, "num_device_per_node": 8},
+        "scheduler": {"backend_name": "sglang"},
+        "predictor": {"name": "aisimulate", "fixture_duration_ns": 10000},
+        "afd": {
+            "stages": 2,
+            "lanes": 4,
+            "attention_lanes": 4,
+            "ffn_backend": "direct",
+            "attention_backend": "fa3",
+        },
+    }
+    sim_path.write_text(json.dumps(sim_cfg), encoding="utf-8")
+
+    engine_args = (
+        "--model-path",
+        str(model_dir),
+        "--context-length",
+        "128",
+        "--max-total-tokens",
+        "256",
+        "--max-running-requests",
+        "8",
+        "--disable-overlap-schedule",
+    )
+    runner = SGLangServingRunner(
+        sim_path, tmp_path, mode="offline", engine_args=engine_args
+    )
+    try:
+        cmd = [
+            sys.executable,
+            str(SERVER_TRAFFIC_ADAPTER),
+            "--simulator-mode=offline",
+            "--backend=sglang",
+            f"--base-url={runner.base_url}",
+            f"--model={model_dir}",
+            f"--tokenizer={EXAMPLES / 'assets' / 'tokenizer'}",
+            "--dataset-name=random-ids",
+            "--tokenize-prompt",
+            "--random-input-len=8",
+            "--random-output-len=4",
+            "--random-range-ratio=0.5",
+            "--num-prompts=6",
+            "--max-concurrency=6",
+            "--request-rate=inf",
+            "--warmup-requests=0",
+            "--profile",
+            "--disable-tqdm",
+            f"--admin-api-key={ADMIN_API_KEY}",
+            f"--output-file={tmp_path / 'afd_bench.json'}",
+        ]
+        subprocess.run(
+            cmd,
+            check=True,
+            timeout=180,
+            env={**os.environ, "SGLANG_SIMULATOR_OUTPUT_DIR": str(runner.output_dir)},
+        )
+        metrics = json.loads((runner.output_dir / "metrics.json").read_text())
+        assert metrics["completed"] == 6 and metrics["mean_tpot_ms"] > 0
+        iters = [
+            json.loads(ln)
+            for ln in (runner.output_dir / "iteration.jsonl").read_text().splitlines()
+            if ln.strip()
+        ]
+        assert iters and all("critical_path" in row.get("afd", {}) for row in iters)
+    finally:
+        runner.shutdown()
+
+
 def test_launch_server_rejects_legacy_scheduler_cp(tmp_path, monkeypatch):
     monkeypatch.delenv("SGLANG_SIMULATOR_CONFIG_PATH", raising=False)
     monkeypatch.setenv("SGLANG_SIMULATOR_OUTPUT_MODE", "OFFLINE")

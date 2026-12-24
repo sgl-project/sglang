@@ -903,6 +903,12 @@ class C_SchedulerHook(BaseHook):
                 if len(batch.reqs) == 0:
                     return ret
 
+                virtual_events = bool(
+                    timing is not None and timing.uses_virtual_event_time
+                )
+                if timing is not None and not timing.synchronized and virtual_events:
+                    timing.synchronize()
+
                 if timing is None:
                     hicache_l2_load_dur = StateManager.pop_hicache_l2_load_dur()
                     hicache_l2_visible_load_dur = hicache_l2_load_dur
@@ -911,13 +917,13 @@ class C_SchedulerHook(BaseHook):
                 else:
                     hicache_l2_load_dur = timing.load_duration
                     hicache_l2_visible_load_dur = timing.visible_load
-                    hicache_l2_load_stats = result.simulation_l2_stats
-                    preprocess = result.simulation_preprocess
+                    hicache_l2_load_stats = getattr(result, "simulation_l2_stats", {})
+                    preprocess = getattr(result, "simulation_preprocess", 0.0)
                 hicache_l2_backup_dur = StateManager.pop_hicache_l2_backup_dur()
                 current_inference_dur = StateManager.get_current_inference_dur()
                 now = time.time()
                 cpu_overhead = 0.0
-                if not ConfigManager.ignore_cpu_overhead():
+                if not virtual_events and not ConfigManager.ignore_cpu_overhead():
                     cpu_overhead = StateManager.elapsed_without_prediction(now)
                     StateManager.step_global_clock(cpu_overhead)
                 if timing is None:
@@ -939,15 +945,22 @@ class C_SchedulerHook(BaseHook):
                         )
                     previous_length = decode_lengths[index] if decode_lengths else 0
                     if len(req.output_ids) > previous_length:
+                        token_response_time = (
+                            timing.compute_start
+                            + timing.request_completion_offsets[req.rid]
+                            if virtual_events
+                            and timing.request_completion_offsets is not None
+                            else request_response_time
+                        )
                         req_stats.gen_token_latencies.append(
-                            request_response_time
+                            token_response_time
                             - req_stats.last_event_time  # queue duration
                         )
                         if self.sim_draft_distribution.enabled:
                             req_stats.gen_token_latencies.extend(
                                 [0.0] * (len(req.output_ids) - previous_length - 1)
                             )
-                        req_stats.last_event_time = request_response_time
+                        req_stats.last_event_time = token_response_time
                 # Iteration statistics
                 iter_record = {
                     "requests": timing.batch.request_info() if timing else [],
@@ -966,6 +979,13 @@ class C_SchedulerHook(BaseHook):
                     ),
                     "cpu_overhead": cpu_overhead,
                 }
+                if virtual_events:
+                    iter_record["afd_request_completion_offsets"] = dict(
+                        timing.request_completion_offsets or {}
+                    )
+                    iter_record["afd_host_wall_time_excluded"] = True
+                    if timing.afd_step_summary is not None:
+                        iter_record["afd"] = timing.afd_step_summary
                 if (
                     self.sim_draft_distribution.enabled
                     and batch.forward_mode.is_decode()
