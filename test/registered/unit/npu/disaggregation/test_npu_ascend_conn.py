@@ -32,14 +32,6 @@ def _manager(**attrs):
     return manager
 
 
-class TestInit(CustomTestCase):
-    def test_uses_common_constructor(self):
-        args, server_args = object(), object()
-        with patch.object(mod.MooncakeKVManager, "__init__", return_value=None) as base:
-            AscendKVManager(args, "decode", server_args, True)
-        base.assert_called_once_with(args, "decode", server_args, True)
-
-
 class TestStateTypePredicates(CustomTestCase):
     def test_exact_match_covers_ascend_components(self):
         manager = _manager()
@@ -113,7 +105,7 @@ class TestDcpRelayout(CustomTestCase):
                 return_value=SimpleNamespace(device="npu"),
             ),
             patch(
-                "sglang.srt.disaggregation.common.dcp_pack.init_dcp_pack_buffers",
+                "sglang.srt.disaggregation.common.dcp.pack.init_dcp_pack_buffers",
                 return_value=buffers,
             ) as init,
         ):

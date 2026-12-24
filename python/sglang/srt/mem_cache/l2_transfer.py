@@ -245,12 +245,15 @@ class L2TransferEngine:
         return transfer
 
     def _load_layer(
-        self, transfers: list[L2Transfer], layer_id: int, delay_cycles: int
+        self,
+        layer_loads: list[tuple[L2Transfer, Any]],
+        layer_id: int,
+        delay_cycles: int,
     ) -> None:
-        primary = transfers[0] if transfers else None
+        primary = layer_loads[0][0] if layer_loads else None
         if delay_cycles:
             torch.cuda._sleep(delay_cycles)
-        for transfer in transfers:
+        for transfer, load in layer_loads:
             local_layer_id = (
                 transfer.layer_mapper(layer_id)
                 if transfer.layer_mapper is not None
@@ -262,7 +265,7 @@ class L2TransferEngine:
                 and layer_id >= transfer.host_pool.layer_num
             ):
                 continue
-            transfer.host_pool.load_to_device_per_layer_physical(
+            load(
                 transfer.device_pool,
                 transfer.host_indices,
                 transfer.device_indices,
@@ -382,6 +385,12 @@ class LayerwiseHostToDevice:
         self._num_layers = num_layers
         self._on_layer_done = on_layer_done
         self._next_layer = 0
+        # Bind after physical translation. Each transfer owns its loader
+        # even if several transfers use the same host pool.
+        self._layer_loads = [
+            (transfer, transfer.host_pool.make_host_to_device_layer_loader())
+            for transfer in submission.prepared
+        ]
         # Read once: an environment lookup per layer sits on the forward's launch path.
         self._delay_cycles = envs.SGLANG_TEST_HICACHE_H2D_DELAY_CYCLES.get()
         self.completion = submission.completion
@@ -400,7 +409,7 @@ class LayerwiseHostToDevice:
             with device_module.stream(submission.stream):
                 for layer_id in range(self._next_layer, stop):
                     self._engine._load_layer(
-                        submission.prepared, layer_id, self._delay_cycles
+                        self._layer_loads, layer_id, self._delay_cycles
                     )
                     if self._on_layer_done is not None:
                         self._on_layer_done(layer_id)

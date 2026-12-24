@@ -16,6 +16,7 @@ from typing import (
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.configs.model_config import (
     dsa_draft_shards_under_dcp,
     dsa_shared_kv_providers,
@@ -24,6 +25,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_dsa,
     is_kimi_k31,
     is_q8_raw_fp8_nope_layout,
+    uses_dsa_fp8_cast_on_write,
 )
 from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.runtime_context import (
@@ -83,6 +85,7 @@ from sglang.srt.layers.attention.dsa.dsa_dcp import (
     dcp_gathered_prefill_crossover,
     dcp_trtllm_sparse_attention,
     dcp_use_gathered_prefill,
+    fold_attention_sink,
     localize_dcp_page_table,
 )
 from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import (
@@ -623,6 +626,28 @@ def _validate_triton_sparse_mla_backend(
             )
 
 
+def _supports_mha_one_shot(
+    *,
+    hf_config,
+    attn_dcp_size: int,
+    shards_index_k: bool,
+    kv_shard_pool,
+    deterministic: bool,
+) -> bool:
+    # The dense one-shot prefill is chosen per batch (by its longest KV and its
+    # size), so under deterministic inference a request's attention kernel would
+    # follow its batchmates; every prefill stays on the sparse path instead.
+    if deterministic:
+        return False
+    # Dense MHA expands prefix KV outside the DSA metadata path. Keep
+    # sharded prefill on the sparse kernels with explicit scratch addresses.
+    return (
+        dsa_supports_dense_attention(hf_config)
+        and (attn_dcp_size == 1 or shards_index_k)
+        and kv_shard_pool is None
+    )
+
+
 def _padded_sparse_top_k(top_k: int) -> int:
     """The top-k width the raw-FP8 sparse MLA kernels read: a multiple of 4."""
     return (top_k + 3) // 4 * 4
@@ -913,9 +938,6 @@ class DeepseekSparseAttnBackend(
         self.dsa_index_topk = get_dsa_index_topk(hf_config)
         kimi_k31 = is_kimi_k31(hf_config)
         self.plans_padded_extend_rows = kimi_k31
-        # Every model's PAGED extend takes the packed v2 top-k for an unsharded
-        # batch; this flag also sends prefill-CP shards to it (DSATopKBackend).
-        self.dsa_packed_extend_topk = _is_hip or kimi_k31
         self.dsa_fp4_index_k = get_exec().kernel.enable_dsa_fp4_indexer
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
         self.physical_page_size = model_runner.page_size // self.dsa_index_kpool
@@ -966,12 +988,12 @@ class DeepseekSparseAttnBackend(
         self.runner_ids = model_runner.runner_ids
 
         self.use_mha: bool = False
-        # Dense MHA expands prefix KV outside the DSA metadata path. Keep
-        # sharded prefill on the sparse kernels with explicit scratch addresses.
-        self.supports_mha_one_shot: bool = (
-            dsa_supports_dense_attention(hf_config)
-            and (self.attn_dcp_size == 1 or self.dsa_shards_index_k)
-            and self._kv_shard_pool is None
+        self.supports_mha_one_shot: bool = _supports_mha_one_shot(
+            hf_config=hf_config,
+            attn_dcp_size=self.attn_dcp_size,
+            shards_index_k=self.dsa_shards_index_k,
+            kv_shard_pool=self._kv_shard_pool,
+            deterministic=get_exec().deterministic.enable_deterministic_inference,
         )
         self.dsa_prefill_impl: _DSA_IMPL_T = get_exec().kernel.dsa_prefill_backend
         self.dsa_decode_impl: _DSA_IMPL_T = get_exec().kernel.dsa_decode_backend
@@ -1014,7 +1036,7 @@ class DeepseekSparseAttnBackend(
         self.flashmla_kv_num_q_heads = _flashmla_kv_padded_heads(self.num_q_heads)
         self._trtllm_fused_q = (
             _is_cuda
-            and kimi_k31
+            and uses_dsa_fp8_cast_on_write(hf_config)
             and (
                 uses_raw_fp8_dsa_kv_layout(self.dsa_prefill_impl)
                 or uses_raw_fp8_dsa_kv_layout(self.dsa_decode_impl)
@@ -2304,16 +2326,15 @@ class DeepseekSparseAttnBackend(
         # `_topk_transform_v2_paged` -- otherwise the legacy transform would read a
         # dropped (None) table. Hence: SGL top-k backend AND fused top-k AND v2
         # enabled AND index_topk in the kernel's supported range, on CUDA with
-        # page_size>1. Excludes HIP (its indexer reads page_table_1), hisparse
-        # (needs page_size=1 loc translation), and spec decoding (MTP precompute
-        # fast-path + target-verify/draft-extend still consume the wide table).
+        # page_size>1. Excludes HIP (its indexer reads page_table_1) and hisparse
+        # (needs page_size=1 loc translation). Under spec decoding the target-verify
+        # and draft-extend graphs, which dispatch the same way, drop it too.
         # Computed once from stable config; the graph is captured once per process.
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
@@ -2992,9 +3013,10 @@ class DeepseekSparseAttnBackend(
             )
             else self.dsa_prefill_impl
         )
-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
+        if attn_sink is not None and dsa_impl not in ("flashmla_sparse", "trtllm"):
             raise RuntimeError(
-                f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
+                "Learnable attention sinks require flashmla_sparse or trtllm, "
+                f"got {dsa_impl}"
             )
 
         phase = (
@@ -3024,6 +3046,7 @@ class DeepseekSparseAttnBackend(
                 is_neox,
                 llama_4_scaling,
                 is_prefill=True,
+                attn_sink=attn_sink,
                 use_prims_ts=dsa_impl == "prims_ts",
             )
 
@@ -3299,9 +3322,9 @@ class DeepseekSparseAttnBackend(
                 else:
                     kv_cache = _cat([k, k_rope], dim=-1)
 
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
             if dsa_impl == "triton_sparse_mla":
+                if q_rope is not None:
+                    q_all = concat_mla_absorb_q_general(q_nope, q_rope)
                 return self._forward_triton_sparse_mla(
                     q_all=q_all,
                     kv_cache=kv_cache,
@@ -3319,6 +3342,7 @@ class DeepseekSparseAttnBackend(
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
                 allow_small_heads=True,
+                q_parts=(q_nope, q_rope) if q_rope is not None else None,
             )
         elif dsa_impl == "flashinfer_sparse_mla":
             if q_rope is not None:
@@ -3441,9 +3465,10 @@ class DeepseekSparseAttnBackend(
         dsa_impl = self._resolve_kpool_tail_backend(topk_indices, self.dsa_decode_impl)
         self._check_kpool_tail_backend(topk_indices, dsa_impl, "decode")
 
-        if attn_sink is not None and dsa_impl != "flashmla_sparse":
+        if attn_sink is not None and dsa_impl not in ("flashmla_sparse", "trtllm"):
             raise RuntimeError(
-                f"Learnable attention sinks require flashmla_sparse, got {dsa_impl}"
+                "Learnable attention sinks require flashmla_sparse or trtllm, "
+                f"got {dsa_impl}"
             )
 
         if uses_raw_fp8_dsa_kv_layout(dsa_impl):
@@ -3461,6 +3486,7 @@ class DeepseekSparseAttnBackend(
                 cos_sin_cache,
                 is_neox,
                 llama_4_scaling,
+                attn_sink=attn_sink,
                 use_prims_ts=dsa_impl == "prims_ts",
             )
 
@@ -3516,8 +3542,17 @@ class DeepseekSparseAttnBackend(
             )
 
         if dsa_impl == "flashmla_sparse":
-            if q_rope is not None:
-                q_all = concat_mla_absorb_q_general(q_nope, q_rope)
+            if self._use_triton_sink_decode(q_nope, kv_cache, page_table_1, attn_sink):
+                return self._forward_triton_sink_decode(
+                    q_nope=q_nope,
+                    q_rope=q_rope,
+                    kv_cache=kv_cache,
+                    page_table_1=page_table_1,
+                    sm_scale=layer.scaling,
+                    v_head_dim=layer.v_head_dim,
+                    topk_length=metadata.dsa_cache_seqlens_int32,
+                    attn_sink=attn_sink,
+                )
             return self._forward_flashmla_sparse(
                 q_all=q_all,
                 kv_cache=kv_cache,
@@ -3526,6 +3561,7 @@ class DeepseekSparseAttnBackend(
                 v_head_dim=layer.v_head_dim,
                 topk_length=metadata.dsa_cache_seqlens_int32,
                 attn_sink=attn_sink,
+                q_parts=(q_nope, q_rope) if q_rope is not None else None,
             )
         elif dsa_impl == "flashinfer_sparse_mla":
             if q_all is None:
@@ -3728,21 +3764,32 @@ class DeepseekSparseAttnBackend(
         topk_length: Optional[torch.Tensor] = None,
         attn_sink: Optional[torch.Tensor] = None,
         allow_small_heads: bool = False,
+        q_parts: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
+        """`q_parts` (q_nope, q_rope) replaces `q_all`: the concatenation is then
+        written straight into the head-padded query when padding is needed."""
         # FlashMLA requires a supported query-head tile; TP can leave fewer heads.
-        num_tokens, num_heads, head_dim = q_all.shape
+        if q_parts is not None:
+            num_tokens, num_heads = q_parts[0].shape[:2]
+            head_dim = q_parts[0].shape[-1] + q_parts[1].shape[-1]
+            q_dtype = q_parts[0].dtype
+        else:
+            num_tokens, num_heads, head_dim = q_all.shape
+            q_dtype = q_all.dtype
         use_small_heads = (
             allow_small_heads
             and self.sparse_prefill_small_heads
             and 0 < num_heads <= 32
             and head_dim in (512, 576)
             and kv_cache.dtype == torch.bfloat16
-            and q_all.dtype == torch.bfloat16
+            and q_dtype == torch.bfloat16
             and v_head_dim == 512
             and page_table_1.shape[-1] >= 128
             and page_table_1.shape[-1] % 64 == 0
         )
 
+        # The compact kernel computes 8 or 32 heads out of a Q64 tile.
+        active_heads = 8 if num_heads <= 8 else 32
         required_padding = 64 if use_small_heads else self.flashmla_sparse_head_padding
         need_padding = num_heads % required_padding != 0
 
@@ -3752,11 +3799,20 @@ class DeepseekSparseAttnBackend(
                 f"TP size may be too large for this model."
             )
 
-            # Pad q to required size
-            q_padded = q_all.new_zeros((num_tokens, required_padding, head_dim))
-            q_padded[:, :num_heads, :] = q_all
+            device = (q_parts[0] if q_parts is not None else q_all).device
+            q_padded = torch.zeros(
+                (num_tokens, required_padding, head_dim),
+                dtype=q_dtype,
+                device=device,
+            )
+            if q_parts is not None:
+                concat_mla_absorb_q_general(*q_parts, out=q_padded[:, :num_heads, :])
+            else:
+                q_padded[:, :num_heads, :] = q_all
             q_input = q_padded
         else:
+            if q_parts is not None:
+                q_all = concat_mla_absorb_q_general(*q_parts)
             q_input = q_all
 
         sink_input = attn_sink
@@ -3787,6 +3843,8 @@ class DeepseekSparseAttnBackend(
             and self.dsa_index_topk is not None
             and page_table_1.shape[-1] < self.dsa_index_topk
         ):
+            # A narrower selection (e.g. a sliding window) holds at most its
+            # width of valid indices; don't scan past it.
             topk_length = topk_length.clamp(max=page_table_1.shape[-1])
 
         if use_small_heads:
@@ -3795,7 +3853,7 @@ class DeepseekSparseAttnBackend(
                 kv_cache,
                 indices_input,
                 sm_scale,
-                8 if num_heads <= 8 else 32,
+                active_heads,
                 sink_input,
                 topk_length,
             )
@@ -4552,6 +4610,59 @@ class DeepseekSparseAttnBackend(
             d_v=v_head_dim,
         ).squeeze(0)
 
+    # Decode rows x selection width up to which the Triton split-K kernel beats
+    # FlashMLA's head-padded sparse kernel for sink models with few local heads
+    # (B300: 4 heads x 2048 at bs 32 is 20.4 vs 32.3 us; 8 x 512 at bs 64 is
+    # 13.7 vs 16.9 us; 4 x 2048 at bs 64 is 42.1 vs 40.5 us).
+    _TRITON_SINK_DECODE_MAX_WORK = 64 * 1024
+
+    def _use_triton_sink_decode(self, q_nope, kv_cache, page_table_1, attn_sink):
+        return (
+            attn_sink is not None
+            and _is_cuda
+            and q_nope.shape[1] <= 16
+            and q_nope.dtype == torch.bfloat16
+            and kv_cache.dtype == torch.bfloat16
+            and q_nope.shape[0] * page_table_1.shape[-1]
+            <= self._TRITON_SINK_DECODE_MAX_WORK
+        )
+
+    def _forward_triton_sink_decode(
+        self,
+        q_nope: torch.Tensor,
+        q_rope: torch.Tensor,
+        kv_cache: torch.Tensor,
+        page_table_1: torch.Tensor,
+        sm_scale: float,
+        v_head_dim: int,
+        topk_length: Optional[torch.Tensor],
+        attn_sink: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.dsa.triton_sparse_mla_decode import (
+            triton_sparse_mla_decode_splitk,
+        )
+
+        rows, width = page_table_1.shape
+        if topk_length is not None and topk_length.shape[0] == rows:
+            lengths = topk_length
+            if width < self.dsa_index_topk:
+                lengths = lengths.clamp(max=width)
+        else:
+            lengths = None
+        stream_id = int(torch.cuda.current_stream(q_nope.device).cuda_stream)
+        workspace = self._triton_sparse_mla_workspaces.setdefault(stream_id, [])
+        return triton_sparse_mla_decode_splitk(
+            q_nope=q_nope,
+            q_rope=q_rope,
+            kv=kv_cache,
+            indices=page_table_1.unsqueeze(1),
+            sm_scale=sm_scale,
+            d_v=v_head_dim,
+            workspace=workspace,
+            lengths=lengths,
+            attn_sink=attn_sink,
+        ).squeeze(0)
+
     def _forward_triton_decode(
         self,
         q_nope: torch.Tensor,
@@ -5005,6 +5116,7 @@ class DeepseekSparseAttnBackend(
         is_neox: Optional[bool] = False,
         llama_4_scaling: Optional[torch.Tensor] = None,
         is_prefill: bool = False,
+        attn_sink: Optional[torch.Tensor] = None,
         use_prims_ts: bool = False,
     ) -> torch.Tensor:
         """Forward using TRT-LLM sparse MLA kernel, or Prims-TS with use_prims_ts."""
@@ -5039,11 +5151,17 @@ class DeepseekSparseAttnBackend(
             and self.kv_cache_dtype == torch.float8_e4m3fn
             and cos_sin_cache is None
             and q_rope is not None
+            and q.dtype == torch.bfloat16
+            and q_rope.dtype == torch.bfloat16
         )
         if q_prebuilt:
             # The pool casts k on write, the same values as casting it here.
             q_all = self._trtllm_q_fp8(
-                q, q_rope, layer.tp_q_head_num, pad_heads=not use_prims_ts
+                q,
+                q_rope,
+                layer.tp_q_head_num,
+                pad_heads=not use_prims_ts,
+                zero_q_rope=layer.is_nope_layer,
             )
             if k is not None:
                 k, k_rope = k.squeeze(1), k_rope.squeeze(1)
@@ -5124,6 +5242,13 @@ class DeepseekSparseAttnBackend(
             assert k is not None and k_rope is not None, (
                 "For populating trtllm_mla kv cache, both k_nope and k_rope should be not None."
             )
+            if cp_store_cache_loc is None and dsa_use_prefill_cp(forward_batch):
+                # NoPE layers skip the fused RoPE branch above; slice off any
+                # Interleave BCG padding rows before storing MLA KV.
+                n_store = cp_live_store_rows(forward_batch, k.shape[0], "MLA KV")
+                k = k[:n_store]
+                k_rope = k_rope[:n_store]
+                cp_store_cache_loc = forward_batch.out_cache_loc[:n_store]
             write_loc = KVWriteLoc.for_layer(forward_batch, layer)
             if cp_store_cache_loc is not None:
                 # cp_store_cache_loc is a prefix of out_cache_loc, so it keeps
@@ -5280,7 +5405,11 @@ class DeepseekSparseAttnBackend(
             multi_ctas_kv_counter_buffer=multi_ctas_kv_counter_buffer,
         )
 
-        if (self.attn_dcp_size > 1 and not self.dsa_shards_index_k) or dcp_partial:
+        if (
+            (self.attn_dcp_size > 1 and not self.dsa_shards_index_k)
+            or dcp_partial
+            or attn_sink is not None
+        ):
             out, lse = dcp_trtllm_sparse_attention(
                 query=q,
                 block_tables=block_tables,
@@ -5298,6 +5427,18 @@ class DeepseekSparseAttnBackend(
                 else:
                     out = out[..., :output_heads, :].contiguous()
                     lse = lse[:, :output_heads].contiguous()
+            if attn_sink is not None:
+                # q carries the DCP group's heads in rank order; each rank folds
+                # only its own heads' sinks, so every sink is counted once.
+                assert num_heads == attn_sink.numel() * self.attn_dcp_size
+                fold_attention_sink(
+                    out.view(batch_size, num_heads, -1),
+                    lse,
+                    attn_sink,
+                    head_offset=self.attn_dcp_rank * attn_sink.numel(),
+                )
+            if self.attn_dcp_size == 1:
+                return _restore_live_rows(out, row_plan)
             if row_plan.q_pad_rows:
                 lse = torch.cat(
                     [
@@ -5616,9 +5757,12 @@ class DeepseekSparseAttnBackend(
         q_rope: torch.Tensor,
         num_heads: int,
         pad_heads: bool = True,
+        zero_q_rope: bool = False,
     ) -> torch.Tensor:
         q_nope = q_nope.view(-1, num_heads, self.kv_lora_rank)
-        q_rope = q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        q_rope = (
+            None if zero_q_rope else q_rope.view(-1, num_heads, self.qk_rope_head_dim)
+        )
         rows = q_nope.shape[0]
         # Prims-TS runs any head count natively; trtllm-gen needs the padding.
         target = trtllm_padded_heads(num_heads) if pad_heads else num_heads
@@ -5671,9 +5815,14 @@ class DeepseekSparseAttnBackend(
         is_blackwell = self._is_blackwell
 
         # Decide MHA vs MLA
-        if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
-            # Can't branch on seq_lens_cpu in graph replay, force MHA off to
-            # guarantee correctness.
+        if (
+            is_in_tc_piecewise_cuda_graph()
+            or is_in_breakable_cuda_graph()
+            or is_batch_invariant_mode_enabled()
+        ):
+            # Can't branch on batch-wide seq_lens_cpu in graph replay or
+            # batch-invariant mode: disable dense MHA so short prompts never
+            # switch between dense MHA and sparse MLA across batches.
             self.use_mha = False
         elif (
             forward_batch and forward_batch.forward_mode.is_extend_without_speculative()
@@ -5709,7 +5858,9 @@ class DeepseekSparseAttnBackend(
 
         # Set MLA implementation only if not using MHA
         if not self.use_mha and self.enable_auto_select_prefill_impl:
-            if self.dsa_kv_cache_store_fp8:
+            if is_batch_invariant_mode_enabled():
+                self.dsa_prefill_impl = "flashmla_sparse"
+            elif self.dsa_kv_cache_store_fp8:
                 if (
                     is_blackwell()
                     and forward_batch is not None
@@ -5781,7 +5932,6 @@ class DeepseekSparseAttnBackend(
             paged_mqa_schedule_metadata=self.forward_metadata.paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=self.forward_metadata.paged_mqa_ctx_lens_2d,
             force_unfused_topk=force_unfused,
-            packed_extend_topk=self.dsa_packed_extend_topk,
             dcp_size=1 if self.dsa_shards_index_k else self.attn_dcp_size,
         )
 
@@ -5804,6 +5954,30 @@ class DeepseekSparseAttnBackend(
             is_fp8_kvcache=True,
             topk=self.dsa_index_topk,
         )
+
+        if is_batch_invariant_mode_enabled() and num_splits is not None:
+            # Pin 1 split per request so FlashMLA decode does not vary its
+            # split-KV reduction tree with batch size.
+            bs = cache_seqlens.shape[0]
+            num_sm_parts = flashmla_metadata.shape[0]
+            num_blocks = (
+                self.dsa_index_topk + self.physical_page_size - 1
+            ) // self.physical_page_size
+            cols = flashmla_metadata.shape[1]
+            rows = [
+                [bs, bs - 1, 0, num_blocks] + [0] * (cols - 4)
+                for _ in range(num_sm_parts)
+            ]
+            active = min(bs, num_sm_parts)
+            for p in range(active):
+                rows[p][0] = p * bs // active
+                rows[p][1] = (p + 1) * bs // active - 1
+            flashmla_metadata = torch.tensor(
+                rows, dtype=flashmla_metadata.dtype, device=flashmla_metadata.device
+            ).reshape(num_sm_parts, cols)
+            num_splits = torch.arange(
+                bs + 1, dtype=num_splits.dtype, device=num_splits.device
+            )
 
         return DSAFlashMLAMetadata(
             flashmla_metadata=flashmla_metadata,
