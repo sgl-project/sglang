@@ -285,6 +285,9 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Models opt in by assigning a non-zero default. A user-provided server
     # argument overrides this value; zero disables storage and cache-key work.
     auto_mm_preprocess_cache_size_mb = 0
+    # Set by processors whose requests go through the preprocess cache; others
+    # get no cache, whatever its size argument says.
+    uses_preprocess_cache = False
     mm_preprocess_cache: Optional[MultimodalPreprocessCache] = None
     processor_fingerprint: Optional[str] = None
     # Artifact-based processors may keep their prompt/M-RoPE fast path even
@@ -356,11 +359,21 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
             if requested_cache_mb is None
             else requested_cache_mb
         )
+        if not self.uses_preprocess_cache:
+            if requested_cache_mb:
+                logger.warning(
+                    "%s does not use the multimodal preprocess cache; "
+                    "--mm-preprocess-cache-size-mb=%d is ignored.",
+                    type(self).__name__,
+                    requested_cache_mb,
+                )
+            total_cache_mb = 0
         tokenizer_worker_num = max(int(get_serving().tokenizer_worker_num), 1)
         worker_cache_bytes = total_cache_mb * 1024 * 1024 // tokenizer_worker_num
         self.mm_preprocess_cache = MultimodalPreprocessCache(
             max_size_bytes=worker_cache_bytes,
             max_entries=8192,
+            admission=get_mm().mm_preprocess_cache_admission,
         )
         self.trust_mm_content_hashes = bool(get_mm().trust_mm_content_hashes)
         # Compute lazily once for both preprocess and encoder-cache identities.
@@ -373,11 +386,12 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         if self.mm_preprocess_cache.enabled:
             logger.info(
                 "Multimodal preprocess cache enabled for %s: %d MiB total "
-                "(%d MiB per tokenizer worker), at most 8192 entries; "
-                "caller content hashes are %s.",
+                "(%d MiB per tokenizer worker), at most 8192 entries, "
+                "admission %r; caller content hashes are %s.",
                 type(self).__name__,
                 total_cache_mb,
                 worker_cache_bytes // (1024 * 1024),
+                self.mm_preprocess_cache.admission,
                 "trusted" if self.trust_mm_content_hashes else "verified",
             )
         self.hash_executor = MultimodalHashExecutor()
@@ -1467,7 +1481,7 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         does not implement it (e.g. Kimi) override this method.
 
         """
-        return resolve_hf_image_token_counts(self._processor, images)
+        return resolve_hf_image_token_counts(self._processor, images, self.image_config)
 
     @staticmethod
     def _expand_input_ids(

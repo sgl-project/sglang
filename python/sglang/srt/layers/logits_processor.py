@@ -310,6 +310,7 @@ class LogitsProcessorOutput:
     # Per sequence, the [rows, k] float32 host spans of its input candidate
     # selector's weights; None when the batch has no such request.
     input_top_logprobs_weights: Optional[List[List[torch.Tensor]]] = None
+    input_logprob_columns: Optional[List[dict[str, List[torch.Tensor]]]] = None
     # The logprobs and ids of the requested token ids in input positions. shape: [#seq, n] (n is the number of requested token ids)
     # Can contain either lists or GPU tensors (for delayed GPU-to-CPU transfer optimization)
     input_token_ids_logprobs_val: Optional[List[Union[List[float], torch.Tensor]]] = (
@@ -652,6 +653,7 @@ class LogitsProcessor(nn.Module):
     input_logprob_processor_cls = InputLogprobProcessor
     # deferred_argmax via row_gather (Muse Spark, Hopper)
     use_row_gather = False
+    sharded_draft: bool = False
 
     def __init__(
         self,
@@ -725,7 +727,6 @@ class LogitsProcessor(nn.Module):
         # full-vocabulary gather even when the runtime master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
-        self.sharded_draft = False
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )

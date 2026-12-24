@@ -8,7 +8,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_group,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import compute_weights_checksum
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (
