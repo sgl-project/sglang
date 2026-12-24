@@ -1077,7 +1077,7 @@ class _ForwardEvent:
 
 class _PPEarlySendScheduler(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
     def __init__(self, is_last_rank):
-        self.pp_group = SimpleNamespace(is_last_rank=is_last_rank)
+        self.pp_group = SimpleNamespace(is_last_rank=is_last_rank, pp_sdma=None)
         self.model_config = SimpleNamespace(num_hidden_layers=8)
         self.forward_stream_ctx = nullcontext()
         self.device_module = SimpleNamespace(
@@ -1726,7 +1726,10 @@ class _PPPrefillStage(SchedulerDisaggregationPrefillMixin, SchedulerPPMixin):
         )
 
         self.pp_group = SimpleNamespace(
-            is_first_rank=local_result, is_last_rank=not local_result, cpu_group=None
+            is_first_rank=local_result,
+            is_last_rank=not local_result,
+            cpu_group=None,
+            pp_sdma=None,
         )
         self.attn_tp_group = None
         # This stage's outputs come back to it around the ring of stages.

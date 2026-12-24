@@ -2158,6 +2158,38 @@ class GroupCoordinator:
                 p2p_works.append(P2PWork(work, tensor))
         return p2p_works
 
+    def announce_tensor_dict(
+        self, layout: Dict[str, Any], dst: int
+    ) -> Optional[List[P2PWork]]:
+        """Send a tensor dict before its tensors exist, each as its TensorMetadata.
+
+        ``recv_tensor_dict`` returns at once and its stream waits for the tensors,
+        which ``send_announced_tensors`` must send next. Returns None, with nothing
+        sent, when they cannot all go through the SDMA channel.
+        """
+        entries = list(layout.items())
+        tensors = [i for i, (_, v) in enumerate(entries) if type(v) is TensorMetadata]
+        slot = self.pp_sdma.reserve(
+            dst,
+            [
+                entries[i][1].size.numel() * entries[i][1].dtype.itemsize
+                for i in tensors
+            ],
+        )
+        if slot is None:
+            return None
+        offsets, ticket = slot
+        for i, offset in zip(tensors, offsets, strict=True):
+            key, metadata = entries[i]
+            entries[i] = (key, _SdmaTensor(metadata, ticket, offset))
+        return self.send_object(entries, dst=dst, async_send=True)
+
+    def send_announced_tensors(
+        self, tensors: List[torch.Tensor], dst: int, ready_event: torch.cuda.Event
+    ) -> P2PWork:
+        """The tensors of the last ``announce_tensor_dict``, once ``ready_event``."""
+        return P2PWork(self.pp_sdma.send_reserved(dst, tensors, ready_event), None)
+
     def recv_tensor_dict_host_part(
         self,
         src: Optional[int] = None,

@@ -118,6 +118,7 @@ class PipelineSDMA:
         self.handle = bytes(ops.get_meta_buffer_ipc_handle(self.buffer))
         self.peers = {}
         self.sent = self.received = 0
+        self.reserved = None
 
     def _map(self, rank, handle):
         address = ctypes.c_void_p()
@@ -166,32 +167,63 @@ class PipelineSDMA:
             "hipMemcpyAsync",
         )
 
-    def send(self, dst, tensors):
-        """Return offsets by tensor ordinal, a ticket, and a stream-waitable event."""
+    def reserve(self, dst, sizes):
+        """Offsets and ticket of the next message, before its tensors exist.
+
+        Its receiver can then queue the wait and the work that follows it. Nothing
+        else may be sent before ``send_reserved``.
+        """
         if dst != self.rank + 1 or dst not in self.peers:
             return None
-        offsets = {}
-        length = 0
-        for ordinal, tensor in enumerate(tensors):
-            if (
-                tensor.device != self.device
-                or tensor.nbytes < self.minimum
-                or not tensor.is_contiguous()
-                or tensor.is_conj()
-                or tensor.is_neg()
-            ):
-                continue
-            offsets[ordinal] = length
-            length += (tensor.nbytes + 255) & ~255
+        offsets, length = self._place(sizes)
+        if not length or length > self.capacity:
+            return None
+        self.reserved = offsets
+        return offsets, (self.sent + 1) & _U32
+
+    def send_reserved(self, dst, tensors, ready):
+        """Send the reserved message once ``ready``; return a stream-waitable event."""
+        offsets, self.reserved = self.reserved, None
+        self.stream.wait_event(ready)
+        return self._push(dst, list(zip(tensors, offsets, strict=True)))
+
+    def send(self, dst, tensors):
+        """Return offsets by tensor ordinal, a ticket, and a stream-waitable event."""
+        if self.reserved is not None:
+            raise RuntimeError("A PP SDMA message is reserved and not sent")
+        if dst != self.rank + 1 or dst not in self.peers:
+            return None
+        ordinals = [
+            ordinal
+            for ordinal, tensor in enumerate(tensors)
+            if tensor.device == self.device
+            and tensor.nbytes >= self.minimum
+            and tensor.is_contiguous()
+            and not tensor.is_conj()
+            and not tensor.is_neg()
+        ]
+        offsets, length = self._place([tensors[i].nbytes for i in ordinals])
         if not offsets or length > self.capacity:
             return None
 
         self.stream.wait_stream(torch.cuda.current_stream(self.device))
+        done = self._push(dst, [(tensors[i], o) for i, o in zip(ordinals, offsets)])
+        return dict(zip(ordinals, offsets)), self.sent, done
+
+    @staticmethod
+    def _place(sizes):
+        """Aligned offsets for one message's tensors, and its length."""
+        offsets, length = [], 0
+        for size in sizes:
+            offsets.append(length)
+            length += (size + 255) & ~255
+        return offsets, length
+
+    def _push(self, dst, placed):
         queue = self.stream.cuda_stream
         remote = self.peers[dst]
         self._wait(queue, _CONSUMED, self.sent)
-        for ordinal, offset in offsets.items():
-            tensor = tensors[ordinal]
+        for tensor, offset in placed:
             tensor.record_stream(self.stream)
             self._copy(
                 queue, remote + _HEADER + offset, tensor.data_ptr(), tensor.nbytes
@@ -201,13 +233,12 @@ class PipelineSDMA:
         done = self.stream.record_event()
         if self.sent == 1:
             logger.info(
-                "PP SDMA rank %s queued %s tensors (%s bytes) for rank %s",
+                "PP SDMA rank %s queued %s tensors for rank %s",
                 self.rank,
-                len(offsets),
-                length,
+                len(placed),
                 dst,
             )
-        return offsets, self.sent, done
+        return done
 
     def receive(self, src, entries):
         """Unpack one message on the scheduler's current communication stream."""
