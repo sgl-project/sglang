@@ -179,7 +179,7 @@ def test_hub_release_resolves_offline_and_reads_its_config(tmp_path, monkeypatch
         return str(tmp_path / "snapshot" / filename)
 
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.hf_hub_download",
+        "sglang.multimodal_gen.runtime.loader.weights.hub.hf_hub_download",
         download,
     )
     server_args(model, revision="v1")
@@ -314,7 +314,7 @@ def test_hub_errors_other_than_a_missing_file_surface(tmp_path, monkeypatch):
             raise EntryNotFoundError("no root config")
         return str(tmp_path / filename)
 
-    target = "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.hf_hub_download"
+    target = "sglang.multimodal_gen.runtime.loader.weights.hub.hf_hub_download"
     monkeypatch.setattr(target, missing_root)
     args = server_args("org/fine-tune")
     assert args.pipeline_config.expert_subdir == "fm"

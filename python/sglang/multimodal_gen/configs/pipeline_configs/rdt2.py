@@ -89,7 +89,7 @@ def read_expert_config(model_path: str, revision: str | None) -> tuple[dict, str
         )
     from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
 
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
         hf_hub_download,
     )
 

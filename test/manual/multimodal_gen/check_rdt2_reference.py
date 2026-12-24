@@ -218,6 +218,10 @@ def components(args):
     from sglang.multimodal_gen.runtime.distributed.parallel_state import (
         maybe_init_distributed_environment_and_model_parallel,
     )
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
+        hf_hub_download,
+        maybe_download_model,
+    )
     from sglang.multimodal_gen.runtime.models.vlas import RDT2Policy
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.rdt2_preprocess import (
         RDT2Processor,
@@ -226,10 +230,6 @@ def components(args):
     from sglang.multimodal_gen.runtime.server_args import (
         ServerArgs,
         set_global_server_args,
-    )
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-        hf_hub_download,
-        maybe_download_model,
     )
     from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
         ensure_distributed_env_defaults,

@@ -47,6 +47,7 @@ PIPELINES_BY_MODULE = {
     "praxis": ["PraxisPipeline"],
     "qwen_image": ["QwenImagePipeline", "QwenImageEditPipeline", "QwenImageEditPlusPipeline", "QwenImageLayeredPipeline"],
     "qwen_image21": ["QwenImage21Pipeline"],
+    "rdt2": ["RDT2Pipeline"],
     "sana": ["SanaPipeline"],
     "sana_video": ["SanaVideoPipeline"],
     "sana_video2": ["SanaVideo2Pipeline"],

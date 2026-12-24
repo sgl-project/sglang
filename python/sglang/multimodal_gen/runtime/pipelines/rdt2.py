@@ -18,6 +18,10 @@ from sglang.multimodal_gen.configs.pipeline_configs.rdt2 import (
 from sglang.multimodal_gen.configs.sample import RDT2SamplingParams
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    hf_hub_download,
+    maybe_download_model,
+)
 from sglang.multimodal_gen.runtime.models.vlas import RDT2Policy
 from sglang.multimodal_gen.runtime.models.vlas.rdt2_policy import backbone_shards
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
@@ -35,10 +39,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
     vla_action_output,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    hf_hub_download,
-    maybe_download_model,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.precision import precision_to_dtype
 
