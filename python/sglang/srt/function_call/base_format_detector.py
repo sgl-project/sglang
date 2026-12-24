@@ -221,17 +221,10 @@ class BaseFormatDetector(ABC):
 
                 # Validate tool name if present
                 if "name" in obj and obj["name"] not in self._tool_indices:
-                    # Invalid tool name - discard this call without resetting
-                    # indices or state for previously emitted tools.
-                    self._buffer = (
-                        current_text[start_idx + end_idx :]
-                        if is_current_complete
-                        else ""
-                    )
-                    if self.current_tool_name_sent:
-                        self.current_tool_name_sent = False
-                        if self.streamed_args_for_tool:
-                            self.streamed_args_for_tool.pop()
+                    # Invalid tool name - keep buffering until the call completes,
+                    # then drop only this call without touching prior tool state.
+                    if is_current_complete:
+                        self._buffer = current_text[start_idx + end_idx :]
                     return StreamingParseResult()
 
                 # Handle parameters/arguments consistency

@@ -1186,21 +1186,38 @@ class TestBaseFormatDetector(unittest.TestCase):
         )
 
     def test_buffer_reset_on_invalid_tool(self):
-        """Test that buffer and state are reset when an invalid tool name is encountered."""
-        # Start fresh with an invalid tool name from the beginning
-        result = self.detector.parse_streaming_increment(
+        """Partial invalid tool calls stay buffered until complete so their tail
+        does not leak into normal text, then drop without advancing tool IDs."""
+        partial = self.detector.parse_streaming_increment(
             '<tool_call>{"name": "invalid_tool", ', self.tools
         )
-
-        # Should return empty result and reset state
-        self.assertEqual(result.calls, [], "Should return no calls for invalid tool")
+        self.assertEqual(partial.calls, [], "Should return no calls for invalid tool")
+        self.assertEqual(partial.normal_text, "", "Should not leak partial markup")
         self.assertEqual(
             self.detector.current_tool_id,
             -1,
             "current_tool_id should remain -1 for invalid tool",
         )
+        rest = self.detector.parse_streaming_increment(
+            '"arguments": {"x": 1}}</tool_call>', self.tools
+        )
+        self.assertEqual(rest.calls, [], "Should emit no calls for invalid tool")
+        self.assertEqual(rest.normal_text, "", "Should not leak trailing arguments")
         self.assertEqual(
-            self.detector._buffer, "", "Buffer should be cleared for invalid tool"
+            self.detector.current_tool_id,
+            -1,
+            "current_tool_id should remain -1 after invalid tool completes",
+        )
+        self.assertEqual(
+            self.detector._buffer,
+            "</tool_call>",
+            "Only the unprocessed closing tag should remain buffered",
+        )
+        drained = self.detector.parse_streaming_increment("", self.tools)
+        self.assertEqual(drained.calls, [], "Should emit no calls for closing tag")
+        self.assertEqual(drained.normal_text, "", "Closing tag should be stripped")
+        self.assertEqual(
+            self.detector._buffer, "", "Buffer should be cleared after closing tag"
         )
 
     def test_chinese_characters_not_double_escaped(self):
