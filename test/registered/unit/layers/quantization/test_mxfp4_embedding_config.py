@@ -23,6 +23,10 @@ class TestMxfp4EmbeddingConfig(CustomTestCase):
         with (
             patch.object(mxfp4, "_is_hip", False),
             patch.object(mxfp4, "_is_sail", False),
+            patch(
+                "sglang.srt.layers.vocab_parallel_embedding._is_cpu_amx_available",
+                False,
+            ),
         ):
             config = mxfp4.Mxfp4Config(
                 ignored_layers=["lm_head", "model.embed_tokens"],
