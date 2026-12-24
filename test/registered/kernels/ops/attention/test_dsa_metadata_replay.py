@@ -72,6 +72,52 @@ class TestDSAMetadataReplay(CustomTestCase):
                             atol=0,
                         )
 
+    def test_spec_graphs_without_wide_table_match_wide_metadata(self):
+        """Spec decoding graphs without the page_size=1 table, filled by replay or by
+        the MTP precompute + copy, carry the same consumable metadata as graphs with it."""
+        modes = (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DRAFT_EXTEND_V2,
+        )
+        for mode in modes:
+            with self.subTest(mode=mode):
+                seq, req = inputs(*ROUNDS[0])
+                dropped = make_backend(
+                    mode, seq, req, fusion=False, index_kpool=1, drop_wide=True
+                )
+                wide = make_backend(mode, seq, req, fusion=False, index_kpool=1)
+                self.assertIsNone(dropped.forward_metadata.page_table_1)
+                pointers = addresses(dropped.forward_metadata)
+                for lengths, requests in ROUNDS:
+                    seq.copy_(torch.tensor(lengths, device="cuda"))
+                    req.copy_(torch.tensor(requests, device="cuda"))
+                    spec = None
+                    if mode.is_draft_extend_v2():
+                        spec = SimpleNamespace(
+                            num_accept_tokens=torch.tensor(
+                                [1, 2, 5, NEXT_N], device="cuda", dtype=torch.int32
+                            )
+                        )
+                    if mode.is_draft_extend_v2():
+                        apply_metadata(dropped, mode, seq, req, spec)
+                    else:
+                        precomputed = dropped._precompute_replay_metadata(
+                            BS, req, seq, seq.cpu(), mode
+                        )
+                        self.assertIsNone(precomputed.page_indices)
+                        dropped.init_forward_metadata_replay_cuda_graph_from_precomputed(
+                            BS, precomputed, mode
+                        )
+                    apply_metadata(wide, mode, seq, req, spec)
+                    assert_metadata_equal(
+                        self,
+                        dropped.forward_metadata,
+                        wide.forward_metadata,
+                        ignore=("page_table_1",),
+                    )
+                    self.assertEqual(pointers, addresses(dropped.forward_metadata))
+
     def test_precomputed_verify_retains_live_tail(self):
         mode = ForwardMode.TARGET_VERIFY
         seq, req = inputs(*ROUNDS[0])
