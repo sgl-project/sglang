@@ -37,8 +37,9 @@ class PrecomputedMetadata:
     cu_seqlens_k: torch.Tensor  # int32, [bs+1]
     req_pool_indices: torch.Tensor  # int64, [bs]
 
-    # Page table
-    page_indices: torch.Tensor  # int32, [bs, max_len] or [expanded_bs, max_len]
+    # Page table; int32, [bs, max_len] or [expanded_bs, max_len]. None when the graphs
+    # drop the wide table (dsa_drop_wide_page_table); real_page_table then carries the pages.
+    page_indices: Optional[torch.Tensor]
     real_page_table: Optional[torch.Tensor]  # int32, transformed version
 
     # DSA seqlens
@@ -75,7 +76,6 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
         forward_mode: ForwardMode,
     ) -> PrecomputedMetadata:
         """Precompute all shared metadata for multi-step backends.
@@ -88,7 +88,6 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             bs: Batch size
             req_pool_indices: Request pool indices [bs]
             seq_lens: Sequence lengths [bs]
-            seq_lens_cpu: Sequence lengths on CPU [bs]
             forward_mode: Forward mode (decode/target_verify)
 
         Returns:
@@ -96,19 +95,13 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         """
         # Slice inputs to batch size
         seq_lens = seq_lens[:bs]
-        if seq_lens_cpu is not None:
-            seq_lens_cpu = seq_lens_cpu[:bs]
         req_pool_indices = req_pool_indices[:bs]
 
         # Dispatch to mode-specific precomputation
         if forward_mode.is_decode_or_idle():
-            return self._precompute_decode_mode(
-                bs, req_pool_indices, seq_lens, seq_lens_cpu
-            )
+            return self._precompute_decode_mode(bs, req_pool_indices, seq_lens)
         elif forward_mode.is_target_verify():
-            return self._precompute_target_verify_mode(
-                bs, req_pool_indices, seq_lens, seq_lens_cpu
-            )
+            return self._precompute_target_verify_mode(bs, req_pool_indices, seq_lens)
         else:
             raise ValueError(f"Unsupported forward mode: {forward_mode}")
 
@@ -117,10 +110,9 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for normal decode mode."""
-        max_len = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        max_len = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
         seq_lens = self._with_draft_chain(seq_lens)
 
         if (
@@ -128,24 +120,13 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         ) or self.experimental_kpool_metadata_fusion:
             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
-            page_indices = torch.empty(
-                (bs, max_len), dtype=torch.int32, device=self.device
-            )
             dsa_cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             dsa_cu_seqlens_k = torch.empty(
                 bs + 1, dtype=torch.int32, device=self.device
             )
-            if self.physical_page_size > 1:
-                real_cols = (
-                    max_len + self.physical_page_size - 1
-                ) // self.physical_page_size
-                real_page_table = torch.empty(
-                    (bs, real_cols), dtype=torch.int32, device=self.device
-                )
-                real_page_table_arg = real_page_table
-            else:
-                real_page_table = None
-                real_page_table_arg = page_indices
+            page_indices, real_page_table, real_page_table_arg = (
+                self._precompute_page_tables(rows=bs, max_len=max_len)
+            )
 
             self._fused_decode_metadata(
                 seq_lens=seq_lens,
@@ -213,15 +194,37 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
             flashmla_metadata=flashmla_metadata,
         )
 
+    def _precompute_page_tables(self, *, rows: int, max_len: int):
+        """(page_indices, real_page_table, real_page_table_arg) output buffers of the
+        fused metadata kernels. Without the wide table (dsa_drop_wide_page_table) only
+        the compact table exists, sized like the graphs' static one (real_page_span)."""
+        if self.dsa_drop_wide_page_table:
+            real_cols = (max_len + self.real_page_span - 1) // self.real_page_span
+            real_page_table = torch.empty(
+                (rows, real_cols), dtype=torch.int32, device=self.device
+            )
+            return None, real_page_table, real_page_table
+        page_indices = torch.empty(
+            (rows, max_len), dtype=torch.int32, device=self.device
+        )
+        if self.physical_page_size > 1:
+            real_cols = (
+                max_len + self.physical_page_size - 1
+            ) // self.physical_page_size
+            real_page_table = torch.empty(
+                (rows, real_cols), dtype=torch.int32, device=self.device
+            )
+            return page_indices, real_page_table, real_page_table
+        return page_indices, None, page_indices
+
     def _precompute_target_verify_mode(
         self,
         bs: int,
         req_pool_indices: torch.Tensor,
         seq_lens: torch.Tensor,
-        seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for target verify mode."""
-        max_seqlen_k = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        max_seqlen_k = self._graph_page_table_width(self.decode_cuda_graph_metadata[bs])
         seqlens_expanded_size = bs * self.speculative_num_draft_tokens
 
         if (
@@ -229,10 +232,10 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         ) or self.experimental_kpool_metadata_fusion:
             cache_seqlens = torch.empty(bs, dtype=torch.int32, device=self.device)
             cu_seqlens_k = torch.empty(bs + 1, dtype=torch.int32, device=self.device)
-            page_indices = torch.empty(
-                (seqlens_expanded_size, max_seqlen_k),
-                dtype=torch.int32,
-                device=self.device,
+            page_indices, real_page_table, real_page_table_arg = (
+                self._precompute_page_tables(
+                    rows=seqlens_expanded_size, max_len=max_seqlen_k
+                )
             )
             seqlens_expanded = torch.empty(
                 seqlens_expanded_size, dtype=torch.int32, device=self.device
@@ -245,19 +248,6 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
                 dtype=torch.int32,
                 device=self.device,
             )
-            if self.physical_page_size > 1:
-                real_cols = (
-                    max_seqlen_k + self.physical_page_size - 1
-                ) // self.physical_page_size
-                real_page_table = torch.empty(
-                    (seqlens_expanded_size, real_cols),
-                    dtype=torch.int32,
-                    device=self.device,
-                )
-                real_page_table_arg = real_page_table
-            else:
-                real_page_table = None
-                real_page_table_arg = page_indices
 
             self._fused_verify_metadata(
                 seq_lens=seq_lens,
@@ -289,8 +279,7 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
                 page_indices, repeats=self.speculative_num_draft_tokens, dim=0
             ).contiguous()
 
-            # Generate expanded seqlens on device. seq_lens_cpu is optional for DSA
-            # CUDA graph replay, so this fallback must not require a host mirror.
+            # Keep replay on device even when using the unfused fallback.
             extend_seq_lens = torch.full(
                 (bs,),
                 self.speculative_num_draft_tokens,

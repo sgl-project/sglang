@@ -6,8 +6,6 @@ import os
 import random
 from typing import TYPE_CHECKING, Callable, Iterable, List, Optional, Set
 
-import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.managers.mm_cache_proof import is_mm_page_proof_namespace
 from sglang.srt.managers.schedule_policies.bounded_lpm import BoundedLpmAdmission
@@ -34,15 +32,11 @@ from sglang.srt.managers.schedule_policies.rankers.uniboost import UniBoostRanke
 from sglang.srt.managers.schedule_policies.uniboost_gamma_ada import (
     GammaAdaController,
 )
-from sglang.srt.managers.scheduler_components.prefill_admission import PrefillAdder
-from sglang.srt.mem_cache.base_prefix_cache import (
-    BasePrefixCache,
-    InsertParams,
-    MatchPrefixParams,
-    zero_match_result,
-)
+from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
-from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
+from sglang.srt.mem_cache.prefill_match import PrefixMatchMode
+from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.model_executor.encoder_swa_replay import prefill_replay_len
 from sglang.srt.runtime_context import get_disagg, get_memory
 from sglang.srt.utils.common import ceil_align, ceil_div
 
@@ -160,13 +154,13 @@ class SchedulePlanner:
             elif p == SchedulePolicy.LOF:
                 return LofRanker(priority_sign)
             elif p == SchedulePolicy.RANDOM:
-                return RandomRanker()
+                return RandomRanker(priority_sign)
             elif p == SchedulePolicy.ROUTING_KEY:
-                return RoutingKeyRanker()
+                return RoutingKeyRanker(priority_sign)
             elif p == SchedulePolicy.LPM:
                 return LpmRanker(priority_sign)
             elif p == SchedulePolicy.DFS_WEIGHT:
-                return DfsWeightRanker(tree_cache)
+                return DfsWeightRanker(tree_cache, priority_sign)
             elif p == SchedulePolicy.HRRN:
                 return HrrnRanker()
             elif p == SchedulePolicy.SHORTEST_PREFILL_FIRST:
@@ -217,8 +211,6 @@ class SchedulePlanner:
         self._forced_skip = ForcedChunkSkip(
             envs.SGLANG_TEST_FORCE_SKIP_CHUNK_PROB.get()
         )
-
-        self._in_batch_prefix_tree = RadixCache.create_simulated()
 
     def calc_priority(
         self,
@@ -332,7 +324,9 @@ class SchedulePlanner:
         the most recent."""
         if self._matches_unranked_waiting():
             for r in tail:
-                r.init_next_round_input(self.tree_cache)
+                r.init_next_round_input(
+                    self.tree_cache, match_mode=PrefixMatchMode.PROBE
+                )
         self._touch_waiting_prefixes(tail, bootstrap_queue)
 
     @property
@@ -369,7 +363,6 @@ class SchedulePlanner:
         bootstrap_max = envs.SGLANG_WAITING_PREFIX_REFRESH_BOOTSTRAP_MAX.get()
         if (
             not (waiting_queue or (bootstrap_queue and bootstrap_max > 0))
-            or not envs.SGLANG_ENABLE_WAITING_PREFIX_REFRESH.get()
             or get_disagg().disaggregation_mode == "decode"
             or get_memory().radix_eviction_policy.lower()
             not in ("lru", "joint_lru", "state_cost")
@@ -418,7 +411,6 @@ class SchedulePlanner:
         leader_key: Optional[Callable[[Req], float | tuple[int, float]]] = None,
     ) -> Set[int]:
         temporary_deprioritized: Set[int] = set()
-        self._in_batch_prefix_tree.reset()
 
         # In-batch prefix caching: of the requests with almost nothing cached that
         # share a prefix, only one runs, so the shared prefix is computed once.
@@ -426,11 +418,10 @@ class SchedulePlanner:
         for r in waiting_queue:
             prefix_ids = r.origin_input_ids + r.output_ids
             self._match_for_ranking(r, prefix_ids)
-            if r.prefix_len <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
-                    # the temporary tree compares single tokens, so require an
-                    # entire cache page before counting a media match
+                    # Require an entire cache page before counting a media match.
                     threshold = ceil_align(threshold, self.tree_cache.page_size)
                 candidates.append((r, prefix_ids[:threshold], threshold))
 
@@ -438,25 +429,17 @@ class SchedulePlanner:
             # The first of a shared-prefix group runs.
             candidates.sort(key=lambda c: leader_key(c[0]))
 
+        force_miss = envs.SGLANG_RADIX_FORCE_MISS.get()
+        seen_in_batch_prefixes: Set[tuple] = set()
         for r, key_ids, threshold in candidates:
-            key = RadixKey.from_req(r, key_ids)
-            match_result = self._in_batch_prefix_tree.match_prefix(
-                MatchPrefixParams(key=key)
-            )
-            if envs.SGLANG_RADIX_FORCE_MISS.get():
-                match_result = zero_match_result(
-                    self._in_batch_prefix_tree, match_result, extra_key=r.extra_key
-                )
-            if match_result.device_prefix_len >= threshold:
+            if threshold <= 0:
                 temporary_deprioritized.add(r.rid)
-            else:
-                # Insert with a dummy value; only the keys are matched.
-                self._in_batch_prefix_tree.insert(
-                    InsertParams(
-                        key=key,
-                        value=torch.empty(len(key_ids), dtype=torch.bool),
-                    )
-                )
+            elif not force_miss and len(key_ids) >= threshold:
+                in_batch_key = RadixKey.prefix_hash_key_from_req(r, key_ids)
+                if in_batch_key in seen_in_batch_prefixes:
+                    temporary_deprioritized.add(r.rid)
+                else:
+                    seen_in_batch_prefixes.add(in_batch_key)
         return temporary_deprioritized
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
@@ -556,7 +539,7 @@ class SchedulePlanner:
             # re-matches the prefix, but a longer page-aligned match adds at most
             # as many replay rows as it drops extend tokens, so this still fits.
             cached = len(req.origin_input_ids) + len(req.output_ids) - work
-            charge += PrefillAdder._replay_len(req, cached)
+            charge += prefill_replay_len(req, cached)
             if (
                 self.ranker.prefill_rank(req, work, processed_tokens) >= chunked_rank
                 or reserved + charge > budget - page_size
