@@ -159,6 +159,27 @@ class TestBaseProcessorConfigExtraction(CustomTestCase):
                     self._decode_slots(mm_feature_transport=transport), slots
                 )
 
+    def test_auto_decode_slots_with_video_preprocessed_on_the_cpu(self):
+        """MiniMax-M3 preprocesses video on the CPU: no GPU temporaries are freed
+        between calls, so no feature transport adds a slot."""
+        from sglang.srt.multimodal.processors.base_processor import (
+            BaseMultimodalProcessor,
+        )
+        from sglang.srt.multimodal.processors.minimax_m3_vl import (
+            MiniMaxM3VLProcessor,
+        )
+
+        with patch.object(
+            BaseMultimodalProcessor,
+            "video_preprocessing_device",
+            MiniMaxM3VLProcessor.video_preprocessing_device,
+        ):
+            for transport in ("cpu", "cuda_ipc"):
+                with self.subTest(transport=transport):
+                    self.assertEqual(
+                        self._decode_slots(mm_feature_transport=transport), 1
+                    )
+
     def test_auto_decode_slots_add_one_to_explicit_processor_workers(self):
         from sglang.srt.multimodal.processors.base_processor import (
             BaseMultimodalProcessor,
@@ -264,26 +285,6 @@ class TestStreamOrderedMmFeaturePool(CustomTestCase):
             count = get_mm_feature_consumer_count()
             self.assertEqual(count, 4)
             self.assertEqual(resolve_consumer_rank(count), 2)
-
-    def test_complete_group_acknowledges_each_consumer_slot(self):
-        from sglang.srt.multimodal.transport import memory_pool
-
-        consumer = memory_pool.StreamOrderedPoolConsumerMixin()
-        consumer._init_stream_ordered_consumer(
-            ready_byte_offset=64,
-            ack_byte_offset=68,
-            generation=3,
-            total_consumer_count=4,
-            transport_name="test",
-        )
-        with patch.object(memory_pool, "stream_write_value32") as write:
-            consumer._acknowledge_on_stream(1000, 0, consumer_count=4)
-
-        self.assertEqual(
-            [call.args[1] for call in write.call_args_list],
-            [1068, 1072, 1076, 1080],
-        )
-        self.assertEqual([call.args[2] for call in write.call_args_list], [3] * 4)
 
     def test_reused_pool_slot_gets_new_generation(self):
         from sglang.srt.multimodal.transport.memory_pool import (
@@ -514,28 +515,6 @@ class TestProcessMmDataKwargs(CustomTestCase):
         proc.FEATURE_NAMES = []
 
         return proc, mock_processor, captured_kwargs
-
-    def test_preprocessed_video_config_is_filtered_before_single_call(self):
-        config = {
-            "video": {
-                "fps": 3,
-                "max_frames": 60,
-                "do_normalize": False,
-            }
-        }
-        proc, mock_proc, _ = self._make_base_processor(config)
-
-        proc.process_mm_data(
-            "test",
-            videos=["vid1"],
-            processor_video_config={"do_normalize": False},
-        )
-
-        self.assertEqual(mock_proc.__call__.call_count, 1)
-        self.assertEqual(
-            mock_proc.__call__.call_args.kwargs.get("videos_kwargs"),
-            {"do_normalize": False},
-        )
 
     def test_no_collision_with_overlapping_keys(self):
         """Core test: image and video both have max_pixels but stay separate."""

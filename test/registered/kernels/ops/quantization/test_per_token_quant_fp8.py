@@ -37,12 +37,23 @@ def _persistent_num_tokens() -> int:
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("dispatch", ["cta", "warp"])
-@pytest.mark.parametrize("hidden_dim", [1076, 1368])
+@pytest.mark.parametrize(
+    ("dispatch", "hidden_dim"),
+    [
+        ("cta", 1076),
+        ("warp", 1076),
+        ("cta", 1368),
+        ("warp", 1368),
+        ("cta", 7168),
+        ("cta", 24576),
+        ("cta", 70000),
+    ],
+)
 def test_per_token_quant_fp8_is_bit_exact(dtype, dispatch, hidden_dim):
-    """The JIT migration must preserve every output and scale bit from AOT."""
+    """Register-cached tiers and the two-pass fallback must match AOT bit-for-bit."""
+    torch.manual_seed(0)
     num_tokens = 39 if dispatch == "cta" else _warp_dispatch_num_tokens()
-    input = torch.rand((num_tokens, hidden_dim), dtype=dtype, device="cuda")
+    input = torch.randn((num_tokens, hidden_dim), dtype=dtype, device="cuda")
 
     actual_output, actual_scale = _run_impl(input, use_jit=True)
     expected_output, expected_scale = _run_impl(input, use_jit=False)
@@ -52,17 +63,18 @@ def test_per_token_quant_fp8_is_bit_exact(dtype, dispatch, hidden_dim):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("dispatch", ["cta", "warp"])
-def test_per_token_quant_fp8_zero_rows_are_bit_exact(dtype, dispatch):
-    """Zero-scale behavior differs by legacy dispatch and must remain unchanged."""
+@pytest.mark.parametrize(
+    ("dispatch", "hidden_dim"), [("cta", 512), ("warp", 512), ("cta", 70000)]
+)
+def test_per_token_quant_fp8_zero_rows_are_bit_exact(dtype, dispatch, hidden_dim):
+    """All-zero rows must emit zero FP8 codes and zero scale on every kernel path."""
     num_tokens = 1 if dispatch == "cta" else _warp_dispatch_num_tokens()
-    input = torch.zeros((num_tokens, 512), dtype=dtype, device="cuda")
+    input = torch.zeros((num_tokens, hidden_dim), dtype=dtype, device="cuda")
 
-    actual_output, actual_scale = _run_impl(input, use_jit=True)
-    expected_output, expected_scale = _run_impl(input, use_jit=False)
+    output, scale = _run_impl(input, use_jit=True)
 
-    _assert_bitwise_equal(actual_scale, expected_scale)
-    _assert_bitwise_equal(actual_output, expected_output)
+    _assert_bitwise_equal(scale, torch.zeros_like(scale))
+    _assert_bitwise_equal(output, torch.zeros_like(output))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -151,6 +163,22 @@ def test_per_token_quant_fp8_preserves_padded_tail():
 
     assert torch.all(output[1:].float() == 1.0)
     assert torch.all(scale[1:] == 2.0)
+
+
+def test_per_token_quant_fp8_16b_aligned_view_is_bit_exact():
+    """16B-aligned views must fall back cleanly from 32B Blackwell loads."""
+    torch.manual_seed(0)
+    num_tokens, hidden_dim = 17, 512
+    input = torch.randn(
+        num_tokens * hidden_dim + 8, dtype=torch.bfloat16, device="cuda"
+    )[8:].view(num_tokens, hidden_dim)
+    assert input.data_ptr() % 32 == 16
+
+    actual_output, actual_scale = _run_impl(input, use_jit=True)
+    expected_output, expected_scale = _run_impl(input, use_jit=False)
+
+    _assert_bitwise_equal(actual_scale, expected_scale)
+    _assert_bitwise_equal(actual_output, expected_output)
 
 
 if __name__ == "__main__":

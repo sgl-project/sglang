@@ -1478,7 +1478,8 @@ def test_non_stream_abort_type(
         OpenAIServingCompletion,
     )
     from sglang.srt.managers.req_types import FINISH_ABORT
-    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+    from sglang.srt.managers.tokenizer_manager import ReqState, TokenizerManager
+    from sglang.srt.observability.req_time_stats import APIServerReqTimeStats
 
     serving = response_serving(mode="decode")
     tm = serving.tokenizer_manager
@@ -1489,7 +1490,13 @@ def test_non_stream_abort_type(
 
     async def generate(obj, *args, **kwargs):
         assert not obj.stream
-        state = SimpleNamespace(obj=obj)
+        state = ReqState(
+            out_list=[],
+            finished=False,
+            event=asyncio.Event(),
+            obj=obj,
+            time_stats=APIServerReqTimeStats(),
+        )
         tm.rid_to_state[obj.rid] = state
         yield await TokenizerManager._handle_abort_finish_reason(
             tm, {"meta_info": {"finish_reason": reason}}, state, is_stream=obj.stream
