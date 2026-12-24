@@ -19,6 +19,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang.srt.environ import envs
 
 logger = init_logger(__name__)
 
@@ -54,23 +55,63 @@ except ImportError:
     # DMD calibrator requires cache-dit >= 1.5.0; guarded at enable time
     DMDCalibratorConfig = None
 
+from sglang.multimodal_gen.runtime.cache.adaptive_rdt import AdaptiveRDT
 from sglang.multimodal_gen.runtime.distributed.parallel_state import get_dit_group
 
 _original_similarity = None
+
+
+def _mount_cache_adapter(
+    *,
+    transformer: torch.nn.Module,
+    adapter: BlockAdapter,
+    cache_config: Optional[DBCacheConfig] = None,
+    calibrator_config=None,
+) -> None:
+    # cache-dit <= 1.5.1 marks the pipe's class as cached, blocking later mounts
+    # drop once the pinned cache-dit marks the pipe instance instead
+    pipe_cls = type(adapter.pipe)
+    adapter.pipe.__class__ = type(pipe_cls.__name__, (pipe_cls,), {})
+    mounted = cache_dit.enable_cache(
+        adapter,
+        cache_config=cache_config,
+        calibrator_config=calibrator_config,
+        parallelism_config=None,
+    )
+    transformer._sglang_cache_dit_adapter = adapter if mounted is None else mounted
 
 
 def disable_cache_on_transformer(transformer: torch.nn.Module) -> torch.nn.Module:
     """Remove Cache-DiT hooks so subsequent requests use the native forward."""
 
     logger.info("Disabling cache-dit on %s", type(transformer).__name__)
+    patch = getattr(transformer, "_adaptive_rdt_original_set_Bn_buffer", None)
+    if patch is not None:
+        manager, original_set_buffer = patch
+        manager.set_Bn_buffer = original_set_buffer
+        if hasattr(manager, "_adaptive_rdt"):
+            del manager._adaptive_rdt
+        del transformer._adaptive_rdt_original_set_Bn_buffer
+    for hook in getattr(transformer, "_adaptive_rdt_hooks", ()):
+        hook.remove()
+    if hasattr(transformer, "_adaptive_rdt_hooks"):
+        del transformer._adaptive_rdt_hooks
+    if hasattr(transformer, "_adaptive_rdt"):
+        transformer._adaptive_rdt.reset()
+        del transformer._adaptive_rdt
+    # Only the primary records a dual mount; its adapter releases both transformers
     target = getattr(transformer, "_sglang_cache_dit_adapter", transformer)
     cache_dit.disable_cache(target)
     if target is not transformer:
         del transformer._sglang_cache_dit_adapter
-    for name in ("_is_parallelized", "_parallelism_config"):
-        if hasattr(transformer, name):
-            delattr(transformer, name)
     return transformer
+
+
+def _release_existing_mounts(*transformers: torch.nn.Module) -> None:
+    # Remounting in place keeps the old hooks and silently drops the new config
+    for module in transformers:
+        if hasattr(module, "_sglang_cache_dit_adapter"):
+            disable_cache_on_transformer(module)
 
 
 def _patch_cache_dit_similarity():
@@ -91,6 +132,15 @@ def _patch_cache_dit_similarity():
         parallelized: bool = False,
         prefix: str = "Fn",
     ) -> bool:
+        controller = getattr(self, "_adaptive_rdt", None)
+        if (
+            controller is not None
+            and controller.current_g is not None
+            and controller.current_scale is not None
+            and torch.is_tensor(controller.B)
+        ):
+            return (controller.B < controller.rdt).item()
+
         if not parallelized:
             return _original_similarity(
                 self,
@@ -575,6 +625,36 @@ def enable_cache_on_transformer(
     custom_adapter = _build_custom_block_adapter(
         transformer, has_separate_cfg=has_separate_cfg
     )
+    # TODO: Remove the temporary Adaptive RDT flag once threshold tuning is stable.
+    adaptive_rdt = config.enable_taylorseer and envs.SGLANG_CACHE_DIT_ADAPTIVE_RDT.get()
+    if adaptive_rdt:
+        blocks = getattr(transformer, "blocks", None)
+        if (
+            custom_adapter is None
+            or custom_adapter.forward_pattern != ForwardPattern.Pattern_3
+            or custom_adapter.blocks is not blocks
+            or blocks is None
+            or has_separate_cfg
+        ):
+            raise ValueError(
+                "Adaptive RDT requires a single-stream Pattern_3 adapter using "
+                "transformer.blocks without separate CFG passes. "
+                "Disable SGLANG_CACHE_DIT_ADAPTIVE_RDT for this adapter."
+            )
+        if not (
+            config.Fn_compute_blocks > 0
+            and config.Bn_compute_blocks >= 0
+            and config.Fn_compute_blocks + config.Bn_compute_blocks < len(blocks)
+        ):
+            raise ValueError(
+                "Adaptive RDT requires Fn > 0, Bn >= 0, and a nonempty middle group."
+            )
+
+    if hasattr(transformer, "_adaptive_rdt"):
+        disable_cache_on_transformer(transformer)
+        custom_adapter = _build_custom_block_adapter(
+            transformer, has_separate_cfg=has_separate_cfg
+        )
     if custom_adapter is None and not BlockAdapterRegister.is_supported(transformer):
         transformer_cls_name = transformer.__class__.__name__
         raise ValueError(
@@ -645,31 +725,72 @@ def enable_cache_on_transformer(
         )
 
     parallelism_config = _build_parallelism_config(sp_group, tp_group)
-    if parallelism_config is not None or (
-        dist.is_initialized() and dist.get_world_size() > 1
+    if (
+        adaptive_rdt
+        or parallelism_config is not None
+        or (dist.is_initialized() and dist.get_world_size() > 1)
     ):
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config)
+    _release_existing_mounts(transformer)
 
-    # Custom path: pass a pre-built BlockAdapter, bypassing the registry.
-    # Standard path: let enable_cache discover the registered adapter.
-    target = transformer
     if custom_adapter is not None:
-        target = custom_adapter
+        adapter = custom_adapter
         logger.info(
             "Enabling cache-dit on %s via custom BlockAdapter (%s).",
             model_name,
             custom_adapter.forward_pattern,
         )
-    cache_dit.enable_cache(
-        target,
+    else:
+        adapter = BlockAdapterRegister.get_adapter(transformer)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=adapter,
         cache_config=cache_config,
         calibrator_config=calibrator_config,
-        parallelism_config=None,
     )
-    if custom_adapter is not None:
-        transformer._sglang_cache_dit_adapter = custom_adapter
+
+    if adaptive_rdt:
+        blocks = transformer.blocks
+        fn = config.Fn_compute_blocks
+        bn = config.Bn_compute_blocks
+
+        manager = transformer._context_manager
+        controller = AdaptiveRDT(initial_rdt=config.residual_diff_threshold)
+        transformer._adaptive_rdt = controller
+        manager._adaptive_rdt = controller
+        transformer._adaptive_rdt_hooks = []
+        transformer._adaptive_rdt_hooks.append(
+            blocks[fn - 1].register_forward_hook(controller.capture_input)
+        )
+        transformer._adaptive_rdt_hooks.append(
+            blocks[len(blocks) - bn - 1].register_forward_hook(
+                controller.capture_output
+            )
+        )
+        original_set_buffer = manager.set_Bn_buffer
+        transformer._adaptive_rdt_original_set_Bn_buffer = (
+            manager,
+            original_set_buffer,
+        )
+
+        def patched_set_Bn_buffer(buffer, prefix="Bn"):
+            calibrator, _ = manager.get_calibrator()
+            state = calibrator.states.get(prefix) if calibrator is not None else None
+            derivatives = state.state.get("dY_current", ()) if state is not None else ()
+            r_hat = (
+                manager.get_Bn_buffer(prefix=prefix)
+                if derivatives
+                and derivatives[0] is not None
+                and torch.is_tensor(controller.last_B)
+                else None
+            )
+            if not manager.is_in_warmup():
+                controller.observe_prediction(r_hat, buffer)
+            return original_set_buffer(buffer, prefix=prefix)
+
+        manager.set_Bn_buffer = patched_set_Bn_buffer
+    _mark_transformer_parallelized(transformer, parallelism_config)
 
     if parallelism_config is not None:
         context_manager = getattr(transformer, "_context_manager", None)
@@ -684,12 +805,16 @@ def enable_cache_on_transformer(
                 tp_sp_group = get_dit_group()
 
             context_manager._sglang_tp_sp_group = tp_sp_group
+            if hasattr(transformer, "_adaptive_rdt"):
+                controller.tp_sp_group = tp_sp_group or sp_group or tp_group
 
     if joint_cfg_decision and get_classifier_free_guidance_world_size() > 1:
         context_manager = getattr(transformer, "_context_manager", None)
         if context_manager is not None:
             # The DiT group spans the CFG ranks (and any TP ranks within them).
             context_manager._sglang_tp_sp_group = get_dit_group()
+            if hasattr(transformer, "_adaptive_rdt"):
+                controller.tp_sp_group = context_manager._sglang_tp_sp_group
 
     return transformer
 
@@ -858,9 +983,6 @@ def enable_cache_on_dual_transformer(
     if parallelism_config is not None:
         _patch_cache_dit_similarity()
 
-    _mark_transformer_parallelized(transformer, parallelism_config)
-    _mark_transformer_parallelized(transformer_2, parallelism_config)
-
     transformer_blocks_attr, transformer_2_blocks_attr = adapter_spec.blocks_attr
     transformer_blocks = getattr(transformer, transformer_blocks_attr, None)
     transformer_2_blocks = getattr(transformer_2, transformer_2_blocks_attr, None)
@@ -873,8 +995,10 @@ def enable_cache_on_dual_transformer(
             f"{transformer_2_blocks_attr}: {transformer_2_blocks is not None}"
         )
 
-    adapter = cache_dit.enable_cache(
-        BlockAdapter(
+    _release_existing_mounts(transformer, transformer_2)
+    _mount_cache_adapter(
+        transformer=transformer,
+        adapter=BlockAdapter(
             transformer=[transformer, transformer_2],
             blocks=[transformer_blocks, transformer_2_blocks],
             blocks_name=adapter_spec.blocks_name,
@@ -884,11 +1008,9 @@ def enable_cache_on_dual_transformer(
             check_num_outputs=adapter_spec.check_num_outputs,
             has_separate_cfg=adapter_spec.has_separate_cfg and has_separate_cfg,
         ),
-        parallelism_config=None,
     )
-    # Both experts share the fake pipeline's cache context. Release the normalized
-    # adapter from the primary so the pipeline and both experts are cleaned up.
-    transformer._sglang_cache_dit_adapter = adapter
+    _mark_transformer_parallelized(transformer, parallelism_config)
+    _mark_transformer_parallelized(transformer_2, parallelism_config)
 
     if parallelism_config is not None:
         for t in [transformer, transformer_2]:
@@ -932,6 +1054,9 @@ def refresh_context_on_transformer(
         ),
         verbose=verbose,
     )
+    controller = getattr(transformer, "_adaptive_rdt", None)
+    if controller is not None:
+        controller.reset()
     logger.debug(f"cache-dit refreshed on transformer (steps={num_inference_steps})")
 
 

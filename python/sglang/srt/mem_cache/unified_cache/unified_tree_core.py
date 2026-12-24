@@ -578,6 +578,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._tracked_unbacked_tokens = 0
         self._is_tracking_unbacked_tokens = False
         self._write_back_queued_count = 0
+        # The leaf whose component-only copy this walk is making; host reclaim keeps its Full host copy.
+        self._ongoing_backup_leaf: Optional[NodeId] = None
 
         self.root_node = self._new_node()
         self.root_node.priority = -sys.maxsize
@@ -1031,7 +1033,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         return self._match_prefix_helper(key, params)
 
     def _create_match_validators(
-        self, params: MatchPrefixParams, match_device_only: bool
+        self, match_device_only: bool
     ) -> tuple[Callable[[UnifiedTreeNode], bool], ...]:
         return tuple(
             comp.create_match_validator(match_device_only=match_device_only)
@@ -1056,10 +1058,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         action: Optional[CacheAction | ComponentAction] = None
         separate_device_match = self.enable_hicache
         validators = self._create_match_validators(
-            params, match_device_only=not separate_device_match
+            match_device_only=not separate_device_match
         )
         device_validators = (
-            self._create_match_validators(params, match_device_only=True)
+            self._create_match_validators(match_device_only=True)
             if separate_device_match
             else validators
         )
@@ -1116,7 +1118,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             full_kv_hit_length,
             action,
             last_visited_node_id=node.id if node is not self.root_node else None,
-            device_validators=device_validators,
         )
 
     def _device_prefix_covered_by_match(
@@ -1196,7 +1197,6 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         full_kv_hit_length: int,
         action: Optional[CacheAction | ComponentAction],
         last_visited_node_id: Optional[NodeId],
-        device_validators: tuple[Callable[[UnifiedTreeNode], bool], ...],
     ) -> MatchResult:
         node_update = best_match_node
         for comp in self.components:
@@ -2080,6 +2080,7 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         assert self._write_back_queued_count == 0, (
             "a device-eviction walk ended with queued write-back victims not demoted"
         )
+        self._ongoing_backup_leaf = None
         self.components_by_type[component_type].evict_device_end()
         self._pending_internal_evictions.pop(component_type, None)
 
@@ -2123,6 +2124,9 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             if is_write_back and (
                 not node.backuped or self._needs_incremental_component_backup(node)
             ):
+                if node.backuped:
+                    # Keep this leaf's Full host KV while its component-only backup runs.
+                    self._ongoing_backup_leaf = node.id
                 result.backup_kv = self._build_backup_kv_action(node, write_back=True)
                 return result
             if not node.backuped:
@@ -2335,6 +2339,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         live because tracking may be stale."""
         cd = node.component_data[BASE_COMPONENT_TYPE]
         if node is self.root_node or cd.value is None or cd.host_value is None:
+            return False
+        if node.id == self._ongoing_backup_leaf:
             return False
         if (
             not self._is_full_host_value_settled(node)

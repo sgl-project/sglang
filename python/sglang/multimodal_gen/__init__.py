@@ -1,9 +1,14 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from sglang._lazy_import import LazyImport
+
+# Workaround for imageio/imageio-ffmpeg#58; drop once it stops passing preexec_fn.
+# Python in a forked child can hang a threaded process; ffmpeg now shares our SIGINT.
+os.environ.setdefault("IMAGEIO_FFMPEG_NO_PREVENT_SIGINT", "1")
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.configs.pipeline_configs import PipelineConfig
