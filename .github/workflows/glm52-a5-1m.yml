@@ -1,0 +1,31 @@
+name: GLM-5.2 Ascend 950 shared prefix
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  warm-ttft:
+    runs-on: [self-hosted, glm52-a5-8]
+    timeout-minutes: 60
+    env:
+      MODEL_PATH: ${{ vars.GLM52_A5_MODEL_PATH }}
+      NO_PROXY: 127.0.0.1,localhost
+      no_proxy: 127.0.0.1,localhost
+    steps:
+      - uses: actions/checkout@v4
+      - name: Measure 1M TTFT with a 990k cached prefix
+        run: |
+          if curl -s --max-time 3 http://127.0.0.1:30115/health >/dev/null; then
+            echo "Port 30115 already serves HTTP. Use a fresh runner."
+            exit 1
+          fi
+          setsid bash benchmark/glm52/launch_a5.sh &
+          server=$!
+          trap 'kill -TERM -- "-$server" 2>/dev/null || true' EXIT
+          until curl -fsS --max-time 5 http://127.0.0.1:30115/health >/dev/null; do
+            kill -0 "$server"
+            sleep 10
+          done
+          python3 test/manual/npu/test_glm52_a5_1m.py

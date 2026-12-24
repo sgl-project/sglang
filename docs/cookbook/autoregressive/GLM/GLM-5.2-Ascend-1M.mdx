@@ -1,0 +1,60 @@
+---
+title: "GLM-5.2 on Ascend 950 with a 990k shared prefix"
+description: "Measure warm time to first token for 1M input tokens on eight A5 NPUs with DCP, MegaMoE and an MXFP4 indexer."
+modalities: [text]
+capabilities: [moe, reasoning, tool-calling]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+Use this recipe when requests share the first **990,000 token IDs** and each adds **10,000 new tokens**. The target is **13–14 seconds mean time to first token (TTFT)** across 16 sequential requests. The first request that fills the cache is timed separately.
+
+The historical 13.3 s report lacks the client logs needed to reproduce its statistic. The test below defines a repeatable workload. The target remains unverified on this configuration.
+
+## Prepare one host
+
+Use eight Ascend 950 (A5, arch35) NPUs on one host. Follow the [Ascend installation guide](/docs/hardware-platforms/ascend-npus/getting-started/installation) and activate the environment in both terminals. You need compatible CANN, torch_npu, PyTorch with packed FP4, and the CANN ops-transformer v2 indexer. The historical launch used CANN 9.3.0-beta2.
+
+Run from the SGLang repository root with the scripts below. The runtime reference is [7c69983dcd](https://github.com/sgl-project/sglang/commit/7c69983dcd1a8db68f685f08d6e8752323da11f7). Use a trusted local ModelSlim **GLM-5.2-w4a4c8-mxfp4** checkpoint. Record its revision and the software versions with your results.
+
+```bash
+python3 -c 'import torch, torch_npu, cann_ops_transformer; print(torch.__version__, torch_npu.__version__, torch.float4_e2m1fn_x2)'
+export MODEL_PATH=/home/ckpt/GLM-5.2-w4a4c8-mxfp4
+bash benchmark/glm52/launch_a5.sh
+```
+
+## Understand the launch
+
+| Setting | Why it matters |
+| --- | --- |
+| TP8, DCP8, EP8 | The same eight devices split model computation, KV storage and experts. Each DCP group fits inside one attention TP group. |
+| 1,048,576 context, 131,072 tokens per rank | DCP8 supplies the logical context if all ranks can allocate their share. Check startup capacity warnings before timing. |
+| BF16 main KV, `--indexer-kv-cache-dtype fp4_e2m1` | Sparse attention reads BF16 values. The indexer scores candidate positions using MXFP4 keys. This choice is independent of W4A4 expert weights. |
+| `ascend_ops`, `fused_op` for both phases | Native MegaMoE routes tokens to eight expert ranks. Keep shared experts separate with `--disable-shared-experts-fusion`. |
+| 32,768-token prefill chunks, one active request, eager execution | The prime spans multiple chunks. Each warm suffix fits in one chunk without competing requests. |
+
+## Measure TTFT
+
+Wait for startup, then run in a second terminal on the same host. Start a fresh server for each comparison and leave radix caching enabled.
+
+```bash
+curl -fsS http://127.0.0.1:30115/health
+python3 test/manual/npu/test_glm52_a5_1m.py
+```
+
+1. The client sends a deterministic 990,000-token prime. A cold prime can take minutes.
+2. Each measured request resends the prefix with a distinct suffix and requests one greedy output token. Timing starts before HTTP serialization and ends at the first streamed output ID. Sending IDs skips text tokenization.
+3. Read `cached` for every request. A 128-token page across eight ranks spans 1,024 tokens. Rounding down can leave **989,184** reusable tokens and **10,816** tokens to process. A smaller hit fails the test. Check for eviction, a changed prefix or insufficient KV capacity.
+4. The test fails if the warm mean exceeds 14 s. Faster results pass. This measures latency at concurrency one. It does not measure decode throughput or answer quality.
+
+For CI, run **GLM-5.2 Ascend 950 shared prefix** from GitHub Actions. Configure a dedicated self-hosted runner labeled `glm52-a5-8` with the environment above, port 30115 free and the repository variable `GLM52_A5_MODEL_PATH` pointing to the checkpoint.
+
+## Compare results
+
+| Reference | Workload | TTFT |
+| --- | --- | ---: |
+| [MegaMoE #48923](https://github.com/sgl-project/sglang/pull/48923), INT8 indexer launch | One cold 990k request | 131.81 s |
+| Same PR, TP MoE → MegaMoE | 16 × 1M with a cached prefix | 20.73 → 18.47 s mean |
+| [Indexer #60545](https://github.com/sgl-project/sglang/pull/60545), W4A8C8 with MXFP4 indexer | One full 262,144-token prefill | 99.53 s |
+
+These measurements use different configurations. To isolate the indexer, repeat the same warm test with only `--indexer-kv-cache-dtype` changed to `int8` or `mxfp8`. Keep the checkpoint, cache state, request order and host fixed.
