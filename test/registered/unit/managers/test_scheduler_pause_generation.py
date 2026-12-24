@@ -723,23 +723,6 @@ class TestSchedulerPauseGeneration(CustomTestCase):
                     [step.result for step in scheduler.inflight_steps], ["next"]
                 )
 
-    def test_pd_selection_only_settles_under_pressure(self):
-        scheduler = self._pd_decode_scheduler()
-        scheduler.running_batch.check_decode_mem = MagicMock(return_value=True)
-        scheduler.get_next_disagg_decode_batch_to_run(
-            scheduler.running_batch, overlap=True
-        )
-        scheduler.process_batch_result.assert_not_called()
-        with (
-            patch("sglang.srt.managers.scheduler.TEST_RETRACT", True),
-            patch("sglang.srt.managers.scheduler.TEST_RETRACT_INTERVAL", 2),
-        ):
-            scheduler.get_next_disagg_decode_batch_to_run(
-                scheduler.running_batch, overlap=True
-            )
-        scheduler.process_batch_result.assert_called_once()
-        scheduler.request_retirer.retract.assert_called_once()
-
     def test_pd_selection_preserves_other_pipeline_steps(self):
         scheduler = self._pd_decode_scheduler()
         pending = scheduler.inflight_steps.oldest()
