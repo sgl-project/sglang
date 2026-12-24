@@ -34,12 +34,13 @@ from sglang.srt.models.minimax_common.minimax_weight_loader import (
     remap_llm_compressor_nvfp4_expert,
 )
 from sglang.srt.models.minimax_m3 import (
+    MiniMaxDSparkProjection,
     MiniMaxM3Model,
     MiniMaxM3SparseForCausalLM,
-    build_minimax_fused_qkv_index,
     get_spec_layer_idx_from_weight_name,
     minimax_m3_expert_quantization_disable_reason,
     minimax_m3_stacked_params_mapping,
+    prepare_minimax_m3_weights,
 )
 from sglang.srt.models.minimax_vl_common import (
     CLIPVisionConfig,
@@ -72,7 +73,7 @@ _is_gfx95_supported = is_gfx95_supported()
 _device_sm = get_device_sm()
 
 
-class MiniMaxM3SparseForConditionalGeneration(nn.Module):
+class MiniMaxM3SparseForConditionalGeneration(MiniMaxDSparkProjection, nn.Module):
     vision_weight_prefixes = (
         "vision_tower.",
         "multi_modal_projector.",
@@ -178,7 +179,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
         self.logits_processor = LogitsProcessor(text_config)
 
-        # For EAGLE3 support
+        # For EAGLE3 / DSpark support
         self.capture_aux_hidden_states = False
 
     @classmethod
@@ -327,6 +328,10 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
         aux_hidden_states = None
         if self.capture_aux_hidden_states and isinstance(hidden_states, tuple):
             hidden_states, aux_hidden_states = hidden_states
+            if self._dspark_target_hidden_projector is not None:
+                aux_hidden_states = self._project_dspark_taps(
+                    aux_hidden_states, forward_batch
+                )
 
         if self.pp_group.is_last_rank and not get_embedding:
             return self.logits_processor(
@@ -396,7 +401,7 @@ class MiniMaxM3SparseForConditionalGeneration(nn.Module):
 
         merge_vit_qkv_weights(vit_qkv_weights, vit_qkv_biases, params_dict)
 
-        build_minimax_fused_qkv_index(self)
+        prepare_minimax_m3_weights(self)
 
     def _load_llm_weight(
         self,

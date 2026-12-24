@@ -1413,7 +1413,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
                 profile_context as prof,
             ):
                 self.stream = graph_capture_context.stream
-                with self.backend.capture_session(self.stream):
+                post_norm = getattr(
+                    self.model_runner.model,
+                    "_m31_post_norm_capture",
+                    contextlib.nullcontext,
+                )
+                with self.backend.capture_session(self.stream), post_norm():
                     self._capture_one_stream()
 
         if self.enable_profile_cuda_graph:
@@ -2174,6 +2179,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             if shared_read_ends is SharedReadEnds.PRE_REPLAY:
                 self._publish_read_done(in_graph=False)
 
+            if torch.version.hip and not self.ragged_verify_mode:
+                owner = getattr(self.model_runner.model, "_m31_owner", None)
+                if owner is not None:
+                    owner.note_replay(
+                        self._replay_graph_key.size,
+                        draft=self.model_runner.is_draft_worker,
+                    )
             output = self.backend.replay(self._replay_graph_key, forward_batch)
 
             if shared_read_ends is SharedReadEnds.IN_REPLAY:
