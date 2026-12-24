@@ -1995,7 +1995,7 @@ class KVCacheConfigurator:
         from sglang.srt.layers.attention.linear.utils import max_verify_batch_size
 
         req_to_token_pool = HybridMambaDecodeReqToTokenPool(
-            mamba_pool_cls=self._megakernel_state_pool_cls(),
+            mamba_pool_cls=self._resolve_mamba_pool_override(),
             size=max_num_reqs,
             row_width=req_to_token_row_width,
             device=self.device,
@@ -2055,7 +2055,7 @@ class KVCacheConfigurator:
         req_to_token_row_width: int,
     ) -> ReqToTokenPool:
         req_to_token_pool = HybridReqToTokenPool(
-            mamba_pool_cls=self._megakernel_state_pool_cls(),
+            mamba_pool_cls=self._resolve_mamba_pool_override(),
             size=max_num_reqs,
             mamba_size=get_schedule().max_mamba_cache_size,
             mamba_spec_state_size=max_num_reqs,
@@ -2091,7 +2091,7 @@ class KVCacheConfigurator:
         )
         return req_to_token_pool
 
-    def _megakernel_state_pool_cls(self) -> type | None:
+    def _resolve_mamba_pool_override(self) -> type | None:
         from sglang.srt.kernel_plugins.megakernel.lifecycle import (
             megakernel_pool_layout,
         )
