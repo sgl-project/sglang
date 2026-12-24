@@ -2,8 +2,8 @@
 split-K GEMM fused with ``_joint_epilogue``'s top-8 routing and the pooled expert input's RMSNorm / MXFP4
 quantization, bitwise equal to ``_dense_partial`` (block_n 64, block_k 128, split_k 8) + ``_joint_finish``.
 
-1. Every program computes one split-K partial of a ``BM x 64`` tile with the main loop
-   ``SGLANG_USE_TLX_SPLITK_LOOP`` selects and takes the tile's ticket (``splitk_tile``).
+1. Every program computes one split-K partial of a ``BM x 64`` tile with TLX or Triton
+   and takes the tile's ticket (``splitk_tile``).
 2. The last of a tile's 8 programs sums the partials per element in ``_joint_epilogue``'s order into an FP32 row
    buffer: pooler columns ``((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7))`` (its ``[8, 4096]`` layout holds the
    splits in one thread), router columns ``((p0 + p4) + (p2 + p6)) + ((p1 + p5) + (p3 + p7))``.
@@ -25,7 +25,6 @@ from sglang.kernels.ops.gemm.splitk_tile import (
     lds_bases,
     tile_counters,
     triton_splitk_partial,
-    use_tlx_loop,
     wait_stores,
 )
 
@@ -303,7 +302,7 @@ def joint_router_pooler_topk_fused(
     workspace=None,
 ):
     """``router_pooler_topk.joint_router_pooler_topk`` (same arguments and results) for 1-16 rows in one launch.
-    ``use_tlx`` (default ``use_tlx_loop()``) picks the main loop; ``workspace`` (FP32 partials ``[8, M, 4608]``, sums
+    ``use_tlx`` defaults to TLX availability. ``workspace`` (FP32 partials ``[8, M, 4608]``, sums
     ``[M, 4608]``) is a test hook."""
     m, k = x.shape
     assert 0 < m <= MAX_ROWS and k == K and packed.shape == (N, K)
@@ -312,7 +311,8 @@ def joint_router_pooler_topk_fused(
         and x.is_contiguous()
         and packed.is_contiguous()
     )
-    use_tlx = use_tlx_loop() if use_tlx is None else use_tlx
+    if use_tlx is None:
+        use_tlx = tlx_splitk_partial is not None
     bm, bk, warps, stages = TLX_LAUNCH if use_tlx else TRITON_LAUNCH
     dev = x.device
     partials, sums = workspace or (

@@ -186,7 +186,7 @@ def _common_config_signature(image_processor) -> tuple:
 
 
 def _cached_fast_preprocess_state(
-    image_processor, *, config_signature: tuple, reads_size: bool
+    image_processor, *, config_signature: tuple
 ) -> Optional[tuple[dict, Optional[torch.Tensor]]]:
     """Resolve and validate default HF kwargs once per processor config signature."""
     cached = image_processor._exact_fast_cache
@@ -252,7 +252,6 @@ def _try_fast_cuda_tensor_preprocess(
     resolved, lut = _cached_fast_preprocess_state(
         image_processor,
         config_signature=config_signature,
-        reads_size=reads_size,
     )
     req_do_rescale = kwargs.get("do_rescale", resolved["do_rescale"])
     req_do_normalize = kwargs.get("do_normalize", resolved["do_normalize"])
