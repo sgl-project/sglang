@@ -54,9 +54,11 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     select_output_variant,
     temp_dir_if_disabled,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.srt.observability.trace import extract_trace_headers
 from sglang.srt.utils.json_response import orjson_response
@@ -270,7 +272,13 @@ async def generations(
         )
     ext = choose_output_image_ext(output_format, request.background)
     prompt = await maybe_enhance_prompt(
-        raw_request, request.prompt, enabled=request.enhance_prompt, task="image"
+        raw_request,
+        request.prompt,
+        enabled=request.enhance_prompt,
+        task="image",
+        size=request.size,
+        width=request.width,
+        height=request.height,
     )
 
     write_output_files = (

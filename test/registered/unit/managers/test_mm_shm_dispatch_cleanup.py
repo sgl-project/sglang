@@ -6,6 +6,7 @@ import resource
 import sys
 import threading
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -162,6 +163,7 @@ def _cuda_ipc_pool():
 
     with (
         patch.object(torch.cuda, "device", side_effect=lambda *_: nullcontext()),
+        patch.object(torch.cuda, "set_device"),
         patch.object(memory_pool, "stream_wait_value32", side_effect=wait),
         patch.object(memory_pool, "stream_write_value32", side_effect=write),
         patch.object(torch, "tensor", side_effect=cpu_tensor),
@@ -271,6 +273,370 @@ def test_cuda_ipc_cleanup_rejects_invalid_proxies(_cuda_ipc_pool, invalid):
     assert not pool._pool._control_words[:, 1:].any()
 
 
+def _configure_tokenizer_manager_for_mm_tokenize(manager, pool, process_mm_data_async):
+    manager.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["Qwen3VLForConditionalGeneration"]),
+        is_multimodal=True,
+        is_multimodal_gen=False,
+        is_embedding_gemma=False,
+        joint_head_config=None,
+        pointer_head=None,
+        context_len=16,
+    )
+    manager.is_generation = True
+    manager.is_single_token_read = False
+    manager.skip_tokenizer_init = False
+    manager.max_req_input_len = 8
+    manager.max_req_len = 16
+    manager.num_reserved_tokens = 0
+    manager.allow_auto_truncate = False
+    manager.validate_total_tokens = True
+    manager.mm_needs_remote_encoder = False
+    manager.mm_receiver = None
+    manager.enable_metrics = False
+    manager._pd_decode_metadata_only_mm_inputs = False
+    manager.async_dynamic_batch_tokenizer = None
+    manager.enable_tokenizer_batch_encode = False
+    manager.tokenizer = SimpleNamespace(
+        encode=lambda text, **kwargs: [1, 2],
+    )
+    manager.mm_processor = SimpleNamespace(
+        cudaipc_mmfeature_pool=pool,
+        prefer_tokenized_input=False,
+        generates_input_ids_from_raw_prompt=True,
+        process_mm_data_async=process_mm_data_async,
+        finalize_cache_identities=lambda mm_inputs: None,
+        hash_executor=SimpleNamespace(set_pad_values=AsyncMock()),
+    )
+    manager._validate_mm_limits = lambda obj: None
+    manager._normalize_mm_content_hashes = lambda obj: None
+    manager._create_tokenized_object = lambda obj, *args: _request(
+        args[3].mm_items[0].feature if args[3] is not None else None, rid=obj.rid
+    )
+    return manager
+
+
+def test_tokenize_one_request_validation_failure_cancels_cuda_ipc_leases(
+    _cuda_ipc_pool,
+):
+    pool = _cuda_ipc_pool
+    source = torch.arange(16, dtype=torch.float32)
+
+    async def process_overlong(**kwargs):
+        proxy = _publish_cuda_ipc_proxy(pool, source)
+        return MultimodalProcessorOutput(
+            input_ids=[1] * 20,
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)],
+        )
+
+    manager = _configure_tokenizer_manager_for_mm_tokenize(
+        _manager(), pool, process_overlong
+    )
+
+    async def run():
+        with (
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(
+                    language_only=False,
+                    language_model_only=False,
+                    disaggregation_mode="null",
+                    disaggregation_transfer_backend="mooncake",
+                    enable_pd_role_switch=False,
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_encoder_swa_bounded_replay=False)
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(skip_tokenizer_init=False),
+            ),
+        ):
+            for idx in range(6):
+                req = GenerateReqInput(
+                    text="describe <image>",
+                    image_data=[f"img-{idx}"],
+                    rid=f"overlong-{idx}",
+                    sampling_params={"max_new_tokens": 1},
+                )
+                with pytest.raises(
+                    ValueError, match="too long after expanding multimodal tokens"
+                ):
+                    await manager._tokenize_one_request(req)
+                pool._pool._recycle_ready_leases_locked()
+                assert pool.active_lease_count == 0
+
+    asyncio.run(run())
+
+
+def test_batch_tokenize_failure_cancels_prior_cuda_ipc_leases(_cuda_ipc_pool):
+    from sglang.srt.managers.req_types import get_request_return_hidden_states_mode
+
+    pool = _cuda_ipc_pool
+    source = torch.arange(16, dtype=torch.float32)
+    call_count = 0
+
+    async def process_mixed(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        proxy = _publish_cuda_ipc_proxy(pool, source + call_count)
+        length = 4 if call_count == 1 else 20
+        return MultimodalProcessorOutput(
+            input_ids=[1] * length,
+            mm_items=[MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)],
+        )
+
+    manager = _configure_tokenizer_manager_for_mm_tokenize(
+        _manager(), pool, process_mixed
+    )
+    batch_reqs = [
+        GenerateReqInput(
+            input_ids=[1, 2],
+            image_data=["img-ok"],
+            rid="ok-0",
+            sampling_params={"max_new_tokens": 1},
+        ),
+        GenerateReqInput(
+            input_ids=[1, 2],
+            image_data=["img-too-long"],
+            rid="bad-1",
+            sampling_params={"max_new_tokens": 1},
+        ),
+    ]
+
+    async def run():
+        with (
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(
+                    language_only=False,
+                    language_model_only=False,
+                    disaggregation_mode="null",
+                    disaggregation_transfer_backend="mooncake",
+                    enable_pd_role_switch=False,
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_encoder_swa_bounded_replay=False)
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(skip_tokenizer_init=False),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_server_return_hidden_states_mode",
+                return_value=get_request_return_hidden_states_mode(False),
+            ),
+        ):
+            with pytest.raises(
+                ValueError, match="too long after expanding multimodal tokens"
+            ):
+                await manager._tokenize_batch_requests(batch_reqs)
+            pool._pool._recycle_ready_leases_locked()
+            assert pool.active_lease_count == 0
+
+    asyncio.run(run())
+
+
+def test_concurrent_batch_tokenize_cancellation_cancels_completed_cuda_ipc_leases(
+    _cuda_ipc_pool,
+):
+    from sglang.srt.managers.req_types import get_request_return_hidden_states_mode
+
+    pool = _cuda_ipc_pool
+    source = torch.arange(16, dtype=torch.float32)
+
+    async def run():
+        first_done = asyncio.Event()
+        second_started = asyncio.Event()
+        second_gate = asyncio.Event()
+
+        async def process_mm(*, request_obj, **kwargs):
+            if request_obj.rid.startswith("fast-"):
+                proxy = _publish_cuda_ipc_proxy(pool, source)
+                first_done.set()
+                return MultimodalProcessorOutput(
+                    input_ids=[1, 2, 3],
+                    mm_items=[
+                        MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)
+                    ],
+                )
+            second_started.set()
+            await second_gate.wait()
+            proxy = _publish_cuda_ipc_proxy(pool, source + 1)
+            return MultimodalProcessorOutput(
+                input_ids=[1, 2, 3],
+                mm_items=[MultimodalDataItem(modality=Modality.IMAGE, feature=proxy)],
+            )
+
+        manager = _configure_tokenizer_manager_for_mm_tokenize(
+            _manager(), pool, process_mm
+        )
+
+        with (
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_disagg",
+                return_value=SimpleNamespace(
+                    language_only=False,
+                    language_model_only=False,
+                    disaggregation_mode="null",
+                    disaggregation_transfer_backend="mooncake",
+                    enable_pd_role_switch=False,
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_exec",
+                return_value=SimpleNamespace(
+                    features=SimpleNamespace(enable_encoder_swa_bounded_replay=False)
+                ),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_serving",
+                return_value=SimpleNamespace(skip_tokenizer_init=False),
+            ),
+            patch(
+                "sglang.srt.managers.tokenizer_manager.get_server_return_hidden_states_mode",
+                return_value=get_request_return_hidden_states_mode(False),
+            ),
+        ):
+            for idx in range(4):
+                first_done.clear()
+                second_started.clear()
+                batch_reqs = [
+                    GenerateReqInput(
+                        input_ids=[1, 2],
+                        image_data=[f"img-fast-{idx}"],
+                        rid=f"fast-{idx}",
+                        sampling_params={"max_new_tokens": 1, "n": 2},
+                    ),
+                    GenerateReqInput(
+                        input_ids=[1, 2],
+                        image_data=[f"img-slow-{idx}"],
+                        rid=f"slow-{idx}",
+                        sampling_params={"max_new_tokens": 1, "n": 2},
+                    ),
+                ]
+                parent = asyncio.create_task(
+                    manager._tokenize_batch_requests_concurrent(batch_reqs)
+                )
+                await asyncio.wait_for(first_done.wait(), timeout=5)
+                await asyncio.wait_for(second_started.wait(), timeout=5)
+                # Let the first child task finish and return its IPC proxy.
+                await asyncio.sleep(0)
+                assert pool.active_lease_count == 1
+
+                parent.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await parent
+
+                pool._pool._recycle_ready_leases_locked()
+                assert pool.active_lease_count == 0
+
+    asyncio.run(run())
+
+
+def _parallel_request(pool, proxy, n):
+    manager = _manager()
+    manager.canary_info_hook = None
+    manager.mm_processor = SimpleNamespace(cudaipc_mmfeature_pool=pool)
+    manager.rid_to_state = {}
+    obj = GenerateReqInput(
+        text=["prompt"],
+        sampling_params={"n": n, "max_new_tokens": 1},
+    )
+    obj.normalize_batch_and_arguments()
+
+    def init_state(req):
+        state = ReqState(
+            out_list=[],
+            finished=False,
+            event=asyncio.Event(),
+            obj=req,
+            time_stats=APIServerReqTimeStats(),
+        )
+        manager.rid_to_state[req.rid] = state
+        return state
+
+    manager._init_req_state = init_state
+    states = {rid: init_state(obj[index]) for index, rid in enumerate(obj.rid)}
+
+    async def tokenize(req):
+        return TokenizedGenerateReqInput(
+            rid=req.rid,
+            input_text=req.text,
+            input_ids=array("q", [1]),
+            input_embeds=None,
+            mm_inputs=_request(proxy).mm_inputs,
+            token_type_ids=None,
+            sampling_params=SamplingParams(max_new_tokens=1),
+            return_logprob=False,
+            logprob_start_len=-1,
+            top_logprobs_num=0,
+            token_ids_logprob=None,
+            stream=False,
+            time_stats=states[req.rid].time_stats,
+        )
+
+    manager._tokenize_one_request = tokenize
+    return manager, obj, states
+
+
+def test_parallel_samples_read_own_features_after_warmup(_cuda_ipc_pool):
+    """Each sample of an n>1 request reads its own features, even after the
+    warmup is consumed and another request reuses the warmup's pool slice."""
+
+    async def run():
+        pool = _cuda_ipc_pool
+        source = torch.arange(16, dtype=torch.float32)
+        proxy = _publish_cuda_ipc_proxy(pool, source)
+        manager, obj, states = _parallel_request(pool, proxy, n=2)
+        sent = {}
+
+        async def send(tokenized):
+            sent[tokenized.rid] = tokenized
+
+        async def wait_one_response(req, request, state):
+            feature = sent[req.rid].mm_inputs.mm_items[0].feature
+            output = {"meta_info": {"id": req.rid}}
+            if sent[req.rid].sampling_params.max_new_tokens == 0:
+                if isinstance(feature, CudaIpcTensorTransportProxy):
+                    feature._acknowledge_on_stream(pool._pool.base_address, 0, 2)
+                pool._pool._recycle_ready_leases_locked()
+                reused = _publish_cuda_ipc_proxy(pool, source + 1)
+                assert reused.ready_byte_offset == proxy.ready_byte_offset
+            elif isinstance(feature, CudaIpcTensorTransportProxy):
+                extra = feature.proxy_state["ipc_extra"]
+                start = extra["pool_byte_offset"]
+                data = pool._pool.byte_tensor[start : start + extra["nbytes"]]
+                output["feature"] = data.view(torch.float32).clone()
+            else:
+                output["feature"] = feature
+            state.finished = True
+            del manager.rid_to_state[req.rid]
+            yield output
+
+        manager._send_one_request = send
+        manager._wait_one_response = wait_one_response
+        generator = manager._handle_batch_request(obj, None, states)
+        try:
+            outputs = await anext(generator)
+        finally:
+            await generator.aclose()
+        assert len(outputs) == 2
+        for output in outputs:
+            assert torch.equal(output["feature"], source)
+        assert pool.active_lease_count == 1
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("pickle_ipc", [False, True])
 @pytest.mark.parametrize("http_request", [False, True])
 def test_parallel_cuda_ipc_cancel_after_warmup(
@@ -278,50 +644,9 @@ def test_parallel_cuda_ipc_cancel_after_warmup(
 ):
     async def run():
         pool = _cuda_ipc_pool
-        manager = _manager()
-        manager.canary_info_hook = None
-        manager.mm_processor = SimpleNamespace(cudaipc_mmfeature_pool=pool)
-        manager.rid_to_state = {}
         source = torch.arange(16, dtype=torch.float32)
         proxy = _publish_cuda_ipc_proxy(pool, source)
-        obj = GenerateReqInput(
-            text=["prompt"],
-            sampling_params={"n": 3, "max_new_tokens": 1},
-        )
-        obj.normalize_batch_and_arguments()
-
-        def init_state(req):
-            state = ReqState(
-                out_list=[],
-                finished=False,
-                event=asyncio.Event(),
-                obj=req,
-                time_stats=APIServerReqTimeStats(),
-            )
-            manager.rid_to_state[req.rid] = state
-            return state
-
-        manager._init_req_state = init_state
-        states = {rid: init_state(obj[index]) for index, rid in enumerate(obj.rid)}
-
-        async def tokenize(req):
-            return TokenizedGenerateReqInput(
-                rid=req.rid,
-                input_text=req.text,
-                input_ids=array("q", [1]),
-                input_embeds=None,
-                mm_inputs=_request(proxy).mm_inputs,
-                token_type_ids=None,
-                sampling_params=SamplingParams(max_new_tokens=1),
-                return_logprob=False,
-                logprob_start_len=-1,
-                top_logprobs_num=0,
-                token_ids_logprob=None,
-                stream=False,
-                time_stats=states[req.rid].time_stats,
-            )
-
-        manager._tokenize_one_request = tokenize
+        manager, obj, states = _parallel_request(pool, proxy, n=3)
         context = zmq.asyncio.Context()
         sender = context.socket(zmq.PUSH)
         receiver = context.socket(zmq.PULL)
@@ -349,9 +674,8 @@ def test_parallel_cuda_ipc_cancel_after_warmup(
             nonlocal unrelated_bytes
             received = await io_struct.async_sock_recv(receiver)
             received.unwrap_pickle_fields()
-            received_proxy = received.mm_inputs.mm_items[0].feature
-            received_proxy._wait_until_ready(pool._pool.base_address, 0)
-            received_proxy._acknowledge_on_stream(pool._pool.base_address, 0, 2)
+            mm_utils.unwrap_shm_features(received)
+            assert torch.equal(received.mm_inputs.mm_items[0].feature, source)
             pool._pool._recycle_ready_leases_locked()
             assert pool.active_lease_count == 0
             fresh = _publish_cuda_ipc_proxy(pool, source + 1)
@@ -384,6 +708,51 @@ def test_parallel_cuda_ipc_cancel_after_warmup(
             receiver.close(linger=0)
             stalled.close(linger=0)
             context.destroy(linger=0)
+
+    asyncio.run(run())
+
+
+class _RecordingExecutor(ThreadPoolExecutor):
+    def __init__(self):
+        super().__init__(max_workers=1)
+        self.submitted = asyncio.Event()
+
+    def submit(self, fn, /, *args, **kwargs):
+        future = super().submit(fn, *args, **kwargs)
+        self.submitted.set()
+        return future
+
+
+def test_parallel_cuda_ipc_cancel_before_host_copy_starts(_cuda_ipc_pool):
+    """An n>1 request cancelled while its host copy still waits for a worker
+    thread must not keep its CUDA IPC lease: the copy runs and returns it."""
+
+    async def run():
+        pool = _cuda_ipc_pool
+        proxy = _publish_cuda_ipc_proxy(pool, torch.arange(16, dtype=torch.float32))
+        manager, obj, states = _parallel_request(pool, proxy, n=2)
+        loop = asyncio.get_running_loop()
+        executor = _RecordingExecutor()
+        loop.set_default_executor(executor)
+        release = threading.Event()
+        busy = loop.run_in_executor(None, release.wait)
+        executor.submitted.clear()
+        generator = manager._handle_batch_request(obj, None, states)
+        task = asyncio.create_task(anext(generator))
+        try:
+            await executor.submitted.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release.set()
+            await busy
+            # One worker runs jobs in order, so the host copy has finished.
+            await loop.run_in_executor(None, lambda: None)
+            pool._pool._recycle_ready_leases_locked()
+            assert pool.active_lease_count == 0
+        finally:
+            release.set()
+            await generator.aclose()
 
     asyncio.run(run())
 
