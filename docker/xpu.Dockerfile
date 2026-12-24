@@ -106,7 +106,7 @@ RUN echo "Cloning ${SG_LANG_BRANCH} from ${SG_LANG_REPO}" && \
     cp pyproject_xpu.toml pyproject.toml && \
     # Editable, as in the CUDA image: the Rust extension loader expects the rust/
     # workspace next to the package. The cargo target dir (~2.4 GB) stays out of the tree.
-    CARGO_TARGET_DIR=/tmp/sglang-cargo-target uv pip install --no-cache -e ".[dev,diffusion]" && \
+    CARGO_TARGET_DIR=/tmp/sglang-cargo-target uv pip install --no-cache -e ".[dev,diffusion,tracing]" && \
     rm -rf /tmp/sglang-cargo-target && \
     uv pip install --no-cache --no-deps xgrammar==0.1.33 && \
     uv pip install --no-cache apache-tvm-ffi==0.1.11

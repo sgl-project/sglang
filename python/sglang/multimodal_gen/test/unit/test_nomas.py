@@ -21,6 +21,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.nomas import (
     NomasPipelineConfig,
     nomas_postprocess_text,
 )
+from sglang.multimodal_gen.runtime.layers import nomas_ops
 from sglang.multimodal_gen.runtime.layers.kvcache.nomas_segment_cache import (
     NomasAttentionPlan,
 )
@@ -32,11 +33,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     _quantize_block_fp8_activation,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
-    TransformerLoader,
-)
-from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VAELoader
-from sglang.multimodal_gen.runtime.loader.nomas_weights import (
+from sglang.multimodal_gen.runtime.loader.checkpoints.nomas import (
     FP8_CHECKPOINT_FORMAT,
     Fp8Linear,
     NomasInt8Config,
@@ -45,6 +42,10 @@ from sglang.multimodal_gen.runtime.loader.nomas_weights import (
     inspect_nomas_fp8_checkpoint,
     inspect_nomas_int8_checkpoint,
 )
+from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
+    TransformerLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.vae_loader import VAELoader
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     resolve_transformer_quant_load_spec,
 )
@@ -502,7 +503,7 @@ def test_mean_square_fusion_preserves_compiled_rope_and_camera_fallback():
         angles = torch.randn(2000, dim, device="cuda")
         freqs = (angles.cos(), angles.sin())
         cos, sin = layers._rope_tables(x, freqs)
-        expected = layers._compiled_norm_rotate()(
+        expected = nomas_ops.compiled_exact(layers._norm_rotate)(
             x,
             x.float().square().mean(-1, keepdim=True),
             norm.eps,
@@ -537,7 +538,9 @@ def test_pixelumm_fused_norm_and_swiglu_are_bitwise_exact():
         torch.randn(1, 3000, 1024, device="cuda", dtype=torch.bfloat16) * 4
         for _ in range(2)
     )
-    assert torch.equal(vae._compiled_silu_mul()(gate, up), F.silu(gate) * up)
+    assert torch.equal(
+        nomas_ops.compiled_exact(vae._silu_mul)(gate, up), F.silu(gate) * up
+    )
 
 
 def test_segment_mask_against_independent_dense_oracle():
@@ -818,6 +821,37 @@ def test_action_head_only_without_intra_segment_windows():
     assert session.cache.history_mask(False)[0, 10:14].all()
 
 
+@torch.inference_mode()
+def test_stale_segment_context_rejected_before_prediction():
+    from msgspec.structs import replace
+
+    device = "cuda" if is_nvidia_cuda else "cpu"
+    model = tiny_model(device)
+    cond = condition(device)
+    cache = model.allocate_cache(0)
+    latent = torch.zeros(1, 32, 2, 2, 2, device=device)
+    timestep = torch.ones(1, device=device)
+    context = model.prepare_segment_context(latent, cond.text_mask, cache)
+    for stale in (
+        replace(context, shape=(2, 2, 3)),
+        replace(context, history_length=1),
+        replace(context, frame_offset=1),
+    ):
+        with pytest.raises(ValueError, match="stale Nomas segment context"):
+            model.predict(
+                latent,
+                timestep,
+                cond.text_states,
+                cond.text_mask,
+                cache=cache,
+                _context=stale,
+            )
+        if is_nvidia_cuda:
+            runner = model.offline_graph(warmup=True)
+            with pytest.raises(ValueError, match="stale Nomas segment context"):
+                runner.predict(latent, timestep, cond, stale, warmup=False, cache=cache)
+
+
 @pytest.mark.parametrize("evict", [False, True])
 @torch.inference_mode()
 def test_segment_context_reuse_matches_rebuilding_every_prediction(monkeypatch, evict):
@@ -1055,7 +1089,7 @@ def test_pixelumm_mrope_fusion_matches_compiled_reference_and_fallback(monkeypat
         cos, sin = nomas.mrope_tables(attention.arch, (10, 44, 80), "cuda")
         cos, sin = cos[:, :tokens], sin[:, :tokens]
         half = dim // 2
-        expected = nomas._compiled_qk_norm_mrope()(
+        expected = nomas_ops.compiled_exact(nomas._qk_norm_mrope)(
             x,
             nomas._mean_square(x[..., :half]),
             nomas._mean_square(x[..., half:]),
@@ -1582,7 +1616,7 @@ def checkpoint(tmp_path):
             patch.object(loader, "target_device", return_value=torch.device("cpu")),
             # These tests materialize on CPU while emulating the execution GPU.
             patch(
-                "sglang.multimodal_gen.runtime.loader.nomas_weights.get_local_torch_device",
+                "sglang.multimodal_gen.runtime.loader.checkpoints.nomas.get_local_torch_device",
                 return_value=torch.device(runtime_device),
             ),
             patch("torch.cuda.is_available", return_value=True),
