@@ -137,6 +137,99 @@ class TestNgramWorkerPrompt(CustomTestCase):
             12, worker.ngram_corpus.batch_get(["req-outside"], [[10, 11]], [2])[0]
         )
 
+    def test_long_prompt_start_matches_per_request_and_releases(self):
+        worker = object.__new__(NGRAMWorker)
+        worker.max_trie_depth = 12
+        worker.draft_token_num = 16
+        worker.ngram_corpus = NgramCorpus(
+            max_trie_depth=12,
+            min_bfs_breadth=1,
+            max_bfs_breadth=1,
+            draft_token_num=16,
+            capacity=50000,
+        )
+
+        # Target file at the very start of a long prompt well past the 1024-token tail.
+        target_file = list(range(100, 140))
+        filler = list(range(5000, 5000 + NGRAM_EXTEND_PROMPT_WINDOW * 4))
+        unpadded = target_file + filler
+
+        req = Req("long-req", "", array("q", unpadded), SamplingParams())
+        short_req = Req("short-req", "", array("q", [1, 2, 3, 4]), SamplingParams())
+
+        worker.insert_prompt_tails(
+            SimpleNamespace(reqs=[req, short_req], chunked_req=None)
+        )
+        worker.ngram_corpus.synchronize()
+
+        # Only the long prompt allocates a per-request index.
+        self.assertEqual(worker.ngram_corpus.prompt_index_total_tokens, len(unpadded))
+
+        # The owning request matches the file at prompt start and emits its continuation.
+        query = list(range(100, 108))
+        tokens, _ = worker.ngram_corpus.batch_get(
+            ["long-req"], [query], [len(unpadded) + len(query)]
+        )
+        self.assertEqual(tokens[0], 107)
+        self.assertEqual(list(tokens[1:16]), list(range(108, 123)))
+
+        # Strict isolation: another request does NOT match long-req's early prompt.
+        other_tokens, _ = worker.ngram_corpus.batch_get(
+            ["other-req"], [query], [len(query)]
+        )
+        self.assertEqual(other_tokens[0], 107)
+        self.assertEqual(list(other_tokens[1:16]), [0] * 15)
+
+        # Miss path on non-existent sequence stays identical (all-zero padding).
+        miss_tokens, _ = worker.ngram_corpus.batch_get(
+            ["long-req"], [[999991, 999992, 999993, 999994]], [4]
+        )
+        self.assertEqual(miss_tokens[0], 999994)
+        self.assertEqual(list(miss_tokens[1:16]), [0] * 15)
+
+        # Releasing request state frees its prompt index immediately.
+        worker.ngram_corpus.erase_match_state(["long-req"])
+        self.assertEqual(worker.ngram_corpus.prompt_index_total_tokens, 0)
+        after_erase, _ = worker.ngram_corpus.batch_get(
+            ["long-req"], [query], [len(query)]
+        )
+        self.assertEqual(list(after_erase[1:16]), [0] * 15)
+
+    def test_prompt_index_memory_cap_evicts_lru_and_slices_oversized(self):
+        corpus = NgramCorpus(
+            max_trie_depth=12,
+            min_bfs_breadth=1,
+            max_bfs_breadth=1,
+            draft_token_num=8,
+            capacity=10000,
+        )
+        corpus.set_prompt_index_max_total_tokens(4000)
+
+        p1 = list(range(100, 2600))
+        p2 = list(range(10000, 12500))
+        corpus.set_request_prompt("r1", p1)
+        self.assertEqual(corpus.prompt_index_total_tokens, 2500)
+        # Adding r2 (2500) exceeds 4000, so LRU r1 is evicted.
+        corpus.set_request_prompt("r2", p2)
+        self.assertEqual(corpus.prompt_index_total_tokens, 2500)
+
+        tok1, _ = corpus.batch_get(["r1"], [[100, 101, 102, 103]], [4])
+        self.assertEqual(list(tok1[1:8]), [0] * 7)
+        tok2, _ = corpus.batch_get(["r2"], [[10000, 10001, 10002, 10003]], [4])
+        self.assertEqual(list(tok2[1:8]), list(range(10004, 10011)))
+
+        # Oversized single prompt (> budget) keeps both head and tail without separator leak.
+        big = list(range(50000, 56000))
+        corpus.set_request_prompt("big", big)
+        self.assertEqual(corpus.prompt_index_total_tokens, 4000)
+        tok_head, _ = corpus.batch_get(["big"], [[50000, 50001, 50002, 50003]], [4])
+        self.assertEqual(list(tok_head[1:8]), list(range(50004, 50011)))
+        tok_tail, _ = corpus.batch_get(["big"], [[55980, 55981, 55982, 55983]], [4])
+        self.assertEqual(list(tok_tail[1:8]), list(range(55984, 55991)))
+
+        corpus.reset()
+        self.assertEqual(corpus.prompt_index_total_tokens, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

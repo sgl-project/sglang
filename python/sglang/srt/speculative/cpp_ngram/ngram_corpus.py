@@ -103,6 +103,17 @@ class NgramCorpus:
         state_ids = [self._get_state_id(rid) for rid in req_ids]
         return self._obj.match_stateful(state_ids, batch_tokens, total_lens)
 
+    def set_request_prompt(self, req_id: str, tokens: Sequence[int]) -> None:
+        sid = self._get_state_id(req_id)
+        self._obj.set_prompt(sid, tokens)
+
+    def set_prompt_index_max_total_tokens(self, max_tokens: int) -> None:
+        self._obj.set_prompt_budget(max_tokens)
+
+    @property
+    def prompt_index_total_tokens(self) -> int:
+        return self._obj.get_prompt_total_tokens()
+
     def erase_match_state(self, req_ids: List[str]):
         state_ids = []
         for rid in req_ids:

@@ -101,6 +101,16 @@ def get_ngram_corpus_cls():
             state_ids_t = torch.tensor(state_ids, dtype=torch.int64)
             self.erase_match_state(state_ids_t)  # type: ignore
 
+        def set_prompt(self, state_id: int, tokens: Sequence[int]) -> None:
+            tokens_t = torch.as_tensor(tokens, dtype=torch.int32).contiguous()
+            self.set_request_prompt(int(state_id), tokens_t)  # type: ignore
+
+        def set_prompt_budget(self, max_tokens: int) -> None:
+            self.set_prompt_index_max_total_tokens(int(max_tokens))  # type: ignore
+
+        def get_prompt_total_tokens(self) -> int:
+            return int(self.prompt_index_total_tokens())  # type: ignore
+
         def load_external_corpus_named(
             self, corpus_id: str, chunks: Iterable[Sequence[int]], max_tokens: int
         ) -> Tuple[int, int]:
