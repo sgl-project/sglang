@@ -299,7 +299,7 @@ class TestQuantizeWorkflowsBuildNoNativeModel(CustomTestCase):
         native = object()
         _GatedModel.seen_quant_configs.clear()
         model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(),
+            hf_config=SimpleNamespace(architectures=["DeepseekV3ForCausalLM"]),
             model_path="/checkpoint",
             quantization=quantization,
             modelopt_quant=None,

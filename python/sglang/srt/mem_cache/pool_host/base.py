@@ -7,8 +7,9 @@ from collections.abc import Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
-from typing import NamedTuple, Optional, TypeGuard, Union
+from typing import NamedTuple, Optional, Protocol, TypeGuard, Union
 
+import psutil
 import torch
 
 from sglang.kernels.ops.kvcache.hicache import (
@@ -43,8 +44,11 @@ _is_cuda = is_cuda()
 _is_xpu = is_xpu()
 _is_hip = is_hip()
 
-# Host RAM to leave free when sizing HiCache pools (OS, other processes).
-HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
+# Host RAM to leave free when sizing HiCache pools (OS, other processes);
+# capped at 25% of total RAM so small hosts keep usable headroom.
+HICACHE_HOST_MEMORY_RESERVE_BYTES: int = min(
+    10 * (1024**3), psutil.virtual_memory().total // 4
+)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 
@@ -427,6 +431,21 @@ def synchronized(func):
     return wrapper
 
 
+class HostToDeviceLayerLoader(Protocol):
+    """Loads layers for one fixed pair of physical index tensors."""
+
+    def __call__(
+        self,
+        device_pool,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        layer_id: int,
+        io_backend: str,
+        *,
+        is_draft: bool = False,
+    ) -> None: ...
+
+
 class HostKVCache(abc.ABC):
     dcp_size = 1
     dcp_rank = 0
@@ -801,6 +820,10 @@ class HostKVCache(abc.ABC):
         self.backup_from_device_all_layer(
             device_pool, host_indices, device_indices, io_backend
         )
+
+    def make_host_to_device_layer_loader(self) -> HostToDeviceLayerLoader:
+        """Bind one loader per physical transfer, before iterating its layers."""
+        return self.load_to_device_per_layer_physical
 
     def load_to_device_per_layer_physical(
         self,

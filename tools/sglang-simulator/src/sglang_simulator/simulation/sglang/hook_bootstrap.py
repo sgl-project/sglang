@@ -46,6 +46,7 @@ def install_simulator_hooks() -> None:
             scheduler.C_SglangPrefillAdderHook,
             scheduler.C_SchedulerRequestReceiver,
             disaggregation.C_PrefillBootstrapQueueHook,
+            disaggregation.C_DecodeRetractionHook,
             disaggregation.C_DecodeReceiverHook,
             disaggregation.C_DecodeTransferQueueHook,
             model_runner.C_ForwardBatchHook,
@@ -62,6 +63,7 @@ def install_simulator_hooks() -> None:
             mem_pool_host.C_MHATokenToKVPoolHostHook,
             mem_pool_host.C_HostKVCacheHook,
             mem_pool_host.C_GenericHostKVCacheSubclassHook,
+            mem_pool_host.C_L2TransferEngineHook,
         ]
     )
     from sglang_simulator.compat import is_cpu_engine_enabled

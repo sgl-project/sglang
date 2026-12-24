@@ -39,13 +39,14 @@ def _threads_per_row(H: int) -> int:
 
 
 class RMSNormInterleavedRope:
-    def __init__(self, dtype: cutlass.Numeric, H: int, head_dim: int, blocked: bool):
+    def __init__(self, dtype: cutlass.Numeric, H: int, head_dim: int, blocked: int):
         self.dtype = dtype
         self.H = H
         self.head_dim = head_dim
-        # store each thread column run (block_cols columns) to its own [M, block_cols]
-        # destination block instead of to ``mY``
-        self.blocked = blocked
+        # 0: write in place to mY
+        # 1: store each thread column run (block_cols columns) to mDst[blk]
+        # 2: per-head scatter via mDst = [head_base_ptr[0..nh-1], head_row_stride_bytes[0..nh-1]]
+        self.blocked = int(blocked)
         elem_bytes = dtype.width // 8
         self.vec_size = min(H & (-H), COPY_BITS // 8 // elem_bytes)
         self.copy_bits = self.vec_size * dtype.width
@@ -247,7 +248,7 @@ class RMSNormInterleavedRope:
                 tXrO[(v, blk), 0, 0] = (a * c + (-b) * s).to(mY.element_type)
                 tXrO[(v + 1, blk), 0, 0] = (b * c + a * s).to(mY.element_type)
 
-        if cutlass.const_expr(self.blocked):
+        if cutlass.const_expr(self.blocked == 1):
             # column run ``blk`` of row ``row`` goes to row ``row`` of block mDst[blk]
             block_cols = self.vec_size * threads_per_row
             elem_bytes = mY.element_type.width // 8
@@ -261,6 +262,36 @@ class RMSNormInterleavedRope:
                         cute.make_ptr(
                             mY.element_type,
                             mDst[blk] + offset,
+                            cute.AddressSpace.gmem,
+                            assumed_align=16,
+                        ),
+                        cute.make_layout((self.vec_size,)),
+                    )
+                    cute.autovec_copy(tXrO[(None, blk), 0, 0], dst)
+        elif cutlass.const_expr(self.blocked == 2):
+            # Per-head scatter: mDst holds [head_base_ptr[0..nh-1],
+            # head_row_stride_bytes[0..nh-1]]. Because vec_size divides head_dim,
+            # every vec_size-element run lies wholly inside one head.
+            block_cols = self.vec_size * threads_per_row
+            heads_per_block = block_cols // self.head_dim
+            num_heads = H // self.head_dim
+            elem_bytes = mY.element_type.width // 8
+            if row_in_bounds:
+                col0 = tXcX[(0, 0), 0, 0][1] % block_cols
+                head_in_block = col0 // self.head_dim
+                in_head_bytes = Int64(col0 % self.head_dim) * elem_bytes
+                row_i64 = Int64(row_coord[0])
+                for blk in cutlass.range_constexpr(self.num_vec_blocks):
+                    head_id = blk * heads_per_block + head_in_block
+                    dst_addr = (
+                        mDst[head_id]
+                        + row_i64 * mDst[num_heads + head_id]
+                        + in_head_bytes
+                    )
+                    dst = cute.make_tensor(
+                        cute.make_ptr(
+                            mY.element_type,
+                            dst_addr,
                             cute.AddressSpace.gmem,
                             assumed_align=16,
                         ),
@@ -305,9 +336,10 @@ def rmsnorm_interleaved_rope_block_cols(H: int) -> int:
     return 8 * _threads_per_row(H)
 
 
-def _launch(x, weight, cos_sin_cache, eps, head_dim, out, dst_table) -> None:
+def _launch(
+    x, weight, cos_sin_cache, eps, head_dim, out, dst_table, blocked: int = 0
+) -> None:
     M, H = x.shape
-    blocked = dst_table is not None
     key = (x.dtype, H, head_dim, blocked)
     compiled = _COMPILE_CACHE.get(key)
     if compiled is None:
@@ -367,7 +399,7 @@ def fused_rmsnorm_interleaved_rope_(
     ``cos_sin_cache`` is [seq_len, head_dim] fp32 (cos | sin of each pair); bit-identical
     to ``flashinfer.norm.rmsnorm`` then FlashInfer's interleaved cos/sin-cache RoPE.
     """
-    _launch(x, weight, cos_sin_cache, eps, head_dim, x, None)
+    _launch(x, weight, cos_sin_cache, eps, head_dim, x, None, blocked=0)
     return x
 
 
@@ -382,4 +414,23 @@ def fused_rmsnorm_interleaved_rope_into_blocks(
     """``fused_rmsnorm_interleaved_rope_`` written elsewhere, ``x`` untouched: columns
     [i * B, (i + 1) * B) go to the contiguous [M, B] block at address ``dst_table[i]``
     (int64, CUDA), B = ``rmsnorm_interleaved_rope_block_cols(H)``."""
-    _launch(x, weight, cos_sin_cache, eps, head_dim, x, dst_table)
+    _launch(x, weight, cos_sin_cache, eps, head_dim, x, dst_table, blocked=1)
+
+
+def fused_rmsnorm_interleaved_rope_into_head_blocks(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    eps: float,
+    head_dim: int,
+    head_dst_table: torch.Tensor,
+) -> None:
+    """``fused_rmsnorm_interleaved_rope_`` scattered per head directly into arbitrary
+    Ulysses exchange blocks, ``x`` untouched.
+
+    ``head_dst_table`` is a 1-D int64 CUDA tensor of length ``2 * num_heads`` packing
+    ``[head_base_ptr[0..nh-1], head_row_stride_bytes[0..nh-1]]``. Supports any head
+    grouping (e.g. 2-head, 1-head, or non-uniform blocks) with the exact same
+    bit-identical reduction and rotation as ``fused_rmsnorm_interleaved_rope_``.
+    """
+    _launch(x, weight, cos_sin_cache, eps, head_dim, x, head_dst_table, blocked=2)

@@ -473,6 +473,7 @@ class TestMxfp4CutlassTpShard(CustomTestCase):
         M.__init__(em)
         M.__init__(ff)
         em._weights_loaded, em.model, ff.quantize_experts_on_load = False, M(), False
+        ff.persistent_experts = None
         ff.first_local_expert_id, ff.end_local_expert_id = 0, 32
         ff.experts, em.model.ff = M(), ff
         ff.experts.num_local_experts, ff.experts.quant_method = 32, None

@@ -3,6 +3,7 @@ from sglang.srt.configs.bailing_hybrid import BailingHybridConfig, BailingMoeV3V
 from sglang.srt.configs.bailing_moe_v2 import BailingMM2Config
 from sglang.srt.configs.beam import BeamConfig
 from sglang.srt.configs.chatglm import ChatGLMConfig
+from sglang.srt.configs.clover_moe import CloverMoeConfig
 from sglang.srt.configs.cohere2_moe import Cohere2MoeConfig
 from sglang.srt.configs.cosmos3 import (
     Cosmos3Config,
@@ -25,7 +26,7 @@ from sglang.srt.configs.gigachat4 import GigaChat4Config
 from sglang.srt.configs.gigachat35 import GigaChat35Config
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
 from sglang.srt.configs.granitemoehybrid import GraniteMoeHybridConfig
-from sglang.srt.configs.hy_v4 import HYV4Config
+from sglang.srt.configs.hy_v4 import HYV4Config, HYV4VLConfig, HYV4VLVisionConfig
 from sglang.srt.configs.hy_v4_flash import HYV4FlashConfig, HYV4FlashTextConfig
 from sglang.srt.configs.inkling import (
     InklingAudioConfig,
@@ -116,6 +117,7 @@ __all__ = [
     "Ernie5_5_MoeConfig",
     "ExaoneConfig",
     "ChatGLMConfig",
+    "CloverMoeConfig",
     "Cohere2MoeConfig",
     "Cosmos3Config",
     "Cosmos3EdgeConfig",
@@ -169,6 +171,8 @@ __all__ = [
     "GigaChat35Config",
     "GraniteMoeHybridConfig",
     "HYV4Config",
+    "HYV4VLConfig",
+    "HYV4VLVisionConfig",
     "HYV4FlashConfig",
     "HYV4FlashTextConfig",
     "MambaConfig",

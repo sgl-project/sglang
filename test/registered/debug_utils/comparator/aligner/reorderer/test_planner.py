@@ -29,16 +29,20 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, stage="weekly", runner_config="cpu")
 
 
+def _cp_tp_rank_zero():
+    return [
+        {
+            ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
+            ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
+        }
+    ]
+
+
 class TestComputeReordererPlans:
     def test_compute_reorderer_plans_zigzag(self) -> None:
         """s[cp:zigzag] produces a ReordererPlan."""
         dim_specs = parse_dims("b s[cp:zigzag] h[tp]").dims
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_rank_zero()
         plans = compute_reorderer_plans(
             dim_specs=dim_specs, parallel_infos=parallel_infos
         )
@@ -51,12 +55,7 @@ class TestComputeReordererPlans:
     def test_compute_reorderer_plans_thd_zigzag(self) -> None:
         """t[cp:zigzag] produces a ZigzagToNaturalThdParams plan."""
         dim_specs = parse_dims("t[cp:zigzag] h[tp]").dims
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_rank_zero()
         thd_global_seq_lens: list[int] = [100, 64, 92]
         plans = compute_reorderer_plans(
             dim_specs=dim_specs,
@@ -81,12 +80,7 @@ class TestComputeReordererPlans:
     def test_thd_zigzag_without_seq_lens_raises(self) -> None:
         """t[cp:zigzag] without thd_global_seq_lens raises ValueError."""
         dim_specs = parse_dims("t[cp:zigzag] h[tp]").dims
-        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-            {
-                ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-            },
-        ]
+        parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_rank_zero()
         with pytest.raises(ValueError, match="thd_global_seq_lens is required"):
             compute_reorderer_plans(dim_specs=dim_specs, parallel_infos=parallel_infos)
 
@@ -94,12 +88,7 @@ class TestComputeReordererPlans:
         """t[cp:natural] and t[cp] produce no reorder plans."""
         for dims_str in ["t[cp:natural] h[tp]", "t[cp] h[tp]"]:
             dim_specs = parse_dims(dims_str).dims
-            parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-                {
-                    ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                    ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                },
-            ]
+            parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_rank_zero()
             plans = compute_reorderer_plans(
                 dim_specs=dim_specs, parallel_infos=parallel_infos
             )
@@ -109,12 +98,7 @@ class TestComputeReordererPlans:
         """s[cp] and s[cp:natural] produce no reorder plans."""
         for dims_str in ["b s[cp] h[tp]", "b s[cp:natural] h[tp]"]:
             dim_specs = parse_dims(dims_str).dims
-            parallel_infos: list[dict[ParallelAxis, AxisInfo]] = [
-                {
-                    ParallelAxis.CP: AxisInfo(axis_rank=0, axis_size=2),
-                    ParallelAxis.TP: AxisInfo(axis_rank=0, axis_size=2),
-                },
-            ]
+            parallel_infos: list[dict[ParallelAxis, AxisInfo]] = _cp_tp_rank_zero()
             plans = compute_reorderer_plans(
                 dim_specs=dim_specs, parallel_infos=parallel_infos
             )
