@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional, Sequence
+from typing import TYPE_CHECKING, Optional, Sequence
 
 import msgspec
 import torch
@@ -13,7 +13,7 @@ from sglang.srt.utils.device import async_h2d, is_cuda, rows_where
 
 from ..batch_layout import seed_and_commit_masks
 from ..config import SYNTHID_CONFIG_FIELDS, WatermarkRequestConfig
-from ..interface import NO_WATERMARK_VIEW_FIELDS, SampleWatermark, VerifyWatermark
+from ..interface import SampleWatermark, VerifyWatermark
 from .algorithm import SynthIDConfig
 from .watermark import FilterProbs, SynthIDWatermark
 
@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.sampling.sampling_params import SamplingParams
     from sglang.srt.sampling.verify_accept import VerifyAccept
+    from sglang.srt.sampling.verify_rows import VerifyRows
 
 
 class SynthIDRows(msgspec.Struct, frozen=True):
@@ -189,6 +190,20 @@ class SynthIDEngine:
         self.watermark = watermark
         self.allow_fused_sample = allow_fused_sample
 
+    def handoff_settings(self, features: ExecFeatures) -> dict[str, object]:
+        return {
+            name: getattr(self.watermark.config, name) for name in SYNTHID_CONFIG_FIELDS
+        }
+
+    def seed_disagg_decode(self, reqs: Sequence[Req], features: ExecFeatures) -> None:
+        state = self.watermark.state
+        slots = async_h2d(
+            [req.kv.req_pool_idx for req in reqs],
+            dtype=torch.int64,
+            device=state.context.device,
+        )
+        state.seed(slots, [req.output_ids for req in reqs])
+
     def bind_sample(self, forward_batch: ForwardBatch) -> Optional[SynthIDSample]:
         rows = forward_batch.sampling_info.watermark
         if rows is None:
@@ -200,9 +215,7 @@ class SynthIDEngine:
             allow_fused_sample=self.allow_fused_sample,
         )
 
-    def bind_verify(
-        self, rows: Optional[SynthIDRows], *, full_mask: bool
-    ) -> Optional[SynthIDVerify]:
+    def bind_verify(self, rows: Optional[SynthIDRows]) -> Optional[SynthIDVerify]:
         if rows is None:
             return None
         return SynthIDVerify(self.watermark, rows)
@@ -322,9 +335,6 @@ class SynthIDSample(SampleWatermark):
 
 
 class SynthIDVerify(VerifyWatermark):
-    """``check_server_args`` requires rejection sampling, which allows only
-    topk=1 drafts, so each row's draft is a chain whatever ``custom_mask`` holds."""
-
     def __init__(self, watermark: SynthIDWatermark, rows: SynthIDRows) -> None:
         self.watermark = watermark
         self.rows = rows
@@ -339,10 +349,7 @@ class SynthIDVerify(VerifyWatermark):
         *,
         sampling_info: SamplingBatchInfo,
         req_pool_indices: torch.Tensor,
-        draft_tokens: torch.Tensor,
-        positions: torch.Tensor,
-        draft_token_num: int,
-        custom_mask: Optional[torch.Tensor],
+        verify_rows: VerifyRows,
         keep_logits: bool,
     ) -> torch.Tensor:
         if keep_logits:
@@ -355,9 +362,9 @@ class SynthIDVerify(VerifyWatermark):
             logits,
             rows.take(sampling_info.temperatures),
             rows.take(req_pool_indices),
-            rows.take(draft_tokens.reshape(-1, draft_token_num)),
+            rows.take(verify_rows.draft_tokens),
             request_rows=rows.take_index,
-            filter_probs=_request_filter(sampling_info, rows, width=draft_token_num),
+            filter_probs=_request_filter(sampling_info, rows, width=verify_rows.width),
         )
         return logits
 
@@ -368,11 +375,6 @@ class SynthIDVerify(VerifyWatermark):
             rows.take(accept.accept_tokens()),
             rows.take(accept.accept_lens),
         )
-
-
-def watermark_view_fields(rows: SynthIDRows) -> dict[str, Any]:
-    # check_server_args refuses the NV mega runtime, the fields' only reader.
-    return NO_WATERMARK_VIEW_FIELDS
 
 
 def check_server_args(cfg: ResolvingConfig) -> None:
@@ -394,19 +396,28 @@ def check_server_args(cfg: ResolvingConfig) -> None:
         )
     if cfg.speculative_algorithm is None:
         return
-    if cfg.speculative_algorithm not in ("EAGLE", "EAGLE3"):
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+    algorithm = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+    if cfg.speculative_algorithm in ("EAGLE", "EAGLE3"):
+        if (
+            cfg.speculative_eagle_topk != 1
+            or cfg.speculative_accept_threshold_single != 1.0
+            or cfg.speculative_accept_threshold_acc != 1.0
+        ):
+            raise ValueError(
+                "SynthID with EAGLE or EAGLE3 requires --speculative-eagle-topk 1 "
+                "and acceptance thresholds of 1"
+            )
+    elif not algorithm.supports_watermark_block_verify():
         raise ValueError(
-            "--watermark-algorithm synthid supports speculative decoding only "
-            f"with EAGLE or EAGLE3, got {cfg.speculative_algorithm!r}"
+            f"--watermark-algorithm synthid does not support speculative algorithm {algorithm.name}"
         )
-    # Rejection sampling emits from the watermarked target distribution
-    # whatever the draft proposes, from whichever vocabulary.
-    if not cfg.speculative_use_rejection_sampling:
-        raise ValueError(
-            "--watermark-algorithm synthid with speculative decoding requires "
-            "--speculative-use-rejection-sampling"
-        )
-    if cfg.speculative_num_draft_tokens > MAX_CHAIN_WIDTH:
+    from sglang.srt.arg_groups.model_override_base import record_of
+    from sglang.srt.arg_groups.overrides import max_speculative_num_draft_tokens
+
+    max_draft_tokens = max_speculative_num_draft_tokens(record_of(cfg))
+    if max_draft_tokens is None or max_draft_tokens > MAX_CHAIN_WIDTH:
         raise ValueError(
             "--watermark-algorithm synthid supports at most "
             f"{MAX_CHAIN_WIDTH} --speculative-num-draft-tokens"

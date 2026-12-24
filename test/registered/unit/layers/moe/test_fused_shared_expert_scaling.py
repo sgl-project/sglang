@@ -4,7 +4,7 @@ from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.runtime_context import get_model
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=24, suite="base-a-test-cpu")
+register_cpu_ci(est_time=62, suite="base-a-test-cpu")
 
 import unittest
 from types import SimpleNamespace
@@ -19,7 +19,7 @@ from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.model_runner_components import moe_ep_setup
 from sglang.srt.models import deepseek_v2 as deepseek_v2_module
 from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -113,12 +113,12 @@ class TestFusedSharedExpertScaling(CustomTestCase):
                     moe = SimpleNamespace(
                         routed_scaling_factor=self.ROUTED_SCALING_FACTOR,
                         routed_scaling_factor_fused_in_topk=folded_in_topk,
+                        moe_a2a_backend=MoeA2ABackend.DEEPEP,
                     )
                     state = _StateDict()
                     state.hidden_states_after_combine = routed.clone()
                     state.shared_output = shared.clone() if has_shared else None
-                    with get_flags().moe.override(a2a_backend=MoeA2ABackend.DEEPEP):
-                        DeepseekV2MoE.op_output(moe, state)
+                    DeepseekV2MoE.op_output(moe, state)
 
                     expected = routed * (
                         1.0 if folded_in_topk else self.ROUTED_SCALING_FACTOR

@@ -16,10 +16,14 @@ from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeK
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mooncake_utils import (
+    attach_mooncake_transport,
+    engine_writes,
+    peer_layout,
+)
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _ROOM = 7
 _INDEX_PAGE_BYTES = 64 * (128 + 4)
@@ -48,7 +52,6 @@ def _manager(rank, size, sources, destinations):
     mgr.is_hybrid_mla_backend = False
     mgr.enable_custom_mem_pool = False
     mgr.max_transfer_batch_indices = 0
-    mgr.state_strides_validated = set()
     mgr.request_status = {_ROOM: KVPoll.Transferring}
     mgr.kv_args = SimpleNamespace(
         state_types=[StateType.DSA],
@@ -66,24 +69,20 @@ def _manager(rank, size, sources, destinations):
             ctypes.memmove(dst, src, length)
         return 0
 
-    attach_mooncake_transport(
+    layout = peer_layout(
+        state_item_lens=[[_INDEX_PAGE_BYTES if len(x) else 0 for x in destinations]],
+        state_dim_per_tensor=[[]],
+        state_layer_ids=[[]],
+    )
+    peers = attach_mooncake_transport(
         mgr,
         engine_writes(copy_blocks),
         state=mgr.kv_args.state_data_ptrs,
         peer_state=[[x.ctypes.data for x in destinations]],
         sessions=("cpu",),
+        layout=layout,
     )
-    peer = SimpleNamespace(
-        dst_state_data_ptrs=[[x.ctypes.data for x in destinations]],
-        dst_state_item_lens=[
-            [_INDEX_PAGE_BYTES if len(x) else 0 for x in destinations]
-        ],
-        dst_state_dim_per_tensor=[[]],
-        dst_state_layer_ids=[[]],
-        dst_attn_tp_size=1,
-        requires_dcp_relayout=False,
-    )
-    return mgr, peer
+    return mgr, peers["cpu"]
 
 
 def _send_state(mgr, peer, src_pages, dst_pages):
@@ -99,7 +98,7 @@ def _send_state(mgr, peer, src_pages, dst_pages):
             ),
             [src_pages],
             executor=None,
-            target_rank_registration_info=peer,
+            peer=peer,
         )
 
 
@@ -142,7 +141,7 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
             ),
         ):
             self.assertEqual(
-                mgr._get_dsa_cache_transfer_skip_flags(peer), (False, False)
+                mgr._get_dsa_cache_transfer_skip_flags(peer.layout), (False, False)
             )
         self.assertEqual(_send_state(mgr, peer, logical, dst_pages), 0)
         return sum(length for _, _, length in mgr.blocks)
@@ -176,10 +175,10 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         sender.trace_ctx = Mock()
         sender.conclude_state = None
         sender._transfer_start_time = None
-        sender._early_send_wait_event = None
+        sender._next_send_wait_event = None
         sender._transfer_metric = KVTransferMetric()
         sender._transfer_num_kv_indices = 0
-        sender._transfer_num_state_indices = 0
+        sender._transfer_state_bytes = 0
         full_pages = np.array([3, 6, 4, 9, 12], dtype=np.int32)
         with patch(
             "sglang.srt.disaggregation.common.conn.get_parallel",
@@ -196,7 +195,7 @@ class TestDSAShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         self.assertTrue(calls[0].args[3])
         self.assertEqual(len(calls[0].args[1]), 0)
         self.assertEqual(sender._transfer_num_kv_indices, 0)
-        self.assertEqual(sender._transfer_num_state_indices, 1)
+        self.assertEqual(sender._transfer_state_bytes, _INDEX_PAGE_BYTES)
         np.testing.assert_array_equal(calls[0].kwargs["state_indices"][0], full_pages)
         self.assertEqual(_send_state(mgr, peer, full_pages, [7, 2, 4, 8, 11]), 0)
         expected = np.full_like(dst[0], 0xA5)
