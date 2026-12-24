@@ -9,55 +9,64 @@
 namespace sglang {
 
 #if !defined(USE_ROCM) && defined(CUDA_VERSION) && CUDA_VERSION >= 12080
-#if CUDA_VERSION >= 13000
-using CudaMemcpyBatchPtr = const void*;
-using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
-    CudaMemcpyBatchPtr*,
-    CudaMemcpyBatchPtr*,
-    const size_t*,
-    size_t,
-    cudaMemcpyAttributes*,
-    size_t*,
-    size_t,
-    cudaStream_t);
-#else
-using CudaMemcpyBatchPtr = void*;
-using CudaMemcpyBatchAsyncFn = cudaError_t (*)(
-    CudaMemcpyBatchPtr*,
-    CudaMemcpyBatchPtr*,
-    size_t*,
-    size_t,
-    cudaMemcpyAttributes*,
-    size_t*,
-    size_t,
-    size_t*,
-    cudaStream_t);
-#endif
+// CUDA 13.0 removed failIdx from cudaMemcpyBatchAsync. Dispatch by the runtime
+// version of the libcudart that exports the dlsym'd symbol, not compile-time CUDA_VERSION.
+using CudaMemcpyBatchAsyncFnV13 = cudaError_t (*)(
+    void* const*, const void* const*, const size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, cudaStream_t);
+using CudaMemcpyBatchAsyncFnV12 =
+    cudaError_t (*)(void**, void**, size_t*, size_t, cudaMemcpyAttributes*, size_t*, size_t, size_t*, cudaStream_t);
 
-inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncFn {
-  static CudaMemcpyBatchAsyncFn cuda_memcpy_batch_async = []() {
+struct CudaMemcpyBatchAsyncEntry {
+  void* symbol = nullptr;
+  int runtime_version = 0;
+};
+
+inline auto get_cuda_memcpy_batch_async() -> CudaMemcpyBatchAsyncEntry {
+  static const auto entry = []() -> CudaMemcpyBatchAsyncEntry {
     void* symbol = dlsym(RTLD_DEFAULT, "cudaMemcpyBatchAsync");
-    return reinterpret_cast<CudaMemcpyBatchAsyncFn>(symbol);
+    Dl_info info{};
+    if (symbol == nullptr || dladdr(symbol, &info) == 0 || info.dli_fname == nullptr) {
+      return {};
+    }
+
+    // The JIT module may link a different libcudart. Query the DSO that owns the copy symbol.
+    void* handle = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == nullptr) {
+      return {};
+    }
+    void* version_symbol = dlsym(handle, "cudaRuntimeGetVersion");
+    Dl_info version_info{};
+    CudaMemcpyBatchAsyncEntry result;
+    if (version_symbol != nullptr && dladdr(version_symbol, &version_info) != 0 &&
+        version_info.dli_fbase == info.dli_fbase) {
+      auto get_version = reinterpret_cast<decltype(&cudaRuntimeGetVersion)>(version_symbol);
+      if (get_version(&result.runtime_version) == cudaSuccess) {
+        result.symbol = symbol;
+      }
+    }
+    dlclose(handle);
+    return result;
   }();
-  return cuda_memcpy_batch_async;
+  return entry;
 }
 
 inline auto call_cuda_memcpy_batch_async(
-    CudaMemcpyBatchAsyncFn copy_fn,
-    CudaMemcpyBatchPtr* dsts,
-    CudaMemcpyBatchPtr* srcs,
+    const CudaMemcpyBatchAsyncEntry& entry,
+    void** dsts,
+    void** srcs,
     size_t* sizes,
     size_t count,
     cudaMemcpyAttributes* attrs,
     size_t* attrs_idxs,
     size_t num_attrs,
     cudaStream_t stream) -> cudaError_t {
-#if CUDA_VERSION >= 13000
-  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
-#else
+  if (entry.runtime_version >= 13000) {
+    auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV13>(entry.symbol);
+    return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, stream);
+  }
+  auto fn = reinterpret_cast<CudaMemcpyBatchAsyncFnV12>(entry.symbol);
   size_t fail_idx = std::numeric_limits<size_t>::max();
-  return copy_fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
-#endif
+  return fn(dsts, srcs, sizes, count, attrs, attrs_idxs, num_attrs, &fail_idx, stream);
 }
 #endif
 
@@ -185,9 +194,13 @@ inline bool try_copy_page_first_pages_batch(
   return false;
 #else
   host::RuntimeCheck(src_ptrs.size() == dst_ptrs.size(), "Source and destination tensors must have the same count");
+  // cudaMemcpyBatchAsync forbids the legacy default stream. Use cudaMemcpyAsync on the same stream instead.
+  if (stream == nullptr || stream == cudaStreamLegacy) {
+    return false;
+  }
   constexpr size_t kLargeCopyThresholdBytes = 128 * 1024;
-  thread_local std::vector<CudaMemcpyBatchPtr> batch_srcs;
-  thread_local std::vector<CudaMemcpyBatchPtr> batch_dsts;
+  thread_local std::vector<void*> batch_srcs;
+  thread_local std::vector<void*> batch_dsts;
   thread_local std::vector<size_t> batch_sizes;
 
   int driver_version = 0;
@@ -196,8 +209,8 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  auto copy_fn = get_cuda_memcpy_batch_async();
-  if (copy_fn == nullptr) {
+  const auto copy_fn = get_cuda_memcpy_batch_async();
+  if (copy_fn.symbol == nullptr || copy_fn.runtime_version < 12080) {
     return false;
   }
 
@@ -237,7 +250,7 @@ inline bool try_copy_page_first_pages_batch(
     return false;
   }
 
-  std::vector<size_t> attrs_idxs(1, 0);
+  size_t attrs_idx = 0;
   cudaMemcpyAttributes attrs{};
   attrs.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
   attrs.srcLocHint.type = cudaMemLocationTypeDevice;
@@ -253,7 +266,7 @@ inline bool try_copy_page_first_pages_batch(
       batch_sizes.data(),
       batch_sizes.size(),
       &attrs,
-      attrs_idxs.data(),
+      &attrs_idx,
       1,
       stream);
   if (err == cudaErrorNotSupported || err == cudaErrorCallRequiresNewerDriver || err == cudaErrorInvalidValue) {
@@ -407,6 +420,18 @@ struct HiCacheStagedWriteBackKernel {
   }
 };
 
+template <int64_t kGroupBytes, bool kIsMLA>
+inline void
+launch_page_unified_relayout(const HicachePageUnifiedRelayoutParams& params, const uint8_t index_bits, DLDevice dev) {
+  using namespace host;
+  // Grid-stride traversal keeps large transfers within CUDA's grid limits.
+  constexpr uint32_t kThreads = 256;
+  const auto blocks = static_cast<uint32_t>(std::min<uint64_t>(div_ceil(params.total_vecs, uint64_t{kThreads}), 65535));
+  const auto kernel = index_bits == 32 ? hicache_page_unified_relayout_kernel<int32_t, kGroupBytes, kIsMLA>
+                                       : hicache_page_unified_relayout_kernel<int64_t, kGroupBytes, kIsMLA>;
+  LaunchKernel(blocks, kThreads, dev)(kernel, params);
+}
+
 template <int64_t kGroupBytes, bool kIsMLA = false>
 struct HiCachePageUnifiedWriteBackKernel {
   static void
@@ -458,20 +483,61 @@ struct HiCachePageUnifiedWriteBackKernel {
         .num_layers = L.unwrap(),
         .page_size = page_size,
     };
-    // Grid-stride traversal keeps large transfers within CUDA's grid limits.
-    constexpr uint32_t kThreads = 256;
-    const auto blocks =
-        static_cast<uint32_t>(std::min<uint64_t>(div_ceil(params.total_vecs, uint64_t{kThreads}), 65535));
-    const auto kernel = index_dtype.unwrap().bits == 32
-                            ? hicache_page_unified_relayout_kernel<int32_t, kGroupBytes, kIsMLA>
-                            : hicache_page_unified_relayout_kernel<int64_t, kGroupBytes, kIsMLA>;
     const auto dev = device.unwrap();
-    LaunchKernel(blocks, kThreads, dev)(kernel, params);
+    launch_page_unified_relayout<kGroupBytes, kIsMLA>(params, index_dtype.unwrap().bits, dev);
     const auto stream = LaunchKernel::resolve_device(dev);
     // The flattened tensors have one row per page (a single latent cache for MLA).
     if (!try_copy_page_first_pages_batch({staging}, {dst}, dst_ids, P.unwrap(), 1, dev.device_id, stream)) {
       copy_page_first_pages_fallback({staging}, {dst}, dst_ids, P.unwrap(), 1, stream);
     }
+  }
+};
+
+// The relayout alone, into device staging that the direct linker's store reads
+// in place: one run per head group of a page instead of one per token.
+template <int64_t kGroupBytes, bool kIsMLA = false>
+struct HiCachePageUnifiedRelayoutKernel {
+  static void
+  run(const tvm::ffi::TensorView staging,
+      const tvm::ffi::TensorView k_ptr_src,
+      const tvm::ffi::TensorView v_ptr_src,
+      const tvm::ffi::TensorView src_pages,
+      const int64_t num_groups,
+      const int64_t page_size) {
+    using namespace host;
+    auto P = SymbolicSize{"page count"};
+    auto L = SymbolicSize{"layer count"};
+    auto B = SymbolicSize{"page elements"};
+    auto dtype = SymbolicDType{};
+    auto index_dtype = SymbolicDType{};
+    auto device = SymbolicDevice{};
+    TensorMatcher({L}).with_dtype<uint64_t>().with_device<kDLGPU>(device).verify(k_ptr_src);
+    if constexpr (!kIsMLA) {
+      TensorMatcher({L}).with_dtype<uint64_t>().with_device<kDLGPU>(device).verify(v_ptr_src);
+    }
+    TensorMatcher({P}).with_dtype<int32_t, int64_t>(index_dtype).with_device<kDLGPU>(device).verify(src_pages);
+    TensorMatcher({P, B}).with_dtype(dtype).with_device<kDLGPU>(device).verify(staging);
+    RuntimeCheck(num_groups > 0 && page_size > 0 && L.unwrap() > 0, "Page-unified relayout: invalid dimensions");
+    RuntimeCheck(!kIsMLA || num_groups == 1, "Page-unified MLA relayout: expected one latent group");
+    constexpr int64_t kComponents = kIsMLA ? 1 : 2;
+    RuntimeCheck(
+        B.unwrap() * dtype_bytes(dtype.unwrap()) == num_groups * L.unwrap() * kComponents * page_size * kGroupBytes,
+        "Page-unified relayout: page byte size mismatch");
+    RuntimeCheck(reinterpret_cast<uintptr_t>(staging.data_ptr()) % 16 == 0, "Staging must be 16-byte aligned");
+    if (P.unwrap() == 0) {
+      return;
+    }
+    const auto params = HicachePageUnifiedRelayoutParams{
+        .staging = staging.data_ptr(),
+        .k_ptr_src = k_ptr_src.data_ptr(),
+        .v_ptr_src = kIsMLA ? nullptr : v_ptr_src.data_ptr(),
+        .src_pages = src_pages.data_ptr(),
+        .total_vecs = static_cast<uint64_t>(P.unwrap()) * B.unwrap() * dtype_bytes(dtype.unwrap()) / 16,
+        .num_groups = num_groups,
+        .num_layers = L.unwrap(),
+        .page_size = page_size,
+    };
+    launch_page_unified_relayout<kGroupBytes, kIsMLA>(params, index_dtype.unwrap().bits, device.unwrap());
   }
 };
 

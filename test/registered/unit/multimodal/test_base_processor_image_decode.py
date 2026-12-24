@@ -16,13 +16,15 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 import asyncio
 import concurrent.futures
 import io
+import sys
+import types
 import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
 import requests
 import torch
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
 
 from sglang.srt.multimodal import media_io
 from sglang.srt.multimodal.modality import Modality
@@ -56,6 +58,24 @@ def _jpeg_bytes(size=(8, 8)) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(arr, "RGB").save(buf, format="JPEG", quality=90, subsampling=2)
     return buf.getvalue()
+
+
+def _encode_with_orientation(fmt: str, orientation: int, size=(16, 8)) -> bytes:
+    arr = (np.random.RandomState(0).rand(size[1], size[0], 3) * 255).astype("uint8")
+    img = Image.fromarray(arr, "RGB")
+    exif = Image.Exif()
+    exif[ExifTags.Base.Orientation] = orientation
+    buf = io.BytesIO()
+    img.save(buf, format=fmt, exif=exif)
+    return buf.getvalue()
+
+
+def _fake_torchcodec(decode_jpeg):
+    decoders = types.ModuleType("torchcodec.decoders")
+    decoders.decode_jpeg = decode_jpeg
+    torchcodec = types.ModuleType("torchcodec")
+    torchcodec.decoders = decoders
+    return {"torchcodec": torchcodec, "torchcodec.decoders": decoders}
 
 
 def _is_decoded(img: Image.Image) -> bool:
@@ -127,14 +147,16 @@ class TestLoadSingleItemImageDecode(CustomTestCase):
     def test_gpu_jpeg_path_returns_rgb_for_mixed_grayscale_and_rgb(self):
         """#26751: a mixed JPEG batch must reach the processor as 3 channels.
 
-        Execute torchvision's real decoder on CPU at the CUDA boundary, so
-        CPU CI checks the selected color mode and resulting pixels together.
+        Stand in torchvision's CPU decoder for torchcodec's CUDA one, so CPU
+        CI checks the selected color mode and resulting pixels together.
         """
         from torchvision.io import ImageReadMode, decode_jpeg
 
-        def decode_on_cpu(data, **kwargs):
-            self.assertEqual(kwargs.pop("device"), "cuda")
-            return decode_jpeg(data, **kwargs)
+        def decode_on_cpu(data, *, mode, device):
+            self.assertEqual(device, "cuda")
+            self.assertEqual(mode, "RGB")
+            encoded = torch.frombuffer(bytearray(data), dtype=torch.uint8)
+            return decode_jpeg(encoded, mode=ImageReadMode.RGB)
 
         outputs = []
         for mode in ("L", "RGB"):
@@ -148,13 +170,39 @@ class TestLoadSingleItemImageDecode(CustomTestCase):
             )
             with (
                 patch.object(media_io, "is_jpeg_with_cuda", return_value=True),
-                patch("torchvision.io.decode_jpeg", side_effect=decode_on_cpu),
+                patch.dict(sys.modules, _fake_torchcodec(decode_on_cpu)),
             ):
                 actual = media_io._load_image(data, gpu_image_decode=True)
             self.assertIsInstance(actual, torch.Tensor)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             outputs.append(actual)
         self.assertEqual(torch.stack(outputs).shape, (2, 3, 8, 8))
+
+    def test_gpu_jpeg_decode_failure_falls_back_to_pil(self):
+        data = _jpeg_bytes()
+        media_io._warn_gpu_jpeg_fallback.cache_clear()
+        decode = Mock(side_effect=RuntimeError("nvJPEG failed"))
+        with (
+            patch.object(media_io, "is_cuda", return_value=True),
+            patch.dict(sys.modules, _fake_torchcodec(decode)),
+        ):
+            image, _ = media_io.load_image(data, gpu_image_decode=True)
+
+        self.assertIsInstance(image, Image.Image)
+        reference = Image.open(io.BytesIO(data))
+        np.testing.assert_array_equal(np.asarray(image), np.asarray(reference))
+
+    def test_gpu_jpeg_decode_without_torchcodec_falls_back_to_pil(self):
+        """Hosts where torchcodec is missing or fails to load still serve JPEGs."""
+        data = _jpeg_bytes()
+        media_io._warn_gpu_jpeg_fallback.cache_clear()
+        with (
+            patch.object(media_io, "is_cuda", return_value=True),
+            patch.dict(sys.modules, {"torchcodec": None, "torchcodec.decoders": None}),
+        ):
+            image, _ = media_io.load_image(data, gpu_image_decode=True)
+
+        self.assertIsInstance(image, Image.Image)
 
 
 class TestTransformersAutoImageLoad(CustomTestCase):
@@ -165,9 +213,11 @@ class TestTransformersAutoImageLoad(CustomTestCase):
         processor = object.__new__(TransformersAutoMultimodalProcessor)
         with (
             patch.object(media_io, "is_cuda", return_value=True),
-            patch(
-                "torchvision.io.decode_jpeg",
-                return_value=torch.zeros((3, 8, 8), dtype=torch.uint8),
+            patch.dict(
+                sys.modules,
+                _fake_torchcodec(
+                    Mock(return_value=torch.zeros((3, 8, 8), dtype=torch.uint8))
+                ),
             ),
         ):
             images = processor._load_images([_jpeg_bytes()])
@@ -175,6 +225,71 @@ class TestTransformersAutoImageLoad(CustomTestCase):
         self.assertEqual(len(images), 1)
         self.assertIsInstance(images[0], Image.Image)
         self.assertEqual(images[0].mode, "RGB")
+
+
+class TestExifOrientation(CustomTestCase):
+    def test_pil_decode_applies_exif_orientation(self):
+        """Non-regression test for https://github.com/sgl-project/sglang/issues/33464 (PIL path).
+
+        Phone photos store landscape pixels plus an Orientation tag; the model
+        must see the upright image a viewer shows, not the raw stored pixels.
+        """
+        for fmt in ("JPEG", "PNG", "WEBP"):
+            for orientation in range(1, 9):
+                with self.subTest(fmt=fmt, orientation=orientation):
+                    data = _encode_with_orientation(fmt, orientation)
+                    image = _StubProcessor._load_single_item(data, Modality.IMAGE)
+                    reference = ImageOps.exif_transpose(Image.open(io.BytesIO(data)))
+                    self.assertEqual(image.size, reference.size)
+                    np.testing.assert_array_equal(
+                        np.asarray(image), np.asarray(reference.convert("RGB"))
+                    )
+
+    def test_pil_input_is_oriented_without_mutating_caller_image(self):
+        """Engine callers pass PIL images they still own; orientation must not
+        rotate their object in place."""
+        data = _encode_with_orientation("JPEG", 6, size=(16, 8))
+        caller_image = Image.open(io.BytesIO(data))
+        image, image_size = media_io.load_image(caller_image, gpu_image_decode=False)
+
+        self.assertEqual(image.size, (8, 16))
+        self.assertEqual(image_size, (8, 16))
+        self.assertEqual(caller_image.size, (16, 8))
+        self.assertEqual(caller_image.getexif()[ExifTags.Base.Orientation], 6)
+
+    def test_unrotated_image_is_not_copied(self):
+        """Pillow's exif_transpose copies even when there is nothing to undo."""
+        data = _encode_with_orientation("JPEG", 1)
+        image = Image.open(io.BytesIO(data))
+        image.load()
+        self.assertIs(media_io._apply_exif_orientation(image), image)
+
+    def test_opted_out_processor_keeps_stored_orientation(self):
+        """Processors whose GPU decoder ignores EXIF (nvImageCodec) opt out, so
+        every decode path, torchcodec included, must leave the pixels as stored."""
+
+        class _NoExifProcessor(_StubProcessor):
+            gpu_image_decode = True
+            apply_exif_orientation = False
+
+        data = _encode_with_orientation("JPEG", 6, size=(16, 8))
+        decode = Mock()
+        with (
+            patch.object(media_io, "is_cuda", return_value=True),
+            patch.dict(sys.modules, _fake_torchcodec(decode)),
+        ):
+            image = _NoExifProcessor._load_single_item(data, Modality.IMAGE)
+
+        decode.assert_not_called()
+        self.assertEqual(image.size, (16, 8))
+
+    def test_malformed_exif_is_treated_as_no_rotation(self):
+        data = _jpeg_bytes(size=(16, 8))
+        with patch.object(
+            Image.Image, "getexif", side_effect=SyntaxError("corrupt EXIF")
+        ):
+            image, _ = media_io.load_image(data, gpu_image_decode=False)
+        self.assertEqual(image.size, (16, 8))
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ import logging
 import threading
 import time
 from collections import deque
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import torch
 
@@ -41,6 +41,7 @@ STAGING_COPY_BUFFERS_ALIGNED_16_KEY = "staging_copy_buffers_aligned_16"
 STAGING_WATERMARK_WAIT_S = 0.001
 
 if TYPE_CHECKING:
+    from sglang.srt.disaggregation.common.peer import Peer
     from sglang.srt.disaggregation.decode import DecodeRequest
 
 
@@ -623,7 +624,7 @@ class DecodeStagingHandler:
     def _send_watermark(receiver, session_id: str, watermark) -> None:
         """Send one allocator watermark to a registered prefill session."""
         wm_round, wm_tail = watermark
-        frames = legacy.encode(
+        frames = receiver.encode_to_prefill(
             Watermark(round=wm_round, tail=wm_tail, session_id=session_id)
         )
         for bootstrap_info in receiver.bootstrap_infos:
@@ -697,17 +698,6 @@ class StagingTransferInfo:
         self.ends[idx] = end
 
 
-@dataclasses.dataclass
-class StagingRegisterInfo:
-    """Staging buffer registration info attached to a KVArgsRegisterInfo."""
-
-    base_ptr: int = 0
-    total_size: int = 0
-    # Staging slots stay [all K, all V] after draft buffers alter kv_data_ptrs order;
-    # older peers leave this empty and callers fall back to kv_layer_ids.
-    slot_layer_ids: List[int] = dataclasses.field(default_factory=list)
-
-
 class PrefillStagingStrategy:
     """Prefill-side staging transfer: readiness check + gather-RDMA execution.
 
@@ -733,7 +723,7 @@ class PrefillStagingStrategy:
         req,
         kv_chunk_index_start: int,
         num_chunk_pages: int,
-        session_id: Optional[str] = None,
+        session_id: str,
     ) -> Tuple[bool, int, int, int, int]:
         """Check if staging offset and watermark are ready for this chunk.
 
@@ -741,8 +731,7 @@ class PrefillStagingStrategy:
             req: transfer request with a ``.staging`` attribute.
             kv_chunk_index_start: page-level start index for this chunk.
             num_chunk_pages: number of pages in this chunk.
-            session_id: identifier used for watermark lookup. Falls back to
-                ``req.mooncake_session_id`` when *None* (mooncake compat).
+            session_id: identifier used for watermark lookup.
 
         Returns (ready, chunk_idx, offset, round, end).
         offset == ALLOC_OVERSIZED means permanent failure (fall back to slice).
@@ -769,8 +758,6 @@ class PrefillStagingStrategy:
         c_round = stg.rounds[chunk_idx]
         c_end = stg.ends[chunk_idx]
 
-        if session_id is None:
-            session_id = req.mooncake_session_id
         if not self.kv_manager._is_watermark_ready(session_id, c_round, c_end):
             return (False, chunk_idx, c_offset, c_round, c_end)
 
@@ -778,37 +765,25 @@ class PrefillStagingStrategy:
 
     def transfer(
         self,
-        session_id: str,
+        peer: Peer,
         prefill_kv_indices,
-        dst_staging_ptr: int,
+        dst_staging_offset: int,
         dst_staging_size: int,
-        target_info,
     ) -> int:
-        """Execute staged transfer (gather + RDMA).
-
-        Returns 0 on success, -1 to signal fallback to slice path.
-        """
+        """Gather this chunk into the staging buffer and write it at an offset
+        in the peer's staging ring. Returns 0, or -1 to fall back to slicing."""
         try:
             return self.kv_manager.send_kvcache_staged(
-                session_id,
+                peer,
                 prefill_kv_indices,
-                dst_staging_ptr,
+                dst_staging_offset,
                 dst_staging_size,
-                target_info.dst_tp_rank,
-                target_info.dst_attn_tp_size,
-                target_info.dst_kv_item_len,
-                target_info.dst_kv_layer_ids,
                 staging_buffer=self.staging_buffer,
-                dst_slot_layer_ids=(
-                    target_info.staging.slot_layer_ids
-                    if target_info.staging is not None
-                    else None
-                ),
             )
         except Exception as e:
             raise RuntimeError(
                 f"[Staging] KV transfer via staging buffer failed: {e}. "
-                f"session={session_id}"
+                f"decode={peer.addr}"
             ) from e
 
 
@@ -831,7 +806,7 @@ def _get_custom_mem_pool(device: str):
         logger.info(
             "Staging buffer using cudaMalloc (no custom mem pool). "
             "This works for all GPU architectures. "
-            "For NVLink/MNNVL transport, set SGLANG_MOONCAKE_CUSTOM_MEM_POOL."
+            "For NVLink/MNNVL transport, set SGLANG_CUSTOM_MEM_POOL."
         )
     return custom_mem_pool, pool_type
 
@@ -1001,7 +976,7 @@ def handle_staging_req(
 
     bootstrap_infos = room_bootstrap.get(room)
     if bootstrap_infos:
-        frames = legacy.encode(
+        frames = receiver.encode_to_prefill(
             StagingRsp(
                 room=room,
                 chunk_idx=chunk_idx,
@@ -1090,6 +1065,7 @@ def prefetch_staging_reqs(
     prefetch_sockets: dict,
     requester_pp_rank: Optional[int] = None,
     upto_tokens: Optional[int] = None,
+    encode_request: Optional[Callable[..., List[bytes]]] = None,
 ) -> None:
     """Send STAGING_REQ for all chunks before the prefill forward starts.
 
@@ -1144,6 +1120,12 @@ def prefetch_staging_reqs(
                     session_id=session_id,
                     pp_rank=requester_pp_rank,
                 )
-                prefetch_sockets[ep].send_multipart(legacy.encode(request))
+                prefetch_sockets[ep].send_multipart(
+                    legacy.encode(request)
+                    if encode_request is None
+                    else encode_request(
+                        request, host=tinfo.endpoint, port=tinfo.dst_port
+                    )
+                )
             except Exception:
                 staging_requested.discard(stg_key)
