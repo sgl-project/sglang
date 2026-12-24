@@ -2,6 +2,7 @@
 """Ascend inference kernels for MAGI-2."""
 
 import functools
+import logging
 
 import torch
 
@@ -10,26 +11,6 @@ def apply_sinks(out, lse, sinks):
     # A sink contributes exp(sink) to the denominator and zero to the numerator.
     factor = torch.sigmoid(lse.float() - sinks.float()[:, None]).T
     return (out.float() * factor[..., None]).to(out.dtype)
-
-
-def sink_attention(q, k, v, cu_seqlens, scale, sinks):
-    from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
-        fused_infer_attention_varlen,
-    )
-
-    result = fused_infer_attention_varlen(
-        q,
-        k,
-        v,
-        cu_seqlens,
-        cu_seqlens,
-        softmax_scale=scale,
-        return_softmax_lse=sinks is not None,
-    )
-    if sinks is None:
-        return result
-    out, lse = result
-    return apply_sinks(out, lse, sinks)
 
 
 def grouped_experts(tokens, ids, weights, w13, w2):
@@ -132,3 +113,40 @@ def grid_attention(q, k, v, grid, scale):
         )
         offset = stop
     return out
+
+
+# Compilation is lazy. Remember unsupported backends across all refiner layers.
+_flex_unavailable: set[torch.device] = set()
+
+
+def refiner_attention(q, k, v, grid, scale, attend):
+    from sglang.multimodal_gen import envs
+    from sglang.srt.hardware_backend.npu.utils import is_ascend_950
+
+    mode = envs.SGLANG_DIFFUSION_MAGI2_NPU_REFINER_ATTENTION
+    if mode not in ("auto", "flex", "grid"):
+        raise ValueError(
+            f"Unknown MAGI-2 NPU refiner attention {mode!r}. Expected auto, flex or grid."
+        )
+    if mode == "flex" or (
+        mode == "auto" and q.device not in _flex_unavailable and is_ascend_950()
+    ):
+        try:
+            return attend(
+                q=q.transpose(0, 1)[None],
+                k=k.transpose(0, 1)[None],
+                v=v.transpose(0, 1)[None],
+                grid=grid,
+            )[0].transpose(0, 1)
+        except (torch._dynamo.exc.TorchDynamoException, NotImplementedError) as exc:
+            if mode == "flex" or isinstance(
+                getattr(exc, "inner_exception", None), torch.OutOfMemoryError
+            ):
+                raise
+            _flex_unavailable.add(q.device)
+            logging.getLogger(__name__).warning(
+                "MAGI-2 FlexAttention unavailable on %s. Using packed Ascend FA for the refiner. %s",
+                q.device,
+                exc,
+            )
+    return grid_attention(q, k, v, grid, scale)

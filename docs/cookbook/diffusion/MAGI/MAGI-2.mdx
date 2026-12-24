@@ -340,11 +340,20 @@ sglang generate \
 For a smaller preview, add `--width 448 --height 256`. This generates at
 448x256 directly and skips the refiner.
 
-Set `ep_size` to 8 in the JSON file to use a single expert group. Leave
-`--enable-torch-compile` off. Ascend preview uses fused inference attention
-with log-sum-exp correction for sinks. The optional refiner packs each video
-block's visible key ranges into variable-length attention batches, avoiding
-compiled FlexAttention. These paths still need end-to-end validation on 910C.
+Set `ep_size` to 8 in the JSON file to use a single expert group. Preview uses
+Ascend FA with per-head log-sum-exp correction for attention sinks.
+
+The optional 1080p refiner uses
+`SGLANG_DIFFUSION_MAGI2_NPU_REFINER_ATTENTION` independently of the global
+`--enable-torch-compile` flag.
+
+- `auto` (default) tries compiled FlexAttention on Ascend 950. If compilation
+  is unsupported, the worker falls back to packed Ascend FA. Ascend 910 uses
+  packed Ascend FA directly.
+- `grid` always packs visible key ranges into variable-length Ascend FA batches.
+- `flex` forces compiled FlexAttention and surfaces compiler failures.
+
+The Ascend 950 path is experimental. Preview-only requests skip the refiner.
 
 The first launch downloads the checkpoint. If the repository requires
 authentication, export a Hugging Face token in the server environment.
@@ -501,6 +510,18 @@ first block still runs. Cache-DiT reuses the residual for the remaining preview
 blocks across all four mHC streams. Conditional and negative prompts keep
 separate cache entries. SP ranks share the decision across EP groups.
 The scheduler still runs every step and the refiner runs without caching.
+
+To try adaptive residual thresholds with TaylorSeer, also set
+
+```bash
+export SGLANG_CACHE_DIT_TAYLORSEER=true
+export SGLANG_CACHE_DIT_TS_ORDER=2
+export SGLANG_CACHE_DIT_ADAPTIVE_RDT=true
+```
+
+This experimental mode uses separate histories for conditional and negative
+prompts. Each starts at `SGLANG_CACHE_DIT_RDT` and adjusts its threshold using
+prediction errors on fully computed steps. Histories reset between requests.
 
 For a short trial, add `--num-inference-steps 12` to the preview command.
 Check the `MAGI-2 preview Cache-DiT hits` log for reuse in each branch.

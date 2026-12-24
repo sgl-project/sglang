@@ -701,10 +701,12 @@ class Magi2BlockGridAttention(nn.Module):
 
         if q.device.type == "npu":
             from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                grid_attention,
+                refiner_attention,
             )
 
-            out = grid_attention(q, k, v, grid, self.softmax_scale)
+            out = refiner_attention(
+                q, k, v, grid, self.softmax_scale, self._attend_flex
+            )
         elif _HAS_FFA and not self.dense_fallback:
             # FFA takes the packed [S, H, D] layout directly, with no transpose.
             out = self._attend_ffa(q=q, k=k, v=v, grid=grid)
@@ -768,6 +770,9 @@ class Magi2BlockGridAttention(nn.Module):
                 scale=self.softmax_scale,
                 enable_gqa=self.enable_gqa,
             )
+        return self._attend_flex(q=q, k=k, v=v, grid=grid)
+
+    def _attend_flex(self, *, q, k, v, grid):
         return _compiled_flex_attention()(
             q,
             k,

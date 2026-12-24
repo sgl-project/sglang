@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     # two-rank TP on one host: a row-parallel layer's epilogue kernel reads both
     # ranks' partial sums instead of an all-reduced tensor. Set 0 to all-reduce.
     SGLANG_DIFFUSION_TP_PEER_PARTIALS: bool
+    SGLANG_DIFFUSION_MAGI2_NPU_REFINER_ATTENTION: str
     # cache-dit env vars (primary transformer)
     SGLANG_CACHE_DIT_ENABLED: bool
     SGLANG_CACHE_DIT_FN: int
@@ -129,6 +130,7 @@ if TYPE_CHECKING:
     SGLANG_CACHE_DIT_RDT: float
     SGLANG_CACHE_DIT_MC: int
     SGLANG_CACHE_DIT_TAYLORSEER: bool
+    SGLANG_CACHE_DIT_ADAPTIVE_RDT: bool
     SGLANG_CACHE_DIT_TS_ORDER: int
     SGLANG_CACHE_DIT_DMD: bool
     SGLANG_CACHE_DIT_DMD_HISTORY: int
@@ -418,6 +420,7 @@ _register_bool("SGLANG_DIFFUSION_IPC_KV_GATHER")
 _register_number("SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS", int, 8)
 _register_bool("SGLANG_DIFFUSION_IPC_KV_GATHER_CHECK")
 _register_bool("SGLANG_DIFFUSION_TP_PEER_PARTIALS", "true")
+_register_str("SGLANG_DIFFUSION_MAGI2_NPU_REFINER_ATTENTION", "auto")
 # ================== cache-dit Env Vars ==================
 # Enable cache-dit acceleration for DiT inference
 _register_bool("SGLANG_CACHE_DIT_ENABLED")
@@ -433,6 +436,7 @@ _register_number("SGLANG_CACHE_DIT_RDT", float, 0.24)
 _register_number("SGLANG_CACHE_DIT_MC", int, 3)
 # Enable TaylorSeer calibrator
 _register_bool("SGLANG_CACHE_DIT_TAYLORSEER")
+_register_bool("SGLANG_CACHE_DIT_ADAPTIVE_RDT")
 # TaylorSeer order (1 or 2)
 _register_number("SGLANG_CACHE_DIT_TS_ORDER", int, 1)
 # Enable DMD (Dynamic Mode Decomposition) calibrator (mutually exclusive

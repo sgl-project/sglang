@@ -219,10 +219,16 @@ class Magi2DenoisingStage(DenoisingStage):
         guidance_key: str = "",
         refiner_only: bool = False,
     ) -> None:
-        # scheduler=None: the schedule is per-modality, built in the preparation stage.
-        super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
+        # The base constructor checks cache eligibility before deferring compile.
         self.guidance_key = guidance_key
         self.refiner_only = refiner_only
+        super().__init__(transformer=transformer, scheduler=None, pipeline=pipeline)
+
+    def _cache_dit_requested(self) -> bool:
+        return not self.refiner_only and super()._cache_dit_requested()
+
+    def _cache_dit_requested_for_batch(self, batch: Req) -> bool:
+        return not self.refiner_only and super()._cache_dit_requested_for_batch(batch)
 
     def _owns_compile_warmup_lifecycle(self) -> bool:
         # The base tests whether forward is inherited, so not overriding this would
@@ -238,6 +244,7 @@ class Magi2DenoisingStage(DenoisingStage):
         # Its video/audio guidance does not use batch.do_classifier_free_guidance.
         return (
             self.server_args.pipeline_config.should_use_guidance
+            and not self.server_args.enable_cfg_parallel
             and bool(batch.negative_prompt_embeds)
             and batch.negative_prompt_embeds[0] is not None
         )
@@ -293,18 +300,12 @@ class Magi2DenoisingStage(DenoisingStage):
                 current_timestep=0, attn_metadata=None, forward_batch=batch
             ),
         ):
+            self._maybe_enable_cache_dit_and_torch_compile(len(batch.timesteps), batch)
             return self._denoise(batch, server_args)
 
     def _denoise(self, batch: Req, server_args: ServerArgs) -> Req:
         device = get_local_torch_device()
         video_scale, audio_scale, skimmed_scale = self._scales(batch)
-        # Refresh the context on every preview request, including opt-out
-        # after an enabled request. Keep the short refiner pass exact.
-        if not self.refiner_only and (
-            self._cache_dit_enabled or self._cache_dit_requested_for_batch(batch)
-        ):
-            self._maybe_enable_cache_dit(len(batch.timesteps), batch)
-
         layout = batch.extra["magi2_layout"]
         coords = batch.extra["magi2_coords"]
         prompt = batch.prompt_embeds[0]

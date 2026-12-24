@@ -23,6 +23,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_ulysses_parallel_world_size,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
+    AttentionImpl,
     AttentionRequirements,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
@@ -555,7 +556,7 @@ class Magi2MHC(nn.Module):
 
 
 class Magi2SinkAttention(nn.Module):
-    """``USPAttention``'s varlen paths cannot pass sink logits, so this drives ``FlashAttentionImpl`` directly."""
+    """Use native sinks or correct the packed attention output with its LSE."""
 
     def __init__(
         self,
@@ -637,7 +638,7 @@ class Magi2SinkAttention(nn.Module):
         heads: int,
         kv_heads: int,
         sinks: torch.Tensor | None,
-    ) -> FlashAttentionImpl:
+    ) -> AttentionImpl:
         backend = get_attn_backend(
             self.head_dim,
             dtype,
@@ -646,6 +647,20 @@ class Magi2SinkAttention(nn.Module):
             attention_requirements=AttentionRequirements(packed_varlen=True),
         )
         impl_cls = backend.get_impl_cls()
+        from sglang.multimodal_gen.runtime.layers.attention.backends.ascend_fa import (
+            AscendFAImpl,
+        )
+
+        if issubclass(impl_cls, AscendFAImpl):
+            if self.window_size != (-1, -1):
+                raise NotImplementedError("MAGI-2 NPU preview requires full attention")
+            return impl_cls(
+                num_heads=heads,
+                head_size=self.head_dim,
+                causal=False,
+                softmax_scale=self.softmax_scale,
+                num_kv_heads=kv_heads,
+            )
         # The platform FA resolver can still hand back SDPA, which drops sinks.
         if not issubclass(impl_cls, FlashAttentionImpl):
             raise RuntimeError(
@@ -733,18 +748,20 @@ class Magi2SinkAttention(nn.Module):
         if ulysses:
             q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
-        if q.device.type == "npu":
-            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import (
-                sink_attention,
-            )
+        self._ensure_impl(q.dtype)
+        if q.device.type == "npu" and self.sinks is not None:
+            from sglang.multimodal_gen.runtime.models.dits.magi2_npu import apply_sinks
 
-            if self.window_size != (-1, -1):
-                raise NotImplementedError("MAGI-2 NPU preview requires full attention")
-            out = sink_attention(
-                q, k, v, cu_seqlens, self.softmax_scale, self._local_sinks()
+            out, lse = self._impl.forward_varlen(
+                q,
+                k,
+                v,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                return_softmax_lse=True,
             )
+            out = apply_sinks(out, lse, self._local_sinks())
         else:
-            self._ensure_impl(q.dtype)
             out = self._impl.forward_varlen(
                 q,
                 k,
