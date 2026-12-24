@@ -15,6 +15,7 @@ from transformers import (
     Qwen3_5Config,
 )
 
+from sglang.srt.arg_groups.serving_hook import handle_missing_default_values
 from sglang.srt.configs.bailing_hybrid import BailingHybridConfig
 from sglang.srt.configs.model_config import (
     ModelConfig,
@@ -24,9 +25,11 @@ from sglang.srt.configs.model_config import (
     is_layer_types_hybrid_swa_model,
     load_decision_config,
     register_model_config_factory,
+    resolve_spec_hidden_size,
 )
 from sglang.srt.configs.nemotron_labs_diffusion import NemotronLabsDiffusionConfig
 from sglang.srt.configs.olmo3 import Olmo3Config
+from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
 from sglang.srt.configs.unlimited_ocr_v2 import (
     MAX_PAGE_PROMPT_TOKENS,
     UocrDocumentConfig,
@@ -129,6 +132,35 @@ class TestEmbeddingGemmaConfig(CustomTestCase):
 
 
 class TestDraftModelConfig(CustomTestCase):
+    def _mlu_draft_config(self, requested_method, *, fp8_checkpoint=False):
+        with TemporaryDirectory() as checkpoint:
+            config = LlamaConfig(
+                architectures=["LlamaForCausalLMEagle3"], dtype="bfloat16"
+            )
+            if fp8_checkpoint:
+                config.quantization_config = {
+                    "quant_method": "fp8",
+                    "activation_scheme": "dynamic",
+                }
+            config.save_pretrained(checkpoint)
+            args = ServerArgs(
+                model_path=checkpoint,
+                device="mlu",
+                speculative_algorithm="EAGLE3",
+                speculative_draft_model_quantization=requested_method,
+            )
+            handle_missing_default_values(args)
+            return ModelConfig.from_server_args(args, is_draft_model=True)
+
+    def test_mlu_rejects_quantized_draft(self):
+        for method, fp8_checkpoint in (("fp8", False), (None, True)):
+            with self.subTest(method=method, fp8_checkpoint=fp8_checkpoint):
+                with self.assertRaisesRegex(NotImplementedError, "draft.*fp8"):
+                    self._mlu_draft_config(method, fp8_checkpoint=fp8_checkpoint)
+
+    def test_mlu_accepts_explicitly_unquantized_draft(self):
+        self.assertIsNone(self._mlu_draft_config("unquant").quantization)
+
     def test_draft_is_hybrid_swa_only_by_the_listed_rules(self):
         """FROZEN_KV_MTP gives its draft a single-pool dummy config, so a draft
         whose layer_types mix sliding and full layers keeps one KV pool."""
@@ -156,6 +188,29 @@ class TestDraftModelConfig(CustomTestCase):
                     config._derive_hybrid_model()
                 self.assertEqual(config.is_hybrid_swa, hybrid)
                 self.assertEqual(config.is_layer_types_hybrid_swa, layer_types_hybrid)
+
+    def test_qwen4_exp_spec_hidden_size_keeps_hc_width(self):
+        """Qwen4-Exp's MTP draft consumes the hc-flattened target stream,
+        so spec_hidden_size must stay hidden_size * hc_mult; hy_v4 collapses
+        first for its draft but hands pipeline stages the flattened streams."""
+        hidden_size, hc_mult = 2560, 4
+        self.assertEqual(Qwen4ExpTextConfig(hc_count=hc_mult).hc_mult, hc_mult)
+        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
+            hf_config = SimpleNamespace(architectures=[arch])
+            self.assertEqual(
+                resolve_spec_hidden_size(
+                    hf_config=hf_config, hidden_size=hidden_size, hc_mult=hc_mult
+                ),
+                (hidden_size * hc_mult, hidden_size * hc_mult),
+            )
+        for arch in ("HYV4ForCausalLM", "HYV4VLForConditionalGeneration"):
+            hy_v4 = SimpleNamespace(architectures=[arch])
+            self.assertEqual(
+                resolve_spec_hidden_size(
+                    hf_config=hy_v4, hidden_size=hidden_size, hc_mult=hc_mult
+                ),
+                (hidden_size, hidden_size * hc_mult),
+            )
 
     def test_native_ling_dspark_draft_drops_inherited_quantization(self):
         for arch in ("LingV3ForCausalLMDSparkMLA", "DSparkDraftModel"):
