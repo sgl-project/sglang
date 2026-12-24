@@ -63,6 +63,12 @@ class BaseFormatDetector(ABC):
         self.bot_token = ""
         self.eot_token = ""
         self.tool_call_separator = ", "
+        # Tracks whether the parser is inside an open bot_token...eot_token block
+        # so tool_call_separator only starts sibling calls before eot_token arrives.
+        self._in_tool_call_block: bool = False
+        # Tracks whether _buffer holds only a trailing partial bot_token prefix
+        # held back by BaseFormatDetector.parse_streaming_increment().
+        self._holding_partial_bot_token: bool = False
 
     def _get_tool_indices(self, tools: List[Tool]) -> Dict[str, int]:
         """
@@ -159,26 +165,48 @@ class BaseFormatDetector(ABC):
         # Append new text to buffer
         self._buffer += new_text
         current_text = self._buffer
+        self._holding_partial_bot_token = False
+
+        # When inside an open tool-call block right after a completed tool call,
+        # consume the closing eot_token (or wait for its remaining characters) before
+        # testing tool_call_separator so an eot_token sharing a prefix with
+        # tool_call_separator (e.g. "\n</tool_call>" vs "\n") cannot trap trailing text.
+        if (
+            self._in_tool_call_block
+            and not self.current_tool_name_sent
+            and self.current_tool_id > 0
+            and self.eot_token
+        ):
+            if current_text.startswith(self.eot_token):
+                self._buffer = current_text[len(self.eot_token) :]
+                current_text = self._buffer
+                self._in_tool_call_block = False
+            elif current_text and self.eot_token.startswith(current_text):
+                return StreamingParseResult()
 
         # The current_text has tool_call if it is the start of a new tool call sequence
         # or it is the start of a new tool call after a tool call separator, when there is a previous tool call
         if not (
             self.has_tool_call(current_text)
             or (
-                self.current_tool_id > 0
+                self._in_tool_call_block
+                and self.current_tool_id > 0
                 and current_text.startswith(self.tool_call_separator)
             )
         ):
-            # Only clear buffer if we're sure no tool call is starting
-            if not self._ends_with_partial_token(self._buffer, self.bot_token):
+            # Only hold back a trailing partial bot_token; emit any safe prefix immediately.
+            partial_len = self._ends_with_partial_token(self._buffer, self.bot_token)
+            if partial_len:
+                normal_text = self._buffer[:-partial_len]
+                self._buffer = self._buffer[-partial_len:]
+                self._holding_partial_bot_token = True
+            else:
                 normal_text = self._buffer
                 self._buffer = ""
-                if self.eot_token in normal_text:
-                    normal_text = normal_text.replace(self.eot_token, "")
-                return StreamingParseResult(normal_text=normal_text)
-            else:
-                # Might be partial bot_token, keep buffering
-                return StreamingParseResult()
+            if normal_text and self.eot_token and self.eot_token in normal_text:
+                normal_text = normal_text.replace(self.eot_token, "")
+                self._in_tool_call_block = False
+            return StreamingParseResult(normal_text=normal_text)
 
         # Build tool indices if not already built
         if not hasattr(self, "_tool_indices"):
@@ -186,6 +214,7 @@ class BaseFormatDetector(ABC):
 
         flags = Allow.ALL if self.current_tool_name_sent else Allow.ALL & ~Allow.STR
 
+        pre_text = ""
         try:
             try:
                 # Priority check: if we're processing a subsequent tool (current_tool_id > 0),
@@ -194,20 +223,39 @@ class BaseFormatDetector(ABC):
                 # appear inside array parameters of the current tool, and we must not
                 # mistakenly identify that as the start of a new tool.
                 used_separator_branch = False
-                if self.current_tool_id > 0 and current_text.startswith(
-                    self.tool_call_separator
+                if (
+                    self._in_tool_call_block
+                    and self.current_tool_id > 0
+                    and current_text.startswith(self.tool_call_separator)
                 ):
                     start_idx = len(self.tool_call_separator)
                     used_separator_branch = True
                 else:
-                    tool_call_pos = current_text.find(self.bot_token)
+                    tool_call_pos = (
+                        current_text.find(self.bot_token) if self.bot_token else -1
+                    )
                     if tool_call_pos != -1:
+                        if tool_call_pos > 0 and not (
+                            self.current_tool_name_sent
+                            or (
+                                current_text.startswith("{") and self.has_tool_call("{")
+                            )
+                        ):
+                            pre_text = current_text[:tool_call_pos]
+                            if self.eot_token and self.eot_token in pre_text:
+                                pre_text = pre_text.replace(self.eot_token, "")
+                            self._buffer = current_text[tool_call_pos:]
+                            current_text = self._buffer
+                            tool_call_pos = 0
                         start_idx = tool_call_pos + len(self.bot_token)
+                        self._in_tool_call_block = True
                     else:
                         start_idx = 0
+                        if current_text.startswith("{") and self.has_tool_call("{"):
+                            self._in_tool_call_block = True
 
                 if start_idx >= len(current_text):
-                    return StreamingParseResult()
+                    return StreamingParseResult(normal_text=pre_text)
 
                 try:
                     obj, end_idx = _partial_json_loads(current_text[start_idx:], flags)
@@ -220,7 +268,7 @@ class BaseFormatDetector(ABC):
                             self.bot_token
                         )
                         if start_idx >= len(current_text):
-                            return StreamingParseResult()
+                            return StreamingParseResult(normal_text=pre_text)
                         obj, end_idx = _partial_json_loads(
                             current_text[start_idx:], flags
                         )
@@ -237,9 +285,10 @@ class BaseFormatDetector(ABC):
                     self._buffer = ""
                     self.current_tool_id = -1
                     self.current_tool_name_sent = False
+                    self._in_tool_call_block = False
                     if self.streamed_args_for_tool:
                         self.streamed_args_for_tool.pop()
-                    return StreamingParseResult()
+                    return StreamingParseResult(normal_text=pre_text)
 
                 # Handle parameters/arguments consistency
                 # NOTE: we assume here that the obj is always partial of a single tool call
@@ -252,10 +301,10 @@ class BaseFormatDetector(ABC):
                 current_tool_call = obj
 
             except (MalformedJSON, json.JSONDecodeError):
-                return StreamingParseResult()
+                return StreamingParseResult(normal_text=pre_text)
 
             if not current_tool_call:
-                return StreamingParseResult()
+                return StreamingParseResult(normal_text=pre_text)
 
             # Case 1: Handle tool name streaming
             # This happens when we encounter a tool but haven't sent its name yet
@@ -353,11 +402,13 @@ class BaseFormatDetector(ABC):
                         )
                         self.streamed_args_for_tool[tool_index_to_use] += argument_diff
 
+            if pre_text:
+                res.normal_text = pre_text + res.normal_text
             return res
 
         except Exception as e:
             logger.error(f"Error in parse_streaming_increment: {e}")
-            return StreamingParseResult()
+            return StreamingParseResult(normal_text=pre_text)
 
     def parse_streaming_segments(
         self, new_text: str, tools: List[Tool]
@@ -418,6 +469,11 @@ class BaseFormatDetector(ABC):
         Detectors that hold text back while waiting for a marker that can no
         longer arrive (the stream is over) override this to release it.
         """
+        if self._holding_partial_bot_token and self._buffer:
+            normal_text = self._buffer
+            self._buffer = ""
+            self._holding_partial_bot_token = False
+            return StreamingParseResult(normal_text=normal_text)
         return StreamingParseResult()
 
     def supports_structural_tag(self) -> bool:
