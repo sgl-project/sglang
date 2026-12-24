@@ -2236,6 +2236,11 @@ export const Playground = ({ config }) => {
               "  -v /var/queue_schedule:/var/queue_schedule",
               "  -v ~/.cache/:/root/.cache/",
             ]
+          : (config.hardware || []).some((hw) => hw.id === sel.hw && hw.vendor === "tpu")
+          ? [
+              "docker run --privileged",
+              "  --shm-size 64g",
+            ]
           : [
               "docker run --gpus all",
               "  --shm-size 32g",
