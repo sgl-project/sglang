@@ -97,6 +97,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
     get_stream,
+    is_pure_pd_decode,
 )
 from sglang.srt.utils import (
     is_cpu,
@@ -1290,7 +1291,14 @@ def _dsa_index_k_shard_layout(config: PretrainedConfig) -> bool:
     )
     from sglang.srt.utils.device import is_gfx95_supported
 
+    if not _is_hip:
+        return False
     if get_parallel().attn_dcp_size <= 1:
+        return False
+    # Measured as the decode half of a PD pair, where the prefill holds the full
+    # keys and this worker only ever reads its own rows. A combined server also
+    # prefills through the gathered path, which is a second layout to carry.
+    if not is_pure_pd_decode():
         return False
     if not (is_gfx95_supported() and aiter_can_use_preshuffle_paged_mqa()):
         return False
