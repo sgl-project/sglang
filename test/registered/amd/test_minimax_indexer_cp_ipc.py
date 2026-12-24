@@ -40,13 +40,20 @@ def _run_tp4_index(rank: int, port: int):
         boundary = 128 * 8192 + 8
         bound = boundary + 64 * 128
         pool = IndexPool(dist.group.WORLD, device, bound, 8)
+        pool.warmup()
         raw = torch.zeros(2, 9216, dtype=torch.uint8, device=device)
         cache = Nvfp4Cache(
             raw[:, :8192].view(2, 128, 64), raw[:, 8192:].view(2, 128, 8)
         )
         # All pages tie. Each row selects the highest valid page IDs first,
         # including the forced last block. Replay changes the live page count.
-        for count, limit in ((1, 4096), (3, 4096), (3, boundary), (3, bound)):
+        for count, limit in (
+            (1, 4096),
+            (3, 4096),
+            (3, boundary),
+            (3, bound),
+            (129, 4096),
+        ):
             table = torch.zeros(count, limit, dtype=torch.int32, device=device)
             ids = torch.arange(count, dtype=torch.int32, device=device)
             lens = torch.arange(limit - 11, limit - 3, device=device).repeat(count)

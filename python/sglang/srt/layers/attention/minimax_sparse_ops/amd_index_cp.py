@@ -81,7 +81,12 @@ class IndexPool:
         pages = torch.zeros((1, 128, 72), device=device, dtype=torch.uint8)
         table = torch.zeros((1, self.bound), device=device, dtype=torch.int32)
         lens = torch.arange(1, self.draft_rows + 1, device=device, dtype=torch.int32)
-        for n in (1, 2, 3, 17, 33, 64, 512 // self.draft_rows + 1):
+        batches = [1, 2, 3, 17, 33, 64, 512 // self.draft_rows + 1]
+        # Beyond 1024 rows the adapter uses score_push + wide_top16.
+        # Compile it here before the first graph containing a large batch.
+        if _MAX_REQUESTS * self.draft_rows > 1024:
+            batches.append(1024 // self.draft_rows + 1)
+        for n in batches:
             query = torch.zeros(
                 (n * self.draft_rows, 128), dtype=torch.float8_e4m3fn, device=device
             )
