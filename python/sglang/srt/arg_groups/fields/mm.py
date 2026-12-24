@@ -179,12 +179,22 @@ class Mm(msgspec.Struct):
             help=(
                 "CPU memory budget for content-addressed multimodal preprocessing "
                 "artifacts. Unset selects a model-specific default (256 MiB for "
-                "Kimi-K3); 0 disables the cache. The budget is divided across "
-                "tokenizer workers and does not reserve GPU memory."
+                "Kimi-K3 and Muse Spark; off for others); 0 disables the cache. The "
+                "budget is divided across tokenizer workers, counts the bytes of "
+                "the stored tensors, and does not reserve GPU memory. Only "
+                "processors that support the cache use it (Qwen-VL family, "
+                "Kimi-K3, Muse Spark, DeepSeek-V4.1)."
             ),
             resolvable=True,
         ),
     ] = None
+    mm_preprocess_cache_admission: A[
+        Literal["reuse", "all"],
+        "Which preprocessed media the cache keeps. 'reuse' keeps an input "
+        "seen before, or one sent with an input the cache has seen (a "
+        "conversation resending its history), so one-off media never displace "
+        "reused media. 'all' keeps every input on first sight.",
+    ] = "reuse"
     mm_feature_shm_budget_mb: A[
         int,
         "MiB that multimodal features sent through /dev/shm (CPU feature "
