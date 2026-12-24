@@ -75,6 +75,7 @@ def _model(events):
     ]
     model = DeepseekV4ForCausalLM.__new__(DeepseekV4ForCausalLM)
     nn.Module.__init__(model)
+    model.quant_config = None
     model.wo_a_fp8 = False
     model.model = SimpleNamespace(layers=layers, start_layer=0, end_layer=3)
     return model, layers

@@ -22,7 +22,9 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestEngramMetaHostTable(CustomTestCase):
-    def _build_under_meta(self, replication: str, mxfp4: bool) -> EngramEmbedding:
+    def _build_under_meta(
+        self, replication: str, weight_dtype: torch.dtype
+    ) -> EngramEmbedding:
         config = EngramConfig(
             placement=EngramPlacement.CPU,
             replication=replication,
@@ -46,11 +48,11 @@ class TestEngramMetaHostTable(CustomTestCase):
                 dim=256,
                 layer_id=0,
                 column_bounds=(0, 256, 512, 768, 1024),
-                mxfp4=mxfp4,
+                weight_dtype=weight_dtype,
             )
 
     def test_per_rank_fp8_table_is_meta(self):
-        emb = self._build_under_meta(EngramReplication.NONE, mxfp4=False)
+        emb = self._build_under_meta(EngramReplication.NONE, torch.float8_e4m3fn)
         self.assertIsNone(emb.host_table)
         self.assertTrue(emb.weight.is_meta and emb.scale.is_meta)
         self.assertEqual(tuple(emb.weight.shape), (512, 256))
@@ -59,7 +61,7 @@ class TestEngramMetaHostTable(CustomTestCase):
         self.assertEqual(emb.scale.dtype, torch.float8_e8m0fnu)
 
     def test_per_node_mxfp4_table_is_meta(self):
-        emb = self._build_under_meta(EngramReplication.PER_NODE, mxfp4=True)
+        emb = self._build_under_meta(EngramReplication.PER_NODE, torch.uint8)
         self.assertIsNone(emb.host_table)
         self.assertTrue(emb.weight.is_meta and emb.scale.is_meta)
         self.assertEqual(tuple(emb.weight.shape), (1024, 128))
