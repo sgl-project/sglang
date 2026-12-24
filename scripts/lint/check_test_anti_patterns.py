@@ -4,11 +4,15 @@ Pre-commit hook: diff-ratchet rejecting newly added test anti-patterns:
 
 1. Constructor bypasses (`X.__new__(...)`, excluding `super().__new__(...)`)
    under `test/registered/` and `python/sglang/test/`.
-2. Mock-only `test_*` functions (only `assert_called*` / `assert_not_called`
-   assertions, with no observable result, state, or error assertion) under
-   `test/registered/`.
+2. Mock-only `test_*` functions (only `assert_called*` / `call_args*` /
+   `call_count` / `called` / `mock_calls` checks, with no observable result,
+   state, or error assertion) under `test/registered/`.
 3. AST / source-text scans (`ast.parse`, `inspect.getsource`,
-   `inspect.getsourcelines`) under `test/registered/`.
+   `inspect.getsourcelines`, or `.read_text()` on `__file__` / `.py` source
+   paths) under `test/registered/`.
+4. Niche-hardware tests (`test/registered/unit/npu/`,
+   `test/registered/unit/hardware_backend/{musa,mlu,mlx}/`) registering in
+   `base-a-test-cpu`.
 
 Totals over the touched files are compared against the base commit, so moves
 and file splits stay neutral while existing debt cannot grow.
@@ -26,6 +30,12 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ALL_SCAN_PATHS = ("test/registered/", "python/sglang/test/")
 TEST_ONLY_PATHS = ("test/registered/",)
+NICHE_HW_CPU_PATHS = (
+    "test/registered/unit/npu/",
+    "test/registered/unit/hardware_backend/musa/",
+    "test/registered/unit/hardware_backend/mlu/",
+    "test/registered/unit/hardware_backend/mlx/",
+)
 # Fork clones name the upstream repo `upstream`.
 MAIN_REFS = ("upstream/main", "origin/main")
 
@@ -38,6 +48,15 @@ MOCK_ASSERT_ATTRS = frozenset(
         "assert_any_call",
         "assert_has_calls",
         "assert_not_called",
+    }
+)
+MOCK_INSPECT_ATTRS = frozenset(
+    {
+        "call_args",
+        "call_args_list",
+        "call_count",
+        "called",
+        "mock_calls",
     }
 )
 REAL_ASSERT_ATTRS = frozenset({"raises", "warns", "fail", "approx"})
@@ -56,17 +75,24 @@ RULE_MESSAGES = {
         "already cover.",
     ),
     "mock_only": (
-        "mock-only test functions (only `assert_called*` assertions, no "
-        "observable result or state check)",
+        "mock-only test functions (only `assert_called*` / `call_args*` / "
+        "`call_count` / `called` / `mock_calls` checks, no observable result "
+        "or state check)",
         "Assert an observable return value, state transition, or error, or "
         "drop the test (see .claude/rules/unit-test-admission.md).",
     ),
     "source_scan": (
         "AST/source-scan calls (`ast.parse`, `inspect.getsource`, "
-        "`inspect.getsourcelines`) in tests",
+        "`inspect.getsourcelines`, or `.read_text()` on `.py` / `__file__` "
+        "paths) in tests",
         "Test behavior instead of code shape, or move a genuine repo-wide "
         "structural check into `scripts/lint/` as a pre-commit hook (see "
         ".claude/rules/unit-test-admission.md).",
+    ),
+    "niche_hw_cpu_ci": (
+        "niche-hardware tests registered in `base-a-test-cpu`",
+        "Register hardware-specific tests on their own backend suite instead "
+        "of `base-a-test-cpu` (see .claude/rules/unit-test-admission.md).",
     ),
 }
 
@@ -93,23 +119,71 @@ def find_base(in_ci: bool) -> str | None:
     return result.stdout.decode().strip() if result.returncode == 0 else None
 
 
+def _references_mock_inspect(node: ast.AST) -> bool:
+    return any(
+        isinstance(sub, ast.Attribute) and sub.attr in MOCK_INSPECT_ATTRS
+        for sub in ast.walk(node)
+    )
+
+
 def _is_mock_only_test(func: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
     mock_asserts = 0
     real_asserts = 0
     for node in ast.walk(func):
         if isinstance(node, ast.Assert):
-            real_asserts += 1
+            if _references_mock_inspect(node):
+                mock_asserts += 1
+            else:
+                real_asserts += 1
         elif isinstance(node, ast.Call):
             fn = node.func
             if isinstance(fn, ast.Attribute):
                 if fn.attr in MOCK_ASSERT_ATTRS:
                     mock_asserts += 1
                 elif fn.attr.startswith("assert") or fn.attr in REAL_ASSERT_ATTRS:
-                    real_asserts += 1
+                    if _references_mock_inspect(node):
+                        mock_asserts += 1
+                    else:
+                        real_asserts += 1
             elif isinstance(fn, ast.Name):
                 if fn.id.startswith("assert") or fn.id in REAL_ASSERT_ATTRS:
-                    real_asserts += 1
+                    if _references_mock_inspect(node):
+                        mock_asserts += 1
+                    else:
+                        real_asserts += 1
     return mock_asserts > 0 and real_asserts == 0
+
+
+def _is_source_read_text(call: ast.Call) -> bool:
+    """True when `expr.read_text(...)` reads a Python source file (`__file__` or `.py`)."""
+    if not (isinstance(call.func, ast.Attribute) and call.func.attr == "read_text"):
+        return False
+    for sub in ast.walk(call.func.value):
+        if isinstance(sub, ast.Attribute) and sub.attr == "__file__":
+            return True
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            if sub.value.endswith(".py") or "python/sglang/" in sub.value:
+                return True
+    return False
+
+
+def _is_base_cpu_ci_registration(call: ast.Call) -> bool:
+    fn = call.func
+    name = (
+        fn.id
+        if isinstance(fn, ast.Name)
+        else (fn.attr if isinstance(fn, ast.Attribute) else None)
+    )
+    if name != "register_cpu_ci":
+        return False
+    for kw in call.keywords:
+        if (
+            kw.arg == "suite"
+            and isinstance(kw.value, ast.Constant)
+            and kw.value.value == "base-a-test-cpu"
+        ):
+            return True
+    return False
 
 
 def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
@@ -117,9 +191,11 @@ def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
         "dunder_new": [],
         "mock_only": [],
         "source_scan": [],
+        "niche_hw_cpu_ci": [],
     }
     tree = ast.parse(source, filename=path)
     in_tests = path.startswith(TEST_ONLY_PATHS)
+    in_niche_hw = path.startswith(NICHE_HW_CPU_PATHS)
 
     direct_scan_names: set[str] = set()
     if in_tests:
@@ -154,14 +230,19 @@ def scan_source(source: bytes, path: str) -> dict[str, list[int]]:
                 and fn.value.func.id == "super"
             ):
                 hits["dunder_new"].append(node.lineno)
-            elif (
-                in_tests
-                and isinstance(fn.value, ast.Name)
-                and (fn.value.id, fn.attr) in SOURCE_SCAN_CALLS
+            elif in_tests and (
+                (
+                    isinstance(fn.value, ast.Name)
+                    and (fn.value.id, fn.attr) in SOURCE_SCAN_CALLS
+                )
+                or _is_source_read_text(node)
             ):
                 hits["source_scan"].append(node.lineno)
         elif in_tests and isinstance(fn, ast.Name) and fn.id in direct_scan_names:
             hits["source_scan"].append(node.lineno)
+
+        if in_niche_hw and _is_base_cpu_ci_registration(node):
+            hits["niche_hw_cpu_ci"].append(node.lineno)
 
     for lines in hits.values():
         lines.sort()

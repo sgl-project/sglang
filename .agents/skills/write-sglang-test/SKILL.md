@@ -255,8 +255,8 @@ register_cuda_ci(est_time=60, stage="base-b-diffusion-unit", runner_config="1-gp
 
 ## Checklist
 
-- [ ] Every case meets [unit-test-admission](../../../.claude/rules/unit-test-admission.md): a bug regression with a concrete failure mechanism, a consistency check or non-trivial invariant, a security boundary, or a clean repo-wide structural rule; no new unit test when the change is straightforward or already covered by integration or E2E tests
-- [ ] No `__new__` constructor bypasses, echoed constants/defaults, mock-call or wiring assertions, AST/source-string code-shape scans, or single-model / niche-hardware cases in `base-a-test-cpu`
+- [ ] Every case meets [unit-test-admission](../../../.claude/rules/unit-test-admission.md) (including its Counterexamples and falsification check): name the concrete production change that turns the test red, and default to no new unit test when the change is straightforward or already covered by integration or E2E tests
+- [ ] No `__new__` constructor bypasses, echoed constants/defaults, mock-call/wiring assertions (`assert_called*`, `call_args*`, `call_count`, or echoed mock return values), AST/source-string code-shape scans (including `.read_text()` on `.py` / `__file__`), or single-model / niche-hardware cases in `base-a-test-cpu`
 - [ ] Unittest classes inherit `CustomTestCase`. Enabled files invoke `unittest.main()` or propagate the exit status of `pytest.main([__file__])` under the main guard.
 - [ ] `register_*_ci(...)` at module level, on only the backends the test needs, with the smallest model that covers it
 - [ ] Placed as in [Test Placement](#test-placement); logic that needs no server is a unit test
