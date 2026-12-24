@@ -711,70 +711,67 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         )
 
     def test_shared_read_ends_decode_and_verify_matrix(self):
-        from sglang.srt.layers.attention import deepseek_v4_backend as mod
         from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
-        from sglang.srt.layers.attention.dsv4.v41_indexer import (
-            dense_blocks,
-            sparse_table,
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            DeepseekV4AttnBackend,
         )
-        from sglang.srt.mem_cache import deepseek_v4_memory_pool as kv_pool
+        from sglang.srt.layers.attention.dsv4 import v41_indexer
+        from sglang.srt.layers.deep_gemm_wrapper import configurer
+        from sglang.srt.runtime_context import get_exec
         from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
-        ns, tv = SimpleNamespace, ForwardMode.TARGET_VERIFY
-        in_r, post_r = SharedReadEnds.IN_REPLAY, SharedReadEnds.POST_REPLAY
-        bare = object.__new__(mod.DeepseekV4AttnBackend)
-        bare.model_runner = ns(spec_algorithm=SpeculativeAlgorithm.DSPARK)
-        for fm in (ForwardMode.DECODE, tv):
-            self.assertIs(bare.shared_read_ends(fm), in_r)
-
-        dense = object.__new__(dense_blocks.DenseBlocksBackend)
-        sparse = object.__new__(sparse_table.SparseTableBackend)
-        cases = (
-            ("dsv4_no_hisparse", (4, 128), None, False, dense, -1, 0, False, in_r),
-            ("dsv4_hisparse", (4, 128), object(), False, dense, -1, 0, False, post_r),
-            ("dsv41_sm100", (1, 2), None, True, sparse, 2, 4, False, in_r),
-            ("dsv41_sm80_sm89_sm90", (1, 2), None, False, dense, 2, 4, False, post_r),
-            ("dsv41_sm120_dense", (1, 2), None, True, dense, 2, 4, False, post_r),
-            ("dspark_draft", (), None, False, dense, 2, 4, True, in_r),
-        )
-        pool = object.__new__(kv_pool.DeepSeekV4TokenToKVPool)
-        pool.swa_page_size = 256
-        cfg = ns(index_n_heads=32, index_topk=512, candidate_block_size=8)
-        mc = ns(head_dim=512, v_head_dim=512, hf_text_config=cfg)
-        r2t = ns(req_to_token=torch.zeros((2, 256), dtype=torch.int32), row_width=256)
-        runner = ns(device="cpu", page_size=256, req_to_token_pool=r2t)
-        runner.token_to_kv_pool, runner.model_config = pool, mc
-        ek = ns(enable_deepseek_v4_fp4_indexer=False, dsv4_prefill_backend="auto")
-        es = ns(kernel=ek, features=ns(enable_decoder_swa_bounded_replay=False))
-        ss = ns(speculative_eagle_topk=0, speculative_num_draft_tokens=None)
-        m, cand_m, topk_m = mock.Mock, mock.Mock(), mock.Mock()
-        p_res = mock.patch.object(
-            mod.DSATopKBackend, "resolve", return_value=DSATopKBackend.SGL_KERNEL
-        )
-        p_mod = mock.patch.multiple(
-            mod,
-            is_cuda=m(return_value=False),
-            make_candidate_indexer=cand_m,
-            make_full_topk_indexer=topk_m,
-            get_exec=m(return_value=es),
-            get_spec=m(return_value=ss),
-            OnlineC128MTPController=m(return_value=ns(enabled=lambda: False)),
-        )
-        with p_res, p_mod, mod.get_parallel().override(cp_decode_attn_mode=None):
-            for name, ratios, hs, dg, cand, src, topk, draft, exp in cases:
-                pool.present_ratios = ratios
-                cfg.model_type = "deepseek_v41" if ratios == (1, 2) else "deepseek_v4"
-                cfg.candidate_source_layer_id, cfg.candidate_topk_blocks = src, topk
-                runner.hisparse_coordinator, runner.is_draft_worker = hs, draft
-                runner.spec_algorithm = SpeculativeAlgorithm.DSPARK
-                cand_m.return_value = (dense, cand)
-                topk_m.return_value = ns(use_deep_gemm_decode=dg)
-                be = mod.DeepseekV4AttnBackend(runner)
-                self.assertIs(be.shared_read_ends(ForwardMode.DECODE), exp, name)
-                self.assertIs(be.shared_read_ends(tv), exp, name)
+        case = DSV4AttentionCase("barrier", "dsv4", ForwardMode.DECODE, 64, 256, (15,))
+        early, late = SharedReadEnds.IN_REPLAY, SharedReadEnds.POST_REPLAY
+        verify = ForwardMode.TARGET_VERIFY
+        # SM100 uses sparse tables, SM120 uses DeepGEMM with dense candidates.
+        for ratios, sm, hisparse, blocks, expected in (
+            ([4, 128], 90, False, 0, early),
+            ([4, 128], 90, True, 0, late),
+            ([1, 2], 90, False, 4, late),
+            ([1, 2], 100, False, 4, early),
+            ([1, 2], 120, False, 4, late),
+            ([1, 2], 120, False, 0, early),
+            ([0], 90, False, 4, early),  # DSPARK draft
+        ):
+            model = TinyDSV4ModelConfig(
+                num_heads=64, context_len=256, compression_ratios=ratios
+            )
+            cfg = model.hf_config
+            if blocks or 1 in ratios:
+                cfg.model_type = "deepseek_v41"
+                cfg.candidate_source_layer_id = 1
+                cfg.candidate_topk_blocks, cfg.candidate_block_size = blocks, 8
+            runner = MockDSV4ModelRunner(
+                case=case,
+                model_config=model,
+                dtype=torch.bfloat16,
+                device="cpu",
+                max_context_len=256,
+                swa_size=512,
+                compression_ratios=ratios,
+            )
+            self.addCleanup(runner._server_args_override.restore)
+            runner.hisparse_coordinator = object() if hisparse else None
+            runner.is_draft_worker = ratios == [0]
+            runner.spec_algorithm = SpeculativeAlgorithm.DSPARK
+            with (
+                self.subTest(ratios=ratios, sm=sm, hisparse=hisparse, blocks=blocks),
+                # FlashInfer selection avoids creating a CUDA overlap stream on CPU.
+                get_exec().kernel.override(dsa_topk_backend="flashinfer"),
+                mock.patch.object(v41_indexer, "is_sm100", return_value=sm == 100),
+                mock.patch.object(
+                    v41_indexer, "is_sm100_or_newer", return_value=sm >= 100
+                ),
+                mock.patch.object(
+                    v41_indexer, "_use_deep_gemm_prefill", return_value=False
+                ),
+                mock.patch.object(configurer, "DEEPGEMM_PAGED_SPARSE_MQA_LOGITS", True),
+            ):
+                backend = DeepseekV4AttnBackend(runner)
+                self.assertIs(backend.shared_read_ends(ForwardMode.DECODE), expected)
+                self.assertIs(backend.shared_read_ends(verify), expected)
                 runner.spec_algorithm = SpeculativeAlgorithm.NONE
-                self.assertIs(be.shared_read_ends(tv), post_r, name)
+                self.assertIs(backend.shared_read_ends(verify), late)
 
     def test_snapshot_builds_cache_only_for_sparse_prefill(self):
         from sglang.srt.environ import envs
