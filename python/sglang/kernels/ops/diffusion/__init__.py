@@ -142,12 +142,12 @@ _EXPORTS: dict[str, str] = {
     "can_use_wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "wan_rmsnorm_silu": "norm.wan_rmsnorm_silu_triton",
     "can_use_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "can_use_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "zimage_qk_rmsnorm_native": "norm.zimage_qk_rmsnorm_triton",
+    "zimage_qk_rmsnorm_rope_native": "norm.zimage_qk_rmsnorm_triton",
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
-    "alias_free_upsample1d_r2_k12": "conv.alias_free_triton",
-    "alias_free_downsample1d_s2_k12": "conv.alias_free_triton",
     "aten_head_rmsnorm": "norm.aten_head_rmsnorm_triton",
     "aten_rms_norm_rocm": "norm.aten_rms_norm_rocm_triton",
     "aten_rms_norm_neox_rope_qk_rocm": "norm.aten_rms_norm_rocm_triton",
@@ -319,6 +319,9 @@ _EXPORTS: dict[str, str] = {
     "FUSED_LINEAR_GELU": "sites.fused_linear_gelu_site",
     "can_use_linear_gelu": "sites.fused_linear_gelu_site",
     "fused_linear_gelu_tanh": "sites.fused_linear_gelu_site",
+    "FUSED_LINEAR_SWIGLU": "sites.fused_linear_swiglu_site",
+    "can_use_linear_swiglu": "sites.fused_linear_swiglu_site",
+    "fused_linear_swiglu": "sites.fused_linear_swiglu_site",
     "FUSED_LN_MODULATE": "sites.fused_ln_modulate_site",
     "can_use_ln_modulate": "sites.fused_ln_modulate_site",
     "fused_ln_modulate": "sites.fused_ln_modulate_site",
@@ -470,6 +473,11 @@ _register(
 _register("fused_layernorm_modulate", KernelBackend.KDA, op="layernorm_modulate")
 _register("fused_qk_head_layernorm", KernelBackend.KDA, op="qk_head_layernorm")
 _register("zimage_qk_rmsnorm_native", KernelBackend.TRITON, op="qk_rmsnorm_native")
+_register(
+    "zimage_qk_rmsnorm_rope_native",
+    KernelBackend.TRITON,
+    op="qk_rmsnorm_rope_native",
+)
 for _symbol in (
     "aten_rms_norm_rocm",
     "aten_rms_norm_neox_rope_qk_rocm",
@@ -479,8 +487,6 @@ for _symbol in (
     "conv_transpose1d_depthwise",
 ):
     _register(_symbol, KernelBackend.TRITON, spec.HIP_ONLY)
-_register("alias_free_upsample1d_r2_k12", KernelBackend.TRITON)
-_register("alias_free_downsample1d_s2_k12", KernelBackend.TRITON)
 _register("rmsnorm_scale", KernelBackend.TRITON)
 _register("rmsnorm_tanh_residual", KernelBackend.TRITON)
 _register("modulate_scale_shift", KernelBackend.JIT)
@@ -567,6 +573,12 @@ _register(
 _register("fused_bias_silu", KernelBackend.TRITON, op="bias_silu")
 _register("fused_bias_glu", KernelBackend.TRITON, op="bias_glu")
 _register("fused_linear_gelu_tanh", KernelBackend.AOT, op="linear_gelu_tanh")
+_register(
+    "fused_linear_swiglu",
+    KernelBackend.CUTE_DSL,
+    spec.CUDA_SM10X,
+    op="linear_swiglu",
+)
 _register("_attn_fwd", KernelBackend.TRITON, op="sparse_linear_attn_fwd")
 _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
