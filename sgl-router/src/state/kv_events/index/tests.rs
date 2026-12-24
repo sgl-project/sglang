@@ -428,6 +428,8 @@ async fn pump_learns_unigram_hashing_from_events_despite_eagle_guess() {
         crate::state::kv_events::prefix_provider::RankDepths {
             depths: vec![(3, 3)],
             preferred: None,
+            media_winners: vec![],
+            query_blocks: 3,
         }
     );
 }
@@ -794,6 +796,7 @@ async fn add_worker_rejects_block_size_mismatch() {
         block_size: 128,
         dp_size: 1,
         is_bigram: false,
+        rank_endpoints: None,
     };
     index
         .add_worker("http://127.0.0.1:30100", Some(bad_cfg))
@@ -826,6 +829,7 @@ async fn add_worker_seeds_oracle_with_first_block_size() {
         block_size: 64,
         dp_size: 0,
         is_bigram: false,
+        rank_endpoints: None,
     };
     index.add_worker("http://127.0.0.1:30200", Some(cfg)).await;
     assert_eq!(index.block_size_oracle().get(), Some(64));
@@ -850,6 +854,7 @@ async fn add_worker_seeds_bigram_flag_from_event_config() {
         block_size: 64,
         dp_size: 0,
         is_bigram: true,
+        rank_endpoints: None,
     };
     index.add_worker("http://127.0.0.1:30300", Some(cfg)).await;
     assert!(
@@ -876,6 +881,7 @@ async fn metadata_only_mode_keeps_the_load_subscriber() {
         block_size: 64,
         dp_size: 2,
         is_bigram: true,
+        rank_endpoints: None,
     };
 
     index.add_worker("http://127.0.0.1:30400", Some(cfg)).await;
@@ -905,6 +911,7 @@ async fn remove_worker_clears_engine_load() {
         block_size: 64,
         dp_size: 1,
         is_bigram: false,
+        rank_endpoints: None,
     };
     index.add_worker(url, Some(cfg)).await;
     assert_eq!(index.engine_reported_load().expected_count(), 1);
@@ -958,6 +965,7 @@ async fn remove_worker_clears_every_rank_before_returning() {
         block_size: 64,
         dp_size: 2,
         is_bigram: false,
+        rank_endpoints: None,
     };
     index.add_worker(url, Some(cfg)).await;
 
@@ -1044,5 +1052,137 @@ async fn snapshot_client_refuses_to_follow_a_redirecting_peer() {
         0,
         "the redirect target must never be contacted",
     );
+    index.shutdown().await;
+}
+
+/// With multi-node `rank_endpoints` and an active load stream, every rank in
+/// `0..dp_size` is expected in `EngineReportedLoadTable`, so a worker whose
+/// advertisement covers only some ranks has its engine-load aggregate
+/// suppressed (selection falls back to the router-local counter) rather than
+/// summed over the discovered subset, which would read misleadingly idle.
+#[tokio::test]
+async fn partial_multinode_rank_endpoints_suppress_engine_load_aggregate() {
+    use crate::state::kv_events::RankEndpoints;
+    use std::collections::BTreeMap;
+
+    let index = KvEventIndex::new();
+    let url = "http://10.0.1.10:30000";
+    let cfg = EventConfig {
+        host: "10.0.1.10".into(),
+        port_base: 59700,
+        topic: String::new(),
+        load_port_base: Some(59720),
+        load_topic: Some("load".into()),
+        replay_port_base: None,
+        block_size: 64,
+        dp_size: 2,
+        is_bigram: false,
+        rank_endpoints: Some(BTreeMap::from([(
+            0,
+            RankEndpoints {
+                endpoint: Some("tcp://10.0.1.10:59700".into()),
+                replay_endpoint: None,
+                load_endpoint: Some("tcp://10.0.1.10:59720".into()),
+            },
+        )])),
+    };
+    index.add_worker(url, Some(cfg)).await;
+
+    let now = Instant::now();
+    index.engine_reported_load().set(
+        url,
+        0,
+        LoadStat {
+            num_running_reqs: 3,
+            num_waiting_reqs: 1,
+            num_tokens: 0,
+            max_total_num_tokens: 0,
+            native_cache: None,
+            telemetry: None,
+        },
+        now,
+    );
+    assert!(
+        index
+            .engine_reported_load()
+            .capture_snapshot(now)
+            .fresh_load_for_url(url)
+            .is_none(),
+        "a fresh reading on the only advertised rank must not produce a \
+         worker aggregate while ranks 0..dp_size are not all reporting"
+    );
+    index.shutdown().await;
+}
+
+/// A PD decode worker (registered with `subscribe_kv = false`) must neither
+/// seed [`BlockSizeOracle`] nor open KV subscriptions — only its engine-load
+/// stream — so a decode worker that registers first cannot latch a hash
+/// config the prefill fleet never publishes under.
+#[tokio::test]
+async fn decode_worker_skips_oracle_and_kv_but_keeps_load_stream() {
+    let index = KvEventIndex::new();
+    let decode_cfg = EventConfig {
+        host: "127.0.0.1".into(),
+        port_base: 30500,
+        topic: String::new(),
+        load_port_base: Some(30510),
+        load_topic: Some("load".into()),
+        replay_port_base: None,
+        block_size: 128,
+        dp_size: 1,
+        is_bigram: true,
+        rank_endpoints: None,
+    };
+    index
+        .add_worker_with_kv("http://127.0.0.1:30500", Some(decode_cfg), false)
+        .await;
+    assert_eq!(
+        index.block_size_oracle().hash_config(),
+        None,
+        "a decode worker must not seed the oracle"
+    );
+    assert_eq!(index.known_worker_count(), 1);
+    assert_eq!(
+        index.engine_reported_load().expected_count(),
+        1,
+        "the decode worker's load stream is kept"
+    );
+
+    // A decode worker advertising no load stream has nothing to subscribe.
+    let bare_decode = EventConfig {
+        host: "127.0.0.1".into(),
+        port_base: 30520,
+        topic: String::new(),
+        load_port_base: None,
+        load_topic: None,
+        replay_port_base: None,
+        block_size: 128,
+        dp_size: 1,
+        is_bigram: true,
+        rank_endpoints: None,
+    };
+    index
+        .add_worker_with_kv("http://127.0.0.1:30520", Some(bare_decode), false)
+        .await;
+    assert_eq!(index.known_worker_count(), 1);
+
+    // The real prefill worker still establishes the cluster hash config.
+    let prefill_cfg = EventConfig {
+        host: "127.0.0.1".into(),
+        port_base: 30530,
+        topic: String::new(),
+        load_port_base: None,
+        load_topic: None,
+        replay_port_base: None,
+        block_size: 64,
+        dp_size: 1,
+        is_bigram: false,
+        rank_endpoints: None,
+    };
+    index
+        .add_worker("http://127.0.0.1:30530", Some(prefill_cfg))
+        .await;
+    assert_eq!(index.block_size_oracle().hash_config(), Some((64, false)));
+    assert_eq!(index.known_worker_count(), 2);
     index.shutdown().await;
 }

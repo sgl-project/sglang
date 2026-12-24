@@ -102,7 +102,7 @@ export const config = {
 
   latencyPercentile: "Mean",
 
-  // The "⚡ Reproduce" modal's benchmark command. --random-range-ratio 1 pins ISL
+  // The "Reproduce" modal's benchmark command. --random-range-ratio 1 pins ISL
   // exactly rather than drawing a range, so runs stay comparable.
   benchmarkCommands: {
     speed:
@@ -304,9 +304,9 @@ export const config = {
                 "SGLANG_DISAGGREGATION_WAITING_TIMEOUT=100000",
                 "SGLANG_USE_MESSAGE_QUEUE_BROADCASTER=0",
                 "SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S=3600",
-                "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+                "SGLANG_CUSTOM_MEM_POOL=True",
                 "SGLANG_DISAGG_STAGING_BUFFER=1"] },
-        { id: "nixl", label: "NiXL" },
+        { id: "nixl", label: "NIXL" },
       ],
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
       // Ports come from the engine's PD_PORTS, not literals — the decode role
@@ -334,7 +334,7 @@ export const config = {
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
         { id: "hf3fs",    label: "HF3FS" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },
@@ -932,13 +932,10 @@ export const config = {
       // B300 / NVFP4, DSpark — single-node TP8 with the DSpark draft model. The
       // draft needs its own weights and KV, so mem-fraction drops to 0.80 and
       // --context-length trims the native window to buy that room back.
-      // SGLANG_ENABLE_MOE_DEFERRED_FINALIZE defers the MoE finalize so it fuses
-      // into the CuteDSL AllReduce workspace.
+      // The NVFP4 TRT-LLM runner can defer expert finalization into the
+      // CuTe DSL all-reduce workspace.
       match: { hw: "b300", variant: "default", quant: "nvfp4", strategy: "dspark", nodes: "single" },
       verified: true,
-      env: [
-        "SGLANG_ENABLE_MOE_DEFERRED_FINALIZE=1",
-      ],
       flags: [
         "--trust-remote-code",
         "--model-path {{MODEL_NAME}}",

@@ -21,7 +21,12 @@ for _mod, _fn in (
     register_op(f"layernorm.{_fn}", KernelBackend.TRITON, module=_mod)
 del _mod, _fn
 
-for _fn in ("fused_dual_residual_rmsnorm", "fused_rmsnorm"):
+for _fn in (
+    "fused_dual_residual_rmsnorm",
+    "fused_rmsnorm",
+    "fused_qk_rmsnorm_from_qkv",
+    "fused_qk_rmsnorm_rope_kv_from_qkv",
+):
     register_op(f"layernorm.{_fn}", KernelBackend.TRITON, module="fused_rmsnorm")
 del _fn
 
@@ -33,6 +38,12 @@ for _fn in ("rmsnorm", "fused_add_rmsnorm", "rmsnorm_quant", "fused_add_rmsnorm_
 del _fn
 
 register_op("layernorm.grouped_gemma_rmsnorm", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op(
+    "layernorm.fused_rmsnorm_fp8_group_quant_ue8m0",
+    KernelBackend.JIT,
+    spec.CUDA_SM10X,
+    module="rmsnorm_fp8_group_quant",
+)
 register_op("layernorm.rmsnorm_fanout", KernelBackend.CUTE_DSL, spec.CUDA_SM10X)
 
 # One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels
@@ -55,6 +66,13 @@ register_op(
     KernelBackend.JIT,
     capabilities=spec.CUDA_SM103_ONLY,
     target="sglang.kernels.ops.layernorm.mhc_post_combine_norm_sm103:mhc_post_combine_norm_decode_sm103",
+)
+
+register_op(
+    "layernorm.mhc_mix_sinkhorn_sm103",
+    KernelBackend.JIT,
+    capabilities=spec.CUDA_SM103_ONLY,
+    target="sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103:hc_mix_stats_sinkhorn_sm103",
 )
 
 # Muse Spark and Beam fused norms. The per-layer ops are inventoried through
@@ -91,6 +109,7 @@ for _op, _target in (
         "sglang.kernels.ops.layernorm.tlx:norm_residual_norm",
     ),
     ("layernorm.tlx_rmsnorm", "sglang.kernels.ops.layernorm.tlx_rmsnorm:rmsnorm"),
+    ("layernorm.tlx_rmsnorm_gate", "sglang.kernels.ops.layernorm.tlx:rmsnorm_gate"),
 ):
     register_op(_op, KernelBackend.TLX, spec.HIP_ONLY, target=_target)
 del _op, _target
@@ -110,3 +129,10 @@ for _fn in (
         target=f"sglang.kernels.ops.layernorm.inkling2_norm_ctrl_sm120:{_fn}",
     )
 del _fn
+
+register_op(
+    "layernorm.ergo_moe_out_norm_residual_norm",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="ergo_norm_residual",
+)

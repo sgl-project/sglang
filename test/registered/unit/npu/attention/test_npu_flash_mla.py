@@ -78,10 +78,13 @@ def make_batch(mode, lengths):
         spec_algorithm=SimpleNamespace(
             is_dflash=lambda: False,
             is_dflash_family=lambda: True,
+            is_ngram=lambda: False,
             uses_block_verify=lambda: True,
         ),
         req_pool_indices=torch.arange(len(lengths)),
-        spec_info=SimpleNamespace(draft_token_num=8)
+        spec_info=SimpleNamespace(
+            draft_token_num=8, spec_input_type=mod.SpecInputType.EAGLE_VERIFY
+        )
         if mode.is_target_verify()
         else None,
         extend_seq_lens=None,
@@ -142,6 +145,31 @@ def test_flash_mla_reuses_cpu_mirror_for_page_table_extent(
     )
     torch.testing.assert_close(batch.seq_lens_cpu, original)
     assert metadata.seqused_q.tolist() == [8, 8]
+
+
+def test_dcp_prefill_metadata_prepares_index_k_gather_plan(backend):
+    backend.use_flash_mla = False
+    backend.use_dsa = backend.dsa_dcp_target = True
+    backend.dcp_size, backend.page_size = 2, 4
+    backend.token_to_kv_pool.full_kv_pool = SimpleNamespace(
+        shard_index_k=True, index_page_size=4
+    )
+    # The shorter request leaves a hole between valid pages in the flat table.
+    backend.req_to_token = backend.req_to_token_pool.req_to_token = torch.tensor(
+        [list(range(16, 24)) + [0] * 8, list(range(32, 40)) + list(range(64, 72))]
+    )
+    batch = make_batch(ForwardMode.EXTEND, [5, 11])
+    batch.seq_lens_cpu = batch.seq_lens.clone()
+    batch.extend_seq_lens_cpu = batch.seq_lens.tolist()
+    batch.extend_prefix_lens_cpu = [0, 0]
+    batch.attn_dcp_metadata = batch.origin_out_cache_loc = None
+
+    with mod.get_parallel().override(attn_dcp_size=2, attn_dcp_rank=0):
+        backend.init_forward_metadata(batch)
+
+    pages, block_table = backend.forward_metadata.index_k_prefill_gather_plan
+    assert pages.tolist() == [2, 4, 8]
+    assert block_table.tolist() == [[0, 1, 0, 0], [2, 3, 4, 0]]
 
 
 def test_graph_metadata_preserves_prefix_and_stable_addresses(backend):
@@ -212,7 +240,7 @@ def test_empty_batch_does_not_call_cann(backend):
     backend.forward_metadata = metadata
     layer = SimpleNamespace(tp_q_head_num=2, v_head_dim=512)
     output = backend._forward_flash_mla(
-        torch.empty(0, 2, 512), torch.empty(0, 2, 64), layer, batch
+        torch.empty(0, 2, 512), torch.empty(0, 2, 64), layer
     )
     assert output.shape == (0, 1024)
     backend.flash_mla_metadata.assert_not_called()
@@ -338,6 +366,7 @@ def test_cpu_length_gate_respects_backend_capability_and_explicit_override(
     needs_cpu = force_cpu or not (uses_flash_mla or uses_paged_mtp)
     spec = SimpleNamespace(
         is_dspark=lambda: dspark,
+        is_ngram=lambda: False,
         is_none=lambda: not dspark,
         is_dflash_family=lambda: dspark,
         uses_block_verify=lambda: dspark,
@@ -664,7 +693,10 @@ def test_pool_configurator_only_merges_dspark_target_cache(
         patch.object(
             config_mod,
             "get_spec",
-            return_value=SimpleNamespace(speculative_algorithm="DSPARK"),
+            return_value=SimpleNamespace(
+                speculative_algorithm="DSPARK",
+                speculative_dflash_draft_kv_ring=False,
+            ),
         ),
     ):
         if hybrid:
@@ -722,7 +754,7 @@ def test_verify_mask_broadcasts_across_query_block(backend):
     rope = torch.zeros(tokens, 2, 64, dtype=torch.bfloat16)
     layer = SimpleNamespace(layer_id=0, tp_q_head_num=2, v_head_dim=512, scaling=0.1)
 
-    output = backend._forward_flash_mla(q, rope, layer, batch)
+    output = backend._forward_flash_mla(q, rope, layer)
 
     assert output.shape == (tokens, 1024)
     torch.testing.assert_close(output[:width], torch.ones_like(output[:width]))
