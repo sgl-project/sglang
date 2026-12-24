@@ -696,23 +696,9 @@ def sparse_gqa_decode_splitk_triton(
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
     block_n = 64
-    if num_splits is None:
-        # Small Qwen4 decode batches on RDNA3 benefit from shorter K/V
-        # tiles. Cap the split count to keep the fp32 partials bounded.
-        if (
-            rows <= 4
-            and (num_q_heads, num_kv_heads, head_dim) == (16, 2, 256)
-            and 2048 <= topk <= 2052
-            and q.dtype == k_cache.dtype == v_cache.dtype == torch.bfloat16
-            and torch.version.hip is not None
-            and torch.cuda.get_device_properties(q.device).gcnArchName.split(":")[0]
-            == "gfx1100"
-        ):
-            block_n = 16
-            num_splits = 32
-        else:
-            num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
     num_tiles = triton.cdiv(topk, block_n)
+    if num_splits is None:
+        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
     num_splits = max(1, min(num_splits, num_tiles))
     tiles_per_split = triton.cdiv(num_tiles, num_splits)
     num_splits = triton.cdiv(num_tiles, tiles_per_split)
