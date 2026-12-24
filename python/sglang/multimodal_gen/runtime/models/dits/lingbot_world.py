@@ -79,7 +79,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -582,6 +582,7 @@ class LingBotWorldTransformerBlock(nn.Module):
 
         self.attn1 = USPAttention(
             num_heads=self.local_num_heads,
+            global_num_heads=num_heads,
             head_size=self.dim_head,
             causal=False,
             supported_attention_backends=supported_attention_backends,

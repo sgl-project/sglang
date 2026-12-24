@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -16,9 +17,10 @@ from sglang.srt.lora.backend.triton_v2_backend import TritonV2LoRABackend  # noq
 from sglang.srt.lora.dense.plan import DenseLoraKind  # noqa: E402
 from sglang.srt.model_executor.forward_mode import ForwardMode  # noqa: E402
 from sglang.srt.runtime_context import reset_context  # noqa: E402
-from sglang.test.ci.ci_register import register_cuda_ci  # noqa: E402
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=30, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 
 pytestmark = pytest.mark.skipif(
@@ -82,6 +84,7 @@ def _batch(seq_lens, slots, decode: bool):
         spec_info=None,
         return_logprob=False,
         extend_logprob_start_lens_cpu=None,
+        is_prefill_only=False,
     )
     return fb, list(slots), list(RANKS), list(SCALINGS)
 
@@ -138,6 +141,21 @@ def _prepare(
     _prepare_batch(
         backend, fb, wi, ranks, scal, use_decode_cuda_graph, use_prefill_cuda_graph
     )
+
+
+@contextmanager
+def _warmup_stream(stream):
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        yield
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+def _capture(stream, forward, *args):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        forward(*args)
+    return graph
 
 
 @pytest.mark.parametrize("kind", ["qkv", "merged", "row", "replicated", "column"])
@@ -251,11 +269,9 @@ def test_prefill_graph_admits_any_request_count_within_the_token_bucket(
     _prepare(ours, capture, use_prefill_cuda_graph=True)
     assert not ours.runner.workspace.routes
     stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
+    with _warmup_stream(stream):
         forward()
         warmup_route = ours.runner.route(table.large.block_size)
-    torch.cuda.current_stream().wait_stream(stream)
     key = ("sorted", table.large.block_size, SLOTS)
     assert _cached_route_keys(ours.runner) == {key}
     buffers = route_buffers(warmup_route)
@@ -334,12 +350,13 @@ def test_variable_bucket_graphs_replay_without_dense_host_work(monkeypatch, pref
     layer_qkv, layer_row = wrap_qkv(ours), wrap_row(ours)
     x_qkv = torch.randn(64, k_qkv, device=DEVICE, dtype=DTYPE)
     x_row = torch.randn(64, k_row, device=DEVICE, dtype=DTYPE)
-    out_qkv = torch.empty(
-        64, layer_qkv.base_layer.weight.shape[0], device=DEVICE, dtype=DTYPE
-    )
-    out_row = torch.empty(
-        64, layer_row.base_layer.weight.shape[0], device=DEVICE, dtype=DTYPE
-    )
+
+    def output_buffer(layer):
+        return torch.empty(
+            64, layer.base_layer.weight.shape[0], device=DEVICE, dtype=DTYPE
+        )
+
+    out_qkv, out_row = output_buffer(layer_qkv), output_buffer(layer_row)
     build_route = ours.runner._build_route
     builds = []  # per route build: was the current stream capturing?
 
@@ -357,8 +374,7 @@ def test_variable_bucket_graphs_replay_without_dense_host_work(monkeypatch, pref
     def prepare(batch):
         _prepare(ours, batch, not prefill, use_prefill_cuda_graph=prefill)
 
-    graphs = {}
-    stream = torch.cuda.Stream()  # one stream for every bucket, as in a graph runner
+    graphs, stream = {}, torch.cuda.Stream()  # one stream shared across buckets
     for bucket in (64, 16):
 
         def forward(bucket=bucket):
@@ -371,15 +387,11 @@ def test_variable_bucket_graphs_replay_without_dense_host_work(monkeypatch, pref
         assert len(table.queries) == queries
         assert ours.runner._token_slots.numel() == 64
         assert ours.runner.token_slots.numel() == 11
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
+        with _warmup_stream(stream):
             forward()
             forward()
-        torch.cuda.current_stream().wait_stream(stream)
         count = len(builds)
-        graphs[bucket] = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graphs[bucket], stream=stream):
-            forward()
+        graphs[bucket] = _capture(stream, forward)
         # The warm-up route is rebuilt exactly once, inside the capture.
         assert builds[count:] == [True]
         assert ours.runner._token_slots.numel() == 64
@@ -612,36 +624,25 @@ def test_vocab_layers_use_unified_forward(site, overlap, graph_mode):
 
     def prepare(lengths, slots, ranks, scales):
         fb, _, _, _ = _batch(lengths, slots, not prefill)
-        _prepare_batch(
-            backend,
-            fb,
-            slots,
-            ranks,
-            scales,
-            graph_mode and not prefill,
-            graph_mode and prefill,
-        )
+        decode_graph = graph_mode and not prefill
+        prefill_graph = graph_mode and prefill
+        _prepare_batch(backend, fb, slots, ranks, scales, decode_graph, prefill_graph)
 
     def forward(bucket):
         backend.reset_routing_cache()
         output[:bucket].copy_(layer(x[:bucket]))
 
-    graphs = {}
-    stream = torch.cuda.Stream()  # one stream for every bucket, as in a graph runner
+    graphs, stream = {}, torch.cuda.Stream()  # one stream shared across buckets
     for bucket in (64, 16):
         lengths = [bucket // 2, bucket // 2] if prefill else [1] * bucket
         slots = [i % SLOTS for i in range(len(lengths))]
         prepare(lengths, slots, RANKS, SCALINGS)
         forward(bucket)
         if graph_mode:
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            with _warmup_stream(stream):
                 forward(bucket)
-            torch.cuda.current_stream().wait_stream(stream)
             prepare(lengths, slots, RANKS, SCALINGS)
-            graphs[bucket] = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graphs[bucket], stream=stream):
-                forward(bucket)
+            graphs[bucket] = _capture(stream, forward, bucket)
 
     for step, bucket in enumerate((64, 16, 64, 16)):
         lengths = [5, 0, 3, 1] if prefill else [1] * 9
@@ -706,8 +707,7 @@ def test_graph_phases_replay_with_changed_ranks_scales_and_old_buckets(verify):
             fb.spec_info = SimpleNamespace(draft_token_num=width)
         _prepare_batch(backend, fb, slots, ranks, scales, not prefill, prefill)
 
-    graphs = {}
-    stream = torch.cuda.Stream()  # one stream for every bucket, as in a graph runner
+    graphs, stream = {}, torch.cuda.Stream()  # one stream shared across buckets
     for prefill in (False, True):
         for bucket in (64, 32):
             lengths = [bucket] if prefill else [width] * (bucket // width)
@@ -718,15 +718,10 @@ def test_graph_phases_replay_with_changed_ranks_scales_and_old_buckets(verify):
                 backend.reset_routing_cache()
                 output[:bucket].copy_(layer(x[:bucket])[0])
 
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            with _warmup_stream(stream):
                 forward()
-            torch.cuda.current_stream().wait_stream(stream)
             prepare(prefill, lengths, slots, RANKS, SCALINGS)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                forward()
-            graphs[prefill, bucket] = graph
+            graphs[prefill, bucket] = _capture(stream, forward)
 
     for step, (prefill, bucket) in enumerate(
         ((False, 64), (True, 32), (False, 32), (True, 64)) * 2

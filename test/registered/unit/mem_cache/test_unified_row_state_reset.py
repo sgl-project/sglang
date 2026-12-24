@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import torch
 
 from sglang.srt.configs.mamba_utils import Mamba2CacheParams, Mamba2StateShape
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.mem_cache.kv.alloc.forward_steps import forward_steps_of
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
@@ -31,7 +31,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cuda_ci(est_time=10, stage="extra-a", runner_config="1-gpu-small")
+register_cuda_ci(est_time=14, stage="extra-a", runner_config="1-gpu-small")
 
 _CURSORS = ("replayssm_spec_write_pos", "replayssm_cache_base", "replayssm_is_flush")
 # Long enough for the scheduling side of the test to run while it sleeps.
@@ -78,6 +78,7 @@ def _storage():
             state_slots=16,
             max_running_requests=3,
             context_len=64,
+            req_to_token_row_width=64,
             alignment=1,
         ),
     )
@@ -88,7 +89,6 @@ def _storage():
         enable_memory_saver=False,
         need_sort=False,
         max_num_reqs=3,
-        model_context_len=64,
         lazy_compaction=True,
         enable_mamba_extra_buffer=False,
         state_cache_params=SimpleNamespace(layers=(1, 2)),
@@ -173,6 +173,62 @@ def _at(tensors, name, unit):
 
 @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
 class TestRowStateResetOnReuse(CustomTestCase):
+    def test_checkpoint_copy_restarts_only_the_destination_replay(self):
+        from sglang.srt.mem_cache.kv.alloc.runner_ids import RunnerIds
+        from sglang.srt.mem_cache.prefill_match import (
+            PendingStateInit,
+            reused_cow_rows,
+            take_pending_state_init,
+        )
+
+        storage = _storage()
+        allocator = storage.allocator
+        pool = allocator.get_kvcache()
+        allocator.state.bind_routes(pool.layer_router)
+        tensors, unit_of = _ring(storage)
+        req, other = _request("resume"), _request("other")
+        row, other_row = storage.acquire([req, other])
+        unit, untouched = unit_of(row), unit_of(other_row)
+        _fill(tensors, unit, 3)
+        _fill(tensors, untouched, 7)
+        req.kv.mamba_cow_src_index = other.kv.mamba_pool_idx.reshape(1)
+        fresh = _request("fresh")
+        fresh.kv.mamba_cow_src_index = req.kv.mamba_cow_src_index
+        retained = reused_cow_rows([fresh, other, req])
+        self.assertEqual(retained, (row,))
+        pending = take_pending_state_init(
+            [other, req], previous=PendingStateInit(), cow_rows=retained
+        )
+        runner = SimpleNamespace(
+            req_to_token_pool=storage.requests,
+            token_to_kv_pool_allocator=allocator,
+            token_to_kv_pool=pool,
+            is_draft_worker=False,
+            runner_ids=RunnerIds(
+                req_to_token=storage.requests.req_to_token,
+                token_to_kv_pool_allocator=allocator,
+                token_to_kv_pool=pool,
+                page_size=4,
+                device="cuda",
+            ),
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            mamba_cow_src_indices=pending.cow_sources,
+            mamba_cow_dst_indices=pending.cow_destinations,
+            mamba_cow_rows=pending.cow_rows,
+            mamba_clear_indices=None,
+        )
+        self.assertEqual(int(tensors[_CURSORS[0]][unit]), 3)
+        ModelRunner._maybe_execute_deferred_mamba_cow_and_clear(runner, batch)
+        for name in tensors:
+            expected = 0 if name in _CURSORS else 3
+            self.assertTrue(torch.all(_at(tensors, name, unit) == expected))
+            self.assertTrue(torch.all(_at(tensors, name, untouched) == 7))
+        _fill(tensors, unit, 5)
+        ModelRunner._maybe_execute_deferred_mamba_cow_and_clear(runner, batch)
+        self.assertEqual(int(tensors[_CURSORS[0]][unit]), 5)
+
     def test_reused_row_starts_clean_after_old_forward(self):
         """A reused row's new request gets a zeroed unit of its own while the
         previous request's last forward still runs, and that forward's late
@@ -288,7 +344,7 @@ class TestStaticRowStateReset(CustomTestCase):
             size=4,
             mamba_size=4,
             mamba_spec_state_size=4,
-            max_context_len=64,
+            row_width=64,
             device="cuda",
             enable_memory_saver=False,
             cache_params=Mamba2CacheParams(shape=shape, layers=[0]),
@@ -297,7 +353,10 @@ class TestStaticRowStateReset(CustomTestCase):
             speculative_num_draft_tokens=3,
             enable_linear_replayssm_spec=True,
         )
-        allocator = SimpleNamespace(storage=None, state=table.state)
+        pool = SimpleNamespace(reset_request_rows=lambda rows: None)
+        allocator = SimpleNamespace(
+            storage=None, state=table.state, get_kvcache=lambda: pool
+        )
         return table, allocator
 
     def _reuse_dirty_row(self, table, allocator):
@@ -326,7 +385,7 @@ class TestStaticRowStateReset(CustomTestCase):
     def test_reused_row_cursors_reset_when_a_draft_table_forwards_first(self):
         table, allocator = self._static_pools()
         draft_table = ReqToTokenPool(
-            size=4, max_context_len=64, device="cuda", enable_memory_saver=False
+            size=4, row_width=64, device="cuda", enable_memory_saver=False
         )
         row, cursors = self._reuse_dirty_row(table, allocator)
         _forward(draft_table, allocator)
