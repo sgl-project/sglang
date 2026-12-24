@@ -12,6 +12,7 @@ from sglang.kernels.ops.diffusion import (
     can_use_fused_layernorm_modulate,
     can_use_qknorm_complex_rope_cuda,
     can_use_qwen21_gated_resnorm,
+    can_use_residual_gate_add_tp4,
     can_use_xpu_layernorm_modulate,
     fused_complex_rope,
     fused_layernorm_modulate,
@@ -364,10 +365,13 @@ def cat_outputs(outputs, dim=0):
 
 
 def projected_residual_gate_add(layer, hidden, residual, gate):
-    """``residual_gate_add(residual, layer(hidden), gate)``. On a two-rank TP
-    group the row-parallel ``layer``'s all-reduce is folded into the gate
-    kernel, which reads both ranks' partial sums."""
-    update = row_parallel_deferred(layer, hidden, residual)
+    """``residual_gate_add(residual, layer(hidden), gate)``. On a two-rank or
+    single-node NVLink four-rank TP group, the row-parallel ``layer``'s
+    all-reduce is folded into the gate kernel."""
+    allow_tp4 = get_tp_world_size() == 4 and can_use_residual_gate_add_tp4(
+        residual, gate
+    )
+    update = row_parallel_deferred(layer, hidden, residual, allow_tp4=allow_tp4)
     return residual_gate_add(residual, update, gate)
 
 
@@ -1170,9 +1174,11 @@ class QwenImage21TransformerBlock(nn.Module):
             else None
             for state, cache in zip(prefix_states, caches, strict=True)
         ]
-        # two-rank TP: the block's row-parallel outputs skip their all-reduce
+        # two-rank or NVLink four-rank TP: skip row-parallel all-reduce and fuse with gate
         peer_partials = (
-            _is_cuda and get_tp_world_size() == 2 and not torch.compiler.is_compiling()
+            _is_cuda
+            and get_tp_world_size() in (2, 4)
+            and not torch.compiler.is_compiling()
         )
         if isinstance(hidden_states, tuple):
             normed_hidden, hidden_states = apply_gated_resnorm(
@@ -1382,7 +1388,7 @@ class QwenImage21Transformer2DModel(CachableDiT, LayerwiseOffloadableModuleMixin
     def _can_defer_block_boundary(blocks, norm_out) -> bool:
         if (
             not _is_cuda
-            or get_tp_world_size() == 2
+            or get_tp_world_size() in (2, 4)
             or torch.compiler.is_compiling()
             or nn.modules.module._global_forward_pre_hooks
             or nn.modules.module._global_forward_hooks

@@ -9,6 +9,7 @@ import triton.language as tl
 from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 from sglang.kernels.kda_kernels import _cuda_source
 from sglang.kernels.ops.diffusion.common.partial_sum import (
+    MultiRankPartialSum,
     PartialSum,
     split_partials,
 )
@@ -23,6 +24,24 @@ _BIT_EXACT_DTYPES = (torch.float16, torch.bfloat16)
 _TRANSPOSE_TILE = 32
 _MAX_GRID_DIM = 65535
 _TRANSPOSED = -1  # route: the Triton kernel for the transposed-dense layout
+
+
+@cache_once
+def _jit_residual_gate_add_tp4_module(dtype: torch.dtype) -> Module:
+    if dtype not in _BIT_EXACT_DTYPES:
+        raise RuntimeError(f"Unsupported TP4 residual_gate_add dtype: {dtype}")
+    args = make_cpp_args(dtype)
+    return load_jit(
+        "diffusion_residual_gate_add_tp4",
+        *args,
+        cuda_files=[_cuda_source("diffusion/residual_gate_add.cuh")],
+        cuda_wrappers=[
+            (
+                "residual_gate_add_tp4",
+                f"residual_gate_add::ResidualGateAddTP4Kernel<{args}>::run",
+            ),
+        ],
+    )
 
 
 @cache_once
@@ -304,6 +323,73 @@ def _is_transposed_dense_residual(
     )
 
 
+def _route_tp4(residual: torch.Tensor, gate: torch.Tensor) -> int | None:
+    """Gate mode for the 4-rank NVLink fused reduction+gate kernel, or None."""
+    if not (
+        torch.version.hip is None
+        and residual.dtype in _BIT_EXACT_DTYPES
+        and residual.dtype == gate.dtype
+        and residual.is_cuda
+        and residual.device == gate.device
+        and residual.dim() >= 2
+        and residual.numel() > 0
+        and residual.is_contiguous()
+    ):
+        return None
+    hidden_size = residual.shape[-1]
+    vec_elems = 16 // residual.element_size()
+    if hidden_size % vec_elems != 0 or residual.data_ptr() % 16 != 0:
+        return None
+    mode = _gate_mode(residual, gate)
+    if mode == 2 and not _is_per_token_gate(residual, gate):
+        return None
+    if mode != 3 and not gate.is_contiguous():
+        return None
+    if mode in (0, 1) and gate.data_ptr() % 16 != 0:
+        return None
+    return mode
+
+
+def can_use_residual_gate_add_tp4(residual: torch.Tensor, gate: torch.Tensor) -> bool:
+    return _route_tp4(residual, gate) is not None
+
+
+def _residual_gate_add_tp4_cuda_impl(
+    residual: torch.Tensor,
+    partials: MultiRankPartialSum,
+    gate: torch.Tensor,
+    gate_mode: int,
+) -> torch.Tensor:
+    out = torch.empty_like(residual)
+    module = _jit_residual_gate_add_tp4_module(residual.dtype)
+    if gate_mode == 3:
+        gate = gate.contiguous()
+    p0, p1, p2, p3 = partials.partials
+    r0, r1, r2, r3 = partials.reduced
+    s0, s1, s2, s3 = partials.semaphores
+    module.residual_gate_add_tp4(
+        out.view(-1),
+        residual.view(-1),
+        p0.view(-1),
+        p1.view(-1),
+        p2.view(-1),
+        p3.view(-1),
+        r0.view(-1),
+        r1.view(-1),
+        r2.view(-1),
+        r3.view(-1),
+        s0.view(-1),
+        s1.view(-1),
+        s2.view(-1),
+        s3.view(-1),
+        gate.view(-1),
+        residual.shape[-1],
+        gate_mode,
+        partials.rank,
+    )
+    return out
+
+
 def can_use_residual_gate_add_cuda(
     residual: torch.Tensor, update: torch.Tensor, gate: torch.Tensor
 ) -> bool:
@@ -321,14 +407,26 @@ def residual_gate_add_cuda(
 
 def residual_gate_add(
     residual: torch.Tensor,
-    update: torch.Tensor | PartialSum,
+    update: torch.Tensor | PartialSum | MultiRankPartialSum,
     gate: torch.Tensor,
 ) -> torch.Tensor:
     """Use the bit-exact fast path for supported layouts, otherwise eager.
 
-    ``update`` may be a two-rank row-parallel layer's ``PartialSum``, which the
-    CUDA kernels add as they read.
+    ``update`` may be a two-rank ``PartialSum`` or a four-rank NVLink
+    ``MultiRankPartialSum``, which the CUDA kernels reduce as they read.
     """
+    if isinstance(update, MultiRankPartialSum):
+        mode = _route_tp4(residual, gate)
+        if (
+            mode is not None
+            and len(update.partials) == 4
+            and update.shape == tuple(residual.shape)
+        ):
+            if residual.get_device() == torch.cuda.current_device():
+                return _residual_gate_add_tp4_cuda_impl(residual, update, gate, mode)
+            with torch.cuda.device(residual.device):
+                return _residual_gate_add_tp4_cuda_impl(residual, update, gate, mode)
+        return residual_gate_add(residual, update.reduce(), gate)
     update, peer = split_partials(update)
     if residual.dtype in _BIT_EXACT_DTYPES:
         mode = _route(residual, update, gate, peer)
@@ -341,6 +439,7 @@ def residual_gate_add(
 
 __all__ = [
     "can_use_residual_gate_add_cuda",
+    "can_use_residual_gate_add_tp4",
     "residual_gate_add",
     "residual_gate_add_cuda",
 ]
