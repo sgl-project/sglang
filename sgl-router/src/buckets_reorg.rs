@@ -377,6 +377,36 @@ pub struct BucketResolver {
 }
 
 impl BucketResolver {
+    /// Explicitly release a session binding across all buckets for `model`.
+    pub fn release_session(&self, model: &ModelId, session_key: &str) -> bool {
+        let mut released = false;
+        for bucket in &self.buckets {
+            match &bucket.groups {
+                BucketGroups::Plain(group) => {
+                    released |=
+                        group
+                            .policy
+                            .release_session(model, &bucket.id, Stage::Plain, session_key);
+                }
+                BucketGroups::Pd { prefill, decode } => {
+                    released |= prefill.policy.release_session(
+                        model,
+                        &bucket.id,
+                        Stage::Prefill,
+                        session_key,
+                    );
+                    released |= decode.policy.release_session(
+                        model,
+                        &bucket.id,
+                        Stage::Decode,
+                        session_key,
+                    );
+                }
+            }
+        }
+        released
+    }
+
     /// Fails if any bucket installs a policy on a stage it cannot serve.
     pub fn new(buckets: Vec<Bucket>) -> Result<Self, PickError> {
         for bucket in &buckets {

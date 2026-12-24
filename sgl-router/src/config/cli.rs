@@ -544,6 +544,21 @@ pub struct AffinityArgs {
     #[arg(long)]
     pub session_eviction_interval_secs: Option<u64>,
 
+    /// Maximum active bound sessions per worker (--policy session_aware), counting
+    /// tool-wait sessions. Unset disables per-worker session admission capping.
+    #[arg(long)]
+    pub max_active_sessions_per_worker: Option<usize>,
+
+    /// Bounded wait timeout in milliseconds for a per-worker session slot
+    /// (--policy session_aware with --max-active-sessions-per-worker). Defaults to 30000.
+    #[arg(long)]
+    pub session_admission_wait_ms: Option<u64>,
+
+    /// Header signalling explicit end-of-session slot release (--policy session_aware).
+    /// Defaults to x-session-end.
+    #[arg(long)]
+    pub session_end_header: Option<String>,
+
     /// Use a deterministic session backup (--policy session_aware).
     #[arg(long)]
     pub stable_pair: bool,
@@ -1115,7 +1130,10 @@ impl AffinityArgs {
             || self.session_idle_secs.is_some()
             || self.session_eviction_interval_secs.is_some()
             || self.stable_pair
-            || self.session_affinity_mode.is_some();
+            || self.session_affinity_mode.is_some()
+            || self.max_active_sessions_per_worker.is_some()
+            || self.session_admission_wait_ms.is_some()
+            || self.session_end_header.is_some();
         ensure!(
             !tuned_session_affinity || policy == PolicyKind::SessionAware,
             "--session-id-header, --session-*-secs, --stable-pair, and \
@@ -1242,6 +1260,17 @@ impl AffinityArgs {
             session_eviction_interval_secs != 0,
             "--session-eviction-interval-secs must be greater than 0"
         );
+        ensure!(
+            self.max_active_sessions_per_worker != Some(0),
+            "--max-active-sessions-per-worker must be at least 1"
+        );
+        let session_end_header = self
+            .session_end_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(defaults.session_end_header);
         Ok(Some(AffinityConfig {
             session_id_header,
             session_idle_secs,
@@ -1278,6 +1307,11 @@ impl AffinityArgs {
                 .or(defaults.saturation_queue_floor),
             min_load_choices: cache.min_load_choices.unwrap_or(defaults.min_load_choices),
             route_by_uncached_tokens: self.route_by_uncached_tokens,
+            max_active_sessions_per_worker: self.max_active_sessions_per_worker,
+            session_admission_wait_ms: self
+                .session_admission_wait_ms
+                .unwrap_or(defaults.session_admission_wait_ms),
+            session_end_header,
         }))
     }
 
