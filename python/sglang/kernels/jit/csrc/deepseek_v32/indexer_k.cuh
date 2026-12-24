@@ -244,6 +244,8 @@ struct FusedKIndexerNormRopeStoreParams {
   int64_t k_input_stride_batch;
   // Bytes between consecutive pages of `cache`.
   int64_t cache_page_stride;
+  // Token slots in `cache` (num_pages * page_size); valid `indices` range.
+  int64_t num_slots;
   uint32_t batch_size;
   float eps;
 };
@@ -363,6 +365,21 @@ K_INDEXER_KERNEL void fused_k_indexer_norm_rope_store(const __grid_constant__ Fu
   const auto inv_scale = 1.0f / scale;
 
   const auto index = static_cast<const int64_t*>(params.indices)[work_id];
+  // `index` is a token slot addressing `cache` directly; an out-of-range
+  // slot must fail loudly instead of writing a page past the cache (silent
+  // corruption for small overruns, illegal memory access for large ones).
+  // Guard on-device: this is a hot per-layer path, so a host min/max check
+  // would add a synchronization (and break CUDA-graph capture) per call.
+  // All lanes of the warp share `index`, so the trap is warp-uniform.
+  if (index < 0 || index >= params.num_slots) {
+    if (lane_id == 0) {
+      printf(
+          "indexer K store: out_cache_loc %lld out of range [0, %lld)\n",
+          static_cast<long long>(index),
+          static_cast<long long>(params.num_slots));
+    }
+    __trap();
+  }
   const int32_t page = static_cast<int32_t>(index >> kPageBits);
   const int32_t offset = static_cast<int32_t>(index & ((1 << kPageBits) - 1));
   const auto page_ptr = static_cast<uint8_t*>(params.cache) + page * params.cache_page_stride;
@@ -448,6 +465,7 @@ struct FusedKIndexerNormRopeStoreKernel {
         .positions = nullptr,
         .k_input_stride_batch = k_input.stride(0),
         .cache_page_stride = cache_page_stride,
+        .num_slots = num_pages.unwrap() * static_cast<int64_t>(kPageSize),
         .batch_size = static_cast<uint32_t>(B.unwrap()),
         .eps = static_cast<float>(eps),
     };
