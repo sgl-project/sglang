@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
+
+from torch import nn
 
 from sglang.srt.configs.model_config import is_unlimited_ocr_v2
 from sglang.srt.environ import envs
@@ -9,9 +11,6 @@ from sglang.srt.layers.logits_processor import initialize_deferred_decode_logits
 from sglang.srt.layers.sampler import Sampler
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_pipeline import SamplingPipeline
-
-if TYPE_CHECKING:
-    from torch.nn import Module
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +29,13 @@ class ShardedGreedyConfiguration:
     def freeze(
         self,
         *,
-        # The capability initializer needs model.modules() to bind its processors.
-        model: Module,
+        # A Torch model's processors are bound through modules(); any other model
+        # (the MLX stub) keeps full logits.
+        model: object,
         sampling_pipeline: Optional[SamplingPipeline],
         sampling_observer,
         forward_observer,
+        forward_hooks,
         uocr_greedy_graph,
         hf_config,
     ) -> Optional[SamplingPipeline]:
@@ -43,12 +44,16 @@ class ShardedGreedyConfiguration:
         requested = envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get()
         local_allowed = (
             requested
+            # Non-Torch runners (MLX) hold a stand-in model without modules().
+            and isinstance(model, nn.Module)
             and sampling_pipeline is not None
             and type(sampling_pipeline.sampler) is Sampler
             and sampling_pipeline.sampler.supports_torch_greedy_argmax()
             and sampling_pipeline.watermark is None
             and sampling_observer is None
             and forward_observer is None
+            # --forward-hooks may read a processor's logits after capture.
+            and not forward_hooks
             and uocr_greedy_graph is None
             and not is_unlimited_ocr_v2(hf_config)
             and not any(

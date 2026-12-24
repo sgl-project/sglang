@@ -142,6 +142,7 @@ def _startup_worker(rank, world, rendezvous):
                         ),
                         sampling_observer=None,
                         forward_observer=None,
+                        forward_hooks=None,
                         uocr_greedy_graph=None,
                         hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"]),
                     )
@@ -164,17 +165,26 @@ def _startup_worker(rank, world, rendezvous):
         dist.destroy_process_group()
 
 
+class _NonTorchModel:
+    """Like the MLX runner's stand-in model: a plain class without modules()."""
+
+    @staticmethod
+    def forward():
+        pass
+
+
 class TestStartupVeto(CustomTestCase):
     def test_option_off_skips_startup_collective(self):
-        """Disabled decode deferral must not add a collective to runner startup."""
-        model = torch.nn.Module()
+        """Disabled decode deferral must not add a collective or touch the model."""
+        module_model = torch.nn.Module()
         with published_topology():
             processor = LogitsProcessor(
                 SimpleNamespace(vocab_size=8), skip_all_gather=True
             )
         processor.defer_decode_gather_available = True
+        # A value only startup could change: the disabled option must not touch it.
         processor.defer_decode_gather = True
-        model.logits_processor = processor
+        module_model.logits_processor = processor
         with (
             published_topology(),
             get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
@@ -197,22 +207,79 @@ class TestStartupVeto(CustomTestCase):
                 side_effect=AssertionError("option-off startup entered a collective"),
             ),
         ):
-            for current in (None, pipeline):
-                with self.subTest(has_sampling_pipeline=current is not None):
-                    configuration = sharded_greedy.ShardedGreedyConfiguration()
-                    actual = configuration.freeze(
+            for model in (module_model, _NonTorchModel()):
+                for current in (None, pipeline):
+                    with self.subTest(
+                        model=type(model).__name__,
+                        has_sampling_pipeline=current is not None,
+                    ):
+                        configuration = sharded_greedy.ShardedGreedyConfiguration()
+                        actual = configuration.freeze(
+                            model=model,
+                            sampling_pipeline=current,
+                            sampling_observer=None,
+                            forward_observer=None,
+                            forward_hooks=None,
+                            uocr_greedy_graph=None,
+                            hf_config=SimpleNamespace(
+                                architectures=["GptOssForCausalLM"]
+                            ),
+                        )
+                        self.assertIs(actual, current)
+                        self.assertTrue(processor.defer_decode_gather)
+                        configuration.check_observer_change(
+                            observer=object(), previous=None
+                        )
+
+    def test_option_on_local_eligibility(self):
+        """Forward hooks and a non-Torch model (MLX) keep full logits at startup."""
+
+        class Model(torch.nn.Module):
+            supports_deferred_decode_logits = True
+
+        with (
+            published_topology(),
+            get_parallel().override(tp_group=SimpleNamespace(device_group=None)),
+        ):
+            sampling = sampler.Sampler()
+        with (
+            envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.override(True),
+            patch.object(logits_processor, "is_hip", return_value=False),
+            patch.object(
+                sharded_greedy,
+                "get_parallel",
+                return_value=SimpleNamespace(tp_rank=0),
+            ),
+            patch.object(sampler, "_is_hip", True),
+            patch.object(sampler, "_use_aiter", False),
+        ):
+            for name, model, forward_hooks, expected in (
+                ("eligible", Model(), None, True),
+                ("forward_hooks", Model(), [{"target_modules": ["*"]}], False),
+                ("non_torch_model", _NonTorchModel(), None, False),
+            ):
+                with self.subTest(name):
+                    if isinstance(model, torch.nn.Module):
+                        with published_topology():
+                            processor = LogitsProcessor(
+                                SimpleNamespace(vocab_size=8), skip_all_gather=True
+                            )
+                        processor.defer_decode_gather_available = True
+                        model.logits_processor = processor
+                    pipeline = sharded_greedy.ShardedGreedyConfiguration().freeze(
                         model=model,
-                        sampling_pipeline=current,
+                        sampling_pipeline=SamplingPipeline(
+                            sampler=sampling, watermark=None
+                        ),
                         sampling_observer=None,
                         forward_observer=None,
+                        forward_hooks=forward_hooks,
                         uocr_greedy_graph=None,
                         hf_config=SimpleNamespace(architectures=["GptOssForCausalLM"]),
                     )
-                    self.assertIs(actual, current)
-                    self.assertFalse(processor.defer_decode_gather)
-                    configuration.check_observer_change(
-                        observer=object(), previous=None
-                    )
+                    self.assertEqual(pipeline.sharded_greedy_allowed, expected)
+                    if isinstance(model, torch.nn.Module):
+                        self.assertEqual(processor.defer_decode_gather, expected)
 
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "CPU Gloo required"

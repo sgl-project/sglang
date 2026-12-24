@@ -167,7 +167,6 @@ def configure_deferred_decode_logits(model: nn.Module, *, enabled: bool = True) 
 def initialize_deferred_decode_logits(model: nn.Module, *, local_allowed: bool) -> bool:
     """Agree once before graph capture; only broadcast batch facts vary per step."""
     if not envs.SGLANG_ENABLE_SHARDED_GREEDY_DECODE.get():
-        configure_deferred_decode_logits(model, enabled=False)
         return False
     locally_enabled = (
         configure_deferred_decode_logits(model) if local_allowed else False

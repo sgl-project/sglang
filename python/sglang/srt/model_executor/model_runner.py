@@ -275,6 +275,7 @@ from sglang.srt.runtime_context import (
     get_lora,
     get_memory,
     get_model,
+    get_observability,
     get_parallel,
     get_schedule,
     get_spec,
@@ -865,6 +866,7 @@ class ModelRunner:
             sampling_pipeline=self.sampling_pipeline,
             sampling_observer=self.sampling_observer,
             forward_observer=self.forward_observer,
+            forward_hooks=get_observability().forward_hooks,
             uocr_greedy_graph=self.uocr_greedy_graph,
             hf_config=self.model_config.hf_config,
         )
