@@ -16,8 +16,8 @@ def softcap_inplace_logits_kernel(
     CAST_TO_FP32: tl.constexpr = False,
     APPLY_SOFTCAP: tl.constexpr = True,
 ):
-    row = tl.program_id(1).to(tl.int64)
-    pid = tl.program_id(0).to(tl.int64)
+    row = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(1).to(tl.int64)
     block_start = pid * BLOCK_SIZE
     offsets = block_start + tl.arange(0, BLOCK_SIZE)
     mask = offsets < ncols
@@ -59,7 +59,9 @@ def _softcap_logits(full_logits, final_logit_softcapping, output=None):
             ), "softcap output requires contiguous, non-overlapping rows"
 
     BLOCK_SIZE = 1024
-    grid = ((ncols + BLOCK_SIZE - 1) // BLOCK_SIZE, nrows)
+    # Rows go on grid axis 0: axis 1 is capped at 65535, which large
+    # batches exceed. Column blocks stay well below that limit.
+    grid = (nrows, (ncols + BLOCK_SIZE - 1) // BLOCK_SIZE)
 
     softcap_inplace_logits_kernel[grid](
         full_logits_ptr=full_logits,
@@ -103,8 +105,8 @@ def _gathered_softcap_logits_kernel(
     BLOCK_SIZE: tl.constexpr,
     APPLY_SOFTCAP: tl.constexpr = True,
 ):
-    row = tl.program_id(1).to(tl.int64)
-    cols = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.program_id(1).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = cols < vocab_size
     shard = cols // shard_width
     x = tl.load(
@@ -130,7 +132,7 @@ def gathered_softcap_logits(gathered, final_logit_softcapping, output):
     assert gathered.is_contiguous() and output.stride(1) == 1
     assert num_rows <= num_tokens and vocab_size <= world * shard_width
     BLOCK_SIZE = 1024
-    grid = (triton.cdiv(vocab_size, BLOCK_SIZE), num_rows)
+    grid = (num_rows, triton.cdiv(vocab_size, BLOCK_SIZE))
     _gathered_softcap_logits_kernel[grid](
         gathered,
         output,
