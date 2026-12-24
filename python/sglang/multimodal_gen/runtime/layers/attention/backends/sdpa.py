@@ -869,6 +869,36 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             query.unsqueeze(0), key.unsqueeze(0), value.unsqueeze(0)
         )
 
+    def _handle_flashinfer_error_for_plan(
+        self,
+        *,
+        plan_key: tuple[Any, ...],
+        shape_desc: str,
+        exc: RuntimeError,
+    ) -> None:
+        if _is_transient_allocation_error(exc):
+            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
+                mark_transient_fallback,
+            )
+
+            mark_transient_fallback()
+            logger.warning_once(
+                "FlashInfer cute-dsl attention hit a transient allocation "
+                "error for %s (%s); falling back to cuDNN SDPA for this "
+                "call without disabling FlashInfer.",
+                shape_desc,
+                exc,
+            )
+        else:
+            logger.warning_once(
+                "FlashInfer cute-dsl attention failed for %s (%s); "
+                "falling back to cuDNN SDPA for this plan key in %s.",
+                shape_desc,
+                exc,
+                type(self).__name__,
+            )
+            self._record_flashinfer_failed_plan(plan_key)
+
     def _handle_flashinfer_error(
         self,
         query: torch.Tensor,
@@ -892,28 +922,11 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
             f"H={query.shape[2]}, Hkv={key.shape[2]}, "
             f"D={query.shape[3]}/{value.shape[3]}, dtype={query.dtype}"
         )
-        if _is_transient_allocation_error(exc):
-            from sglang.multimodal_gen.runtime.layers.attention.backends.flashinfer_cute_dsl import (
-                mark_transient_fallback,
-            )
-
-            mark_transient_fallback()
-            logger.warning_once(
-                "FlashInfer cute-dsl attention hit a transient allocation "
-                "error for %s (%s); falling back to cuDNN SDPA for this "
-                "call without disabling FlashInfer.",
-                shape_desc,
-                exc,
-            )
-        else:
-            logger.warning_once(
-                "FlashInfer cute-dsl attention failed for %s (%s); "
-                "falling back to cuDNN SDPA for this plan key in %s.",
-                shape_desc,
-                exc,
-                type(self).__name__,
-            )
-            self._record_flashinfer_failed_plan(plan_key)
+        self._handle_flashinfer_error_for_plan(
+            plan_key=plan_key,
+            shape_desc=shape_desc,
+            exc=exc,
+        )
 
     def forward_varlen(
         self,
@@ -966,13 +979,114 @@ class DynamicCudnnSDPAImpl(SDPAImpl):
                     if not written:
                         dst.copy_(self.forward(q_live, k_live, v_live, None))
                     return output
+        bounds: tuple[int, ...] | None = (
+            tuple(cu_seqlens_host) if cu_seqlens_host is not None else None
+        )
+        if (
+            self._is_sm100_b200
+            and self.flashinfer_cute_dsl_impl is not None
+            and query.ndim == 3
+            and query.shape[0] > 0
+            and query.shape[0] == key.shape[0] == value.shape[0]
+        ):
+            if bounds is None:
+                bounds = tuple(int(item) for item in cu_seqlens.tolist())
+            if len(bounds) > 2 and bounds[0] == 0 and bounds[-1] == query.shape[0]:
+                seg_lens = [
+                    stop - start for start, stop in zip(bounds[:-1], bounds[1:])
+                ]
+                min_seg = min(seg_lens)
+                if (
+                    min_seg > 0
+                    and len(set(seg_lens)) > 1
+                    and self._use_flashinfer_cute_dsl_for_shape(
+                        batch=len(seg_lens),
+                        sq=min_seg,
+                        skv=min_seg,
+                        num_heads=query.shape[1],
+                        num_kv_heads=key.shape[1],
+                        head_dim=query.shape[2],
+                        value_head_dim=value.shape[2],
+                        q_dtype=query.dtype,
+                        kv_dtype=key.dtype,
+                        device_type=query.device.type,
+                    )
+                ):
+                    try:
+                        return self.flashinfer_cute_dsl_impl.forward_varlen(
+                            query,
+                            key,
+                            value,
+                            cu_seqlens=cu_seqlens,
+                            max_seqlen=max_seqlen,
+                            cu_seqlens_host=bounds,
+                        )
+                    except RuntimeError as e:
+                        plan_key = _flashinfer_plan_key(
+                            batch=len(seg_lens),
+                            sq=min_seg,
+                            skv=min_seg,
+                            num_heads=query.shape[1],
+                            num_kv_heads=key.shape[1],
+                            head_dim=query.shape[2],
+                            value_head_dim=value.shape[2],
+                            q_dtype=query.dtype,
+                            kv_dtype=key.dtype,
+                        )
+                        shape_desc = (
+                            f"varlen B={len(seg_lens)}, min_S={min_seg}, "
+                            f"max_S={max_seqlen}, H={query.shape[1]}, "
+                            f"Hkv={key.shape[1]}, D={query.shape[2]}/{value.shape[2]}, "
+                            f"dtype={query.dtype}"
+                        )
+                        self._handle_flashinfer_error_for_plan(
+                            plan_key=plan_key,
+                            shape_desc=shape_desc,
+                            exc=e,
+                        )
+                        if _use_cudnn_sdpa_for_shape(
+                            self,
+                            batch=1,
+                            sq=min_seg,
+                            skv=min_seg,
+                            num_heads=query.shape[1],
+                            num_kv_heads=key.shape[1],
+                            head_dim=query.shape[2],
+                            dtype=query.dtype,
+                            device_type=query.device.type,
+                        ):
+                            try:
+                                return self.cudnn_impl.forward_varlen(
+                                    query,
+                                    key,
+                                    value,
+                                    cu_seqlens=cu_seqlens,
+                                    max_seqlen=max_seqlen,
+                                    cu_seqlens_host=bounds,
+                                )
+                            except RuntimeError as cudnn_err:
+                                logger.warning_once(
+                                    "cuDNN SDPA varlen failed (%s); falling back to %s for %s.",
+                                    cudnn_err,
+                                    type(self.fa_impl).__name__,
+                                    type(self).__name__,
+                                )
+                                self._cudnn_failed = True
+                        return self.fa_impl.forward_varlen(
+                            query,
+                            key,
+                            value,
+                            cu_seqlens=cu_seqlens,
+                            max_seqlen=max_seqlen,
+                            cu_seqlens_host=bounds,
+                        )
         return super().forward_varlen(
             query,
             key,
             value,
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
-            cu_seqlens_host=cu_seqlens_host,
+            cu_seqlens_host=bounds,
         )
 
     def forward_into(

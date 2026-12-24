@@ -27,7 +27,6 @@
 --enable-dsa-fused-indexer
 --enable-encoder-swa-bounded-replay
 --enable-flexkv
---enable-lean-attention
 --enable-linear-replayssm
 --enable-linear-replayssm-spec
 --enable-linker-mla-dedup
