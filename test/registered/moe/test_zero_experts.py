@@ -7,7 +7,7 @@ from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
-# backend-specific: ROCm compiles the strided loads and masked tail stores with Triton's HIP backend.
+# backend-specific: Exercise Triton's HIP codegen for row-strided BF16 loads.
 register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 
@@ -63,19 +63,12 @@ class TestZeroExpertsComputeTriton(CustomTestCase):
         ).sum(dim=-1, keepdim=True)
         torch.testing.assert_close(output, hidden_states * expected_scale)
 
-    def test_identity_covers_partial_blocks_and_strided_inputs(self):
-        """Every hidden column contributes, including the tail of a strided row."""
+    def test_identity_with_padded_rows_and_transposed_scales(self):
+        """Row padding and transposed scales must not mix up token contributions."""
         values = torch.arange(1, 1025, dtype=torch.float32, device="cuda").view(2, 512)
-        for hidden in (
-            values[:, :128].contiguous(),
-            values[:, :300],
-            values[:, :300].to(torch.bfloat16),
-            values[:, ::2],
-            values.T.contiguous().T,
-        ):
-            with self.subTest(
-                shape=hidden.shape, strides=hidden.stride(), dtype=hidden.dtype
-            ):
+        for dtype in (torch.float32, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                hidden = values.to(dtype)[:, :256]
                 indices = torch.tensor([[0, 4], [4, 5]], device="cuda")
                 scales = torch.tensor(
                     [[0.75, 0.5], [0.25, 0.5]], dtype=torch.float32, device="cuda"
@@ -87,15 +80,19 @@ class TestZeroExpertsComputeTriton(CustomTestCase):
                     zero_expert_type="identity",
                     hidden_states=hidden,
                 )
+                self.assertTrue(output.is_contiguous())
                 torch.testing.assert_close(output[0], hidden[0] * 0.25)
                 torch.testing.assert_close(output[1], hidden[1])
 
     def test_invalid_inputs_preserve_routes(self):
-        """Invalid shapes or devices must raise before modifying routing inputs."""
-        hidden = torch.ones((1, 128), device="cuda")
+        """Invalid shapes, layouts or devices must raise before modifying routes."""
+        hidden = torch.ones((1, 512), device="cuda")
         indices = torch.tensor([[4, 5]], device="cuda")
         scales = torch.tensor([[0.75, 0.25]], device="cuda")
         for case, states, ids, weights in (
+            ("short block", hidden[:, :128], indices, scales),
+            ("partial last block", hidden[:, :300], indices, scales),
+            ("non-unit column stride", hidden[:, ::2], indices, scales),
             ("3D hidden states", hidden.unsqueeze(0), indices, scales),
             ("empty 3D hidden states", hidden.unsqueeze(0)[:0], indices, scales),
             ("3D routes", hidden, indices.unsqueeze(0), scales.unsqueeze(0)),

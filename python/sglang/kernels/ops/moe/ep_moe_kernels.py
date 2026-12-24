@@ -2916,36 +2916,24 @@ def compute_identity_kernel(
     hidden_states_ptr,
     expert_scales_ptr,
     output_ptr,
-    hidden_dim,
     blocks_per_token,
     hidden_stride_token,
-    hidden_stride_dim,
     scales_stride,
     output_stride_token,
-    output_stride_dim,
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
     token = (pid // blocks_per_token).to(tl.int64)
     block = (pid % blocks_per_token).to(tl.int64)
     cols = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = cols < hidden_dim
-    h = tl.load(
-        hidden_states_ptr + token * hidden_stride_token + cols * hidden_stride_dim,
-        mask=mask,
-        other=0.0,
-    )
+    h = tl.load(hidden_states_ptr + token * hidden_stride_token + cols)
 
     result = tl.zeros([BLOCK_SIZE], dtype=tl.float32)
     for i in range(top_k):
         scale = tl.load(expert_scales_ptr + token * scales_stride + i)
         result += h * scale
 
-    tl.store(
-        output_ptr + token * output_stride_token + cols * output_stride_dim,
-        result,
-        mask=mask,
-    )
+    tl.store(output_ptr + token * output_stride_token + cols, result)
 
 
 def zero_experts_compute_triton(
@@ -2968,6 +2956,14 @@ def zero_experts_compute_triton(
             "hidden_states and routing inputs must have the same token count"
         )
 
+    block_size = 256
+    if hidden_dim % block_size != 0:
+        raise ValueError(
+            f"hidden_dim must be a multiple of {block_size}, got {hidden_dim}"
+        )
+    if hidden_states.stride(-1) != 1:
+        raise ValueError("hidden_states must have stride 1 in the last dimension")
+
     zero_expert_mask = expert_indices >= num_experts
     zero_expert_scales = expert_scales.clone(memory_format=torch.contiguous_format)
     zero_expert_scales[~zero_expert_mask] = 0.0
@@ -2977,23 +2973,21 @@ def zero_experts_compute_triton(
     expert_indices[zero_expert_mask] = 0
     expert_scales[zero_expert_mask] = 0.0
 
-    output = torch.empty_like(hidden_states)
+    output = torch.empty_like(hidden_states, memory_format=torch.contiguous_format)
     if output.numel() == 0:
         return output
 
-    block_size = 256
-    blocks_per_token = triton.cdiv(hidden_dim, block_size)
+    blocks_per_token = hidden_dim // block_size
     grid = (num_tokens * blocks_per_token,)
     compute_identity_kernel[grid](
         expert_indices.size(-1),
         hidden_states,
         zero_expert_scales,
         output,
-        hidden_dim,
         blocks_per_token,
-        *hidden_states.stride(),
+        hidden_states.stride(0),
         zero_expert_scales.stride(0),
-        *output.stride(),
+        output.stride(0),
         BLOCK_SIZE=block_size,
     )
 
