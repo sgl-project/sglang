@@ -260,6 +260,48 @@ class TestGlm5NextGate(_FusionGateCase):
         )
         return quant
 
+    def test_shared_experts_kept_in_bf16_are_not_fused_on_cuda(self):
+        """GLM-5.3-Flash W4A16 keeps its shared experts in BF16 beside W4A16
+        routed experts; fusing them would drop the BF16 weights and run the
+        fused slot on scales no tensor wrote."""
+        import sglang.srt.models.glm5_next as glm5_next
+        from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
+            CompressedTensorsConfig,
+        )
+
+        def w4a16(ignore):
+            weights = dict(num_bits=4, type="int", strategy="group", group_size=32)
+            return CompressedTensorsConfig.from_config(
+                {
+                    "quant_method": "compressed-tensors",
+                    "format": "pack-quantized",
+                    "ignore": ignore,
+                    "config_groups": {
+                        "group_0": {"targets": ["Linear"], "weights": weights}
+                    },
+                }
+            )
+
+        self._seed()
+        with (
+            self._on_cuda(glm5_next),
+            unittest.mock.patch.object(glm5_next, "_device_sm", 90),
+        ):
+            for ignore, reason in (
+                (["lm_head"], None),
+                (["lm_head", "re:.*shared_experts.*"], "different quantization"),
+            ):
+                with self.subTest(ignore=ignore):
+                    result = self._reason(
+                        glm5_next.Glm5NextForConditionalGeneration,
+                        self._config(),
+                        w4a16(ignore),
+                    )
+                    if reason is None:
+                        self.assertIsNone(result)
+                    else:
+                        self.assertIn(reason, result or "")
+
     def test_shared_checkpoint_weights_load_into_appended_expert_288(self):
         """Enabling fusion must not silently drop the separately named shared
         tensors; all three projections must reach the appended physical slot."""
