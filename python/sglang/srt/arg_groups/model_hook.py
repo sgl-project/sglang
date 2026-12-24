@@ -323,6 +323,13 @@ def handle_model_specific_adjustments(server_args: Any):
 
         apply_glm5_next_spec_backend_defaults(server_args)
 
+    if model_arch == "HYV4FlashForConditionalGeneration":
+        from sglang.srt.arg_groups.hy4_flash_hook import (
+            resolve_hy4_flash_engram_config,
+        )
+
+        resolve_hy4_flash_engram_config(server_args)
+
     if model_arch in [
         "DeepseekV4ForCausalLM",
     ]:

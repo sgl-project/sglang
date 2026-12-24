@@ -1,7 +1,7 @@
 ---
 title: "Engram Tables"
 metatags:
-    description: "SGLang Engram tables: choose where DeepSeek-V4.1's Engram n-gram tables live (GPU or pinned host memory), how many copies there are, and how a rank reads rows another rank holds, with --engram-config."
+    description: "SGLang Engram tables: choose where the Engram n-gram tables of DeepSeek-V4.1 and Hy4-flash live (GPU or pinned host memory), how many copies there are, and how a rank reads rows another rank holds, with --engram-config."
 ---
 
 DeepSeek-V4.1 adds an **Engram** memory to two of its layers: the preceding tokens are hashed
@@ -192,8 +192,28 @@ all-reduce.
 - **`lookup` `peer_read`**: CUDA with peer access between the GPUs (POSIX handles within a node,
   fabric handles across an NVLink domain); `auto` takes it only over NVLink. Each GPU holds
   `1 / tp_size` of the table. With TP1 there is no peer, and the setting has no effect.
-- `--engram-config` applies to DeepSeek-V4.1 only; a DeepSeek-V4 checkpoint without Engram layers
-  rejects it.
+- `--engram-config` applies to DeepSeek-V4.1 and Hy4-flash (see [Hy4-flash](#hy4-flash)); a
+  DeepSeek-V4 checkpoint without Engram layers rejects it.
+
+## Hy4-flash
+
+Hy4-flash (including Hy4.1-flash) has Engram tables in four layers, split across the TP group by
+hash head, so each rank looks up only its own heads and no rank reads another's rows. Only
+`placement` applies:
+
+- `gpu` (default): each rank keeps its shard in device memory.
+- `cpu` (CUDA only): each rank keeps its shard in host memory, registered with CUDA and backed by
+  2 MiB transparent huge pages where the kernel grants them; the lookup kernel reads the rows in
+  place. The startup log shows
+  `Hy4-flash Engram tables: ...` and the huge-page coverage of each table.
+
+`replication`, `lookup`, `pool` and `host_uva` are rejected. A weight reload must keep each table's
+size, since CUDA graphs hold the mapped address.
+
+```bash
+sglang serve --model-path tencent/Hy4-flash-FP8 --tp-size 2 \
+  --engram-config '{"placement": "cpu"}'
+```
 
 ## Removed environment variables
 
