@@ -8,8 +8,8 @@ import torch
 import torch_npu  # noqa: F401
 
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.test.ci.ci_register import register_npu_ci
 from sglang.srt.models.qwen4_exp import Qwen4ExpPinnedHostEmbedding
+from sglang.test.ci.ci_register import register_npu_ci
 
 
 register_npu_ci(est_time=30, suite="full-test-1-npu-a3", nightly=True)

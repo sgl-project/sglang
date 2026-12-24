@@ -73,7 +73,9 @@ class TestNpuOtlpServiceName(CustomTestCase):
 
         @eventually(timeout=30)
         def check_service_name():
-            spans = [span for span in collector.get_spans() if span.trace_id == trace_id]
+            spans = [
+                span for span in collector.get_spans() if span.trace_id == trace_id
+            ]
             expected_spans = {
                 RequestStage.TOKENIZE.stage_name,
                 RequestStage.PREFILL_FORWARD.stage_name,

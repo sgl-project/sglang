@@ -87,9 +87,7 @@ class TestNpuTrustRequestChatTemplate(CustomTestCase):
 
         message = self.messages[0]["content"]
         expected_prompt = f"{tokenizer.bos_token}Custom prompt: {message}\nAnswer:"
-        expected_input_ids = tokenizer.encode(
-            expected_prompt, add_special_tokens=False
-        )
+        expected_input_ids = tokenizer.encode(expected_prompt, add_special_tokens=False)
         self.assertEqual(custom_input_ids, expected_input_ids)
         self.assertNotEqual(custom_input_ids, default_input_ids)
         print(f"Default prompt token IDs: {default_input_ids}")
