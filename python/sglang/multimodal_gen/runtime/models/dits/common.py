@@ -10,7 +10,7 @@ from torch import nn
 
 from sglang.kernels.ops import diffusion as diffusion_ops
 from sglang.kernels.ops.diffusion import BitExactFusionGate
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     apply_convrot_int8_shared_input,
     convrot_int8_shares_input,
 )

@@ -181,12 +181,6 @@ for (const versionType of ['SGLang', 'sgl-kernel', 'flashinfer', 'docs install']
     assert.deepEqual(await validate(title), []);
   });
 }
-test('kernel sync helper title', async () => {
-  const title = expand(titleTemplate('scripts/release/commit_and_pr_kernel_to_sglang.sh'), {
-    KERNEL_VERSION: '1.2.3',
-  });
-  assert.deepEqual(await validate(title), []);
-});
 test('sgl-amd-mono pin helper title', async () => {
   const title = expand(titleTemplate('scripts/release/commit_and_pr_sgl_amd_mono.sh'), {
     NEW_SHORT_SHA: 'abcdef12',

@@ -10,8 +10,6 @@ python3 -m sglang.test.few_shot_gsm8k --num-questions 200
 """
 
 import argparse
-import ast
-import re
 import time
 import warnings
 
@@ -19,39 +17,18 @@ import numpy as np
 
 from sglang.lang.api import set_default_backend
 from sglang.lang.backend.runtime_endpoint import RuntimeEndpoint
+from sglang.test.gsm8k_utils import (
+    INVALID,
+    get_answer_value,
+    get_few_shot_examples,
+    get_one_example,
+)
 from sglang.utils import (
     download_and_cache_file,
     dump_state_text,
     normalize_base_url,
     read_jsonl,
 )
-
-INVALID = -9999999
-
-
-def get_one_example(lines, i, include_answer):
-    ret = "Question: " + lines[i]["question"] + "\nAnswer:"
-    if include_answer:
-        ret += " " + lines[i]["answer"]
-    return ret
-
-
-def get_few_shot_examples(lines, k):
-    ret = ""
-    for i in range(k):
-        ret += get_one_example(lines, i, True) + "\n\n"
-    return ret
-
-
-def get_answer_value(answer_str):
-    answer_str = answer_str.replace(",", "")
-    numbers = re.findall(r"\d+", answer_str)
-    if len(numbers) < 1:
-        return INVALID
-    try:
-        return ast.literal_eval(numbers[-1])
-    except SyntaxError:
-        return INVALID
 
 
 def run_eval(args):
@@ -157,6 +134,17 @@ def run_eval(args):
     print(f"Invalid: {invalid:.3f}")
     print(f"Latency: {latency:.3f} s")
     print(f"Output throughput: {output_throughput:.3f} token/s")
+    from sglang.test.test_utils import dump_metric
+
+    metric_labels = {"eval": "few_shot_gsm8k", "num_shots": args.num_shots}
+    dump_metric("gsm8k_accuracy", acc, labels=metric_labels)
+    dump_metric("gsm8k_invalid", invalid, labels=metric_labels)
+    dump_metric("gsm8k_latency", latency, labels={**metric_labels, "unit": "s"})
+    dump_metric(
+        "gsm8k_output_throughput",
+        output_throughput,
+        labels={**metric_labels, "unit": "token/s"},
+    )
 
     # Dump results
     dump_state_text("tmp_output_gsm8k.txt", states)

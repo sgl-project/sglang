@@ -94,13 +94,8 @@ class TestEagleAdaptiveContext(CustomTestCase):
             ),
             patch.object(
                 eagle,
-                "speculative_moe_backend_context",
-                side_effect=lambda: self.scope("draft_moe"),
-            ),
-            patch.object(
-                eagle,
-                "speculative_moe_a2a_backend_context",
-                side_effect=lambda: self.scope("draft_a2a"),
+                "draft_model_scope",
+                side_effect=lambda: self.scope("draft_model"),
             ),
             patch.object(eagle, "get_available_gpu_memory", return_value=10.0),
             patch.object(eagle, "check_cuda_graph_backend", return_value=False),
@@ -135,7 +130,7 @@ class TestEagleAdaptiveContext(CustomTestCase):
                 draft_context = (
                     ("worker_state",)
                     + (("draft_tp",) if separate_tp else ())
-                    + ("draft_moe", "draft_a2a")
+                    + ("draft_model",)
                 )
                 self.assertEqual(
                     self.observed,

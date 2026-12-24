@@ -18,13 +18,18 @@ from sglang.srt.layers.moe.topk import (
     StandardTopKOutput,
     TopKConfig,
     _mask_topk_ids_padded_region,
+    _mask_topk_ids_padded_region_to_int64,
+    _sail_topk_ids_need_int64_masking,
     _zero_topk_weights_padded_region,
     remap_topk_for_per_rank_shared_slots,
     resolve_routing_inputs,
 )
-from sglang.srt.layers.moe.utils import has_per_rank_fused_shared_slots
-from sglang.srt.runtime_context import get_flags, get_model
-from sglang.srt.utils import is_hip, is_npu, is_xpu
+from sglang.srt.layers.moe.utils import (
+    current_shared_experts,
+    has_per_rank_fused_shared_slots,
+    is_draft_moe_model,
+)
+from sglang.srt.utils import is_hip, is_npu, is_sail, is_xpu
 
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -46,11 +51,9 @@ class HashTopK(nn.Module):
     ):
         super().__init__()
         self.layer_id = layer_id
-        self.is_draft = (
-            get_flags().moe.in_speculative_scope if is_draft is None else is_draft
-        )
+        self.is_draft = is_draft_moe_model() if is_draft is None else is_draft
 
-        self.shared_experts = get_model().shared_experts
+        self.shared_experts = current_shared_experts()
         self.enable_waterfill = self.shared_experts.use_waterfill
         self.waterfill_balancer = None
 
@@ -308,6 +311,12 @@ class HashTopK(nn.Module):
             topk_ids = routed_cols
         if _is_hip or _is_npu:
             _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+        elif is_sail() and _sail_topk_ids_need_int64_masking(topk_ids):
+            topk_ids = _mask_topk_ids_padded_region_to_int64(
+                topk_ids, num_token_non_padded
+            )
+            if recorder_topk_ids is not None:
+                _mask_topk_ids_padded_region(recorder_topk_ids, num_token_non_padded)
         else:
             _mask_topk_ids_padded_region(topk_ids, num_token_non_padded)
             if recorder_topk_ids is not None:

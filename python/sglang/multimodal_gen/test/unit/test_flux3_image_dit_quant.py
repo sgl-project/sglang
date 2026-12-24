@@ -23,7 +23,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.flux3_prims_ts import (
     Flux3PrimsTsRole,
     Flux3RowwiseFp8Config,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     _linear_nvfp4_scales_to_tma,
     _rebase_partition_weight_scales,

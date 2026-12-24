@@ -14,12 +14,13 @@ from sglang.srt.managers.schedule_batch import token_id_rows_for_extend
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 MALFORMED_ROWS = {
     "too-few-rows": [[4, 2]],
     "out-of-vocabulary": [[4, 2], [8]],
     "negative-id": [[4, 2], [-1]],
+    "boolean": [[4, 2], [True]],
     "non-list-row": [[4, 2], 5],
     "non-list-rows": 5,
 }
@@ -45,6 +46,13 @@ def _validate(request):
     )
     manager.disaggregation_mode = DisaggregationMode.NULL
     manager._validate_token_ids_logprob_rows(request)
+
+
+def test_boolean_is_not_a_token_id():
+    manager = SimpleNamespace(model_config=SimpleNamespace(token_id_vocab_size=8))
+    request = _request(token_ids_logprob_rows=None, token_ids_logprob=[1, False])
+    with pytest.raises(ValueError, match="flat list of integers"):
+        TokenizerManager._validate_token_ids_logprob(manager, request)
 
 
 def test_valid_requests():

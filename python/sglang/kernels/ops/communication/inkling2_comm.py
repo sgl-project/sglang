@@ -84,7 +84,7 @@ def all_reduce(x: torch.Tensor, group, *, multicast: bool = False) -> torch.Tens
         )
         return output
     comm = group.torch_symm_mem_comm
-    if comm is not None and comm.should_torch_symm_mem_allreduce(x):
+    if comm is not None and comm.fits_buffer(x):
         buffer = comm.buffer[: x.numel()]
     else:
         buffer = _multicast_view(group, x.device, x.dtype, x.numel())

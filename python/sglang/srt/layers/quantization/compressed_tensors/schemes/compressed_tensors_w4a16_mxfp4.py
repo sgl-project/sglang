@@ -22,7 +22,7 @@ from sglang.srt.layers.utils.common import copy_or_rebind_param
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["CompressedTensorsW4A16Mxfp4"]
+__all__ = ["CompressedTensorsW4A16Mxfp4", "XPUCompressedTensorsW4A4Mxfp4"]
 
 MXFP4_GROUP_SIZE = 32
 
@@ -35,30 +35,8 @@ class _Mxfp4MarlinQuantConfig:
     group_size = MXFP4_GROUP_SIZE
 
 
-class CompressedTensorsW4A16Mxfp4(CompressedTensorsLinearScheme):
-    """Weight-only MXFP4 via the FP4 Marlin kernel: FP4 weights with E8M0 group
-    scales, BF16 activations.
-
-    Serves two config shapes:
-      - mxfp4a16, which has no ``input_activations`` at all;
-      - mxfp4 (w4a4), where the activation quantization is dropped. Both carry
-        byte-identical weights, so one scheme covers them.
-
-    BF16-only: the E8M0 scale decoder is instantiated for bf16 alone (see
-    marlin/dequant.h), unlike NVFP4's E4M3 scales which also have an fp16 path.
-    """
-
-    def __init__(self, has_input_activations: bool = False):
-        # True for a w4a4 checkpoint being served weight-only. Unlike NVFP4,
-        # MXFP4 activation quantization carries no global-scale tensor, so there
-        # is no extra parameter to register.
-        self.has_input_activations = has_input_activations
-        self.group_size = MXFP4_GROUP_SIZE
-
-    @classmethod
-    def get_min_capability(cls) -> int:
-        # FP4 Marlin is a weight-only kernel and needs no FP4 tensor cores.
-        return 80
+class _CompressedTensorsMxfp4Linear(CompressedTensorsLinearScheme):
+    group_size = MXFP4_GROUP_SIZE
 
     def create_weights(
         self,
@@ -69,14 +47,16 @@ class CompressedTensorsW4A16Mxfp4(CompressedTensorsLinearScheme):
         weight_loader: Callable,
         **kwargs,
     ):
+        if input_size_per_partition % self.group_size != 0:
+            raise ValueError(
+                f"MXFP4 requires the partitioned input size to be divisible by "
+                f"{self.group_size}, got {input_size_per_partition}."
+            )
         output_size_per_partition = sum(output_partition_sizes)
         layer.logical_widths = output_partition_sizes
         layer.input_size_per_partition = input_size_per_partition
         layer.output_size_per_partition = output_size_per_partition
-        # prepare_mxfp4_layer_for_marlin reads both of these; without
-        # params_dtype it raises on a None activation dtype.
         layer.params_dtype = params_dtype
-        layer.quant_config = _Mxfp4MarlinQuantConfig()
 
         weight = ModelWeightParameter(
             data=torch.empty(
@@ -103,6 +83,21 @@ class CompressedTensorsW4A16Mxfp4(CompressedTensorsLinearScheme):
         )
         layer.register_parameter("weight_scale", weight_scale)
 
+
+class CompressedTensorsW4A16Mxfp4(_CompressedTensorsMxfp4Linear):
+    """Serve packed MXFP4 weights with BF16 activations via FP4 Marlin."""
+
+    def __init__(self, has_input_activations: bool = False):
+        self.has_input_activations = has_input_activations
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 80
+
+    def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
+        super().create_weights(layer, *args, **kwargs)
+        layer.quant_config = _Mxfp4MarlinQuantConfig()
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         # prepare_mxfp4_layer_for_marlin operates on `weight`; compressed-tensors
         # names the packed weight `weight_packed`.
@@ -127,3 +122,49 @@ class CompressedTensorsW4A16Mxfp4(CompressedTensorsLinearScheme):
             size_k=layer.input_size_per_partition,
             bias=bias,
         )
+
+
+class XPUCompressedTensorsW4A4Mxfp4(_CompressedTensorsMxfp4Linear):
+    """Use the checkpoint's packed weights with dynamic MXFP4 on Xe3P."""
+
+    @classmethod
+    def get_min_capability(cls) -> int:
+        return 35
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if not hasattr(
+            torch.ops.sgl_kernel, "sgl_per_token_group_quant_fp4"
+        ) or not hasattr(torch.nn.functional, "scaled_mm"):
+            raise RuntimeError(
+                "Intel XPU MXFP4 W4A4 linear requires the XPU FP4 activation "
+                "quantizer and PyTorch's block-scaled scaled_mm."
+            )
+        logger.info_once("Using Intel XPU scaled_mm for native MXFP4 W4A4 linear")
+
+    def apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        from sgl_kernel import sgl_per_token_group_quant_fp4
+
+        hidden_size = x.shape[-1]
+        output_shape = (*x.shape[:-1], layer.output_size_per_partition)
+        if x.numel() == 0:
+            return x.new_empty(output_shape)
+        packed, scales = sgl_per_token_group_quant_fp4(
+            x.reshape(-1, hidden_size).contiguous(), group_size=self.group_size
+        )
+        scaling = torch.nn.functional.ScalingType.BlockWise1x32
+        output = torch.nn.functional.scaled_mm(
+            packed.view(torch.float4_e2m1fn_x2),
+            layer.weight_packed.view(torch.float4_e2m1fn_x2).t(),
+            scales.view(torch.float8_e8m0fnu),
+            scaling,
+            layer.weight_scale.view(torch.float8_e8m0fnu),
+            scaling,
+            bias=bias,
+            output_dtype=x.dtype,
+        )
+        return output.reshape(output_shape)

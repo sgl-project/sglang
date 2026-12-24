@@ -56,9 +56,10 @@ def resolve_flux3_image_dit_quant_config(
     ignored_layers: list[str] | None = None,
 ) -> QuantizationConfig | None:
     from sglang.multimodal_gen.runtime.layers.quantization import (
+        ONLINE_QUANTIZATIONS,
         get_quantization_config,
     )
-    from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+    from sglang.multimodal_gen.runtime.loader.quantization import (
         get_quant_config_from_safetensors_metadata,
     )
 
@@ -71,7 +72,7 @@ def resolve_flux3_image_dit_quant_config(
             "do not also set --quantization"
         )
     quant_cls = get_quantization_config(quantization)
-    if quantization in {"fp8", "mxfp4", "convrot_int8"}:
+    if quantization in ONLINE_QUANTIZATIONS:
         return quant_cls(ignored_layers=ignored_layers)
     return quant_cls()
 
@@ -180,13 +181,13 @@ def build_flux3_image_nvfp4_quant_config(
     quant_config_path: str | Path,
 ) -> QuantizationConfig:
     """Validate BFL's NVFP4 contract and build the existing ModelOpt config."""
-    from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+    from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
         ModelOptFp4Config,
     )
-    from sglang.multimodal_gen.runtime.models.dits.flux3_image import Flux3ImageDiT
-    from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+    from sglang.multimodal_gen.runtime.loader.quantization import (
         build_nvfp4_config_from_safetensors_list,
     )
+    from sglang.multimodal_gen.runtime.models.dits.flux3_image import Flux3ImageDiT
 
     dit_path = Path(dit_path)
     quant_config_path = Path(quant_config_path)
@@ -387,7 +388,7 @@ def select_flux3_image_quant_config(
         Flux3PrimsTsConfigMixin,
         Flux3RowwiseFp8Config,
     )
-    from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+    from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
         ModelOptFp4Config,
     )
     from sglang.multimodal_gen.runtime.layers.quantization.rowwise_fp8 import (

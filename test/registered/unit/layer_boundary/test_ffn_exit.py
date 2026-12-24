@@ -29,7 +29,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 def make_group(scale=3):
@@ -317,7 +317,7 @@ class TestSelectFfnCompletion(CustomTestCase):
         return communicator
 
     def left(self, communicator, step, forward_batch=None):
-        with patch_communicator("_select_dp_reduce_scatter", return_value=step):
+        with patch_communicator("select_dp_return", return_value=step):
             completion = communicator.output._decide(
                 forward_batch, communicator.output.plan.path_for(forward_batch)
             )

@@ -5,6 +5,8 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
+
 
 @triton.jit
 def _masked_relative_bias_kernel(
@@ -31,6 +33,7 @@ def _masked_relative_bias_kernel(
     tl.store(output + row * length + key, tl.where(keep != 0, bias, floor), valid)
 
 
+@replay_launches
 def masked_relative_bias(
     weight: torch.Tensor, buckets: torch.Tensor, attention_mask: torch.Tensor
 ) -> torch.Tensor:

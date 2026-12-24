@@ -247,7 +247,7 @@ def test_minimax_h3_temporal_blend_write_kernel_is_bit_exact(monkeypatch):
 @pytest.mark.parametrize("layout", [(4, 7), (1, 3), (3, 1), (2, 2), (3, 4, 16)])
 def test_tile_assembly_kernel_matches_the_eager_chain(layout):
     """One launch places a window's tiles bitwise as the eager blend, crop and
-    copy chain does."""
+    copy chain does, both for dense storage and permuted tile_order maps."""
     i_max, j_max, *wide = layout
     vae = _h3_tiny_vae()
     torch.manual_seed(0)
@@ -266,6 +266,101 @@ def test_tile_assembly_kernel_matches_the_eager_chain(layout):
         tiles, i_max, j_max, tuple(y_overlap), tuple(x_overlap)
     )
     assert torch.equal(assembled, reference)
+    perm = torch.randperm(i_max * j_max)
+    inv_perm = torch.argsort(perm)
+    gathered_like = tiles[perm].contiguous()
+    assembled_mapped = h3_vae_assemble_tiles(
+        gathered_like,
+        i_max,
+        j_max,
+        tuple(y_overlap),
+        tuple(x_overlap),
+        tile_order=tuple(int(i) for i in inv_perm.tolist()),
+    )
+    assert torch.equal(assembled_mapped, reference)
+
+
+@torch.no_grad()
+def test_assemble_tiles_padded_keep0_gather_through_gate(monkeypatch):
+    """End-to-end GPU check of storage-offset discovery, BitExactFusionGate and
+    the real Triton launcher on a padded 8-rank gather where rank 0 keeps zero
+    tiles, plus verifying distinct CUDA tile allocations stay eager."""
+    vae = _h3_tiny_vae()
+    torch.manual_seed(0)
+    i_max, j_max = 4, 6
+    num_tiles = i_max * j_max
+    world = 8
+    owners = h3_klvae.tile_owners(num_tiles, world, light_rank=0, keep=0)
+    assert owners.count(0) == 0
+    max_tasks = max(owners.count(rank) for rank in range(world))
+    tile_shape = (1, 3, 3, 32, 32)
+    # Poison unused padding slots (all of rank 0 + tail slots on lighter ranks)
+    # with NaN so any out-of-map load fails bitwise equality immediately.
+    gathered = torch.full((world, max_tasks, *tile_shape), float("nan"), device="cuda")
+    cursors = [0] * world
+    ordered = []
+    for owner in owners:
+        slot = gathered[owner, cursors[owner]]
+        slot.copy_(torch.randn(tile_shape, device="cuda") * 3)
+        ordered.append(slot)
+        cursors[owner] += 1
+    rows = [[ordered[i * j_max + j] for j in range(j_max)] for i in range(i_max)]
+    y_overlap = [8, 10, 6]
+    x_overlap = [6, 8, 10, 6, 8]
+    reference = vae._assemble_tiles_eager(rows, y_overlap, x_overlap)
+    assert not torch.isnan(reference).any()
+
+    gate = BitExactFusionGate("test padded tile assemble", per_signature=True)
+    monkeypatch.setattr(h3_klvae, "_TILE_ASSEMBLE_FUSION", gate)
+    expected_sig = (
+        tile_shape,
+        i_max,
+        j_max,
+        tuple(y_overlap),
+        tuple(x_overlap),
+        True,
+    )
+    with patch.object(
+        h3_klvae,
+        "h3_vae_assemble_tiles",
+        wraps=h3_klvae.h3_vae_assemble_tiles,
+    ) as fused:
+        out1 = vae._assemble_tiles(rows, y_overlap, x_overlap)
+        out2 = vae._assemble_tiles(rows, y_overlap, x_overlap)
+
+    assert torch.equal(out1, reference)
+    assert torch.equal(out2, reference)
+    assert fused.call_count == 2 and not gate.disabled
+    assert gate.is_verified(expected_sig)
+    backing_arg = fused.call_args_list[0].args[0]
+    tile_order_arg = fused.call_args_list[0].kwargs["tile_order"]
+    assert backing_arg.data_ptr() == gathered[1, 0].data_ptr()
+    assert (
+        backing_arg.untyped_storage().data_ptr()
+        == gathered.untyped_storage().data_ptr()
+    )
+    assert tile_order_arg is not None and len(tile_order_arg) == num_tiles
+
+    # Distinct GPU tile allocations (single-GPU memory mode / exact quality):
+    # CUDA stays on eager without calling torch.stack; ROCm defers the stack.
+    separate_rows = [[tile.clone() for tile in row] for row in rows]
+    with (
+        patch.object(
+            h3_klvae,
+            "h3_vae_assemble_tiles",
+            wraps=h3_klvae.h3_vae_assemble_tiles,
+        ) as fused,
+        patch.object(torch, "stack", wraps=torch.stack) as stack_spy,
+    ):
+        out_sep = vae._assemble_tiles(separate_rows, y_overlap, x_overlap)
+
+    assert torch.equal(out_sep, reference)
+    if h3_klvae.current_platform.is_rocm():
+        assert fused.call_count == 1
+        assert tuple(fused.call_args_list[0].args[0].shape) == (num_tiles, *tile_shape)
+        assert fused.call_args_list[0].kwargs["tile_order"] is None
+    else:
+        assert fused.call_count == 0 and stack_spy.call_count == 0
 
 
 @torch.no_grad()

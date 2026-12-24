@@ -308,11 +308,6 @@ class Cosmos3SimAutoManifest(msgspec.Struct, frozen=True, kw_only=True):
     def rgb_seconds_per_frame(self, fps: float) -> float:
         return self.temporal_compression_factor / fps
 
-    def rig_camera_ids(self, cameras: tuple[str, ...] | list[str]) -> list[int]:
-        """Rig rows of ``cameras`` in request order."""
-        table = self.rig_view_embedding["camera_ids"]
-        return [int(table[camera]) for camera in cameras]
-
     def system_prompt_id(self, *, joint: bool) -> str:
         return self.system_prompt_joint if joint else self.system_prompt_rgb
 

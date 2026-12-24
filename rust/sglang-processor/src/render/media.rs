@@ -1,6 +1,72 @@
-//! The images a chat request carries, in the order SGLang's Python path collects them.
+//! Media rendering types and helpers for chat prompts.
 
-use serde_json::Value;
+use dynamo_renderer::RenderedPrompt;
+use serde_json::{Map, Value};
+
+/// Modality of a media item referenced by a placeholder in [`MediaPrompt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Video,
+    Audio,
+}
+
+/// One media item referenced by a placeholder in [`MediaPrompt::prompt`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct MediaRef {
+    pub kind: MediaKind,
+    /// URL, `data:` URL, file path, or bare base64 as carried by the request.
+    pub source: String,
+    /// Request-level options alongside the source (for example `detail` or
+    /// `max_long_side_pixel`).
+    pub options: Map<String, Value>,
+}
+
+impl MediaRef {
+    /// Parse an OpenAI `image_url` field (`{"url": ..., ...}` or a flat URL
+    /// string) into an image [`MediaRef`].
+    pub(crate) fn from_image_url(value: &Value) -> Option<Self> {
+        match value {
+            Value::String(url) => Some(Self {
+                kind: MediaKind::Image,
+                source: url.clone(),
+                options: Map::new(),
+            }),
+            Value::Object(map) => {
+                let source = map.get("url")?.as_str()?.to_owned();
+                let options = map
+                    .iter()
+                    .filter(|(key, _)| key.as_str() != "url")
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                Some(Self {
+                    kind: MediaKind::Image,
+                    source,
+                    options,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Placeholder tokens a formatter emits for each supported modality.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaPlaceholders {
+    pub image: Option<&'static str>,
+    pub video: Option<&'static str>,
+    pub audio: Option<&'static str>,
+}
+
+/// A chat prompt rendered with media placeholders, together with the media
+/// items those placeholders refer to, in placeholder order.
+#[derive(Debug)]
+pub struct MediaPrompt {
+    pub prompt: RenderedPrompt,
+    pub prefix: String,
+    pub media: Vec<MediaRef>,
+    pub placeholders: MediaPlaceholders,
+}
 
 /// The source (URL, `data:` URL, file path or bare base64) of every image part
 /// of `messages`, in message order then part order, any role. Mirrors

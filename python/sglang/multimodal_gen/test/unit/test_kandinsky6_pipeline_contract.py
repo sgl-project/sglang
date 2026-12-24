@@ -17,8 +17,8 @@ from sglang.multimodal_gen.configs.sample.kandinsky6 import (
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    component_residency_strategies,
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    strategies as component_residency_strategies,
 )
 from sglang.multimodal_gen.runtime.models.dits.kandinsky6 import (
     Kandinsky6RoPE1D,

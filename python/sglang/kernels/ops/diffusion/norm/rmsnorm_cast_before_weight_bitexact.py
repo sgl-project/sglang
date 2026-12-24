@@ -14,6 +14,7 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.numerics import cuda_rsqrtf, mul_rn_f32
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.kernels.ops.diffusion.common.platform import is_cuda
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -26,9 +27,23 @@ def _fold_halves(values, ROWS: tl.constexpr, WIDTH: tl.constexpr):
 
 
 @triton.jit
+def _ordered_mean_from_partials(acc, ROWS: tl.constexpr, DIM: tl.constexpr):
+    even, odd = tl.split(tl.reshape(acc, (ROWS, 32, 2, 2)))
+    a, c = tl.split(even)
+    b, d = tl.split(odd)
+    total = ((a + b) + c) + d
+    total = _fold_halves(total, ROWS, 16)
+    total = _fold_halves(total, ROWS, 8)
+    total = _fold_halves(total, ROWS, 4)
+    total = _fold_halves(total, ROWS, 2)
+    total = _fold_halves(total, ROWS, 1)
+    return mul_rn_f32(tl.reshape(total, (ROWS,)), 1.0 / DIM)
+
+
+@triton.jit
 def _ordered_mean_square(
     X,
-    M: tl.constexpr,
+    M,
     DIM: tl.constexpr,
     ROWS: tl.constexpr,
     HEADS: tl.constexpr = 1,
@@ -50,22 +65,13 @@ def _ordered_mean_square(
             X + offsets[:, None, None] + cols[None, :, :], rows[:, None, None] < M, 0
         ).to(tl.float32)
         acc = acc + mul_rn_f32(x, x)
-    even, odd = tl.split(tl.reshape(acc, (ROWS, 32, 2, 2)))
-    a, c = tl.split(even)
-    b, d = tl.split(odd)
-    total = ((a + b) + c) + d
-    total = _fold_halves(total, ROWS, 16)
-    total = _fold_halves(total, ROWS, 8)
-    total = _fold_halves(total, ROWS, 4)
-    total = _fold_halves(total, ROWS, 2)
-    total = _fold_halves(total, ROWS, 1)
-    return mul_rn_f32(tl.reshape(total, (ROWS,)), 1.0 / DIM)
+    return _ordered_mean_from_partials(acc, ROWS, DIM)
 
 
 @triton.jit
 def _ordered_rstd(
     X,
-    M: tl.constexpr,
+    M,
     DIM: tl.constexpr,
     ROWS: tl.constexpr,
     HEADS: tl.constexpr = 1,
@@ -134,6 +140,7 @@ def can_use_rmsnorm_mean_square(x: torch.Tensor) -> bool:
 @register_custom_op(
     op_name="rmsnorm_mean_square_bitexact", mutates_args=[], fake_impl=_fake_mean_square
 )
+@replay_launches
 def rmsnorm_mean_square_bitexact(x: torch.Tensor) -> torch.Tensor:
     """ATen-ordered BF16 mean-square for head-64/128 views or contiguous width 4096.
 
@@ -282,16 +289,72 @@ def _normalize_kernel(
     DIM: tl.constexpr,
     BLOCK: tl.constexpr,
     EPS: tl.constexpr,
+    FROM_RSTD: tl.constexpr = False,
 ):
     offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offsets < N
     x = tl.load(X + offsets, mask, 0).to(tl.float32)
-    mean = tl.load(Mean + offsets // DIM, mask, 0)
+    stat = tl.load(Mean + offsets // DIM, mask, 0)
     weight = tl.load(Weight + offsets % DIM, mask, 0).to(tl.float32)
-    normalized = mul_rn_f32(x, cuda_rsqrtf(mean + EPS))
-    # Round before gamma, as required by MOSSImage and Ming-Image.
-    normalized = normalized.to(tl.bfloat16).to(tl.float32)
+    if FROM_RSTD:
+        # SANA-WM supplies ATen's reciprocal RMS and rounds only after gamma.
+        normalized = mul_rn_f32(x, stat)
+    else:
+        normalized = mul_rn_f32(x, cuda_rsqrtf(stat + EPS))
+        # MOSSImage and Ming-Image round the normalized activation before gamma.
+        normalized = normalized.to(tl.bfloat16).to(tl.float32)
     tl.store(Out + offsets, mul_rn_f32(normalized, weight), mask)
+
+
+def _fake_apply_rms_weight_bf16(x, rstd, weight):
+    return torch.empty_like(x, dtype=torch.bfloat16)
+
+
+@register_custom_op(
+    op_name="apply_rms_weight_bf16",
+    mutates_args=[],
+    fake_impl=_fake_apply_rms_weight_bf16,
+)
+@replay_launches
+def apply_rms_weight_bf16(
+    x: torch.Tensor, rstd: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """Apply an existing FP32 reciprocal RMS and weight, then round to BF16."""
+    if not (
+        is_cuda()
+        and x.is_cuda
+        and x.device == rstd.device == weight.device
+        and x.dtype == rstd.dtype == torch.float32
+        and weight.dtype in (torch.float32, torch.bfloat16)
+        and x.ndim == 3
+        and x.numel() > 0
+        and rstd.shape == (*x.shape[:-1], 1)
+        and weight.shape == (x.shape[-1],)
+        and x.is_contiguous()
+        and rstd.is_contiguous()
+        and weight.is_contiguous()
+    ):
+        raise ValueError(
+            "Expected contiguous CUDA FP32 activations and reciprocal RMS, "
+            "with one FP32 or BF16 weight per channel."
+        )
+    with torch.cuda.device(x.device):
+        out = torch.empty_like(x, dtype=torch.bfloat16)
+        size = x.numel()
+        block = 1024
+        _normalize_kernel[(triton.cdiv(size, block),)](
+            x,
+            rstd,
+            weight,
+            out,
+            size,
+            x.shape[-1],
+            block,
+            0.0,
+            FROM_RSTD=True,
+            enable_fp_fusion=False,
+        )
+    return out
 
 
 def can_use_rmsnorm_cast_before_weight(
@@ -397,6 +460,7 @@ def _fake_rmsnorm_epilogue(x, weight, first, second):
     mutates_args=[],
     fake_impl=_fake_rmsnorm_epilogue,
 )
+@replay_launches
 def rmsnorm_cast_before_weight_modulate_bitexact(
     x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor
 ) -> torch.Tensor:
@@ -426,6 +490,7 @@ def rmsnorm_cast_before_weight_modulate_bitexact(
     mutates_args=[],
     fake_impl=_fake_rmsnorm_epilogue,
 )
+@replay_launches
 def rmsnorm_cast_before_weight_rope_bitexact(
     x: torch.Tensor, weight: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
@@ -538,6 +603,7 @@ def _fake_rmsnorm_scale(x, weight, scale, residual=None, eps=1e-5):
     mutates_args=[],
     fake_impl=_fake_rmsnorm_scale,
 )
+@replay_launches
 def rmsnorm_cast_before_weight_scale_bitexact(
     x: torch.Tensor,
     weight: torch.Tensor,

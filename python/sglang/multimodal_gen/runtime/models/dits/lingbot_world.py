@@ -79,7 +79,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT

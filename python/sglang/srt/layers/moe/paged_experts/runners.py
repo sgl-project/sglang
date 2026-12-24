@@ -82,6 +82,12 @@ class RunnerContract:
         contract cannot serve (beyond the shared checks), e.g. CUDA graphs on a backend
         without them."""
 
+    def make_post_load(self, layer, base_method, loads, unpaged):
+        """Build the ``PostLoad`` step for ``layer``."""
+        from sglang.srt.layers.moe.paged_experts.formats import PostLoad
+
+        return PostLoad(layer, base_method, loads, self.repacks, unpaged)
+
     def resize(self, layer, num_slots: int) -> None:
         """Rebuild what the runner keeps per local expert outside the paged tensors, for
         ``num_slots`` slots: the layer had another K when its weights were processed."""

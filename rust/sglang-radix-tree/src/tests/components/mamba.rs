@@ -3,6 +3,7 @@ use crate::cache_action::{BackupKV, FreeComponentHostSlot, MambaEvictExcessPathS
 use crate::components::{ComponentSet, FULL, MAMBA, SWA};
 use crate::test_utils::{accumulate_step, action_kinds, expect_action};
 use crate::unified_lru_list::UnifiedLRUList;
+use crate::unified_tree_core::InsertParams;
 
 fn mamba_core(page_size: usize) -> UnifiedTreeCore<Vec<i64>> {
     mamba_core_with_chunk(page_size, /* chunk = */ 256)
@@ -618,11 +619,19 @@ fn tombstone_refill_moves_the_node_from_host_to_device_lru() {
     set_mamba_host(&mut tc, a, 8);
     tc.host_lru_list_mut(MAMBA).insert_mru(a);
     let mut result = InsertResult::default();
+    let mamba_value = Tensor::from_slice(&[9i64]);
     mamba_component().commit_insert_component_data(
         &mut tc,
         a,
         /* is_new_leaf = */ false,
-        &insert_params_mamba(&vec![1], &[10], Some(9)),
+        &InsertCommitParams {
+            aligned_key_len: 1,
+            swa_evicted_seqlen: 0,
+            swa_branching_seqlen: None,
+            mamba_value: Some(&mamba_value),
+            mamba_host_value: None,
+            allow_missing_mamba: false,
+        },
         &mut result,
         &mut Vec::new(),
     );
@@ -2593,6 +2602,41 @@ fn evict_excess_path_states_preserves_forks_locked_nodes_and_the_tail() {
     assert!(tc.arena.node(a).try_device_value(MAMBA).is_some());
     assert!(tc.arena.node(b).try_device_value(MAMBA).is_some());
     assert!(tc.arena.node(c).try_device_value(MAMBA).is_some());
+}
+
+#[test]
+fn evict_excess_path_states_preserves_nearest_checkpoint_above_unaligned_fork() {
+    // h0 -> h1 -> stateless fork -> mid -> tail
+    let mut tc = mamba_core_with_cap(1);
+    let [h0, h1, fork, mid, tail] = chain::<5>(&mut tc);
+    set_mamba_device(&mut tc, h0, 7);
+    set_mamba_device(&mut tc, h1, 8);
+    tc.arena
+        .alloc_child(
+            fork,
+            /* key = */ vec![99],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    set_mamba_device(&mut tc, mid, 9);
+    set_mamba_device(&mut tc, tail, 10);
+
+    let mut result = tc
+        .evict_excess_path_states(tc.arena.node(tail).id)
+        .expect("live test node");
+    let freed = result
+        .device_frees
+        .remove(&MAMBA)
+        .expect("h0 and mid should be evicted");
+    assert_eq!(freed.len(), 2);
+    assert!(freed[0].equal(&Tensor::from_slice(&[7i64])));
+    assert!(freed[1].equal(&Tensor::from_slice(&[9i64])));
+    assert!(result.host_frees.is_empty());
+    assert!(tc.arena.node(h0).try_device_value(MAMBA).is_none());
+    assert!(tc.arena.node(h1).try_device_value(MAMBA).is_some());
+    assert!(tc.arena.node(mid).try_device_value(MAMBA).is_none());
+    assert!(tc.arena.node(tail).try_device_value(MAMBA).is_some());
 }
 
 #[test]

@@ -8,6 +8,7 @@ from torch import nn
 from sglang.srt.configs.flint import SLIDING_ATTENTION, FlintConfig
 from sglang.srt.layers.layer_boundary import declare_attn, declare_ffn
 from sglang.srt.layers.moe.topk import TopK
+from sglang.srt.layers.qk_norm import apply_qk_norm
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
@@ -24,7 +25,6 @@ from sglang.srt.models.qwen3_moe import (
     Qwen3MoeModel,
     Qwen3MoeSparseMoeBlock,
 )
-from sglang.srt.models.utils import apply_qk_norm, enable_fused_set_kv_buffer
 from sglang.srt.runtime_context import attention_backends, get_exec, get_parallel
 
 
@@ -62,7 +62,6 @@ class FlintAttention(Qwen3MoeAttention):
     def apply_qk_norm_rope(self, qkv, positions, forward_batch):
         if not self.skip_rope:
             return super().apply_qk_norm_rope(qkv, positions, forward_batch)
-        self._used_fused_qk_norm_rope_last_call = False
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
         q, k = apply_qk_norm(
             q=q,
@@ -72,22 +71,15 @@ class FlintAttention(Qwen3MoeAttention):
             head_dim=self.head_dim,
             alt_stream=self.alt_stream,
         )
-        return q, k, v
+        return q, k, v, None
 
     def forward_core(self, intermediate_state):
-        hidden_states, forward_batch, inner_state = intermediate_state
+        hidden_states, _, inner_state = intermediate_state
         if inner_state is None:
             return hidden_states
-        q, k, v, fb = inner_state
-        save_kv_cache = (
-            self.skip_rope
-            or self._used_fused_qk_norm_rope_last_call
-            or not (
-                enable_fused_set_kv_buffer(fb) and self.compatible_with_fused_kv_buffer
-            )
-        )
+        q, k, v, fb, positions = inner_state
         attn_output = self.attn(
-            q, k, v, fb, save_kv_cache=save_kv_cache, sinks=self.softmax_offset
+            q, k, v, fb, positions=positions, sinks=self.softmax_offset
         )
         output, _ = self.o_proj(attn_output)
         return output

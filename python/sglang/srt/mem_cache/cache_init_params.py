@@ -76,6 +76,9 @@ class CacheInitParams:
     sidecar_draft_device_pools: tuple[object, ...] = ()
     mtp_draft_mamba_pools: tuple[object, ...] = ()
 
+    # native MM trees retain full causal media identities in addition to raw tokens
+    enable_media_prefix: bool = False
+
     @property
     def tree_components(self) -> Optional[tuple[ComponentType, ...]]:
         """The tree slots' ids, in drive order."""

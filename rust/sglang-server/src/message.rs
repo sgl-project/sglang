@@ -10,6 +10,7 @@ pub mod ids;
 pub mod info;
 pub mod io_struct;
 pub mod multimodal;
+pub mod prompt_columns;
 pub mod request;
 pub mod response;
 pub mod sampling;

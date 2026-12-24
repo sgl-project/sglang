@@ -15,7 +15,7 @@ from sglang.srt.models.llava import LlavaForConditionalGeneration
 from sglang.srt.models.mistral import Mistral3ForConditionalGeneration
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=28, suite="base-a-test-cpu")
 
 NUM_LAYERS = 4
 TOKENS = 3
@@ -116,11 +116,11 @@ class RecordingProjector(torch.nn.Module):
 class TestMistral3ModelSurvivesEval(unittest.TestCase):
     def test_eval_keeps_the_mistral3_model(self):
         """Loaders keep what ``model.eval()`` returns, so it must be the model the
-        loader built: same ``shared_experts_config``, children in eval mode, and
-        Mistral3's image-feature path."""
+        loader built: same attributes, children in eval mode, and Mistral3's
+        image-feature path."""
         model = _bare_mistral3()
         sentinel = object()
-        model.shared_experts_config = sentinel
+        model.loader_attribute = sentinel
         model.vision_tower = RecordingTower()
         model.vision_feature_layer = -1
         model.vision_feature_select_strategy = "full"
@@ -129,7 +129,7 @@ class TestMistral3ModelSurvivesEval(unittest.TestCase):
         loaded = model.eval()
 
         self.assertIs(loaded, model)
-        self.assertIs(loaded.shared_experts_config, sentinel)
+        self.assertIs(loaded.loader_attribute, sentinel)
         self.assertFalse(loaded.multi_modal_projector.training)
         loaded.get_image_feature(_items(1))
         self.assertEqual(loaded.multi_modal_projector.image_sizes, [[(4, 4)]])

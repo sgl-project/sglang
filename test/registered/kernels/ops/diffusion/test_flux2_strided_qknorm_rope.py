@@ -23,6 +23,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=30, stage="base-b-diffusion-unit", runner_config="1-gpu-b300")
 
 
 def inputs(batch, tokens, heads=24):
@@ -69,13 +70,15 @@ def _documented_arithmetic(x, weight, cache, eps):
     return out.to(torch.bfloat16)
 
 
-def _packed_qk_fusion_supported() -> bool:
-    """The dispatch this test covers mounts on the arches it was measured on:
-    SM90 (the original target) and SM120 (GeForce RTX 50, measured end to end)."""
+def _packed_qk_fusion_supported(q) -> bool:
     if not (torch.cuda.is_available() and torch.version.hip is None):
         return False
     arch = current_arch()
-    return arch.is_sm(9, 0) or arch.is_sm(12, 0)
+    return (
+        arch.is_sm(9, 0)
+        or arch.is_sm(12, 0)
+        or (arch.is_sm(10, 3) and q.numel() >= 8192 * 128)
+    )
 
 
 @unittest.skipUnless(
@@ -107,7 +110,7 @@ class TestFlux2StridedQKNormRoPE(CustomTestCase):
                             packed.view(torch.int16), original.view(torch.int16)
                         )
                     )
-                    if _packed_qk_fusion_supported():
+                    if _packed_qk_fusion_supported(q):
                         self.assertTrue(
                             can_use_flux2_strided_qknorm_rope(
                                 q, k, qn.weight, kn.weight, cache
@@ -201,6 +204,31 @@ class TestFlux2StridedQKNormRoPE(CustomTestCase):
                         ),
                         expected,
                     )
+
+    @torch.inference_mode()
+    def test_sm103_head_groups_and_batch_positions(self):
+        if not current_arch().is_sm(10, 3):
+            self.skipTest("SM103 head-group dispatch")
+        for heads in (11, 12, 24):
+            with self.subTest(heads=heads):
+                _, q, k, qn, kn, cache = inputs(2, 1025, heads)
+                self.assertEqual(
+                    can_use_flux2_strided_qknorm_rope(
+                        q, k, qn.weight, kn.weight, cache
+                    ),
+                    heads in (12, 24),
+                )
+                self.assertFalse(
+                    can_use_flux2_strided_qknorm_rope(
+                        q, k, qn.weight, kn.weight, cache._neg_view()
+                    )
+                )
+                if heads == 11 or flashinfer_apply_rope_inplace is None:
+                    continue
+                actual = flux2_strided_qknorm_rope(
+                    q, k, qn.weight, kn.weight, cache, qn.variance_epsilon
+                )
+                self.assert_bits(actual, reference(q, k, qn, kn, cache))
 
     @torch.inference_mode()
     def test_head_generic_kernel_matches_its_documented_arithmetic(self):

@@ -6,11 +6,17 @@ import tempfile
 import threading
 import unittest
 import weakref
-from types import SimpleNamespace
-from unittest.mock import patch
+from types import MethodType, SimpleNamespace
+from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.moe import expert_pool, expert_store
+from sglang.srt.hardware_backend.npu.moe.paged_experts import (
+    AscendRunnerContract,
+    NpuMoEFormat,
+)
 from sglang.srt.layers.moe.paged_experts import (
     PagedExpertsMoEMethod,
     disk_tier,
@@ -30,6 +36,10 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     UnquantizedFormat,
     build_store,
 )
+from sglang.srt.layers.moe.paged_experts.method import (
+    check_paged_experts_compat,
+    make_for_layer,
+)
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
     LRUPolicy,
@@ -48,11 +58,17 @@ from sglang.srt.layers.moe.paged_experts.store import (
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+from sglang.srt.runtime_context import get_context, get_exec
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=40, suite="base-a-test-cpu")
+register_cpu_ci(est_time=19, suite="base-a-test-cpu")
 # The captured cases (disk reads waited for or replayed inside a CUDA graph) need a GPU.
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
@@ -171,7 +187,7 @@ def _create(method, layer, contract):
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
-        patch(_METHOD + "get_exec", return_value=_exec()),
+        _paged_config(),
     ):
         method.create_weights(
             layer=layer,
@@ -183,12 +199,13 @@ def _create(method, layer, contract):
         method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
 
 
-def _exec(enable_disk=False, deterministic=False):
-    return SimpleNamespace(
-        moe=SimpleNamespace(
-            paged_experts_enable_disk=enable_disk, paged_experts_host_memory_gb=None
+def _paged_config(decode=Backend.DISABLED, **kwargs):
+    return get_context().override_server_args(
+        cuda_graph_config=CudaGraphConfig(
+            decode=PhaseConfig(backend=decode),
+            prefill=PhaseConfig(backend=Backend.DISABLED),
         ),
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+        **kwargs,
     )
 
 
@@ -201,7 +218,7 @@ def _load(method, layer, disk=False, router_top_k=K):
     with (
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
-        patch(_METHOD + "get_exec", return_value=_exec(disk)),
+        _paged_config(paged_experts_enable_disk=disk),
         patch(_METHOD + "process_model_config", return_value=model_config),
     ):
         method.process_weights_after_loading(layer)
@@ -295,6 +312,133 @@ class TestPagedForward(CustomTestCase):
                         self.assertLess(
                             method.base_method.rows, 2 * d.topk_output.topk_ids.numel()
                         )
+
+
+class TestAscendContract(CustomTestCase):
+    def test_runner_config(self):
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+
+        contract = AscendRunnerContract()
+        config = contract.runner_config(MoeRunnerConfig(num_experts=E), K)
+        self.assertTrue(contract.combines)
+        self.assertFalse(contract.drops_outside)
+        self.assertEqual(config.num_experts, K)
+        self.assertEqual(config.num_local_experts, K)
+        self.assertFalse(config.no_combine)
+
+    def test_decode_graph_backends(self):
+        layer = SimpleNamespace(top_k=TOP_K, num_fused_shared_experts=0)
+        for backend in (Backend.FULL, Backend.DISABLED):
+            with self.subTest(backend=backend), _paged_config(backend):
+                check_paged_experts_compat(layer, UnquantizedFormat())
+        with _paged_config(Backend.BREAKABLE):
+            with self.assertRaisesRegex(RuntimeError, "decode CUDA graphs"):
+                check_paged_experts_compat(layer, UnquantizedFormat())
+
+    def test_unsupported_format_lists_only_ascend_formats(self):
+        layer = SimpleNamespace(
+            top_k=TOP_K, num_fused_shared_experts=0, quant_method=object()
+        )
+        with (
+            _paged_config(),
+            patch.object(formats, "accelerator_type", return_value="npu"),
+            self.assertRaisesRegex(RuntimeError, "Ascend ModelSlim MoE") as error,
+        ):
+            check_paged_experts_compat(layer, None)
+        self.assertIn(UnquantizedFormat.label, str(error.exception))
+        self.assertNotIn(formats.Fp8BlockFormat.label, str(error.exception))
+        self.assertNotRegex(str(error.exception), "GPTQ|AWQ|NVFP4")
+
+    def test_rejects_disk_cache(self):
+        with (
+            _paged_config(paged_experts_enable_disk=True),
+            envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True),
+            self.assertRaisesRegex(RuntimeError, "--paged-experts-enable-disk"),
+        ):
+            AscendRunnerContract().validate(get_exec())
+
+    def test_rejects_nz_weights_by_default(self):
+        nd = envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT
+        with _paged_config(), nd.override(False):
+            for unset in (False, True):
+                if unset:
+                    nd.clear()
+                with (
+                    self.subTest(unset=unset),
+                    self.assertRaisesRegex(RuntimeError, nd.name),
+                ):
+                    AscendRunnerContract().validate(get_exec())
+
+    def test_rejects_deterministic_inference(self):
+        with (
+            _paged_config(enable_deterministic_inference=True),
+            envs.SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT.override(True),
+            self.assertRaisesRegex(RuntimeError, "--enable-deterministic-inference"),
+        ):
+            AscendRunnerContract().validate(get_exec())
+
+
+class TestAscendExpertPool(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # Only device discovery needs an NPU. Run the real probe with CPU buffers.
+        with patch.object(expert_pool, "torch") as device_api:
+            device_api.device.return_value = torch.device("cpu")
+            self.pool = expert_pool.ExpertPool()
+
+    def _check_fallback(self, package, reason):
+        with (
+            patch.dict("sys.modules", {"memfabric_hybrid": package}),
+            self.assertLogs(expert_pool.logger, "WARNING") as logs,
+        ):
+            self.assertIsNone(self.pool.allocate(64))
+        self.assertIn(reason, logs.output[0])
+        self.assertIsNone(self.pool.mf_offload)
+        self.assertFalse(self.pool.available)
+        self.assertIsNone(self.pool.allocate(128))
+
+    def test_mixed_schemes_with_identical_checkpoint_rows(self):
+        # Same checkpoint rows, but only the first layer packs its weights.
+        rows = {"w13_weight": ((64,), torch.int8)}
+        packed = SimpleNamespace(w13_scheme=object(), w2_scheme=object())
+        plain = SimpleNamespace(w13_scheme=SimpleNamespace(), w2_scheme=object())
+        first, second = [
+            expert_pool.layout_key(8, rows, NpuMoEFormat.scheme_types(layer))
+            for layer in (packed, plain)
+        ]
+        self.pool.register(first)
+        self.pool.register(first)
+        self.pool.register(second)
+        self.assertEqual(self.pool._total_pool_bytes(256, first), 2 * 256 + 512)
+
+    def test_missing_memfabric_disables_the_pool(self):
+        self._check_fallback(None, "memfabric_hybrid")
+
+    def test_initialization_failure_disables_the_pool(self):
+        package = Mock()
+        package.offload.Offload.return_value.initialize.return_value = -1
+        self._check_fallback(package, "Offload.initialize returned -1")
+
+    def test_failed_sparse_copy_probe_releases_the_pool(self):
+        package = Mock()
+        offload = package.offload.Offload.return_value
+        offload.initialize.return_value = 0
+        offload.sparse_copy.return_value = 7
+        self._check_fallback(package, "Offload.sparse_copy probe returned 7")
+        offload.uninitialize.assert_called_once_with()
+
+    def test_page_in_propagates_runtime_sparse_copy_failure(self):
+        # After initialization the rows belong to MemFabric. A failed transfer
+        # must stop the wave before its runner can read stale slot weights.
+        offload = Mock()
+        offload.sparse_copy.return_value = 9
+        slab = torch.empty(64, dtype=torch.uint8)
+        pool = Mock()
+        pool.allocate.return_value = (offload, slab, slab.data_ptr())
+        store = expert_store.NpuExpertStore({"weight": ((4,), torch.float32)}, 4, pool)
+        layer = SimpleNamespace(weight=torch.zeros(2, 4))
+        with self.assertRaisesRegex(RuntimeError, "Offload.sparse_copy returned 9"):
+            store.page_in(layer, [(3, 1)])
 
 
 class _FakeCombining(CombiningContract):
@@ -582,6 +726,150 @@ class TestResidency(CustomTestCase):
         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
 
 
+class TestNextnCompat(CustomTestCase):
+    def _check(
+        self,
+        num_resident=K,
+        speculative_algorithm=None,
+        load_format="auto",
+        architecture="Qwen4ExpForConditionalGeneration",
+        full=True,
+        construct=False,
+        **flags,
+    ):
+        method = "sglang.srt.layers.moe.paged_experts.method."
+        moe = SimpleNamespace(
+            enable_eplb=False,
+            paged_experts_num_resident=num_resident,
+            enable_fused_moe_sum_all_reduce=False,
+        )
+        features = SimpleNamespace(
+            enable_memory_saver=flags.get("enable_memory_saver", False)
+        )
+        kernel = SimpleNamespace(
+            enable_megakernel=flags.get("enable_megakernel", False)
+        )
+        lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
+        layer = SimpleNamespace(
+            top_k=TOP_K, num_fused_shared_experts=0, num_local_experts=E
+        )
+        decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        with (
+            patch(
+                method + "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=1, ep_size=1, pp_size=1, dp_size=1
+                ),
+            ),
+            patch(
+                method + "get_exec",
+                return_value=SimpleNamespace(
+                    moe=moe, features=features, kernel=kernel, graph=graph
+                ),
+            ),
+            patch(method + "get_lora", return_value=lora),
+            patch(
+                method + "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_algorithm=speculative_algorithm,
+                    speculative_eagle_topk=flags.get("draft_topk", 1),
+                    speculative_adaptive=flags.get("adaptive", False),
+                    enable_multi_layer_eagle=flags.get("multi_layer", False),
+                    speculative_num_draft_tokens=flags.get("draft_width", 3),
+                    speculative_draft_model_path=flags.get("draft_path", "test-model"),
+                    speculative_draft_model_revision=flags.get(
+                        "draft_revision", "test-revision"
+                    ),
+                ),
+            ),
+            patch(
+                method + "get_model",
+                return_value=SimpleNamespace(
+                    load_format=load_format,
+                    model_path="test-model",
+                    revision=flags.get("target_revision", "test-revision"),
+                ),
+            ),
+            patch(
+                method + "process_model_config",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[architecture])
+                ),
+            ),
+            patch(
+                method + "check_cuda_graph_backend",
+                side_effect=lambda phase, backend: (
+                    backend == ("full" if phase == "decode" and full else "disabled")
+                ),
+            ),
+            patch(method + "cuda_graph_fully_disabled", return_value=not full),
+            patch(method + "format_for", return_value=UnquantizedFormat()),
+        ):
+            if construct:
+                make_for_layer(layer, _LinearMoE())
+                return decode.bs
+            check_paged_experts_compat(layer=layer, expert_format=object())
+
+    def test_nextn_bounds_verify_and_draft_extend_capture(self):
+        # Six routed entries per request, even when the request might hit
+        # duplicate experts. Never size the graph above the actual 16 slots.
+        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
+            with self.subTest(arch=arch):
+                bs = self._check(
+                    speculative_algorithm="EAGLE",
+                    architecture=arch,
+                    num_resident=100,
+                    construct=True,
+                )
+                self.assertEqual(bs, [1, 2])
+        with self.assertRaisesRegex(RuntimeError, "at least 6 expert slots"):
+            self._check(speculative_algorithm="EAGLE", num_resident=5, construct=True)
+        self.assertEqual(
+            self._check(
+                speculative_algorithm="EAGLE",
+                num_resident=5,
+                construct=True,
+                full=False,
+            ),
+            [1, 2, 4, 8],
+        )
+
+    def test_nextn_accepts_an_explicit_draft_at_the_default_target_revision(self):
+        # Passing the target path as the draft path resolves only the draft
+        # revision to "main". Both still load the same checkpoint.
+        self._check(
+            speculative_algorithm="EAGLE", target_revision=None, draft_revision="main"
+        )
+
+    def test_nextn_refuses_a_different_draft_checkpoint(self):
+        for overrides in ({"draft_path": "external"}, {"draft_revision": "other"}):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(
+                    RuntimeError, "same checkpoint path and revision"
+                ),
+            ):
+                self._check(speculative_algorithm="EAGLE", **overrides)
+
+    def test_refuses_unsupported_speculative_modes(self):
+        for overrides in (
+            {"speculative_algorithm": "EAGLE3"},
+            {"draft_topk": 2},
+            {"draft_width": 0},
+            {"adaptive": True},
+            {"multi_layer": True},
+            {"num_resident": "auto"},
+            {"architecture": "OtherForCausalLM"},
+        ):
+            args = {"speculative_algorithm": "EAGLE", **overrides}
+            with (
+                self.subTest(args=args),
+                self.assertRaisesRegex(RuntimeError, "speculative decoding"),
+            ):
+                self._check(**args)
+
+
 class TestSizing(CustomTestCase):
     _SIZING = "sglang.srt.layers.moe.paged_experts.sizing."
 
@@ -731,9 +1019,13 @@ class TestSizing(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_none=lambda: True),
             hybrid_gdn_config=None,
             hybrid_kda_config=None,
+            _replayssm_spec_model=lambda: False,
+            _mamba2_replayssm_spec=lambda: False,
             extra_mamba_cache_bytes_per_req=0,
             extra_mamba_cache_bytes_per_request_row=0,
+            _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
+            post_capture_mamba_active=False,
         )
         exec_ = SimpleNamespace(
             mamba=SimpleNamespace(
@@ -748,6 +1040,15 @@ class TestSizing(CustomTestCase):
                 kvc_mod,
                 "get_memory",
                 return_value=SimpleNamespace(disable_radix_cache=False),
+            ),
+            patch.object(
+                kvc_mod,
+                "get_disagg",
+                return_value=SimpleNamespace(
+                    disaggregation_mode=None,
+                    enable_pd_role_switch=False,
+                    disaggregation_decode_extra_slots=None,
+                ),
             ),
         ):
             rest = kvc_mod.KVCacheConfigurator._handle_max_mamba_cache(
@@ -778,6 +1079,105 @@ class TestSizing(CustomTestCase):
                 budget, per_slot, mamba_full_memory_ratio=ratio
             )
             self.assertEqual(size, sizing._mamba_share(budget, ratio, per_slot))
+
+    def test_spec_budget_prices_the_max_draft_width(self):
+        """With spec decode on, the pool builds intermediate_ssm over
+        ``max_speculative_num_draft_tokens()`` (adaptive EAGLE publishes a width
+        above the initial ``--speculative-num-draft-tokens``), so the budget must
+        reserve at the same width. Pins the explicit --max-mamba-cache-size branch
+        against the hand-computed charge with the max width; a control shows the
+        initial width would undercharge."""
+        from sglang.srt.mem_cache import kv_cache_configurator as kvc_mod
+
+        per_slot = 1_000_000
+        d_init, d_max, ratio = 2, 6, 2
+        sched = self._schedule(max_mamba_cache_size=16, max_running_requests=100)
+        context = SimpleNamespace(
+            override=lambda source, **f: [setattr(sched, k, v) for k, v in f.items()]
+        )
+        fake = SimpleNamespace(
+            mambaish_config=SimpleNamespace(
+                mamba2_cache_params=SimpleNamespace(
+                    layers=[0, 1], mamba_cache_per_req=per_slot
+                )
+            ),
+            pp_size=1,
+            fused_entry_bytes=lambda name: None,
+            spec_algorithm=SimpleNamespace(is_none=lambda: False),
+            hybrid_gdn_config=None,
+            hybrid_kda_config=None,
+            extra_mamba_cache_bytes_per_req=0,
+            extra_mamba_cache_bytes_per_request_row=0,
+            _req_pool_pre_alloc_size=lambda: 0,
+            attn_dp_size=1,
+            allocate_intermediate_ssm=True,
+            _replayssm_spec_model=lambda: False,
+            _mamba2_replayssm_spec=lambda: False,
+            _calculate_mamba_ratio=lambda: ratio,
+            _linear_lossless_verify_enabled=lambda: False,
+            post_capture_mamba_active=False,
+        )
+        # Upstream refactored the intermediate charge into this helper; bind the
+        # real one so the test pins the production formula, not a mock.
+        fake._spec_intermediate_bytes = MethodType(
+            kvc_mod.KVCacheConfigurator._spec_intermediate_bytes, fake
+        )
+        exec_ = SimpleNamespace(
+            mamba=SimpleNamespace(enable_linear_replayssm_spec=False)
+        )
+        spec = SimpleNamespace(speculative_num_draft_tokens=d_init)
+        disagg = SimpleNamespace(
+            disaggregation_mode=None,
+            enable_pd_role_switch=False,
+            disaggregation_decode_extra_slots=None,
+        )
+        rest_gb = 10.0
+        with (
+            patch.object(kvc_mod, "get_schedule", return_value=sched),
+            patch.object(kvc_mod, "get_context", return_value=context),
+            patch.object(kvc_mod, "get_exec", return_value=exec_),
+            patch.object(kvc_mod, "get_spec", return_value=spec),
+            patch.object(
+                kvc_mod, "max_speculative_num_draft_tokens", return_value=d_max
+            ),
+            patch.object(
+                kvc_mod,
+                "get_memory",
+                return_value=SimpleNamespace(disable_radix_cache=False),
+            ),
+            patch.object(kvc_mod, "get_disagg", return_value=disagg),
+        ):
+            rest = kvc_mod.KVCacheConfigurator._handle_max_mamba_cache(fake, rest_gb)
+        capped_reqs = min(100, 16 // ratio)
+        intermediate = per_slot * (capped_reqs + 1) * d_max
+        main_state = (16 + 1) * per_slot
+        self.assertEqual(
+            round((rest_gb - rest) * sizing._GIB), intermediate + main_state
+        )
+        self.assertNotEqual(intermediate, per_slot * (capped_reqs + 1) * d_init)
+
+    def test_replayssm_ring_charge_counts_pd_decode_pre_alloc_rows(self):
+        """On PD decode the request-scoped ring spans
+        ``mamba_spec_state_size + 1 = (num_reqs + pre_alloc) + 1`` rows, so the
+        charge grows linearly with the pre-allocation slots."""
+        from sglang.srt.mem_cache.kv_cache_configurator import (
+            replayssm_ring_memory_charge,
+        )
+
+        per_req = 64_000
+        pre_alloc = 12
+        base_fixed, _ = replayssm_ring_memory_charge(
+            per_req, request_scoped=True, max_running_requests=96, attn_dp_size=1
+        )
+        fixed, _ = replayssm_ring_memory_charge(
+            per_req,
+            request_scoped=True,
+            max_running_requests=96,
+            attn_dp_size=1,
+            pre_alloc_rows=pre_alloc,
+        )
+        self.assertEqual(fixed - base_fixed, pre_alloc * per_req)
+        self.assertEqual(fixed, per_req * (96 + pre_alloc + 1))
 
 
 def _tiered_layer(
@@ -825,7 +1225,7 @@ def _tiered_layer(
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
         patch(_METHOD + "TieredExpertStore", _CpuTiered),
-        patch(_METHOD + "get_exec", return_value=_exec(True)),
+        _paged_config(paged_experts_enable_disk=True),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch.object(PagedExpertsMoEMethod, "_expert_cache", return_value=entry),
@@ -1068,6 +1468,41 @@ class TestDiskTier(CustomTestCase):
                         torch.allclose(out, expected, rtol=1.3e-6, atol=1e-5),
                         target == "row",
                     )
+
+    def test_nextn_uses_one_host_budget_for_target_and_draft_experts(self):
+        """A larger BF16 draft can use the budget left by smaller quantized target layers."""
+        from sglang.srt.layers.moe.paged_experts.method import _host_rows
+        from sglang.srt.runtime_context import get_context
+
+        target = {"weight": ((8,), torch.uint8)}
+        draft = {"weight": ((16,), torch.bfloat16)}
+        total = E * (2 * 8 + 16 * 2)
+        config = SimpleNamespace(
+            num_hidden_layers=2,
+            hf_config={"architectures": ["Qwen4ExpForConditionalGeneration"]},
+        )
+        for disk in (False, True):
+            for budget in (total, total - 1):
+                with (
+                    self.subTest(disk=disk, budget=budget),
+                    patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+                    get_context().override_server_args(
+                        _model_config=config,
+                        speculative_algorithm="EAGLE",
+                        paged_experts_enable_disk=disk,
+                        paged_experts_host_memory_gb=budget / (1 << 30),
+                    ),
+                ):
+                    # Even a layer with every expert in GPU slots owns a host copy.
+                    self.assertEqual(_host_rows(target, E, E, 0), E)
+                    self.assertEqual(_host_rows(target, E, K, 1), E)
+                    if budget == total:
+                        self.assertEqual(_host_rows(draft, E, K, 0), E)
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, f"{total:,} bytes of pinned host memory"
+                        ):
+                            _host_rows(draft, E, K, 0)
 
 
 class TestExpertReader(CustomTestCase):
@@ -1380,6 +1815,10 @@ class TestPlanBookkeeping(CustomTestCase):
         new = copy.copy(ref)
         new.row_expert, new.row_stamp = list(ref.row_expert), list(ref.row_stamp)
         new.host = ref.host
+
+        def state(s):
+            return s.row_expert, s.row_stamp, s.clock, s.maps()
+
         for step in range(steps):
             # The device's step: some rows emptied or stamped with the clock it published.
             for _ in range(rng.randrange(3)):
@@ -1409,7 +1848,6 @@ class TestPlanBookkeeping(CustomTestCase):
             )  # read_maps sets them
             want = _reference_device_plan(ref, row.clone(), drop)
             got = disk_tier._DeviceState._plan(new, row.numpy().copy())
-            state = lambda s: (s.row_expert, s.row_stamp, s.clock, s.maps())
             if want != got or state(ref) != state(new):
                 return step
         return None

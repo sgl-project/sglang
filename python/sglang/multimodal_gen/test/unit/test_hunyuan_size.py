@@ -21,7 +21,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.input_validation import (
     InputValidationStage,
 )
-from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
 
 def _server_args(pipeline_config):
@@ -102,7 +102,7 @@ def test_diffusers_backend_keeps_requested_size():
 def test_warmup_resolution_aligns_to_the_patch_grid():
     server_args = _server_args(HunyuanConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=HunyuanSamplingParams(),
     ):
         reqs = build_warmup_reqs(

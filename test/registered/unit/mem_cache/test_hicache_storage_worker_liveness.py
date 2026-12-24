@@ -28,7 +28,7 @@ from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, fork_ranks
 
-register_cpu_ci(est_time=70, suite="base-a-test-cpu")
+register_cpu_ci(est_time=118, suite="base-a-test-cpu")
 
 PAGE = 2
 
@@ -344,6 +344,8 @@ class TestHostResourceRelease(CustomTestCase):
                 cache.cache_controller = cc
                 cache.linker = None
                 cache.host_pool_group = SimpleNamespace(destroy=buffer.clear)
+                cache._pending_restore_backups = []
+                cache._backup_copy_events = []
 
                 def backup():
                     cc.storage_stop_event.wait()

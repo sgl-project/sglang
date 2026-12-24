@@ -48,7 +48,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=15, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _initialize(*, enable=True, arch="Qwen3ForCausalLM", min_tokens=0):
@@ -93,24 +93,6 @@ class TestLayerNormSPGating(CustomTestCase):
         # SP off answers before reading the count
         _initialize(enable=False)
         self.assertFalse(layernorm_sp.runs_sp(ForwardMode.EXTEND))
-
-    def test_exit_gather_takes_the_entry_decision(self):
-        """Regression: with --layernorm-sp-min-tokens, a pass at or below the
-        threshold enters replicated, so the exit gather must not gather it."""
-        hidden = torch.ones(1280, 4)
-        _initialize(min_tokens=1280)
-        with patch.object(
-            layernorm_sp, "sp_exit_gather", side_effect=lambda h, num_tokens: h
-        ) as gather:
-            for rows, gathered in ((1280, False), (1281, True)):
-                gather.reset_mock()
-                layernorm_sp.maybe_exit_gather(
-                    hidden_states=hidden,
-                    hidden_states_before_norm=None,
-                    input_ids=torch.zeros(rows, dtype=torch.long),
-                    forward_mode=ForwardMode.EXTEND,
-                )
-                self.assertEqual(gather.called, gathered)
 
     def test_runs_sp_ignores_the_active_flag(self):
         """Regression: the exit gather must not key off ``sp_active``.

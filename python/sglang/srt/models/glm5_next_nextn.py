@@ -14,14 +14,16 @@
 
 import logging
 
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.deepseek_nextn import DeepseekV3ForCausalLMNextN
 from sglang.srt.models.glm5_next import Glm5NextForConditionalGeneration
-from sglang.srt.models.utils import WeightsMapper
 
 logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    supports_pd_decode_metadata_only_mm_inputs = True
+
     def prepare_cp_inputs(self, forward_batch, **kwargs):
         # The worker has rotated the target's multimodal embeddings per request.
         # Fill each appended token while indices still address full sequences,
@@ -70,14 +72,12 @@ class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
         return super()._resolve_nextn_quant_config(config, quant_config)
 
     def __init__(self, config, quant_config=None, prefix: str = "") -> None:
-        Glm5NextForConditionalGeneration.register_modelslim_projection_aliases(
-            quant_config
-        )
         super().__init__(
             getattr(config, "text_config", config),
             quant_config=quant_config,
             prefix=prefix,
         )
+        self.visual = None
 
     def load_weights(self, weights):
         if not hasattr(self, "fuse_qkv_a_proj"):

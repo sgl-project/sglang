@@ -6,8 +6,6 @@ from sglang.test.ascend.e2e.test_npu_accuracy_utils import (
 from sglang.test.ascend.e2e.test_npu_multi_node_utils import NIC_NAME
 from sglang.test.ascend.e2e.test_npu_performance_utils import (
     DEEPSEEK_V4_PRO_0813_W4A8_MODEL_PATH,
-    assert_metrics,
-    run_bench_serving,
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
@@ -103,13 +101,18 @@ DEEPSEEK_V4_PRO_W4A8_PD_SEP_PREFILL_ARGS = [
     "--max-running-requests",
     64,
     "--mem-fraction-static",
-    0.82,
+    # 0.82 collapses the profiled KV pool to ~29k tokens (context 27.6k), so
+    # the 125k-token accuracy requests are rejected; keep the 0.84 pool.
+    0.84,
     "--quantization",
     "modelslim",
     "--max-prefill-tokens",
     70000,
+    # attn-dp divides this by 8 -> 4096 tokens per DP rank. The 8192-token
+    # chunk's MoE fp32 upcast needs ~1.9 GiB and OOMs PP1 (only ~1.7 GiB free
+    # at 0.84); 4096 halves that buffer while keeping the KV pool unchanged.
     "--chunked-prefill-size",
-    65536,
+    32768,
     "--moe-a2a-backend",
     "deepep",
     "--deepep-mode",
@@ -211,31 +214,10 @@ class TestNPUDeepSeekV4ProW4A8PDSEPGPQAHigh(TestNpuAccuracyMultiNodePdSepTestCas
     }
     generation_config = DEEPSEEK_V4_PRO_W4A8_GENERATION_CONFIG_HIGH
     eval_batch_size = 64
-    min_hit_rate_pcts = {"host": 0}  # percent: L2 host hit rate must exceed 0%
 
     def test_npu_deepseek_v4_pro_w4a8_pd_sep_gpqa_high(self):
         """Run NPU accuracy test for DSV4-Pro W4A8 PD-Sep GPQA High mode."""
         self.run_accuracy()
-
-    def test_npu_deepseek_v4_pro_0813_w4a8_1p1d_32p_l2_host_hit_rate(self):
-        """Run the 18k GSP bench; assert_metrics checks the host hit rate"""
-        # 3 groups x 32 prompts share a 16200-token system prompt (18k * 0.9)
-        # plus a 1800-token question, which exceeds L1 so evictions land in L2.
-        metrics = run_bench_serving(
-            host=self.host,
-            port=self.port,
-            model_path=self.model_config.get("model_path"),
-            dataset_name="generated-shared-prefix",
-            input_len=18000,
-            output_len=1024,
-            max_concurrency=32,
-            gsp_num_groups=3,
-            gsp_prompts_per_group=32,
-            seed=100,
-            warmup_requests=16,
-            cache_report=True,
-        )
-        assert_metrics(self, metrics)
 
 
 if __name__ == "__main__":

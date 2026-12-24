@@ -47,6 +47,9 @@ class KVSizingInputs(msgspec.Struct, frozen=True, kw_only=True):
     window_ratio: float = 1.0
     window_request_cap: bool = False
     max_running_requests: Optional[int] = None
+    # The concurrency pipeline stages agree on; unlike max_running_requests
+    # it keeps the state targets of an estimated concurrency.
+    running_cap: Optional[int] = None
     max_total_tokens: Optional[int] = None
     pre_alloc_rows: int = 0
     # The request table's req_to_token row width.
@@ -66,7 +69,6 @@ class SizedKVStorage(msgspec.Struct, frozen=True, kw_only=True):
     window_tokens: int
     state_units: Tuple[Tuple[str, int], ...]
     max_running_requests: int
-    scratch_rows: int
     request_rows: int
     # The request table's req_to_token row width.
     req_to_token_row_width: int
@@ -85,70 +87,35 @@ class SizedKVStorage(msgspec.Struct, frozen=True, kw_only=True):
 
 def _request_estimate(plan, inp):
     if inp.max_running_requests is not None:
-        return inp.max_running_requests
-    if inp.full_tokens is not None:
-        tokens = inp.full_tokens
+        running = inp.max_running_requests
     else:
-        tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
-    return max(
-        1,
-        min(
-            tokens // 2,
-            max(2048, min(4096, tokens * 512 // max(1, inp.context_len or 1))),
-        ),
-    )
+        if inp.full_tokens is not None:
+            tokens = inp.full_tokens
+        else:
+            tokens = inp.budget_bytes // plan.owner().spec.entry_bytes()
+        running = max(
+            1,
+            min(
+                tokens // 2,
+                max(2048, min(4096, tokens * 512 // max(1, inp.context_len or 1))),
+            ),
+        )
+    return running if inp.running_cap is None else min(running, inp.running_cap)
 
 
 def _fixed_terms(plan, inp, running, strategy):
-    scratch_rows = running + 1
-    request_rows = scratch_rows + inp.pre_alloc_rows
+    request_rows = running + 1 + inp.pre_alloc_rows
     row_bytes = 4 * inp.req_to_token_row_width
     row_bytes += sum(
         4 + 8 * strategy.tracking_slots
         for s in plan.sub_pools
         if isinstance(s.lifetime, StateLifetime)
     )
-    terms = [FixedAllocation(name="request_table", bytes=row_bytes * request_rows)]
-    terms.extend(
-        FixedAllocation(name=d.part.name, bytes=d.part.row_bytes * scratch_rows)
-        for d in plan.scratch
-    )
-    return tuple(terms)
+    return (FixedAllocation(name="request_table", bytes=row_bytes * request_rows),)
 
 
-def _derived_terms(plan, chain_bytes):
-    return tuple(
-        FixedAllocation(
-            name=f"{d.sub_pool}.{d.part.name}",
-            bytes=(
-                chain_bytes
-                // (
-                    plan.sub_pool(d.sub_pool).unit
-                    * plan.sub_pool(d.sub_pool).spec.entry_bytes()
-                )
-            )
-            * d.part.row_bytes,
-        )
-        for d in plan.derived_parts
-    )
-
-
-def _chain_budget(plan, budget, fixed, alignment):
-    # Page-indexed storage spans every physical page of the reserved arena.
-    low, high = 0, max(0, budget - sum(t.bytes for t in fixed)) // alignment
-    while low < high:
-        mid = (low + high + 1) // 2
-        chain = mid * alignment
-        if (
-            chain
-            + sum(t.bytes for t in _derived_terms(plan, chain))
-            + sum(t.bytes for t in fixed)
-            <= budget
-        ):
-            low = mid
-        else:
-            high = mid - 1
-    return low * alignment
+def _chain_budget(budget, fixed, alignment):
+    return max(0, budget - sum(t.bytes for t in fixed)) // alignment * alignment
 
 
 def _window_units(sub_pool, full, inp, running, page):
@@ -231,11 +198,14 @@ def _state_targets(plan, inp, chain, running, states, frozen, strategy):
     return units
 
 
-def _token_targets(plan, inp, chain, running, states, windows, units, frozen):
+def _token_targets(
+    plan, inp, chain, running, states, windows, units, frozen, reserve=0
+):
     tokens_budget = (
         chain
         - plan.sink_bytes()
         - sum(units[s.name] * s.spec.entry_bytes() for s in (*states, *plan.requests()))
+        - reserve
     )
     owner = plan.owner()
     page = plan.page_size
@@ -269,6 +239,21 @@ def _token_targets(plan, inp, chain, running, states, windows, units, frozen):
     return full, window
 
 
+def _share_remainder(inp, chain, units, states, frozen):
+    """The bytes of the state share that whole state slots leave unused.
+
+    The slot count steps down as the chain shrinks, so FULL steps back up as
+    requests grow; charging the remainder makes FULL fall monotonically."""
+    if frozen is not None or inp.state_slots is not None:
+        return 0
+    share = int(chain * inp.state_share)
+    return sum(
+        max(0, share - units[s.name] * s.spec.entry_bytes())
+        for s in states
+        if units[s.name] >= share // s.spec.entry_bytes()
+    )
+
+
 def _targets_for_running(
     plan, inp, budget, running, strategy, states, windows, explicit_chain, frozen
 ):
@@ -277,7 +262,7 @@ def _targets_for_running(
     )
     if frozen is None:
         chain = (
-            _chain_budget(plan, budget, fixed, inp.alignment)
+            _chain_budget(budget, fixed, inp.alignment)
             if explicit_chain is None
             else explicit_chain
         )
@@ -320,7 +305,7 @@ def size_plan(
         chain += sum((inp.state_slots or 0) * s.spec.entry_bytes() for s in states)
         chain += sum(running * s.spec.entry_bytes() for s in plan.requests())
         explicit_chain = chain // inp.alignment * inp.alignment
-        budget = chain + sum(t.bytes for t in (*fixed, *_derived_terms(plan, chain)))
+        budget = chain + sum(t.bytes for t in fixed)
     terms = (
         ()
         if inp.context_len is None
@@ -328,8 +313,22 @@ def size_plan(
     )
     if frozen is not None:
         running = min(running, frozen.max_running_requests)
-    # Both initial and final sizing solve concurrency with its state demand.
+    # FULL bounds concurrency as for a plan without state: admission prices
+    # state slots by demand, so only an explicit state slot count caps it.
+    # Verify scratch is priced per running request, so an estimated
+    # concurrency may not shrink FULL below min(context, one request's FULL);
+    # an explicit running limit is served as asked.
     # Capture freezes addresses/extents, not the number of active requests.
+    longest = None
+    if (
+        inp.context_len is not None
+        and inp.max_running_requests is None
+        and plan.requests()
+    ):
+        one = _targets_for_running(
+            plan, inp, budget, 1, strategy, states, windows, explicit_chain, frozen
+        )[3]
+        longest = min(inp.context_len, one)
     low, high = 0, running
     floor = sum(cost for _, cost in terms)
     while low < high:
@@ -345,11 +344,26 @@ def size_plan(
             explicit_chain,
             frozen,
         )
+        # Judge FULL with the state share's whole bytes, not its rounding to
+        # slots, so feasibility is monotone for the search.
+        remainder = _share_remainder(inp, chain, units, states, frozen)
+        if remainder:
+            full = _token_targets(
+                plan, inp, chain, candidate, states, windows, units, frozen, remainder
+            )[0]
         capacity = min(
             [full // 2]
-            + [units[s.name] // strategy.slots_per_request() for s in states]
+            + [
+                units[s.name] // strategy.slots_per_request()
+                for s in states
+                if inp.state_slots is not None
+            ]
         )
-        if candidate <= capacity and chain >= floor:
+        if (
+            candidate <= capacity
+            and chain >= floor
+            and (longest is None or candidate == 1 or full >= longest)
+        ):
             low = candidate
         else:
             high = candidate - 1
@@ -366,13 +380,12 @@ def size_plan(
         frozen,
     )
     if frozen is None:
-        fixed += _derived_terms(plan, chain)
         if explicit_chain is not None:
             budget = chain + sum(t.bytes for t in fixed)
-        scratch_rows, request_rows = running + 1, running + inp.pre_alloc_rows + 1
+        request_rows = running + inp.pre_alloc_rows + 1
         req_to_token_row_width = inp.req_to_token_row_width
     else:
-        scratch_rows, request_rows = frozen.scratch_rows, frozen.request_rows
+        request_rows = frozen.request_rows
         req_to_token_row_width = frozen.req_to_token_row_width
     check_bs1_floor(total_bytes=chain, floor_terms=terms, where="size_plan")
     if full <= 0 or running <= 0:
@@ -384,7 +397,6 @@ def size_plan(
         window_tokens=window,
         state_units=tuple(units.items()),
         max_running_requests=running,
-        scratch_rows=scratch_rows,
         request_rows=request_rows,
         req_to_token_row_width=req_to_token_row_width,
         fixed=fixed,

@@ -15,7 +15,7 @@ from uvicorn.supervisors.multiprocess import SIGNALS
 from sglang.srt.entrypoints import http_server
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 @pytest.fixture(autouse=True)
@@ -28,11 +28,11 @@ def restore_signal_handlers():
 
 
 @pytest.fixture
-def config(free_tcp_port):
+def config(free_tcp_port_factory):
     return uvicorn.Config(
         "starlette.applications:Starlette",
         host="127.0.0.1",
-        port=free_tcp_port,
+        port=free_tcp_port_factory(socket.AF_INET),
         workers=4,
         factory=True,
         lifespan="off",

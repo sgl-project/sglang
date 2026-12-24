@@ -31,6 +31,10 @@ import transformers
 from torch import Tensor, nn
 from transformers.models.vitdet.modeling_vitdet import get_rel_pos
 
+from sglang.kernels.ops.attention.sam_rel_pos_attention import (
+    can_use_sam_rel_pos_attention,
+    sam_rel_pos_attention,
+)
 from sglang.kernels.ops.elementwise.sam_rel_pos_bias import (
     can_use_sam_rel_pos_bias,
     sam_rel_pos_bias,
@@ -464,6 +468,7 @@ class Attention(nn.Module):
         use_rel_pos: bool = False,
         rel_pos_zero_init: bool = True,
         input_size: Optional[Tuple[int, int]] = None,
+        use_fused_rel_pos: bool = False,
     ) -> None:
         """
         Args:
@@ -473,6 +478,8 @@ class Attention(nn.Module):
             rel_pos_zero_init (bool): If True, zero initialize relative positional parameters.
             input_size (tuple(int, int) or None): Input resolution for calculating the relative
                 positional parameter size.
+            use_fused_rel_pos (bool): If True, use the fused relative-position attention
+                kernel when it supports the inputs.
         """
         super().__init__()
         self.num_heads = num_heads
@@ -483,6 +490,7 @@ class Attention(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
         self.use_rel_pos = use_rel_pos
+        self.use_fused_rel_pos = use_fused_rel_pos
         if self.use_rel_pos:
             assert input_size is not None, (
                 "Input size must be provided if using relative positional encoding."
@@ -517,7 +525,12 @@ class Attention(nn.Module):
             rel_w = rel_w.view(
                 B, self.num_heads, rel_w.size(1), rel_w.size(2), rel_w.size(3)
             )
-            x = self._attend_with_rel_pos_bias(q, k, v, rel_h, rel_w)
+            if self.use_fused_rel_pos and can_use_sam_rel_pos_attention(
+                q, k, v, rel_h, rel_w
+            ):
+                x = sam_rel_pos_attention(q, k, v, rel_h, rel_w, self.scale)
+            else:
+                x = self._attend_with_rel_pos_bias(q, k, v, rel_h, rel_w)
         else:
             x = torch.nn.functional.scaled_dot_product_attention(q, k, v)
 
@@ -662,6 +675,7 @@ class Block(nn.Module):
             use_rel_pos=use_rel_pos,
             rel_pos_zero_init=rel_pos_zero_init,
             input_size=input_size if window_size == 0 else (window_size, window_size),
+            use_fused_rel_pos=window_size == 0,
         )
 
         self.norm2 = norm_layer(dim)
@@ -966,8 +980,6 @@ class NoTPAttention(torch.nn.Module):
             cfg["hidden_size"], cfg["hidden_size"], bias=True
         )
 
-        # self.core_attention = CoreAttention(cfg, AttnType.self_attn)
-
         self.attn_drop = cfg["attention_dropout"]
 
     def forward(
@@ -978,36 +990,15 @@ class NoTPAttention(torch.nn.Module):
         xqkv = self.qkv_proj(x)
         xqkv = xqkv.view(bsz, seqlen, 3, self.num_heads, self.head_dim)
 
-        if self.use_flash_attention:
-            xq, xk, xv = torch.split(xqkv, 1, dim=2)
-            xq = xq.squeeze(2)
-            xk = xk.squeeze(2)
-            xv = xv.squeeze(2)
-            # xq, xk, xv = xqkv[:, :, 0, ...], xqkv[:, :, 1, ...], xqkv[:, :, 2, ...]
-
-            # （B, num_head, S, head_size)
-            xq = xq.permute(0, 2, 1, 3)
-            xk = xk.permute(0, 2, 1, 3)
-            xv = xv.permute(0, 2, 1, 3)
-            output = torch.nn.functional.scaled_dot_product_attention(
-                xq, xk, xv, attn_mask=None
-            )
-            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        else:
-            xq, xk, xv = torch.split(xqkv, 1, dim=2)
-            xq = xq.squeeze(2)
-            xk = xk.squeeze(2)
-            xv = xv.squeeze(2)
-
-            xq = xq.permute(0, 2, 1, 3)
-            xk = xk.permute(0, 2, 1, 3)
-            xv = xv.permute(0, 2, 1, 3)
-            output = torch.nn.functional.scaled_dot_product_attention(
-                xq, xk, xv, attn_mask=None
-            )
-            output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
-        output = self.out_proj(output)
-        return output
+        xq, xk, xv = torch.split(xqkv, 1, dim=2)
+        xq = xq.squeeze(2).permute(0, 2, 1, 3)
+        xk = xk.squeeze(2).permute(0, 2, 1, 3)
+        xv = xv.squeeze(2).permute(0, 2, 1, 3)
+        output = torch.nn.functional.scaled_dot_product_attention(
+            xq, xk, xv, attn_mask=None
+        )
+        output = output.permute(0, 2, 1, 3).reshape(bsz, seqlen, -1)
+        return self.out_proj(output)
 
 
 @torch.compile(dynamic=True, backend=get_compiler_backend())
@@ -1442,6 +1433,30 @@ def build_qwen2_decoder_as_encoder(
     return decoder_as_encoder
 
 
+def _process_ocr_amx_weights(entry) -> None:
+    from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
+
+    layer_ids = int(entry.config.num_hidden_layers)
+    first_k_dense_replace_id = (
+        entry.config.first_k_dense_replace
+        if hasattr(entry.config, "first_k_dense_replace")
+        else -1
+    )
+    moe_layer_freq_id = (
+        entry.config.moe_layer_freq if hasattr(entry.config, "moe_layer_freq") else 1
+    )
+    for layer_id in range(0, layer_ids):
+        if layer_id >= first_k_dense_replace_id and layer_id % moe_layer_freq_id == 0:
+            if (
+                hasattr(entry.model, "model")
+                and hasattr(entry.model.model, "layers")
+                and hasattr(entry.model.model.layers[layer_id], "mlp")
+            ):
+                self_moe = entry.model.model.layers[layer_id].mlp
+                if hasattr(self_moe, "w1") and hasattr(self_moe, "w2"):
+                    _amx_process_weight_after_loading(self_moe, ["w1", "w2"])
+
+
 def _fused_moe_text_config(hf_config):
     """Return the nested fusable MoE config, or None for other branches."""
     text_config = hf_config.text_config
@@ -1869,32 +1884,7 @@ class DeepseekOCRForCausalLM(nn.Module):
 
     def post_load_weights(self):
         if _is_cpu and _is_cpu_amx_available:
-            from sglang.srt.layers.amx_utils import _amx_process_weight_after_loading
-
-            layer_ids = int(self.config.num_hidden_layers)
-            first_k_dense_replace_id = (
-                self.config.first_k_dense_replace
-                if hasattr(self.config, "first_k_dense_replace")
-                else -1
-            )
-            moe_layer_freq_id = (
-                self.config.moe_layer_freq
-                if hasattr(self.config, "moe_layer_freq")
-                else 1
-            )
-            for layer_id in range(0, layer_ids):
-                if (
-                    layer_id >= first_k_dense_replace_id
-                    and layer_id % moe_layer_freq_id == 0
-                ):
-                    if (
-                        hasattr(self.model, "model")
-                        and hasattr(self.model.model, "layers")
-                        and hasattr(self.model.model.layers[layer_id], "mlp")
-                    ):
-                        self_moe = self.model.model.layers[layer_id].mlp
-                        if hasattr(self_moe, "w1") and hasattr(self_moe, "w2"):
-                            _amx_process_weight_after_loading(self_moe, ["w1", "w2"])
+            _process_ocr_amx_weights(self)
 
 
 EntryClass = [DeepseekOCRForCausalLM]

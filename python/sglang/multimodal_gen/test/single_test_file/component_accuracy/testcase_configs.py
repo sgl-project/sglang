@@ -4,7 +4,12 @@ from sglang.multimodal_gen.test.server.gpu_cases import (
     ONE_GPU_CASES,
     TWO_GPU_CASES,
 )
-from sglang.multimodal_gen.test.server.testcase_configs import DiffusionTestCase
+from sglang.multimodal_gen.test.server.testcase_configs import (
+    DiffusionServerArgs,
+    DiffusionTestCase,
+    T2V_sampling_params,
+    TI2V_sampling_params,
+)
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.config import (
     ComponentType,
     should_skip_component,
@@ -74,5 +79,35 @@ def get_component_duplicate_skip_reason(
     return _COMPONENT_DUPLICATE_REASONS.get((case.id, component))
 
 
-ACCURACY_ONE_GPU_CASES = _select_accuracy_cases(ONE_GPU_CASES)
-ACCURACY_TWO_GPU_CASES = _select_accuracy_cases(TWO_GPU_CASES)
+# keep HunyuanVideo-1.5 component checks independent of server generation tests
+_HUNYUANVIDEO15_T2V = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v"
+
+ACCURACY_ONE_GPU_CASES = _select_accuracy_cases(
+    [
+        *ONE_GPU_CASES,
+        DiffusionTestCase(
+            "hunyuanvideo15_t2v",
+            DiffusionServerArgs(model_path=_HUNYUANVIDEO15_T2V),
+            T2V_sampling_params,
+        ),
+        DiffusionTestCase(
+            "hunyuanvideo15_i2v_step_distilled",
+            DiffusionServerArgs(
+                model_path="hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_i2v_step_distilled",
+            ),
+            TI2V_sampling_params,
+        ),
+    ]
+)
+ACCURACY_TWO_GPU_CASES = _select_accuracy_cases(
+    [
+        *TWO_GPU_CASES,
+        DiffusionTestCase(
+            "hunyuanvideo15_t2v_2gpu_ulysses",
+            DiffusionServerArgs(
+                model_path=_HUNYUANVIDEO15_T2V, num_gpus=2, ulysses_degree=2
+            ),
+            T2V_sampling_params,
+        ),
+    ]
+)

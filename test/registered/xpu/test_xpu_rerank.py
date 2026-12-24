@@ -31,6 +31,9 @@ TP_SIZE = 1
 SCORE_TOLERANCE = 1e-2
 ATTENTION_BACKEND = "intel_xpu"
 TORCH_DTYPE = torch.bfloat16
+# FP32 reference: a BF16 HF run is itself ~0.005-0.009 off the FP32 score on these prompts and moves with the torch
+# version (eager BF16 roundings), so it is not a stable reference for a 1e-2 tolerance.
+HF_TORCH_DTYPE = torch.float32
 # Prompt template mirrored from examples/chat_template/qwen3_reranker.jinja.
 QWEN3_RERANKER_TEMPLATE = r"""<|im_start|>system
 Judge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>
@@ -114,7 +117,7 @@ class TestXPUDecoderRerank(CustomTestCase):
         # --- HuggingFace reference (generation) ---
         with HFRunner(
             MODEL_PATH,
-            torch_dtype=TORCH_DTYPE,
+            torch_dtype=HF_TORCH_DTYPE,
             model_type="generation",
             output_str_only=False,
         ) as hf_runner:

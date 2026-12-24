@@ -24,8 +24,8 @@ class PoolEntry:
     device_pool: Any
     layer_mapper: Callable[[int], int | None]
     is_primary_index_anchor: bool = False
-    # Reclaim callbacks receive the absolute allocation size n. The host
-    # callback evicts n slots; the device callback makes alloc(n) feasible.
+    # host_evict_fn evicts n slots (shortfall, or need_size if free slots cannot fit);
+    # device_evict_fn takes allocation size n to make alloc(n) feasible.
     host_evict_fn: Callable[[int], Any] | None = None
     device_evict_fn: Callable[[int], Any] | None = None
     device_alloc_fn: Callable[[int], Any] | None = None
@@ -229,7 +229,8 @@ class HostPoolGroup:
         kwargs = {} if start_owner is None else {"start_owner": start_owner}
         indices = host_pool.alloc(need_size, **kwargs)
         if indices is None and reclaim is not None:
-            reclaim(need_size)
+            shortfall = need_size - host_pool.available_size()
+            reclaim(shortfall if shortfall > 0 else need_size)
             indices = host_pool.alloc(need_size, **kwargs)
         return indices
 

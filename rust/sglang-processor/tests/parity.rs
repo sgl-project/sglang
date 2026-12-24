@@ -46,6 +46,14 @@ fn check(fixture: &Value) {
         })
         .0
     });
+    let fast_encoder = match encoder.as_ref() {
+        Some(encoder @ (ChatFormatter::DeepSeekV4(_) | ChatFormatter::DeepSeekV41(_))) => {
+            let mut fast_encoder = encoder.clone();
+            assert!(fast_encoder.enable_deepseek_fastokens().unwrap(), "{model}");
+            Some(fast_encoder)
+        }
+        _ => None,
+    };
     for case in fixture["cases"].as_array().unwrap() {
         let name = format!("{model} {}", case["name"]);
         let override_formatter = case.get("chat_template").map(|template| {
@@ -57,6 +65,7 @@ fn check(fixture: &Value) {
             override_formatter.as_ref().unwrap_or(&default_formatter),
             tokenizers.as_ref(),
             encoder.as_ref(),
+            fast_encoder.as_ref(),
             &fixture["bos_token_id"],
             case,
         );
@@ -75,6 +84,7 @@ fn check_case(
     formatter: &ChatFormatter,
     tokenizers: Option<&Tokenizers>,
     encoder: Option<&ChatFormatter>,
+    fast_encoder: Option<&ChatFormatter>,
     bos: &Value,
     case: &Value,
 ) -> Result<(), String> {
@@ -84,15 +94,22 @@ fn check_case(
     let request = &case["request"];
     // A plain Jinja template has no SGLang request path; the server's `render_chat`
     // renders it through the template.
-    let rendered = if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
+    let rendered = if case["with_images"] == true {
+        (formatter.render_request_with_media(request.clone(), &defaults))
+            .map(|rendered| (rendered.prompt, rendered.prefix, Some(rendered.media)))
+            .map_err(|error| error.to_string())
+    } else if matches!(formatter, ChatFormatter::HuggingFace { .. }) {
         serde_json::from_value(request.clone())
             .map_err(|error| error.to_string())
             .and_then(|typed| {
                 (formatter.render_template(&typed, &TemplateArgs::new(request, &defaults)))
+                    .map(|(prompt, prefix)| (prompt, prefix, None))
                     .map_err(|error| error.to_string())
             })
     } else {
-        (formatter.render_request(request.clone(), &defaults)).map_err(|error| error.to_string())
+        (formatter.render_request(request.clone(), &defaults))
+            .map(|(prompt, prefix)| (prompt, prefix, None))
+            .map_err(|error| error.to_string())
     };
     if !case["error"].is_null() {
         return match rendered {
@@ -100,7 +117,7 @@ fn check_case(
             Err(_) => Ok(()),
         };
     }
-    let (prompt, prefix) = rendered?;
+    let (prompt, prefix, images) = rendered?;
     let text = prompt.as_str().to_owned() + &prefix;
     if text != case["prompt"] {
         return Err(format!("prompt differs: {text}"));
@@ -108,7 +125,19 @@ fn check_case(
     // Multimodal fixtures also record each modality's URLs in the order the processor gets them.
     let messages = &request["messages"];
     for (key, urls) in [
-        ("image_data", extract_images(messages)),
+        (
+            "image_data",
+            images.map_or_else(
+                || extract_images(messages),
+                |media| {
+                    Ok(media
+                        .iter()
+                        .filter(|item| item.kind == sglang_processor::MediaKind::Image)
+                        .map(|item| item.source.clone())
+                        .collect())
+                },
+            ),
+        ),
         ("video_data", extract_videos(messages)),
     ] {
         if let Some(expected) = case.get(key)
@@ -133,6 +162,18 @@ fn check_case(
         || format!("{:x}", digest.finalize()) != case["token_sha256"]
     {
         return Err(format!("token ids differ ({} tokens)", ids.len()));
+    }
+    if let Some(fast_encoder) = fast_encoder {
+        let fast_ids = fast_encoder
+            .encode_request(request.clone(), &defaults)
+            .ok_or("fastokens did not provide a DeepSeek encoder")?
+            .map_err(|error| error.to_string())?;
+        if fast_ids != ids {
+            return Err(format!(
+                "fastokens token ids differ ({} tokens)",
+                fast_ids.len()
+            ));
+        }
     }
     Ok(())
 }

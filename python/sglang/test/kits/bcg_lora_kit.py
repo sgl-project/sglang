@@ -86,7 +86,7 @@ class BCGLoRAServerMixin:
             "--enable-lora",
             "--lora-paths",
             f"{LORA_NAME}={LORA_ADAPTER}",
-            "--max-loras-per-batch",
+            "--max-device-loras",
             "2",
             "--lora-backend",
             cls.lora_backend,

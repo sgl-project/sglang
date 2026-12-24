@@ -1,5 +1,4 @@
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 from sglang.srt.layers.cp.utils import is_cp_active
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -96,7 +95,7 @@ def _get_sum_extend_prefix_lens(forward_batch):
     )
 
 
-def _support_mha_one_shot(attn, forward_batch, backend_name):
+def _support_mha_one_shot(forward_batch, backend_name):
     attn_supported = backend_name in MHA_ONE_SHOT_SUPPORTED_BACKENDS
     sum_seq_lens = (
         sum(forward_batch.seq_lens_cpu) if forward_batch.seq_lens_cpu is not None else 0
@@ -132,7 +131,7 @@ def _handle_attention_backend(attn, forward_batch, backend_name):
             or sum_extend_prefix_lens == 0
         )
     ):
-        if _support_mha_one_shot(attn, forward_batch, backend_name):
+        if _support_mha_one_shot(forward_batch, backend_name):
             return AttnForwardMethod.MHA_ONE_SHOT
         return AttnForwardMethod.MHA_CHUNKED_KV
     else:
@@ -187,7 +186,7 @@ def handle_attention_aiter(attn, forward_batch):
     if is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph():
         return AttnForwardMethod.MHA
     if forward_batch.forward_mode.is_extend_without_speculative():
-        if not _support_mha_one_shot(attn, forward_batch, "aiter"):
+        if not _support_mha_one_shot(forward_batch, "aiter"):
             return AttnForwardMethod.MHA_CHUNKED_KV
         if get_parallel().dcp_enabled:
             return AttnForwardMethod.MHA_ONE_SHOT
@@ -202,9 +201,7 @@ def handle_attention_dsa(attn, forward_batch):
     in init_forward_metadata. Read the decision from backend.use_mha.
     """
 
-    backend = get_attn_backend()
-    if isinstance(backend, TboAttnBackend):  # if enable tbo, get primary backend
-        backend = backend.primary
+    backend = get_attn_backend().resolve(forward_batch.forward_mode)
     if hasattr(backend, "use_mha") and backend.use_mha:
         return AttnForwardMethod.MHA_ONE_SHOT
     return AttnForwardMethod.MLA
@@ -224,6 +221,7 @@ def _can_use_triton_dense_fp8_prefill(attn, forward_batch) -> bool:
         and attn.kv_lora_rank == 512
         and not get_parallel().dcp_enabled
         and forward_batch.forward_mode.is_extend_without_speculative()
+        and forward_batch.bidir_blocks is None
         and prefix_lens is not None
         and any(prefix_lens)
     )
@@ -263,6 +261,10 @@ def _get_mlu_chunked_prefix_cache_threshold(attn):
 
 
 def handle_attention_mlu(attn, forward_batch):
+    # BCG must capture one projection path regardless of the runtime prefix.
+    if is_in_breakable_cuda_graph():
+        return AttnForwardMethod.MLA
+
     if forward_batch.forward_mode != ForwardMode.EXTEND:
         return AttnForwardMethod.MLA
 

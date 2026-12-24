@@ -17,6 +17,7 @@ from sglang.srt.entrypoints.openai.chat_encoding_adapters import (
     token_output_sse_chunks,
 )
 from sglang.srt.entrypoints.openai.protocol import (
+    JSON_RESPONSE_FORMATS,
     Function,
     FunctionResponse,
     Tool,
@@ -51,7 +52,6 @@ DEFAULT_EFFORT_ENVS = {
     "dsv4": envs.SGLANG_DSV4_REASONING_EFFORT,
     "dsv41": envs.SGLANG_DSV41_REASONING_EFFORT,
 }
-JSON_RESPONSE_FORMATS = ("json_object", "json_schema")
 # V4 renders deferred tools up front and never loads one mid-conversation.
 NATIVE_TOOL_LOADING_SPEC = "dsv41"
 NATIVE_EFFORT_FIELDS: dict[str, str] = {
@@ -184,16 +184,27 @@ class DeepSeekRecipeChatEncodingAdapter:
         thinking: bool,
         effort: Union[str, int, float, None],
         response_schema: Optional[dict[str, Any]],
+        resolved_input_prefix: int = 0,
     ) -> NativePrompt:
         tier, budget = self._effort(effort)
+        if protocol == "messages":
+            body = {
+                **body,
+                "thinking": {"type": "enabled" if thinking else "disabled"},
+            }
         # recipe reads an effort as a request to think.
         if thinking and tier is not None:
-            body = {**body, NATIVE_EFFORT_FIELDS[protocol]: {"effort": tier}}
-        conversation, namespace_names = self.deepseek_recipe.convert_native(
-            protocol, body, thinking=thinking, response_schema=response_schema
+            field = NATIVE_EFFORT_FIELDS[protocol]
+            body = {**body, field: {**body.get(field, {}), "effort": tier}}
+        conversation, namespace_names, resolved_search_results = (
+            self.deepseek_recipe.convert_native(
+                protocol,
+                body,
+                thinking=thinking,
+                response_schema=response_schema,
+                resolved_input_prefix=resolved_input_prefix,
+            )
         )
-        # recipe's Messages conversion drops `strict`, which SGLang's grammar enforces.
-        strict = {tool.get("name") for tool in body["tools"] if tool.get("strict")}
         tools = [
             Tool(
                 type="function",
@@ -201,7 +212,7 @@ class DeepSeekRecipeChatEncodingAdapter:
                     name=tool.name,
                     description=tool.description,
                     parameters=tool.parameters,
-                    strict=True if tool.name in strict else tool.strict,
+                    strict=tool.strict,
                 ),
             )
             for tool in loaded_tools(conversation)
@@ -216,6 +227,7 @@ class DeepSeekRecipeChatEncodingAdapter:
                 for url in self.deepseek_recipe.image_urls(conversation)
             ],
             namespace_names=namespace_names,
+            resolved_search_results=resolved_search_results,
         )
 
     def _encode(

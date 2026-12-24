@@ -101,6 +101,7 @@ struct Params {
   void* out;
   void* window;
   int64_t swb, swt, sww;
+  int32_t const* window_rows;  // optional window row per sequence
   int d, head_dim;
   float scale;
   bool packed_weight;  // static [D, W] weights, row-major and 16-byte aligned
@@ -250,7 +251,8 @@ __global__ void __launch_bounds__(kThreads) sconv_kernel(Params p) {
         } else {
           raw.set(value);
         }
-        raw.store(static_cast<TC*>(p.window) + seq * p.swb + (row - bos) * p.swt + (W - 2 - lag) * p.sww + col);
+        int64_t const window_row = p.window_rows != nullptr ? p.window_rows[seq] : seq;
+        raw.store(static_cast<TC*>(p.window) + window_row * p.swb + (row - bos) * p.swt + (W - 2 - lag) * p.sww + col);
       }
     }
     float const* wt = weight[DYNAMIC ? lag : tap];
@@ -344,6 +346,7 @@ void run(
     int64_t swb,
     int64_t swt,
     int64_t sww,
+    int64_t window_rows,
     int64_t d,
     int64_t head_dim,
     double scale) {
@@ -374,6 +377,7 @@ void run(
       swb,
       swt,
       sww,
+      reinterpret_cast<int32_t const*>(window_rows),
       int(d),
       int(head_dim),
       float(scale),

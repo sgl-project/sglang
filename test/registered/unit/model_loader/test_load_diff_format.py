@@ -1,5 +1,4 @@
-"""load_diff_format: the load-diff format: where the walk looks, storages and views, values
-as data, and the checks a reader runs before it maps anything."""
+"""Test the model walk, storage views, value encoding and preflight checks."""
 
 import collections
 import enum
@@ -13,8 +12,9 @@ import numpy as np
 import torch
 from torch import nn
 
-from sglang.srt.weight_cache import load_diff_format as load_diff
-from sglang.srt.weight_cache.load_diff_format import (
+from sglang.srt.weight_cache.load_diff.format import (
+    FORMAT_VERSION,
+    MAX_DEPTH,
     DecodeContext,
     EncodeContext,
     ModuleLevel,
@@ -308,7 +308,7 @@ class TestValues(CustomTestCase):
 
 def manifest(**overrides):
     m = {
-        "version": load_diff.FORMAT_VERSION,
+        "version": FORMAT_VERSION,
         "structure": [bytes(32), 3, 4],
         "storages": [[48, "model", bytes(32)]],
         "tensors": [
@@ -343,7 +343,7 @@ class TestValidateManifest(CustomTestCase):
     def test_refuses_bad_ones(self):
         home = ["a", [["p", "weight"]]]
         deep_key = functools.reduce(
-            lambda acc, _: ["tuple", [acc]], range(load_diff.MAX_DEPTH + 2), 0
+            lambda acc, _: ["tuple", [acc]], range(MAX_DEPTH + 2), 0
         )
         bad = {
             "version": manifest(version=99),
@@ -393,7 +393,7 @@ class TestValidateManifest(CustomTestCase):
             "missing field": {k: v for k, v in manifest().items() if k != "ops"},
             "too deep": manifest(
                 ops=[["set", ["a", [["a", "x"]]], functools.reduce(
-                    lambda acc, _: ["list", [acc]], range(load_diff.MAX_DEPTH + 2), 0)]]
+                    lambda acc, _: ["list", [acc]], range(MAX_DEPTH + 2), 0)]]
             ),
         }  # fmt: skip
         for why, m in bad.items():

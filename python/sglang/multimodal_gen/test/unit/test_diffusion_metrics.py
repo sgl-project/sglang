@@ -24,10 +24,10 @@ from sglang.multimodal_gen.runtime.managers.scheduler import (
     _SequentiallyReturnedOutputs,
 )
 from sglang.multimodal_gen.runtime.observability import metrics as metrics_module
+from sglang.multimodal_gen.runtime.observability import perf_logger
 from sglang.multimodal_gen.runtime.observability.metrics import DiffusionMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils import perf_logger
 
 
 @pytest.fixture

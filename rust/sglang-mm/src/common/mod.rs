@@ -162,7 +162,7 @@ mod python {
             .detach(move || {
                 super::fetch::fetch_with_policy(
                     &source,
-                    &super::fetch::ByteBudget::new(crate::driver::MAX_REQUEST_BYTES),
+                    &super::fetch::ByteBudget::new(crate::driver::DEFAULT_MAX_REQUEST_BYTES),
                     &policy,
                 )
             })

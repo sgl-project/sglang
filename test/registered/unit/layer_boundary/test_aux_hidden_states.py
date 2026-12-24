@@ -14,7 +14,7 @@ from sglang.test.boundary_fixtures import prepare_attention, stub_plan, stub_sta
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestAuxStorage(CustomTestCase):
@@ -79,6 +79,22 @@ class TestAuxStorage(CustomTestCase):
         buffer.zero_()
         torch.testing.assert_close(outputs[0], torch.full((2, 3), 2.0))
         torch.testing.assert_close(outputs[1], torch.full((2, 3), 5.0))
+
+    def test_packer_slot_of_takes_the_capture_shape_and_dtype_from_the_caller(self):
+        """A producer whose capture is a cast of another dtype (FP32 stream -> BF16) writes the slot in place."""
+        streams = [torch.randn(3, 4) for _ in range(2)]
+        outputs = AuxHiddenStatePacker(2, out=torch.empty(3, 8, dtype=torch.bfloat16))
+        for stream in streams:
+            outputs.slot_of(stream.shape, torch.bfloat16).copy_(stream)
+        self.assertTrue(
+            torch.equal(
+                outputs.finalize(),
+                torch.cat([s.to(torch.bfloat16) for s in streams], dim=1),
+            )
+        )
+        mismatched = AuxHiddenStatePacker(2, out=torch.empty(3, 8))
+        with self.assertRaises(ValueError):
+            mismatched.slot_of((3, 4), torch.bfloat16)
 
     def boundary(self, stream, *, move=None):
         boundary = stub_plan()

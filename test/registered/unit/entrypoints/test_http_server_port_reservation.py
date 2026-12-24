@@ -21,7 +21,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import get_free_port
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 HOST = "127.0.0.1"
 
@@ -59,7 +59,14 @@ def _launch(monkeypatch, server_args, during_load, http_server_func):
     # The real launch_server, with the model load and the serving replaced.
     def launch_subprocesses(**kwargs):
         during_load()
-        return (None, None, None, SimpleNamespace(scheduler_infos=[]), None, [])
+        return (
+            None,
+            None,
+            None,
+            SimpleNamespace(scheduler_infos=[], reserved_metrics_socket=None),
+            None,
+            [],
+        )
 
     monkeypatch.setattr(http_server.Engine, "_launch_subprocesses", launch_subprocesses)
     monkeypatch.setattr(

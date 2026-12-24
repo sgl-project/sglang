@@ -35,7 +35,7 @@ class DeepseekVL2MlpProjector(nn.Module):
         self.config = config
 
         if config.projector_type == "identity":
-            modules = nn.Identity()
+            self.layers = nn.ModuleList([nn.Identity()])
 
         elif config.projector_type == "linear":
             self.layers = nn.ModuleList(

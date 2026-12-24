@@ -7,11 +7,10 @@ from transformers import Qwen2_5_VLConfig, Qwen3VLConfig
 
 from sglang.multimodal_gen.runtime.models.encoders.qwen2_5vl import Qwen2_5_VLModel
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import Qwen3VLModel
-from sglang.srt.runtime_context import get_parallel
 
 
 @pytest.fixture(params=[Qwen2_5_VLConfig, Qwen3VLConfig])
-def model(request):
+def model(request, srt_runtime):
     config = request.param(
         image_token_id=2,
         video_token_id=3,
@@ -19,7 +18,8 @@ def model(request):
             vocab_size=32,
             hidden_size=16,
             intermediate_size=24,
-            num_hidden_layers=0,
+            # srt's Qwen3-VL language model needs a layer
+            num_hidden_layers=1,
             num_attention_heads=2,
             num_key_value_heads=2,
             pad_token_id=0,
@@ -39,12 +39,19 @@ def model(request):
             deepstack_visual_indexes=[],
         ),
     )
-    with get_parallel().override(tp_size=1, tp_rank=0, tp_group=None):
-        yield (
-            Qwen2_5_VLModel(config, enable_image_understanding=True)
-            if isinstance(config, Qwen2_5_VLConfig)
-            else Qwen3VLModel(config)
-        )
+    if request.param is Qwen3VLConfig:
+        # Use the three-axis rotary layout from the Qwen3-VL checkpoint.
+        config.text_config.rope_parameters = {
+            "rope_type": "default",
+            "rope_theta": 5_000_000.0,
+            "mrope_section": [24, 20, 20],
+            "mrope_interleaved": True,
+        }
+    yield (
+        Qwen2_5_VLModel(config, enable_image_understanding=True)
+        if isinstance(config, Qwen2_5_VLConfig)
+        else Qwen3VLModel(config)
+    )
 
 
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
@@ -107,19 +114,24 @@ def test_qwen3vl_precomputed_image_features_match_pixel_inputs(model):
     generator = torch.Generator().manual_seed(42)
     for parameter in model.parameters():
         parameter.normal_(std=0.1, generator=generator)
+    # SRT selects its rotary kernel for the platform at initialization.
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model.to(device)
     # Two distinct references, each merged into one language-model token.
-    grid = torch.tensor([[1, 2, 2], [1, 2, 2]])
-    pixels = torch.arange(8 * 12, dtype=torch.float32).reshape(8, 12) / 96
+    grid = torch.tensor([[1, 2, 2], [1, 2, 2]], device=device)
+    pixels = (
+        torch.arange(8 * 12, dtype=torch.float32, device=device).reshape(8, 12) / 96
+    )
     features = model._get_flat_visual_features(pixels, grid)
     assert not torch.equal(features[0][0], features[0][1])
     for last_token in (4, 5):
-        ids = torch.tensor([[1, 2, 6, 2, last_token]])
+        ids = torch.tensor([[1, 2, 6, 2, last_token]], device=device)
         kwargs = dict(
             input_ids=ids,
             image_grid_thw=grid,
             use_cache=False,
             return_dict=True,
-            position_ids=torch.arange(ids.shape[1]).expand(3, 1, -1),
+            position_ids=torch.arange(ids.shape[1], device=device).expand(3, 1, -1),
         )
         expected = model(pixel_values=pixels, **kwargs).last_hidden_state
         actual = model(image_features=features, **kwargs).last_hidden_state

@@ -22,6 +22,7 @@ from sglang.srt.distributed import (
     tensor_model_parallel_quant_all_reduce,
 )
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
+    SymmetricMemoryContext,
     use_symmetric_memory,
 )
 from sglang.srt.distributed.utils import get_group_rank_size
@@ -41,7 +42,7 @@ from sglang.srt.layers.parameter import (
     _ColumnvLLMParameter,
 )
 from sglang.srt.layers.utils import pad_or_narrow_weight
-from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.layers.utils.common import add_prefix, set_weight_attrs
 from sglang.srt.runtime_context import get_exec, get_forward, get_parallel
 from sglang.srt.utils import is_cpu, is_hip, is_npu
 
@@ -145,6 +146,7 @@ WEIGHT_LOADER_V2_SUPPORTED = [
     "GPTQLinearMethod",
     "ModelOptFp8LinearMethod",
     "ModelOptFp4LinearMethod",
+    "ModelOptNvFp4A16LinearMethod",
     "PetitNvFp4LinearMethod",
     "HummingLinearMethod",
     "QuarkLinearMethod",
@@ -234,6 +236,8 @@ class LinearBase(torch.nn.Module):
     # Module value under self._modules, which this default then shadows on read.
     # VocabParallelEmbedding and FusedMoE carry the same default.
     scheme = None
+    # Per-layer opt-out of AITER GEMM dispatch (e.g. for vision towers with dynamic shapes).
+    skip_aiter_gemm: bool = False
     # Set on a layer whose input producer hands it an already-quantized NVFP4
     # (fp4, swizzled block scale) tuple instead of an activation; the quant
     # method then skips its own input quantization. An explicit opt-in, so a
@@ -279,6 +283,13 @@ class LinearBase(torch.nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         raise NotImplementedError
+
+    def _scale_block_size(self) -> list[int]:
+        # A mixed-precision compressed-tensors config publishes no config-wide
+        # block size; its block-FP8 scheme records this layer's own.
+        return (
+            self.quant_method.quant_config.weight_block_size or self.weight_block_size
+        )
 
 
 class ReplicatedLinear(LinearBase):
@@ -947,7 +958,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         Handle block-wise scale loading for MergedColumnParallelLinear.
         Similar to QKVParallelLinear._load_qkv_block_scale, but for merged column layers.
         """
-        weight_block_size = self.quant_method.quant_config.weight_block_size
+        weight_block_size = self._scale_block_size()
         block_n, _ = weight_block_size[0], weight_block_size[1]
         block_n = 1 if getattr(param, "format_ue8m0", False) else block_n
 
@@ -1048,7 +1059,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
         assert loaded_shard_id < len(self.output_sizes)
 
         if isinstance(param, BlockQuantScaleParameter):
-            weight_block_size = self.quant_method.quant_config.weight_block_size
+            weight_block_size = self._scale_block_size()
             raw_block_n, _ = weight_block_size[0], weight_block_size[1]
             block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
             shard_offset = (
@@ -1241,7 +1252,7 @@ class QKVParallelLinear(ColumnParallelLinear):
     def _load_qkv_block_scale(
         self, param: BasevLLMParameter, loaded_weight: torch.Tensor
     ):
-        block_n, _ = self.quant_method.quant_config.weight_block_size
+        block_n, _ = self._scale_block_size()
         q_size = self.total_num_heads * self.head_size // block_n
         k_size = self.total_num_kv_heads * self.head_size // block_n
         v_size = self.total_num_kv_heads * self.v_head_size // block_n
@@ -1307,7 +1318,7 @@ class QKVParallelLinear(ColumnParallelLinear):
         shard_size = self._get_shard_size_mapping(loaded_shard_id)
 
         if isinstance(param, BlockQuantScaleParameter):
-            weight_block_size = self.quant_method.quant_config.weight_block_size
+            weight_block_size = self._scale_block_size()
             raw_block_n, _ = weight_block_size[0], weight_block_size[1]
             block_n = 1 if getattr(param, "format_ue8m0", False) else raw_block_n
             shard_offset = (shard_offset + block_n - 1) // block_n
@@ -1777,10 +1788,15 @@ class RowParallelLinear(LinearBase):
                 # local outputs; they do not need a collective memory window.
                 disabled=self.tp_group is None or not is_allocation_symmetric(),
             )
+        # Keep the GEMM identical on every rank inside the symmetric pool, so
+        # that pool growth and segment registration stay collective. The
+        # rank-0-only bias is added after the context.
+        defer_bias = bias_ is not None and isinstance(symm_ctx, SymmetricMemoryContext)
+        gemm_bias = None if defer_bias else bias_
         with symm_ctx:
             if output_tensor is None:
                 output_parallel = self.quant_method.apply(
-                    self, input_parallel, bias=bias_
+                    self, input_parallel, bias=gemm_bias
                 )
             else:
                 apply_into = getattr(self.quant_method, "apply_into", None)
@@ -1790,8 +1806,10 @@ class RowParallelLinear(LinearBase):
                         "caller-owned linear output"
                     )
                 output_parallel = apply_into(
-                    self, input_parallel, output_tensor, bias=bias_
+                    self, input_parallel, output_tensor, bias=gemm_bias
                 )
+        if defer_bias:
+            output_parallel.add_(bias_)
 
         # skip_all_reduce: explicit call-site override. Also honor the
         # mlp_reduce_scatter ForwardFlag published by the decoder — callers
@@ -1833,6 +1851,30 @@ class RowParallelLinear(LinearBase):
         s += f", tp_size={tp_size}"
         s += f", reduce_results={self.reduce_results}"
         return s
+
+
+def init_gated_mlp_projections(
+    layer: nn.Module,
+    hidden_size: int,
+    intermediate_size: int,
+    quant_config: Optional[QuantizationConfig],
+    prefix: str,
+) -> None:
+    """Register the bias-free gate/up and down projections on a gated MLP."""
+    layer.gate_up_proj = MergedColumnParallelLinear(
+        hidden_size,
+        [intermediate_size] * 2,
+        bias=False,
+        quant_config=quant_config,
+        prefix=add_prefix("gate_up_proj", prefix),
+    )
+    layer.down_proj = RowParallelLinear(
+        intermediate_size,
+        hidden_size,
+        bias=False,
+        quant_config=quant_config,
+        prefix=add_prefix("down_proj", prefix),
+    )
 
 
 class MergedColumnParallelRepeatedLinear(LinearBase):

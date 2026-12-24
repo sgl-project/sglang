@@ -245,11 +245,12 @@ def _load_mobius_weights_strict(
     for source_name, loaded_weight in weights:
         if _is_intentional_mobius_skip(source_name, config.tie_word_embeddings):
             continue
+        name = _normalize_mobius_weight_name(source_name)
+        if owner.visual is None and name.startswith(owner.vision_weight_prefixes):
+            continue
         if source_name in loaded_sources:
             raise ValueError(f"Mobius checkpoint key is duplicated: {source_name}")
         loaded_sources.add(source_name)
-
-        name = _normalize_mobius_weight_name(source_name)
         if ".meta_mlp." in name and name.endswith(
             (
                 "experts.gate_up_proj",

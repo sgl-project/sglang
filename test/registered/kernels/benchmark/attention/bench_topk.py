@@ -7,7 +7,6 @@ from sglang.kernels.jit.benchmark.utils import create_random
 from sglang.kernels.ops.attention.dsv4.topk import (
     plan_topk_v2,
     topk_transform_packed_v2,
-    topk_transform_paged,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
 )
@@ -48,10 +47,7 @@ def _build_paged_fn(
     N = page_size
 
     def fn(scores, seq_lens, page_table):
-        if provider == "jit_v1":
-            topk_transform_paged(scores, seq_lens, page_table, out, N)
-            return out
-        elif provider == "jit_v2":
+        if provider == "jit_v2":
             topk_transform_paged_v2(scores, seq_lens, page_table, out, N, metadata)
             return out
         elif provider == "flashinfer":
@@ -84,11 +80,7 @@ def _build_ragged_fn(provider: str, batch_size: int, seq_len: int, k: int):
     offsets = torch.arange(batch_size, dtype=torch.int32, device="cuda") * seq_len
 
     def fn(scores, seq_lens, offsets):
-        if provider == "jit_v1":
-            from sgl_kernel import fast_topk_transform_ragged_fused
-
-            return fast_topk_transform_ragged_fused(scores, seq_lens, offsets, k)
-        elif provider == "jit_v2":
+        if provider == "jit_v2":
             topk_transform_ragged_v2(
                 scores, seq_lens, out_offsets=offsets, out_indices=out
             )
@@ -106,16 +98,16 @@ def _build_ragged_fn(provider: str, batch_size: int, seq_len: int, k: int):
     return fn, (scores, seq_lens, offsets)
 
 
-PRROVIDERS = ["jit_v1", "jit_v2", "flashinfer"]
+PROVIDERS = ["jit_v2", "flashinfer"]
 if not DISABLE_TORCH:
-    PRROVIDERS.append("torch")
+    PROVIDERS.append("torch")
 
 
 @marker.parametrize("page_size", [1, 64], [1, 64])
 @marker.parametrize("k", [512, 1024, 2048], [512])
 @marker.parametrize("seq_len", [2**x for x in range(10, 19)], [4096, 65536])
 @marker.parametrize("batch_size", [2**x for x in range(13)], [1, 128, 1024])
-@marker.benchmark("provider", PRROVIDERS, gate=["jit_v1", "jit_v2"])
+@marker.benchmark("provider", PROVIDERS, gate=["jit_v2"])
 def benchmark_paged(
     seq_len: int, batch_size: int, k: int, page_size: int, provider: str
 ):
@@ -123,9 +115,6 @@ def benchmark_paged(
     torch.random.manual_seed(seed)
     if k > seq_len:
         marker.skip("k cannot be larger than seq_len")
-    if k == 2048 and provider == "jit_v1":
-        marker.skip("jit_v1 does not support k=2048")
-
     fn, input_args = _build_paged_fn(provider, batch_size, seq_len, k, page_size)
     return marker.do_bench(fn, input_args=input_args, memory_args=input_args[:2])
 
@@ -134,22 +123,19 @@ def benchmark_paged(
 @marker.parametrize("seq_len", [2**x for x in range(10, 19)], [4096, 65536])
 # NOTE: prefill workload should be heavier than decode; not common for short extend
 @marker.parametrize("batch_size", [2**x for x in range(7, 14)], [128, 1024])
-@marker.benchmark("provider", PRROVIDERS, gate=["jit_v1", "jit_v2"])
+@marker.benchmark("provider", PROVIDERS, gate=["jit_v2"])
 def benchmark_ragged(seq_len: int, batch_size: int, k: int, provider: str):
     seed = seq_len ^ (batch_size << 16) ^ (k << 32)
     torch.random.manual_seed(seed)
     if k > seq_len:
         marker.skip("k cannot be larger than seq_len")
-    if k != 2048 and provider == "jit_v1":
-        marker.skip("jit_v1 (here, sgl-AOT) only support k=2048")
-
     fn, input_args = _build_ragged_fn(provider, batch_size, seq_len, k)
     return marker.do_bench(fn, input_args=input_args, memory_args=input_args[:2])
 
 
 # Packed PAGED extend top-k, the DSA prefill layout on a paged-KV prefill backend.
 # A chunk's requests share one key axis; each new token is a row ending at its position.
-PACKED_PROVIDERS = ["sgl_kernel", "jit_v2"]  # sgl_kernel is the legacy kernel
+PACKED_PROVIDERS = ["jit_v2"]
 PACKED_TOPK = 2048
 
 
@@ -173,9 +159,8 @@ def _make_packed_inputs(num_rows: int, mean_window: int, shape: str):
     i32 = dict(dtype=torch.int32, device="cuda")
     rows = [(q, b, k - n + 1 + t) for q, (b, k, n) in enumerate(reqs) for t in range(n)]
     row_to_req, row_starts, lengths = torch.tensor(rows, **i32).T.contiguous()
-    cu_q = torch.tensor([0, *itertools.accumulate(n for _, _, n in reqs)], **i32)
     # Requests own distinct pages of a permuted pool (the indexer's real_page_table);
-    # page_table_1 is the page-size-1 table the legacy kernel reads.
+    # the check maps output slots back to key columns through page_table_1.
     num_pages = [-(-k // PAGE_SIZE) for _, k, _ in reqs]
     pool = torch.randperm(sum(num_pages), **i32)
     page_table = torch.full((len(reqs), max(num_pages)), -1, **i32)
@@ -203,15 +188,7 @@ def _make_packed_inputs(num_rows: int, mean_window: int, shape: str):
             ref = ref.topk(PACKED_TOPK).values.sort(dim=1).values
             assert torch.equal(got[r : r + 512].sort(dim=1).values, ref), "top-k"
 
-    input_args = (
-        scores,
-        lengths,
-        row_starts,
-        row_to_req,
-        cu_q,
-        page_table,
-        page_table_1,
-    )
+    input_args = (scores, lengths, row_starts, row_to_req, page_table)
     return num_cols, input_args, check
 
 
@@ -220,26 +197,15 @@ def _make_packed_inputs(num_rows: int, mean_window: int, shape: str):
 @marker.parametrize("shape", ["mix3", "single"], ["mix3"])
 @marker.benchmark("provider", PACKED_PROVIDERS, gate=["jit_v2"])
 def benchmark_packed(num_rows: int, mean_window: int, shape: str, provider: str):
-    import sgl_kernel  # noqa: F401  registers torch.ops.sgl_kernel
-
     torch.random.manual_seed(num_rows ^ (mean_window << 16) ^ (shape == "mix3"))
     num_cols, input_args, check = _make_packed_inputs(
         num_rows=num_rows, mean_window=mean_window, shape=shape
     )
     out = torch.empty(num_rows, PACKED_TOPK, dtype=torch.int32, device="cuda")
 
-    def fn(scores, lengths, row_starts, row_to_req, cu_q, page_table, page_table_1):
+    def fn(scores, lengths, row_starts, row_to_req, page_table):
         scores = scores[:, :num_cols]  # a view of the padded buffer, as in the indexer
-        if provider == "sgl_kernel":
-            torch.ops.sgl_kernel.fast_topk_transform_fused(
-                score=scores,
-                lengths=lengths,
-                dst_page_table=out,
-                src_page_table=page_table_1,
-                cu_seqlens_q=cu_q,
-                row_starts=row_starts,
-            )
-        elif provider == "jit_v2":
+        if provider == "jit_v2":
             topk_transform_packed_v2(
                 scores=scores,
                 seq_lens=lengths,
@@ -253,7 +219,7 @@ def benchmark_packed(num_rows: int, mean_window: int, shape: str, provider: str)
             raise ValueError(f"unknown provider {provider}")
         return out
 
-    out.fill_(-7)  # poison, so a slot either provider leaves unwritten fails the check
+    out.fill_(-7)  # poison, so a slot the kernel leaves unwritten fails the check
     check(fn(*input_args))
     # Rows read only their windows, so input bytes over time would overstate bandwidth.
     # do_bench flushes L2, so reads are colder than the indexer's fresh logits.

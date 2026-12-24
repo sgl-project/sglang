@@ -10,7 +10,7 @@ from typing import List, Union
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
-from sglang.multimodal_gen.runtime.utils.perf_logger import get_git_commit_hash
+from sglang.multimodal_gen.runtime.observability.perf_logger import get_git_commit_hash
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)

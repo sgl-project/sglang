@@ -47,6 +47,15 @@ class TestKimiK31PrefillCP(CustomTestCase):
         for name in (
             "attention_sinks",
             "attention_sinks_prefill",
+            "attention_update",
+            "flash_attention_qlens",
+            "fused_infer_attention_score",
+            "fused_infer_attention_score_get_max_workspace",
+            "fused_infer_attention_score_out",
+            "fused_infer_attention_score_v2",
+            "kv_quant_sparse_flash_attention_torch_npu",
+            "paged_attention",
+            "paged_attention_mla",
             "sparse_flash_attention",
         ):
             setattr(
@@ -248,8 +257,8 @@ class TestKimiK31PrefillCP(CustomTestCase):
             stack.enter_context(
                 patch.object(
                     dsa_npu_indexer,
-                    "torch_npu",
-                    SimpleNamespace(npu_lightning_indexer=score),
+                    "lightning_indexer",
+                    score,
                     create=True,
                 )
             )

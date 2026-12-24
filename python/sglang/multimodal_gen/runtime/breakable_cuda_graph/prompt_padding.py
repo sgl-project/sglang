@@ -204,6 +204,13 @@ def bucket_text_seq_lens(obj: Any, *, target: int) -> Any:
     return obj
 
 
+def keep_prompt_shape(
+    call_kwargs: dict, _current_model: Any, _buckets: tuple[int, ...]
+) -> dict:
+    """Use the exact graph signature even when a prompt mask is present."""
+    return call_kwargs
+
+
 def pad_masked_prompt_kwargs(call_kwargs: dict, buckets: tuple[int, ...]) -> dict:
     """Generic, model-agnostic prompt padding for models that pass a prompt
     attention mask alongside their text embeddings."""
@@ -260,27 +267,42 @@ def transformer_class_name_matches(current_model: Any, needle: str) -> bool:
 
 
 # --- Model-specific prompt-padder registry ------------------------------- #
-# Each model that needs custom prompt padding registers a (predicate, padder)
-# pair from its own module in ``breakable_cuda_graph.model_padders`` so the base
-# denoising stage stays model-agnostic.
-# ``padder(call_kwargs, current_model, buckets)`` returns the padded kwargs.
+# Each model registers a predicate and prompt padder; it may also provide
+# additional warmup kwargs. This keeps the base denoising stage model-agnostic.
 PromptPadder = Callable[[dict, Any, tuple], dict]
-_PROMPT_PADDERS: list[tuple[Callable[[Any, dict], bool], PromptPadder]] = []
+WarmupKwargsProvider = Callable[[dict, Any], dict | None]
+_PROMPT_PADDERS: list[
+    tuple[Callable[[Any, dict], bool], PromptPadder, WarmupKwargsProvider | None]
+] = []
 
 
 def register_prompt_padder(
-    predicate: Callable[[Any, dict], bool], padder: PromptPadder
+    predicate: Callable[[Any, dict], bool],
+    padder: PromptPadder,
+    *,
+    warmup_kwargs_provider: WarmupKwargsProvider | None = None,
 ) -> None:
-    _PROMPT_PADDERS.append((predicate, padder))
+    _PROMPT_PADDERS.append((predicate, padder, warmup_kwargs_provider))
 
 
 def select_prompt_padder(current_model: Any, call_kwargs: dict) -> PromptPadder | None:
     """Return the registered model-specific padder for ``current_model``, or
     ``None`` to fall back to :func:`pad_masked_prompt_kwargs`."""
     _ensure_model_padders_registered()
-    for predicate, padder in _PROMPT_PADDERS:
+    for predicate, padder, _ in _PROMPT_PADDERS:
         if predicate(current_model, call_kwargs):
             return padder
+    return None
+
+
+def select_warmup_kwargs_provider(
+    current_model: Any, call_kwargs: dict
+) -> WarmupKwargsProvider | None:
+    """Return an optional model-specific additional warmup signature hook."""
+    _ensure_model_padders_registered()
+    for predicate, _, provider in _PROMPT_PADDERS:
+        if provider is not None and predicate(current_model, call_kwargs):
+            return provider
     return None
 
 
@@ -294,12 +316,12 @@ def _ensure_model_padders_registered() -> None:
         return
     _model_padders_registered = True
     from sglang.multimodal_gen.runtime.breakable_cuda_graph.model_padders import (  # noqa: F401
+        exact_shape,
         ideogram,
-        longcat_image,
-        ming_image,
         minimax_h3,
         qwen_image,
         qwen_image21,
         sana_video,
+        wan,
         zimage,
     )

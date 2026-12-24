@@ -25,6 +25,10 @@ from sglang.srt.layers.moe.paged_experts.store import HostExpertStore
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.utils.device import (
+    is_device_stream_capturing,
+    is_pin_memory_available,
+)
 
 
 class EagerExecutor:
@@ -47,17 +51,24 @@ class EagerExecutor:
         self.routed_scaling_factor = routed_scaling_factor
         # Shared with a DeviceExecutor, whose steps (and graph replays) move it on the GPU.
         self.device_residency = device_residency
+        # Fused host copy: the MoE kernel reads the device residency's count.
+        self.fused_host_copy = False
 
     def run(self, layer, dispatch_output):
         r = self.device_residency
         if r is not None:
             join(r)  # a pre-copy into this layer finishes before it reads the residency
             maybe_log()  # pre-copy counters, also from breakable-graph breaks (prefill)
-        if r is not None and torch.cuda.is_current_stream_capturing():
+        if r is not None and is_device_stream_capturing(
+            dispatch_output.topk_output.topk_ids.device
+        ):
             raise RuntimeError(
                 "Paged experts: a captured decode batch routes more entries than the K "
                 "resident slots; capture batch sizes must stay at or below K // top_k"
             )
+        if self.fused_host_copy:
+            # This step pages before its GEMMs: the MoE kernel has nothing to read from the host.
+            r.count.zero_()
         out = self._run(layer, dispatch_output)
         if r is not None:
             r.store_from(self.policy)
@@ -70,8 +81,10 @@ class EagerExecutor:
         topk_ids = topk_output.topk_ids
         # Routed entries per expert (padding at index E), read with the device residency
         # state in one sync.
+        topk_ids = topk_ids.masked_fill(
+            (topk_ids < 0) | (topk_ids >= self.num_experts), self.num_experts
+        )
         ids = topk_ids.flatten().long()
-        ids = ids.masked_fill(ids < 0, self.num_experts)
         counts = torch.zeros(self.num_experts + 1, dtype=torch.int32, device=ids.device)
         counts.scatter_add_(0, ids, torch.ones_like(ids, dtype=torch.int32))
         r = self.device_residency
@@ -96,12 +109,12 @@ class EagerExecutor:
         """The step's merged entries, or for a runner that combines, its output: one wave's
         as the runner returns it, several waves' added in FP32."""
         merged = None
-        # Every wave's slot map in one upload that does not wait for the GPU. Index E (and -1,
-        # which wraps to it) stays -1: padded routing entries are masked.
+        # Every wave's slot map in one upload that does not wait for the GPU. Index E stays
+        # -1 for all padding entries.
         to_slot = torch.full((len(waves), self.num_experts + 1), -1, dtype=torch.int32)
         for w, wave in enumerate(waves):
             to_slot[w, wave.experts] = torch.tensor(wave.slots, dtype=torch.int32)
-        if topk_ids.is_cuda:
+        if is_pin_memory_available(topk_ids.device):
             to_slot = to_slot.pin_memory()
         to_slot = to_slot.to(topk_ids.device, non_blocking=True)
         for w, wave in enumerate(waves):
@@ -158,9 +171,10 @@ class DeviceExecutor:
         # The next MoE layer's pre-copy, launched after this layer's gather; set by
         # ``precopy.install``.
         self.precopy_next = None
+        # Fused host copy: the MoE kernel pages the experts in as it computes.
+        self.fused_host_copy = False
 
     def run(self, layer, dispatch_output):
-        from sglang.kernels.ops.moe.paged_experts import paged_experts_decide
         from sglang.srt.layers.moe.token_dispatcher import StandardCombineInput
 
         r = self.residency
@@ -169,21 +183,15 @@ class DeviceExecutor:
         topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
         run_ids = torch.empty(topk_ids.shape, dtype=torch.int32, device=topk_ids.device)
         run_w = torch.empty(topk_ids.shape, dtype=torch.float32, device=topk_ids.device)
-        paged_experts_decide(
-            topk_ids.flatten().to(torch.int32),
-            topk_weights.flatten().to(torch.float32),
-            r.step,
-            r.slot_expert,
-            r.expert_slot,
-            r.slot_lastuse,
-            r.src,
-            r.dst,
-            r.count,
+        self.store.decide_and_gather(
+            r,
+            topk_ids.flatten().to(torch.int32).contiguous(),
+            topk_weights.flatten().to(torch.float32).contiguous(),
             run_ids.view(-1),
             run_w.view(-1),
+            host_ids=self.fused_host_copy,
         )
-        self.store.gather(src=r.src, dst=r.dst, count=r.count)
-        if not torch.cuda.is_current_stream_capturing():
+        if not self.fused_host_copy and not is_device_stream_capturing(topk_ids.device):
             # Not a graph replay: page in what the gather left on disk before the GEMM.
             self.store.resolve_pending()
         pre = self.precopy_next
@@ -193,7 +201,8 @@ class DeviceExecutor:
             and not is_in_breakable_cuda_graph()
         ):
             pre.launch(dispatch_output.hidden_states)
-        # Every routed expert is now resident; padding got slot 0 and weight 0.
+        # Every routed expert is now resident, or will be when the MoE kernel has run; padding
+        # got slot 0 and weight 0.
         wave_output = dispatch_output._replace(
             topk_output=topk_output._replace(
                 topk_ids=run_ids, topk_weights=run_w.to(topk_weights.dtype)

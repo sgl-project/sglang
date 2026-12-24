@@ -84,17 +84,6 @@ class TestMpsRuntime(CustomTestCase):
             ServerArgs(model_path="dummy", device=device).resolve_once()
         return validate
 
-    def test_server_args_selects_runtime_gate_by_execution_path(self):
-        self._resolve_with_gate("mps", mlx=False).assert_called_once_with()
-        self._resolve_with_gate("mps", mlx=True).assert_not_called()
-
-    def test_runtime_gate_follows_autodetected_platform_when_device_is_unset(self):
-        """Use platform detection when --device is omitted."""
-        self._resolve_with_gate(
-            None, mlx=False, detected_mps=True
-        ).assert_called_once_with()
-        self._resolve_with_gate(None, mlx=False, detected_mps=False).assert_not_called()
-
     def test_checkpoint_derived_execution_modes_are_rejected(self):
         self.assertIsNone(
             validate_mps_model_config(

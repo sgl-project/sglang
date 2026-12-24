@@ -16,7 +16,7 @@ import concurrent.futures
 import logging
 import re
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import torch
 import torch.nn as nn
@@ -33,7 +33,12 @@ from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import
     CompressedTensorsLinearMethod,
 )
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+    CompressedTensorsW8A8Fp8,
     CompressedTensorsWNA16,
+)
+from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_mxfp8 import (
+    MXFP8_GROUP_SIZE,
+    dequant_mxfp8_weight,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
     block_quant_dequant,
@@ -48,6 +53,7 @@ from sglang.srt.layers.quantization.int8_utils import (
     block_dequant as int8_block_dequant,
 )
 from sglang.srt.layers.utils import get_layer_id
+from sglang.srt.layers.utils.common import bind_or_assign
 from sglang.srt.model_loader.utils import (
     maybe_executor_submit,
     should_async_load,
@@ -57,6 +63,7 @@ from sglang.srt.model_loader.weight_utils import (
     RUNAI_STREAMER_TENSOR_ATTR,
     default_weight_loader,
     maybe_remap_kv_scale_name,
+    resolve_expert_param_name,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _is_cuda,
@@ -66,15 +73,15 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_npu,
     _is_sail,
     _is_xpu,
-    _use_aiter_gfx95,
     awq_dequantize_func,
     enable_nextn_moe_bf16_cast_to_fp8,
     fuse_qkv_a_proj_tensors,
     is_wint4afp8_or_wint4a16_config,
 )
-from sglang.srt.models.utils import bind_or_assign
 from sglang.srt.utils import log_info_on_rank0
+from sglang.srt.utils.aiter import use_aiter_gfx95
 
+_use_aiter_gfx95 = use_aiter_gfx95()
 if _use_aiter_gfx95:
     from sglang.srt.layers.quantization.quark.utils import quark_post_load_weights
 
@@ -139,6 +146,29 @@ def _resolve_quark_fp8_block_scale_name(
     return name
 
 
+def _mxfp8_weight_scale(
+    layer: torch.nn.Module, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """The group-32 e8m0 scale of an MXFP8 weight, or None if not MXFP8.
+
+    Block-scaled fp8 stores its scale under weight_scale_inv instead, and an
+    unquantized layer has no scale at all, so the attribute may be absent.
+
+    This runs before process_weights_after_loading, so the scale is still the
+    raw uint8 the checkpoint stores rather than float8_e8m0fnu.
+    """
+    if weight.dtype != torch.float8_e4m3fn:
+        return None
+
+    scale = layer.weight_scale if hasattr(layer, "weight_scale") else None
+    if scale is None or scale.dtype not in (torch.uint8, torch.float8_e8m0fnu):
+        return None
+    if scale.dim() != 2 or scale.shape[-1] != weight.shape[-1] // MXFP8_GROUP_SIZE:
+        return None
+
+    return scale.view(torch.float8_e8m0fnu)
+
+
 def _resolve_layer_weight_block_size(
     layer: nn.Module,
     quant_config: Optional[QuantizationConfig],
@@ -147,6 +177,14 @@ def _resolve_layer_weight_block_size(
     quant_method = getattr(layer, "quant_method", None)
     if quant_method is not None and hasattr(quant_method, "weight_block_size"):
         return quant_method.weight_block_size
+    if isinstance(quant_method, CompressedTensorsLinearMethod):
+        # The layer's own scheme decides; other config groups may use blocks.
+        scheme = layer.scheme
+        return (
+            scheme.weight_block_size
+            if isinstance(scheme, CompressedTensorsW8A8Fp8)
+            else None
+        )
 
     selected_quant_config = getattr(quant_config, "linear_fp8_config", None)
     if selected_quant_config is None:
@@ -160,21 +198,21 @@ def _load_fused_indexer_wk(
     params_dict: Dict[str, torch.Tensor],
     pending: Dict[str, Dict[str, torch.Tensor]],
     quant_config: Optional[QuantizationConfig],
-) -> bool:
+) -> Optional[str]:
     """Load an indexer wk / weights_proj shard into the fused bf16 wk_weights_proj
     param: wk fills the top head_dim rows (dequantized from block-fp8 if needed),
     weights_proj the bottom n_heads rows. A block-fp8 weight and its scale wait
     in ``pending`` by module name and name suffix until both arrive, as clones:
     the caller may reuse its buffer meanwhile.
 
-    Returns False when there is no fused param (non-CUDA, or CUDA with
-    SGLANG_DISABLE_DSA_INDEXER_FUSION set, where wk and weights_proj are
-    separate) so the caller falls through to per-tensor loading.
+    Returns the fused param name, or None when there is no fused param
+    (SGLANG_DISABLE_DSA_INDEXER_FUSION set, or a platform that keeps wk and
+    weights_proj separate) so the caller falls through to per-tensor loading.
     """
     fused_name = name.rsplit(".indexer.", 1)[0] + ".indexer.wk_weights_proj.weight"
     fused_param = params_dict.get(fused_name)
     if fused_param is None or fused_param.dtype != torch.bfloat16:
-        return False
+        return None
 
     # A bf16 checkpoint copies straight in; block-fp8 needs weight + scale.
     is_scale = name.endswith((".weight_scale_inv", ".weight_scale"))
@@ -183,12 +221,12 @@ def _load_fused_indexer_wk(
     else:
         rows = _pair_block_fp8_half(name, loaded_weight, pending, quant_config)
         if rows is None:
-            return True
+            return fused_name
     if ".indexer.weights_proj." in name:
         fused_param.data[-rows.shape[0] :].copy_(rows)
     else:
         fused_param.data[: rows.shape[0]].copy_(rows)
-    return True
+    return fused_name
 
 
 def _pair_block_fp8_half(
@@ -215,7 +253,7 @@ def _load_fused_expert_tensor(
     name: str,
     loaded_weight: torch.Tensor,
     params_dict: Dict[str, torch.Tensor],
-) -> bool:
+) -> Optional[str]:
     mappings = (
         (".experts.gate_up_proj_scale", ".experts.w13_weight_scale_inv", "w13"),
         (".experts.down_proj_scale", ".experts.w2_weight_scale_inv", "w2"),
@@ -228,7 +266,7 @@ def _load_fused_expert_tensor(
         param_name = name[: -len(source)] + target
         param = params_dict.get(param_name)
         if param is None:
-            return False
+            return None
         weight_loader = param.weight_loader
         for expert_id, expert_weight in enumerate(loaded_weight):
             if shard_id == "w13":
@@ -245,8 +283,24 @@ def _load_fused_expert_tensor(
                     shard_id="w2",
                     expert_id=expert_id,
                 )
-        return True
-    return False
+        return param_name
+    return None
+
+
+def _refresh_indexer_x_projections(model: torch.nn.Module, is_nextn: bool) -> None:
+    """Rebuild every k-pool indexer's stacked x projection, whichever weights were
+    loaded: a partial update may touch only the indexer, with no kv_b_proj name.
+
+    A module function, not a mixin method: models such as Glm5NextForConditionalGeneration
+    call DeepseekV2WeightLoaderMixin.post_load_weights unbound, without the mixin."""
+    if is_nextn:
+        layers = [model.decoder]
+    else:
+        layers = [model.layers[i] for i in range(model.start_layer, model.end_layer)]
+    for layer in layers:
+        indexer = getattr(getattr(layer, "self_attn", None), "indexer", None)
+        if hasattr(indexer, "fuse_x_projections"):
+            indexer.fuse_x_projections()
 
 
 @dataclass
@@ -327,6 +381,7 @@ class DeepseekV2WeightLoaderMixin:
         pending_halves = self._get_pending_weight_halves()
         pending_qkv_a_proj = pending_halves.qkv_a_proj
         pending_indexer_wk = pending_halves.indexer_wk_weights_proj
+        loaded_params: Set[str] = set()
 
         if self.num_fused_shared_experts > 0:
             assert self.num_fused_shared_experts == 1
@@ -414,7 +469,11 @@ class DeepseekV2WeightLoaderMixin:
                     if name is None:
                         continue
 
-                if _load_fused_expert_tensor(name, loaded_weight, params_dict):
+                fused_expert_param = _load_fused_expert_tensor(
+                    name, loaded_weight, params_dict
+                )
+                if fused_expert_param is not None:
+                    loaded_params.add(fused_expert_param)
                     continue
 
                 if "rotary_emb.inv_freq" in name:
@@ -425,17 +484,18 @@ class DeepseekV2WeightLoaderMixin:
                 ):
                     continue
 
-                # CUDA fuses wk + weights_proj into one bf16 wk_weights_proj; the
-                # helper returns True once it has consumed the shard.
-                if (
-                    ".indexer.wk." in name or ".indexer.weights_proj." in name
-                ) and _load_fused_indexer_wk(
-                    name,
-                    loaded_weight,
-                    params_dict,
-                    pending_indexer_wk,
-                    self.quant_config,
+                # Fusion folds wk + weights_proj into one bf16 wk_weights_proj;
+                # the helper returns the fused param name once it has consumed the shard.
+                if (".indexer.wk." in name or ".indexer.weights_proj." in name) and (
+                    fused_indexer_param := _load_fused_indexer_wk(
+                        name,
+                        loaded_weight,
+                        params_dict,
+                        pending_indexer_wk,
+                        self.quant_config,
+                    )
                 ):
+                    loaded_params.add(fused_indexer_param)
                     continue
 
                 for param_name, weight_name, shard_id in stacked_params_mapping:
@@ -465,17 +525,18 @@ class DeepseekV2WeightLoaderMixin:
                         func=weight_loader,
                         func_args=(param, loaded_weight, shard_id),
                     )
+                    loaded_params.add(name)
                     break
                 else:
                     for mapping in expert_params_mapping:
                         param_name, weight_name, expert_id, shard_id = mapping
                         if weight_name not in name:
                             continue
-                        if _is_npu:
-                            name = name.replace("weight_packed", "weight")
                         name = name.replace(weight_name, param_name)
-                        if name not in params_dict:
+                        resolved = resolve_expert_param_name(name, params_dict)
+                        if resolved is None:
                             continue
+                        name = resolved
                         param = params_dict[name]
                         weight_loader = param.weight_loader
                         maybe_executor_submit(
@@ -493,6 +554,7 @@ class DeepseekV2WeightLoaderMixin:
                                 "expert_id": expert_id,
                             },
                         )
+                        loaded_params.add(name)
                         break
                     else:
                         # Skip loading extra bias for GPTQ models.
@@ -567,6 +629,7 @@ class DeepseekV2WeightLoaderMixin:
                                     func=weight_loader,
                                     func_args=(param, fused_weight),
                                 )
+                                loaded_params.add(param_name)
                                 pending_qkv_a_proj.pop(q_a_proj_name)
                                 pending_qkv_a_proj.pop(kv_a_proj_name)
                         else:
@@ -600,6 +663,7 @@ class DeepseekV2WeightLoaderMixin:
                                 func=weight_loader,
                                 func_args=(param, loaded_weight),
                             )
+                            loaded_params.add(name)
 
             if num_unused_expert_input_scale:
                 log_info_on_rank0(
@@ -612,7 +676,26 @@ class DeepseekV2WeightLoaderMixin:
             for future in concurrent.futures.as_completed(futures):
                 future.result()
 
+        self._check_loaded_weights(
+            unloaded_params=set(params_dict) - loaded_params,
+            unresolved_indexer_pairs=set(pending_indexer_wk),
+        )
         self.post_load_weights(is_nextn=is_nextn, weight_names=weight_names)
+
+    def _check_loaded_weights(
+        self, unloaded_params: Set[str], unresolved_indexer_pairs: Set[str]
+    ) -> None:
+        """Inspect parameters that received no checkpoint tensor once loading ends.
+
+        A parameter counts as loaded when any of its shards does. Models whose
+        checkpoints must provide these tensors override this to raise.
+        """
+        if unresolved_indexer_pairs:
+            logger.warning(
+                "FP8 indexer weight/scale pairs never completed; these fused "
+                "indexer projections were not loaded: %s",
+                ", ".join(sorted(unresolved_indexer_pairs)),
+            )
 
     def _get_pending_weight_halves(self) -> _PendingWeightHalves:
         # The mixin has no __init__ of its own, so the first load creates it.
@@ -686,6 +769,8 @@ class DeepseekV2WeightLoaderMixin:
             is_nextn: Whether processing NextN weights
             weight_names: Optional list of loaded weight names to determine which layers to process
         """
+        _refresh_indexer_x_projections(self.model, is_nextn)
+
         if is_nextn:
             layer_ids = [self.config.num_hidden_layers]
         else:
@@ -744,6 +829,13 @@ class DeepseekV2WeightLoaderMixin:
             # This may affect the accuracy of fp8 model.
             # Fix deepseek v3 blockwise bmm by using deep_gemm
             use_deep_gemm_bmm = False
+
+            # MXFP8 carries one e8m0 power-of-two scale per 32 input elements.
+            # MLA absorption has no block-scaled bmm, so dequantize to bf16 up
+            # front; the fp8 branches below then see an unquantized weight.
+            mxfp8_scale = _mxfp8_weight_scale(self_attn.kv_b_proj, w)
+            if mxfp8_scale is not None:
+                w = dequant_mxfp8_weight(w, mxfp8_scale)
 
             if w.dtype in (
                 torch.float8_e4m3fn,

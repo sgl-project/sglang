@@ -41,7 +41,7 @@ from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=19, suite="base-a-test-cpu")
+register_cpu_ci(est_time=9, suite="base-a-test-cpu")
 
 # The pool schema a hit query over stages holding only the KV host pool
 # reduces: the host pools some stage registers.
@@ -185,6 +185,7 @@ class TestPPPrefetchTicket(CustomTestCase):
         cache.linker = None
         cache.root_node_handle = Mock(return_value=0)
         cache.buffer_pipeline = Mock(spec=BufferModePipeline)
+        cache.buffer_pipeline.has_active_stream.return_value = False
         cache._handle_prefetch_result = Mock()
 
     def query_hits(self, operation, hit=8):

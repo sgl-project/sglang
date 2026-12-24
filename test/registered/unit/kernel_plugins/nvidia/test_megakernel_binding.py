@@ -12,7 +12,7 @@ from sglang.srt.kernel_plugins.nvidia import binding as mb
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, stage="base-a", runner_config="cpu")
+register_cpu_ci(est_time=2, stage="base-a", runner_config="cpu")
 
 
 class Pool:
@@ -140,6 +140,8 @@ def dsa_backend(pool):
         physical_page_size=64,
         use_mha=False,
         kv_cache_dtype=torch.float8_e4m3fn,
+        dsa_kv_cache_store_fp8=True,
+        kv_scale_ue8m0=False,
         use_fused_topk=True,
         dsa_topk_backend="topk backend",
         attn_dcp_size=1,
@@ -201,6 +203,76 @@ class TestMegakernelBindingDsa(CustomTestCase):
         pool = SimpleNamespace(get_swa_key_layout=lambda: KVLayout.V41_NEW)
         self.assertIs(mb.KvPoolView(pool).get_swa_key_layout(), KVLayout.V41_NEW)
 
+    def test_the_kv_store_layout_is_the_pools_row_format(self):
+        """MK's in-kernel KV write checks its compiled row layout against this one."""
+        fp8 = torch.float8_e4m3fn
+        # fp8_ds_mla: [512 FP8 nope | 4 FP32 scales, one per 128 nope | 64 BF16 rope]
+        scaled = mb.kv_store_layout(
+            nope=512,
+            rope=64,
+            row_elements=656,
+            dtype=fp8,
+            scaled=True,
+            scale_ue8m0=True,
+        )
+        self.assertEqual(
+            (scaled.row_bytes, scaled.scale_offset, scaled.scale_count),
+            (656, 512, 4),
+        )
+        self.assertEqual((scaled.scale_group, scaled.rope_offset), (128, 528))
+        self.assertEqual(
+            (scaled.nope_dtype, scaled.scale_dtype, scaled.rope_dtype),
+            (fp8, torch.float32, torch.bfloat16),
+        )
+        self.assertTrue(scaled.scale_ue8m0)
+        self.assertFalse(scaled.raw_fp8)
+        # raw FP8 (trtllm / prims_ts): [512 FP8 nope | 64 FP8 rope], no scales
+        raw = mb.kv_store_layout(
+            nope=512,
+            rope=64,
+            row_elements=576,
+            dtype=fp8,
+            scaled=False,
+            scale_ue8m0=False,
+        )
+        self.assertEqual(
+            (raw.row_bytes, raw.rope_offset, raw.scale_count), (576, 512, 0)
+        )
+        self.assertIs(raw.rope_dtype, fp8)
+        self.assertTrue(raw.raw_fp8)
+        bf16 = mb.kv_store_layout(
+            nope=512,
+            rope=64,
+            row_elements=576,
+            dtype=torch.bfloat16,
+            scaled=False,
+            scale_ue8m0=False,
+        )
+        self.assertEqual((bf16.row_bytes, bf16.rope_offset), (1152, 1024))
+        self.assertFalse(bf16.raw_fp8)
+        for row, scaled_row in ((600, True), (656, False)):
+            with self.subTest(row=row, scaled=scaled_row):
+                with self.assertRaises(ValueError):
+                    mb.kv_store_layout(
+                        nope=512,
+                        rope=64,
+                        row_elements=row,
+                        dtype=fp8,
+                        scaled=scaled_row,
+                        scale_ue8m0=False,
+                    )
+
+    def test_the_dsa_view_derives_its_row_layout_from_the_backend(self):
+        backend = dsa_backend(DsaPool())
+        with patch.object(mb, "get_attn_backend", return_value=backend):
+            dsa = mb.MegakernelBinding(model=torch.nn.Module()).forward_view().dsa
+        self.assertEqual(dsa.kv_store_layout.row_bytes, 656)
+        self.assertEqual(dsa.kv_store_layout.scale_count, 4)
+        # the raw-FP8 trtllm route reads 576-byte rows without scales
+        backend.kv_cache_dim, backend.dsa_kv_cache_store_fp8 = 576, False
+        self.assertTrue(dsa.kv_store_layout.raw_fp8)
+        self.assertEqual(dsa.kv_store_layout.row_bytes, 576)
+
     def test_a_replaced_dsa_buffer_fails_assert_live(self):
         for attr, name in (
             ("workspace_buffer", "dsa_workspace"),
@@ -236,175 +308,133 @@ class TestMegakernelBindingDsa(CustomTestCase):
                 binding.assert_live()
 
 
-def hybrid_pools(verify: bool):
-    """An MLA + KDA hybrid pool pair with one layer of each; ``verify`` gives the KDA
-    layer its target-verify scratch."""
-    from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MambaPool
+class TestWriteView(CustomTestCase):
+    """Where a megakernel writes the forward's KV rows: each fact is a field of the
+    running forward's batch, so a renamed batch field breaks here."""
 
-    full = SimpleNamespace(
-        kv_buffer=[torch.zeros(4 * 2, 3)],
-        kv_cache_dim=3,
-        size=6,
-        post_capture_active=False,
-        dtype=torch.bfloat16,
-        store_dtype=torch.bfloat16,
-    )
-    pool = HybridLinearKVPool.__new__(HybridLinearKVPool)
-    pool.__dict__.update(
-        full_kv_pool=full,
-        full_attention_layer_id_mapping={0: 0},
-        page_size=2,
-        use_mla=True,
-        use_dsa=False,
-    )
-    scratch = {
-        "intermediate_conv_window": [torch.zeros(1, 4, 2)],
-        "intermediate_ssm": torch.zeros(1, 4, 8, 2),
-    }
-    state = (
-        MambaPool.SpeculativeState(
-            conv=[torch.zeros(1, 4, 2)], temporal=torch.zeros(1, 4, 2), **scratch
+    def test_the_write_view_is_the_forwards_kv_slots(self):
+        batch = SimpleNamespace(
+            out_cache_loc=torch.arange(3), out_cache_loc_is_physical=True
         )
-        if verify
-        else MambaPool.State(conv=[torch.zeros(1, 4, 2)], temporal=torch.zeros(1, 4, 2))
-    )
-    mamba_pool = SimpleNamespace(
-        size=3, mamba2_layer_cache=lambda index: state.at_layer_idx(index)
-    )
-    req_pool = SimpleNamespace(mamba_map={1: 0}, mamba_pool=mamba_pool, size=3)
-    return pool, req_pool, state
-
-
-def hybrid_backend(req_pool, *, verify_rows=None):
-    from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
-        HybridLinearAttnBackend,
-    )
-
-    backend = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
-    backend.__dict__.update(
-        token_to_kv_pool=None,
-        full_attn_backend=SimpleNamespace(
-            forward_metadata=SimpleNamespace(
-                block_kv_indices=torch.zeros(2, 4, dtype=torch.int32),
-                seq_lens_k=torch.ones(2, dtype=torch.int32),
-            )
-        ),
-        linear_attn_backend=SimpleNamespace(
-            forward_metadata=SimpleNamespace(
-                mamba_cache_indices=torch.tensor([1, 2], dtype=torch.int32)
-            ),
-            verify_intermediate_state_indices=verify_rows,
-            req_to_token_pool=req_pool,
-        ),
-    )
-    return backend
-
-
-def step_batch(*, verify: bool, aux=None):
-    mode = SimpleNamespace(is_target_verify=lambda: verify)
-    rows = 2 * (6 if verify else 1)
-    return SimpleNamespace(
-        forward_mode=mode,
-        batch_size=2,
-        out_cache_loc=torch.arange(rows),
-        input_ids=torch.zeros(rows, dtype=torch.int64),
-        req_pool_indices=torch.tensor([1, 2]),
-        spec_info=SimpleNamespace(draft_token_num=6) if verify else None,
-        aux_hidden_states_buffer=aux,
-    )
-
-
-class TestHybridStepViews(CustomTestCase):
-    """The hybrid MLA + KDA views: a target verify carries its rows per request, each
-    request's verify scratch row and the auxiliary hidden-state rows; decode does not."""
-
-    def _binding(self, *, aux_width=0):
-        binding = mb.MegakernelBinding(model=torch.nn.Module())
-        binding._aux_width, binding._aux_dtype = aux_width, torch.bfloat16
-        return binding
-
-    def test_the_pool_view_offers_the_verify_scratch_only_where_the_pool_keeps_it(self):
-        for verify in (False, True):
-            with self.subTest(verify=verify):
-                pool, req_pool, state = hybrid_pools(verify)
-                view = self._binding().pool_view(pool, req_pool).hybrid
-                kda = view.kda.state(1)
-                if verify:
-                    self.assertEqual(
-                        kda.intermediate_ssm.data_ptr(),
-                        state.intermediate_ssm[0].data_ptr(),
-                    )
-                    self.assertEqual(
-                        kda.intermediate_conv_window[0].data_ptr(),
-                        state.intermediate_conv_window[0][0].data_ptr(),
-                    )
-                else:
-                    self.assertEqual(kda.intermediate_conv_window, ())
-                    self.assertIsNone(kda.intermediate_ssm)
-
-    def test_a_replaced_verify_scratch_fails_assert_live(self):
-        pool, req_pool, state = hybrid_pools(verify=True)
-        binding = self._binding()
-        binding.pool_view(pool, req_pool)
-        backend = hybrid_backend(req_pool)
-        with patch.object(mb, "get_attn_backend", return_value=backend):
-            binding.assert_live()
-            object.__setattr__(state, "intermediate_ssm", torch.zeros(1, 4, 8, 2))
-            with self.assertRaisesRegex(RuntimeError, "hybrid buffers changed"):
-                binding.assert_live()
-
-    def test_a_decode_step_has_no_verify_fields(self):
-        _, req_pool, _ = hybrid_pools(verify=True)
-        backend = hybrid_backend(
-            req_pool, verify_rows=torch.arange(4, dtype=torch.int32)
-        )
-        with patch.object(mb, "get_attn_backend", return_value=backend):
-            hybrid = self._binding(aux_width=8).forward_view(step_batch(verify=False))
-        self.assertEqual(hybrid.hybrid.mla.tokens_per_request, 1)
-        self.assertIsNone(hybrid.hybrid.kda.verify_scratch_indices)
-        self.assertIsNone(hybrid.hybrid.aux_hidden_states)
-
-    def test_a_target_verify_offers_its_rows_scratch_and_aux_buffer(self):
-        _, req_pool, _ = hybrid_pools(verify=True)
-        rows = torch.arange(4, dtype=torch.int32)
-        backend = hybrid_backend(req_pool, verify_rows=rows)
-        aux = torch.zeros(12, 8, dtype=torch.bfloat16)
-        with patch.object(mb, "get_attn_backend", return_value=backend):
-            view = self._binding(aux_width=8).forward_view(
-                step_batch(verify=True, aux=aux)
-            )
-        self.assertEqual(view.hybrid.mla.tokens_per_request, 6)
-        self.assertTrue(torch.equal(view.hybrid.kda.verify_scratch_indices, rows[:2]))
-        self.assertIs(view.hybrid.aux_hidden_states, aux)
-
-    def test_an_eager_verify_gets_an_aux_buffer_and_a_captured_one_must_have_one(self):
-        _, req_pool, _ = hybrid_pools(verify=True)
-        backend = hybrid_backend(
-            req_pool, verify_rows=torch.arange(4, dtype=torch.int32)
-        )
-        binding = self._binding(aux_width=8)
-        with (
-            patch.object(mb, "get_attn_backend", return_value=backend),
-            patch.object(torch.cuda, "is_current_stream_capturing", lambda: False),
-        ):
-            batch = step_batch(verify=True)
+        with patch.object(mb, "get_attn_backend", return_value=dsa_backend(DsaPool())):
+            binding = mb.MegakernelBinding(model=torch.nn.Module())
             view = binding.forward_view(batch)
-            aux = view.hybrid.aux_hidden_states
-            self.assertEqual(tuple(aux.shape), (12, 8))
-            self.assertEqual(aux.dtype, torch.bfloat16)
-            self.assertIs(batch.aux_hidden_states_buffer, aux)
-            with patch.object(torch.cuda, "is_current_stream_capturing", lambda: True):
-                with self.assertRaisesRegex(RuntimeError, "auxiliary hidden-state"):
-                    binding.forward_view(step_batch(verify=True))
+            eager = binding.prefill_view()
+        self.assertIs(view.write.out_cache_loc, batch.out_cache_loc)
+        self.assertTrue(view.write.physical)
+        # an eager prefill has no forward batch, so no write slots
+        self.assertIsNone(eager.write)
 
-    def test_a_target_without_aux_taps_offers_none(self):
-        _, req_pool, _ = hybrid_pools(verify=True)
-        backend = hybrid_backend(
-            req_pool, verify_rows=torch.arange(4, dtype=torch.int32)
+
+class _Projections(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.qkv_a = torch.nn.Linear(8, 6, bias=False)
+        self.wk = torch.nn.Linear(8, 3, bias=False)
+        self.o_proj = torch.nn.Linear(5, 4, bias=False)
+
+    def forward(self, x, y):
+        return self.qkv_a(x), self.wk(x), self.o_proj(y)
+
+
+class TestWeightRelayout(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.model_cfg = SimpleNamespace(
+            remote_instance_weight_loader_start_seed_via_transfer_engine=False,
+            load_format="auto",
         )
-        with patch.object(mb, "get_attn_backend", return_value=backend):
-            view = self._binding(aux_width=0).forward_view(step_batch(verify=True))
-        self.assertIsNone(view.hybrid.aux_hidden_states)
+        self.spec_cfg = SimpleNamespace(speculative_draft_load_format=None)
+        for name, value in (("get_model", self.model_cfg), ("get_spec", self.spec_cfg)):
+            scope = patch.object(mb, name, return_value=value)
+            scope.start()
+            self.addCleanup(scope.stop)
+
+    def test_moved_weights_keep_the_forward_and_land_in_the_returned_storage(self):
+        """MK reads the merged rows and the padded row stride from the storages, while
+        the model's own forward keeps reading the parameters through views of them."""
+        torch.manual_seed(0)
+        model = _Projections()
+        x, y = torch.randn(3, 8), torch.randn(3, 5)
+        before = model(x, y)
+        qkv_a, wk = (
+            model.qkv_a.weight.detach().clone(),
+            model.wk.weight.detach().clone(),
+        )
+        merged, padded = mb.MegakernelBinding(model=model).relayout_weights(
+            [
+                mb.WeightRelayout(params=("qkv_a.weight", "wk.weight")),
+                mb.WeightRelayout(params=("o_proj.weight",), row_pad=3),
+            ]
+        )
+        for old, new in zip(before, model(x, y)):
+            self.assertTrue(torch.equal(old, new))
+        self.assertTrue(torch.equal(merged, torch.cat([qkv_a, wk])))
+        self.assertEqual(model.qkv_a.weight.data_ptr(), merged.data_ptr())
+        self.assertEqual(model.wk.weight.data_ptr(), merged[6:].data_ptr())
+        self.assertEqual((padded.shape, model.o_proj.weight.stride()), ((4, 8), (8, 1)))
+        self.assertEqual(model.o_proj.weight.data_ptr(), padded.data_ptr())
+        self.assertFalse(padded[:, 5:].any())
+        self.assertIsInstance(model.wk.weight, torch.nn.Parameter)
+
+    def test_a_weight_that_cannot_move_is_refused_before_any_moves(self):
+        def tied():
+            model = _Projections()
+            model.tied = model.wk
+            return model
+
+        def transposed():
+            model = _Projections()
+            model.square = torch.nn.Linear(4, 4, bias=False)
+            model.square.weight.data = model.square.weight.data.t()
+            return model
+
+        ok = mb.WeightRelayout(params=("qkv_a.weight",))
+        cases = {
+            "not a parameter": (_Projections, ("missing.weight",), 0),
+            "named more than once": (_Projections, ("wk.weight", "wk.weight"), 0),
+            "columns": (_Projections, ("wk.weight", "o_proj.weight"), 0),
+            "shares its storage": (tied, ("wk.weight",), 0),
+            "not a contiguous": (transposed, ("square.weight",), 0),
+            "row_pad < 0": (_Projections, ("wk.weight",), -1),
+        }
+        for reason, (build, names, row_pad) in cases.items():
+            with self.subTest(reason):
+                model = build()
+                ptr = model.qkv_a.weight.data_ptr()
+                bad = mb.WeightRelayout(params=names, row_pad=row_pad)
+                with self.assertRaisesRegex(ValueError, reason):
+                    mb.MegakernelBinding(model=model).relayout_weights([ok, bad])
+                self.assertEqual(model.qkv_a.weight.data_ptr(), ptr)
+
+    def test_remote_instance_weight_transfer_moves_no_weights(self):
+        """A transfer-engine seed publishes, and a remote_instance load registers, the
+        parameters' addresses before the build; moving a weight would leave them stale."""
+        cases = {
+            "seed": ("target", True, "auto", None),
+            "remote load": ("target", False, "remote_instance", None),
+            "draft remote load": ("draft", False, "auto", "remote_instance"),
+        }
+        for case, (role, seed, load_format, draft_format) in cases.items():
+            with self.subTest(case):
+                self.model_cfg.remote_instance_weight_loader_start_seed_via_transfer_engine = seed
+                self.model_cfg.load_format = load_format
+                self.spec_cfg.speculative_draft_load_format = draft_format
+                model = _Projections()
+                ptr = model.wk.weight.data_ptr()
+                with self.assertRaisesRegex(RuntimeError, "remote-instance"):
+                    mb.MegakernelBinding(model=model, role=role).relayout_weights(
+                        [mb.WeightRelayout(params=("wk.weight",))]
+                    )
+                self.assertEqual(model.wk.weight.data_ptr(), ptr)
+
+    def test_an_installed_megakernel_moves_no_weights(self):
+        model = _Projections()
+        model.__dict__["_megakernel"] = object()
+        with self.assertRaisesRegex(RuntimeError, "before it is installed"):
+            mb.MegakernelBinding(model=model).relayout_weights(
+                [mb.WeightRelayout(params=("wk.weight",))]
+            )
 
 
 if __name__ == "__main__":

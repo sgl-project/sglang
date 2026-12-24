@@ -20,6 +20,7 @@ from sglang.srt.sampling.watermarking.synthid.algorithm import (
     hash_context,
     hash_contexts,
 )
+from sglang.srt.utils.device import async_h2d
 
 
 class SynthIDStatePool:
@@ -68,12 +69,20 @@ class SynthIDStatePool:
             return
         replayed = [self._replay(replay_token_ids[row]) for row in replay_rows]
         device = self.context.device
-        replay_slots = slots[torch.tensor(replay_rows, device=device)]
+        replay_slots = slots[async_h2d(replay_rows, dtype=torch.int64, device=device)]
         contexts, histories, cursors, call_counts = zip(*replayed)
-        self.context[replay_slots] = torch.tensor(contexts, device=device)
-        self.context_history[replay_slots] = torch.tensor(histories, device=device)
-        self.history_cursor[replay_slots] = torch.tensor(cursors, device=device)
-        self.num_calls[replay_slots] = torch.tensor(call_counts, device=device)
+        self.context[replay_slots] = async_h2d(
+            contexts, dtype=torch.int64, device=device
+        )
+        self.context_history[replay_slots] = async_h2d(
+            histories, dtype=torch.int64, device=device
+        )
+        self.history_cursor[replay_slots] = async_h2d(
+            cursors, dtype=torch.int64, device=device
+        )
+        self.num_calls[replay_slots] = async_h2d(
+            call_counts, dtype=torch.int64, device=device
+        )
 
     def _replay(
         self, token_ids: Sequence[int]

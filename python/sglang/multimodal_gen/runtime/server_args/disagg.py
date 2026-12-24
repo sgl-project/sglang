@@ -117,7 +117,9 @@ class DisaggServerArgsMixin:
         return format_tcp_endpoint(host, base_port + offset, "pool_result_endpoint")
 
     def derive_pool_work_endpoint(self) -> str:
-        return format_tcp_endpoint("0.0.0.0", self.scheduler_port, "pool_work_endpoint")
+        from sglang.srt.utils.network import NetworkAddress
+
+        return NetworkAddress(self.disagg_p2p_hostname, self.scheduler_port).to_tcp()
 
     @classmethod
     def add_disagg_cli_args(cls, parser: FlexibleArgumentParser) -> None:
@@ -187,7 +189,7 @@ class DisaggServerArgsMixin:
             "--disagg-p2p-hostname",
             type=str,
             default=cls.disagg_p2p_hostname,
-            help="Hostname for P2P transfer engine.",
+            help="Local IP or hostname for the P2P engine and standalone worker listener (default: loopback).",
         )
         parser.add_argument(
             "--disagg-ib-device",

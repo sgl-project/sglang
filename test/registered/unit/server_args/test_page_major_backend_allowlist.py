@@ -42,7 +42,7 @@ from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=9, suite="base-a-test-cpu")
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
 
 def _accepts(
@@ -146,6 +146,27 @@ class TestPageMajorBackendAllowlist(unittest.TestCase):
                     _accepts(backend, use_mla=use_mla),
                     f"{backend} has no virtual-to-physical id wiring and must be rejected",
                 )
+
+    def test_registered_page_major_backend_allowed(self):
+        """A backend registered with ``page_major_kv_layout=True`` (one defined
+        outside SGLang) passes the gate on every arm; without it, it does not."""
+        from sglang.srt.layers.attention import attention_registry
+
+        names = ("external_page_major", "external_unaudited")
+        try:
+            attention_registry.register_attention_backend(
+                names[0], page_major_kv_layout=True
+            )(object)
+            attention_registry.register_attention_backend(names[1])(object)
+            for use_mla, asymmetric in ((True, False), (False, False), (False, True)):
+                with self.subTest(use_mla=use_mla, has_asymmetric_kv=asymmetric):
+                    kwargs = dict(use_mla=use_mla, has_asymmetric_kv=asymmetric)
+                    self.assertTrue(_accepts(names[0], **kwargs))
+                    self.assertFalse(_accepts(names[1], **kwargs))
+        finally:
+            for name in names:
+                attention_registry.ATTENTION_BACKENDS.pop(name, None)
+                attention_registry.PAGE_MAJOR_KV_LAYOUT_BACKENDS.discard(name)
 
 
 if __name__ == "__main__":

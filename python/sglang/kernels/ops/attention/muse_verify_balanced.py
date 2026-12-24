@@ -335,9 +335,10 @@ def swa_verify_flydsl(
     return out
 
 
-def use_balanced_full(num_seqs: int, kv_heads: int) -> bool:
-    # the plan holds at most MAX_REQUESTS requests; larger batches keep the per-request splits
-    return (4 if kv_heads >= 4 else 6) <= num_seqs <= MAX_REQUESTS
+def use_balanced_full(num_seqs: int) -> bool:
+    # Below 3 requests, planning and merging uneven segments costs more than the even split wastes.
+    # Above MAX_REQUESTS the plan does not fit, so larger batches keep the even split.
+    return 3 <= num_seqs <= MAX_REQUESTS
 
 
 def use_flydsl_sliding(num_seqs: int, kv_heads: int) -> bool:

@@ -10,7 +10,11 @@ from typing import Any
 import numpy as np
 import torch
 
-from sglang.srt.layers.dcp.layout import maybe_dcp_kernel_indices
+from sglang.srt.environ import envs
+from sglang.srt.layers.dcp.layout import (
+    dsa_shards_index_k,
+    maybe_dcp_kernel_indices,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -37,10 +41,21 @@ class DevicePoolEntry:
         tp_replicated: bool = False,
         dcp_sharded: bool = False,
         index_mapper: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        draft_buffer_owners: Sequence[Any] = (),
     ):
+        from sglang.srt.mem_cache.page_interleave_pool import (
+            PageInterleaveKVPoolMixin,
+        )
+
         self.name = name
         self.indices_from_pool = indices_from_pool
         self.device_pool = device_pool
+        # A page-interleaved pool holds only the pages its shard rank owns.
+        self.placement = None
+        self.shard_rank = 0
+        if isinstance(device_pool, PageInterleaveKVPoolMixin):
+            self.placement = device_pool.placement
+            self.shard_rank = device_pool.shard_rank
         self.components = [list(component) for component in components]
         self.layer_mapping = layer_mapping
         self.page_size = page_size
@@ -56,6 +71,12 @@ class DevicePoolEntry:
         if not self.components or any(not component for component in self.components):
             raise ValueError(f"Device pool {name} has no storage buffers.")
         self.kv_buffer = [buffer for group in self.components for buffer in group]
+        num_target_buffers = len(self.kv_buffer) - len(draft_buffer_owners)
+        if num_target_buffers < 0:
+            raise ValueError(f"Device pool {name} has more draft owners than buffers.")
+        self.buffer_owners = [device_pool] * num_target_buffers + list(
+            draft_buffer_owners
+        )
         self._row_count = min(buffer.shape[0] for buffer in self.kv_buffer)
 
         self.buffer_meta = [
@@ -91,6 +112,27 @@ class DevicePoolEntry:
 
     def translate_indices(self, indices: torch.Tensor) -> torch.Tensor:
         return self._index_mapper(indices) if self._index_mapper else indices
+
+    def owned_pages(
+        self, keys: list[str], indices: torch.Tensor, start_owner: int
+    ) -> tuple[list[str], torch.Tensor]:
+        """Keys and pool-local indices of the pages this shard rank owns."""
+        pages = indices.reshape(-1, self.page_size)
+        if len(keys) != len(pages):
+            raise ValueError(
+                f"Pool {self.name} got {len(keys)} keys for {len(pages)} pages."
+            )
+        # Owners follow the host-tracked rotation, so slicing needs no device read.
+        shard_size = self.placement.spec.shard_size
+        first = (self.shard_rank - start_owner) % shard_size
+        owned = pages[first::shard_size].flatten()
+        if envs.SGLANG_DEBUG_MEMORY_POOL.get() and len(owned):
+            owners = self.placement.owner_of(owned).unique().tolist()
+            assert owners == [self.shard_rank], (
+                f"Pool {self.name}: start owner {start_owner} selects pages "
+                f"owned by {owners}, not shard rank {self.shard_rank}"
+            )
+        return keys[first::shard_size], self.placement.local_index(owned)
 
     def _rows(self, indices: torch.Tensor) -> list[int]:
         slots = indices.detach().to(device="cpu", dtype=torch.int64).flatten()
@@ -241,17 +283,28 @@ class DevicePoolGroup:
             source = by_name.get(source_name)
             if source is None or not source.keys:
                 continue
+            entry = self.entry_map[name]
             indices = source.device_indices
+            keys = list(source.keys)
+            if entry.placement is not None and indices is not None:
+                if source.start_owner is None:
+                    raise ValueError(
+                        f"Pool {name} is page-interleaved but the transfer has "
+                        "no start owner."
+                    )
+                # May leave no keys; the transfer stays so every rank takes
+                # the same queue/ACK path.
+                keys, indices = entry.owned_pages(keys, indices, source.start_owner)
             resolved.append(
                 replace(
                     source,
                     name=name,
                     host_indices=(
-                        self.entry_map[name].translate_indices(indices)
+                        entry.translate_indices(indices)
                         if indices is not None
                         else None
                     ),
-                    keys=list(source.keys),
+                    keys=keys,
                     hit_policy=(
                         PoolHitPolicy.ALL_PAGES
                         if source_name == PoolName.KV
@@ -316,11 +369,15 @@ def _build_deepseek_v4_device_pool_group(
                 f"{kvcache.swa_page_size} != {page_size}."
             )
         draft_swa_buffers = []
+        draft_swa_owners = []
         for pool in mtp_draft_device_pools:
             draft_swa = _dsv4_pool_infos(pool).get(PoolName.SWA)
             if draft_swa is None:
                 raise ValueError("Packed DSV4 draft requires paged SWA storage")
             draft_swa_buffers.extend(draft_swa.buffer_info.buffers)
+            draft_swa_owners.extend(
+                [pool.swa_kv_pool] * len(draft_swa.buffer_info.buffers)
+            )
         swa_mapping = _with_packed_draft_mapping(
             _dsv4_transfer_layer_mapping(swa.layer_ids, kvcache.start_layer),
             target_device_layer_num=len(swa_info.buffers),
@@ -332,6 +389,7 @@ def _build_deepseek_v4_device_pool_group(
                 indices_from_pool=PoolName.SWA,
                 device_pool=kvcache.swa_kv_pool,
                 components=[[*swa_info.buffers, *draft_swa_buffers]],
+                draft_buffer_owners=draft_swa_owners,
                 layer_mapping=swa_mapping,
                 page_size=page_size,
                 rows_are_pages=True,
@@ -464,6 +522,9 @@ def _build_dsa_device_pool_group(
             indices_from_pool=PoolName.KV,
             device_pool=kvcache,
             components=[[*kvcache.kv_buffer, *draft_kv_buffers]],
+            draft_buffer_owners=[
+                pool for pool in mtp_draft_device_pools for _ in pool.kv_buffer
+            ],
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=False,
@@ -473,6 +534,11 @@ def _build_dsa_device_pool_group(
             indices_from_pool=PoolName.KV,
             device_pool=kvcache,
             components=[[*kvcache.index_k_with_scale_buffer, *draft_indexer_buffers]],
+            draft_buffer_owners=[
+                pool
+                for pool in mtp_draft_device_pools
+                for _ in pool.index_k_with_scale_buffer
+            ],
             layer_mapping=layer_mapping,
             page_size=page_size,
             rows_are_pages=True,
@@ -534,15 +600,18 @@ def _mha_device_pool_entry(
         )
     buffers = [buffer for part in parts for buffer in part]
     draft_buffer_indices = []
+    draft_buffer_owners = []
     for draft in draft_pools:
         for k, v in zip(draft.k_buffer, draft.v_buffer, strict=True):
             draft_buffer_indices += [len(buffers), len(buffers) + 1]
             buffers += [k, v]
+            draft_buffer_owners += [draft, draft]
     return DevicePoolEntry(
         name=name,
         indices_from_pool=indices_from_pool or name,
         device_pool=pool,
         components=[buffers],
+        draft_buffer_owners=draft_buffer_owners,
         layer_mapping=_with_draft_buffers(
             {
                 layer: tuple(part * num_layers + index for part in range(len(parts)))
@@ -699,6 +768,65 @@ def _build_mamba_swa_device_pool_group(
     )
 
 
+def _build_swa_device_pool_group(
+    kvcache: Any, params: Any, page_size: int
+) -> DevicePoolGroup:
+    from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
+        _swa_layer_mappings,
+    )
+    from sglang.srt.mem_cache.memory_pool import (
+        MHATokenToKVPool,
+        MHATokenToKVPoolMXFP8,
+    )
+    from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+    pools = (kvcache.full_kv_pool, kvcache.swa_kv_pool)
+    split = _split_sidecar_draft_pools(params.sidecar_draft_device_pools)
+    kv_drafts, swa_drafts = split or ((), ())
+    if (
+        type(kvcache) is not SWAKVPool
+        or any(
+            type(pool) not in (MHATokenToKVPool, MHATokenToKVPoolMXFP8)
+            for pool in pools
+        )
+        or any(
+            pool.kv_cache_layout != "nhd" for pool in (*pools, *kv_drafts, *swa_drafts)
+        )
+        or params.mtp_draft_device_pools
+    ):
+        raise ValueError(
+            "The direct external linker supports FULL + SWA models only with "
+            "slot-major (NHD) MHA pools, without packed draft KV."
+        )
+    if any(pool.page_size != page_size for pool in pools):
+        raise ValueError(
+            "FULL + SWA KV page size must match the tree page size: "
+            f"{[pool.page_size for pool in pools]} != {page_size}."
+        )
+
+    full_mapping, swa_mapping = _swa_layer_mappings(kvcache)
+    entries = [
+        _mha_device_pool_entry(
+            PoolName.KV,
+            kvcache.full_kv_pool,
+            full_mapping,
+            page_size,
+            draft_pools=kv_drafts,
+        ),
+        _mha_device_pool_entry(
+            PoolName.SWA,
+            kvcache.swa_kv_pool,
+            swa_mapping,
+            page_size,
+            draft_pools=swa_drafts,
+        ),
+    ]
+    num_layers = max(layer for entry in entries for layer in entry.layer_mapping)
+    return DevicePoolGroup(
+        entries, num_layers + 1, page_size, restores_sidecar_drafts=split is not None
+    )
+
+
 def _build_mamba_device_pool_group(
     kvcache: Any, params: Any, page_size: int
 ) -> DevicePoolGroup:
@@ -711,16 +839,30 @@ def _build_mamba_device_pool_group(
         MLATokenToKVPool,
     )
 
-    # TODO(alphabetc1): support other full-attention pools and packed draft KV.
     full_kv_pool = kvcache.full_kv_pool
-    if (
-        type(kvcache) is not HybridLinearKVPool
-        or type(full_kv_pool) not in (MLATokenToKVPool, DSATokenToKVPool)
-        or params.mtp_draft_device_pools
+    if type(kvcache) is not HybridLinearKVPool or type(full_kv_pool) not in (
+        MLATokenToKVPool,
+        DSATokenToKVPool,
     ):
         raise ValueError(
             "The direct external linker supports FULL + MAMBA models only with a "
-            "plain MLA or DSA pool, without packed draft KV."
+            "plain MLA or DSA pool."
+        )
+    draft_pools = [
+        draft.layer_router.wrapped_view() or draft
+        for draft in params.mtp_draft_device_pools
+    ]
+    if any(
+        type(draft) not in (MLATokenToKVPool, DSATokenToKVPool)
+        or draft.page_size != full_kv_pool.page_size
+        or (
+            type(draft) is DSATokenToKVPool
+            and type(full_kv_pool) is not DSATokenToKVPool
+        )
+        for draft in draft_pools
+    ):
+        raise ValueError(
+            "Packed draft KV must follow the target's MLA/DSA page layout."
         )
     parallel = get_parallel()
     dcp_size = parallel.attn_dcp_size
@@ -738,13 +880,21 @@ def _build_mamba_device_pool_group(
     full_mapping = _stage_local_layer_mapping(
         kvcache.full_attention_layer_id_mapping, kvcache.start_layer
     )
+    full_buffers = full_kv_pool.kv_buffer
+    draft_buffers = [buffer for draft in draft_pools for buffer in draft.kv_buffer]
     entries = [
         DevicePoolEntry(
             name=PoolName.KV,
             indices_from_pool=PoolName.KV,
             device_pool=full_kv_pool,
-            components=[full_kv_pool.kv_buffer],
-            layer_mapping=full_mapping,
+            components=[[*full_buffers, *draft_buffers]],
+            draft_buffer_owners=[
+                draft for draft in draft_pools for _ in draft.kv_buffer
+            ],
+            layer_mapping=_with_draft_buffers(
+                full_mapping,
+                range(len(full_buffers), len(full_buffers) + len(draft_buffers)),
+            ),
             page_size=page_size // dcp_size,
             rows_are_pages=False,
             tp_replicated=True,
@@ -752,7 +902,9 @@ def _build_mamba_device_pool_group(
             index_mapper=dcp_mapper,
         ),
         _mamba_device_pool_entry(
-            params.token_to_kv_pool_allocator.state, kvcache.start_layer
+            params.token_to_kv_pool_allocator.state,
+            kvcache.start_layer,
+            params.mtp_draft_mamba_pools,
         ),
     ]
     if type(full_kv_pool) is DSATokenToKVPool:
@@ -765,18 +917,40 @@ def _build_mamba_device_pool_group(
                 layer for layer, buffer in enumerate(buffers) if buffer.numel()
             )
         }
-        if active:
+        draft_indexers = [
+            (draft, buffer)
+            for draft in draft_pools
+            if type(draft) is DSATokenToKVPool
+            for buffer in draft.index_k_with_scale_buffer
+            if buffer.numel()
+        ]
+        if active or draft_indexers:
+            if dcp_sharded and not dsa_shards_index_k():
+                raise ValueError(
+                    "The direct external linker requires sharded DSA index-K "
+                    "when attention DCP is enabled."
+                )
+            indexer_mapping = {
+                layer: active[index]
+                for layer, index in full_mapping.items()
+                if index in active
+            }
+            draft_rows = range(len(active), len(active) + len(draft_indexers))
+            if indexer_mapping:
+                indexer_mapping = _with_draft_buffers(indexer_mapping, draft_rows)
+            else:
+                indexer_mapping = {max(full_mapping): tuple(draft_rows)}
             entries.append(
                 DevicePoolEntry(
                     name=PoolName.INDEXER,
                     indices_from_pool=PoolName.KV,
                     device_pool=full_kv_pool,
-                    components=[[buffers[layer] for layer in active]],
-                    layer_mapping={
-                        layer: active[index]
-                        for layer, index in full_mapping.items()
-                        if index in active
-                    },
+                    components=[
+                        [buffers[layer] for layer in active]
+                        + [buffer for _, buffer in draft_indexers]
+                    ],
+                    draft_buffer_owners=[draft for draft, _ in draft_indexers],
+                    layer_mapping=indexer_mapping,
                     page_size=page_size // dcp_size,
                     rows_are_pages=True,
                     tp_replicated=True,

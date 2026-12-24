@@ -9,7 +9,7 @@ for every group. Both are config-parsing paths, so these tests run on CPU.
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import ast
 import re
@@ -313,6 +313,28 @@ class TestMixedPrecisionFormat(CustomTestCase):
         self.assertEqual(expert_scheme["format"], "nvfp4-pack-quantized")
         self.assertEqual(expert_scheme["weights"].num_bits, 4)
         self.assertEqual(expert_scheme["input_activations"].num_bits, 4)
+
+
+class TestMixedBlockLayout(CustomTestCase):
+    def test_global_block_size_requires_all_weighted_groups_blocked(self):
+        block = dict(
+            FP8_GROUP,
+            targets=["q_proj"],
+            weights=dict(
+                FP8_GROUP["weights"], strategy="block", block_structure=[128, 128]
+            ),
+            input_activations=dict(
+                FP8_GROUP["input_activations"], strategy="group", group_size=128
+            ),
+        )
+        for other, expected in [
+            (FP8_GROUP, None),
+            (dict(block, targets=["kv_b_proj"]), [128, 128]),
+        ]:
+            config = CompressedTensorsConfig.from_config(
+                _mixed_precision_config(block, other)
+            )
+            self.assertEqual(config.weight_block_size, expected)
 
 
 # Layer-0 excerpt of cyankiwi/GLM-4.5-Air-AWQ-4bit's ignore list. Glm4Moe declares

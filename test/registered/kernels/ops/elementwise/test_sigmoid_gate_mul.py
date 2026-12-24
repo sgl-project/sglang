@@ -109,5 +109,28 @@ def test_sigmoid_gate_mul_head_strided_gate_round_sigmoid_is_bit_exact():
     assert torch.equal(out, ref)
 
 
+def test_sigmoid_gate_mul_fp8_attn_output_writes_gate_dtype():
+    from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
+
+    num_tokens, num_heads, head_dim = 37, 8, 256
+    torch.manual_seed(0)
+    q_gate = torch.randn(
+        num_tokens, num_heads, 2 * head_dim, dtype=torch.bfloat16, device=DEVICE
+    )
+    _, gate = torch.chunk(q_gate, 2, dim=-1)
+    x = (torch.randn(num_tokens, num_heads * head_dim, device=DEVICE) * 100).clamp(
+        -448, 448
+    )
+    x8 = x.to(torch.float8_e4m3fn)
+    x8_orig = x8.view(torch.uint8).clone()
+    ref = (x8.float() * torch.sigmoid(gate.reshape(num_tokens, -1).float())).to(
+        torch.bfloat16
+    )
+    out = fused_sigmoid_mul(x8, gate, inplace=True)
+    assert out.dtype == torch.bfloat16 and out.shape == x8.shape
+    assert torch.equal(x8.view(torch.uint8), x8_orig)
+    torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-2)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

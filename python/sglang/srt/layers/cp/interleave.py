@@ -221,6 +221,11 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
     def shard_position_ids(self, positions: Any, forward_batch) -> Any:
         metadata = forward_batch.attn_cp_metadata
+        if positions.ndim == 2:
+            # (3, num_tokens) mRoPE positions: shard the token axis, keep the rows.
+            tokens_major = positions[:, : metadata.total_seq_lens].t()
+            local_positions = self._interleave_shard(tokens_major).t().contiguous()
+            return pad_local_rows(local_positions, metadata, dim=-1)
         local_positions = self._interleave_shard(positions[: metadata.total_seq_lens])
         return pad_local_rows(local_positions, metadata, dim=0)
 
@@ -455,7 +460,6 @@ class DSAInterleaveCPIndexerOverlap:
             DeepseekSparseAttnBackend,
             uses_raw_fp8_dsa_kv_layout,
         )
-        from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
         from sglang.srt.model_executor.forward_context import get_attn_backend
         from sglang.srt.utils import is_cuda
 
@@ -468,9 +472,7 @@ class DSAInterleaveCPIndexerOverlap:
             return False
         if not attention._fuse_rope_for_trtllm_mla(self.forward_batch):
             return True
-        backend = get_attn_backend()
-        if isinstance(backend, TboAttnBackend):
-            backend = backend.primary
+        backend = get_attn_backend().resolve(self.forward_batch.forward_mode)
         return (
             isinstance(backend, DeepseekSparseAttnBackend)
             and uses_raw_fp8_dsa_kv_layout(backend.dsa_prefill_impl)

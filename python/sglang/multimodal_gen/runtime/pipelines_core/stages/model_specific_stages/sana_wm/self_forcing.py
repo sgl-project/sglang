@@ -30,7 +30,7 @@ from dataclasses import dataclass
 
 import torch
 
-from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.cache import (
     _NUM_STREAM_CACHE_SLOTS,
     _SLOT_CAM_K,
     _SLOT_CAM_V,

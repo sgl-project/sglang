@@ -1,6 +1,6 @@
 ---
 title: "SynthID Text Watermarking"
-description: "Configure per-request SynthID Text watermarking for ordinary and EAGLE or EAGLE3 speculative generation."
+description: "Configure per-request SynthID Text watermarking for ordinary generation and EAGLE, EAGLE3, or DFLASH speculative decoding."
 ---
 
 SGLang supports the [SynthID Text](https://github.com/google-deepmind/synthid-text) tournament watermark on NVIDIA CUDA. Watermarking is per request and OFF by default; watermarked and unwatermarked requests share batches.
@@ -56,7 +56,7 @@ Unwatermarked rows in the same batch draw the same tokens as on a server without
 
 ## Speculative decoding
 
-SynthID supports EAGLE and EAGLE3 with `--speculative-eagle-topk 1`, `--speculative-use-rejection-sampling`, and at most 8 `--speculative-num-draft-tokens`:
+SynthID supports EAGLE and EAGLE3 with `--speculative-eagle-topk 1`, the default acceptance thresholds of 1, and at most 8 `--speculative-num-draft-tokens`.
 
 ```bash
 python -m sglang.launch_server \
@@ -66,13 +66,14 @@ python -m sglang.launch_server \
   --speculative-num-steps 3 \
   --speculative-eagle-topk 1 \
   --speculative-num-draft-tokens 4 \
-  --speculative-use-rejection-sampling \
   --enable-watermark \
   --watermark-algorithm synthid \
   --watermark-config /run/secrets/synthid.json
 ```
 
-The watermark applies to the target distribution at verification; the draft model proposes as usual. Rejection sampling then emits tokens from the watermarked target distribution, and only accepted tokens, including the bonus token, advance a request's watermark state.
+For DFLASH, set `--speculative-algorithm DFLASH`, the matching `--speculative-draft-model-path`, and a `--speculative-dflash-block-size` of at most 8. Use the default acceptance thresholds of 1 and request `min_p=0`. DFLASH uses its own sampled block verifier.
+
+The watermark applies to the target distribution at verification. The draft model proposes as usual. Only emitted tokens, including corrections and bonus tokens, advance a request's watermark state.
 
 ## Unsupported configurations
 
@@ -81,7 +82,7 @@ The watermark applies to the target distribution at verification; the draft mode
 - `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION`;
 - `--rl-on-policy-target`, since the watermark changes the sampling distribution.
 
-The restrictions of `--enable-watermark` that hold for every algorithm, such as PD disaggregation and custom logit processors, are listed under [Compatibility](/docs/advanced_features/text_watermarking#compatibility).
+Configure matching SynthID settings on both workers for PD disaggregation with PP1. Decode replays the committed output tokens, including the first token sampled on prefill, to recover the context and repetition history exactly. Shared restrictions, including custom logit processors, are listed under [Compatibility](/docs/advanced_features/text_watermarking#compatibility).
 
 ## State and detection
 

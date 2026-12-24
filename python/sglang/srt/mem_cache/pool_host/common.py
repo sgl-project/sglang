@@ -11,7 +11,7 @@ import time
 import weakref
 from collections import defaultdict
 from functools import lru_cache
-from typing import Callable, Union
+from typing import Callable, Optional, Union
 
 import torch
 
@@ -487,18 +487,26 @@ def _log_hip_owned_host_pool() -> None:
         )
 
 
+def hip_host_memory_is_gtt(
+    allocator: Optional[Union[HostTensorAllocator, type[HostTensorAllocator]]],
+) -> bool:
+    """Whether host memory pinned through ``allocator`` (an instance or its class)
+    is hipHostMalloc'd GTT memory, which HSA_USERPTR_FOR_PAGED_MEM=0 selects on ROCm."""
+    allocator_cls = allocator if isinstance(allocator, type) else type(allocator)
+    return (
+        _is_hip
+        and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
+        # Any other caller owns its backing (shm fds, registered buffers): USERPTR.
+        and allocator_cls is HostTensorAllocator
+    )
+
+
 def _uses_hip_owned_host_memory(
     pin_memory: bool, allocator: HostTensorAllocator
 ) -> bool:
     # hipHostRegister memory is USERPTR even with HSA_USERPTR_FOR_PAGED_MEM=0; any page
     # migration in it stalls every GPU queue while KFD revalidates. GTT never migrates.
-    return (
-        _is_hip
-        and pin_memory
-        # Storage allocators own their backing (shm fds, registered transfer buffers).
-        and type(allocator) is HostTensorAllocator
-        and os.environ.get("HSA_USERPTR_FOR_PAGED_MEM") == "0"
-    )
+    return pin_memory and hip_host_memory_is_gtt(allocator)
 
 
 def alloc_owned_host_tensor(

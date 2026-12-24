@@ -62,7 +62,8 @@ class MpsPlatform(Platform):
     def get_current_memory_usage(
         cls, device: torch.types.Device | None = None
     ) -> float:
-        return 0.0
+        # Driver allocation includes resident cached MPS buffers.
+        return float(torch.mps.driver_allocated_memory())
 
     @classmethod
     def get_available_gpu_memory(

@@ -8,7 +8,7 @@ from sglang.test.ascend.e2e.test_npu_performance_utils import (
 )
 from sglang.test.ci.ci_register import register_npu_ci
 
-register_npu_ci(est_time=3600, suite="extra-c-perf-test-16-npu-a3")
+register_npu_ci(est_time=3600, suite="extra-c-perf-test-16-npu-a3", nightly=True)
 register_npu_ci(est_time=3600, suite="nightly-perf-test-16-npu-a3", nightly=True)
 
 QWEN3_5_397B_A17B_ENVS = {
@@ -17,12 +17,8 @@ QWEN3_5_397B_A17B_ENVS = {
     "STREAMS_PER_DEVICE": "32",
     "ASCEND_USE_FIA": "1",
     "SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK": "128",
-    "DEEPEP_HYBRID_DEPLOYMENT": "1",
     "DEEPEP_HCCL_BUFFSIZE": "2200",
-    "DEEPEP_NORMAL_LONG_SEQ_ROUND": "6",
-    "DEEP_NORMAL_MODE_USE_INT8_QUANT": "1",
     "GDN_ATTN_BACKEND_TRITON": "1",
-    "DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS": "3584",
     "HCCL_OP_EXPANSION_MODE": "AIV",
     "HCCL_SOCKET_IFNAME": "lo",
     "GLOO_SOCKET_IFNAME": "lo",
@@ -71,9 +67,9 @@ QWEN3_5_397B_A17B_3K5_1K5_OTHER_ARGS = [
     "modelslim",
     "--enable-multimodal",
     "--moe-a2a-backend",
-    "deepep",
-    "--deepep-mode",
-    "auto",
+    "ascend_ops",
+    "--moe-ascend-ops-config",
+    '{"prefill": "alltoallv", "decode": "low_latency"}',
     "--mm-attention-backend",
     "ascend_attn",
     "--dtype",

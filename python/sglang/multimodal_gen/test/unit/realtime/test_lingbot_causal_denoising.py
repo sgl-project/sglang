@@ -983,10 +983,10 @@ def test_lingbot_qkv_pack_is_freed_by_layerwise_release(monkeypatch):
     """release_layer() must drop the packed QKV allocation: the block may not
     keep its own reference to it, and the fused path must repack after the
     layer is prefetched again."""
-    from sglang.multimodal_gen.runtime.managers.memory_managers import (
-        layerwise_offload as layerwise_offload_mod,
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
+        manager as layerwise_offload_mod,
     )
-    from sglang.multimodal_gen.test.unit.test_layerwise_offload import (
+    from sglang.multimodal_gen.test.unit.memory.test_layerwise_offload import (
         _FakeDeviceModule,
     )
 

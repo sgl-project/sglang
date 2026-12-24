@@ -6,8 +6,6 @@ import json
 import unittest
 from types import SimpleNamespace
 
-from fastapi.responses import ORJSONResponse
-
 from sglang.srt.configs.unlimited_ocr_v2 import UocrDocumentConfig
 from sglang.srt.entrypoints.openai.protocol import (
     ChatCompletionRequest,
@@ -22,10 +20,11 @@ from sglang.srt.models.unlimited_ocr_v2_support.retained_window import (
     RetainedWindow,
 )
 from sglang.srt.runtime_context import get_context
+from sglang.srt.utils.json_response import ORJSONResponse
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 def _plan_batches(

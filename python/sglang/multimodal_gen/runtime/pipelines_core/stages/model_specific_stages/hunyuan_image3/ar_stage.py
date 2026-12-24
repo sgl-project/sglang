@@ -18,6 +18,7 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_group,
     model_parallel_is_initialized,
 )
+from sglang.multimodal_gen.runtime.loader.weights.hub import load_dict
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
@@ -35,7 +36,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import load_dict
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.vision import load_image
 
@@ -271,7 +271,6 @@ class HunyuanImage3AR(PipelineStage):
         self._custom_tokenizer = HunyuanImage3TokenizerWrapper(tokenizer)
         self._gen_config_cache: dict | None = None
         self._cache_dit_adapter = None
-        self._cache_dit_num_steps: int | None = None
 
     def _generation_config(self) -> dict:
         if self._gen_config_cache is None:
@@ -351,7 +350,6 @@ class HunyuanImage3AR(PipelineStage):
             )
         # Refresh every batch: a new generation resets cache-dit's step counter.
         refresh_context_on_transformer(self._cache_dit_adapter, num_inference_steps)
-        self._cache_dit_num_steps = num_inference_steps
 
     def _backbone_forward(
         self,

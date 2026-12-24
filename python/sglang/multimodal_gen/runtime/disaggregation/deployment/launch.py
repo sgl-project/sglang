@@ -13,6 +13,9 @@ from sglang.multimodal_gen.runtime.disaggregation.deployment.plan import (
     ExecutionPlan,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+    resolve_sampling_params_cls,
+)
 from sglang.multimodal_gen.runtime.managers.worker_bootstrap import (
     ServerArgsPayload,
     bootstrap_stage_role,
@@ -23,7 +26,7 @@ from sglang.multimodal_gen.runtime.utils.common import parse_tcp_host_port
 
 def launch_stage_deployment(server_args: ServerArgs):
     # the launcher owns process startup and shutdown; reuse it rather than fork it
-    from sglang.multimodal_gen.runtime import launch_server as launcher
+    from sglang.multimodal_gen.runtime.entrypoints import launch_server as launcher
 
     if server_args.disagg_timeout <= 0 or server_args.disagg_max_slots_per_instance < 1:
         raise ValueError("Deployment timeout and capacity must be positive")
@@ -42,6 +45,7 @@ def launch_stage_deployment(server_args: ServerArgs):
             server_args.model_path,
             backend=server_args.backend,
             model_id=server_args.model_id,
+            revision=server_args.revision,
         ).pipeline_cls
     )
     deployment = Deployment.load(server_args.stage_deployment)
@@ -139,6 +143,7 @@ def launch_stage_deployment(server_args: ServerArgs):
         server_args.disagg_timeout,
         server_args.disagg_max_slots_per_instance,
         dispatch_policy=server_args.disagg_dispatch_policy,
+        sampling_params_cls=resolve_sampling_params_cls(server_args),
     )
     server.start(server_args.scheduler_endpoint_for(0))
     try:

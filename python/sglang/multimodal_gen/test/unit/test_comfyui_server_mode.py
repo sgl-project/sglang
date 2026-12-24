@@ -388,10 +388,11 @@ def _capture_video_request(client, **kwargs):
     seen = {}
 
     def fake_post(url, json=None, headers=None, timeout=None, files=None, data=None):
-        seen["files"] = files and {
-            key: (name, fh.read(), content_type)
-            for key, (name, fh, content_type) in files.items()
-        }
+        seen["parts"] = [
+            (key, (name, fh if isinstance(fh, bytes) else fh.read(), content_type))
+            for key, (name, fh, content_type) in (files or [])
+        ]
+        seen["files"] = dict(seen["parts"]) if files else None
         seen["data"] = data
         seen["json"] = json
         return _Response({"id": "job-1"})

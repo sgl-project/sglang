@@ -8,10 +8,11 @@ import pytest
 import torch
 
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _CPU = types.SimpleNamespace(device=torch.device("cpu"))
 
@@ -27,9 +28,12 @@ def _mrope_positions(*, positions, mm_inputs, verify_lens=None):
         )
     )
     forward_batch = types.SimpleNamespace(
-        seq_lens=torch.zeros(len(mm_inputs)), ragged_verify_layout=layout
+        forward_mode=ForwardMode.TARGET_VERIFY,
+        seq_lens=torch.zeros(len(mm_inputs)),
+        ragged_verify_layout=layout,
     )
     batch = types.SimpleNamespace(
+        reqs=[types.SimpleNamespace(eviction_request=None) for _ in mm_inputs],
         multimodal_inputs=mm_inputs,
         spec_info=types.SimpleNamespace(positions=positions),
     )

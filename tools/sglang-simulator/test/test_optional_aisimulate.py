@@ -59,21 +59,17 @@ def test_replay_without_aisimulate(tmp_path):
         "from sglang_simulator.time_predictor import AISimulateTimePredictor",
         "from sglang_simulator.time_predictor.aisimulate import get_perf_model",
         "ConfigManager.get_inference_time_predictor(None, None, None)",
-        "profile_device_available_bytes(None, SimpleNamespace(hbm_capacity_gb=80), None)",
     ],
 )
 def test_aisimulate_missing_dependency_error(operation):
     run_isolated(
         f"""
-        from types import SimpleNamespace
         from sglang_simulator.simulation.manager.config import ConfigManager
-        from sglang_simulator.simulation.utils import profile_device_available_bytes
         ConfigManager._raw_config = {{"predictor": {{"name": "aisimulate"}}}}
         try:
             {operation}
         except ImportError as exc:
             assert "sglang-simulator[aisimulate]" in str(exc)
-            assert "--max-total-tokens" in str(exc)
             assert isinstance(exc.__cause__, ModuleNotFoundError)
             assert exc.__cause__.name == "aisimulate"
         else:

@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/_invariance.py at 2e8256a9b (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/_invariance.py at 6f4f919e0 (MIT); see kernels/README.md.
 """Bitwise-invariance request types for `tlx.ops`.
 
 `BitwiseInvarianceSpec` names the logical dimensions that may vary across

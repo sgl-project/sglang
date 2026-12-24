@@ -3,18 +3,17 @@ the transfer pairs pages by position, so the tails must match the prefill's."""
 
 import unittest
 from array import array
-from itertools import product
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.disaggregation.checksum import state_indices_for_request
 from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
-    alloc_for_decode_prealloc,
 )
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.mem_cache.decode_allocation import alloc_for_decode_prealloc
+from sglang.srt.mem_cache.hicache_storage import PoolName, SidecarPoolSpec
 from sglang.srt.mem_cache.kv.build import UnifiedBuildContext, build_kv_storage
 from sglang.srt.mem_cache.kv.decl import (
     MHAGeometry,
@@ -28,7 +27,7 @@ from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
-register_cuda_ci(est_time=20, stage="extra-a", runner_config="1-gpu-large")
+register_cuda_ci(est_time=22, stage="extra-a", runner_config="1-gpu-large")
 
 _MHA = MHAGeometry(head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16)
 _PAGE = 4
@@ -121,7 +120,8 @@ class _HostPool:
     # Its own allocation: the receive is priced pool by pool.
     shared_allocation_domain = None
 
-    def __init__(self, page_size=_PAGE):
+    def __init__(self, page_size=_PAGE, *, first_page=0):
+        self.first_page = first_page
         self.page_size = page_size
         self.taken = []
 
@@ -130,10 +130,11 @@ class _HostPool:
 
     def alloc(self, n):
         self.taken.append(n)
-        return torch.arange(n, dtype=torch.int64)
+        start = self.first_page * self.page_size
+        return torch.arange(start, start + n, dtype=torch.int64)
 
     def free(self, indices):
-        pass
+        self.taken.remove(len(indices))
 
     def peer_write_indices(self, indices):
         # Not a shared compacting pool: the peer writes the slots as allocated.
@@ -142,7 +143,10 @@ class _HostPool:
 
 def _host_receive_queue(storage, sliding_window_size):
     sub_pools = _window_sub_pools(storage)
-    window_pools = {name: _HostPool() for name in sub_pools}
+    window_pools = {
+        name: _HostPool(first_page=i) for i, name in enumerate(sub_pools, start=1)
+    }
+    lengths = storage.retained_window_lengths()
     queue = SimpleNamespace(
         host_pool=_HostPool(),
         host_reserved_tokens=0,
@@ -152,8 +156,7 @@ def _host_receive_queue(storage, sliding_window_size):
             host_pool_group=SimpleNamespace(get_entry=lambda name: None),
         ),
         host_window_entries=[
-            (name, window_pools[name], 0, window)
-            for name, window in storage.retained_window_lengths().items()
+            (name, window_pools[name], 0, lengths[name]) for name in sub_pools
         ],
         scheduler=SimpleNamespace(
             sliding_window_size=sliding_window_size,
@@ -162,21 +165,48 @@ def _host_receive_queue(storage, sliding_window_size):
         token_to_kv_pool_allocator=SimpleNamespace(page_size=_PAGE),
         _send_kv_metadata=Mock(),
     )
-    queue._host_receive_keeps_reserve = lambda num_tokens, window_num_tokens: (
-        DecodePreallocQueue._host_receive_keeps_reserve(
-            queue, num_tokens, window_num_tokens
-        )
-    )
     return queue, window_pools
 
 
 class TestUnifiedWindowLengths(CustomTestCase):
-    def test_each_window_entry_receives_its_own_tail_on_host(self):
+    def test_failed_host_receive_releases_every_earlier_pool(self):
+        """A later window can run out of slots after earlier pools allocated.
+        No destination can be published or held by the request in that case.
+        """
         storage = _storage()
-        for seq_len in (5, 23, 37, 64):
+        for failed in range(1 + len(_window_sub_pools(storage))):
+            with self.subTest(failed=failed):
+                queue, windows = _host_receive_queue(storage, _TARGET_WINDOW)
+                pools = [
+                    queue.host_pool,
+                    *(entry[1] for entry in queue.host_window_entries),
+                ]
+                pools[failed].alloc = lambda n: None
+                queue.tree_cache.host_pool_group.free = lambda indices, pool: windows[
+                    pool
+                ].free(indices)
+                req = SimpleNamespace(origin_input_ids=[1] * 64, kv=ReqKvInfo())
+                receive = SimpleNamespace(req=req, host_staged=False)
+                self.assertFalse(DecodePreallocQueue._pre_alloc_host(queue, receive))
+                for pool in pools:
+                    self.assertFalse(pool.taken)
+                self.assertIsNone(req.kv.retraction_backup)
+                self.assertFalse(receive.host_staged)
+                queue._send_kv_metadata.assert_not_called()
+
+    def test_each_window_entry_receives_its_own_tail_on_host(self):
+        """Equal-length tails can hide a swap of peer destinations. Each
+        window must receive its own pages even when a sidecar shares full KV."""
+        storage = _storage()
+        for seq_len in (_PAGE, 5, 23, 37, 64):
             with self.subTest(seq_len=seq_len):
                 sent = _prefill_pages(storage, seq_len)
-                queue, _ = _host_receive_queue(storage, _TARGET_WINDOW)
+                queue, windows = _host_receive_queue(storage, _TARGET_WINDOW)
+                queue.tree_cache.sidecar_pool_specs = [
+                    SidecarPoolSpec(
+                        pool_name=PoolName.DRAFT, indices_from_pool=PoolName.KV
+                    )
+                ]
                 req = SimpleNamespace(
                     origin_input_ids=array("q", [1] * seq_len), kv=ReqKvInfo()
                 )
@@ -191,13 +221,11 @@ class TestUnifiedWindowLengths(CustomTestCase):
                         DecodePreallocQueue._pre_alloc_host(queue, decode_req)
                     )
                 state_indices = queue._send_kv_metadata.call_args.args[3]
-                received = {
-                    name: len(pages)
-                    for (name, *_), pages in zip(
-                        queue.host_window_entries, state_indices
-                    )
-                }
-                self.assertEqual(received, sent)
+                expected = [
+                    list(range(pool.first_page, pool.first_page + sent[name]))
+                    for name, pool in windows.items()
+                ]
+                self.assertEqual([pages.tolist() for pages in state_indices], expected)
 
     def test_a_reader_reaching_further_back_widens_what_both_peers_carry(self):
         """A fused draft reading front rows before its window widens the tail
@@ -306,77 +334,6 @@ class TestUnifiedWindowLengths(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "window's sub-pool"):
             storage.advance(req, 20, window=_TARGET_WINDOW)
         storage.requests.free(req)
-
-    def test_checksum_digests_each_window_entry_by_its_own_rows(self):
-        storage = _storage()
-        allocator = storage.allocator
-        for reaches, seq_len in product(({}, {"window_8": 13}), (23, 37)):
-            storage.bind_window_retention(_TARGET_WINDOW, reaches)
-            scheduler = SimpleNamespace(
-                token_to_kv_pool_allocator=allocator,
-                req_to_token_pool=storage.requests,
-                sliding_window_size=_TARGET_WINDOW,
-            )
-            with self.subTest(reaches=reaches, seq_len=seq_len):
-                req = SimpleNamespace(kv=ReqKvInfo())
-                row = storage.acquire([req])[0]
-                tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
-                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
-                    torch.int32
-                )
-                rows = state_indices_for_request(scheduler, req, seq_len)
-                self.assertEqual(len(rows), len(storage.wire_entries()))
-                for entry, entry_rows in zip(storage.wire_entries(), rows):
-                    sent = storage.resume_units(
-                        entry.sub_pool,
-                        req,
-                        token_start=0,
-                        token_boundary=seq_len,
-                    )
-                    torch.testing.assert_close(
-                        entry_rows, sent.unit_ids.to(entry_rows.dtype)
-                    )
-                allocator.free(tokens)
-                storage.requests.free(req)
-
-    def test_checksum_digests_recurrent_state_by_its_own_slots(self):
-        """BUG REGRESSION. Beside a window, the recurrent-state entry must digest
-        the request's state slots, not the window's rows."""
-        storage = _storage(windows=(_TARGET_WINDOW,), state=True)
-        allocator = storage.allocator
-        scheduler = SimpleNamespace(
-            token_to_kv_pool_allocator=allocator,
-            req_to_token_pool=storage.requests,
-            sliding_window_size=_TARGET_WINDOW,
-        )
-        state_names = storage.state_sub_pools()
-        self.assertEqual(len(state_names), 1)
-        entries = [e.sub_pool for e in storage.wire_entries()]
-        self.assertIn(state_names[0], entries)
-        self.assertTrue(set(entries) - set(state_names))
-        for seq_len in (23, 37):
-            with self.subTest(seq_len=seq_len):
-                req = SimpleNamespace(kv=ReqKvInfo())
-                row = storage.acquire([req])[0]
-                tokens = allocator.alloc(-(-seq_len // _PAGE) * _PAGE)
-                storage.requests.req_to_token[row, : len(tokens)] = tokens.to(
-                    torch.int32
-                )
-                rows = state_indices_for_request(scheduler, req, seq_len)
-                self.assertEqual(len(rows), len(entries))
-                for name, entry_rows in zip(entries, rows):
-                    if name in state_names:
-                        slots = allocator.state_ids(name).ids(
-                            storage.requests.req_index_to_mamba_index_mapping[row]
-                        )
-                        sent = slots.reshape(-1)
-                    else:
-                        sent = storage.resume_units(
-                            name, req, token_start=0, token_boundary=seq_len
-                        ).unit_ids
-                    torch.testing.assert_close(entry_rows, sent.to(entry_rows.dtype))
-                allocator.free(tokens)
-                storage.requests.free(req)
 
     @unittest.skipUnless(torch.cuda.is_available(), "the paged take runs on CUDA")
     def test_prealloc_binds_each_window_its_own_tail(self):

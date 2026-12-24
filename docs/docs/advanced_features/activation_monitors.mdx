@@ -25,12 +25,12 @@ caller owns thresholds and any action taken on a score.
 
 | Capability | Native scoring | Sidecar scoring |
 | --- | --- | --- |
-| Stateless probes | ✅ | ✅ |
-| Stateful probes | ❌ | ✅ |
-| Eager execution and CUDA graphs | ✅ | ✅ |
-| Aggregate serving and tensor parallelism | ✅ | ✅ |
-| Speculative decoding | ✅ | ✅ |
-| Disaggregation (PD) | ❌ | ✅ Mooncake and NIXL, matching attention-TP sizes |
+| Stateless probes | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> |
+| Stateful probes | <span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /> | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> |
+| Eager execution and CUDA graphs | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> |
+| Aggregate serving and tensor parallelism | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> |
+| Speculative decoding | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> | <span className="sg-st sg-st-ok" role="img" aria-label="Supported" title="Supported" /> |
+| Disaggregation (PD) | <span className="sg-st sg-st-no" role="img" aria-label="Not supported" title="Not supported" /> | <span className="sg-st-pair"><span className="sg-st sg-st-ok" aria-hidden="true" /><span>Mooncake and NIXL, matching attention-TP sizes</span></span> |
 
 Supported speculative algorithms are EAGLE, EAGLE3, STANDALONE and DFLASH.
 

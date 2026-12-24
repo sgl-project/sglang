@@ -206,6 +206,8 @@ def _activation_fn(activation):
     if activation == "gelu":
         # matches the erf gelu the kernel computes
         return functools.partial(GeluAndMul, approximate="none")
+    if activation == "relu2":
+        return lambda x: F.relu(x).square()
     raise ValueError(f"Unsupported activation: {activation}")
 
 
@@ -447,7 +449,6 @@ class MXFP4QuantizeUtil:
             return new_data
 
         original_shape = input.shape
-        original_dtype = input.dtype
         input = input.view(-1, cls.block_size)
         # get scales
         input_amax = input.abs().max(dim=-1, keepdim=True).values

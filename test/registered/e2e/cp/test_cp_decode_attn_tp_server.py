@@ -242,7 +242,8 @@ class TestCpDecodeAttnTpServer(CustomTestCase):
             "--enable-prefill-cp",
             "--cp-strategy",
             "interleave",
-            "--enable-cp-decode-attn-tp",
+            "--cp-decode-attn-mode",
+            "tp",
             "--speculative-algorithm",
             "EAGLE",
             "--speculative-num-steps",
@@ -316,7 +317,7 @@ class TestCpDecodeAttnTpServer(CustomTestCase):
                     for key, expected in {
                         "tp_size": TP_SIZE,
                         "attn_cp_size": TP_SIZE,
-                        "enable_cp_decode_attn_tp": True,
+                        "cp_decode_attn_mode": "tp",
                         "enable_prefill_cp": True,
                         "cp_strategy": "interleave",
                         "speculative_algorithm": "EAGLE",

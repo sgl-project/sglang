@@ -173,6 +173,7 @@ class KimiMoE(nn.Module):
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 reduce_results=False,
+                prefix=add_prefix("shared_experts", prefix),
             )
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -684,7 +685,7 @@ class KimiDecoderLayer(nn.Module):
                 config=config,
                 quant_config=quant_config,
                 layer_idx=layer_idx,
-                prefix=f"{prefix}.mlp",
+                prefix=add_prefix("block_sparse_moe", prefix),
                 alt_stream=self.alt_stream,
             )
             self.mlp = self.block_sparse_moe

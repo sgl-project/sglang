@@ -12,6 +12,7 @@ It does not call any DSV4 backend, FlashMLA, or DSV4 Triton kernel.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -470,6 +471,11 @@ class MockDSV4ModelRunner:
     @property
     def mambaish_config(self):
         return None
+
+    def model_context(self):
+        # No per-model values are resolved for this runner, so its model scope
+        # selects nothing.
+        return nullcontext()
 
 
 class ProjectedDSV4Attention(nn.Module):

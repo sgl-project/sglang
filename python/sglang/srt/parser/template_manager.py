@@ -201,6 +201,17 @@ class TemplateManager:
                     logger.info(
                         f"Using default HuggingFace chat template with detected content format: {self._jinja_template_content_format}"
                     )
+                elif (
+                    getattr(
+                        tokenizer_manager.model_config.hf_config, "model_type", None
+                    )
+                    == "qwen4_exp"
+                ):
+                    self._jinja_template_content_format = "openai"
+                    logger.info(
+                        "No chat template found, using 'openai' content format "
+                        "for the Qwen4 tokenizer"
+                    )
                 else:
                     # Default to string content format if no template was found
                     self._jinja_template_content_format = "string"
@@ -328,7 +339,10 @@ class TemplateManager:
         """Load a Jinja template file."""
         with open(template_path, "r") as f:
             chat_template = "".join(f.readlines()).strip("\n")
-        tokenizer_manager.tokenizer.chat_template = chat_template.replace("\\n", "\n")
+        if tokenizer_manager.tokenizer is not None:
+            tokenizer_manager.tokenizer.chat_template = chat_template.replace(
+                "\\n", "\n"
+            )
         self._chat_template_name = None
         # Detect content format from the loaded template
         self._jinja_template_content_format = detect_jinja_template_content_format(

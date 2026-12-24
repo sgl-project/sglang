@@ -50,8 +50,11 @@ or a daily build tag if you need the latest development changes. Daily builds ca
 `quay.io/ascend/sglang:main-cann9.2.0-a3` (A3 Series) and `quay.io/ascend/sglang:main-cann9.2.0-950` (950PR/DT Series).
 </Tip>
 
-If you have already downloaded model weights to a local path (e.g., `/path/to/model`), mount the path into the container by
-adding `--volume /path/to/model:/path/to/model` to the `docker run` command below.
+Downloading model weights in advance is optional — SGLang downloads them automatically when the server starts. Weights
+downloaded inside the container are cached on the host under `~/.cache/huggingface` via the `~/.cache/` mount in the
+`docker run` command below, so they are reused in later containers. If the weights are already available at a local
+path (e.g., `/path/to/model`), mount that path into the container by adding
+`--volume /path/to/model:/path/to/model` to the `docker run` command below.
 
 The command requires [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
 on the host; it selects all NPUs of the node with `ASCEND_VISIBLE_DEVICES`.
@@ -101,8 +104,9 @@ The SGLang server is installed in the container by default. You can use `pip sho
 
 ### Start SGLang server
 
-SGLang will automatically download the model from Hugging Face. If the model is already downloaded to a local path
-(and has been mounted into the container), use that path directly like `--model-path /path/to/model`.
+SGLang will automatically download the model weights from Hugging Face. If the weights were pre-downloaded and mounted
+into the container as described above, pass the container-side mount path (the second field of
+`--volume <host-path>:<container-path>`) to `--model-path`, e.g., `--model-path /path/to/model`.
 
 ```shell Command
 # Set HF_ENDPOINT to a mirror site if network is not available
@@ -112,7 +116,7 @@ export HF_ENDPOINT=https://hf-mirror.com
 export HF_TOKEN=<secret>
 
 # Start SGLang server
-# It may take several minutes to download the model on the first run
+# It may take several minutes to download the model weights on the first run
 sglang serve --model-path Qwen/Qwen2.5-7B-Instruct --attention-backend ascend &
 ```
 

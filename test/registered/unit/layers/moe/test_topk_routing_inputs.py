@@ -1,7 +1,10 @@
 """Routing follows the owning layer and active batch across target/draft and TBO."""
 
+import inspect
+import sys
 import unittest
-from types import SimpleNamespace
+from enum import IntEnum
+from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -27,7 +30,6 @@ from sglang.srt.layers.moe.topk import (
 )
 from sglang.srt.layers.moe.utils import (
     MoeRunnerBackend,
-    draft_model_build_scope,
     initialize_moe_config,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
@@ -49,7 +51,15 @@ from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _draft_build():
+    """Build as the speculative draft: select the draft role's MoE choices."""
+    from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
+    from sglang.srt.runtime_context import get_model
+
+    return get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
 
 
 def _batch(real):
@@ -130,7 +140,7 @@ class TestTopKRoutingInputs(CustomTestCase):
     def test_target_and_draft_remap_only_the_target_and_keep_mask(self):
         """Draft routes must not use the target placement or lose every live row."""
         target = self._router()
-        with draft_model_build_scope():
+        with _draft_build():
             draft = self._router()
         batch = _batch(2)
         with forward_context(
@@ -148,7 +158,7 @@ class TestTopKRoutingInputs(CustomTestCase):
         for draft in (False, True):
             with self.subTest(draft=draft):
                 if draft:
-                    with draft_model_build_scope():
+                    with _draft_build():
                         router = self._router()
                 else:
                     router = self._router()
@@ -320,6 +330,31 @@ class TestTopKRoutingInputs(CustomTestCase):
             materialized.topk_ids.tolist(), [[0, 1], [0, 1], [-1, -1], [-1, -1]]
         )
 
+    def test_piecewise_lazy_routing_with_capture_keeps_the_full_config(self):
+        """The opaque op rebuilds a partial TopK config, so capture must bypass it."""
+        router = self._router(output_format=TopKOutputFormat.BYPASSED)
+        with get_exec().moe.override(ep_dispatch_algorithm=None):
+            output = router.forward_cuda(self.hidden, self.logits)
+        self.assertIsNone(output.num_token_non_padded)
+        self.assertIsNone(output.expert_location_dispatch_info)
+        layer = SimpleNamespace(
+            _use_ascend_fuseep=False,
+            forward_impl=lambda hidden, routes, **kwargs: routes,
+        )
+        get_resources().experts_capturer = object()
+        self.addCleanup(setattr, get_resources(), "experts_capturer", None)
+        with (
+            patch(
+                "sglang.srt.layers.moe.fused_moe_triton.layer.is_in_tc_piecewise_cuda_graph",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.layers.moe.fused_moe_triton.layer.fused_moe_bypassed_piecewise_cuda_graph_impl",
+                side_effect=AssertionError("opaque op drops the TopK config"),
+            ),
+        ):
+            self.assertIs(FusedMoE.forward(layer, self.hidden, output), output)
+
     def test_fp8_route_scores_preserve_values_and_supported_storage(self):
         """FP16 external scores widen exactly; native BF16/FP32 scores keep storage."""
         from torch.utils._python_dispatch import TorchDispatchMode
@@ -385,12 +420,134 @@ class TestTopKRoutingInputs(CustomTestCase):
                     if dtype != torch.float16 and not strided:
                         self.assertIs(actual_weights, weights)
 
+    def test_fp8_padding_bound_still_runs_select_experts_hooks(self):
+        """A padding bound without a placement remap keeps the in-kernel router, since
+        materializing costs a TopK and a mask per layer each decode step; routed-expert
+        capture, distribution recording and routing simulation still see the routes."""
+        from sglang.srt.layers.moe.moe_runner import flashinfer_trtllm
+        from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.utils import RoutingMethodType
+
+        provider = ModuleType("flashinfer.fused_moe")
+        provider.Fp8QuantizationType = IntEnum(
+            "Fp8QuantizationType", {"DeepSeekFp8": 0, "MxFp8": 1}
+        )
+        kernels = []
+
+        def routed_kernel(*, output, **kwargs):
+            kernels.append("routed")
+            output.zero_()
+
+        def logits_kernel(*, output, **kwargs):
+            kernels.append("logits")
+            output.zero_()
+
+        provider.trtllm_fp8_block_scale_routed_moe = routed_kernel
+        provider.trtllm_fp8_block_scale_moe = logits_kernel
+        quant_info = flashinfer_trtllm.FlashInferTrtllmFp8MoeQuantInfo(
+            w13_weight=torch.empty((4, 4, 2)),
+            w2_weight=torch.empty((4, 2, 2)),
+            global_num_experts=4,
+            local_expert_offset=0,
+            local_num_experts=4,
+            intermediate_size=2,
+            routing_method_type=RoutingMethodType.RenormalizeNaive,
+            block_quant=True,
+            weight_block_k=128,
+            w13_weight_scale_inv=torch.ones((4, 1, 1)),
+            w2_weight_scale_inv=torch.ones((4, 1, 1)),
+        )
+
+        class Hook:
+            ids = None
+
+            def capture(self, *, layer_id, topk_indices):
+                self.ids = topk_indices.clone()
+
+            def on_select_experts(self, topk_ids):
+                self.ids = topk_ids.clone()
+
+        def run_layer():
+            kernels.clear()
+            router = self._router(output_format=TopKOutputFormat.BYPASSED)
+            with get_exec().moe.override(ep_dispatch_algorithm=None):
+                lazy = router.forward_cuda(
+                    self.hidden, self.logits, num_token_non_padded=torch.tensor(2)
+                )
+            self.assertIsNone(lazy.expert_location_dispatch_info)
+            with (
+                get_parallel().override(tp_group=None),
+                patch.dict(sys.modules, {"flashinfer.fused_moe": provider}),
+                patch.object(
+                    flashinfer_trtllm,
+                    "trtllm_fp8_block_scale_moe_out_wrapper",
+                    inspect.unwrap(
+                        flashinfer_trtllm.trtllm_fp8_block_scale_moe_out_wrapper
+                    ),
+                ),
+                patch.object(
+                    flashinfer_trtllm,
+                    "trtllm_fp8_block_scale_routed_moe_out_wrapper",
+                    inspect.unwrap(
+                        flashinfer_trtllm.trtllm_fp8_block_scale_routed_moe_out_wrapper
+                    ),
+                ),
+                patch.object(
+                    flashinfer_trtllm,
+                    "per_token_group_quant_fp8",
+                    return_value=(self.hidden, torch.ones((1, 1))),
+                ),
+            ):
+                flashinfer_trtllm.fused_experts_none_to_flashinfer_trtllm_fp8(
+                    StandardDispatchOutput(self.hidden, None, lazy),
+                    quant_info,
+                    MoeRunnerConfig(activation="silu"),
+                )
+
+        with self.subTest(hook=None):
+            run_layer()
+            self.assertEqual(kernels, ["logits"])
+
+        with self.subTest(hook="capture"):
+            hook = Hook()
+            get_resources().experts_capturer = hook
+            try:
+                run_layer()
+            finally:
+                get_resources().experts_capturer = None
+            self.assertEqual(kernels, ["routed"])
+            self.assertEqual(hook.ids[:2].tolist(), [[0, 1], [0, 1]])
+
+        with self.subTest(hook="recording"):
+            hook = Hook()
+            previous = get_resources().expert_distribution_recorder
+            get_resources().expert_distribution_recorder = hook
+            try:
+                with get_exec().moe.override(expert_distribution_recorder_mode="stat"):
+                    run_layer()
+            finally:
+                get_resources().expert_distribution_recorder = previous
+            self.assertEqual(kernels, ["routed"])
+            self.assertEqual(hook.ids[:2].tolist(), [[0, 1], [0, 1]])
+
+        with self.subTest(hook="simulation"):
+            with (
+                envs.SGLANG_SIMULATE_UNIFORM_EXPERTS.override(True),
+                patch.object(topk_module, "apply_routing_simulation") as simulate,
+            ):
+                run_layer()
+            self.assertEqual(kernels, ["routed"])
+            simulate.assert_called_once()
+
     def test_in_range_draft_loads_experts_in_its_routing_order(self):
         """Draft expert weights stay in logical order despite a permuted target map."""
         outputs = []
         for is_draft in (False, True):
             method = UnquantizedFusedMoEMethod()
-            scope = draft_model_build_scope() if is_draft else get_parallel().override()
+            scope = _draft_build() if is_draft else get_parallel().override()
             with (
                 scope,
                 patch.object(method, "create_weights"),
@@ -565,7 +722,7 @@ class TestTopKRoutingInputs(CustomTestCase):
         get_resources().lplb_solvers[0] = solver
         self.addCleanup(get_resources().lplb_solvers.pop, 0)
         target = self._router()
-        with draft_model_build_scope():
+        with _draft_build():
             draft = self._router()
         with get_parallel().override(tp_group=SimpleNamespace(world_size=1)):
             output = target.empty_topk_output(torch.device("cpu"))
@@ -589,6 +746,54 @@ class TestTopKRoutingInputs(CustomTestCase):
             self.assertEqual(compiled(torch.ones(4)).tolist(), [1.0, 1.0, 1.0, 0.0])
             batch.num_token_non_padded.fill_(1)
             self.assertEqual(compiled(torch.ones(4)).tolist(), [1.0, 0.0, 0.0, 0.0])
+
+
+class TestTopKSymbolicShapes(CustomTestCase):
+    def test_static_bias_with_unbacked_routing_shape(self):
+        """A static expert bias must not infer a symbolic token dimension."""
+        torch.manual_seed(0)
+        self.addCleanup(torch.compiler.reset)
+
+        for name, decorated, extra_kwargs in (
+            ("biased_topk_impl", topk_module.biased_topk_impl, {}),
+            (
+                "biased_grouped_topk_impl",
+                topk_module.biased_grouped_topk_impl,
+                {"num_expert_group": 1, "topk_group": 1},
+            ),
+        ):
+            with self.subTest(router=name):
+                torch.compiler.reset()
+                router = decorated.__wrapped__
+                hidden_states = torch.randn(95, 4)
+                gating_output = torch.randn(95, 8)
+                correction_bias = torch.randn(8)
+                kwargs = {
+                    "topk": 2,
+                    "renormalize": True,
+                    **extra_kwargs,
+                }
+
+                expected_weights, expected_ids = router(
+                    hidden_states, gating_output, correction_bias, **kwargs
+                )
+
+                torch._dynamo.decorators.mark_unbacked(
+                    gating_output, (0, 1), strict=True
+                )
+                torch._dynamo.mark_static(correction_bias, 0)
+                compiled_router = torch.compile(
+                    router, backend="eager", dynamic=True, fullgraph=True
+                )
+                actual_weights, actual_ids = compiled_router(
+                    hidden_states, gating_output, correction_bias, **kwargs
+                )
+
+                torch.testing.assert_close(actual_weights, expected_weights)
+                torch.testing.assert_close(actual_ids, expected_ids)
+                self.assertEqual(actual_weights.dtype, torch.float32)
+                self.assertEqual(actual_ids.dtype, torch.int32)
+                torch.testing.assert_close(actual_weights.sum(dim=-1), torch.ones(95))
 
 
 if __name__ == "__main__":

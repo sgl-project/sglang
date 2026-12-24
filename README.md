@@ -41,6 +41,8 @@ Alternatively, install SGLang in an activated Python environment with uv:
 uv pip install --prerelease=allow sglang
 ```
 
+This takes PyTorch's CUDA 13.2 build from PyPI, while SGLang is built and tested with CUDA 13.4. See the [install guide](https://docs.sglang.io/docs/get-started/install#method-1-with-pip-or-uv) for the command that installs the tested build.
+
 Next, launch your model:
 
 - [Quickstart](https://docs.sglang.io/docs/get-started/quickstart): Run your first model and send a request.
@@ -83,7 +85,7 @@ Contributions are welcome, from bug fixes and documentation to model support and
 
 ### Development setup
 
-Start from the `lmsysorg/sglang:dev` Docker image, which provides development tools and most dependencies. Clone or mount your SGLang checkout inside the container, then install it in editable mode from the repository root so tests use your local Python changes:
+Start from the `lmsysorg/sglang-nightly:dev` Docker image, which provides development tools and most dependencies. Clone or mount your SGLang checkout inside the container, then install it in editable mode from the repository root so tests use your local Python changes:
 
 ```bash
 pip install -e "python"

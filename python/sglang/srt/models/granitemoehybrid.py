@@ -79,6 +79,44 @@ def _make_stages(layer, config: GraniteMoeHybridConfig, layer_idx: int):
     )
 
 
+def _init_decoder_ffn(
+    layer: nn.Module,
+    config: GraniteMoeHybridConfig,
+    layer_idx: int,
+    quant_config: QuantizationConfig | None,
+    prefix: str,
+) -> None:
+    layer.block_sparse_moe = None
+    if _has_moe(config):
+        layer.block_sparse_moe = GraniteMoeMoE(
+            num_experts=config.num_local_experts,
+            top_k=config.num_experts_per_tok,
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            layer_id=layer_idx,
+            quant_config=quant_config,
+            prefix=f"{prefix}.block_sparse_moe",
+            reduce_results=False,
+        )
+
+    layer.shared_mlp = (
+        None
+        if getattr(config, "shared_intermediate_size", 0) == 0
+        else GraniteMoeSharedMLP(
+            config,
+            quant_config=quant_config,
+            prefix=f"{prefix}.shared_mlp",
+            reduce_results=False,
+        )
+    )
+
+    layer.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+    layer.post_attention_layernorm = RMSNorm(
+        config.hidden_size, eps=config.rms_norm_eps
+    )
+    layer.attn_boundary, layer.ffn_boundary = _make_stages(layer, config, layer_idx)
+
+
 class GraniteMoeHybridMambaDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -106,35 +144,7 @@ class GraniteMoeHybridMambaDecoderLayer(nn.Module):
             prefix=f"{prefix}.mixer",
         )
 
-        self.block_sparse_moe = None
-        if _has_moe(config):
-            self.block_sparse_moe = GraniteMoeMoE(
-                num_experts=config.num_local_experts,
-                top_k=config.num_experts_per_tok,
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                layer_id=layer_idx,
-                quant_config=quant_config,
-                prefix=f"{prefix}.block_sparse_moe",
-                reduce_results=False,
-            )
-
-        self.shared_mlp = (
-            None
-            if getattr(config, "shared_intermediate_size", 0) == 0
-            else GraniteMoeSharedMLP(
-                config,
-                quant_config=quant_config,
-                prefix=f"{prefix}.shared_mlp",
-                reduce_results=False,
-            )
-        )
-
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.attn_boundary, self.ffn_boundary = _make_stages(self, config, layer_idx)
+        _init_decoder_ffn(self, config, layer_idx, quant_config, prefix)
 
     def _scale_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states * self.residual_multiplier
@@ -296,35 +306,7 @@ class GraniteMoeHybridAttentionDecoderLayer(nn.Module):
             prefix=f"{prefix}.self_attn",
         )
 
-        self.block_sparse_moe = None
-        if _has_moe(config):
-            self.block_sparse_moe = GraniteMoeMoE(
-                num_experts=config.num_local_experts,
-                top_k=config.num_experts_per_tok,
-                hidden_size=config.hidden_size,
-                intermediate_size=config.intermediate_size,
-                layer_id=layer_idx,
-                quant_config=quant_config,
-                prefix=f"{prefix}.block_sparse_moe",
-                reduce_results=False,
-            )
-
-        self.shared_mlp = (
-            None
-            if getattr(config, "shared_intermediate_size", 0) == 0
-            else GraniteMoeSharedMLP(
-                config,
-                quant_config=quant_config,
-                prefix=f"{prefix}.shared_mlp",
-                reduce_results=False,
-            )
-        )
-
-        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.post_attention_layernorm = RMSNorm(
-            config.hidden_size, eps=config.rms_norm_eps
-        )
-        self.attn_boundary, self.ffn_boundary = _make_stages(self, config, layer_idx)
+        _init_decoder_ffn(self, config, layer_idx, quant_config, prefix)
 
     def _scale_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return hidden_states * self.residual_multiplier

@@ -47,7 +47,7 @@ To learn more details about R-Fork, please check **<a href="https://lmsys.org/bl
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>modelexpress-config</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON config for <code>modelexpress</code> backend. Keys: <code>"url"</code> (optional gRPC host:port override) and <code>"transport"</code> (<code>"nixl"</code> or <code>"transfer_engine"</code>, defaults to <code>"nixl"</code>).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON config for <code>modelexpress</code> backend. Keys: <code>{"\"url\""}</code> (optional gRPC host:port override) and <code>{"\"transport\""}</code> (<code>{"\"nixl\""}</code> or <code>{"\"transfer_engine\""}</code>, defaults to <code>{"\"nixl\""}</code>).</td>
     </tr>
 </tbody>
 </table>
@@ -103,4 +103,4 @@ python -m sglang.launch_server [args] \
   --modelexpress-config '{"url": "[modelexpress_grpc_host:port]", "transport": "nixl"}'
 ```
 
-All SGLang instances use the same command shape. If no ready source exists, the instance loads weights natively and publishes metadata to ModelExpress. If a compatible source exists, it loads weights through ModelExpress P2P transfer. Set <code>"transport": "transfer_engine"</code> to use Mooncake TransferEngine instead of the default NIXL transport.
+All SGLang instances use the same command shape. If no ready source exists, the instance loads weights natively and publishes metadata to ModelExpress. If a compatible source exists, it loads weights through ModelExpress P2P transfer. Set <code>{"\"transport\": \"transfer_engine\""}</code> to use Mooncake TransferEngine instead of the default NIXL transport.

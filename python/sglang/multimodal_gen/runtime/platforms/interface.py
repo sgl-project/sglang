@@ -28,6 +28,7 @@ logger = init_logger(__name__)
 class AttentionBackendEnum(enum.Enum):
     FA2 = enum.auto()
     FLASHINFER_FA2 = enum.auto()
+    FLASHINFER_CUTE_DSL = enum.auto()
     FA = enum.auto()
     SLIDING_TILE_ATTN = enum.auto()
     TORCH_SDPA = enum.auto()
@@ -480,6 +481,11 @@ class Platform:
         Return the available memory in GiB.
         """
         raise NotImplementedError
+
+    def get_available_gpu_memory_without_context(self, device_id: int = 0) -> float:
+        """Return the available memory in GiB, read without creating a device
+        context where the platform can; otherwise as get_available_gpu_memory."""
+        return self.get_available_gpu_memory(device_id=device_id, empty_cache=False)
 
     @classmethod
     def get_device_communicator_cls(cls) -> str:

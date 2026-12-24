@@ -23,9 +23,12 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
-    (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
+
+# Hopper (SM90) serving path, applied with SGLANG_MUSE_SPARK_HOPPER_KERNELS on;
+# see "H200 configuration" in docs/cookbook/autoregressive/Meta/MuseSparkOpen.mdx.
+MUSE_SPARK_SM90_ENV_DEFAULTS = ((envs.SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH, True),)
 
 
 def _muse_spark_arch_of(hf_config: Any) -> str | None:
@@ -59,11 +62,39 @@ def apply_muse_spark_env_defaults(server_args: Any) -> None:
 
     _apply_muse_spark_launch_defaults(server_args)
 
+    # Runs before handle_deterministic_inference, which turns it on for RL targets.
+    deterministic = (
+        cfg.enable_deterministic_inference or cfg.rl_on_policy_target is not None
+    )
+    if (
+        get_platform().is_sm90
+        and deterministic
+        and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
+    ):
+        # The Hopper path picks kernels and KV splits by batch shape, so a
+        # request's output would depend on its batch.
+        envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.set(False)
+        logger.warning(
+            "Set SGLANG_MUSE_SPARK_HOPPER_KERNELS=0 because deterministic inference "
+            "is enabled: the Muse Spark Hopper kernels are not batch-invariant."
+        )
+    sm90 = get_platform().is_sm90 and envs.SGLANG_MUSE_SPARK_HOPPER_KERNELS.get()
     applied = []
-    for field, value in MUSE_SPARK_ENV_DEFAULTS:
+    for field, value in MUSE_SPARK_ENV_DEFAULTS + (
+        MUSE_SPARK_SM90_ENV_DEFAULTS if sm90 else ()
+    ):
         if not field.is_set():
             field.set(value)
             applied.append(f"{field.name}={value}")
+    if (
+        sm90
+        and cfg.nnodes == 1
+        and cfg.tp_size > 1
+        and "NCCL_CUMEM_ENABLE" not in os.environ
+    ):
+        # cuMem-backed NCCL buffers leave more memory for the KV cache
+        os.environ["NCCL_CUMEM_ENABLE"] = "1"
+        applied.append("NCCL_CUMEM_ENABLE=1")
     # The serialized NVFP4 checkpoint carries per-token activation scales.
     if (
         cfg.quantization == "modelopt_fp4"
@@ -113,6 +144,7 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
             trust_remote_code=cfg.trust_remote_code,
             revision=cfg.speculative_draft_model_revision,
             model_override_args=json.loads(cfg.json_model_override_args),
+            allow_legacy_dspine=cfg._allow_legacy_dspine,
         )
         if "DFlash2DraftModel" in (getattr(draft_config, "architectures", None) or []):
             if cfg.speculative_draft_attention_backend is None and (

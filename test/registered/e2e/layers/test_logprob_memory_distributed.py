@@ -1,5 +1,6 @@
 """Logprob memory budgets must preserve TP collectives and graph replay safety."""
 
+import os
 import sys
 from datetime import timedelta
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ import torch.multiprocessing as mp
 from sglang.srt.environ import envs
 from sglang.srt.layers.logprob_processor import InputLogprobProcessor
 from sglang.srt.model_executor.runner_utils import pool
+from sglang.srt.utils.common import configure_torch_cuda_env
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b", runner_config="2-gpu-large")
@@ -157,7 +159,9 @@ def _run_rank(rank, rendezvous):
 
 @pytest.mark.skipif(torch.cuda.device_count() < 2, reason="requires two CUDA devices")
 def test_logprob_chunks_share_tp_budget_and_survive_replay(tmp_path):
-    mp.spawn(_run_rank, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
+    with patch.dict(os.environ):
+        configure_torch_cuda_env(borrow_graph_pool=True)
+        mp.spawn(_run_rank, args=(str(tmp_path / "rendezvous"),), nprocs=2, join=True)
 
 
 if __name__ == "__main__":

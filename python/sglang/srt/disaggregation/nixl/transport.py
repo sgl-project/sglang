@@ -321,6 +321,12 @@ class NixlTransport(Transport):
             raise
         self._layouts[remote.agent_name] = rebuilt
 
+    def discard_registration(self, remote: NixlRemoteBuffers) -> None:
+        """Roll back a new peer whose transfer preparation failed."""
+        self._layouts.pop(remote.agent_name, None)
+        self._remotes.pop(remote.agent_name, None)
+        self.unload(remote)
+
     def unload(self, remote: NixlRemoteBuffers) -> None:
         self._agent.remove_remote_agent(remote.agent_name)
 

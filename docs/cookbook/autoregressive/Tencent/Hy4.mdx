@@ -2,7 +2,11 @@
 title: Hy4
 description: "Deploy Tencent Hy4 with SGLang — a 770B-parameter MoE vision-language model with DeepSeek Sparse Attention and DFly2 speculative decoding, in FP8 on H200, B200, B300 and GB300."
 tag: NEW
+modalities: [text]
+capabilities: [vlm, mllm, vqa, video-understanding, moe, reasoning, tool-calling]
 ---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=mllm">MLLM</a><a href="/cookbook/browse/by-modality?tag=vqa">VQA</a><a href="/cookbook/browse/by-modality?tag=video-understanding">Video Understanding</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
 
 ## Deployment
 
@@ -20,7 +24,7 @@ For all methods and hardware platforms, see the [official SGLang installation gu
 docker pull lmsysorg/sglang:hy4
 ```
 
-For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker) and use the `hy4` tag; the command generator below supplies the `sglang serve` command. Run its **Python** output inside that container, or its **Docker** output directly on the host. The **Docker** output passes `HF_TOKEN`; set it in **⚙ Env** before copying.
+For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-started/install#method-3-using-docker) and use the `hy4` tag; the command generator below supplies the `sglang serve` command. Run its **Python** output inside that container, or its **Docker** output directly on the host. The **Docker** output passes `HF_TOKEN`; set it in **Env** before copying.
 
 </Tab>
 
@@ -31,7 +35,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](/docs/get-
 Pick your hardware and strategy to generate the launch command. Both strategies serve the FP8 checkpoint at TP8 on 8× H200/B200 or TP4 on 4× B300/GB300 and use automatic memory sizing:
 
 - **Low-Latency** — DFly2 speculative decoding with the draft layers bundled in the checkpoint. Pick it for interactive traffic such as single-user chat and agents that decode greedily; see [DFly2 requirements](#dfly2-requirements) for the request restrictions.
-- **High-Throughput** — no speculative decoding. Pick it for multi-user and batch traffic, for sampled decoding and grammar-constrained tool calls, and as the base for DP-Attention, context parallelism and the FP8 KV cache.
+- **High-Throughput** — no speculative decoding. Pick it for multi-user and batch traffic, for sampled decoding and grammar-constrained tool calls, and as the base for DP-Attention, context parallelism and the FP8 KV cache. On H200 and GB300 the recipe adds `--max-running-requests 512`. Capping at 512 instead of the server's default of 2,048 shrinks the request table and leaves more memory for the KV pool: at 64 concurrent 8k/1k requests, throughput rises by 18% on H200 and 10% on GB300, and median TPOT rises from 30 to 38 ms and from 59 to 65 ms. Requests above the cap wait in the queue and start as running requests finish. The B200 and B300 recipes keep the server default.
 
 import { Deployment } from "/src/snippets/_deployment.jsx";
 import { config }     from "/src/snippets/configs/tencent/hy4.jsx";
@@ -43,7 +47,7 @@ import { benchmarks } from "/src/snippets/configs/tencent/hy4-benchmarks.jsx";
 
 <table style={{width: "100%", borderCollapse: "collapse"}}>
   <thead>
-    <tr style={{borderBottom: "2px solid #0052d9"}}>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Checkpoint</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Weights</th>
       <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Recipes on this page</th>

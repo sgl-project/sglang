@@ -134,8 +134,6 @@ def handle_pd_role_switch(
         )
 
     scheduler._pd_role_switch_in_progress = True
-    # Whichever role the scheduler ends in continues from this published busy time.
-    busy_us = scheduler._get_total_prefill_busy_us()
     try:
         # Teardown + role flip + rebuild are one logical atomic step. If any of
         # them raises, the instance is left half-torn-down (old role released,
@@ -143,10 +141,9 @@ def handle_pd_role_switch(
         # is no in-place rollback.
         try:
             teardown_disaggregation(scheduler)
-            scheduler.gc_freezer.on_cache_reset()
+            scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
             scheduler.init_disaggregation()
-            scheduler._sync_disaggregation_mode_to_subcomponents()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
             logger.critical(
@@ -180,7 +177,6 @@ def handle_pd_role_switch(
         return _fail(f"role switch raised: {e}")
     finally:
         scheduler._pd_role_switch_in_progress = False
-        scheduler._carry_prefill_busy_us(busy_us)
 
 
 def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, bool]]:

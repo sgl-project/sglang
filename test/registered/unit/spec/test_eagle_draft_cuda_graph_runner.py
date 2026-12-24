@@ -36,7 +36,7 @@ from sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 CAPTURE_BS = 4
 SEQ_LEN_FILL_VALUE = 1
@@ -381,14 +381,14 @@ class TestEagleDraftCudaGraphRunner(CustomTestCase):
         runner.temperatures = torch.ones((CAPTURE_BS, 1))
         runner.top_ks = torch.zeros((CAPTURE_BS,), dtype=torch.int32)
         runner.buffers = SimpleNamespace(
-            sampling_seed=torch.zeros((CAPTURE_BS,), dtype=torch.int64)
+            sampling_seeds=torch.zeros((CAPTURE_BS,), dtype=torch.int64)
         )
 
         runner._read_sampling_params(torch.tensor([5, 2]))
 
         torch.testing.assert_close(runner.temperatures[:2, 0], torch.tensor([0.7, 0.9]))
         self.assertEqual(runner.top_ks[:2].tolist(), [20, 1])
-        self.assertEqual(runner.buffers.sampling_seed[:2].tolist(), [7, 2**40 + 3])
+        self.assertEqual(runner.buffers.sampling_seeds[:2].tolist(), [7, 2**40 + 3])
 
 
 if __name__ == "__main__":

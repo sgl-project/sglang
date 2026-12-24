@@ -3,6 +3,8 @@ GPUs: pipeline parallelism, or attention DP with expert parallelism."""
 
 import unittest
 
+import requests
+
 # A module import, so the single-GPU classes are not collected again here.
 import test_prefill_complete_allocation as single_gpu
 
@@ -49,7 +51,25 @@ class _AllocationCases:
 class TestPrefillCompletePipelineParallelPrefill(
     _AllocationCases, _PipelineParallelPrefill, single_gpu._PrefillCompleteServer
 ):
-    pass
+    def test_unknown_registration_keeps_the_ring_results_tokens(self):
+        """Decode registers only after prefill completes, so with
+        SGLANG_ENABLE_PP_PD_LOCAL_RESULT on (the default) both requests keep the
+        output ring, and decode generates the same tokens with or without logprobs."""
+        prompt = "Explain how a compiler works. " * 120
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": prompt,
+                "sampling_params": {
+                    "temperature": 0,
+                    "max_new_tokens": 32,
+                    "ignore_eos": True,
+                },
+            },
+            timeout=120,
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["text"], self.generate(prompt)["text"])
 
 
 class TestPrefillCompleteDpAttentionPrefill(

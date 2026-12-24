@@ -9,7 +9,7 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _RecordingBackend:
@@ -133,6 +133,31 @@ class TestPaddedExtendAttention(CustomTestCase):
         self.assertEqual(out.shape, (6, 2))
         self.assertEqual(idx_out[5:].count_nonzero().item(), 0)
         self.assertEqual(idx_out[:5].count_nonzero().item(), 5 * 128)
+
+    def test_sdsa_index_rows_follow_the_queries_and_keys(self):
+        """SDSA's index query is per query row and its index key per KV row; a
+        padded index key reached the shorter cache-location write and failed."""
+        backend = _RecordingBackend()
+        index = dict(sdsa_index_q=torch.zeros(8, 4), sdsa_index_k=torch.zeros(8, 4))
+        with patch.object(radix_attention, "get_attn_backend", return_value=backend):
+            radix_attention._attention_on_real_rows(
+                _LAYER,
+                5,
+                torch.zeros(8, 2),
+                torch.zeros(8, 2),
+                torch.zeros(8, 2),
+                _batch(ForwardMode.EXTEND, 5),
+                True,
+                **index,
+            )
+        self.assertEqual(backend.calls[0]["sdsa_index_q"], 5)
+        self.assertEqual(backend.calls[0]["sdsa_index_k"], 5)
+        # The breakable-graph path: fewer query rows than KV rows.
+        with radix_attention.attention_input_scope(
+            _batch(ForwardMode.EXTEND, 5), torch.zeros(8, 2), 3, 5, index
+        ) as kwargs:
+            self.assertEqual(kwargs["sdsa_index_q"].shape[0], 3)
+            self.assertEqual(kwargs["sdsa_index_k"].shape[0], 5)
 
     def test_the_output_is_written_in_place_or_copied(self):
         for in_place in (True, False):

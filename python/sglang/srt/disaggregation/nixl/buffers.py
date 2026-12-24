@@ -88,15 +88,5 @@ def copy_ranges(blocks: Iterable[Tuple[int, int, int]]) -> npt.NDArray[np.uint64
     return np.asarray(list(blocks), dtype=np.uint64).reshape(-1, 3)
 
 
-def group_units(src_groups, dst_groups) -> npt.NDArray[np.uint64]:
-    """Return (first src slot, first dst slot, slot count) for each paired group.
-    Multiplying by an entry's item length gives Copy ranges, allowing entries
-    to share one traversal of the contiguous groups."""
-    return np.array(
-        [(src[0], dst[0], len(src)) for src, dst in zip(src_groups, dst_groups)],
-        dtype=np.uint64,
-    ).reshape(-1, 3)
-
-
 # A decode registers a single staging ring.
 PEER_STAGING_KEY = NixlBufferKey(BufferKind.STAGING, 0)

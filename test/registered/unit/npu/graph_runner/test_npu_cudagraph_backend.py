@@ -14,6 +14,7 @@ from sglang.srt.speculative.eagle_draft_cuda_graph_runner import (
     EAGLEDraftCudaGraphRunner,
 )
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
@@ -90,7 +91,7 @@ def _make_decode_runner(raw_bs=2, bs=2):
     return runner
 
 
-class TestNPUCudaGraphBackend(unittest.TestCase):
+class TestNPUCudaGraphBackend(CustomTestCase):
     def test_replay_update_converts_legacy_sequence_lengths_to_int32_tensor(self):
         backend, runner = _make_backend()
         graph = mock.Mock()

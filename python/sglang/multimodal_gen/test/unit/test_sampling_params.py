@@ -718,6 +718,30 @@ _KEEP_16 = {
     "below_multiple": (16, 992, True),
     "float": (992.0, 512, True),
 }
+_KEEP_32 = {
+    **_UNCHANGED,
+    "unaligned": (992, 512, True),
+    "below_multiple": (32, 992, True),
+    "float": (992.0, 512, True),
+}
+# MOSS-Image leaves a non-int size to request validation.
+_KEEP_16_INT_ONLY = {**_KEEP_16, "float": (1000.0, 520, False)}
+# The missing side is derived from 16:9 first, as InputValidationStage does.
+_FILL_16 = {
+    **_KEEP_16,
+    "width_none": (912, 512, True),
+    "height_none": (992, 560, True),
+    "negative_and_none": (-16, -9, False),
+}
+# Each set, positive side is aligned on its own.
+_PER_SIDE_16 = {
+    **_KEEP_16,
+    "width_none": (None, 512, True),
+    "height_none": (992, None, True),
+    "zero": (0, 512, True),
+    "negative": (-16, 512, True),
+}
+_PER_SIDE_32 = {**_PER_SIDE_16, "below_multiple": (32, 992, True)}
 
 
 def _size_alignment_models():
@@ -725,10 +749,55 @@ def _size_alignment_models():
     from sglang.multimodal_gen.configs.pipeline_configs.anima import (
         AnimaPipelineConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.cosmos3 import Cosmos3Config
+    from sglang.multimodal_gen.configs.pipeline_configs.cosmos3_multiview import (
+        Cosmos3MultiviewConfig,
+    )
     from sglang.multimodal_gen.configs.pipeline_configs.diffusers_generic import (
         DiffusersGenericPipelineConfig,
     )
+    from sglang.multimodal_gen.configs.pipeline_configs.flux3_image import (
+        Flux3ImagePipelineConfig,
+        Flux3ImageSamplingParams,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.moss_image import (
+        MOSSImagePipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.qwen_image21 import (
+        QwenImage21PipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
+        SanaVideoPipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.sana_video2 import (
+        SanaVideo2PipelineConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.wan import (
+        Wan2_2_T2V_A14B_Config,
+        Wan2_2_TI2V_5B_Config,
+        WanI2V480PConfig,
+        WanT2V480PConfig,
+        WanT2V720PConfig,
+    )
+    from sglang.multimodal_gen.configs.pipeline_configs.zimage import (
+        ZImagePipelineConfig,
+    )
     from sglang.multimodal_gen.configs.sample.anima import AnimaSamplingParams
+    from sglang.multimodal_gen.configs.sample.cosmos3 import Cosmos3SamplingParams
+    from sglang.multimodal_gen.configs.sample.moss_image import (
+        MOSSImageSamplingParams,
+    )
+    from sglang.multimodal_gen.configs.sample.qwenimage21 import (
+        QwenImage21SamplingParams,
+    )
+    from sglang.multimodal_gen.configs.sample.sana_video2 import (
+        SanaVideo2SamplingParams,
+    )
+    from sglang.multimodal_gen.configs.sample.wan import (
+        Wan2_2_T2V_A14B_SamplingParam,
+        Wan2_2_TI2V_5B_SamplingParam,
+    )
+    from sglang.multimodal_gen.configs.sample.zimage import ZImageSamplingParams
 
     diffusers = DiffusersGenericPipelineConfig()
 
@@ -738,6 +807,15 @@ def _size_alignment_models():
     unchanged = both(_UNCHANGED)
     return [
         (
+            "zimage",
+            "Z-Image",
+            16,
+            ZImageSamplingParams,
+            ZImagePipelineConfig(),
+            both(_FILL_16),
+        ),
+        ("zimage-diffusers", "Z-Image", 16, ZImageSamplingParams, diffusers, unchanged),
+        (
             "anima",
             "Anima",
             16,
@@ -746,6 +824,153 @@ def _size_alignment_models():
             both(_KEEP_16),
         ),
         ("anima-diffusers", "Anima", 16, AnimaSamplingParams, diffusers, unchanged),
+        (
+            "wan-t2v-1.3b",
+            "Wan T2V",
+            16,
+            WanT2V_1_3B_SamplingParams,
+            WanT2V480PConfig(),
+            both(_KEEP_16),
+        ),
+        (
+            "wan-t2v-14b",
+            "Wan T2V",
+            16,
+            WanT2V_14B_SamplingParams,
+            WanT2V720PConfig(),
+            both(_KEEP_16),
+        ),
+        (
+            "wan2.2-t2v-a14b",
+            "Wan T2V",
+            16,
+            Wan2_2_T2V_A14B_SamplingParam,
+            Wan2_2_T2V_A14B_Config(),
+            both(_KEEP_16),
+        ),
+        # I2V configs subclass the T2V config but size the output from the input image.
+        (
+            "wan-t2v-params-i2v-config",
+            "Wan T2V",
+            16,
+            WanT2V_1_3B_SamplingParams,
+            WanI2V480PConfig(),
+            unchanged,
+        ),
+        (
+            "wan-i2v-480p",
+            "Wan T2V",
+            16,
+            WanI2V_14B_480P_SamplingParam,
+            WanI2V480PConfig(),
+            unchanged,
+        ),
+        (
+            "wan-t2v-diffusers",
+            "Wan T2V",
+            16,
+            WanT2V_1_3B_SamplingParams,
+            diffusers,
+            unchanged,
+        ),
+        (
+            "wan2.2-ti2v-5b",
+            "Wan2.2 TI2V",
+            32,
+            Wan2_2_TI2V_5B_SamplingParam,
+            Wan2_2_TI2V_5B_Config(),
+            both(_KEEP_32),
+        ),
+        (
+            "wan2.2-ti2v-diffusers",
+            "Wan2.2 TI2V",
+            16,
+            Wan2_2_TI2V_5B_SamplingParam,
+            diffusers,
+            unchanged,
+        ),
+        (
+            "sana-video2",
+            "SANA-Video 2.0",
+            32,
+            SanaVideo2SamplingParams,
+            SanaVideo2PipelineConfig(),
+            both(_KEEP_32),
+        ),
+        (
+            "sana-video2-on-sana-video",
+            "SANA-Video 2.0",
+            32,
+            SanaVideo2SamplingParams,
+            SanaVideoPipelineConfig(),
+            unchanged,
+        ),
+        (
+            "moss",
+            "MOSS-Image",
+            16,
+            MOSSImageSamplingParams,
+            MOSSImagePipelineConfig(),
+            both(_KEEP_16_INT_ONLY),
+        ),
+        (
+            "moss-diffusers",
+            "MOSS-Image",
+            16,
+            MOSSImageSamplingParams,
+            diffusers,
+            unchanged,
+        ),
+        (
+            "cosmos3",
+            "Cosmos3",
+            16,
+            Cosmos3SamplingParams,
+            Cosmos3Config(),
+            both(_KEEP_16),
+        ),
+        # The simulation pipelines subclass Cosmos3Config and size their own canvas.
+        (
+            "cosmos3-multiview",
+            "Cosmos3",
+            16,
+            Cosmos3SamplingParams,
+            Cosmos3MultiviewConfig(),
+            unchanged,
+        ),
+        # Qwen-Image 2.1 aligns at construction and warmup on every backend, not in _adjust.
+        (
+            "qwen21",
+            "Qwen-Image 2.1",
+            32,
+            QwenImage21SamplingParams,
+            QwenImage21PipelineConfig(),
+            {"adjust": _UNCHANGED, "warmup": _PER_SIDE_32, "init": _PER_SIDE_32},
+        ),
+        (
+            "qwen21-diffusers",
+            "Qwen-Image 2.1",
+            32,
+            QwenImage21SamplingParams,
+            diffusers,
+            {"adjust": _UNCHANGED, "warmup": _PER_SIDE_32, "init": _PER_SIDE_32},
+        ),
+        (
+            "flux3",
+            "FLUX.3",
+            16,
+            Flux3ImageSamplingParams,
+            Flux3ImagePipelineConfig(),
+            both(_PER_SIDE_16),
+        ),
+        (
+            "flux3-diffusers",
+            "FLUX.3",
+            16,
+            Flux3ImageSamplingParams,
+            diffusers,
+            unchanged,
+        ),
     ]
 
 

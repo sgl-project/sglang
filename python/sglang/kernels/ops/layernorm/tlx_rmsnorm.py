@@ -1,4 +1,4 @@
-# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/norm/gfx950.py at 87abb3f5a (MIT); see kernels/README.md.
+# Vendored from facebookexperimental/triton third_party/tlx/ops/kernels/norm/gfx950.py at 6f4f919e0 (MIT); see kernels/README.md.
 """Forward RMSNorm on gfx950: one row per program, FP32 statistics, ``x * rstd * weight`` in FP32.
 
 ``norm_fwd`` with ``norm='rms'`` and ``rmsnorm`` on top of it, as in ``sm100.py``. The sm100 kernels do not compile

@@ -153,12 +153,17 @@ class MoriTransport(Transport):
     def import_registration(
         self,
         *,
-        engine_desc: EngineDesc,
-        descs: Dict[BufferKey, Optional[MemoryDesc]],
+        engine_desc: bytes,
+        descs: Dict[BufferKey, Optional[bytes]],
     ) -> MoriRemoteBuffers:
-        """Register the peer's engine and keep the MemoryDesc of each peer key."""
-        self._engine.register_remote_engine(engine_desc)
-        return MoriRemoteBuffers(descs=descs)
+        """Unpack and register the peer's engine and MemoryDesc of each peer key."""
+        unpacked_engine = EngineDesc.unpack(engine_desc)
+        unpacked_descs = {
+            key: None if blob is None else MemoryDesc.unpack(blob)
+            for key, blob in descs.items()
+        }
+        self._engine.register_remote_engine(unpacked_engine)
+        return MoriRemoteBuffers(descs=unpacked_descs)
 
     def write(
         self,

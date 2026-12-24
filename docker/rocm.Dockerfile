@@ -43,8 +43,8 @@
 #   docker build --build-arg SGL_BRANCH=v0.5.17 --build-arg GPU_ARCH=gfx950-rocm720 -t v0.5.17-rocm720-mi35x -f rocm.Dockerfile .
 
 # Usage (to build SGLang ROCm + uTLX docker image, for sglang's TLX kernels):
-# Off by default. BUILD_UTLX=1 builds it on gfx950-rocm1000 and fails on every
-# other flavor.
+# Off by default. BUILD_UTLX=1 builds it on gfx950-rocm1000 and gfx1250-rocm1010,
+# and fails on every other flavor.
 #   docker build --build-arg SGL_BRANCH=v0.5.17 --build-arg GPU_ARCH=gfx950-rocm1000 --build-arg BUILD_UTLX=1 -t v0.5.17-rocm10-mi35x -f rocm.Dockerfile .
 
 # Default base images
@@ -73,7 +73,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="581579ab51ca26ddd4a08a6aa6aa983a78aaf276"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 
 # ===============================
 # Base image 942 with rocm720 and args
@@ -97,7 +97,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="581579ab51ca26ddd4a08a6aa6aa983a78aaf276"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -121,7 +121,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="581579ab51ca26ddd4a08a6aa6aa983a78aaf276"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 
 # ===============================
 # Base image 950 with rocm720 and args
@@ -145,7 +145,7 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="581579ab51ca26ddd4a08a6aa6aa983a78aaf276"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Pin the ROCm torch stack for every pip invocation in this flavor. The file is
 # filled in after the torch 2.11 upgrade below; it must already exist (empty is
 # valid) because pip reads PIP_CONSTRAINT from the first pip call onwards.
@@ -335,7 +335,7 @@ ENV BUILD_TRITON="0"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="581579ab51ca26ddd4a08a6aa6aa983a78aaf276"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 # Same reasoning as the rocm724 stages: keep pip from resolving the image's
 # ROCm torch away to a PyPI CUDA build. Populated after the stack is in place.
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
@@ -345,19 +345,16 @@ RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.t
 # Base image 950 with ROCm 10.0.0 and args (Python 3.12 + torch 2.11)
 FROM $BASE_IMAGE_950_ROCM1000 AS gfx950-rocm1000
 ENV BUILD_VLLM="0"
-# Keeps the Triton wheel from rocm1000-base (ROCM1000_TRITON_OVERRIDE_VERSION).
-# uTLX (BUILD_UTLX=1, see the uTLX step) needs Triton with plugin support,
-# which that wheel lacks, so then it is replaced by the commit that wheel
-# comes from, built from source like gfx1250's; the suffix keeps the version
-# torch's (patched) pin names. Must include ROCm/triton#963.
-ENV BUILD_TRITON="0"
-ENV TRITON_REPO_DEFAULT="https://github.com/ROCm/triton.git"
-ENV TRITON_COMMIT_DEFAULT="669b31acc1dd1b3fd93286afd5db67f65d9f7557"
-ENV TRITON_WHEEL_VERSION_SUFFIX=".rocm10.0.0"
+# Unlike the gfx942 image, this one replaces the Triton wheel from rocm1000-base.
+ENV BUILD_TRITON="1"
+# Triton v3.9.0, built from source below. It already contains
+# triton-lang/triton#11256, the masked LDS load fix that
+# ROCM1000_TRITON_OVERRIDE_VERSION gets from ROCm/triton#963.
+ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="581579ab51ca26ddd4a08a6aa6aa983a78aaf276"
+ENV AITER_COMMIT_DEFAULT="620fdaac5906eefd2f3f97294495d72708825673"
 ENV PIP_CONSTRAINT="/etc/sglang/constraints/torch-rocm.txt"
 RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.txt
 
@@ -374,12 +371,14 @@ ENV BUILD_TRITON="1"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-# gfx1250 is promoted to its own AITER pin here, ahead of the gfx942/gfx950
+# gfx1250 keeps its own AITER pin here, separate from the gfx942/gfx950
 # shared pin. Validated by a manual gfx1250 AITER Scout A/B (no automated gfx1250
-# Scout) against the previous pin 07ff5f318: gpt-oss-120B TP1, Kimi-K2 TP8,
-# Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin additionally carries the
-# a16w16 FlyDSL kernel update (aiter ROCm/aiter#7851) that Flux.2 depends on.
-ENV AITER_COMMIT_DEFAULT="58b435276ffe1400fe86f108b577b6f26107f3b1"
+# Scout) against the previous pin 58b435276: gpt-oss-120B TP1, Kimi-K2 TP8,
+# Flux.2 and Wan2.2 all NO_NEW_REGRESSION. This pin closes the remaining
+# sglang#47562 requests: ROCm/aiter#6337 (unified attention restructure) and
+# ROCm/aiter#9200 (FlyDSL gfx1250 SwiGLU epilogue fused into the BF16/FP16 TDM
+# GEMM, which Flux.2 exercises).
+ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
 # The upstream Triton the gfx1250 bring-up was validated against, carried over
 # from the ROCm 7.14 flavor this image replaced. Built from source below.
 ENV TRITON_COMMIT_DEFAULT="76940ad348795521b3dc9f6c79acd7309ff924e3"
@@ -390,19 +389,14 @@ RUN mkdir -p /etc/sglang/constraints && : > /etc/sglang/constraints/torch-rocm.t
 # Base image 1250 with ROCm 10.1.0 and args (Python 3.12 + torch 2.12)
 FROM $BASE_IMAGE_1250_ROCM1010 AS gfx1250-rocm1010
 ENV BUILD_VLLM="0"
-# Keep the Triton that comes with the SDK. The rocm1000 flavor builds a newer
-# Triton from source, and that one no longer has block pointers or
-# triton_kernels (triton-lang/triton#10833), which sglang still uses.
 ENV BUILD_TRITON="1"
-ENV TRITON_COMMIT_DEFAULT="76940ad348795521b3dc9f6c79acd7309ff924e3"
-# triton-lang/triton#10833 removed block pointers, which sglang's FLA kernels
-# (fla/, used by Qwen3-Next, MiniMax and Kimi Linear) still call. The revert is
-# pure Python: #9668 had already moved block pointers out of C++/MLIR.
-ENV TRITON_REVERT_COMMITS_DEFAULT="9debefe44117a44c274b05033cfe9e4858883b86"
+# Triton v3.9.0. No revert of triton-lang/triton#10833 needed: sglang#45470
+# restores block pointers for the FLA kernels.
+ENV TRITON_COMMIT_DEFAULT="b7ddcf86c095de79527ba3098503e73158bb94bd"
 ENV BUILD_LLVM="0"
 ENV BUILD_AITER_ALL="1"
 ENV BUILD_MOONCAKE="1"
-ENV AITER_COMMIT_DEFAULT="58b435276ffe1400fe86f108b577b6f26107f3b1"
+ENV AITER_COMMIT_DEFAULT="e279372e3fbc85aec5c56224e53faf5168d0bb5e"
 ENV BUILD_RCCL="1"
 # rocm-systems develop. The fix for the hang in the first all-reduce on gfx1250
 # (ROCm/rocm-systems#14254) has landed on the mainline, so pin develop instead
@@ -454,13 +448,15 @@ ENV TRITON_REPO="${TRITON_REPO:-${TRITON_REPO_DEFAULT:-https://github.com/triton
 ENV TRITON_COMMIT="${TRITON_COMMIT:-${TRITON_COMMIT_DEFAULT}}"
 ARG TRITON_REVERT_COMMITS=""
 ENV TRITON_REVERT_COMMITS="${TRITON_REVERT_COMMITS:-${TRITON_REVERT_COMMITS_DEFAULT}}"
-# uTLX (see the uTLX step), off by default and only on gfx950-rocm1000; checked
-# here, not at the end of the build.
+# uTLX (see the uTLX step), off by default and only on gfx950-rocm1000 and
+# gfx1250-rocm1010; checked here, not at the end of the build.
 ARG BUILD_UTLX="0"
 ENV BUILD_UTLX="${BUILD_UTLX}"
-RUN if [ "${BUILD_UTLX}" = "1" ] && [ "${GPU_ARCH}" != "gfx950-rocm1000" ]; then \
-        echo "[uTLX] BUILD_UTLX=1 is not supported for GPU_ARCH=${GPU_ARCH}"; \
-        exit 1; \
+RUN if [ "${BUILD_UTLX}" = "1" ]; then \
+        case "${GPU_ARCH}" in \
+          gfx950-rocm1000|gfx1250-rocm1010) ;; \
+          *) echo "[uTLX] BUILD_UTLX=1 is not supported for GPU_ARCH=${GPU_ARCH}"; exit 1 ;; \
+        esac; \
     fi
 
 # ROCm 7.2 Triton (BUILD_TRITON=1 stages only). Both wheels are the same
@@ -499,9 +495,10 @@ ARG LLVM_COMMIT="6520ace8227ffe2728148d5f3b9872a870b0a560"
 ARG MOONCAKE_REPO="https://github.com/kvcache-ai/Mooncake.git"
 ARG MOONCAKE_COMMIT="748af1a53dba2d57c110de0e7feb5613ddb8835b"
 
-# v0.1.12 (aligned with python/pyproject.toml and natively compatible with apache-tvm-ffi==0.1.11)
+# v0.1.14, the first release with tile-ai/tilelang#2919: v0.1.12's HIP stub gave extensions loaded
+# after `import tilelang` device properties in the pre-ROCm-6 layout (wrong warp size in AITER launches).
 ARG TILELANG_REPO="https://github.com/tile-ai/tilelang.git"
-ARG TILELANG_COMMIT="2d63708c8ad57196051c4636a1167c5453c73a48"
+ARG TILELANG_COMMIT="7e3bbf3703e769479757eb7ecec2f2626f3cd0a8"
 
 ARG FHT_REPO="https://github.com/jeffdaily/fast-hadamard-transform.git"
 ARG FHT_BRANCH="rocm"
@@ -794,7 +791,7 @@ ARG BUILD_TYPE=all
 ARG SETUPTOOLS_SCM_PRETEND_VERSION
 
 RUN pip install IPython \
-    && pip install orjson \
+    && pip install "meteorjson>=3.13.0,<4" \
     && pip install python-multipart \
     && pip install pybind11
 
@@ -938,7 +935,7 @@ RUN /bin/bash -lc 'set -euo pipefail; \
   "$VENV_PIP" cache purge || true; \
   \
   # TVM/TileLang build needs Cython>=3.1, patchelf, and z3 before configure.
-  # Pin apache-tvm-ffi==0.1.11: matches TileLang v0.1.12 (>=0.1.10,<=0.1.11),
+  # Pin apache-tvm-ffi==0.1.11: within TileLang v0.1.14's range (>=0.1.11,<0.1.13),
   # preserves the ROCm DLPack fix, and provides extra_lib_paths for xgrammar>=0.2.8.
   # Pin z3-solver==4.15.4.0: 4.15.4.0 has a manylinux wheel; 4.15.5.0 has no wheel and builds from source (fails: C++20 <format> needs GCC 14+, image has GCC 11).
   "$VENV_PIP" install --no-cache-dir "cython>=3.1.0" "patchelf>=0.17.2" "apache-tvm-ffi==0.1.11" "z3-solver==4.15.4.0"; \
@@ -1340,8 +1337,7 @@ RUN cd /tmp/whl \
 # torch 2.11 names this `triton-rocm`; uninstall it so the pin is the only Triton.
 #
 # With BUILD_UTLX=1 (see the uTLX step below) the source build also gets plugin
-# support, so the build tree is written once; gfx950-rocm1000 builds Triton from
-# source only then.
+# support, so the build tree is written once.
 RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
         case "${GPU_ARCH}" in \
           gfx950-rocm1000|gfx1250-rocm1000|gfx1250-rocm1010) \
@@ -1360,8 +1356,10 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
                      commit -q -am "Revert $rev" || exit 1; \
                done \
             && if [ "${BUILD_UTLX}" = "1" ]; then \
-                 # ROCm/triton#983; uncommitted so the version keeps the hash torch pins.
-                 git cherry-pick --no-commit 89c3a46ba4908396313782443229eee3541a08f2 \
+                 # ROCm/triton#983, fetched because these flavors clone upstream
+                 # Triton; uncommitted so the version keeps TRITON_COMMIT's hash.
+                 git fetch -q https://github.com/ROCm/triton.git 89c3a46ba4908396313782443229eee3541a08f2 \
+                 && git cherry-pick --no-commit 89c3a46ba4908396313782443229eee3541a08f2 \
                  && export TRITON_EXT_ENABLED=ON; \
                fi \
             && pip install -r python/requirements.txt \
@@ -1378,16 +1376,17 @@ RUN if [ "$BUILD_TRITON" = "1" ] || [ "$BUILD_UTLX" = "1" ]; then \
      && python3 -c "import torch; from importlib.metadata import version; v = version('triton'); k = version('triton-kernels'); assert torch.version.hip is not None, torch.__version__; print(f'[Triton] ROCm Torch {torch.__version__}, Triton {v}, triton-kernels {k}')"; \
     fi
 
-# torch 2.11 still Requires-Dist: triton-rocm after the swap above.
-RUN case "${GPU_ARCH}" in *-rocm724|gfx1250-rocm1010) python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); t,n=re.subn(r'^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t)" ;; esac
+# After the swap above torch still Requires-Dist the Triton it shipped with
+# (triton-rocm on rocm724), so pip cannot resolve anything that depends on torch.
+RUN case "${GPU_ARCH}" in *-rocm724|gfx950-rocm1000|gfx1250-rocm1010) python3 -c "import pathlib,re,importlib.metadata as m; p=pathlib.Path(m.distribution('torch')._path)/'METADATA'; v=m.version('triton'); t,n=re.subn(r'^Requires-Dist: (?:triton|triton-rocm)==[^\s;]+', 'Requires-Dist: triton=='+v, p.read_text(), count=1, flags=re.M); assert n==1, n; p.write_text(t)" ;; esac
 
 # -----------------------
 # uTLX (standalone TLX) for sglang's TLX kernels, built with BUILD_UTLX=1 on
-# gfx950-rocm1000. The Triton step above builds its Triton from source in
-# /sgl-workspace/triton-custom with plugin support (TRITON_EXT_ENABLED=ON) and
-# ROCm/triton#983; this step builds the uTLX plugin against it, from
-# /sgl-workspace/triton-ext. Both stay in the image, with Triton's build tree
-# and LLVM, to rebuild in place.
+# gfx950-rocm1000 and gfx1250-rocm1010. The Triton step above builds its Triton
+# from source in /sgl-workspace/triton-custom with plugin support
+# (TRITON_EXT_ENABLED=ON) and ROCm/triton#983; this step builds the uTLX plugin
+# against it, from /sgl-workspace/triton-ext. Both stay in the image, with
+# Triton's build tree and LLVM, to rebuild in place.
 #
 # Triton release/3.8 does not install the C++ headers uTLX compiles against,
 # so then they come from the build tree, staged outside the source tree
@@ -1395,10 +1394,10 @@ RUN case "${GPU_ARCH}" in *-rocm724|gfx1250-rocm1010) python3 -c "import pathlib
 # tests are also copied to /sgl-workspace/utlx: triton-ext lists uTLX as
 # disabled, so its conftest.py skips them in the checkout.
 ARG UTLX_REPO="https://github.com/triton-lang/triton-ext.git"
-# triton-ext main at #183. With uTLX loaded, #177 keeps Gluon kernels (e.g.
-# aiter's) compiling, and #183 tl.cat and tensor-returning noinline functions
-# (e.g. MiniMax's sparse-attention indexer).
-ARG UTLX_COMMIT="268252bcc64e13b553b7906e5b69f02fa69054fb"
+# triton-ext main at #185. With uTLX loaded, #177 keeps Gluon kernels (e.g.
+# aiter's) compiling, #183 tl.cat and tensor-returning noinline functions
+# (e.g. MiniMax's sparse-attention indexer), and #185 builds against Triton 3.9.
+ARG UTLX_COMMIT="e02b02f56c2ae2d31fe59f73a133a131800e616b"
 RUN if [ "${BUILD_UTLX}" = "1" ]; then \
         echo "[uTLX] building ${UTLX_COMMIT} against /sgl-workspace/triton-custom"; \
         cd /sgl-workspace/triton-custom \

@@ -28,6 +28,7 @@ import functools
 import inspect
 
 import triton
+import triton.language as tl
 
 # uTLX's HIPOptions fields and their LLVM flags, as in fbtriton's _get_codegen_flags.
 _CODEGEN_FLAGS = {
@@ -46,6 +47,120 @@ class UnsupportedOp(RuntimeError):
 
 class InvalidInput(ValueError):
     """Upstream ``tlx.ops`` ``InvalidInput``: inputs outside the vendored TLX kernel's contract."""
+
+
+_TLX_MODULE = "triton.language.extra.tlx"
+
+
+def tlx_missing(error: ImportError) -> bool:
+    """Whether ``error`` means this Triton has no TLX (neither fbtriton nor uTLX), so a TLX path may quietly fall back;
+    any other import failure, such as a stale SGLang module path, is a bug the caller should re-raise."""
+    return error.name is not None and (
+        error.name == _TLX_MODULE or _TLX_MODULE.startswith(error.name + ".")
+    )
+
+
+@triton.jit
+def _volatile_spin_probe(flags, out, N: tl.constexpr):
+    lanes = tl.arange(0, N)
+    while (
+        tl.min(tl.load(flags + lanes, cache_modifier=".cv", volatile=True), axis=0) < 1
+    ):
+        pass
+    tl.store(out + lanes, lanes)
+
+
+@functools.cache
+def volatile_spin_loops_kept() -> bool:
+    """Whether this Triton keeps a spin-wait on a volatile tensor load, the per-program barrier of the ``tlx.ops``
+    collectives. Stock triton-rocm 3.9's ConvertToBufferOps makes that load a side-effect-free buffer load and erases
+    the loop; uTLX works around it from 3.9.0.post8 (triton-lang/triton-ext#201), but only once TLX is imported, and
+    fbtriton never converts volatile loads. Compiles a probe kernel for the current device without launching it;
+    raises ImportError when there is no TLX."""
+    import torch
+    import triton.language.extra.tlx  # noqa: F401
+
+    buf = torch.zeros(8, dtype=torch.int32, device="cuda")
+    compiled = _volatile_spin_probe.warmup(buf, buf, N=8, grid=(1,))
+    return "scf.while" in compiled.asm["ttgir"]
+
+
+class UnsupportedBackward(UnsupportedOp):
+    """Upstream ``tlx.ops`` ``UnsupportedBackward``: the vendored TLX kernel has no autograd support."""
+
+
+# The two envelopes below are copied from upstream ``tlx.ops._catalog``, which both the catalog and the kernels'
+# own entry points check.
+def tpmoe_mxfp4_accepts(T, H, topk, experts, world):
+    """The envelope of ``tpmoe_mxfp4`` that its tests cover: H = 4096, world 2, 4 or 8, top 1-8 of 32 to 256
+    experts (a power of two), 1-64 tokens."""
+    return (
+        1 <= T <= 64
+        and H == 4096
+        and world in (2, 4, 8)
+        and 1 <= topk <= 8
+        and 32 <= experts <= 256
+        and experts & (experts - 1) == 0
+    )
+
+
+def mm_all_reduce_norm_residual_norm_accepts(T, H, K, world, route=False):
+    """The envelope of ``mm_all_reduce_norm_residual_norm`` that its tests cover: 1-64 rows, world 2, 4 or 8, and
+    (H, K) of (4096, 512), (4096, 1024) or (8192, 1024); with ``route``, (8192, 1024)."""
+    shapes = ((8192, 1024),) if route else ((4096, 512), (4096, 1024), (8192, 1024))
+    return 1 <= T <= 64 and world in (2, 4, 8) and (H, K) in shapes
+
+
+# uTLX builds before 3.9.0.post8 drop the spin loops of the collectives' barriers.
+COLLECTIVES_MIN_UTLX = "3.9.0.post8"
+
+
+def tlx_build():
+    """("fb", None) on fbtriton, ("utlx", version) with the uTLX plugin (its distribution version, None when
+    unknown), None without TLX."""
+    import importlib.metadata
+    import importlib.util
+
+    try:
+        if importlib.util.find_spec("triton.language.extra.tlx") is None:
+            return None
+    except ModuleNotFoundError:
+        return None
+    if triton.__version__.endswith("+fb"):
+        return ("fb", None)
+    for dist_name in ("triton-utlx-rocm", "triton-utlx"):
+        try:
+            version = importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        return ("utlx", version)
+    return ("utlx", None)
+
+
+def collectives_supported(build) -> bool:
+    """Whether ``build`` (``tlx_build()``) runs the TLX collectives: fbtriton, or uTLX 3.9.0.post8 and later."""
+    from packaging.version import InvalidVersion, Version
+
+    if build is None:
+        return False
+    if build[0] == "fb":
+        return True
+    try:
+        return Version(build[1]) >= Version(COLLECTIVES_MIN_UTLX)
+    except (InvalidVersion, TypeError):
+        return False
+
+
+def tpmoe_mxfp4_supported_runtime(build) -> bool:
+    """Whether ``build`` also runs ``tpmoe_mxfp4``: the collectives and ``tlx.local_gather`` / ``local_scatter`` /
+    ``local_reshape``."""
+    if not collectives_supported(build):
+        return False
+    import triton.language.extra.tlx as tlx
+
+    return all(
+        hasattr(tlx, n) for n in ("local_gather", "local_scatter", "local_reshape")
+    )
 
 
 @functools.cache
