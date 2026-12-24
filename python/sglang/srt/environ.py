@@ -1109,6 +1109,10 @@ class Envs:
     # dead decode stalls every transfer worker on the prefill rank for about
     # one timeout.
     SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING = EnvBool(False)
+    # PP prefill server: a step smaller than the chunk size, for prompts with more than
+    # a chunk to compute and until pp_size + 2 chunks of uncached tokens are waiting.
+    # Zero keeps the static budget.
+    SGLANG_PP_PREFILL_STEP_TOKENS = EnvInt(0)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.
