@@ -163,6 +163,19 @@ class Memory(msgspec.Struct):
             ],
         ),
     ] = "page_first"
+    hicache_mamba_dtype: A[
+        str,
+        Arg(
+            help=(
+                "Storage dtype for Mamba/GDN temporal state in HiCache host "
+                "memory and L3 storage. 'auto' keeps the active device dtype; "
+                "'int8' applies per-(head, k-channel) symmetric int8 "
+                "quantization (~3.6x smaller for FP32 GDN states) on D2H and "
+                "dequantizes back on H2D."
+            ),
+            choices=["auto", "int8"],
+        ),
+    ] = "auto"
     hicache_storage_backend: A[
         Optional[str],
         Arg(
