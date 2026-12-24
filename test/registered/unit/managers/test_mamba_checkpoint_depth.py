@@ -405,7 +405,10 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         override.install()
         self.addCleanup(override.restore)
         planner = object.__new__(SchedulePlanner)
-        planner.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
+        planner.tree_cache = SimpleNamespace(
+            staged_storage_prefix_end=lambda handle: 0,
+            awaits_prefetch=lambda handle: False,
+        )
         planner.ranker = ShortestPrefillFirstRanker(planner.tree_cache, 0.0)
         planner._forced_skip = ForcedChunkSkip(0.0)
         cuts = PrefillCuts(page_size=CHUNK, grid=CHUNK, policy=GridPolicy.RESERVE_ONE)

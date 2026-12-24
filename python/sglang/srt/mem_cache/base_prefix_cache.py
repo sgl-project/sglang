@@ -925,6 +925,11 @@ class BasePrefixCache(ABC, PrefixCacheTrait):
         until admission, or 0 when nothing is staged."""
         return 0
 
+    def awaits_prefetch(self, handle: CacheRequestHandle) -> bool:
+        """Whether admission would pass over the queued request until a prefetch
+        lands. Reads state only."""
+        return False
+
     def can_poll_prefetch_progress(self) -> bool:
         """Whether poll_prefetch_progress may run before admission without
         cutting a storage prefetch short."""

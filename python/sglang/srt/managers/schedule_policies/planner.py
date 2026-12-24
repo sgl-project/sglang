@@ -534,6 +534,9 @@ class SchedulePlanner:
         )
         reserved = 0
         for req in waiting_queue:
+            if self.tree_cache.awaits_prefetch(req.cache_request_handle):
+                # Admission passes over it: its share would go unused.
+                continue
             work = prefill_work(self.tree_cache, req)
             charge = ceil_div(work, page_size) * page_size
             # Admission also charges the chunk a hit's encoder replay rows. It
