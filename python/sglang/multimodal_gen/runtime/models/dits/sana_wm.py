@@ -13,21 +13,27 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload im
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
-from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.attention import (
+    BidirectionalGDNUCPESinglePathLiteLA,
+    MultiHeadCrossAttention,
+)
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.cache import (
     _NUM_STREAM_CACHE_SLOTS,
     _SLOT_FFN_TCONV,
-    BidirectionalGDNUCPESinglePathLiteLA,
+    _tensor_cache_key,
+)
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.camera import (
+    _build_ucpe_apply_fns,
+    process_camera_conditions_ucpe,
+)
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.layers import (
     CaptionEmbedder,
     GLUMBConvTemp,
-    MultiHeadCrossAttention,
     PatchEmbedMS3D,
     T2IFinalLayer,
     TimestepEmbedder,
     WanRotaryPosEmbed,
-    _build_ucpe_apply_fns,
     _RMSNorm,
-    _tensor_cache_key,
-    process_camera_conditions_ucpe,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -108,27 +114,20 @@ class SanaWMBlock(nn.Module):
     def _modulate(
         x: torch.Tensor, shift: torch.Tensor, scale: torch.Tensor
     ) -> torch.Tensor:
+        if shift.ndim == 4:
+            # Framewise AdaLN: (B, T, 1, C) broadcasts over patches within each frame.
+            frames = x.unflatten(1, (shift.shape[1], -1))
+            return (frames * (1 + scale) + shift).reshape_as(x)
         return x * (1 + scale) + shift
 
     @staticmethod
-    def _reshape_framewise_modulation(
-        x: torch.Tensor,
-        num_frames: int,
-    ) -> tuple[torch.Tensor, int]:
-        B, N, C = x.shape
-        tokens_per_frame = N // num_frames
-        return x.reshape(B, num_frames, tokens_per_frame, C), tokens_per_frame
-
-    def _prepare_modulation(self, t: torch.Tensor, batch_size: int):
-        if t.dim() == 2:
-            return None, (
-                self.scale_shift_table[None] + t.reshape(batch_size, 6, -1)
-            ).chunk(6, dim=1)
-        num_frames = t.reshape(batch_size, -1, 6, t.shape[-1] // 6).shape[1]
-        t = t.reshape(batch_size, num_frames, 6, -1)
-        return num_frames, (self.scale_shift_table[None, None, :, :] + t).chunk(
-            6, dim=2
-        )
+    def _gated_residual(
+        x: torch.Tensor, gate: torch.Tensor, update: torch.Tensor
+    ) -> torch.Tensor:
+        if gate.ndim == 4:
+            update = update.unflatten(1, (gate.shape[1], -1))
+            return x + (gate * update).reshape_as(x)
+        return x + gate * update
 
     def forward(
         self,
@@ -144,56 +143,19 @@ class SanaWMBlock(nn.Module):
         chunk_split_strategy: Optional[str] = None,
         chunk_index: Optional[List[int]] = None,
     ) -> torch.Tensor:
-        B = x.shape[0]
-        num_frames, modulation = self._prepare_modulation(t, B)
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation
-
-        # Self-attention with UCPE camera branch
-        if num_frames is None:
-            x_in = self._modulate(self.norm1(x), shift_msa, scale_msa)
-        else:
-            x_norm, tokens_per_frame = self._reshape_framewise_modulation(
-                self.norm1(x), num_frames
-            )
-            x_in = self._modulate(x_norm, shift_msa, scale_msa).reshape_as(x)
-        attn_out = self.attn(
-            x_in,
-            HW=HW,
-            rotary_emb=rotary_emb,
-            prope_fns=prope_fns,
-            chunk_size=self.chunk_size if chunk_size is None else chunk_size,
-            chunk_split_strategy=(
-                self.chunk_split_strategy
-                if chunk_split_strategy is None
-                else chunk_split_strategy
-            ),
+        return self._forward(
+            x,
+            y,
+            t,
+            HW,
+            rotary_emb,
+            prope_fns,
+            plucker_emb,
+            mask,
+            chunk_size=chunk_size,
+            chunk_split_strategy=chunk_split_strategy,
             chunk_index=chunk_index,
         )
-        if num_frames is None:
-            x = x + gate_msa * attn_out
-        else:
-            attn_out = attn_out.reshape(B, num_frames, tokens_per_frame, -1)
-            x = x + (gate_msa * attn_out).reshape_as(x)
-
-        # Plücker post-attn injection (zero-init linear)
-        if self.plucker_proj is not None and plucker_emb is not None:
-            x = x + self.plucker_proj(plucker_emb)
-
-        # Cross-attention
-        x = x + self.cross_attn(x, y, mask=mask)
-
-        # FFN
-        if num_frames is None:
-            x_in = self._modulate(self.norm2(x), shift_mlp, scale_mlp)
-            x = x + gate_mlp * self.mlp(x_in, HW=HW)
-        else:
-            x_norm, tokens_per_frame = self._reshape_framewise_modulation(
-                self.norm2(x), num_frames
-            )
-            x_in = self._modulate(x_norm, shift_mlp, scale_mlp).reshape_as(x)
-            mlp_out = self.mlp(x_in, HW=HW).reshape(B, num_frames, tokens_per_frame, -1)
-            x = x + (gate_mlp * mlp_out).reshape_as(x)
-        return x
 
     def forward_long(
         self,
@@ -209,66 +171,90 @@ class SanaWMBlock(nn.Module):
         kv_cache: list,
         save_kv_cache: bool,
     ) -> Tuple[torch.Tensor, list]:
-        """Streaming counterpart of ``forward``: threads the per-block 10-slot ``kv_cache`` through cached attention + FFN."""
-        B = x.shape[0]
-        num_frames, modulation = self._prepare_modulation(t, B)
-        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation
-
-        if num_frames is None:
-            x_in = self._modulate(self.norm1(x), shift_msa, scale_msa)
-        else:
-            x_norm, tokens_per_frame = self._reshape_framewise_modulation(
-                self.norm1(x), num_frames
-            )
-            x_in = self._modulate(x_norm, shift_msa, scale_msa).reshape_as(x)
-
-        attn_out, kv_cache = self.attn.forward_long(
-            x_in,
-            HW=HW,
-            rotary_emb=rotary_emb,
-            prope_fns=prope_fns,
+        out = self._forward(
+            x,
+            y,
+            t,
+            HW,
+            rotary_emb,
+            prope_fns,
+            plucker_emb,
+            mask,
             kv_cache=kv_cache,
             save_kv_cache=save_kv_cache,
         )
-        if num_frames is None:
-            x = x + gate_msa * attn_out
-        else:
-            attn_out = attn_out.reshape(B, num_frames, tokens_per_frame, -1)
-            x = x + (gate_msa * attn_out).reshape_as(x)
+        return out, kv_cache
 
+    def _forward(
+        self,
+        x,
+        y,
+        t,
+        HW,
+        rotary_emb,
+        prope_fns,
+        plucker_emb,
+        mask,
+        *,
+        chunk_size=None,
+        chunk_split_strategy=None,
+        chunk_index=None,
+        kv_cache=None,
+        save_kv_cache=False,
+    ):
+        B = x.shape[0]
+        if t.ndim == 2:
+            modulation = (self.scale_shift_table[None] + t.reshape(B, 6, -1)).chunk(
+                6, dim=1
+            )
+        else:
+            t = t.reshape(B, -1, 6, t.shape[-1] // 6)
+            modulation = (self.scale_shift_table[None, None] + t).chunk(6, dim=2)
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = modulation
+
+        x_in = self._modulate(self.norm1(x), shift_msa, scale_msa)
+        if kv_cache is None:
+            attn_out = self.attn(
+                x_in,
+                HW=HW,
+                rotary_emb=rotary_emb,
+                prope_fns=prope_fns,
+                chunk_size=self.chunk_size if chunk_size is None else chunk_size,
+                chunk_split_strategy=self.chunk_split_strategy
+                if chunk_split_strategy is None
+                else chunk_split_strategy,
+                chunk_index=chunk_index,
+            )
+        else:
+            attn_out, _ = self.attn.forward_long(
+                x_in,
+                HW=HW,
+                rotary_emb=rotary_emb,
+                prope_fns=prope_fns,
+                kv_cache=kv_cache,
+                save_kv_cache=save_kv_cache,
+            )
+        x = self._gated_residual(x, gate_msa, attn_out)
         if self.plucker_proj is not None and plucker_emb is not None:
             x = x + self.plucker_proj(plucker_emb)
-
         x = x + self.cross_attn(x, y, mask=mask)
 
-        if num_frames is None:
-            x_in = self._modulate(self.norm2(x), shift_mlp, scale_mlp)
+        x_in = self._modulate(self.norm2(x), shift_mlp, scale_mlp)
+        if kv_cache is None:
+            mlp_out = self.mlp(x_in, HW=HW)
         else:
-            x_norm, tokens_per_frame = self._reshape_framewise_modulation(
-                self.norm2(x), num_frames
+            mlp_out = self.mlp(
+                x_in,
+                HW=HW,
+                ffn_tail=kv_cache[_SLOT_FFN_TCONV],
+                save_ffn_tail=save_kv_cache,
             )
-            x_in = self._modulate(x_norm, shift_mlp, scale_mlp).reshape_as(x)
-
-        # GLUMBConvTemp returns a tuple whenever the streaming path is active
-        # (ffn_tail set OR save requested); branch on tuple-ness, never on
-        # save_kv_cache alone (a read-only pass with a populated slot 9 still
-        # returns a tuple).
-        mlp_out = self.mlp(
-            x_in,
-            HW=HW,
-            ffn_tail=kv_cache[_SLOT_FFN_TCONV],
-            save_ffn_tail=save_kv_cache,
-        )
-        if isinstance(mlp_out, tuple):
-            mlp_out, ffn_tail = mlp_out
-            if save_kv_cache:
-                kv_cache[_SLOT_FFN_TCONV] = ffn_tail
-        if num_frames is None:
-            x = x + gate_mlp * mlp_out
-        else:
-            mlp_out = mlp_out.reshape(B, num_frames, tokens_per_frame, -1)
-            x = x + (gate_mlp * mlp_out).reshape_as(x)
-        return x, kv_cache
+            # A read-only chunk can still consume a previously saved tail.
+            if isinstance(mlp_out, tuple):
+                mlp_out, tail = mlp_out
+                if save_kv_cache:
+                    kv_cache[_SLOT_FFN_TCONV] = tail
+        return self._gated_residual(x, gate_mlp, mlp_out)
 
 
 class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -561,6 +547,59 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         return raymats, plucker
 
+    def _embed_timestep(
+        self, timestep: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.timestep_norm_scale_factor != 1.0:
+            timestep = (timestep.float() / self.timestep_norm_scale_factor).float()
+        else:
+            timestep = timestep.long().float()
+
+        # Preserve the leading axes for framewise conditioning, including the
+        # clean first frame at timestep zero. A scheduler may also pass (B,).
+        if timestep.ndim == 1:
+            emb = self.t_embedder(timestep)
+            return emb, self.t_block(emb)
+        emb = self.t_embedder(timestep.flatten())
+        return emb.unflatten(0, timestep.shape), self.t_block(emb).unflatten(
+            0, timestep.shape
+        )
+
+    def _embed_text(self, y, mask, batch_size):
+        if isinstance(mask, (list, tuple)):
+            mask = mask[0]
+        if y.dim() == 3:
+            y = y.unsqueeze(1)
+        y = self.y_embedder(y).squeeze(1)
+        if y.shape[0] != batch_size:
+            y = y.expand(batch_size, -1, -1).contiguous()
+        if self.y_norm:
+            y = self.attention_y_norm(y)
+        if mask is not None and mask.shape[0] != batch_size:
+            mask = mask.expand(batch_size, -1).contiguous()
+        return y, mask
+
+    def _apply_plucker(self, x, chunk_plucker, plucker_emb=None):
+        if (
+            chunk_plucker is not None
+            and self.plucker_embedder is not None
+            and (self.use_chunk_plucker_post_attn or self.use_chunk_plucker_input)
+        ):
+            plucker_emb = self._get_plucker_emb(
+                chunk_plucker, latent_token_count=x.shape[1]
+            )
+        if self.use_chunk_plucker_input and plucker_emb is not None:
+            x = x + plucker_emb
+        return x, plucker_emb if self.use_chunk_plucker_post_attn else None
+
+    def _unpatchify(self, x: torch.Tensor, grid: tuple[int, int, int]) -> torch.Tensor:
+        B = x.shape[0]
+        T, H, W = grid
+        p_t, p_h, p_w = self.patch_size
+        x = x.reshape(B, T, H, W, p_t, p_h, p_w, self.out_channels)
+        x = x.permute(0, 7, 1, 4, 2, 5, 3, 6).contiguous()
+        return x.reshape(B, self.out_channels, T * p_t, H * p_h, W * p_w)
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -592,39 +631,10 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         # Patch embed: (B, C, T, H, W) -> (B, T*H*W, D)
         x = self.x_embedder(hidden_states.to(dtype=self.x_embedder.proj.weight.dtype))
 
-        # Timestep AdaLN-single. SANA-WM's LTX sampler passes per-frame
-        # timesteps shaped (B, 1, T) so the clean first-frame condition can stay
-        # at timestep 0 while remaining latent frames denoise. Keep the scalar
-        # path for generic scheduler compatibility.
-        if self.timestep_norm_scale_factor != 1.0:
-            timestep_for_embed = (
-                timestep.float() / self.timestep_norm_scale_factor
-            ).to(torch.float32)
-        else:
-            timestep_for_embed = timestep.long().to(torch.float32)
-
-        if timestep_for_embed.dim() == 1:
-            t_emb = self.t_embedder(timestep_for_embed)  # (B, D)
-            t6 = self.t_block(t_emb)  # (B, 6D)
-        else:
-            timestep_shape = tuple(timestep_for_embed.shape)
-            t_flat = self.t_embedder(timestep_for_embed.flatten())
-            t6_flat = self.t_block(t_flat)
-            t_emb = t_flat.unflatten(0, timestep_shape)
-            t6 = t6_flat.unflatten(0, timestep_shape)
-
-        if isinstance(encoder_attention_mask, (list, tuple)):
-            encoder_attention_mask = encoder_attention_mask[0]
-        y = encoder_hidden_states
-        if y.dim() == 3:
-            y = y.unsqueeze(1)
-        y = self.y_embedder(y).squeeze(1)  # (B, L, D)
-        if y.shape[0] != B:
-            y = y.expand(B, -1, -1).contiguous()
-        if self.y_norm:
-            y = self.attention_y_norm(y)
-        if encoder_attention_mask is not None and encoder_attention_mask.shape[0] != B:
-            encoder_attention_mask = encoder_attention_mask.expand(B, -1).contiguous()
+        t_emb, t6 = self._embed_timestep(timestep)
+        y, encoder_attention_mask = self._embed_text(
+            encoder_hidden_states, encoder_attention_mask, B
+        )
 
         freqs = self._get_freqs(T, H, W, x.device)
 
@@ -647,25 +657,8 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 freqs=freqs,
             )
 
-        # Plücker post-attn embedding (shared across all blocks)
-        needs_plucker_emb = (
-            chunk_plucker is not None
-            and self.plucker_embedder is not None
-            and (self.use_chunk_plucker_post_attn or self.use_chunk_plucker_input)
-        )
-        if needs_plucker_emb:
-            plucker_emb = self._get_plucker_emb(
-                chunk_plucker,
-                latent_token_count=x.shape[1],
-            )  # (B, T*H*W, D)
+        x, plucker_emb = self._apply_plucker(x, chunk_plucker, plucker_emb)
 
-        if self.use_chunk_plucker_input and plucker_emb is not None:
-            x = x + plucker_emb
-
-        if not self.use_chunk_plucker_post_attn:
-            plucker_emb = None
-
-        # --- 6. Transformer blocks ---
         HW = (T, H, W)
         for block in self.blocks:
             x = block(
@@ -682,13 +675,7 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 chunk_index=chunk_index,
             )
 
-        x = self.final_layer(x, t_emb)  # (B, N, p_t*p_h*p_w*C_out)
-
-        # Un-patch
-        x = x.reshape(B, T, H, W, p_t, p_h, p_w, self.out_channels)
-        x = x.permute(0, 7, 1, 4, 2, 5, 3, 6).contiguous()
-        x = x.reshape(B, self.out_channels, T * p_t, H * p_h, W * p_w)
-        return x
+        return self._unpatchify(self.final_layer(x, t_emb), HW)
 
     def forward_long(
         self,
@@ -736,30 +723,10 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             timestep = timestep[:, None, None].expand(-1, 1, T)
         elif timestep.dim() == 2:
             timestep = timestep[:, None, :]
-        if self.timestep_norm_scale_factor != 1.0:
-            timestep_for_embed = (
-                timestep.float() / self.timestep_norm_scale_factor
-            ).to(torch.float32)
-        else:
-            timestep_for_embed = timestep.long().to(torch.float32)
-        timestep_shape = tuple(timestep_for_embed.shape)
-        t_flat = self.t_embedder(timestep_for_embed.flatten())
-        t6_flat = self.t_block(t_flat)
-        t_emb = t_flat.unflatten(0, timestep_shape)
-        t6 = t6_flat.unflatten(0, timestep_shape)
-
-        if isinstance(encoder_attention_mask, (list, tuple)):
-            encoder_attention_mask = encoder_attention_mask[0]
-        y = encoder_hidden_states
-        if y.dim() == 3:
-            y = y.unsqueeze(1)
-        y = self.y_embedder(y).squeeze(1)
-        if y.shape[0] != B:
-            y = y.expand(B, -1, -1).contiguous()
-        if self.y_norm:
-            y = self.attention_y_norm(y)
-        if encoder_attention_mask is not None and encoder_attention_mask.shape[0] != B:
-            encoder_attention_mask = encoder_attention_mask.expand(B, -1).contiguous()
+        t_emb, t6 = self._embed_timestep(timestep)
+        y, encoder_attention_mask = self._embed_text(
+            encoder_hidden_states, encoder_attention_mask, B
+        )
 
         # window once per chunk so the RoPE, UCPE and plucker caches hit every step
         sources = (frame_index, camera_conditions, chunk_plucker)
@@ -807,20 +774,7 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             prope_fns = self._get_ucpe_apply_fns(
                 camera_conditions, HW=(T, H, W), freqs=freqs
             )
-        plucker_emb = None
-        needs_plucker_emb = (
-            chunk_plucker is not None
-            and self.plucker_embedder is not None
-            and (self.use_chunk_plucker_post_attn or self.use_chunk_plucker_input)
-        )
-        if needs_plucker_emb:
-            plucker_emb = self._get_plucker_emb(
-                chunk_plucker, latent_token_count=x.shape[1]
-            )
-        if self.use_chunk_plucker_input and plucker_emb is not None:
-            x = x + plucker_emb
-        if not self.use_chunk_plucker_post_attn:
-            plucker_emb = None
+        x, plucker_emb = self._apply_plucker(x, chunk_plucker)
 
         HW = (T, H, W)
         new_cache = []
@@ -839,11 +793,7 @@ class SanaWMTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
             new_cache.append(block_cache)
 
-        x = self.final_layer(x, t_emb)
-        x = x.reshape(B, T, H, W, p_t, p_h, p_w, self.out_channels)
-        x = x.permute(0, 7, 1, 4, 2, 5, 3, 6).contiguous()
-        x = x.reshape(B, self.out_channels, T * p_t, H * p_h, W * p_w)
-        return x, new_cache
+        return self._unpatchify(self.final_layer(x, t_emb), HW), new_cache
 
 
 EntryClass = SanaWMTransformer3DModel
