@@ -46,9 +46,20 @@ def _torch_sparse_gqa_decode(
 @unittest.skipUnless(is_hip() and torch.cuda.is_available(), "ROCm-only kernel")
 class TestQsaHipSplitkDecode(CustomTestCase):
     def test_splitk_matches_torch_reference(self):
+        self._check_splitk(4, 8, 128, 128)
+
+    def test_qwen4_mixed_decode(self):
+        # Exercise both a full final tile and a partial one, with empty
+        # partitions for the shorter requests in the same batch.
+        for rows in (1, 2, 4):
+            for topk in (2048, 2051):
+                with self.subTest(rows=rows, topk=topk):
+                    self._check_splitk(rows, 16, 256, topk)
+
+    def _check_splitk(self, rows, num_q_heads, head_dim, topk):
         torch.manual_seed(7)
         device = torch.device("cuda")
-        rows, num_q_heads, num_kv_heads, head_dim, topk, pool = 4, 8, 2, 128, 128, 512
+        num_kv_heads, pool = 2, max(512, topk + rows * 16)
         scale = head_dim**-0.5
         q = torch.randn(
             rows, num_q_heads, head_dim, dtype=torch.bfloat16, device=device
@@ -71,7 +82,9 @@ class TestQsaHipSplitkDecode(CustomTestCase):
                 for i in range(rows)
             ]
         )
-        indices = indices.clamp(max=255)
+        if topk > 256:
+            seq_lens[::2] = pool
+            indices[:, -1] = -1
 
         got = sparse_gqa_decode_splitk_triton(
             q,
