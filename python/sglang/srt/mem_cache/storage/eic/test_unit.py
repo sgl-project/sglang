@@ -29,7 +29,7 @@ def init_eic_client():
 
     remote_url = config.get("remote_url", None)
     if remote_url is None:
-        AssertionError("remote_url is None")
+        raise ValueError(f"eic config file {config_path} has no remote_url")
     endpoint = remote_url[len("eic://") :]
     eic_instance_id = config.get("eic_instance_id", None)
     eic_log_dir = config.get("eic_log_dir", None)
