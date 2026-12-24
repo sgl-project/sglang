@@ -18,6 +18,7 @@ from sglang.srt.kernel_plugins.amd.binding import selected_monokernel
 from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
 from sglang.srt.kernel_plugins.nvidia import settings
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.runner import eager_runner
 from sglang.srt.platforms.interface import (
     PlatformCapabilities,
@@ -104,18 +105,19 @@ class TestMegakernelSelection(unittest.TestCase):
         return args
 
     def test_active_platform_supplies_each_lifecycle_phase(self):
-        provider = Mock(spec=lifecycle.ProviderBinding)
-        provider.plan.return_value = None
-        args = ServerArgs(model_path="dummy", enable_megakernel=True)
-        runner = SimpleNamespace(server_args=args)
+        provider = Mock(
+            spec=lifecycle.ProviderBinding, wraps=lifecycle.PlatformBinding()
+        )
         with patch.object(
             self.platform, "get_megakernel_binding", return_value=provider
         ):
-            lifecycle.select_megakernel(args)
+            runner = self.runner()
+            args = runner.server_args
             lifecycle.resolve_megakernel(args)
             lifecycle.validate_megakernel(args)
             lifecycle.install_megakernel_hooks(args, gpu_id=3)
             lifecycle.install_megakernel(runner)
+        self.assertEqual(lifecycle.built_megakernel(runner.model).widths, (1, 2))
         provider.select.assert_called_once_with(args)
         provider.resolve.assert_called_once_with(args)
         provider.validate.assert_called_once_with(args)
@@ -123,13 +125,16 @@ class TestMegakernelSelection(unittest.TestCase):
         provider.plan.assert_called_once_with(runner)
 
     def test_disabled_flag_never_loads_platform_binding(self):
-        args = ServerArgs(model_path="dummy", enable_megakernel=False)
+        self.register_provider()
+        model = SimpleNamespace()
         with patch.object(self.platform, "get_megakernel_binding") as get_binding:
-            lifecycle.select_megakernel(args)
+            args = self.select(enabled=False)
             lifecycle.resolve_megakernel(args)
             lifecycle.validate_megakernel(args)
             lifecycle.install_megakernel_hooks(args, gpu_id=0)
-            lifecycle.install_megakernel(SimpleNamespace(server_args=args))
+            lifecycle.install_megakernel(SimpleNamespace(server_args=args, model=model))
+        self.assertIsNone(lifecycle.get_megakernel_selection(args))
+        self.assertIsNone(lifecycle.built_megakernel(model))
         get_binding.assert_not_called()
 
     def test_explicit_selection_records_a_lazy_picklable_identity(self):
@@ -432,8 +437,6 @@ class TestMegakernelSelection(unittest.TestCase):
         built.speculative_runtime_hooks.assert_not_called()
 
     def test_eager_delegate_gets_extend_arguments_only_on_extend(self):
-        from sglang.srt.model_executor.model_runner import ModelRunner
-
         embeds = torch.ones((1, 2))
         runner = SimpleNamespace(
             device_timer=None,
