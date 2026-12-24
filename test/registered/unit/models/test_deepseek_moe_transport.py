@@ -139,6 +139,12 @@ class TestV4ReductionPolicy(CustomTestCase):
             events.append(kind)
             output.copy_(value[:2] * tp)
 
+        def gather(
+            out, value, batch, cp_shard_counts=None, *, attn_tp_replicated=False
+        ):
+            self.assertFalse(attn_tp_replicated)
+            out.copy_(torch.cat((value, value + 10)))
+
         def scatter(output, value, batch):
             events.append("scatter")
             output.copy_(value[:2])
@@ -181,6 +187,7 @@ class TestV4ReductionPolicy(CustomTestCase):
                 tp_rank=0,
                 tp_group=group,
                 attn_dp_size=2,
+                dp_lane_group=None,
                 attn_tp_group=SimpleNamespace(world_size=tp // 2),
                 attn_tp_size=tp // 2,
                 attn_cp_size=1,
@@ -204,13 +211,7 @@ class TestV4ReductionPolicy(CustomTestCase):
             patch.object(
                 ops, "get_local_dp_buffer", side_effect=lambda _: torch.empty(2, 2)
             ),
-            patch.object(
-                ops,
-                "dp_gather_replicate",
-                side_effect=lambda out, value, batch, cp_shard_counts: out.copy_(
-                    torch.cat((value, value + 10))
-                ),
-            ),
+            patch.object(ops, "dp_gather_replicate", side_effect=gather),
             patch.object(
                 ops,
                 "dp_reduce_scatter_tensor",
