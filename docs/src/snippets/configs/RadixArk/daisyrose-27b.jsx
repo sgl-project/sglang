@@ -38,7 +38,7 @@ export const config = {
   overlayDims: [
     {
       id: "spec",
-      title: "Speculative Decoding",
+      title: "Speculative",
       default: "dspark",
       options: [
         { id: "none", label: "None" },

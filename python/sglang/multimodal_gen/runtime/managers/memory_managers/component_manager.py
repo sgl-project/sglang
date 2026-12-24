@@ -8,13 +8,20 @@ import torch
 import torch.nn as nn
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    HostPinBudget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    is_layerwise_offloaded_module,
+    is_resident_layerwise_module,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     COMPONENT_OFFLOAD,
     LAYERWISE_OFFLOAD,
     SNAPSHOT_OFFLOAD,
     ComponentResidencyError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
     ComponentResidencyStrategy,
     LayerwiseOffloadStrategy,
@@ -22,17 +29,12 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_
     SnapshotOffloadStrategy,
     is_fsdp_managed_module,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    HostPinBudget,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    is_layerwise_offloaded_module,
-    is_resident_layerwise_module,
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    DiffusionNvtxHooks,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import DiffusionNvtxHooks
 
 logger = init_logger(__name__)
 
@@ -80,7 +82,7 @@ class ResidencyState:
 
 
 class WarmupPhasePeak(msgspec.Struct, frozen=True):
-    """Peak allocated bytes of one warmup phase and the components it held."""
+    """Peak allocator bytes of one warmup phase and the components it held."""
 
     # components whose complete weights were on the device during the phase
     active_components: tuple[str, ...]
@@ -88,6 +90,7 @@ class WarmupPhasePeak(msgspec.Struct, frozen=True):
     used_components: tuple[str, ...] = ()
     prefetched_components: tuple[str, ...] = ()
     full_weight_transition_components: tuple[str, ...] = ()
+    reserved_bytes: int = 0
 
     def merged(self, other: "WarmupPhasePeak") -> "WarmupPhasePeak":
         """The same phase entered twice: its larger peak, with what both held."""
@@ -102,6 +105,7 @@ class WarmupPhasePeak(msgspec.Struct, frozen=True):
                 self.full_weight_transition_components,
                 other.full_weight_transition_components,
             ),
+            reserved_bytes=max(self.reserved_bytes, other.reserved_bytes),
         )
 
 
@@ -194,6 +198,7 @@ class ComponentResidencyManager:
         self._current_use_index: int = -1
         self._active_use: ComponentUse | None = None
         self._active_use_module: nn.Module | None = None
+        self._stage_shared_uses: dict[str, ComponentUse] = {}
         self._active_nvtx_key: tuple[str, str, str | None] | None = None
         self._nvtx_hooks_by_use_key: dict[
             tuple[str, str, str | None], tuple[int, DiffusionNvtxHooks]
@@ -258,6 +263,7 @@ class ComponentResidencyManager:
             self._strategy_cache.clear()
             self._active_use = None
             self._active_use_module = None
+            self._stage_shared_uses.clear()
             self._uses_seen.clear()
             self._modules_seen.clear()
             self._prefetched_use_keys.clear()
@@ -342,6 +348,7 @@ class ComponentResidencyManager:
         )
         self._active_use = None
         self._active_use_module = None
+        self._stage_shared_uses.clear()
         self._disable_active_nvtx()
         self._current_use_index = -1
         self._prefetched_use_keys.clear()
@@ -423,6 +430,7 @@ class ComponentResidencyManager:
         self.state.stage_index = stage_index
         self.state.stage_name = self.stage_name(stage)
         self.state.next_stage_name = self._next_stage_name(stage_index)
+        self._stage_shared_uses.clear()
         if self._track_warmup_memory:
             self._begin_warmup_phase(f"{stage_index}:{self.state.stage_name}:setup")
 
@@ -461,14 +469,19 @@ class ComponentResidencyManager:
         self._record_warmup_phase_peak()
         self._release_unconsumed_stage_prefetches()
         if self._active_use is None:
+            self._stage_shared_uses.clear()
             return
         if self._active_use.stage_name != self.state.stage_name:
+            self._stage_shared_uses.clear()
             return
         if self.state.future_uses and self._same_use(
             self._active_use, self.state.future_uses[0]
         ):
+            self._stage_shared_uses.clear()
             return
-        self.finish_active_use()
+        self.finish_active_use(prefetch_next=False)
+        self._stage_shared_uses.clear()
+        self._prefetch_next_memory_intensive_use(skip_stage=self.state.stage_name)
 
     def begin_use(self, use: ComponentUse, module: nn.Module | None = None) -> None:
         """Begin one sequential component use interval.
@@ -568,7 +581,29 @@ class ComponentResidencyManager:
 
     def ensure_ready(self, use: ComponentUse, module: nn.Module | None = None) -> None:
         """Prepare a shared component and wait without making it the active use."""
-        self._prepare_forward_use(use, module=module)
+        resolved_module = (
+            module if module is not None else self.get_module(use.component_name)
+        )
+        if resolved_module is None:
+            return
+        previous_shared = self._stage_shared_uses.get(use.component_name)
+        already_shared = (
+            previous_shared is not None
+            and self._same_use(previous_shared, use)
+            and previous_shared.target_dtype == use.target_dtype
+            and self._modules_seen.get(use.component_name) is resolved_module
+        )
+        if self._track_warmup_memory and not already_shared:
+            self._begin_warmup_transition(self._active_use, use)
+        prepared = self._prepare_forward_use(use, module=resolved_module)
+        if prepared is None:
+            return
+        self._stage_shared_uses[use.component_name] = use
+        if self._track_warmup_memory and not already_shared:
+            if self._active_use is not None:
+                self._begin_warmup_use(self._active_use)
+            else:
+                self._begin_warmup_between_uses()
 
     def finish_unused_component(
         self, use: ComponentUse, module: nn.Module | None = None
@@ -576,6 +611,7 @@ class ComponentResidencyManager:
         """Release retained weights when conditioning reuse skips their use."""
         if self._active_use is not None and self._same_use(self._active_use, use):
             return
+        self._stage_shared_uses.pop(use.component_name, None)
         self._finish_use(use, module=module, keep_on_warmup=False, force=True)
 
     def remove_nvtx_hooks_for_module(self, module: nn.Module | None) -> None:
@@ -613,6 +649,7 @@ class ComponentResidencyManager:
                 forgotten_component_names.add(component_name)
         for component_name in forgotten_component_names:
             self._uses_seen.pop(component_name, None)
+            self._stage_shared_uses.pop(component_name, None)
         self._prefetched_use_keys = {
             key
             for key in self._prefetched_use_keys
@@ -716,7 +753,7 @@ class ComponentResidencyManager:
             parts.append(use.phase)
         return ".".join(parts)
 
-    def _prefetch_use(self, use: ComponentUse) -> None:
+    def _prefetch_use(self, use: ComponentUse, *, request_tail: bool = False) -> None:
         """Prepare a future memory-intensive component without waiting."""
         if not use.allow_prefetch:
             return
@@ -737,11 +774,23 @@ class ComponentResidencyManager:
             return
         self._uses_seen[use.component_name] = use
         self._modules_seen[use.component_name] = module
-        self._begin_warmup_prefetch(use)
+        self._begin_warmup_prefetch(use, request_tail=request_tail)
         if strategy.prefetch_for_use(module, use, self.state):
             self._prefetched_use_keys.add(self._use_key(use))
         else:
-            self._begin_warmup_between_uses()
+            if self._track_warmup_memory:
+                used_uses = (
+                    () if request_tail else self._stage_used_uses(self._active_use)
+                )
+                self._warmup_phase_layout = WarmupPhasePeak(
+                    active_components=self._warmup_active_components(used_uses),
+                    allocated_bytes=0,
+                    used_components=_sorted_names(
+                        used.component_name for used in used_uses
+                    ),
+                )
+            if not request_tail:
+                self._begin_warmup_between_uses()
 
     def _finish_use(
         self,
@@ -777,71 +826,89 @@ class ComponentResidencyManager:
 
     def finish_request(self) -> None:
         self.finish_active_use(prefetch_next=False)
+        self._stage_shared_uses.clear()
         preferred_uses = self._preferred_request_end_uses()
-        for component_name, use in list(self._uses_seen.items()):
-            module = self._modules_seen.get(component_name)
-            if module is None:
-                module = self.get_module(component_name)
-            if module is None:
-                continue
-            # pipeline hints must not override an explicit placement policy
-            explicit_mode = self.server_args.explicit_residency_mode(component_name)
-            preferred = component_name in preferred_uses and explicit_mode is None
-            if (
-                self.state.batch_is_warmup
-                and use.keep_ready_after_warmup
-                and explicit_mode is None
-            ):
-                continue
-            if use.keep_ready_after_request:
-                continue
-            if is_resident_layerwise_module(module):
-                preferred = False
-            keep_single_dit = self._should_keep_single_dit(component_name, module)
-            if not preferred and keep_single_dit:
-                continue
-            preferred = preferred and (
-                not self._is_single_dit_component(component_name) or keep_single_dit
-            )
-            strategy = self.strategy_for(component_name, module)
-            if self._track_warmup_memory:
-                # a warmup prepares preferred components for the next request
+        try:
+            for component_name, use in list(self._uses_seen.items()):
+                module = self._modules_seen.get(component_name)
+                if module is None:
+                    module = self.get_module(component_name)
+                if module is None:
+                    continue
+                # pipeline hints must not override an explicit placement policy
+                explicit_mode = self.server_args.explicit_residency_mode(component_name)
+                preferred = component_name in preferred_uses and explicit_mode is None
+                if (
+                    self.state.batch_is_warmup
+                    and use.keep_ready_after_warmup
+                    and explicit_mode is None
+                ):
+                    continue
+                if use.keep_ready_after_request:
+                    continue
+                if is_resident_layerwise_module(module):
+                    preferred = False
+                keep_single_dit = self._should_keep_single_dit(component_name, module)
+                if not preferred and keep_single_dit:
+                    continue
+                preferred = preferred and (
+                    not self._is_single_dit_component(component_name) or keep_single_dit
+                )
+                strategy = self.strategy_for(component_name, module)
                 will_prepare = self.state.batch_is_warmup and preferred
-                self._begin_warmup_phase(
-                    f"request:cleanup:{component_name}",
-                    used_uses=(use,) if will_prepare else (),
+                if self._track_warmup_memory:
+                    self._begin_warmup_phase(f"request:cleanup:{component_name}")
+                was_on_supported_device = self._module_on_supported_device(module)
+                prepared = strategy.finish_request(
+                    module, use, self.state, preferred=preferred
                 )
-            was_on_supported_device = self._module_on_supported_device(module)
-            strategy.finish_request(module, use, self.state, preferred=preferred)
-            self._empty_cache_after_large_release(
-                use, strategy, module, was_on_supported_device
-            )
-        if self._track_warmup_memory:
-            self._record_warmup_phase_peak()
-            self._warmup_phase_peaks["idle"] = WarmupPhasePeak(
-                self._warmup_active_components(),
-                int(torch.get_device_module().memory_allocated()),
-            )
-            self._completed_warmup_phase_peaks = dict(self._warmup_phase_peaks)
-        self._track_warmup_memory = False
-        if (
-            current_platform.device_shares_host_memory()
-            and torch.get_device_module().is_available()
-        ):
-            # One pool: every byte the caching allocator keeps reserved between
-            # requests is page cache the next request's streamed encoder cannot use.
-            torch.get_device_module().empty_cache()
-            if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
-                from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_breakdown import (
-                    log_host_memory_breakdown,
+                # every strategy reports what it left on the device, so a
+                # preload that was skipped or rolled back holds nothing
+                if self._track_warmup_memory and will_prepare and prepared:
+                    self._warmup_phase_layout = WarmupPhasePeak(
+                        active_components=self._warmup_active_components((use,)),
+                        allocated_bytes=0,
+                        used_components=_sorted_names((component_name,)),
+                    )
+                self._empty_cache_after_large_release(
+                    use, strategy, module, was_on_supported_device
                 )
+            if (
+                current_platform.device_shares_host_memory()
+                and torch.get_device_module().is_available()
+            ):
+                # One pool: every byte the caching allocator keeps reserved between
+                # requests is page cache the next request's streamed encoder cannot use.
+                torch.get_device_module().empty_cache()
+                if envs.SGLANG_DIFFUSION_DEBUG_HOST_MEMORY:
+                    from sglang.multimodal_gen.runtime.managers.memory_managers.budget.breakdown import (
+                        log_host_memory_breakdown,
+                    )
 
-                self._debug_requests_seen += 1
-                log_host_memory_breakdown(
-                    self.pipeline.modules,
-                    label=f"after request {self._debug_requests_seen}",
+                    self._debug_requests_seen += 1
+                    log_host_memory_breakdown(
+                        self.pipeline.modules,
+                        label=f"after request {self._debug_requests_seen}",
+                    )
+            self._prefetch_next_request()
+            if self._track_warmup_memory:
+                self._record_warmup_phase_peak()
+                device_module = torch.get_device_module()
+                self._warmup_phase_peaks["idle"] = WarmupPhasePeak(
+                    self._warmup_active_components(),
+                    int(device_module.memory_allocated()),
+                    reserved_bytes=int(device_module.memory_reserved()),
                 )
-        self._prefetch_next_request()
+        except Exception:
+            # the phase that ran out of memory never reached its own boundary,
+            # and it is the phase the planner most needs to see
+            if self._track_warmup_memory:
+                self._record_warmup_phase_peak()
+            raise
+        finally:
+            if self._track_warmup_memory:
+                self._completed_warmup_phase_peaks = dict(self._warmup_phase_peaks)
+            self._track_warmup_memory = False
 
     def _prefetch_next_request(self) -> None:
         """H2D / restore uses that set prefetch_after_request."""
@@ -851,7 +918,7 @@ class ComponentResidencyManager:
                     continue
                 if use.keep_ready_after_request:
                     continue
-                self._prefetch_use(use)
+                self._prefetch_use(use, request_tail=True)
                 logger.info(
                     "prefetch %s for the next request",
                     use.component_name,
@@ -905,6 +972,11 @@ class ComponentResidencyManager:
         self._warmup_phase_layout = layout
         torch.get_device_module().reset_peak_memory_stats()
 
+    def _stage_used_uses(self, *uses: ComponentUse | None) -> tuple[ComponentUse, ...]:
+        combined: list[ComponentUse] = list(self._stage_shared_uses.values())
+        combined.extend(use for use in uses if use is not None)
+        return tuple(combined)
+
     def _begin_warmup_transition(
         self, previous: ComponentUse | None, upcoming: ComponentUse | None
     ) -> None:
@@ -915,35 +987,51 @@ class ComponentResidencyManager:
         self._begin_warmup_phase(
             f"{self.state.stage_index}:{self.state.stage_name}:transition:"
             f"{previous_name}->{upcoming_name}",
-            used_uses=tuple(use for use in (previous, upcoming) if use is not None),
+            used_uses=self._stage_used_uses(previous, upcoming),
         )
 
     def _begin_warmup_use(self, use: ComponentUse) -> None:
+        if not self._track_warmup_memory:
+            return
         phase = use.phase or use.component_name
         self._begin_warmup_phase(
             f"{self.state.stage_index}:{self.state.stage_name}:use:{phase}",
-            used_uses=(use,),
+            used_uses=self._stage_used_uses(use),
         )
 
     def _begin_warmup_between_uses(self) -> None:
+        if not self._track_warmup_memory:
+            return
         self._begin_warmup_phase(
-            f"{self.state.stage_index}:{self.state.stage_name}:between"
+            f"{self.state.stage_index}:{self.state.stage_name}:between",
+            used_uses=self._stage_used_uses(),
         )
 
-    def _begin_warmup_prefetch(self, use: ComponentUse) -> None:
+    def _begin_warmup_prefetch(
+        self, use: ComponentUse, *, request_tail: bool = False
+    ) -> None:
+        if not self._track_warmup_memory:
+            return
         phase = use.phase or use.component_name
+        key = (
+            f"request:prefetch:{phase}"
+            if request_tail
+            else f"{self.state.stage_index}:{self.state.stage_name}:prefetch:{phase}"
+        )
         self._begin_warmup_phase(
-            f"{self.state.stage_index}:{self.state.stage_name}:prefetch:{phase}",
-            used_uses=(self._active_use,) if self._active_use is not None else (),
+            key,
+            used_uses=() if request_tail else self._stage_used_uses(self._active_use),
             prefetched_uses=(use,),
         )
 
     def _record_warmup_phase_peak(self) -> None:
         if not self._track_warmup_memory or self._warmup_phase_key is None:
             return
+        device_module = torch.get_device_module()
         peak = msgspec.structs.replace(
             self._warmup_phase_layout,
-            allocated_bytes=int(torch.get_device_module().max_memory_allocated()),
+            allocated_bytes=int(device_module.max_memory_allocated()),
+            reserved_bytes=int(device_module.max_memory_reserved()),
         )
         previous = self._warmup_phase_peaks.get(self._warmup_phase_key)
         self._warmup_phase_peaks[self._warmup_phase_key] = (

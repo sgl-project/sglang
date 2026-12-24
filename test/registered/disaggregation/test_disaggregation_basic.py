@@ -13,6 +13,7 @@ from transformers import AutoTokenizer
 
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.eventually import eventually
 from sglang.test.kits.pause_generation_kit import PauseResumeInPlaceMixin
 from sglang.test.kits.spec_server_kits import SpecGrammarKit
 from sglang.test.server_fixtures.disaggregation_fixture import (
@@ -682,15 +683,18 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
 
             # Wait for abort cleanup, then check for leaked phantom requests.
             # With the bug, running_batch accumulates phantom prefill requests
-            # that are never cleaned up.
-            await asyncio.sleep(2)
-            num_running = await self._get_num_running_reqs(session)
-            self.assertEqual(
-                num_running,
-                0,
-                f"Prefill node has {num_running} phantom running requests "
-                f"after abort — pause_generation is leaking into running_batch",
-            )
+            # that are never cleaned up, so this never reaches 0.
+            @eventually(timeout=30, interval=0.2)
+            async def _no_phantom_running_reqs():
+                num_running = await self._get_num_running_reqs(session)
+                self.assertEqual(
+                    num_running,
+                    0,
+                    f"Prefill node has {num_running} phantom running requests "
+                    f"after abort — pause_generation is leaking into running_batch",
+                )
+
+            await _no_phantom_running_reqs()
 
 
 if __name__ == "__main__":

@@ -16,9 +16,9 @@ import numpy as np
 import torch
 from setproctitle import setproctitle
 
-from sglang.multimodal_gen.runtime.warmup_request_builder import lighten_warmup_req
+from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
-from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
+from sglang.multimodal_gen.runtime.observability.logging import (  # isort: skip
     globally_suppress_loggers,
 )
 
@@ -60,7 +60,38 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_outputs,
     warm_image_writer,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    HOST_COPY_RESERVE_BYTES,
+    host_memory_available_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
+    WarmupPhasePeak,
+    get_global_component_residency_manager,
+    peek_global_component_residency_manager,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
+    is_dit_component_name,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+    LayerwiseUsageTracker,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
+    configure_layerwise_offload_modules,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+    MemoryOccupationController,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
+    rank_candidates_by_h2d_savings,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
+    collect_residency_targets,
+    component_current_device_weight_bytes,
+    component_runtime_weight_bytes,
+    layerwise_host_pin_capacity_bytes,
+    layerwise_pinned_host_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
     DEFAULT_H2D_BANDWIDTH,
     GIB_BYTES,
     DefaultWorkload,
@@ -68,48 +99,39 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency impor
     RankResidencyReport,
     ResidencyTarget,
     WarmupMemoryRecord,
-    collect_residency_targets,
-    component_current_device_weight_bytes,
-    component_runtime_weight_bytes,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
     estimate_allocator_headroom_bytes,
     estimate_candidate_latency_savings_ns,
     estimate_default_workload_peak_bytes,
     estimate_default_workload_timing,
     estimate_layerwise_layer_uses,
     estimate_workload_phase_peaks,
-    layerwise_host_pin_capacity_bytes,
-    layerwise_pinned_host_bytes,
     measured_failed_workload_phase_peaks,
-    rank_candidates_by_h2d_savings,
     resolve_default_workload,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
-    WarmupPhasePeak,
-    get_global_component_residency_manager,
-    peek_global_component_residency_manager,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    HOST_COPY_RESERVE_BYTES,
-    host_memory_available_bytes,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseUsageTracker,
-    configure_layerwise_offload_modules,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
-    is_dit_component_name,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
-    MemoryOccupationController,
 )
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
     init_metrics,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import (
+    PerformanceLogger,
+    RequestMetrics,
+    capture_memory_snapshot,
+)
+from sglang.multimodal_gen.runtime.observability.profiler import maybe_record_function
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    init_diffusion_tracing,
+    trace_slice,
 )
 from sglang.multimodal_gen.runtime.pipelines_core import (
     ComposedPipelineBase,
@@ -143,23 +165,9 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.numerics_policy import apply_numerics_policy
-from sglang.multimodal_gen.runtime.utils.perf_logger import (
-    PerformanceLogger,
-    RequestMetrics,
-    capture_memory_snapshot,
-)
 from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
-from sglang.multimodal_gen.runtime.utils.profiler import maybe_record_function
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import (
-    DiffStage,
-    init_diffusion_tracing,
-    trace_slice,
-)
 from sglang.srt.environ import third_party_cache_defaults
 from sglang.srt.utils.network import NetworkAddress
 
@@ -394,6 +402,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # settle the import/model-loading GC debt before serving requests, rather
         # than letting the first denoise step trigger a full-heap collection
         gc.collect()
+        if (
+            current_platform.is_cuda()
+            and _device_initialized()
+            and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            >= 2 * 1024**3
+        ):
+            torch.cuda.empty_cache()
 
     def _default_workload_for_hint(self) -> DefaultWorkload | None:
         cached = getattr(self, "_cached_default_workload", None)
@@ -1230,11 +1245,16 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             if residency_manager is not None
             else {}
         )
+        device_module = torch.get_device_module()
         tracked_peak = max(
             (peak.allocated_bytes for peak in phase_peaks.values()), default=0
         )
-        request_allocated_peak = max(
-            int(torch.get_device_module().max_memory_allocated()), tracked_peak
+        final_allocated_peak = int(device_module.max_memory_allocated())
+        final_reserved_peak = int(device_module.max_memory_reserved())
+        request_allocated_peak = max(final_allocated_peak, tracked_peak)
+        request_reserved_peak = max(
+            final_reserved_peak,
+            max((peak.reserved_bytes for peak in phase_peaks.values()), default=0),
         )
         if request_allocated_peak > tracked_peak:
             # work after the managed stage timeline (e.g. output
@@ -1246,6 +1266,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                     else ()
                 ),
                 request_allocated_peak,
+                reserved_bytes=final_reserved_peak,
             )
         metrics = req.metrics if req.metrics is not None else RequestMetrics("")
         # metrics are keyed by profiler stage name, phases by registered name
@@ -1266,9 +1287,7 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
                 peak_allocated_bytes=request_allocated_peak,
                 succeeded=succeeded,
                 baseline_reserved_bytes=int(baseline_reserved_bytes),
-                peak_reserved_bytes=int(
-                    torch.get_device_module().max_memory_reserved()
-                ),
+                peak_reserved_bytes=request_reserved_peak,
                 phase_peak_allocated_bytes={
                     phase: peak.allocated_bytes for phase, peak in phase_peaks.items()
                 },
@@ -1512,7 +1531,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._release_warmup_pool_before_serving = False
         if current_platform.is_cpu() or current_platform.is_mps():
             return
-        from sglang.multimodal_gen.runtime.layers.usp import drop_a2a_staging_buffers
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            drop_a2a_staging_buffers,
+        )
 
         IPC_A2A.drop_staging()
         IPC_A2A_MULTI.drop_staging()
@@ -2013,6 +2034,49 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             h2d_bandwidth=self._resolve_h2d_bandwidth(h2d_bandwidth),
         )
 
+    def _warn_incomplete_phase_peaks(
+        self,
+        *,
+        records: List[WarmupMemoryRecord],
+        target_units: int,
+        warmup_oom: bool,
+    ) -> None:
+        if warmup_oom:
+            consumed = [
+                record
+                for record in records
+                if not record.succeeded and record.workload_units() <= target_units
+            ]
+        else:
+            successful = [record for record in records if record.succeeded]
+            covering = [
+                record
+                for record in successful
+                if record.workload_units() >= target_units
+            ]
+            consumed = covering or successful
+        incomplete = [
+            (
+                record.peak_allocated_bytes,
+                max(record.phase_peak_allocated_bytes.values()),
+            )
+            for record in consumed
+            if record.phase_peak_allocated_bytes
+            and max(record.phase_peak_allocated_bytes.values())
+            < record.peak_allocated_bytes
+        ]
+        if incomplete:
+            peak_bytes, phase_max_bytes = max(
+                incomplete, key=lambda pair: pair[0] - pair[1]
+            )
+            logger.warning(
+                "Auto residency warmup record has incomplete phase peaks on "
+                "rank %d: max phase peak (%.2f GiB) < request peak (%.2f GiB)",
+                self.rank,
+                phase_max_bytes / GIB_BYTES,
+                peak_bytes / GIB_BYTES,
+            )
+
     def _estimate_residency_peaks(
         self,
         *,
@@ -2028,6 +2092,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         dict[str, tuple[str, ...]],
         dict[str, tuple[str, ...]],
     ]:
+        self._warn_incomplete_phase_peaks(
+            records=records, target_units=target_units, warmup_oom=warmup_oom
+        )
         if warmup_oom:
             return measured_failed_workload_phase_peaks(
                 records=records, target_units=target_units
@@ -2623,7 +2690,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         Start profiling in GPU Worker process.
         """
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         # Check if already profiling
         existing_profiler = SGLDiffusionProfiler.get_instance()
@@ -2653,7 +2722,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         """
         Stop profiling and save traces.
         """
-        from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
+        from sglang.multimodal_gen.runtime.observability.profiler import (
+            SGLDiffusionProfiler,
+        )
 
         profiler = SGLDiffusionProfiler.get_instance()
         if profiler is None:
