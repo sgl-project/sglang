@@ -107,6 +107,18 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
                 self.indexer_cp.group, self.max_kv_len, self.speculative_num_draft_tokens
             )
             self._amd_index_pool.warmup()
+        if (
+            envs.SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX.get()
+            and self.kv_is_nvfp4
+            and is_gfx95_supported()
+        ):
+            from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+                warm_up_prefill_indexer,
+            )
+
+            warm_up_prefill_indexer(
+                self.req_to_token.device, self.kv_pool.main_pool.head_num
+            )
 
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
@@ -260,7 +272,7 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
             and not self.fp8_attn_gemm
             and not is_tbo_enabled()
             and self.hisparse_coordinator is None
-            and self.kv_pool.main_pool.head_num == 1
+            and (heads := self.kv_pool.main_pool.head_num) in (1, 2, 4)
             and self.score_type == "max"
             and self.topk_blocks == 16
             and self.block_size_k == self.page_size == 128
@@ -270,16 +282,19 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
         ):
             from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
                 AmdFp8PrefillIndexer,
+                prefill_scores_fit,
             )
 
-            self._prefill_indexer = AmdFp8PrefillIndexer(
-                self.req_to_token,
-                forward_batch.req_pool_indices,
-                *metadata,
-                rows,
-                max_q,
-                max_k,
-            )
+            if prefill_scores_fit(heads, rows, max_k):
+                self._prefill_indexer = AmdFp8PrefillIndexer(
+                    self.req_to_token,
+                    forward_batch.req_pool_indices,
+                    *metadata,
+                    rows,
+                    max_q,
+                    max_k,
+                    num_heads=heads,
+                )
         return metadata
 
     def _prepare_prefill_topk_reuse(

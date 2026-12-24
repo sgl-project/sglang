@@ -157,14 +157,16 @@ def _m31_gfx950_fast_defaults(cfg: Any) -> None:
     overridable when explicitly set in the environment."""
     _set_default_env(envs.SGLANG_OPT_USE_BF16_ROUTER_GEMM, False)
     _set_default_env(envs.SGLANG_ROCM_CUSTOM_AR_CAPTURE_COPY, True)
+    has_mono = importlib.util.find_spec("sgl_amd_mono") is not None
     if cfg.tp_size == 1 and envs.SGLANG_M31_AMD_TP1_TUNED.get():
+        # The FP8 page scoring the TP4 decoders use, for the four index heads of a TP1 rank.
+        _set_default_env(envs.SGLANG_MINIMAX_M3_AMD_FP8_PREFILL_INDEX, has_mono)
         # FlyDSL layout GEMM2 in the gfx950 TP1 MXFP4 routed expert rows.
         os.environ.setdefault("MXFP4_G2_SPART", "201")
         os.environ.setdefault("MXFP4_G2_BF16_LDS", "0")
     if cfg.tp_size > 1:
         _set_default_env(envs.SGLANG_SYNC_TOKEN_IDS_ACROSS_TP, True)
 
-    has_mono = importlib.util.find_spec("sgl_amd_mono") is not None
     attn_tp = derive_attn_tp_size(
         tp_size=cfg.tp_size,
         attn_cp_size=cfg.attn_cp_size,
