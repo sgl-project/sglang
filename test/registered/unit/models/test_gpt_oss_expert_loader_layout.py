@@ -8,6 +8,12 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.eplb.expert_location import (
+    ExpertLocationMetadata,
+    _compute_logical_to_all_physical_map,
+    get_global_expert_location_metadata,
+    set_global_expert_location_metadata,
+)
 from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 from sglang.srt.layers.quantization.mxfp4 import Mxfp4Config, Mxfp4MoEMethod
 from sglang.srt.layers.quantization.quark.quark import QuarkConfig
@@ -59,11 +65,18 @@ def quark_config():
     )
 
 
-def build_model(kind, intermediate=384, original=None, device="cuda"):
+def build_model(
+    kind,
+    intermediate=384,
+    original=None,
+    device="cuda",
+    num_logical_experts=4,
+    num_redundant_experts=0,
+):
     config = SimpleNamespace(
         hidden_size=128,
         intermediate_size=intermediate,
-        num_local_experts=4,
+        num_local_experts=num_logical_experts,
         num_hidden_layers=1,
     )
     if original is not None:
@@ -87,7 +100,7 @@ def build_model(kind, intermediate=384, original=None, device="cuda"):
     )
     with torch.device(device), runner_scope:
         experts = FusedMoE(
-            num_experts=4,
+            num_experts=num_logical_experts + num_redundant_experts,
             top_k=2,
             hidden_size=128,
             intermediate_size=intermediate,
@@ -125,9 +138,10 @@ def values(shape, dtype, offset=0, device="cuda"):
     return data.to(dtype).reshape(shape)
 
 
-def load_experts(model, kind, *, changed=False, offset=0):
+def load_experts(model, kind, *, changed=False, offset=0, physical_to_logical=None):
     module = model.model.layers[0].mlp.experts
     config = model.config
+    num_logical = config.num_local_experts
     intermediate = getattr(
         config, "original_intermediate_size", config.intermediate_size
     )
@@ -135,27 +149,37 @@ def load_experts(model, kind, *, changed=False, offset=0):
     device = module.w13_weight.device
     source = {
         "w13_weight": values(
-            (4, 2 * intermediate, hidden // 2), torch.uint8, offset, device
+            (num_logical, 2 * intermediate, hidden // 2), torch.uint8, offset, device
         ),
         "w2_weight": values(
-            (4, hidden, intermediate // 2), torch.uint8, offset + 3, device
+            (num_logical, hidden, intermediate // 2), torch.uint8, offset + 3, device
         ),
         "w13_weight_scale": values(
-            (4, 2 * intermediate, hidden // 32), torch.uint8, offset + 5, device
+            (num_logical, 2 * intermediate, hidden // 32),
+            torch.uint8,
+            offset + 5,
+            device,
         ),
         "w2_weight_scale": values(
-            (4, hidden, intermediate // 32), torch.uint8, offset + 7, device
+            (num_logical, hidden, intermediate // 32), torch.uint8, offset + 7, device
         ),
         "w13_weight_bias": values(
-            (4, 2 * intermediate), module.w13_weight_bias.dtype, offset + 11, device
+            (num_logical, 2 * intermediate),
+            module.w13_weight_bias.dtype,
+            offset + 11,
+            device,
         ),
         "w2_weight_bias": values(
-            (4, hidden), module.w2_weight_bias.dtype, offset + 13, device
+            (num_logical, hidden), module.w2_weight_bias.dtype, offset + 13, device
         ),
     }
     if kind == "quark":
-        source["w13_input_scale"] = values((4,), torch.float32, offset + 17, device)
-        source["w2_input_scale"] = values((4,), torch.float32, offset + 19, device)
+        source["w13_input_scale"] = values(
+            (num_logical,), torch.float32, offset + 17, device
+        )
+        source["w2_input_scale"] = values(
+            (num_logical,), torch.float32, offset + 19, device
+        )
     prefix = "model.layers.0.mlp.experts"
     suffixes = (
         ("w13_weight", "gate_up_proj", "blocks"),
@@ -174,7 +198,7 @@ def load_experts(model, kind, *, changed=False, offset=0):
             checkpoint.append((f"{prefix}.{projection}_{suffix}", data))
         checkpoint.append((f"{prefix}.unused_tensor", torch.ones(1, device=device)))
     else:
-        for expert in range(4):
+        for expert in range(num_logical):
             for param_name, projection, suffix in suffixes:
                 suffix = {"blocks": "weight", "scales": "weight_scale"}.get(
                     suffix, suffix
@@ -214,7 +238,15 @@ def load_experts(model, kind, *, changed=False, offset=0):
     expert_stop = expert_start + module.num_local_experts
     expected = {}
     for name, original_data in source.items():
-        data = original_data[expert_start:expert_stop]
+        if physical_to_logical is not None:
+            local_logical_ids = torch.tensor(
+                physical_to_logical[expert_start:expert_stop],
+                device=original_data.device,
+                dtype=torch.long,
+            )
+            data = original_data.index_select(0, local_logical_ids)
+        else:
+            data = original_data[expert_start:expert_stop]
         target = before[name]
         if name.startswith("w13") and "input_scale" not in name:
             if kind == "mxfp4":
@@ -315,6 +347,106 @@ class TestGptOssExpertLoaderLayout(CustomTestCase):
 
     def test_native_loaders_after_scope_exit(self):
         self.check_loads(True)
+
+    def test_mxfp4_and_fused_loaders_follow_expert_location_and_redundant_experts(self):
+        cases = [
+            ("reversed_ep1", 1, 1, 4, [3, 2, 1, 0]),
+            ("redundant_ep1", 1, 1, 4, [0, 1, 2, 3, 0]),
+            ("reversed_ep2_tp2", 2, 2, 4, [3, 2, 1, 0]),
+            ("redundant_same_rank_ep2", 2, 2, 4, [0, 1, 2, 3, 3, 0]),
+            ("non_divisible_logical_with_redundant_ep2", 2, 2, 3, [2, 0, 1, 2]),
+        ]
+        with torch.inference_mode():
+            for name, tp_size, ep_size, num_logical, layout in cases:
+                num_redundant = len(layout) - num_logical
+                for rank in range(tp_size):
+                    with self.subTest(name, rank=rank):
+                        reset_context()
+                        publish(
+                            ServerArgs(
+                                model_path="dummy",
+                                device="cuda",
+                                tp_size=tp_size,
+                                ep_size=ep_size,
+                                ep_num_redundant_experts=num_redundant,
+                                moe_runner_backend="triton",
+                            ),
+                            role="test",
+                            ranks=SpawnRanks(world_rank=rank),
+                        )
+                        phys_to_log = torch.tensor([layout], dtype=torch.int64)
+                        moe_ep_rank = rank % ep_size
+                        log_to_phys = _compute_logical_to_all_physical_map(
+                            physical_to_logical_map=phys_to_log,
+                            num_logical_experts=num_logical,
+                            ep_size=ep_size,
+                            moe_ep_rank=moe_ep_rank,
+                        )
+                        metadata = ExpertLocationMetadata._init_raw(
+                            ep_size=ep_size,
+                            physical_to_logical_map=phys_to_log,
+                            logical_to_all_physical_map=log_to_phys,
+                            moe_ep_rank=moe_ep_rank,
+                        )
+                        prev = get_global_expert_location_metadata()
+                        set_global_expert_location_metadata(
+                            metadata, allow_overwrite=True
+                        )
+                        try:
+                            # Verify MXFP4 loader (weights, scales, biases).
+                            mxfp4_model, _ = build_model(
+                                "mxfp4",
+                                num_logical_experts=num_logical,
+                                num_redundant_experts=num_redundant,
+                            )
+                            load_experts(
+                                mxfp4_model,
+                                "mxfp4",
+                                physical_to_logical=layout,
+                            )
+
+                            # Verify unquantized fused weight loader (down_proj_bias).
+                            unq_model, unq_module = build_model(
+                                "unquantized",
+                                num_logical_experts=num_logical,
+                                num_redundant_experts=num_redundant,
+                            )
+                            bias = values(
+                                (num_logical, 128), unq_module.w2_weight_bias.dtype
+                            )
+                            unq_model._load_normal_weights(
+                                [("model.layers.0.mlp.experts.down_proj_bias", bias)],
+                                is_nextn=False,
+                                weight_name_mapping=None,
+                            )
+                            per_rank = len(layout) // ep_size
+                            local_ids = torch.tensor(
+                                layout[
+                                    moe_ep_rank * per_rank : (moe_ep_rank + 1)
+                                    * per_rank
+                                ],
+                                device=bias.device,
+                                dtype=torch.long,
+                            )
+                            expected_bias = (
+                                bias.index_select(0, local_ids)
+                                if unq_module.moe_tp_rank == 0
+                                else torch.zeros(
+                                    (per_rank, 128),
+                                    device=bias.device,
+                                    dtype=bias.dtype,
+                                )
+                            )
+                            torch.testing.assert_close(
+                                unq_module.w2_weight_bias,
+                                expected_bias,
+                                rtol=0,
+                                atol=0,
+                            )
+                        finally:
+                            set_global_expert_location_metadata(
+                                prev, allow_overwrite=True
+                            )
 
 
 if __name__ == "__main__":

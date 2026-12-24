@@ -52,7 +52,10 @@ from sglang.srt.layers.moe import (
     get_moe_a2a_backend,
 )
 from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
-from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.fused_moe_triton.layer import (
+    FusedMoE,
+    select_local_routed_experts,
+)
 from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
 from sglang.srt.layers.moe.utils import get_local_expert_weights
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
@@ -979,8 +982,6 @@ class GptOssForCausalLM(nn.Module):
             experts = self.get_submodule(name.rsplit(".", 1)[0])
             moe_tp_rank = experts.moe_tp_rank
             moe_tp_size = experts.moe_tp_size
-            moe_ep_rank = experts.moe_ep_rank
-            moe_ep_size = experts.moe_ep_size
 
             per_rank_intermediate_size_block = math.ceil(
                 intermediate_size_block / moe_tp_size
@@ -989,9 +990,7 @@ class GptOssForCausalLM(nn.Module):
             per_rank_intermediate_size = per_rank_intermediate_size_block * mxfp4_block
 
             # Calculate common slicing bounds for current rank
-            assert self.config.num_local_experts % moe_ep_size == 0
             moe_num_global_experts = self.config.num_local_experts
-            moe_num_local_experts = self.config.num_local_experts // moe_ep_size
 
             moe_tp_rank_start = moe_tp_rank * per_rank_intermediate_size
             moe_tp_rank_end = min(
@@ -1001,9 +1000,6 @@ class GptOssForCausalLM(nn.Module):
             experts.loaded_intermediate_size = max(
                 0, moe_tp_rank_end - moe_tp_rank_start
             )
-
-            moe_ep_rank_start = moe_ep_rank * moe_num_local_experts
-            moe_ep_rank_end = (moe_ep_rank + 1) * moe_num_local_experts
 
             if "gate_up_proj_blocks" in name:
                 # Handle MLP gate and up projection weights
@@ -1015,13 +1011,15 @@ class GptOssForCausalLM(nn.Module):
                     moe_num_global_experts, 2 * original_intermediate_size, -1
                 ).contiguous()
 
-                narrow_weight = weight[
-                    moe_ep_rank_start:moe_ep_rank_end,
-                    2 * moe_tp_rank_start : 2 * moe_tp_rank_end,
-                    ...,
-                ]
-
                 param = params_dict[new_name]
+                narrow_weight = select_local_routed_experts(
+                    experts,
+                    weight[:, 2 * moe_tp_rank_start : 2 * moe_tp_rank_end, ...],
+                    require_global_experts=getattr(
+                        param, "_sglang_require_global_experts", False
+                    ),
+                )
+
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(
                     param,
@@ -1040,13 +1038,15 @@ class GptOssForCausalLM(nn.Module):
                 weight = weight.view(
                     moe_num_global_experts, -1, original_intermediate_size // 2
                 ).contiguous()
-                narrow_weight = weight[
-                    moe_ep_rank_start:moe_ep_rank_end,
-                    ...,
-                    moe_tp_rank_start // 2 : moe_tp_rank_end // 2,
-                ]
-
                 param = params_dict[new_name]
+                narrow_weight = select_local_routed_experts(
+                    experts,
+                    weight[..., moe_tp_rank_start // 2 : moe_tp_rank_end // 2],
+                    require_global_experts=getattr(
+                        param, "_sglang_require_global_experts", False
+                    ),
+                )
+
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(
                     param,
@@ -1060,13 +1060,15 @@ class GptOssForCausalLM(nn.Module):
             elif "gate_up_proj_scales" in name:
                 # Handle MLP gate and up projection weights scale
                 new_name = name.replace("gate_up_proj_scales", "w13_weight_scale")
-                narrow_weight = weight[
-                    moe_ep_rank_start:moe_ep_rank_end,
-                    2 * moe_tp_rank_start : 2 * moe_tp_rank_end,
-                    ...,
-                ]
-
                 param = params_dict[new_name]
+                narrow_weight = select_local_routed_experts(
+                    experts,
+                    weight[:, 2 * moe_tp_rank_start : 2 * moe_tp_rank_end, ...],
+                    require_global_experts=getattr(
+                        param, "_sglang_require_global_experts", False
+                    ),
+                )
+
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(
                     param,
@@ -1080,13 +1082,19 @@ class GptOssForCausalLM(nn.Module):
             elif "down_proj_scales" in name:
                 # Handle MLP down projection weights
                 new_name = name.replace("down_proj_scales", "w2_weight_scale")
-                narrow_weight = weight[
-                    moe_ep_rank_start:moe_ep_rank_end,
-                    ...,
-                    moe_tp_rank_start // mxfp4_block : moe_tp_rank_end // mxfp4_block,
-                ]
-
                 param = params_dict[new_name]
+                narrow_weight = select_local_routed_experts(
+                    experts,
+                    weight[
+                        ...,
+                        moe_tp_rank_start // mxfp4_block : moe_tp_rank_end
+                        // mxfp4_block,
+                    ],
+                    require_global_experts=getattr(
+                        param, "_sglang_require_global_experts", False
+                    ),
+                )
+
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(
                     param,
@@ -1100,12 +1108,15 @@ class GptOssForCausalLM(nn.Module):
                 # Handle MLP gate and up projection biases
                 new_name = name.replace("gate_up_proj_bias", "w13_weight_bias")
 
-                narrow_weight = weight[
-                    moe_ep_rank_start:moe_ep_rank_end,
-                    2 * moe_tp_rank_start : 2 * moe_tp_rank_end,
-                ]
-
                 param = params_dict[new_name]
+                narrow_weight = select_local_routed_experts(
+                    experts,
+                    weight[:, 2 * moe_tp_rank_start : 2 * moe_tp_rank_end],
+                    require_global_experts=getattr(
+                        param, "_sglang_require_global_experts", False
+                    ),
+                )
+
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(
                     param,
@@ -1117,13 +1128,19 @@ class GptOssForCausalLM(nn.Module):
                 loaded_params.add(new_name)
 
             elif "down_proj_bias" in name:
-                narrow_weight = weight[moe_ep_rank_start:moe_ep_rank_end, ...]
-                if moe_tp_rank != 0:
-                    narrow_weight = torch.zeros_like(narrow_weight)
-
                 # Handle MLP down projection bias
                 new_name = name.replace("down_proj_bias", "w2_weight_bias")
                 param = params_dict[new_name]
+                narrow_weight = select_local_routed_experts(
+                    experts,
+                    weight,
+                    require_global_experts=getattr(
+                        param, "_sglang_require_global_experts", False
+                    ),
+                )
+                if moe_tp_rank != 0:
+                    narrow_weight = torch.zeros_like(narrow_weight)
+
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(
                     param,
