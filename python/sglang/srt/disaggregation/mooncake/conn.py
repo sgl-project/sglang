@@ -82,6 +82,7 @@ from sglang.srt.disaggregation.mooncake.peer_info import (
     TransferInfo,
 )
 from sglang.srt.disaggregation.mooncake.transport import (
+    MIN_ARRAY_DESCRIPTORS,
     MooncakeRemoteBuffers,
     MooncakeTransport,
     Registration,
@@ -1527,9 +1528,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
 
         # Scattered pages yield one run per page, so list grouping causes GC churn.
+        descriptors = envs.SGLANG_M31_PD_DESCRIPTORS.get()
+
         def units_for(index_slice: slice) -> tuple:
             def to_units(src_indices, dst_indices) -> npt.NDArray[np.uint64]:
-                runs = contiguous_runs(src_indices, dst_indices)
+                runs = contiguous_runs(
+                    src_indices, dst_indices, reuse_starts=descriptors
+                )
                 return np.stack(runs, axis=1).astype(np.uint64)
 
             # Host and device buffers may use different destination page spaces.
@@ -1544,8 +1549,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             return kv_units, device_kv_units
 
-        # Build both transfer plans once, then select per destination buffer.
-        units = units_for(slice(None))
+        # In bounded mode plan only submitted slices, but reject malformed
+        # trailing indices before any write reaches a peer (#60098).
+        if descriptors:
+            for indices in (dst_data_indices, dst_device_data_indices):
+                if indices is not None and prefill_data_indices.size != indices.size:
+                    raise ValueError(
+                        "contiguous_runs requires equal-length src/dst index arrays, "
+                        f"got {prefill_data_indices.size} and {indices.size}"
+                    )
+        else:
+            units = units_for(slice(None))
 
         # Skipped once registration has cleared this peer's layout.
         if (
@@ -1594,16 +1608,26 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 raise OverflowError("negative page index in a KV transfer")
 
         def make_layer_copy(
-            src_entry: int, dst_entry: int, item_len: int, units: tuple
+            src_entry: int, dst_entry: int, item_len: int, units: tuple, shared=None
         ) -> Copy:
             kv_units, device_kv_units = units
-            if dst_device_entries and dst_entry in dst_device_entries:
+            device = bool(dst_device_entries and dst_entry in dst_device_entries)
+            if device:
                 assert device_kv_units is not None
                 kv_units = device_kv_units
+            # Identical relative ranges allow one vectorized base expansion.
+            # Equal item lengths alone do not imply equal page spaces.
+            if shared is None:
+                ranges = kv_units * item_len
+            else:
+                key = (device, item_len)
+                if key not in shared:
+                    shared[key] = kv_units * item_len
+                ranges = shared[key]
             return Copy(
                 src=src_keys[src_entry],
                 dst=dst_keys[dst_entry],
-                ranges=kv_units * item_len,
+                ranges=ranges,
             )
 
         # Worker function for processing a single layer
@@ -1620,9 +1644,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             layers_params: List[Tuple[int, int, int]], units: tuple
         ) -> int:
             t0 = time.perf_counter()
+            shared = {} if descriptors else None
             ret = self._transfer_copies(
                 mooncake_session_id,
-                [make_layer_copy(*params, units) for params in layers_params],
+                [make_layer_copy(*params, units, shared) for params in layers_params],
             )
             dt = time.perf_counter() - t0
             if dt >= 0.25:
@@ -1650,6 +1675,17 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self.enable_custom_mem_pool
             and self.custom_mem_pool_type != "INTRA_NODE_NVLINK"
         ):
+            if descriptors:
+                units = units_for(slice(None))
+                shared = {}
+                copies = [
+                    make_layer_copy(*params, units, shared) for params in layers_params
+                ]
+                futures = [
+                    executor.submit(self._transfer_copies, mooncake_session_id, [copy])
+                    for copy in copies
+                ]
+                return self._await_transfer_futures(futures)
             futures = [
                 executor.submit(process_layer, *params, units)
                 for params in layers_params
@@ -1661,6 +1697,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             # users explicitly opt in to bounded index batches.
             max_batch_indices = self.max_transfer_batch_indices
             if max_batch_indices <= 0 or prefill_data_indices.size <= max_batch_indices:
+                if descriptors:
+                    units = units_for(slice(None))
                 return process_layers(layers_params, units)
 
             for start in range(
@@ -2614,6 +2652,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         """
         from sglang.srt.disaggregation.common.head_slice_layout import (
             paged_segment_addresses,
+            paged_segment_arrays,
         )
 
         try:
@@ -2640,7 +2679,34 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 mooncake_session_id, src, dst, lengths, TransferIntent.FOREGROUND
             )
 
+        native_pages = (
+            envs.SGLANG_M31_PD_DESCRIPTORS.get()
+            and getattr(self.engine, "supports_array_writes", False) is True
+        )
+        if native_pages and (
+            prefill_kv_indices.ndim != 1
+            or prefill_kv_indices.shape != dst_kv_indices.shape
+            or (
+                prefill_kv_indices.size
+                and min(prefill_kv_indices.min(), dst_kv_indices.min()) < 0
+            )
+        ):
+            logger.error("[%s] invalid page-row transfer indices", mooncake_session_id)
+            return -1
+
         def transfer_segments(job, src_pages, dst_pages) -> int:
+            if (
+                native_pages
+                and src_pages.size * len(job["segments"]) >= MIN_ARRAY_DESCRIPTORS
+            ):
+                return self.engine.write_array_batch(
+                    mooncake_session_id,
+                    *paged_segment_arrays(
+                        src_page_indices=src_pages,
+                        dst_page_indices=dst_pages,
+                        **job,
+                    ),
+                )
             return transfer(
                 *paged_segment_addresses(
                     src_page_indices=src_pages,

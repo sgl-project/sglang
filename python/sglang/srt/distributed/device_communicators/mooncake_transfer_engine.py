@@ -5,6 +5,8 @@ import logging
 import os
 from typing import Dict, List, Optional, Union
 
+import numpy as np
+
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     KVTransferEngine,
     TransferIntent,
@@ -132,6 +134,9 @@ class MooncakeTransferEngine(KVTransferEngine):
             ) from e
 
         self.engine = TransferEngine()
+        self.supports_array_writes = hasattr(
+            self.engine, "batch_transfer_sync_write_arrays"
+        )
         self.hostname = hostname
         self.gpu_id = gpu_id if gpu_id is not None else 0
         # MC_FORCE_TCP=1 makes mooncake install TcpTransport instead of RDMA,
@@ -274,6 +279,25 @@ class MooncakeTransferEngine(KVTransferEngine):
 
         return ret
 
+    def write_array_batch(
+        self,
+        session_id: str,
+        src: np.ndarray,
+        dst: np.ndarray,
+        lengths: np.ndarray,
+    ) -> int:
+        """Submit uint64 descriptor columns to the classic synchronous engine."""
+        try:
+            return self.engine.batch_transfer_sync_write_arrays(
+                session_id, src, dst, lengths
+            )
+        except Exception:
+            # A write may already be in flight. Never resubmit the batch.
+            logger.debug(
+                "Mooncake array write failed for %s", session_id, exc_info=True
+            )
+            return -1
+
     def batch_transfer_sync(
         self,
         session_id: str,
@@ -349,6 +373,12 @@ class MatchedRailTransferEngine(KVTransferEngine):
         self.session_id = self._rails[0].get_session_id()
         self._peer_ranks: Dict[str, int] = {}
         logger.info("PP matched rails on GPU %s in TP rank order: %s", gpu_id, devices)
+        if envs.SGLANG_M31_PD_DESCRIPTORS.get():
+            logger.info(
+                "PP descriptor planning enabled on GPU %s, native array writes=%s",
+                gpu_id,
+                self.supports_array_writes,
+            )
 
     def bind_peer(self, session_id: str, dst_tp_rank: int, dst_attn_tp_size: int):
         if (
@@ -376,6 +406,16 @@ class MatchedRailTransferEngine(KVTransferEngine):
             return self._rails[self._peer_ranks[session_id]]
         except KeyError as exc:
             raise RuntimeError(f"Unregistered decode session {session_id}") from exc
+
+    @property
+    def supports_array_writes(self) -> bool:
+        return all(
+            getattr(rail, "supports_array_writes", False) is True
+            for rail in self._rails
+        )
+
+    def write_array_batch(self, session_id, src, dst, lengths):
+        return self._rail(session_id).write_array_batch(session_id, src, dst, lengths)
 
     def register(self, ptr, length):
         self.batch_register([ptr], [length])

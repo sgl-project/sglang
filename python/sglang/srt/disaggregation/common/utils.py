@@ -178,7 +178,10 @@ def group_concurrent_contiguous(
 
 
 def contiguous_runs(
-    src_indices: npt.NDArray[np.integer], dst_indices: npt.NDArray[np.integer]
+    src_indices: npt.NDArray[np.integer],
+    dst_indices: npt.NDArray[np.integer],
+    *,
+    reuse_starts: bool = False,
 ) -> Tuple[npt.NDArray[np.int64], npt.NDArray[np.int64], npt.NDArray[np.int64]]:
     """The runs of group_concurrent_contiguous as (src starts, dst starts,
     lengths) arrays, without one Python list per run."""
@@ -192,6 +195,8 @@ def contiguous_runs(
             f"got {src.size} and {dst.size}"
         )
     brk = np.flatnonzero((np.diff(src) != 1) | (np.diff(dst) != 1)) + 1
+    if reuse_starts and not brk.size:
+        return src[:1], dst[:1], np.array([src.size], dtype=np.int64)
     starts = np.concatenate(([0], brk))
     lengths = np.diff(np.concatenate((starts, [src.size])))
     return src[starts], dst[starts], lengths
