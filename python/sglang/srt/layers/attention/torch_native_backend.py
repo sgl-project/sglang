@@ -387,11 +387,45 @@ class TorchNativeAttnBackend(AttentionBackend):
         q_ = q.view(-1, layer.tp_q_head_num, layer.qk_head_dim)
         o_ = o.view(-1, layer.tp_q_head_num, layer.v_head_dim)
 
+        # Batch equal-length CPU requests without padding. Keep layers with
+        # specialized score transforms on the per-request path. Batching a
+        # single query head can change CPU reduction order.
+        k_cache = self.kv_layers.read(layer.layer_id).key()
+        v_cache = self.kv_layers.read(layer.layer_id).value()
+        if (
+            q_.is_cpu
+            and q_.size(1) > 1
+            and forward_batch.seq_lens.numel() > 1
+            and forward_batch.encoder_lens is None
+            and not layer.is_cross_attention
+            and not layer.logit_cap
+            and (layer.sliding_window_size is None or layer.sliding_window_size < 0)
+            and not torch.compiler.is_compiling()
+            and q_.dtype == k_cache.dtype == v_cache.dtype
+            and k_cache.is_contiguous()
+            and v_cache.is_contiguous()
+        ):
+            lengths = forward_batch.seq_lens.tolist()
+            chunk = _cpu_decode_chunk_size(q_, k_cache, v_cache, lengths)
+            if chunk > 1:
+                table = self.req_to_token_pool.req_to_token[:, : lengths[0]]
+                for start in range(0, len(lengths), chunk):
+                    rows = slice(start, min(start + chunk, len(lengths)))
+                    slots = table.index_select(0, forward_batch.req_pool_indices[rows])
+                    o_[rows] = scaled_dot_product_attention(
+                        q_[rows].unsqueeze(2),
+                        _gather_decode_rows(k_cache, slots),
+                        _gather_decode_rows(v_cache, slots),
+                        enable_gqa=use_gqa,
+                        scale=layer.scaling,
+                    ).squeeze(2)
+                return o
+
         self._run_sdpa_forward_decode(
             q_,
             o_,
-            self.kv_layers.read(layer.layer_id).key(),
-            self.kv_layers.read(layer.layer_id).value(),
+            k_cache,
+            v_cache,
             self.req_to_token_pool.req_to_token,
             forward_batch.req_pool_indices,
             forward_batch.seq_lens,
@@ -410,3 +444,30 @@ class TorchNativeAttnBackend(AttentionBackend):
         )
 
         return o
+
+
+def _cpu_decode_chunk_size(
+    query: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    lengths: list[int],
+) -> int:
+    if lengths[0] <= 0 or min(lengths) != max(lengths):
+        return 1
+
+    # Bound gathered KV to 2 MiB per call. Count query heads in case SDPA
+    # expands grouped keys and values. Long contexts keep the per-request path.
+    row_bytes = (
+        lengths[0]
+        * query.size(1)
+        * (k_cache.size(-1) + v_cache.size(-1))
+        * query.element_size()
+    )
+    return (2 * 1024 * 1024) // row_bytes
+
+
+def _gather_decode_rows(cache: torch.Tensor, slots: torch.Tensor) -> torch.Tensor:
+    # [request, token] slots -> [request, head, token, dim] for SDPA.
+    return (
+        cache.index_select(0, slots.flatten()).unflatten(0, slots.shape).transpose(1, 2)
+    )
