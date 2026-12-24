@@ -3458,19 +3458,20 @@ class KVCacheConfigurator:
         ):
             return 0
         from sglang.srt.speculative.dflash_draft_ring import (
-            draft_kv_ring_is_paged,
             draft_kv_ring_pool_rows_from_config,
         )
 
         max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
-        draft_hf_config = self.spec_aux_config.draft_model_config.hf_config
+        draft_is_mla = (
+            self.spec_aux_config.draft_model_config.attention_arch == AttentionArch.MLA
+        )
         page_size = (
-            get_schedule().page_size
-            if draft_kv_ring_is_paged(draft_hf_config)
-            else get_schedule().page_size * self.dflash_draft_loc_space_scale
+            get_schedule().page_size * self.dflash_draft_loc_space_scale
+            if draft_is_mla
+            else get_schedule().page_size
         )
         rows = draft_kv_ring_pool_rows_from_config(
-            draft_hf_config,
+            self.spec_aux_config.draft_model_config.hf_config,
             # Request rows, PD pre-alloc rows and the padding row.
             req_to_token_rows=(
                 self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 1
