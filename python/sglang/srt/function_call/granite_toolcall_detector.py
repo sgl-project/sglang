@@ -28,8 +28,11 @@ from sglang.srt.function_call.core_types import (
 )
 from sglang.srt.function_call.utils import (
     convert_string_union_value,
+    find_xml_parameter_end,
     get_schema_properties,
     infer_type_from_json_schema,
+    iter_xml_function_bodies,
+    iter_xml_parameters,
     safe_literal_eval,
 )
 
@@ -58,13 +61,6 @@ class GraniteToolCallDetector(BaseFormatDetector):
 
         # Non-streaming patterns.
         self._call_block_re = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-        self._func_block_re = re.compile(
-            r"<function=(.*?)</function>|<function=(.*)$", re.DOTALL
-        )
-        self._param_block_re = re.compile(
-            r"<parameter=(.*?)(?:</parameter>|(?=<parameter=)|(?=</function>)|$)",
-            re.DOTALL,
-        )
 
         # Streaming state. ``_buffer`` comes from the base class.
         self._cursor: int = 0
@@ -215,25 +211,24 @@ class GraniteToolCallDetector(BaseFormatDetector):
 
             index = 0
             for block in blocks:
-                for match in self._func_block_re.findall(block):
-                    body = match[0] or match[1]
-                    if ">" not in body:
-                        continue
-
-                    split = body.index(">")
-                    func_name = body[:split]
+                for func_name, params_text in iter_xml_function_bodies(
+                    block,
+                    function_prefix=self.func_open,
+                    function_end=self.func_close,
+                ):
                     schema_map, root_schema = self._lookup_param_schema(
                         func_name, tools
                     )
 
                     args = {}
-                    for chunk in self._param_block_re.findall(body[split + 1 :]):
-                        if ">" not in chunk:
-                            continue
-                        gt = chunk.index(">")
-                        pname = chunk[:gt]
+                    for pname, pvalue in iter_xml_parameters(
+                        params_text,
+                        parameter_prefix=self.param_open,
+                        parameter_end=self.param_close,
+                        function_end=self.func_close,
+                    ):
                         args[pname] = self._coerce(
-                            self._trim_value(chunk[gt + 1 :]),
+                            self._trim_value(pvalue),
                             pname,
                             schema_map,
                             func_name,
@@ -319,21 +314,16 @@ class GraniteToolCallDetector(BaseFormatDetector):
                     break
                 tail = rest[gt + 1 :]
 
-                # A value ends at </parameter>, or (abnormally) at the next
-                # <parameter= or at </function>; whichever comes first.
-                stops = []
-                for marker, consume in (
-                    (self.param_close, len(self.param_close)),
-                    (self.param_open, 0),
-                    (self.func_close, 0),
-                ):
-                    pos = tail.find(marker)
-                    if pos != -1:
-                        stops.append((pos, consume))
-                if not stops:
+                boundary = find_xml_parameter_end(
+                    tail,
+                    parameter_prefix=self.param_open,
+                    parameter_end=self.param_close,
+                    function_end=self.func_close,
+                )
+                if boundary is None:
                     break
 
-                stop_pos, consume = min(stops, key=lambda s: s[0])
+                stop_pos, consume = boundary
                 pname = rest[len(self.param_open) : gt]
                 value = self._trim_value(tail[:stop_pos])
 

@@ -78,6 +78,158 @@ _PREFIX_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (("dict",), "object"),
 )
 
+_XML_TAG_WHITESPACE = " \t\r\n"
+
+
+def _xml_tag_followed_by(
+    text: str,
+    pos: int,
+    followers: Iterable[str],
+    allow_end: bool,
+) -> bool:
+    while pos < len(text) and text[pos] in _XML_TAG_WHITESPACE:
+        pos += 1
+    return (allow_end and pos == len(text)) or any(
+        text.startswith(follower, pos) for follower in followers
+    )
+
+
+def find_xml_parameter_end(
+    value: str,
+    *,
+    parameter_prefix: str,
+    parameter_end: str,
+    function_end: str,
+    allow_end: bool = False,
+) -> Optional[Tuple[int, int]]:
+    """Find the structural end of an XML-style parameter value.
+
+    Qwen3 Coder / Granite tool arguments may contain literal XML such as
+    ``</function>`` or ``</parameter>``. A real closing tag is followed by the
+    next structural tag (or the end of a complete non-streaming body). Return
+    ``(end_pos, consume_len)`` or ``None`` when more streamed text is needed.
+    """
+    search = 0
+    while True:
+        pos = value.find(parameter_end, search)
+        if pos == -1:
+            break
+        after = pos + len(parameter_end)
+        if _xml_tag_followed_by(
+            value,
+            after,
+            (parameter_prefix, function_end, "</tool_call>", "<tool_call>"),
+            allow_end,
+        ):
+            return pos, len(parameter_end)
+        search = after
+
+    # Fallback for malformed calls that omit </parameter>: wait until a
+    # structural </function> proves there is no later real parameter close.
+    function_end_pos = None
+    search = 0
+    while True:
+        pos = value.find(function_end, search)
+        if pos == -1:
+            break
+        if _xml_tag_followed_by(
+            value,
+            pos + len(function_end),
+            (parameter_prefix, "</tool_call>", "<tool_call>"),
+            allow_end,
+        ):
+            function_end_pos = pos
+            break
+        search = pos + len(function_end)
+
+    if function_end_pos is None:
+        if not allow_end:
+            return None
+        next_param = value.find(parameter_prefix)
+        return (next_param, 0) if next_param != -1 else (len(value), 0)
+
+    next_param = value.find(parameter_prefix)
+    if next_param != -1 and next_param < function_end_pos:
+        return next_param, 0
+    return function_end_pos, 0
+
+
+def iter_xml_function_bodies(
+    text: str,
+    *,
+    function_prefix: str,
+    function_end: str,
+) -> Iterable[Tuple[str, str]]:
+    """Yield ``(name, params_text)`` for XML-style tool-call functions."""
+    search = 0
+    while True:
+        start = text.find(function_prefix, search)
+        if start == -1:
+            return
+        name_start = start + len(function_prefix)
+        name_end = text.find(">", name_start)
+        if name_end == -1:
+            return
+
+        body_start = name_end + 1
+        close_pos = None
+        end_search = body_start
+        while True:
+            candidate = text.find(function_end, end_search)
+            if candidate == -1:
+                break
+            if _xml_tag_followed_by(
+                text,
+                candidate + len(function_end),
+                (function_prefix, "</tool_call>", "<tool_call>"),
+                True,
+            ):
+                close_pos = candidate
+                break
+            end_search = candidate + len(function_end)
+
+        if close_pos is None:
+            yield text[name_start:name_end], text[body_start:]
+            return
+
+        yield text[name_start:name_end], text[body_start:close_pos]
+        search = close_pos + len(function_end)
+
+
+def iter_xml_parameters(
+    params_text: str,
+    *,
+    parameter_prefix: str,
+    parameter_end: str,
+    function_end: str,
+) -> Iterable[Tuple[str, str]]:
+    """Yield ``(name, raw_value)`` pairs from XML-style tool parameters."""
+    search = 0
+    while True:
+        start = params_text.find(parameter_prefix, search)
+        if start == -1:
+            return
+        name_start = start + len(parameter_prefix)
+        name_end = params_text.find(">", name_start)
+        if name_end == -1:
+            return
+
+        value_start = name_end + 1
+        boundary = find_xml_parameter_end(
+            params_text[value_start:],
+            parameter_prefix=parameter_prefix,
+            parameter_end=parameter_end,
+            function_end=function_end,
+            allow_end=True,
+        )
+        assert boundary is not None
+        end_pos, consume = boundary
+        yield (
+            params_text[name_start:name_end],
+            params_text[value_start : value_start + end_pos],
+        )
+        search = value_start + end_pos + consume
+
 
 def _matches_type_prefix(base: str, prefixes: Tuple[str, ...]) -> bool:
     for p in prefixes:
