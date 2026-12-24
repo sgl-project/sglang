@@ -258,6 +258,11 @@ _shared_graph_tables: Dict[Tuple[str, str, int], torch.Tensor] = {}
 def _shared_graph_table(
     kind: str, rows: int, cols: int, device: torch.device, group: int
 ) -> torch.Tensor:
+    if not _is_hip:
+        # The replay rule the sharing rests on is platform-neutral, but it has
+        # only been run on MI355X. Until a DSA + MTP graph run on NVIDIA says
+        # otherwise, every backend there keeps the table it used to own.
+        return torch.zeros(rows, cols, dtype=torch.int32, device=device)
     key = (str(device), kind, group)
     table = _shared_graph_tables.get(key)
     if table is None or table.shape[0] < rows or table.shape[1] != cols:

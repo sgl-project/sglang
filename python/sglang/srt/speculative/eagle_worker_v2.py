@@ -1178,6 +1178,10 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         """
         if self._topk1_parents_prealloc is None:
             return 0
+        # Shared with the graph page tables, and validated on the same hardware;
+        # zero rows here means every draft stacks into its own tensor.
+        if not _is_hip:
+            return 0
         graph_config = get_exec().graph.cuda_graph_config
         return 0 if graph_config is None else graph_config.decode.max_bs
 
