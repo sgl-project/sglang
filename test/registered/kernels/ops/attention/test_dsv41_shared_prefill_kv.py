@@ -17,7 +17,17 @@ from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+
+
+def test_workspace_dtype_change_invalidates_head():
+    buf = SparsePrefillKVBuffer(torch.device("cpu"))
+    source = (123, 456, 2)
+    for dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.bfloat16):
+        rows, reused = buf.get_with_head(4, source, dtype=dtype)
+        assert not reused and rows.dtype == dtype
+        same, reused = buf.get_with_head(3, source, dtype=dtype)
+        assert reused and same.data_ptr() == rows.data_ptr()
 
 
 def test_shared_compressed_dequant_lifetime():

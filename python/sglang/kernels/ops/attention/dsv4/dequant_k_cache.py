@@ -7,7 +7,12 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_hip_runtime
 from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
+from sglang.kernels.ops.quantization.fp8_utils import ue8m0_to_fp32 as _ue8m0_to_fp32
 from sglang.srt.utils import is_gfx95_supported
 
 fp8_dtype = torch.float8_e4m3fnuz if is_fp8_fnuz() else torch.float8_e4m3fn
@@ -29,6 +34,8 @@ def _check_out(out: torch.Tensor) -> None:
     # An fp8 ``out`` is a plain e4m3 workspace with an implicit unit scale: the
     # gathers dequantize in fp32 and cast once at the store.
     assert out.dtype in (torch.bfloat16, fp8_dtype), out.dtype
+    if out.dtype == fp8_dtype and fp8_loads_from_bytes():
+        raise RuntimeError("An FP8 KV workspace requires native FP8 stores (SM89+)")
 
 
 def dequantize_k_cache_paged_dsv4(
@@ -69,7 +76,14 @@ def dequantize_k_cache_paged_dsv4(
     s_offset_bytes = page_size * NOPE_ROPE_BYTES
 
     # Three typed views over the same underlying bytes.
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_bf16 = quant_k_cache_u8.view(torch.bfloat16).reshape(-1)
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
@@ -126,10 +140,11 @@ def dequantize_k_cache_paged_v41(
     if is_hip_runtime():
         supported = is_gfx95_supported()
     else:
-        supported = current_arch().is_sm_at_least(9)
+        # Without FP8 types (SM80, SM86) the e4m3 bytes are decoded with integer ops.
+        supported = current_arch().is_sm_at_least(8)
     if not supported:
         raise RuntimeError(
-            "DeepSeek V4.1 KV cache dequantization requires CUDA SM90 or newer, or gfx950"
+            "DeepSeek V4.1 KV cache dequantization requires CUDA SM80 or newer, or gfx950"
         )
     assert quant_k_cache.is_contiguous()
     assert page_table_1_flattened.dtype in (torch.int32, torch.int64)
@@ -140,7 +155,14 @@ def dequantize_k_cache_paged_v41(
     assert bytes_per_page >= page_size * layout.bytes_per_token, (
         f"{bytes_per_page=} cannot hold {page_size} tokens of {layout}"
     )
-    buf_fp8 = quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    # Triton rejects an fp8e4nv argument before SM89 even if it is never loaded,
+    # so the byte-decode path gets the uint8 view in its place; the kernels pick
+    # the decode from this pointer's type, with no argument of their own.
+    buf_fp8 = (
+        quant_k_cache_u8.reshape(-1)
+        if fp8_loads_from_bytes()
+        else quant_k_cache_u8.view(fp8_dtype).reshape(-1)
+    )
     buf_uint8 = quant_k_cache_u8.reshape(-1)
 
     if out is None:
@@ -299,7 +321,14 @@ def _dequantize_k_cache_paged_kernel(
         + tiles[None, :, None] * TILE_SIZE
         + inner[None, None, :]
     )
-    fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(tl.float32)
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        fp8_vals = e4m3_from_byte(
+            tl.load(buf_uint8_ptr + fp8_off, mask=tile_mask, other=0)
+        )
+    else:
+        fp8_vals = tl.load(buf_fp8_ptr + fp8_off, mask=tile_mask, other=0.0).to(
+            tl.float32
+        )
     scale_u8 = tl.load(
         buf_uint8_ptr + token_scale_base[:, None] + tiles[None, :],
         mask=tmask[:, None],
@@ -329,18 +358,6 @@ def _dequantize_k_cache_paged_kernel(
 
 
 @triton.jit
-def _ue8m0_to_fp32(scale_u8):
-    # Follows torch.float8_e8m0fnu: byte 0 is the denormal 2 ** -127, byte 255
-    # is NaN, otherwise 2 ** (byte - 127).
-    normal = (scale_u8.to(tl.int32) << 23).to(tl.float32, bitcast=True)
-    denormal = tl.full(scale_u8.shape, 0x00400000, tl.int32).to(
-        tl.float32, bitcast=True
-    )
-    scale = tl.where(scale_u8 == 0, denormal, normal)
-    return tl.where(scale_u8 == 255, float("nan"), scale)
-
-
-@triton.jit
 def _e2m1_code_to_fp32(code):
     # The 4-bit e2m1 code: bit 3 is the sign, bits 0-2 index into
     # [0, 0.5, 1, 1.5, 2, 3, 4, 6].
@@ -367,8 +384,7 @@ def _v41_dequant_to_bf16(value, IS_HIP: tl.constexpr):
 
 @triton.jit
 def _v41_store_cast(value, out_ty: tl.constexpr, IS_HIP: tl.constexpr):
-    # A bf16 workspace keeps the canonical-NaN conversion; an fp8 one is cast once
-    # from fp32 (going through bf16 first would round twice).
+    # Preserve the canonical BF16 NaN conversion; write e4m3 directly from fp32.
     if out_ty == tl.bfloat16:
         result = _v41_dequant_to_bf16(value, IS_HIP)
     else:
@@ -410,9 +426,18 @@ def _dequantize_k_cache_paged_v41_fp8_kernel(
 
     offs = tl.arange(0, DATA_BYTES)
     mask = token_mask[:, None]
-    vals = tl.load(
-        buf_fp8_ptr + token_data_base[:, None] + offs[None, :], mask=mask
-    ).to(tl.float32)
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        vals = e4m3_from_byte(
+            tl.load(
+                buf_uint8_ptr + token_data_base[:, None] + offs[None, :],
+                mask=mask,
+                other=0,
+            )
+        )
+    else:
+        vals = tl.load(
+            buf_fp8_ptr + token_data_base[:, None] + offs[None, :], mask=mask
+        ).to(tl.float32)
     scale_u8 = tl.load(
         buf_uint8_ptr + token_scale_base[:, None] + (offs // TILE_SIZE)[None, :],
         mask=mask,
@@ -465,10 +490,11 @@ def _dequantize_k_cache_paged_v41_fp4_kernel(
         buf_uint8_ptr + token_data_base[:, None] + boffs[None, :], mask=mask, other=0
     )
     # Byte j holds elements 2j (low nibble) and 2j + 1, both in tile (2j) // 16.
-    scale = tl.load(
-        buf_fp8_ptr + token_scale_base[:, None] + ((2 * boffs) // TILE_SIZE)[None, :],
-        mask=mask,
-    ).to(tl.float32)
+    scale_off = token_scale_base[:, None] + ((2 * boffs) // TILE_SIZE)[None, :]
+    if buf_fp8_ptr.dtype.element_ty == tl.uint8:
+        scale = e4m3_from_byte(tl.load(buf_uint8_ptr + scale_off, mask=mask, other=0))
+    else:
+        scale = tl.load(buf_fp8_ptr + scale_off, mask=mask).to(tl.float32)
     out_ty = output_ptr.dtype.element_ty
     lo = _v41_store_cast(_e2m1_code_to_fp32(packed & 0xF) * scale, out_ty, IS_HIP)
     hi = _v41_store_cast(_e2m1_code_to_fp32(packed >> 4) * scale, out_ty, IS_HIP)

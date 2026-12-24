@@ -146,7 +146,7 @@ class CompressedGather:
     combined_lens: Optional[torch.Tensor] = None
     # Valid only for this forward's gather layout. Each ratio has its own
     # workspace; its compressed prefix survives consumer layers' SWA writes.
-    dequantized_source: Optional[tuple[int, int]] = None
+    dequantized_source: Optional[tuple[int, int, torch.dtype]] = None
 
 
 @dataclass

@@ -174,6 +174,44 @@ class TestMegaAttention(CustomTestCase):
                     error.item() / expected.square().mean().sqrt().item(), 0.04
                 )
 
+    def test_fp8_mega_prefill(self):
+        # Exercise FlashMLA's real dtype dispatch, including partially masked rows.
+        torch.manual_seed(73)
+        n, topk = 32, 128
+        q = pack_query(
+            torch.randn(n, 64, 512, device="cuda", dtype=torch.bfloat16) / 4, 64
+        )
+        kv = torch.randn(256, 1, 512, device="cuda", dtype=torch.bfloat16) / 4
+        args = dict(
+            q=q,
+            indices=torch.randint(
+                0, 256, (n, 1, topk), device="cuda", dtype=torch.int32
+            ),
+            positions=torch.arange(n, device="cuda", dtype=torch.int32),
+            cos_sin_cache=torch.cat(
+                (torch.ones(n, 32), torch.zeros(n, 32)), dim=1
+            ).cuda(),
+            softmax_scale=512**-0.5,
+            attn_sink=torch.zeros(64, device="cuda"),
+            topk_length=torch.arange(
+                topk - n + 1, topk + 1, device="cuda", dtype=torch.int32
+            ),
+            use_legacy=False,
+        )
+        ref = unpack_output(*flash_mla_mega_prefill(kv=kv, **args)[:2])
+        try:
+            result = flash_mla_mega_prefill(kv=kv.to(torch.float8_e4m3fn), **args)
+        except RuntimeError as exc:
+            if "sgl-project/FlashMLA#29" in str(exc):
+                self.skipTest(str(exc))
+            raise
+        actual = unpack_output(*result[:2])
+        cosine = torch.nn.functional.cosine_similarity(
+            actual.flatten(1), ref.flatten(1)
+        )
+        self.assertGreater(cosine.min().item(), 0.99)
+        self.assertLess(((actual - ref).norm() / ref.norm()).item(), 0.1)
+
     def test_mega_kernels_leave_q_unchanged(self):
         torch.manual_seed(789)
         tokens, topk, extra_topk, page = 48, 128, 512, 64
@@ -279,9 +317,11 @@ class _MegaQueryLayer:
         return q
 
 
-def mega_backend(max_rows):
+def mega_backend(max_rows, *, interleaved=True):
     # DeepseekV4MegaAttnBackend.__init__ over a base class that sets only what it reads.
     def base_init(self, model_runner, **kwargs):
+        self.is_dsv41 = True
+        self._swa_interleaved = interleaved
         self.device = torch.device("cuda")
         self.speculative_num_draft_tokens = None
 
@@ -292,6 +332,108 @@ def mega_backend(max_rows):
         ),
     ):
         return DeepseekV4MegaAttnBackend(SimpleNamespace(max_running_requests=1))
+
+
+class TestMegaWorkspace(CustomTestCase):
+    def test_sparse_prefill_dispatch(self):
+        from sglang.srt.layers.attention.dsv4.sparse_prefill_utils import (
+            SparsePrefillKVBuffer,
+        )
+
+        cache = SimpleNamespace(
+            swa_token_ids=torch.arange(4),
+            swa_page_size=64,
+            c0_combined_indices=torch.zeros(1, 128, dtype=torch.int32),
+            c0_combined_lens=torch.tensor([4], dtype=torch.int32),
+        )
+        # Values exactly representable in BF16 but halfway between E4M3 values.
+        swa = torch.tensor([1.0625, 1.1875, -1.0625, -1.1875], dtype=torch.bfloat16)
+        pool = SimpleNamespace(
+            get_swa_key_buffer_radix=lambda layer: swa, get_swa_key_layout=lambda: None
+        )
+
+        def gather(src, ids, *, out, **kwargs):
+            out.copy_(src[ids, None, None])
+
+        for enabled, interleaved, heads, h16, expected in (
+            (False, True, 64, False, torch.bfloat16),
+            (True, False, 64, False, torch.bfloat16),
+            (True, True, 128, False, torch.bfloat16),
+            (True, True, 64, True, torch.bfloat16),
+            (True, True, 64, False, torch.float8_e4m3fn),
+        ):
+            with envs.SGLANG_DSV41_FP8_PREFILL_WORKSPACE.override(enabled):
+                backend = mega_backend(1, interleaved=interleaved)
+            backend.forward_metadata = SimpleNamespace(sparse_prefill_cache=cache)
+            backend.sparse_prefill_kv_buffer = SparsePrefillKVBuffer(
+                torch.device("cpu")
+            )
+            with (
+                patch(
+                    "sglang.srt.layers.attention.deepseek_v4_backend.dequantize_k_cache_paged_dsv4",
+                    gather,
+                ),
+                patch.object(
+                    backend,
+                    "_forward_mega_prefill",
+                    lambda *, kv, **kwargs: kv[:, 0, 0],
+                ),
+            ):
+                result = backend._forward_prefill_sparse(
+                    q=torch.empty(1, 1, heads, 512),
+                    layer_id=0,
+                    compress_ratio=0,
+                    forward_batch=None,
+                    token_to_kv_pool=pool,
+                    core_attn_metadata=SimpleNamespace(positions=torch.tensor([0])),
+                    attn_sink=torch.zeros(heads),
+                    cos_sin_cache=torch.empty(1, 64),
+                    use_cutedsl_h16=h16,
+                )
+                self.assertEqual(result.dtype, expected)
+                torch.testing.assert_close(
+                    result.float(), swa.to(expected).float(), rtol=0, atol=0
+                )
+
+    def test_old_wheel_error(self):
+        args = dict(
+            q=torch.empty(1, 64, 512),
+            kv=torch.empty(1, 1, 512, dtype=torch.float8_e4m3fn),
+            indices=None,
+            positions=None,
+            cos_sin_cache=None,
+            softmax_scale=1.0,
+            use_legacy=False,
+        )
+        with patch(
+            "sglang.kernels.ops.attention.flash_mla_interface._mega.prefill"
+        ) as prefill:
+            prefill.side_effect = RuntimeError(
+                "kv must have dtype ScalarType::BFloat16"
+            )
+            with self.assertRaisesRegex(RuntimeError, "FlashMLA#29"):
+                flash_mla_mega_prefill(**args)
+            prefill.side_effect = RuntimeError("unrelated kernel failure")
+            with self.assertRaisesRegex(RuntimeError, "unrelated kernel failure"):
+                flash_mla_mega_prefill(**args)
+
+    def test_unsupported_fp8_combinations(self):
+        for heads, legacy, norm in (
+            (128, False, False),
+            (64, True, False),
+            (64, False, True),
+        ):
+            with self.assertRaisesRegex(ValueError, "FP8 MegaAttention"):
+                flash_mla_mega_prefill(
+                    torch.empty(1, heads, 512),
+                    torch.empty(1, 1, 512, dtype=torch.float8_e4m3fn),
+                    None,
+                    None,
+                    None,
+                    1.0,
+                    use_legacy=legacy,
+                    enable_q_norm=norm,
+                )
 
 
 def poison_allocator(rows, padded_heads):

@@ -16,13 +16,14 @@ from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4,
     fp8_dtype,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.deepseek_v4.k_cache_reference import (
     dequantize_k_cache_paged_ref,
 )
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=30, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # (num_tokens, page_size): tails of 0/1/3 modulo the kernel's 4 tokens per
 # program, both cache page sizes the pool uses, and a many-page gather.
@@ -44,8 +45,8 @@ def _make_cache(num_pages: int, page_size: int, device) -> torch.Tensor:
 
 
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 9),
-    "needs a CUDA device with fp8 support",
+    torch.cuda.is_available() and torch.cuda.get_device_capability() >= (8, 0),
+    "needs a CUDA device, SM80 or newer (before SM89 the fp8 bytes are decoded)",
 )
 class TestDSV4DequantKCachePaged(CustomTestCase):
     def setUp(self):
@@ -111,6 +112,12 @@ class TestDSV4DequantKCachePaged(CustomTestCase):
         scales.copy_(torch.randint_like(scales, 100, 135))
         return cache
 
+    @unittest.skipUnless(
+        torch.version.cuda
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() >= (8, 9),
+        "the e4m3fn workspace needs native CUDA FP8 stores",
+    )
     def test_fp8_workspace_unit_scale(self):
         # An e4m3 ``out`` is the exact dequant cast once to e4m3.
         num_tokens, page_size = 333, 64
@@ -125,6 +132,12 @@ class TestDSV4DequantKCachePaged(CustomTestCase):
         finfo = torch.finfo(fp8_dtype)
         want = exact.clamp(finfo.min, finfo.max).to(fp8_dtype)
         self.assertTrue(torch.equal(got.view(torch.uint8), want.view(torch.uint8)))
+
+    def test_empty_workspace(self):
+        cache = _make_cache(1, 64, self.device)
+        ids = torch.empty(0, dtype=torch.int32, device=self.device)
+        out = torch.empty(0, 1, 512, device=self.device, dtype=torch.bfloat16)
+        self.assertIs(dequantize_k_cache_paged_dsv4(cache, ids, 64, out=out), out)
 
     def test_rejects_other_out_dtypes(self):
         # Only a bf16 or a plain e4m3 workspace is a valid destination.

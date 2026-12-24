@@ -13,10 +13,7 @@ from typing import Tuple
 import torch
 
 from sglang.kernels.ops.attention.dsv4.attn import fused_store_cache
-from sglang.kernels.ops.attention.dsv4.compress import (
-    CompressorDecodePlan,
-    compress_norm_rope_store,
-)
+from sglang.kernels.ops.attention.dsv4.compress import compress_norm_rope_store
 from sglang.kernels.ops.attention.dsv4.dequant_k_cache import (
     dequantize_k_cache_paged_dsv4,
 )
@@ -30,6 +27,7 @@ from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed
 from sglang.srt.utils import is_gfx95_supported, is_hip
 from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.kernels.deepseek_v4 import dsv41_kv_quant_reference as tq
+from sglang.test.kernels.deepseek_v4.common import make_legacy_context
 from sglang.test.test_utils import CustomTestCase
 
 # the V4.1 store kernels are the SM100 / gfx950 JIT kernels; the only Blackwell runner
@@ -144,6 +142,21 @@ def reference_pages(
     )
     full.view(-1, 512)[locs.long()] = values
     return REFERENCE[layout](full, page_bytes=page_bytes)
+
+
+class TestV41ScaleFloor(CustomTestCase):
+    def test_scale_floor_follows_act_quant(self):
+        """DeepSeek's act_quant floors amax at 1e-4 and then divides by 448, so the
+        smallest V41 scale is 2^-22. Flooring the quotient instead gives 2^-13 and
+        coarsens every tile whose amax is at most 448 * 2^-14."""
+
+        maxima = [0.0, 2**-20, 2**-14, 2**-12, 1e-3, 0.02, 448 * 2**-14, 0.03, 1.0]
+        amax = torch.tensor(maxima, dtype=torch.bfloat16).float()
+        want = torch.tensor(
+            [2.0 ** math.ceil(math.log2(max(a, 1e-4) / 448)) for a in amax.tolist()]
+        )
+        self.assertTrue(torch.equal(tq.ceil_pow2_scale(amax), want))
+        self.assertEqual(float(tq.ceil_pow2_scale(torch.zeros(1))), 2.0**-22)
 
 
 def _v41_store_kernels_available() -> bool:
@@ -269,7 +282,9 @@ class TestV41KVStore(CustomTestCase):
 
         maxima = [
             0,
+            2**-20,
             2**-12,
+            0.02,
             6 * 2**-9,
             6 * 1.0625,
             6 * 1.1875,
@@ -417,9 +432,7 @@ class TestV41KVStore(CustomTestCase):
                 * ratio
             )
             seq_lens[3] += 1  # not a group boundary: writes nothing
-            plan = CompressorDecodePlan.generate_legacy(
-                ratio, torch.arange(n, device="cuda", dtype=torch.int64), seq_lens
-            )
+            plan = make_legacy_context(n, ratio).make_decode_plan(seq_lens)
             valid = seq_lens % ratio == 0
             pos = seq_lens - ratio
             out_loc = torch.randperm(num_pages * page_size, generator=g, device="cuda")[
@@ -523,6 +536,41 @@ def bits(t: torch.Tensor) -> torch.Tensor:
 class TestV41KVDequant(CustomTestCase):
     def _gather_ref(self, dequant, pages, page_size, ids):
         return dequant(pages, page_size).view(-1, 512)[ids.long()].unsqueeze(1)
+
+    @unittest.skipIf(is_hip(), "FP8 workspace is for CUDA MegaAttention")
+    def test_fp8_workspace(self):
+        # Cover both encodings and both page arrangements, including padding,
+        # non-monotonic ids, saturation, subnormals and a masked tail.
+        g = torch.Generator(device="cuda").manual_seed(42)
+        ids = torch.tensor(
+            [5, 1, 0, 4, 2, 5, 3, 6, 7], device="cuda", dtype=torch.int32
+        )
+        k = random_rows(8, g).view(4, 2, 512)
+        k[0, 0, :32] = 1024
+        k[0, 0, 32:64] = -1024
+        k[0, 1, :32] = 2.0**-9
+        for layout, (quant, dequant) in CASES.items():
+            with self.subTest(layout=layout.name):
+                pages = quant(k, page_bytes=layout.page_bytes(2))
+                expected = self._gather_ref(dequant, pages, 2, ids)
+                expected = expected.float().clamp(-448, 448).to(torch.float8_e4m3fn)
+                raw = torch.full(
+                    (len(ids) + 2, 1, 512), 123, device="cuda", dtype=torch.uint8
+                )
+                out = raw[1:-1].view(torch.float8_e4m3fn)
+                got = dequantize_k_cache_paged_dsv4(
+                    pages, ids, 2, out=out, layout=layout
+                )
+                self.assertEqual(got.data_ptr(), out.data_ptr())
+                self.assertTrue(torch.equal(raw[1:-1], expected.view(torch.uint8)))
+                self.assertTrue((raw[[0, -1]] == 123).all())
+                empty = out[:0]
+                self.assertIs(
+                    dequantize_k_cache_paged_dsv4(
+                        pages, ids[:0], 2, out=empty, layout=layout
+                    ),
+                    empty,
+                )
 
     def test_quantized_pages(self):
         g = torch.Generator(device="cuda").manual_seed(0)

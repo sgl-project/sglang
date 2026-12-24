@@ -9,12 +9,12 @@ from unittest import mock
 
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
     FluxPipelineConfig,
 )
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.denoising import (
     ProgressiveDenoisingStage,
     ProgressiveDenoisingStageRouter,
@@ -633,7 +633,7 @@ class TestIdeogram4OnResolutionChange(unittest.TestCase):
         # LLM conditioning projected at the old sequence length is dropped
         self.assertEqual(ctx.extra["ideogram4_llm_cond"], {})
 
-    def test_text_portion_is_unchanged_after_resolution_change(self):
+    def test_resolution_change_preserves_text_without_unconditional_features(self):
         B = 1
         old_grid_h, old_grid_w = 4, 4
         new_grid_h, new_grid_w = 8, 8
@@ -658,6 +658,7 @@ class TestIdeogram4OnResolutionChange(unittest.TestCase):
             # cfg_policy is None); the value itself is not used further here.
             cfg_policy=CFGPolicy(),
         )
+        ctx.extra["ideogram4_neg_llm_features"] = None
         batch = SimpleNamespace(extra={"ideogram4": old_data})
 
         stage._on_resolution_change(
@@ -668,7 +669,9 @@ class TestIdeogram4OnResolutionChange(unittest.TestCase):
             new_grid_w * self._SCALE,
         )
 
+        self.assertIsNone(ctx.extra["ideogram4_neg_llm_features"])
         data = batch.extra["ideogram4"]
+        self.assertEqual(data["num_image_tokens"], new_grid_h * new_grid_w)
         torch.testing.assert_close(
             data["position_ids"][:, :max_text_tokens], old_text_position_ids
         )

@@ -54,7 +54,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.auto_round import (
     AutoRoundConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
     ComfyFp8Config,
     ComfyFullPrecisionFp8LinearMethod,
 )
@@ -70,14 +70,18 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.kitchen_w4a8_conf
 from sglang.multimodal_gen.runtime.layers.quantization.configs.nunchaku_config import (
     NunchakuConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen import (
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
     ConvRotInt8ComfyKitchenLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8Config,
     Fp8LinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant import (
+from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
+    MixedPrecisionConfig,
+    PrecisionRule,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.config import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
     ModelOptFp8Config,
@@ -88,17 +92,23 @@ from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import (
     ComfyMXFP8LinearMethod,
     MXFP8Config,
 )
+from sglang.multimodal_gen.runtime.loader.checkpoints.minimax_h3 import (
+    inspect_minimax_h3_safetensors,
+    resolve_minimax_h3_checkpoint_quantization,
+    validate_minimax_h3_checkpoint_variant,
+)
 from sglang.multimodal_gen.runtime.loader.component_loaders import transformer_loader
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
     TransformerLoader,
     _default_quantized_attention_backend,
     _resolve_checkpoint_load_device,
+    _validate_fsdp_quantization,
     _warn_if_expected_param_dtype_missing,
 )
-from sglang.multimodal_gen.runtime.loader.minimax_h3_weights import (
-    inspect_minimax_h3_safetensors,
-    resolve_minimax_h3_checkpoint_quantization,
-    validate_minimax_h3_checkpoint_variant,
+from sglang.multimodal_gen.runtime.loader.quantization import (
+    _resolve_quant_method_name,
+    build_nvfp4_config_from_safetensors_list,
+    get_quant_config,
 )
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     TransformerQuantLoadSpec,
@@ -114,6 +124,9 @@ from sglang.multimodal_gen.runtime.loader.utils import (
     hf_to_custom_state_dict,
 )
 from sglang.multimodal_gen.runtime.loader.weight_load_plan import WeightLoadPlan
+from sglang.multimodal_gen.runtime.loader.weights.source import (
+    filter_duplicate_precision_variant_safetensors,
+)
 from sglang.multimodal_gen.runtime.models.dits.flux import FluxSingleTransformerBlock
 from sglang.multimodal_gen.runtime.models.dits.flux_2 import (
     Flux2Transformer2DModel,
@@ -124,14 +137,6 @@ from sglang.multimodal_gen.runtime.models.dits.qwen_image import (
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 from sglang.multimodal_gen.runtime.platforms.interface import DeviceCapability
-from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-    _resolve_quant_method_name,
-    build_nvfp4_config_from_safetensors_list,
-    get_quant_config,
-)
-from sglang.multimodal_gen.runtime.weights.source import (
-    filter_duplicate_precision_variant_safetensors,
-)
 from sglang.multimodal_gen.tools.build_modelopt_nvfp4_transformer import (
     _updated_quant_config,
 )
@@ -181,7 +186,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
                 self.subTest(fnuz=fnuz),
                 patch(
                     "sglang.multimodal_gen.runtime.layers.quantization."
-                    "modelopt_quant.is_fp8_fnuz",
+                    "modelopt.config.is_fp8_fnuz",
                     return_value=fnuz,
                 ),
             ):
@@ -253,7 +258,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         )
 
         with patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant."
+            "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config."
             "requantize_with_max_scale",
             return_value=(torch.tensor(0.3), weight.clone()),
         ) as requantize:
@@ -602,6 +607,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             nunchaku_config=None,
             quantization=None,
             quantization_ignored_layers=None,
+            quantization_overrides=None,
             revision="test-revision",
             tp_size=1,
             dit_cpu_offload=False,
@@ -650,10 +656,10 @@ class TestTransformerQuantHelpers(unittest.TestCase):
             server_args = self._make_server_args(transformer_weights_path=f.name)
             with (
                 patch(
-                    "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info"
+                    "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info"
                 ) as model_info,
                 patch(
-                    "sglang.multimodal_gen.runtime.weights.source.hf_hub_download"
+                    "sglang.multimodal_gen.runtime.loader.weights.source.hf_hub_download"
                 ) as download,
             ):
                 resolved = resolve_transformer_checkpoint_files(
@@ -694,11 +700,11 @@ class TestTransformerQuantHelpers(unittest.TestCase):
 
                 with (
                     patch(
-                        "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+                        "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
                         return_value=model_info,
                     ) as model_info_call,
                     patch(
-                        "sglang.multimodal_gen.runtime.weights.source.hf_hub_download",
+                        "sglang.multimodal_gen.runtime.loader.weights.source.hf_hub_download",
                         side_effect=download,
                     ) as download,
                 ):
@@ -737,7 +743,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         return_value=True,
     )
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen."
         "_load_comfy_kitchen"
     )
     def test_inspect_minimax_h3_safetensors_detects_curve_and_comfy_format(
@@ -940,7 +946,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
     def test_metadata_layer_names_relative_to_the_diffusion_model(self):
         """Community INT8 converters name _quantization_metadata layers without the
         tensors' model.diffusion_model. prefix; ComfyUI strips it before matching."""
-        from sglang.multimodal_gen.runtime.utils.quantization_utils import (
+        from sglang.multimodal_gen.runtime.loader.quantization import (
             inspect_comfy_quant_markers,
         )
 
@@ -968,7 +974,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         )
 
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a8."
+        "sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a8."
         "w4a8_int8_linear",
         new=object(),
     )
@@ -1031,7 +1037,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertFalse(_needs_device_weight_postprocess(config))
 
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a4."
+        "sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a4."
         "convrot_w4a4_linear",
         new=object(),
     )
@@ -1073,12 +1079,12 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         }
         with (
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.kitchen_w4a4."
+                "sglang.multimodal_gen.runtime.layers.quantization.comfy.kitchen_w4a4."
                 "convrot_w4a4_linear",
                 new=object(),
             ),
             patch(
-                "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
+                "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen."
                 "_load_comfy_kitchen"
             ),
             patch(_CONVROT_JIT_AVAILABLE, return_value=False),
@@ -1108,7 +1114,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
 
     @patch(_CONVROT_JIT_AVAILABLE, return_value=False)
     @patch(
-        "sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_comfy_kitchen."
+        "sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen."
         "_load_comfy_kitchen"
     )
     def test_serialized_kitchen_constructs_int8_weight_and_row_scale(self, _load, _jit):
@@ -1533,7 +1539,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         # The online methods that honour `ignored_layers` in their
         # `get_quant_method` must be handed the CLI patterns.
         ignored_layers = ["blocks.0.attn.out_proj", "condition_proj"]
-        for method in ("fp8", "mxfp4", "convrot_int8"):
+        for method in ("fp8", "mxfp4", "mxfp6", "a6w4", "convrot_int8"):
             with self.subTest(method=method):
                 quant_config = self._resolve_online_quant_config(method, ignored_layers)
                 self.assertEqual(quant_config.ignored_layers, ignored_layers)
@@ -1897,7 +1903,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertIsInstance(config, ModelOptFp4Config)
         with patch(
             "sglang.multimodal_gen.runtime.layers.quantization."
-            "modelopt_quant.current_platform.get_device_capability",
+            "modelopt.config.current_platform.get_device_capability",
             return_value=DeviceCapability(10, 0),
         ):
             self.assertIsInstance(
@@ -1910,7 +1916,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         with (
             patch(
                 "sglang.multimodal_gen.runtime.layers.quantization."
-                "convrot_int8_comfy_kitchen._load_comfy_kitchen"
+                "convrot.kitchen._load_comfy_kitchen"
             ),
             patch(_CONVROT_JIT_AVAILABLE, return_value=False),
         ):
@@ -2101,7 +2107,7 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         )
 
         with patch(
-            "sglang.multimodal_gen.runtime.layers.quantization.modelopt_quant.current_platform.get_device_capability",
+            "sglang.multimodal_gen.runtime.layers.quantization.modelopt.config.current_platform.get_device_capability",
             return_value=DeviceCapability(10, 0),
         ):
             block = FluxSingleTransformerBlock(
@@ -2121,6 +2127,122 @@ class TestTransformerQuantHelpers(unittest.TestCase):
         self.assertIsInstance(block.proj_mlp.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(block.proj_out.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(block.attn.to_q.quant_method, UnquantizedLinearMethod)
+
+
+class _FakeFusedQkvTransformer:
+    packed_modules_mapping = {"to_qkv": ["to_q", "to_k", "to_v"]}
+
+
+class TestMixedPrecisionLoading(unittest.TestCase):
+    """The loader treats a mixed config as the union of its routed formats."""
+
+    def _server_args(self, **overrides):
+        defaults = dict(
+            transformer_weights_path=None,
+            pipeline_config=SimpleNamespace(
+                dit_precision="bf16",
+                dit_config=SimpleNamespace(
+                    arch_config=SimpleNamespace(
+                        param_names_mapping={},
+                        reverse_param_names_mapping={},
+                        quant_ignore_remap={},
+                    )
+                ),
+            ),
+            nunchaku_config=None,
+            quantization="mxfp4",
+            quantization_ignored_layers=None,
+            quantization_overrides=None,
+            revision="test-revision",
+            tp_size=1,
+            dit_cpu_offload=False,
+            direct_gpu_weight_loading=False,
+            text_encoder_cpu_offload=False,
+        )
+        defaults.update(overrides)
+        return SimpleNamespace(**defaults)
+
+    def _load_spec(self, server_args):
+        return resolve_transformer_quant_load_spec(
+            hf_config={},
+            server_args=server_args,
+            safetensors_list=[],
+            component_model_path="/unused/component/path",
+            model_cls=_FakeFusedQkvTransformer,
+            cls_name=_FakeFusedQkvTransformer.__name__,
+        )
+
+    def test_ignored_shards_keep_a_fused_layer_unquantized_in_every_format(self):
+        """The model's fused-layer mapping reaches each routed config, so
+        ignoring every shard of ``to_qkv`` keeps it unquantized whichever
+        format the layer is routed to."""
+        ignored = [
+            f"blocks.{block}.attn.{shard}"
+            for block in (0, 1)
+            for shard in ("to_q", "to_k", "to_v")
+        ]
+        spec = self._load_spec(
+            self._server_args(
+                quantization_overrides=["blocks.0=fp8"],
+                quantization_ignored_layers=ignored,
+            )
+        )
+        config = spec.quant_config
+        layer = LinearBase(input_size=16, output_size=48)
+
+        self.assertIsInstance(config, MixedPrecisionConfig)
+        for sub_config in config.sub_configs:
+            self.assertEqual(
+                _FakeFusedQkvTransformer.packed_modules_mapping,
+                sub_config.packed_modules_mapping,
+            )
+        for prefix, format_name in (
+            ("blocks.0.attn.to_qkv", "fp8"),
+            ("blocks.1.attn.to_qkv", "mxfp4"),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(format_name, config.format_for(prefix))
+                self.assertIsInstance(
+                    config.get_quant_method(layer, prefix), UnquantizedLinearMethod
+                )
+
+    def test_device_postprocess_follows_the_routed_formats(self):
+        """A mix that holds FP8 or MXFP4 quantizes on the device after load,
+        like each of those formats alone."""
+        for base_format, rule_format in (
+            ("mxfp4", "fp8"),
+            ("convrot_int8", "fp8"),
+            ("convrot_int8", "mxfp4"),
+        ):
+            with self.subTest(base=base_format, rule=rule_format):
+                config = MixedPrecisionConfig(
+                    base_format=base_format,
+                    rules=(PrecisionRule(pattern="blocks.0", format=rule_format),),
+                )
+                spec = TransformerQuantLoadSpec([], config, None, None)
+
+                self.assertTrue(_needs_device_weight_postprocess(config))
+                self.assertFalse(spec.is_convrot_int8)
+
+    def test_fsdp_pins_comfy_kitchen_for_a_routed_convrot_config(self):
+        config = MixedPrecisionConfig(
+            base_format="mxfp4",
+            rules=(PrecisionRule(pattern="blocks.0", format="convrot_int8"),),
+        )
+        (convrot,) = [
+            sub_config
+            for sub_config in config.sub_configs
+            if isinstance(sub_config, ConvRotInt8Config)
+        ]
+        spec = TransformerQuantLoadSpec([], config, None, None)
+
+        convrot.backend = "auto"
+        _validate_fsdp_quantization(spec)
+        self.assertEqual("comfy_kitchen", convrot.backend)
+
+        convrot.backend = "jit"
+        with self.assertRaisesRegex(ValueError, "diffusion FSDP"):
+            _validate_fsdp_quantization(spec)
 
 
 if __name__ == "__main__":
