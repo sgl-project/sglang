@@ -101,7 +101,7 @@ class DFlashVerifyInput(SpecInput):
         )
         if not batch.forward_mode.is_idle():
             # Rebuild mamba track indices (lazy: gather the positions planned
-            # by mamba_lazy_spec_prepare) and clear the stale extend-time mask
+            # by plan_verify_tracking) and clear the stale extend-time mask
             # before init_new snapshots them into the verify ForwardBatch.
             # Same hook eagle/ngram/dspark run before TARGET_VERIFY.
             if not self.mamba_track_prepared:

@@ -29,10 +29,6 @@ import msgspec
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.graph_variants import (
-    DSV41_EARLY_VERIFY_VARIANTS,
-    Dsv41CandidateGraphVariants,
-)
 from sglang.srt.model_executor.cuda_graph_buffer_registry import same_tensor_view
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -98,10 +94,7 @@ class VerifyMetadataRunner:
         )
 
     def glue_key_suffix(self, attention_variant) -> tuple:
-        """The attention variant picks the prep's branch; the DSV4 early variants
-        install the same metadata, so they share one glue graph."""
-        if attention_variant in DSV41_EARLY_VERIFY_VARIANTS:
-            return ("early",)
+        """The attention variant picks the prep's branch."""
         return (attention_variant,)
 
     def _variant_for(self, bs: int, max_seq_len: Optional[int]) -> Optional[str]:
@@ -126,11 +119,7 @@ class VerifyMetadataRunner:
         if bs not in verify.capture_bs:
             return "a bs without a captured verify graph"
         variant = self._variant_for(bs, inputs.max_seq_len)
-        if isinstance(verify.attention_graph_variants, Dsv41CandidateGraphVariants):
-            # DSV4 prepares only its early variants.
-            if variant not in DSV41_EARLY_VERIFY_VARIANTS:
-                return f"attention variant {variant!r}"
-        elif variant is None and verify._attention_varies_at(bs):
+        if variant is None and verify._attention_varies_at(bs):
             return "an attention variant the host length does not decide"
         if (
             inputs.positions.shape[0] != num_tokens

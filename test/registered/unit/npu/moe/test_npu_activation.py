@@ -69,14 +69,20 @@ class TestNPUSwiglu(CustomTestCase):
 
 
 class TestNPUSwigluWithLimit(CustomTestCase):
-    def test_clips_and_preserves_dtype(self):
-        x = torch.tensor([[100.0, -100.0, 100.0, -100.0]])
-        out, scale = NPUSwigluWithLimit(limit=7.0)._apply_activation(x)
+    def test_delegates_to_npu_clipped_swiglu(self):
+        op = MagicMock(return_value="clipped")
+        x = torch.zeros(2, 4, dtype=torch.bfloat16)
+        with _npu_ops(npu_clipped_swiglu=op):
+            out, scale = NPUSwigluWithLimit(limit=7.0)._apply_activation(x)
+        self.assertEqual(out, "clipped")
         self.assertIsNone(scale)
-        self.assertEqual(out.dtype, x.dtype)
-        # gate = x[..., :2] clamped to 7, up = x[..., 2:] clamped to 7.
-        expected = torch.nn.functional.silu(torch.tensor([7.0])) * torch.tensor([7.0])
-        self.assertAlmostEqual(float(out[0, 0]), float(expected), places=6)
+        op.assert_called_once_with(
+            x,
+            alpha=1.0,
+            limit=7.0,
+            bias=0.0,
+            interleaved=False,
+        )
 
 
 class TestNPUSwigluQuant(CustomTestCase):

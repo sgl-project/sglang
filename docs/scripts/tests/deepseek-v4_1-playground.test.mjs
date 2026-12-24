@@ -32,7 +32,7 @@ const rendererStart = playgroundSource.indexOf("  const renderCommandLines =");
 const rendererEnd = playgroundSource.indexOf("\n  // ===", rendererStart);
 assert.ok(rendererStart >= 0 && rendererEnd > rendererStart, "Could not locate renderCommandLines");
 const rendererSource = playgroundSource.slice(rendererStart, rendererEnd);
-const renderCommandLines = new Function(
+const createRenderCommandLines = (cfg) => new Function(
   "config",
   "resolveModelName",
   "interpolate",
@@ -43,21 +43,22 @@ const renderCommandLines = new Function(
   "findFlagArg",
   "resolveRouter",
   "matchConstraint",
-  `${rendererSource}\nreturn renderCommandLines;`,
+  `${rendererSource}\nreturn renderCommandLines`,
 )(
-  config,
-  (selection) => config.modelNames[`${selection.variant}|${selection.quant}`] || "test-model",
+  cfg,
+  (selection) => cfg.modelNames?.[`${selection.variant}|${selection.quant}`] || "test-model",
   (text, values, modelName) => text
     .replace(/\{\{([A-Z0-9_]+)\}\}/g, (_, key) => values[key] ?? `{{${key}}}`)
     .replaceAll("{{MODEL_NAME}}", modelName),
   (nodes) => Number.parseInt(nodes, 10) || 1,
   ["--attn-dp-size", "--attention-data-parallel-size"],
   {},
-  config.playgroundFeatures || {},
+  cfg.playgroundFeatures || {},
   () => null,
   () => null,
   () => true,
 );
+const renderCommandLines = createRenderCommandLines(config);
 
 const selection = {
   hw: "a5",
@@ -83,6 +84,34 @@ const envValues = {
   PORT: "30000",
   HF_TOKEN: "test-token",
 };
+
+for (const [hw, quant, tp] of [["a3", "w4a8", 16], ["a5", "fp4", 8]]) {
+  test(`Flash-1214 ${hw} uses the local checkpoint for static DSpark`, () => {
+    const sel = { ...selection, hw, variant: "flash-1214", quant };
+    const recipe = config.cells.find(({ match }) =>
+      Object.entries(sel).every(([key, value]) => match[key] === value),
+    );
+    assert.ok(recipe);
+    const inputs = Object.fromEntries(Object.entries(config.placeholders)
+      .filter(([, spec]) => !spec.showWhen || spec.showWhen(sel))
+      .map(([key, spec]) => [key, spec.default]));
+    const command = renderCommandLines(recipe, recipe.flags, recipe.env, sel, inputs, null, "python");
+    assert.doesNotMatch(command, /1017|\{\{/);
+    assert.ok(command.includes("--model-path /path/to/DeepSeek-V4.1-Flash-1214"));
+    assert.ok(command.includes(`--tp-size ${tp}`));
+    assert.ok(command.includes(`--attn-dp-size ${tp}`));
+    assert.ok(command.includes("--speculative-algorithm DSPARK"));
+    assert.ok(command.includes("SGLANG_RAGGED_VERIFY_MODE=static"));
+    assert.ok(command.includes("--served-model-name dsv41"));
+    assert.ok(command.includes("--port 8001"));
+    assert.ok(config.curl(sel).includes(":8001/v1/chat/completions"));
+    assert.ok(config.curl(sel).includes('"model": "dsv41"'));
+    if (hw === "a3") {
+      assert.ok(command.includes("--speculative-draft-model-path " + inputs.A3_1214_MODEL_PATH));
+      assert.ok(command.includes("--speculative-draft-model-quantization modelslim"));
+    }
+  });
+}
 
 test("A5 Playground Python mode uses the configured setup and launch hooks", () => {
   const command = renderCommandLines(cell, cell.flags, cell.env, selection, envValues, null, "python");
@@ -156,6 +185,91 @@ test("A5 Cookbook exposes only Python mode and has no A5 Docker recipe", () => {
   assert.equal(config.dockerMounts, undefined);
 });
 
+const helpersStart = playgroundSource.indexOf("  const matchConstraint =");
+const helpersEnd = playgroundSource.indexOf("  // -------- Prefill-CP flag family", helpersStart);
+const hicacheStart = playgroundSource.indexOf("    hicache: {");
+const hicacheApplyStart = playgroundSource.indexOf("      apply: ", hicacheStart);
+const hicacheApplyEnd = playgroundSource.indexOf("\n      render: ", hicacheApplyStart);
+assert.ok(helpersStart >= 0 && helpersEnd > helpersStart);
+assert.ok(hicacheStart >= 0 && hicacheApplyStart > hicacheStart && hicacheApplyEnd > hicacheApplyStart);
+const hicacheApply = playgroundSource
+  .slice(hicacheApplyStart + "      apply: ".length, hicacheApplyEnd)
+  .trim()
+  .replace(/,$/, "");
+const { applyHiCache, h } = new Function(
+  `${playgroundSource.slice(helpersStart, helpersEnd)}
+return { applyHiCache: (${hicacheApply}), h: helpers };`,
+)();
+const hicacheConfig = config.playgroundFeatures.hicache;
+
+function applyHiCacheForRole(cell, pdMode, enabled, baseFlags = cell.flags, fc = hicacheConfig) {
+  const flags = h.stripFlagsByFirstToken(baseFlags, ["--disaggregation-mode"]);
+  return applyHiCache({
+    flags: pdMode === "off" ? flags : h.insertBeforeTail(flags, [`--disaggregation-mode ${pdMode}`]),
+    env: cell.env || [],
+    value: { enable: enabled, backend: null, writePolicy: "auto" },
+    fc,
+    sel: { ...cell.match, pdMode },
+    h,
+  }).flags;
+}
+
+const h200Recipe = (variant) => config.cells.find(({ match }) =>
+  match.hw === "h200" && match.variant === variant
+  && match.quant === "fp4" && match.strategy === "high-throughput" && match.nodes === "single"
+);
+
+test("DeepSeek-V4.1 Flash and 1017 decode commands omit HiCache even when enabled", () => {
+  for (const variant of ["flash", "flash-1017"]) {
+    const recipe = h200Recipe(variant);
+    assert.ok(recipe, `Missing H200 recipe for ${variant}`);
+    const flags = applyHiCacheForRole(recipe, "decode", true);
+    assert.equal(h.findFlagArg(flags, "--disaggregation-mode"), "decode");
+    assert.doesNotMatch(flags.join("\n"),
+      /--enable-hierarchical-cache|--hicache-|--disaggregation-decode-enable-radix-cache/);
+  }
+});
+
+test("DeepSeek-V4.1 keeps HiCache on aggregated and prefill and strips inherited flags on decode", () => {
+  const recipe = h200Recipe("flash-1017");
+  const aggregated = applyHiCacheForRole(recipe, "off", true);
+  const prefill = applyHiCacheForRole(recipe, "prefill", true);
+  for (const flags of [aggregated, prefill]) {
+    assert.ok(h.hasFlag(flags, "--enable-hierarchical-cache"));
+    assert.equal(h.findFlagArg(flags, "--hicache-ratio"), "2");
+  }
+  const decode = applyHiCacheForRole(recipe, "decode", null, prefill);
+  assert.doesNotMatch(decode.join("\n"), /--enable-hierarchical-cache|--hicache-/);
+});
+
+test("HiCache configs without a role exclusion can still emit decode radix flags", () => {
+  const recipe = h200Recipe("flash-1017");
+  const { excludesPdModes, ...unrestrictedConfig } = hicacheConfig;
+  const flags = applyHiCacheForRole(recipe, "decode", true, recipe.flags, unrestrictedConfig);
+  assert.ok(h.hasFlag(flags, "--enable-hierarchical-cache"));
+  assert.ok(h.hasFlag(flags, "--disaggregation-decode-enable-radix-cache"));
+});
+
+test("DeepSeek-V4 decode commands omit HiCache even when enabled", () => {
+  const v4Source = readFileSync(
+    new URL("src/snippets/configs/deepseek-ai/deepseek-v4.jsx", root),
+    "utf8",
+  );
+  const v4Config = new Function(`return (${v4Source
+    .slice(v4Source.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "")});`)();
+  const recipe = v4Config.cells.find(({ match }) =>
+    match.hw === "b200" && match.variant === "flash" && match.strategy === "low-latency"
+  );
+  assert.ok(recipe, "Missing DeepSeek-V4 B200 Flash low-latency recipe");
+  const decode = applyHiCacheForRole(recipe, "decode", true, recipe.flags, v4Config.playgroundFeatures.hicache);
+  assert.doesNotMatch(decode.join("\n"),
+    /--enable-hierarchical-cache|--hicache-|--disaggregation-decode-enable-radix-cache/);
+  const prefill = applyHiCacheForRole(recipe, "prefill", true, recipe.flags, v4Config.playgroundFeatures.hicache);
+  assert.ok(h.hasFlag(prefill, "--enable-hierarchical-cache"));
+});
+
 test("Vera Rubin recipe uses the Hugging Face checkpoint and model context default", () => {
   const selection = { hw: "vera-rubin", variant: "flash-1017", quant: "fp4", strategy: "balanced", nodes: "single" };
   const source = readFileSync(new URL("src/snippets/_deployment.jsx", root), "utf8");
@@ -186,4 +300,54 @@ test("Vera Rubin recipe uses the Hugging Face checkpoint and model context defau
     assert.ok(rendered.includes("--model-path deepseek-ai/DeepSeek-V4.1-Flash-1017"));
     assert.ok(!rendered.includes("--context-length"));
   }
+});
+
+test("Playground Docker mode emits HF_TOKEN only when declared in config.placeholders", () => {
+  const nemotronSource = readFileSync(
+    new URL("src/snippets/configs/nvidia/nemotron-3.5-decision.jsx", root),
+    "utf8",
+  );
+  const nemotronConfig = new Function(`return (${nemotronSource
+    .slice(nemotronSource.indexOf("export const config =") + "export const config =".length)
+    .trim()
+    .replace(/;\s*$/, "")})`)();
+  const nemotronCell = nemotronConfig.cells[0];
+  const noPlaceholdersConfig = { ...nemotronConfig, placeholders: undefined };
+  const gatedConfig = {
+    ...nemotronConfig,
+    placeholders: {
+      ...nemotronConfig.placeholders,
+      HF_TOKEN: { target: "command", label: "HF token (Docker)", default: "<your-hf-token>" },
+    },
+  };
+  for (const cfg of [nemotronConfig, noPlaceholdersConfig]) {
+    const publicRender = createRenderCommandLines(cfg);
+    for (const values of [
+      { HOST_IP: "0.0.0.0", PORT: "30000" },
+      { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "saved-token" },
+    ]) {
+      const cmd = publicRender(
+        nemotronCell,
+        nemotronCell.flags,
+        nemotronCell.env || [],
+        nemotronCell.match,
+        values,
+        null,
+        "docker",
+      );
+      assert.doesNotMatch(cmd, /HF_TOKEN/);
+      assert.ok(cmd.includes("-v ~/.cache/huggingface:/root/.cache/huggingface"));
+    }
+  }
+  const gatedRender = createRenderCommandLines(gatedConfig);
+  const gatedCmd = gatedRender(
+    nemotronCell,
+    nemotronCell.flags,
+    nemotronCell.env || [],
+    nemotronCell.match,
+    { HOST_IP: "0.0.0.0", PORT: "30000", HF_TOKEN: "test-token" },
+    null,
+    "docker",
+  );
+  assert.ok(gatedCmd.includes('--env "HF_TOKEN=test-token"'));
 });

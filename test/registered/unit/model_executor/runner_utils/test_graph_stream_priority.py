@@ -109,6 +109,5 @@ class TestGraphStreamPriority(CustomTestCase):
         metadata_runner = VerifyMetadataRunner(verify, glue)
         self.assertEqual(metadata_runner._stream.priority, PRIORITY)
 
-
 if __name__ == "__main__":
     unittest.main()
