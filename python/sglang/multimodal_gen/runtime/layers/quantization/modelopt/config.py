@@ -13,7 +13,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     LinearMethodBase,
     UnquantizedLinearMethod,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import ComfyFp8Config
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import ComfyFp8Config
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
     QuantizeMethodBase,
@@ -21,7 +21,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
     ConvRotInt8Config,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.fp8 import (
     ModelOptFp8LinearMethod as StaticModelOptFp8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.models.parameter import (
