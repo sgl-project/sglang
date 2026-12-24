@@ -34,6 +34,7 @@ from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeModel
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
+from sglang.srt.models.utils import unquantize_router_if_stored_so
 from sglang.srt.runtime_context import get_exec
 
 logger = logging.getLogger(__name__)
@@ -190,6 +191,7 @@ class Qwen3MoeWeightLoader:
     def __init__(
         self, model: nn.Module, num_experts: int, *, skip_missing_experts: bool = False
     ):
+        self.model = model
         self.params = dict(model.named_parameters())
         self.skip_missing_experts = skip_missing_experts
         self.num_experts = num_experts
@@ -255,6 +257,9 @@ class Qwen3MoeWeightLoader:
 
         if "visual" in name or "audio_tower" in name:
             name = name.replace("attn.qkv.", "attn.qkv_proj.")
+        unquantize_router_if_stored_so(
+            self.model, name, weight, self.params, (".mlp.gate",)
+        )
         param = self.params.get(name)
         if param is None:
             return None if name.endswith(self._optional) else name

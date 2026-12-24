@@ -65,8 +65,11 @@ class TestNativeMoeRoutingPolicy(CustomTestCase):
                 return_value="cpu",
             )
         )
+        # Qwen3-MoE FP8 checkpoints name the router in modules_to_not_convert.
         self.quant_config = Fp8Config(
-            is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+            is_checkpoint_fp8_serialized=True,
+            ignored_layers=["gate"],
+            weight_block_size=[128, 128],
         )
         self.logits = torch.tensor([[3.0, 2.0, 1.0, 0.0, -1.0, -2.0, -3.0, -4.0]])
         self.bias = torch.tensor([0.0, 0.0, 0.0, 0.0, 2.0, 2.0, 0.0, 0.0])

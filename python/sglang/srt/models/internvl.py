@@ -42,6 +42,7 @@ from sglang.srt.models.internlm2 import InternLM2ForCausalLM
 from sglang.srt.models.qwen2 import Qwen2ForCausalLM
 from sglang.srt.models.qwen3 import Qwen3ForCausalLM
 from sglang.srt.models.qwen3_moe import Qwen3MoeForCausalLM
+from sglang.srt.models.utils import unquantize_router_if_stored_so
 from sglang.srt.multimodal.internvl_vit_cuda_graph_runner import (
     InternViTCudaGraphRunner,
 )
@@ -777,6 +778,10 @@ class InternVLChatModel(nn.Module):
                     )
                     break
                 else:
+                    # A router the checkpoint stores unquantized although the config quantizes it
+                    unquantize_router_if_stored_so(
+                        self, name, loaded_weight, params_dict, (".mlp.gate",)
+                    )
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
