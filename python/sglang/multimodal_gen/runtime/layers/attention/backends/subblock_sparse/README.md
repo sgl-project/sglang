@@ -247,7 +247,7 @@ then the low-precision QKV AllToAll. Ordinary `scatter_heads()` is unchanged.
 
 Communication and attention are separate components:
 
-- `runtime/distributed/sage_ulysses.py` owns prepared exchange, cached transport
+- `runtime/distributed/device_communicators/sage_ulysses.py` owns prepared exchange, cached transport
   buffers and output gather. Its `prepared_sage_ulysses_forward` accepts an
   `attention` callable and passes FlashInfer's `UlyssesQKV` record directly to
   it, including the operand layouts, scales and live/logical sequence lengths.
