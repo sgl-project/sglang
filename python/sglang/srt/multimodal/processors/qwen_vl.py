@@ -15,6 +15,7 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.models.cosmos3 import Cosmos3ForConditionalGeneration
 from sglang.srt.models.interns2_mobius import (
     InternS2MobiusForConditionalGeneration,
@@ -33,6 +34,7 @@ from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.srt.multimodal.cache.identity import (
     next_uncached_identity,
+    resolve_multimodal_item_hash,
     resolve_multimodal_item_hashes,
     should_skip_mm_content_hash,
     should_use_batch_only_media_identity,
@@ -45,6 +47,7 @@ from sglang.srt.multimodal.media_artifacts.base import (
     MediaArtifactInput,
 )
 from sglang.srt.multimodal.media_budget import cpu_only_media_tasks, worker_result
+from sglang.srt.multimodal.media_io import load_image
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.mrope_rope_index import get_image_mrope_positions
 from sglang.srt.multimodal.processors.base_processor import (
@@ -71,7 +74,13 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
 )
 from sglang.srt.multimodal.transport.host_copy import copy_to_host
-from sglang.srt.runtime_context import get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_disagg,
+    get_exec,
+    get_mm,
+    get_model,
+    get_parallel,
+)
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_cuda
 
 logger = logging.getLogger(__name__)
@@ -91,7 +100,7 @@ class QwenVLImagePreprocessArtifact:
     content_digest: str
     artifact_key: str
     feature_hash: int
-    feature: Optional[torch.Tensor]
+    feature: Optional[Union[torch.Tensor, bytes]]
     model_specific_data: dict[str, Any]
     # Host copy of a CUDA feature, made by the preprocessing worker for a
     # retained input; the request itself keeps the CUDA feature.
@@ -103,7 +112,10 @@ class QwenVLImagePreprocessArtifact:
 
     def cache_value(self) -> "QwenVLImagePreprocessArtifact":
         """Keep CPU processor outputs but never retain a CUDA tensor."""
-        if self.feature is None or self.feature.device.type == "cpu":
+        if (
+            not isinstance(self.feature, torch.Tensor)
+            or self.feature.device.type == "cpu"
+        ):
             return self
         return replace(self, feature=self.cache_feature, cache_feature=None)
 
@@ -270,6 +282,15 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         self.model_type = hf_config.model_type
+        # Resolve the same architecture registered with this processor. Derived
+        # models inherit the shared image entry's capability without a second
+        # model-type allowlist here or in the scheduler.
+        architectures = getattr(hf_config, "architectures", None) or ()
+        self._supports_tp_image_preprocess = any(
+            model.__name__ in architectures
+            and getattr(model, "supports_tp_image_preprocessing", False)
+            for model in self.models
+        )
         # image-only requests expand placeholders directly in token-id space instead of
         # re-tokenizing repeated <|image_pad|> substrings through HF AutoProcessor
         self.uses_media_artifacts_without_cache = self.model_type in (
@@ -279,6 +300,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             "qwen3_vl_moe",
             "qwen3_5",
             "qwen3_5_moe",
+        ) or (
+            envs.SGLANG_QWEN_VL_TP_IMAGE_PREPROCESS.get()
+            and self._supports_tp_image_preprocess
         )
         if self.model_type in (
             "qwen2_vl",
@@ -302,6 +326,9 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             hf_config = hf_config.thinker_config
 
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
+        self._tp_image_preprocess = self._enable_tp_image_preprocessing(
+            server_args, _processor
+        )
         # Image prompts are encoded in io threads, on a copy:
         # other threads change `_tokenizer`'s padding between their own calls.
         self._image_prompt_tokenizer = deepcopy(self._tokenizer)
@@ -345,6 +372,65 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
 
     def normalize_chat_messages(self, messages, template_kwargs):
         return normalize_qwen_chat_messages(self._processor, messages, template_kwargs)
+
+    def _enable_tp_image_preprocessing(self, server_args, processor) -> bool:
+        if (
+            not envs.SGLANG_QWEN_VL_TP_IMAGE_PREPROCESS.get()
+            or not self._supports_tp_image_preprocess
+        ):
+            return False
+
+        parallel = get_parallel()
+        disagg = get_disagg()
+        single_node_tp = (
+            server_args.nnodes == 1
+            and parallel.tp_size > 1
+            and parallel.dp_size
+            == parallel.pp_size
+            == parallel.attn_dp_size
+            == parallel.attn_cp_size
+            == 1
+        )
+        colocated = (
+            disagg.disaggregation_mode == "null"
+            and not disagg.language_only
+            and not disagg.encoder_only
+            and not disagg.enable_adaptive_dispatch_to_encoder
+        )
+        fast_gpu_preprocessing = (
+            not self.disable_fast_image_processor
+            and isinstance(processor.image_processor, BaseImageProcessor)
+            and not envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.get()
+        )
+        prefill_backend = get_exec().graph.cuda_graph_config.prefill.backend
+        if not (
+            is_cuda()
+            and str(get_model().model_impl).lower() != "transformers"
+            and single_node_tp
+            and colocated
+            and fast_gpu_preprocessing
+            and prefill_backend in (Backend.DISABLED, Backend.BREAKABLE, Backend.FULL)
+            and not envs.SGLANG_RUST_SERVER.get()
+            and envs.SGLANG_MM_BUFFER_SIZE_MB.get() == 0
+        ):
+            raise ValueError(
+                "Qwen-VL TP image preprocessing requires single-node CUDA TP, "
+                "the native SGLang model implementation, fast GPU processing, "
+                "and eager, breakable, or full prefill"
+            )
+        logger.info("Enabled Qwen-VL rank-local TP image preprocessing")
+        return True
+
+    def decode_media_snapshot(self, snapshot, modality):
+        if self._tp_image_preprocess and modality == Modality.IMAGE:
+            from sglang.srt.multimodal.qwen_vl_tp_preprocess import (
+                inspect_compressed_image,
+            )
+
+            image = inspect_compressed_image(snapshot.data)
+            if image is not None:
+                return image
+        return super().decode_media_snapshot(snapshot, modality)
 
     @property
     def spatial_merge_size(self):
@@ -883,22 +969,88 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
             if processor_device is not None:
                 image_kwargs["device"] = processor_device
 
-        features, image_grid_thw = self._run_image_processor_chunked(
-            processor, entries, image_kwargs, processor_device
+        from sglang.srt.multimodal.qwen_vl_tp_preprocess import (
+            DEFERRED_IMAGE_PATCH_WIDTH_KEY,
+            DEFERRED_IMAGE_SIZE_KEY,
+            CompressedImage,
+            prepare_deferred_image,
         )
 
         preprocess_cache_enabled = self.mm_preprocess_cache.enabled
-        if should_use_batch_only_media_identity(
+        batch_only_identity = should_use_batch_only_media_identity(
             preprocess_cache_enabled=preprocess_cache_enabled
-        ):
+        )
+        skip_content_hash = should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        )
+
+        artifacts: list[Optional[QwenVLImagePreprocessArtifact]] = [None] * len(entries)
+        fallback_indices: list[int] = []
+        fallback_entries: list[MediaArtifactInput] = []
+        use_deferred = (
+            self._tp_image_preprocess
+            and processor_device is not None
+            and str(processor_device).startswith("cuda")
+        )
+        for idx, entry in enumerate(entries):
+            deferred = (
+                prepare_deferred_image(
+                    entry.media, processor.image_processor, image_kwargs
+                )
+                if use_deferred and isinstance(entry.media, CompressedImage)
+                else None
+            )
+            if deferred is not None:
+                grid, patch_width = deferred
+                if batch_only_identity and entry.uncached_identity is not None:
+                    feature_hash = int.from_bytes(entry.uncached_identity, "big")
+                elif skip_content_hash:
+                    feature_hash = int.from_bytes(next_uncached_identity(), "big")
+                else:
+                    feature_hash = resolve_multimodal_item_hash(
+                        # The artifact key already commits to the media bytes
+                        # and processor settings; only the derived grid is new.
+                        feature=("qwen-vl-tp-compressed-image-v1", grid),
+                        namespace=entry.artifact_key,
+                    )
+                artifacts[idx] = QwenVLImagePreprocessArtifact(
+                    content_digest=entry.content_digest,
+                    artifact_key=entry.artifact_key,
+                    feature_hash=feature_hash,
+                    feature=entry.media.data,
+                    model_specific_data={
+                        "image_grid_thw": grid,
+                        DEFERRED_IMAGE_PATCH_WIDTH_KEY: patch_width,
+                        DEFERRED_IMAGE_SIZE_KEY: entry.media.size,
+                    },
+                )
+            else:
+                fallback_indices.append(idx)
+                fallback_entries.append(
+                    replace(
+                        entry,
+                        media=load_image(entry.media.data, self.gpu_image_decode)[0],
+                    )
+                    if isinstance(entry.media, CompressedImage)
+                    else entry
+                )
+
+        if not fallback_entries:
+            return artifacts
+
+        features, image_grid_thw = self._run_image_processor_chunked(
+            processor, fallback_entries, image_kwargs, processor_device
+        )
+
+        if batch_only_identity:
             # reuse deterministic raw-media CPU BLAKE3 identities when available;
             # fall back to batched feature digests only for entries without one
             # (e.g. raw CUDA image tensors) so equal inputs still deduplicate in-batch
-            feature_hashes: list[int] = [0] * len(entries)
+            feature_hashes: list[int] = [0] * len(fallback_entries)
             missing_indices: list[int] = []
             missing_items = []
             for idx, (entry, feature, grid) in enumerate(
-                zip(entries, features, image_grid_thw)
+                zip(fallback_entries, features, image_grid_thw)
             ):
                 if entry.uncached_identity is not None:
                     feature_hashes[idx] = int.from_bytes(entry.uncached_identity, "big")
@@ -918,12 +1070,11 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                 )
                 for idx, digest_int in zip(missing_indices, missing_hashes):
                     feature_hashes[idx] = digest_int
-        elif should_skip_mm_content_hash(
-            preprocess_cache_enabled=preprocess_cache_enabled
-        ):
+        elif skip_content_hash:
             # explicit SGLANG_MM_SKIP_COMPUTE_HASH=1 opt-out emits fresh unique identities
             feature_hashes = [
-                int.from_bytes(next_uncached_identity(), "big") for _ in entries
+                int.from_bytes(next_uncached_identity(), "big")
+                for _ in fallback_entries
             ]
         else:
             # batch GPU BLAKE3 digests across all images in one host sync
@@ -933,13 +1084,17 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                         "feature": (feature, grid),
                         "namespace": entry.artifact_key,
                     }
-                    for entry, feature, grid in zip(entries, features, image_grid_thw)
+                    for entry, feature, grid in zip(
+                        fallback_entries, features, image_grid_thw
+                    )
                 ],
                 preprocess_cache_enabled=preprocess_cache_enabled,
             )
 
-        artifacts = [
-            QwenVLImagePreprocessArtifact(
+        for idx, entry, feature, grid, feature_hash in zip(
+            fallback_indices, fallback_entries, features, image_grid_thw, feature_hashes
+        ):
+            artifacts[idx] = QwenVLImagePreprocessArtifact(
                 content_digest=entry.content_digest,
                 artifact_key=entry.artifact_key,
                 feature_hash=feature_hash,
@@ -951,10 +1106,6 @@ class QwenVLImageProcessor(MediaArtifactCacheMixin, SGLangBaseProcessor):
                     else None
                 ),
             )
-            for entry, feature, grid, feature_hash in zip(
-                entries, features, image_grid_thw, feature_hashes
-            )
-        ]
         return artifacts
 
     def compose_image_artifacts(

@@ -436,6 +436,22 @@ Use `--mm-feature-transport=cuda_ipc` to reduce transfer latency at the cost of 
 
 Use this option when you have sufficient GPU memory and want to minimize latency for multimodal inference.
 
+### Qwen VL TP Image Preprocessing
+
+Set `SGLANG_QWEN_VL_TP_IMAGE_PREPROCESS=1` to distribute image resize, normalization, and patchification across TP ranks. Models registered with the Qwen VL processor inherit this capability from the shared `Qwen3VLForConditionalGeneration` image entry and vision tower, including Qwen3-VL, Qwen3-VL-MoE, Qwen3.5 (dense and MoE), and Qwen4-Exp. A derived model that replaces that contract must opt out with `supports_tp_image_preprocessing = False`. Patch sizes, merge sizes, and DeepStack outputs follow each checkpoint's configuration; a Qwen version number alone does not imply compatibility. This default-off feature requires the native SGLang model implementation, single-node NVIDIA CUDA TP with `--tp-size` greater than one, and the fast image processor (both expert parallelism `--ep-size` and `--mm-enable-dp-encoder` are supported).
+
+```bash
+SGLANG_QWEN_VL_TP_IMAGE_PREPROCESS=1 \
+SGLANG_VIT_ENABLE_CUDA_GRAPH=1 \
+sglang serve Qwen/Qwen3-VL-2B-Instruct \
+  --tp-size 4 \
+  --disable-prefill-cuda-graph
+```
+
+The tokenizer validates JPEG and PNG inputs (draft-decoding baseline JPEGs at 1/8 scale to avoid full CPU decode on ingress) and sends their compressed bytes as part of the request message. For each assigned image, the owning TP rank decodes JPEG with nvJPEG on its GPU where supported, or decodes PNG with PIL in the rank process. That rank groups same-shape GPU tensors through the exact CUDA image processor (`with_exact_gpu_image_preprocess`) and synchronizes packed outputs across TP ranks with `all_gather` / `all_gatherv` (or broadcast fallback) before executing the vision encoder. Under `--mm-enable-dp-encoder`, each rank preprocesses only its local DP shard without pixel AllGather. Unsupported image formats or processor settings fall back per image in mixed batches without forcing valid JPEG/PNG items back to the tokenizer. Image embeddings always retain the request's image order.
+
+With ViT CUDA graphs enabled, a layout is captured on its second encounter. The TP preprocessing path retains up to eight layouts with at most 8,192 patches each. Other layouts execute eagerly using the same positional interpolation and rotary workspace dtype as captured layouts. `ViTCudaGraphRunner.replay()` already returns a cloned buffer, so no extra copy is performed. DeepStack replay in Breakable/Full LLM prefill CUDA graphs uses `PrefillCudaGraphRunner`'s built-in `input_deepstack_embeds` buffer slot.
+
 ### Multimodal Inputs Limitation
 
 - **Use `--mm-process-config '{"image":{"max_pixels":1048576},"video":{"fps":3,"max_pixels":602112,"max_frames":60}}'`**: To set `image`, `video`, and `audio` input limits.
