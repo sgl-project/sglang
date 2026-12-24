@@ -1519,12 +1519,16 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if any(r.decision_layout is not None for r in batch.reqs):
                 self.decision_layouts = [r.decision_layout for r in batch.reqs]
 
-        token_type_ids = [
-            r.token_type_ids for r in batch.reqs if r.token_type_ids is not None
-        ]
-        if token_type_ids:
+        if any(r.token_type_ids is not None for r in batch.reqs):
+            token_type_ids = []
+            for i, req in enumerate(batch.reqs):
+                if req.token_type_ids is not None:
+                    token_type_ids.extend(req.token_type_ids)
+                elif self.is_prefill_only:
+                    # BERT defaults to segment zero for inputs without a pair.
+                    token_type_ids.extend([0] * batch.extend_lens[i])
             self.token_type_ids = torch.tensor(
-                sum(token_type_ids, []),
+                token_type_ids,
                 dtype=torch.int64,
                 pin_memory=is_pin_memory_available(batch.device),
             ).to(batch.device, non_blocking=True)
