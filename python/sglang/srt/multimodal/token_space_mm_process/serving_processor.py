@@ -1,9 +1,15 @@
 import functools
 import os
+from copy import deepcopy
 from typing import Optional
 
 import torch
-from transformers import BaseImageProcessor, BatchFeature, ProcessorMixin
+from transformers import (
+    BaseImageProcessor,
+    BatchFeature,
+    PreTrainedTokenizerFast,
+    ProcessorMixin,
+)
 
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
@@ -71,7 +77,7 @@ class TokenSpaceSGLangProcessor:
     """
 
     prefer_tokenized_input = True
-    generates_input_ids_from_raw_prompt = False
+    generates_input_ids_from_raw_prompt = True
     string_content_media_placeholders: Optional[dict[str, str]] = None
     _strategy_class = None
     _serving_spec_class = TokenSpaceServingSpec
@@ -200,6 +206,12 @@ class TokenSpaceSGLangProcessor:
             return device
         return None
 
+    @functools.cached_property
+    def _prompt_tokenizer(self):
+        # Clone on the caller thread, only for raw prompts. Processor calls
+        # can change padding/truncation on the original fast tokenizer.
+        return deepcopy(self._core._tokenizer)
+
     async def process_mm_data_async(
         self,
         image_data=None,
@@ -214,6 +226,16 @@ class TokenSpaceSGLangProcessor:
         """The processor entry; `input_text` holds the request's input_ids when it has them."""
         if input_ids is None and isinstance(input_text, list):
             input_ids = input_text
+        tokenize_prompt = None
+        if input_ids is None:
+            tokenizer = self._prompt_tokenizer
+
+            def tokenize_prompt():
+                # Match TokenizerManager._tokenize_texts for one generation prompt.
+                if isinstance(tokenizer, PreTrainedTokenizerFast):
+                    return tokenizer([input_text])["input_ids"][0]
+                return tokenizer.encode(input_text)
+
         if video_data is None and request_obj is not None:
             video_data = request_obj.video_data
         if audio_data is None and request_obj is not None:
@@ -227,6 +249,7 @@ class TokenSpaceSGLangProcessor:
             video_data,
             audio_data,
             input_ids=input_ids,
+            tokenize_prompt=tokenize_prompt,
             image_device=image_device,
             video_device=video_device,
             gpu_image_decode=self._gpu_image_decode,
@@ -355,7 +378,10 @@ class TokenSpaceSGLangProcessor:
 
     def resolve_image_token_counts(self, images: list) -> list[int]:
         """Per-image expanded token counts, from the HF processor's own helper."""
-        return resolve_hf_image_token_counts(self._core._processor, images)
+        image_config = (self._core.mm_process_config or {}).get("image")
+        return resolve_hf_image_token_counts(
+            self._core._processor, images, image_config
+        )
 
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""
