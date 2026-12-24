@@ -87,73 +87,83 @@ def test_host_kv_pool_bf16_copy_graph_and_alignment():
 
 def test_host_kv_pool_fp8_packed_copy_and_alignment():
     import faulthandler
-    import sys
+    import os
+    import time
 
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-    if not is_npu_arch35():
-        pytest.skip("Packed FP8 HostKVPool requires arch35 (A5)")
-    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
-        copy_fp8_kv_rows,
+    debug_path = os.path.join(
+        os.environ.get("TEST_LOG_DIR", "/tmp"), "fp8_host_pool_debug.log"
     )
+    debug = open(debug_path, "a", buffering=1)
 
     def stage(name):
-        sys.__stderr__.write(f"[fp8-host-pool] {name}\n")
-        sys.__stderr__.flush()
+        debug.write(f"{time.time():.3f} [fp8-host-pool] {name}\n")
 
-    faulthandler.dump_traceback_later(60, exit=True)
-    torch.manual_seed(1704)
-    packed_width = 656
-    stage("create pool")
-    pool = _make_pool((packed_width,), torch.int8)
+    faulthandler.dump_traceback_later(60, file=debug, exit=True)
+    stage("enter")
     try:
-        stage("pool ready")
-        _check_alignment(pool)
-        payload = torch.randint(
-            -60,
-            60,
-            (64, 1, packed_width),
-            device="npu",
-        ).to(torch.int8)
-        host = tuple(component[0] for component in pool.buffers)
-        src = torch.arange(64, device="npu")
-        dst = (src * 5) % 128
-        valid = src % 7 != 0
-        src = torch.where(valid, src, -1)
-        dst = torch.where(valid, dst, -1)
-        for component in host:
-            component.zero_()
-        output = torch.full_like(payload, -17)
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-        def transport():
-            copy_fp8_kv_rows(payload, host[0], src, dst, valid)
-            pool.publish()
-            copy_fp8_kv_rows(
-                host[0], output, dst, torch.arange(64, device="npu"), valid
-            )
-            return [output]
+        if not is_npu_arch35():
+            pytest.skip("Packed FP8 HostKVPool requires arch35 (A5)")
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+            copy_fp8_kv_rows,
+        )
 
-        def transport_reference():
-            return [
-                torch.where(
-                    valid[:, None, None],
-                    payload,
-                    torch.full_like(payload, -17),
+        stage("imports ready")
+        torch.manual_seed(1704)
+        packed_width = 656
+        stage("create pool")
+        pool = _make_pool((packed_width,), torch.int8)
+        try:
+            stage("pool ready")
+            _check_alignment(pool)
+            payload = torch.randint(
+                -60,
+                60,
+                (64, 1, packed_width),
+                device="npu",
+            ).to(torch.int8)
+            host = tuple(component[0] for component in pool.buffers)
+            src = torch.arange(64, device="npu")
+            dst = (src * 5) % 128
+            valid = src % 7 != 0
+            src = torch.where(valid, src, -1)
+            dst = torch.where(valid, dst, -1)
+            for component in host:
+                component.zero_()
+            output = torch.full_like(payload, -17)
+
+            def transport():
+                copy_fp8_kv_rows(payload, host[0], src, dst, valid)
+                pool.publish()
+                copy_fp8_kv_rows(
+                    host[0], output, dst, torch.arange(64, device="npu"), valid
                 )
-            ]
+                return [output]
 
-        stage("eager transport")
-        exact_close(transport(), transport_reference())
-        stage("graph replay")
-        graph, outputs = replay(transport, transport_reference)
-        payload.add_(1)
-        graph.replay()
-        torch.npu.synchronize()
-        exact_close(outputs, transport_reference())
-        stage("done")
+            def transport_reference():
+                return [
+                    torch.where(
+                        valid[:, None, None],
+                        payload,
+                        torch.full_like(payload, -17),
+                    )
+                ]
+
+            stage("eager transport")
+            exact_close(transport(), transport_reference())
+            stage("graph replay")
+            graph, outputs = replay(transport, transport_reference)
+            payload.add_(1)
+            graph.replay()
+            torch.npu.synchronize()
+            exact_close(outputs, transport_reference())
+            stage("done")
+        finally:
+            stage("cleanup")
+            cleanup_host_pool(pool)
     finally:
         faulthandler.cancel_dump_traceback_later()
-        stage("cleanup")
-        cleanup_host_pool(pool)
+        debug.close()
 
 
