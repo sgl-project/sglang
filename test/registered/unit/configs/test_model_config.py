@@ -289,11 +289,28 @@ class TestExternalModelConfig(CustomTestCase):
 
 
 class TestDecisionCheckpointConfig(CustomTestCase):
-    def _checkpoint(self, directory, **decision):
-        Qwen3_5Config(architectures=["Qwen3_5Model"]).save_pretrained(directory)
-        decision = {"format_version": 1, "codes": ["A"], "token_ids": [32], **decision}
+    _V3_JOINT_CONFIG = {
+        "version": 3,
+        "template": "joint-question-inline-readout-v1",
+        "marker": "<|fim_suffix|>",
+        "readout_offset": 0,
+        "max_questions": None,
+        "max_length": None,
+        "usage": "nonpadding_joint_sequence_including_template_and_image_positions",
+    }
+
+    def _checkpoint(self, directory, *, tie=False, joint=None, **decision):
+        Qwen3_5Config(
+            architectures=["Qwen3_5Model"],
+            tie_word_embeddings=tie,
+            text_config={"tie_word_embeddings": tie},
+        ).save_pretrained(directory)
+        payload = {"format_version": 1, "codes": ["A"], "token_ids": [32], **decision}
         with open(os.path.join(directory, "decision_config.json"), "w") as f:
-            json.dump(decision, f)
+            json.dump(payload, f)
+        if joint is not None:
+            with open(os.path.join(directory, "joint_config.json"), "w") as f:
+                json.dump(joint, f)
 
     def test_attention_mode_reaches_the_text_config(self):
         """A noncausal decision checkpoint must not be served with causal full attention."""
@@ -312,13 +329,56 @@ class TestDecisionCheckpointConfig(CustomTestCase):
                 else:
                     self.assertIs(config.hf_text_config.is_causal, False)
 
+    def test_format_version_2_unties_lm_head_and_loads_joint_config(self):
+        """Tied-head v1.2 backbones (e.g. Qwen3.5-4B) must untie lm_head so the
+        readout does not overwrite the embedding table."""
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(
+                checkpoint,
+                tie=True,
+                joint=self._V3_JOINT_CONFIG,
+                format_version=2,
+                attention_mode="noncausal_full_attention",
+                temperature=1.55,
+            )
+            config = ModelConfig(model_path=checkpoint)
+            self.assertIs(config.hf_config.tie_word_embeddings, False)
+            self.assertIs(config.hf_text_config.tie_word_embeddings, False)
+            self.assertIs(config.hf_text_config.is_causal, False)
+            self.assertEqual(
+                config.decision_config["joint_config"], self._V3_JOINT_CONFIG
+            )
+
     def test_unsupported_decision_fields_are_refused(self):
-        """An attention mode or pooling the server does not honor must not be served."""
-        for decision in ({"attention_mode": "bidirectional"}, {"pooling": "mean"}):
-            with self.subTest(decision=decision), TemporaryDirectory() as checkpoint:
-                self._checkpoint(checkpoint, **decision)
+        """An unsupported mode, pooling, format_version, temperature, or joint_config must fail fast."""
+        v2 = {
+            "format_version": 2,
+            "attention_mode": "noncausal_full_attention",
+            "temperature": 1.38,
+        }
+        bad_cases = [
+            ({"attention_mode": "bidirectional"}, None),
+            ({"pooling": "mean"}, None),
+            ({"format_version": True}, None),
+            ({"temperature": 0.0}, None),
+            ({**v2, "attention_mode": "causal"}, self._V3_JOINT_CONFIG),
+            (v2, None),
+            (v2, {**self._V3_JOINT_CONFIG, "version": 4}),
+        ]
+        for decision, joint in bad_cases:
+            with (
+                self.subTest(decision=decision, joint=joint),
+                TemporaryDirectory() as checkpoint,
+            ):
+                self._checkpoint(checkpoint, joint=joint, **decision)
                 with self.assertRaisesRegex(ValueError, "is not supported"):
                     load_decision_config(checkpoint, None)
+        with TemporaryDirectory() as checkpoint:
+            self._checkpoint(
+                checkpoint, joint=self._V3_JOINT_CONFIG, **v2, token_ids=[999_999_999]
+            )
+            with self.assertRaisesRegex(ValueError, "token_ids must be in"):
+                ModelConfig(model_path=checkpoint)
 
 
 class TestDefaultContextLength(CustomTestCase):

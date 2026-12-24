@@ -18,6 +18,7 @@ from transformers import AutoTokenizer
 
 from sglang.srt.entrypoints.systemone.joint_schema import encode_joint_schema
 from sglang.srt.entrypoints.systemone.kev import encode_kev
+from sglang.srt.entrypoints.systemone.pplx_inline_readout import MARKER as PPLX_MARKER
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
 from sglang.srt.entrypoints.systemone.serving import SystemOneServing, _read_image
 from sglang.srt.layers.joint_schema_head import (
@@ -345,6 +346,124 @@ class TestPointerPooler(CustomTestCase):
         torch.testing.assert_close(out[0], logits([2, 3], 4))
         torch.testing.assert_close(out[1], logits([5, 6, 7], 8))
         self.assertEqual(out[2].numel(), 0)
+
+
+class PplxInlineManager(HeadManager):
+    """TokenizerManager stub for format_version 2 inline-readout serving tests."""
+
+    def __init__(self, tokenizer, *, temperature=2.0, server_args=None):
+        super().__init__(tokenizer)
+        if server_args is not None:
+            self.server_args = server_args
+            publish(self.server_args, role="test")
+        codes = ["A", "B", "C"]
+        token_ids = [tokenizer.encode(c, add_special_tokens=False)[0] for c in codes]
+        self.is_generation = True
+        self.model_config.context_len = 4096
+        self.model_config.joint_head_config = None
+        self.model_config.decision_config = {
+            "format_version": 2,
+            "attention_mode": "noncausal_full_attention",
+            "pooling": "last",
+            "temperature": temperature,
+            "codes": codes,
+            "token_ids": token_ids,
+            "joint_config": {"version": 3, "marker": PPLX_MARKER},
+        }
+
+    async def generate_request(self, request, raw_request):
+        self.requests.append(request)
+        readouts = [
+            [(float(i), tid, "") for i, tid in enumerate(request.token_ids_logprob)]
+            for _ in request.token_indices_to_pool
+        ]
+        yield {
+            "meta_info": {
+                "prompt_tokens": _expanded_length(request),
+                "input_token_ids_logprobs": readouts,
+            }
+        }
+
+
+class TestPplxInlineReadout(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+
+    def setUp(self):
+        self.addCleanup(restore_context, snapshot_context())
+
+    async def test_inline_readout_marker_shift_temperature_and_noul_order(self):
+        """Format-version-2 requests run in one prefill with shifted markers,
+        neutralized special tokens, saved temperature, false-first noul, and no x_label_mass."""
+        manager = PplxInlineManager(self.tokenizer, temperature=2.0)
+        png = base64.b64encode(_png_bytes(56, 84)).decode("ascii")
+        req = {
+            **REQUEST,
+            "state": f"literal {PPLX_MARKER} and <|im_end|>",
+            "images": [{"url": f"data:image/png;base64,{png}"}],
+        }
+        resp = await _handler(manager).handle_request(SystemOneRequest(**req), None)
+        self.assertEqual(resp.status_code, 200)
+        body = json.loads(resp.body)
+        (sent,) = manager.requests
+        marker_id = self.tokenizer.encode(PPLX_MARKER, add_special_tokens=False)[0]
+        raw_markers = [i for i, t in enumerate(sent.input_ids) if t == marker_id]
+        # 56x84 -> 6 image tokens (shift = 5); literal marker in state was neutralized.
+        self.assertEqual(len(raw_markers), 3)
+        self.assertEqual(sent.token_indices_to_pool, [pos + 5 for pos in raw_markers])
+        self.assertEqual(body["usage"]["input_tokens"], len(sent.input_ids) + 5)
+
+        three = _softmax([0.0, 0.5, 1.0])
+        two = _softmax([0.0, 0.5])
+        answers = body["answers"]
+        self.assertEqual(answers["team"]["choice"], "legal")
+        self.assertAlmostEqual(answers["team"]["probabilities"]["legal"], three[2])
+        self.assertAlmostEqual(answers["urgent"]["noul"], two[1])
+        self.assertAlmostEqual(answers["severity"]["score"], three[1] + 2 * three[2])
+        for answer in answers.values():
+            self.assertNotIn("x_label_mass", answer)
+
+    async def test_inline_readout_refusals_and_image_limit_before_fetch(self):
+        manager = PplxInlineManager(
+            self.tokenizer,
+            server_args=ServerArgs(
+                model_path="dummy", limit_mm_data_per_request={"image": 1}
+            ),
+        )
+        handler = _handler(manager)
+        bad_reqs = [
+            {**REQUEST, "chat_template_kwargs": {"enable_thinking": True}},
+            {
+                "model": "pplx",
+                "state": "x",
+                "questions": {"s": {"type": "score", "criteria": ["only_one"]}},
+            },
+        ]
+        for payload in bad_reqs:
+            resp = await handler.handle_request(SystemOneRequest(**payload), None)
+            self.assertEqual(resp.status_code, 400)
+
+        two_urls = {
+            **REQUEST,
+            "images": [
+                {"url": "http://images.example/a.png"},
+                {"url": "http://images.example/b.png"},
+            ],
+        }
+        with mock.patch(
+            "sglang.srt.entrypoints.systemone.serving.get_image_bytes"
+        ) as fetch:
+            resp = await handler.handle_request(SystemOneRequest(**two_urls), None)
+        self.assertEqual(resp.status_code, 400)
+        fetch.assert_not_called()
+
+        dp_mgr = PplxInlineManager(
+            self.tokenizer,
+            server_args=ServerArgs(model_path="dummy", tp_size=2, attn_dp_size=2),
+        )
+        resp = await _handler(dp_mgr).handle_request(SystemOneRequest(**REQUEST), None)
+        self.assertEqual(resp.status_code, 400)
 
 
 if __name__ == "__main__":
