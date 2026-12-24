@@ -755,6 +755,7 @@ pub(super) enum Cancellation {
 pub(super) struct Generations(Arc<Mutex<GenerationRegistry>>);
 
 struct Entry {
+    execution: Option<u64>,
     admission: RequestAdmission,
     /// The cancellation, and whether it was an abort of all generations.
     cancelled: oneshot::Sender<(Cancellation, bool)>,
@@ -782,6 +783,7 @@ impl Generations {
             .insert(
                 rid.clone(),
                 Entry {
+                    execution,
                     admission: admission.clone(),
                     cancelled,
                 },
@@ -875,6 +877,18 @@ impl Generations {
         if let (Some(execution), Some(journal)) = (execution, &mut registry.journal) {
             journal.finish(rid.client_facing(), execution, outcome);
         }
+    }
+
+    /// A public ID can name several simultaneous generations. Match the
+    /// scheduler's internal ID to the journal execution before dropping the lock.
+    pub(super) fn progress_targets(&self, rids: &[String]) -> HashMap<String, u64> {
+        let registry = self.0.lock().unwrap();
+        rids.iter()
+            .filter_map(|rid| registry.abortable.get(rid))
+            .flatten()
+            .take(request_journal::MAX_PAGE_SIZE)
+            .filter_map(|(rid, entry)| Some((rid.to_string(), entry.execution?)))
+            .collect()
     }
 
     pub(super) fn snapshot(

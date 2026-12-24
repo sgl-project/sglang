@@ -455,6 +455,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     # The requests this batch was launched with; the in-flight counts are kept
     # over these.
     launched_reqs: Optional[Tuple[Req, ...]] = None
+    # Optional observation of the leading prefill rows, frozen before overlap.
+    progress_prefill_rows: int = 0
 
     # The last decode step's rows of this running batch, which the next decode
     # step of the same requests in the same slots reuses. Only ever replaced,
@@ -1546,6 +1548,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             reqs=self.reqs[:],
             dllm_config=self.dllm_config,
             launched_reqs=self.launched_reqs,
+            progress_prefill_rows=self.progress_prefill_rows,
             chunked_req=self.chunked_req,
             pp_linker_load=self.pp_linker_load,
             extend_lens=self.extend_lens,

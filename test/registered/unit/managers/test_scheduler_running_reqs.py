@@ -15,6 +15,7 @@ from sglang.test.test_utils import (
 maybe_stub_sgl_kernel()
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import GetRequestProgressReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -33,8 +34,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
+from sglang.srt.managers.scheduler_components.request_progress import (
+    RequestProgressTracker,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.scheduler_test_utils import empty_request_lists
 
@@ -177,6 +182,74 @@ class TestRunningReqsHooks(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology())
+
+    def test_request_progress_tracks_results_across_overlap_and_retraction(self):
+        s = _scheduler()
+        s.invariant_checker = Mock()
+        req = _req("client#0000000000000001")
+        query = GetRequestProgressReq(rids=["client", req.rid])
+        self.assertIsNone(s.get_request_progress(query))
+        s.request_progress = RequestProgressTracker()
+        s.grammar_manager = Mock()
+        s.grammar_manager.process_req_with_grammar.return_value = False
+        s._add_request_to_queue = lambda r: move([r], s.waiting_queue)
+        s._finish_generate_request(req)
+
+        def sample():
+            samples = s.get_request_progress(query).samples
+            self.assertEqual(list(samples), [req.rid])
+            return samples[req.rid]
+
+        def launch(prefix, length):
+            batch = ScheduleBatch(
+                reqs=[req],
+                model_config=SimpleNamespace(is_encoder_decoder=False),
+                forward_mode=ForwardMode.EXTEND,
+                prefix_lens=[prefix],
+                extend_lens=[length],
+                extend_num_tokens=length,
+            )
+            s._on_step_launch(batch)
+            return batch.copy()
+
+        queued = sample()
+        self.assertEqual(queued["stage"], "queued")
+        self.assertNotIn("cached_prefix_tokens", queued)
+        move([req], s.chunked_reqs)
+        first = launch(1, 1)
+        second = launch(2, 1)
+        self.assertEqual(sample()["prefill_completed_tokens"], 0)
+        s._on_step_processed(first, None)
+        observed = sample()
+        self.assertEqual(observed["stage"], "prefill")
+        self.assertEqual(observed["cached_prefix_tokens"], 1)
+        self.assertEqual(observed["prefill_completed_tokens"], 1)
+        self.assertEqual(observed["prefill_remaining_tokens"], 1)
+        self.assertEqual(observed["last_progress_step"], first.forward_iter)
+        self.assertGreaterEqual(
+            observed["sampled_at_unix_seconds"], queued["sampled_at_unix_seconds"]
+        )
+
+        move([req], s.waiting_queue)
+        req.reset_for_retract()
+        self.assertEqual(sample()["stage"], "retracted")
+        self.assertNotIn("prefill_completed_tokens", sample())
+        req.is_retracted = False
+        move([req], s.prefill_launched_reqs)
+        retry = launch(0, 3)
+        s._on_step_processed(second, None)
+        self.assertEqual(sample()["prefill_completed_tokens"], 0)
+        self.assertIsNone(sample()["last_progress_step"])
+        s._on_step_processed(retry, None)
+        move([req], s.running_reqs)
+        decoded = sample()
+        self.assertEqual(decoded["stage"], "decode")
+        self.assertEqual(decoded["cached_prefix_tokens"], 0)
+        self.assertEqual(decoded["prefill_completed_tokens"], 3)
+        self.assertEqual(decoded["prefill_remaining_tokens"], 0)
+        self.assertEqual(decoded["last_progress_step"], retry.forward_iter)
+        s.running_reqs._leave([req])
+        self.assertFalse(s.get_request_progress(query).samples)
 
     def test_preemption_leaves_even_when_nothing_is_admitted(self):
         s = _scheduler()

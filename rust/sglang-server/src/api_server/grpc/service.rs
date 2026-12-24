@@ -60,6 +60,7 @@ pub(crate) struct GrpcService {
     // The native listener has its own credential. HTTP keys and --grpc-port
     // cannot be configured together.
     request_status_key: Option<String>,
+    progress_poll: tokio::sync::Mutex<()>,
     /// The launch args the data-plane adapters (Ollama, Anthropic) read.
     server_args: Arc<ServerArgs>,
     /// The served chat template, for the chat-shaped data planes.
@@ -92,6 +93,7 @@ impl GrpcService {
             },
             hicache_manager,
             request_status_key,
+            progress_poll: Default::default(),
             chat_formatter: load_chat_support(&server_args),
             server_args,
         }
@@ -112,6 +114,7 @@ impl GrpcService {
         };
         Self {
             hicache_manager: Arc::new(HiCacheManager::new(core.clone(), &args)),
+            progress_poll: Default::default(),
             request_status_key: Some("sk-status".into()),
             core,
             config: AdapterConfig {
@@ -345,8 +348,21 @@ impl SglangService for GrpcService {
         if !bearer_matches(authorization, key) {
             return Err(Status::unauthenticated("invalid admin API key"));
         }
+        let mut body = request.into_inner();
+        // At most one scheduler poll per listener. Concurrent readers
+        // can still use the local active set and terminal journal.
+        let _poll = if body.include_progress == Some(true) && !body.rids.is_empty() {
+            let guard = self.progress_poll.try_lock().ok();
+            if guard.is_none() {
+                body.include_progress = Some(false);
+            }
+            guard
+        } else {
+            None
+        };
         self.core
-            .request_status(request.into_inner())
+            .request_status(body)
+            .await
             .map(Response::new)
             .map_err(|error| match error {
                 RequestStatusError::Disabled => {
@@ -1623,6 +1639,130 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn request_status_progress_is_opt_in_and_execution_scoped() {
+        let h = Harness::new(2, false, Duration::from_secs(1));
+        let mut streams = Vec::new();
+        let mut inputs = Vec::new();
+        for _ in 0..2 {
+            streams.push(
+                h.service
+                    .generate(Request::new(text_request("prompt", "same")))
+                    .await
+                    .unwrap()
+                    .into_inner(),
+            );
+            let input = h.next_generation().await;
+            assert!(input.admission.try_accept());
+            inputs.push(input);
+        }
+        let mut body = api::GetRequestStatusRequest {
+            rids: vec!["same".into()],
+            ..Default::default()
+        };
+        let before = h
+            .service
+            .get_request_status(status_request(body.clone()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(before.active.len(), 2);
+        assert!(before.active.iter().all(|a| a.progress.is_none()));
+        assert!(h.intake_rx.is_empty());
+        body.include_progress = Some(true);
+        body.after = before.next_cursor;
+        let scheduler = async {
+            let TmEvent::Intake { request, admission } = h.intake_rx.recv_async().await.unwrap()
+            else {
+                panic!("expected local control intake")
+            };
+            assert!(admission.try_accept());
+            let RequestKind::Control(control) = &request.kind else {
+                panic!("expected control")
+            };
+            let wire: serde_json::Value =
+                rmp_serde::from_slice(&control.encode().unwrap()).unwrap();
+            assert_eq!(wire[0], "GetRequestProgressReq");
+            let rids = wire[3].as_array().unwrap();
+            assert_eq!(rids.len(), 2);
+            assert_ne!(inputs[0].rid, inputs[1].rid);
+            for input in &inputs {
+                assert!(rids.iter().any(|id| id == input.rid.as_str()));
+            }
+            // The first execution finishes while its scheduler response is in flight.
+            inputs[0]
+                .sink
+                .try_send(ResponseItem::Done(chunk(&inputs[0].rid, "ok", 1, true)))
+                .unwrap();
+            assert!(streams[0].next().await.unwrap().is_ok());
+            let replacement = h
+                .service
+                .generate(Request::new(text_request("prompt", "same")))
+                .await
+                .unwrap()
+                .into_inner();
+            let next = h.next_generation().await;
+            assert!(next.admission.try_accept());
+            streams.push(replacement);
+            inputs.push(next);
+            // A concurrent reader must not enqueue another scheduler poll.
+            let local = h
+                .service
+                .get_request_status(status_request(body.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(local.active.iter().all(|a| a.progress.is_none()));
+            assert!(h.intake_rx.is_empty());
+            let reply = serde_json::json!({"rid": null, "http_worker_ipc": null, "samples": {
+                (inputs[0].rid.as_str()): {"stage": "decode", "sampled_at_unix_seconds": 100.0},
+                (inputs[1].rid.as_str()): {"stage": "prefill", "cached_prefix_tokens": 8,
+                    "prefill_completed_tokens": 0, "prefill_remaining_tokens": 16,
+                    "last_progress_step": null, "sampled_at_unix_seconds": 101.0}
+            }});
+            request
+                .sink
+                .try_send(ResponseItem::Control(
+                    rmp_serde::to_vec_named(&reply).unwrap().into(),
+                ))
+                .unwrap();
+        };
+        let (response, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                h.service.get_request_status(status_request(body.clone())),
+                scheduler
+            )
+        })
+        .await
+        .unwrap();
+        let status = response.unwrap().into_inner();
+        assert_eq!(status.terminal.len(), 1);
+        assert_eq!(
+            status.terminal[0].execution_id,
+            before.active[0].execution_id
+        );
+        assert_eq!(status.active.len(), 2);
+        assert_eq!(status.active[0].execution_id, before.active[1].execution_id);
+        let sample = status.active[0].progress.as_ref().unwrap();
+        assert_eq!(sample.stage, "prefill");
+        assert_eq!(sample.cached_prefix_tokens, Some(8));
+        assert_eq!(sample.prefill_completed_tokens, Some(0));
+        assert_eq!(sample.prefill_remaining_tokens, Some(16));
+        assert_eq!(sample.last_progress_step, None);
+        assert_eq!(sample.sampled_at_unix_seconds, 101.0);
+        assert!(status.active[1].progress.is_none());
+
+        // No reply this time. Never recycle a previous observation.
+        let timed_out = h
+            .service
+            .get_request_status(status_request(body))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(timed_out.active.iter().all(|a| a.progress.is_none()));
+        assert_eq!(timed_out.next_cursor, status.next_cursor);
+    }
+
+    #[tokio::test]
     async fn request_status_replays_completion_between_polls_and_rejects_old_instance() {
         let mut harness = Harness::new(2, false, Duration::from_secs(1));
         let body = api::GetRequestStatusRequest {
@@ -1862,6 +2002,7 @@ mod tests {
             .service
             .core
             .request_status(Default::default())
+            .await
             .unwrap()
             .next_cursor;
         let mut stream = harness
@@ -1885,6 +2026,7 @@ mod tests {
                 after: cursor,
                 ..Default::default()
             })
+            .await
             .unwrap();
         assert_eq!(replay.terminal.len(), 1);
         assert_eq!(replay.terminal[0].outcome, "cancelled");
@@ -1944,6 +2086,7 @@ mod tests {
             .service
             .core
             .request_status(Default::default())
+            .await
             .unwrap()
             .next_cursor;
         let mut stream = harness
@@ -1970,6 +2113,7 @@ mod tests {
                 after: cursor,
                 ..Default::default()
             })
+            .await
             .unwrap();
         assert_eq!(replay.terminal.len(), 1);
         assert_eq!(replay.terminal[0].outcome, "failed");
@@ -2358,6 +2502,7 @@ mod tests {
                 service.core.clone(),
                 &ServerArgs::default(),
             )),
+            progress_poll: Default::default(),
             request_status_key: None,
             server_args: service.server_args.clone(),
             chat_formatter: None,

@@ -1,9 +1,18 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use sglang_api_types::api::v1 as api;
 
 use super::handle::CoreHandle;
 use super::request_journal::{MAX_PAGE_SIZE, MAX_RID_BYTES, Outcome, ReadError};
+
+use crate::message::ids::Rid;
+use crate::message::io_struct::{ControlRequest, GetRequestProgressReq};
+
+#[derive(serde::Deserialize)]
+struct ProgressReply {
+    samples: HashMap<String, api::RequestSchedulerProgress>,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RequestStatusError {
@@ -15,9 +24,48 @@ pub(crate) enum RequestStatusError {
 }
 
 impl CoreHandle {
-    pub(crate) fn request_status(
+    pub(crate) async fn request_status(
         &self,
         request: api::GetRequestStatusRequest,
+    ) -> Result<api::GetRequestStatusResponse, RequestStatusError> {
+        let initial = self.status_snapshot(&request)?;
+        if !request.include_progress.unwrap_or(false) || initial.active.is_empty() {
+            return Ok(initial);
+        }
+
+        let targets = self.inner.generations.progress_targets(&request.rids);
+        if targets.is_empty() {
+            return Ok(initial);
+        }
+        let control = ControlRequest::GetRequestProgressReq(GetRequestProgressReq::new(
+            Rid::new().to_string(),
+            targets.keys().cloned().collect(),
+        ));
+        // A busy scheduler must not stall terminal replay. Never serve
+        // cached observations or send a rank-local query to DP peers.
+        let reply =
+            tokio::time::timeout(Duration::from_millis(250), self.submit_control_req(control))
+                .await;
+        // Completion or RID reuse may have raced the round trip.
+        let mut status = self.status_snapshot(&request)?;
+        if let Ok(Ok(bytes)) = reply
+            && let Ok(reply) = rmp_serde::from_slice::<ProgressReply>(&bytes)
+        {
+            let mut by_execution: HashMap<_, _> = reply
+                .samples
+                .into_iter()
+                .filter_map(|(rid, sample)| Some((*targets.get(&rid)?, sample)))
+                .collect();
+            for active in &mut status.active {
+                active.progress = by_execution.remove(&active.execution_id);
+            }
+        }
+        Ok(status)
+    }
+
+    fn status_snapshot(
+        &self,
+        request: &api::GetRequestStatusRequest,
     ) -> Result<api::GetRequestStatusResponse, RequestStatusError> {
         let dp_rank = self.inner.dp_rank;
         if request.dp_rank.is_some_and(|rank| rank != dp_rank) {
