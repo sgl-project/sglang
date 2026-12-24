@@ -1037,7 +1037,8 @@ class FlashInferAttnBackend(AttentionBackend):
             in_capture
             and forward_mode.is_target_verify()
             and spec_info is not None
-            and spec_info.spec_input_type == SpecInputType.DFLASH_VERIFY
+            and spec_info.spec_input_type
+            in (SpecInputType.DFLASH_VERIFY, SpecInputType.CLOVER_VERIFY)
             and getattr(spec_info, "custom_mask", None) is None
             and self.prefill_backend == "fa2"
             # Host-rebuilt layout only matches full attention (single wrapper);
@@ -3075,33 +3076,14 @@ def should_use_tensor_core(
     num_attention_heads: int,
     num_kv_heads: int,
 ) -> bool:
-    """
-    Determine whether to use tensor cores for attention computation.
-
-    Args:
-        kv_cache_dtype: Data type of the KV cache
-        num_attention_heads: Number of attention heads
-        num_kv_heads: Number of key/value heads
-
-    Returns:
-        bool: Whether to use tensor cores
-    """
-    forced = envs.SGLANG_FLASHINFER_USE_TENSOR_CORE.get()
-    if forced is not None:
-        return forced
-
-    # Try to use _grouped_size_compiled_for_decode_kernels if available
-    # This is for flashinfer <=0.1.6. Otherwise, there is an accuracy bug
+    """Use the compiled group sizes on older FlashInfer builds, then GQA and KV dtype."""
+    # FlashInfer <= 0.1.6 needs this check for correctness.
     try:
         from flashinfer.decode import _grouped_size_compiled_for_decode_kernels
 
-        if not _grouped_size_compiled_for_decode_kernels(
-            num_attention_heads,
-            num_kv_heads,
-        ):
-            return True
-        else:
-            return False
+        return not _grouped_size_compiled_for_decode_kernels(
+            num_attention_heads, num_kv_heads
+        )
     except (ImportError, AttributeError):
         pass
 

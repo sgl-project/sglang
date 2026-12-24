@@ -865,7 +865,7 @@ class XPUAttentionBackend(AttentionBackend):
                 ]
 
             # TODO: we need to test this part for llama 4 eagle case
-            self._init_local_attn_metadata(forward_batch, metadata, device)
+            self._init_local_attn_metadata(metadata, device)
         elif forward_batch.forward_mode.is_target_verify():
             if self.topk <= 1:
                 # The DSpark draft block forward reuses TARGET_VERIFY but feeds
@@ -898,7 +898,7 @@ class XPUAttentionBackend(AttentionBackend):
                     forward_batch.req_pool_indices, : metadata.max_seq_len_k
                 ]
 
-                self._init_local_attn_metadata(forward_batch, metadata, device)
+                self._init_local_attn_metadata(metadata, device)
             else:
                 metadata.cache_seqlens_int32 = forward_batch.seq_lens.to(torch.int32)
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
@@ -992,7 +992,7 @@ class XPUAttentionBackend(AttentionBackend):
 
             # Setup local attention if enabled
             if forward_batch.forward_mode == ForwardMode.EXTEND:
-                self._init_local_attn_metadata(forward_batch, metadata, device)
+                self._init_local_attn_metadata(metadata, device)
 
         # Encoder metadata for cross attention
         if forward_batch.encoder_lens is not None:
@@ -2946,7 +2946,6 @@ class XPUAttentionBackend(AttentionBackend):
 
     def _init_local_attn_metadata(
         self,
-        forwardbatch: ForwardBatch,
         metadata: FlashAttentionMetadata,
         device,
     ):

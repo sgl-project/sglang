@@ -3,7 +3,6 @@
 The real ``MuseSpark1xModel`` (built through its constructor, with stub decoder layers) runs its ``forward`` on CPU
 with a TP group simulated by one thread per rank (the real ``sp_shard`` / ``sp_gather`` run unchanged)."""
 
-import os
 import threading
 import types
 import unittest
@@ -90,10 +89,13 @@ def _decoder():
             lambda config, layer_idx, *args: _Layer(layer_idx),
         ),
         mock.patch.object(muse_model, "_install_pre_attn_norm", lambda *args: None),
-        mock.patch.dict(os.environ, {"MUSE_FUSE_FFN_BOUNDARY": "0"}),
+        mock.patch.object(
+            muse_model.MuseSpark1xModel,
+            "_build_ffn_boundaries",
+            return_value=[None] * _LAYERS,
+        ),
     ):
         model = muse_model.MuseSpark1xModel(config, None, "")
-    model._ffn_boundaries = [None] * _LAYERS
     model.layers_to_capture = list(_CAPTURE)
     return model
 

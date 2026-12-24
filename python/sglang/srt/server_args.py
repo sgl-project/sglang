@@ -410,6 +410,16 @@ class ServerArgs:
 
         add_cli_args_from_dataclass(parser, ServerArgs)
 
+        # Keep the positive flag as store_true so existing YAML configs still
+        # treat false as omission (auto). Both flags set the same tri-state field.
+        parser.add_argument(
+            "--no-enable-lean-attention",
+            action="store_false",
+            dest="enable_lean_attention",
+            default=argparse.SUPPRESS,
+            help="Always use standard Triton decode.",
+        )
+
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
         sampling_backend_choices = set(SAMPLING_BACKEND_CHOICES)
         if envs.SGLANG_KV_CANARY_ENABLE_TOKEN_ORACLE.get():
