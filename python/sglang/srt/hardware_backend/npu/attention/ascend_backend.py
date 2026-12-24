@@ -1415,18 +1415,19 @@ class AscendAttnBackend(AttentionBackend):
                 self.sliding_window_size,
             )
 
+        reference_lens_cpu = getattr(forward_batch, "reference_lens_cpu", None)
         if (
             prefill_aware_swa
             and not ring_swa
             and forward_batch.forward_mode.is_extend()
-            and forward_batch.reference_lens_cpu is not None
+            and reference_lens_cpu is not None
             and forward_batch.seq_lens_cpu is not None
         ):
             self.forward_metadata.reference_extend_sdpa = any(
                 seq_len > prompt_len
                 for seq_len, prompt_len in zip(
                     forward_batch.seq_lens_cpu.tolist(),
-                    forward_batch.reference_lens_cpu,
+                    reference_lens_cpu,
                 )
             )
 
