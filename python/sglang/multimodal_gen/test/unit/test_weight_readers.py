@@ -2,7 +2,6 @@
 
 import pytest
 
-from sglang.multimodal_gen.runtime.loader import weight_readers
 from sglang.multimodal_gen.runtime.loader.weight_readers import (
     FALLBACK_READER,
     RunaiStreamerReader,
@@ -54,15 +53,11 @@ class TestSelection:
         )
 
     def test_the_environment_decides_when_nothing_is_requested(self, monkeypatch):
-        monkeypatch.setattr(
-            weight_readers.envs, "SGLANG_USE_RUNAI_MODEL_STREAMER", False
-        )
+        monkeypatch.setenv("SGLANG_USE_RUNAI_MODEL_STREAMER", "0")
         assert select_weight_reader().name == FALLBACK_READER.name
 
     def test_the_environment_can_ask_for_the_streamer(self, monkeypatch):
         if not RunaiStreamerReader.is_available():
             pytest.skip("run:ai model streamer is not installed")
-        monkeypatch.setattr(
-            weight_readers.envs, "SGLANG_USE_RUNAI_MODEL_STREAMER", True
-        )
+        monkeypatch.setenv("SGLANG_USE_RUNAI_MODEL_STREAMER", "1")
         assert select_weight_reader().name == "runai_streamer"

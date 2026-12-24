@@ -11,7 +11,7 @@ from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.srt.models.deepseek_common import moe_transport
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
 class TestPipelineCompletion(unittest.TestCase):
@@ -35,6 +35,7 @@ class TestPipelineCompletion(unittest.TestCase):
                         config=config,
                         boundary_pre_from_prev=lagged,
                         boundary_mhc_fusions=fused,
+                        boundary_reduction="rsv",
                         use_fused_mhc_post_pre=False,
                         _can_fuse_ffn_mhc=fused,
                         _can_fuse_attn_mhc=False,
@@ -116,14 +117,7 @@ class TestPipelineCompletion(unittest.TestCase):
                             return_value=SimpleNamespace(use_decode_attn_tp=False),
                         ),
                         patch.object(
-                            deepseek_v4,
-                            "is_cross_layer_mhc_fusion_enabled",
-                            return_value=fused,
-                        ),
-                        patch.object(
-                            deepseek_v4,
-                            "_is_fused_mhc_post_pre_enabled_xpu",
-                            return_value=False,
+                            deepseek_v4, "_use_fused_mhc_post_pre", return_value=fused
                         ),
                         patch(
                             "sglang.srt.models.deepseek_v4_boundary.can_fuse_all_reduce",

@@ -1,5 +1,7 @@
+import gc
 import sys
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -24,7 +26,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 _INDEXER = "sglang.srt.layers.attention.dsv4.indexer"
 _METADATA = "sglang.srt.layers.attention.dsv4.metadata"
@@ -48,13 +50,10 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
             use_prefill_cuda_graph=overrides.get("prefill_graph", False)
         )
         with (
-            envs.SGLANG_OPT_DSV4_NONPAGED_INDEXER.override(
-                overrides.get("enabled", True)
-            ),
             envs.SGLANG_OPT_USE_TILELANG_INDEXER.override(False),
             envs.SGLANG_FP8_PAGED_MQA_LOGITS_TORCH.override(False),
-            patch(f"{_INDEXER}.is_cuda", return_value=True),
-            patch(f"{_INDEXER}.is_hip", return_value=False),
+            patch(f"{_INDEXER}.is_cuda", return_value=overrides.get("cuda", True)),
+            patch(f"{_INDEXER}.is_hip", return_value=overrides.get("hip", False)),
             get_parallel().override(attn_cp_size=1),
             patch(
                 f"{_INDEXER}.is_in_tc_piecewise_cuda_graph",
@@ -73,7 +72,8 @@ class TestDSV4NonPagedIndexer(CustomTestCase):
     def test_eligibility_is_fail_closed(self):
         self.assertTrue(self._is_eligible())
         for case in (
-            {"enabled": False},
+            {"cuda": False},
+            {"hip": True},
             {"mode": ForwardMode.DECODE},
             {"original_mode": ForwardMode.DECODE},
             {"batch_size": 2},
@@ -303,6 +303,31 @@ class TestPagedIndexerMetadataChunking(CustomTestCase):
             [r.shape[0] for r in plan_rows[1:]], [c.stop - c.start for c in chunks]
         )
 
+    def test_torch_low_ratio_selector_consumes_prepared_plans(self):
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+        from sglang.srt.layers.attention.dsv4.v41_indexer import selector
+
+        topk = selector.TopKSelector(DSATopKBackend.TORCH)
+        metadata, _, _ = self._build(
+            num_rows=4,
+            budget=None,
+            use_topk_v2=topk.backend.should_use_topk_v2(),
+            compress_ratio=2,
+        )
+        logits = torch.empty(4, 16)
+        out = torch.empty(4, 8, dtype=torch.int32)
+        with patch.object(selector, "topk_transform_paged_v2") as transform:
+            topk.paged_from_metadata(logits, metadata, out)
+            self.assertIs(transform.call_args.args[-1], metadata.topk_metadata)
+            rows = slice(0, 2)
+            with self.assertRaisesRegex(AssertionError, "missing top-k"):
+                topk.paged_from_metadata(logits[rows], metadata, out, rows=rows)
+            chunk_plan = torch.empty((3, 2), dtype=torch.int32)
+            topk.paged_from_metadata(
+                logits[rows], metadata, out, rows=rows, plan=chunk_plan
+            )
+            self.assertIs(transform.call_args.args[-1], chunk_plan)
+
     def test_varlen_schedules_take_per_row_lens_and_chunk_indices(self):
         num_rows, group = 4096, 2
         metadata, deep_gemm, _ = self._build(
@@ -372,6 +397,37 @@ class TestChunkedTopKMatchesUnchunked(CustomTestCase):
         for rows_per_chunk in (1, 7, 16, rows - 1):
             with self.subTest(rows_per_chunk=rows_per_chunk):
                 self.assertTrue(torch.equal(run(rows_per_chunk), expected))
+
+
+class TestTopKHelperTensorsStayBounded(CustomTestCase):
+    """The torch top-k fallback sees a new logits width almost every eager step,
+    since the width follows the longest sequence. Helper tensors it keeps across
+    calls must stay bounded by the longest width, not grow with every width seen."""
+
+    def test_retained_helpers_stay_within_a_few_times_the_longest_width(self):
+        real_arange = torch.arange
+        created = []
+
+        def arange(*args, **kwargs):
+            tensor = real_arange(*args, **kwargs)
+            created.append(weakref.ref(tensor))
+            return tensor
+
+        topk, page_size, rows = 64, 64, 2
+        widths = range(page_size, 400 * page_size + 1, page_size)
+        with patch.object(torch, "arange", arange):
+            for width in widths:
+                topk_transform_pytorch_vectorized(
+                    torch.randn(rows, width),
+                    torch.full((rows,), width, dtype=torch.int32),
+                    torch.zeros((rows, width // page_size), dtype=torch.int32),
+                    torch.empty((rows, topk), dtype=torch.int32),
+                    page_size,
+                    None,
+                )
+        gc.collect()
+        retained = sum(t.numel() for ref in created if (t := ref()) is not None)
+        self.assertLessEqual(retained, 4 * (max(widths) + topk + rows))
 
 
 class TestChunkedPagedDecode(CustomTestCase):

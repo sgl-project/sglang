@@ -10,9 +10,10 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.srt.utils import is_xpu
+from sglang.srt.utils import is_cpu, is_xpu
 
 _is_xpu = is_xpu()
+_is_cpu = is_cpu()
 
 
 def make_name(name: str) -> str:
@@ -25,6 +26,8 @@ def _jit_silu_mul_quant_contig_module(
     scale_ue8m0: bool,
     swizzle: bool,
     apply_swiglu_limit: bool,
+    round_to_bf16: bool = False,
+    rows_per_cta: int = 1,
 ):
     args = make_cpp_args(
         quant_group_size,
@@ -32,6 +35,8 @@ def _jit_silu_mul_quant_contig_module(
         swizzle,
         is_arch_support_pdl(),
         apply_swiglu_limit,
+        round_to_bf16,
+        rows_per_cta,
     )
     return load_jit(
         make_name("silu_mul_quant_contig"),
@@ -59,7 +64,11 @@ def silu_and_mul_clamp(
     output: torch.Tensor,
     swiglu_limit: float,
 ) -> None:
-    if _is_xpu:
+    if _is_cpu:
+        import sgl_kernel  # noqa: F401
+
+        torch.ops.sgl_kernel.silu_and_mul_clamp_cpu(input, output, float(swiglu_limit))
+    elif _is_xpu:
         from sgl_kernel import silu_and_mul_clamp
 
         silu_and_mul_clamp(input, output, float(swiglu_limit))
@@ -77,10 +86,22 @@ def silu_and_mul_contig_post_quant(
     transposed: bool = False,
     swiglu_limit: Optional[float] = None,
     swizzle: bool = False,
+    round_to_bf16: bool = False,
+    rows_per_cta: int = 1,
 ) -> None:
+    """Fuse SwiGLU and quantization, optionally preserving BF16 storage rounding.
+
+    FP32 scales may be row-major or TMA-aligned column-major.
+    With ``round_to_bf16=False``, the activation stays in FP32 until the FP8 cast.
+    """
     apply_swiglu_limit = swiglu_limit is not None
     module = _jit_silu_mul_quant_contig_module(
-        quant_group_size, scale_ue8m0, swizzle, apply_swiglu_limit
+        quant_group_size,
+        scale_ue8m0,
+        swizzle,
+        apply_swiglu_limit,
+        round_to_bf16,
+        rows_per_cta,
     )
     module.run(
         input,

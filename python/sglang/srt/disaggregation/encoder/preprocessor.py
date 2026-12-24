@@ -143,7 +143,7 @@ class EncoderPreprocessor:
             use_image_processor_gpu and get_mm().image_processor_backend != "pil"
         )
 
-        self._load_mm_processor(server_args)
+        self._load_mm_processor()
         self._supported_modalities = frozenset(
             modality
             for modality, processor in (
@@ -168,7 +168,7 @@ class EncoderPreprocessor:
     # HF Processor Loading
     # ------------------------------------------------------------------
 
-    def _load_mm_processor(self, server_args: ServerArgs):
+    def _load_mm_processor(self):
         from transformers import AutoImageProcessor, AutoVideoProcessor
 
         image_processor_backend = get_mm().image_processor_backend
@@ -336,7 +336,13 @@ class EncoderPreprocessor:
                 with decoding_admitted_media(
                     data if content_hash is not None else None
                 ):
-                    img, _ = load_image(data, gpu_image_decode)
+                    img, _ = load_image(
+                        data,
+                        gpu_image_decode,
+                        apply_exif_orientation=(
+                            self.encoder_media_processor_config.apply_exif_orientation
+                        ),
+                    )
                 if (
                     discard_alpha_channel
                     and not isinstance(img, torch.Tensor)

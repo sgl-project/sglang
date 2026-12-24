@@ -12,6 +12,7 @@ It does not call any DSV4 backend, FlashMLA, or DSV4 Triton kernel.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -19,7 +20,6 @@ from typing import Any
 import torch
 from torch import nn
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.attention_registry import ATTENTION_BACKENDS
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
@@ -470,6 +470,11 @@ class MockDSV4ModelRunner:
     @property
     def mambaish_config(self):
         return None
+
+    def model_context(self):
+        # No per-model values are resolved for this runner, so its model scope
+        # selects nothing.
+        return nullcontext()
 
 
 class ProjectedDSV4Attention(nn.Module):
@@ -1640,8 +1645,8 @@ def run_dsv4_compress_attention_case(
 ) -> None:
     """SWA + compressed-cache path (compress ratios 1, 2, 4, 128) through
     `DeepseekV4AttnBackend.forward` against a pure-PyTorch reference that reads the
-    same cache bytes and metadata indices. `sparse_prefill` pins
-    `SGLANG_OPT_FLASHMLA_SPARSE_PREFILL`; the C4 seeding dispatches on the same flag.
+    same cache bytes and metadata indices. Pin the fixture backend and C4
+    seeding to the same prefill path.
     """
     assert case.compress_ratio in (1, 2, 4, 128), (
         f"DSV4 compact runner requires compress_ratio in (1, 2, 4, 128); "
@@ -1665,6 +1670,7 @@ def run_dsv4_compress_attention_case(
         compression_ratios=[case.compress_ratio],
     )
     fixture.seed_c4_for_sparse_prefill = sparse_prefill
+    fixture.backend._prefer_sparse_prefill = sparse_prefill
     fixture.extra_entries = extra_entries  # type: ignore[attr-defined]
     runner = fixture.runner
     max_context_len = runner.req_to_token_pool.req_to_token.shape[1]
@@ -1676,7 +1682,6 @@ def run_dsv4_compress_attention_case(
     with (
         torch.no_grad(),
         forward_context(ForwardContext(attn_backend=fixture.backend)),
-        envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(sparse_prefill),
     ):
         fixture.backend.init_forward_metadata(fixture.forward_batch)
         _seed_c4_if_needed(fixture, num_entries=extra_entries)

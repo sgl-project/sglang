@@ -420,15 +420,10 @@ def stages(config, layer_id, *, layer=None):
                 None if ep else SumGroup.MOE_OUTPUT,
             )
     if layer is None:
-        from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
-            is_cross_layer_mhc_fusion_enabled,
-        )
-        from sglang.srt.models.deepseek_v4 import _is_fused_mhc_post_pre_enabled_xpu
+        from sglang.srt.models.deepseek_v4 import _use_fused_mhc_post_pre
 
         lagged = config.hc_pre_from_prev_sublayer
-        fused = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
-        )
+        fused = _use_fused_mhc_post_pre()
     else:
         lagged = layer.boundary_pre_from_prev
         fused = layer.boundary_mhc_fusions and layer.use_fused_mhc_post_pre
@@ -519,6 +514,7 @@ class MoeTransport(MoeRowTransport):
             forward_batch,
             call.input_ids,
             call.input_ids_global,
+            boundary_reduction=layer.boundary_reduction,
             cp_return_contiguous=layer.config.model_type == "deepseek_v41",
             use_cp=cp,
             moe_gather=not cp

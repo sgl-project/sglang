@@ -36,6 +36,13 @@ class KVTransferEngine(ABC):
     def batch_register(self, ptrs: List[int], lengths: List[int]) -> None:
         """Register every region, raising RuntimeError if the engine rejects one."""
 
+    def try_register(self, ptr: int, length: int) -> bool:
+        """Register one region; False if it overlaps a registered one, so the
+        caller can retry with another allocation. Engines that cannot tell an
+        overlap apart raise on it like any other failure."""
+        self.batch_register([ptr], [length])
+        return True
+
     @abstractmethod
     def batch_deregister(self, ptrs: List[int]) -> int: ...
 

@@ -15,7 +15,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestUnlimitedOCRSpatialMetadata(CustomTestCase):
@@ -93,10 +93,22 @@ class TestUnlimitedOCRPageSlices(CustomTestCase):
 
 class TestUnlimitedOCRCropTransfer(CustomTestCase):
     def _transfer(self, *, prefetch=True):
-        with envs.SGLANG_ENABLE_UOCR_CROP_PREFETCH.override(prefetch):
+        with envs.SGLANG_UOCR_CROP_PREFETCH_MAX_MB.override(1024 if prefetch else 0):
             transfer = UnlimitedOcrCropTransfer()
         self.addCleanup(transfer.close)
         return transfer
+
+    def test_zero_budget_skips_the_worker(self):
+        self.assertIsNone(self._transfer(prefetch=False).executor)
+        for mb in (-1, 16385):
+            with (
+                self.subTest(mb=mb),
+                envs.SGLANG_UOCR_CROP_PREFETCH_MAX_MB.override(mb),
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, "SGLANG_UOCR_CROP_PREFETCH_MAX_MB"
+                ):
+                    UnlimitedOcrCropTransfer()
 
     def test_prefetch_preserves_source_order_and_duplicates(self):
         """A reconstructed crop batch must retain source order and duplicate slots."""

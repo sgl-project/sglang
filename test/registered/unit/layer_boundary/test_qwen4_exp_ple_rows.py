@@ -14,7 +14,7 @@ from sglang.srt.models.qwen4_exp import (
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _FakeTPGroup:
@@ -36,7 +36,6 @@ class TestQwen4ExpPleSequenceParallelRows(CustomTestCase):
         layer.ple_embedding = MagicMock(
             return_value=torch.arange(embedding_rows, dtype=torch.float32).unsqueeze(-1)
         )
-        layer.ple_embedding.enable_ple_fusion = False
         layer.key_proj = MagicMock(side_effect=lambda value: (value, None))
         layer.value_proj = lambda value: (value, None)
         layer.norm_key = layer.norm_query = layer.norm_conv = None
