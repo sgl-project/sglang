@@ -30,7 +30,7 @@ from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
-from sglang.srt.model_loader.auto_loader import StackedParamsDispatch
+from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeModel
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
@@ -172,15 +172,7 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
 class Qwen3MoeWeightLoader:
     """Route VL and Omni checkpoint tensors without assuming one MoE layout per file."""
 
-    _stacked = StackedParamsDispatch(
-        mappings=(
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        )
-    )
+    _stacked = VL_STACKED_MAPPING
     _optional = (
         ".bias",
         "_bias",
@@ -295,10 +287,14 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loader = Qwen3MoeWeightLoader(self, self.config.num_experts)
         encoder_only = self.config.encoder_only
         for name, weight in weights:
+            if "visual" in name and self.visual is None:
+                continue
             if not encoder_only and "visual" not in name:
                 layer = get_layer_id(name)
                 if (
                     layer is not None
+                    and hasattr(self, "model")
+                    and hasattr(self.model, "start_layer")
                     and not self.model.start_layer <= layer < self.model.end_layer
                 ):
                     continue

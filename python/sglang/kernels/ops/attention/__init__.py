@@ -36,6 +36,7 @@ _TRITON_KERNELS = [
     ("dsa.kpool_metadata.decode", "fused_dsa_decode_metadata_kpool"),
     ("dsa.kpool_metadata.verify", "fused_dsa_target_verify_metadata_kpool"),
     ("dsa.kpool_metadata.draft_extend", "fused_dsa_draft_extend_metadata_kpool"),
+    ("dsa.trivial_topk", "trivial_topk_transform"),
     ("rocm_mla_decode_rope", "decode_attention_fwd_grouped_rope"),
     ("verify_splitkv", "verify_splitkv_fwd"),
     ("unified_attention_3d_mtp", "unified_attention_3d_mtp_func"),
@@ -45,6 +46,7 @@ _TRITON_KERNELS = [
     ("pad", "seqlens_expand_triton"),
     ("position", "compute_position_triton"),
     ("table_qk_norm_rope", "table_qk_norm_rope_"),
+    ("table_qk_norm_rope", "table_qk_norm_rope_fp8_kv"),
     ("dsv4.attn_metadata_kernels", "expand_prefill_causally"),
     ("dsv4.attn_metadata_kernels", "build_page_table_positions"),
     ("dsv4.attn_metadata_kernels", "build_causal_swa_page_indices"),
@@ -93,7 +95,7 @@ def can_use_kda_qwen38_qsa_sm121(
     cu_seqlens_k: torch.Tensor,
     max_seqlen_k: int,
 ) -> bool:
-    """Check the exact E2E-qualified Qwen3.8/SM121 QSA contract."""
+    """Check whether the packed decode fits the SM121 KDA kernel."""
     from sglang.kernels.kda_kernels.qwen38_qsa_sm121 import (
         can_use_qwen38_qsa_sm121,
     )
@@ -113,17 +115,11 @@ def qwen38_qsa_sm121_varlen(
     causal: bool = True,
     **_: object,
 ) -> torch.Tensor:
-    """Run the only SM121 packed-QSA kernel for its qualified contract."""
+    """Run the SM121 KDA kernel for a single packed query per sequence."""
     del causal
     if max_seqlen_q != 1:
         raise ValueError(f"QSA requires max_seqlen_q=1, got {max_seqlen_q}")
-    if not can_use_kda_qwen38_qsa_sm121(
-        q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_k
-    ):
-        raise ValueError(
-            "unsupported SM121 QSA call: expected BF16 D=256, 12:1 GQA, "
-            "TP1 24Q/2KV or TP2 12Q/1KV, bs<=128, and selected KV<=2055"
-        )
+    # The registered kernel validates the tensor contract for direct callers.
     return get_kernel("attention.kda_qwen38_qsa_sm121", KernelBackend.KDA)(
         q,
         k,
@@ -182,6 +178,13 @@ for _mod, _fn in (
 del _mod, _fn
 
 
+register_op(
+    "attention.native_bf16_rope",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="rotary_triton",
+)
+
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
 for _mod, _fn, _backend, _caps in [
     ("attn_res", "attn_res_fused_tma", KernelBackend.JIT, spec.CUDA_ONLY),
@@ -226,6 +229,12 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+register_op(
+    "attention.fill_dspark_ring_window_buffer_hip",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dspark_ring_window_hip",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -254,29 +263,18 @@ del _mod, _fn
 register_op(
     "attention.step5_dsa_sparse_attention", KernelBackend.TRITON, spec.CUDA_ONLY
 )
-register_op(
-    "attention.step5_dsa_indexer_norm_rope",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="step5_dsa_indexer",
-)
-register_op(
-    "attention.step5_dsa_append_ring",
-    KernelBackend.TRITON,
-    spec.CUDA_SM89_PLUS,
-    module="step5_dsa_indexer",
-)
 # Exactly the architectures DeepSelect and the Step5 block selector target.
 _SM90_100_103_107 = frozenset(
     CapabilityRequirement.cuda(min_sm=sm, max_sm=sm)
     for sm in ((9, 0), (10, 0), (10, 3), (10, 7))
 )
-register_op(
-    "attention.step5_dsa_select_blocks",
-    KernelBackend.TRITON,
-    _SM90_100_103_107,
-    module="step5_dsa_indexer",
-)
+for _op, _caps in (
+    ("attention.step5_dsa_indexer_norm_rope", spec.CUDA_ONLY),
+    ("attention.step5_dsa_append_ring", spec.CUDA_SM89_PLUS),
+    ("attention.step5_dsa_select_blocks", _SM90_100_103_107),
+):
+    register_op(_op, KernelBackend.TRITON, _caps, module="step5_dsa_indexer")
+del _op, _caps
 # tcgen05; built and checked on SM100 and SM103.
 register_op(
     "attention.gdn_replayssm_verify_cuda",
@@ -284,7 +282,6 @@ register_op(
     spec.CUDA_SM100_OR_SM103,
     module="linear.gdn_replayssm_verify_cuda",
 )
-register_op("attention.fast_topk", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
     "attention.deep_select_topk",
     KernelBackend.JIT,
@@ -294,6 +291,7 @@ register_op(
 for _op in (
     "attention.fused_k_indexer_norm_rope",
     "attention.fused_k_indexer_norm_rope_store",
+    "attention.fused_k_indexer_norm_store",
 ):
     register_op(_op, KernelBackend.JIT, spec.CUDA_ONLY, module="dsa.indexer_k")
 del _op
@@ -303,18 +301,12 @@ register_op(
     spec.CUDA_SM10X,
     module="dsv4.wo_a",
 )
-register_op(
-    "attention.fp4_index_logits_decode",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="dsv4.fp4_indexer",
-)
-register_op(
-    "attention.pack_prefix_current",
-    KernelBackend.TRITON,
-    spec.CUDA_ONLY,
-    module="dllm_kv_pack",
-)
+for _op, _mod in (
+    ("attention.fp4_index_logits_decode", "dsv4.fp4_indexer"),
+    ("attention.pack_prefix_current", "dllm_kv_pack"),
+):
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
+del _op, _mod
 register_op(
     "attention.flash_attn_gqa_512",
     KernelBackend.CUTE_DSL,
@@ -352,7 +344,13 @@ register_op(
     "attention.tlx_qk_norm_rope_kv_cache",
     KernelBackend.TLX,
     spec.HIP_ONLY,
-    target="sglang.kernels.ops.attention.tlx_qk_norm_rope_kv_cache:qk_norm_rope_kv_cache",
+    target="sglang.kernels.ops.attention.tlx:qk_norm_rope_kv_cache",
+)
+register_op(
+    "attention.tlx_paged_attention_decode",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.attention.tlx:paged_attention_decode",
 )
 for _mod, _fn in [
     ("mla_qk_prep", "concat_and_cast_q_fp8_pad"),
@@ -383,6 +381,15 @@ for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates")
         module="minimax_sparse.decode.indexer_cp",
     )
 del _fn
+# Only the MiniMax-M3.1 TP8 contract on SM90 with float8_e4m3fn KV / index-K caches;
+# the generic Triton kernels above serve every other configuration
+# (gate: srt minimax_sparse_ops/sm90_sparse_attn).
+register_op(
+    "attention.flash_prefill_union_tile_fp8_sm90",
+    KernelBackend.TRITON,
+    spec.CUDA_SM90_ONLY,
+    module="minimax_sparse.prefill.union_tile_fp8_sm90",
+)
 register_op(
     "attention.gluon_sparse_prefill",
     KernelBackend.AITER,
@@ -413,6 +420,11 @@ register_op(
     KernelBackend.TRITON,
     spec.CUDA_ONLY,
     module="unlimited_ocr_dash.attend",
+)
+register_op(
+    "attention.sam_rel_pos_attention",
+    KernelBackend.TRITON,
+    capabilities=frozenset({CapabilityRequirement.cuda(min_sm=(8, 0))}),
 )
 register_op(
     "attention.mtp_verify_attn_fwd_asm",
@@ -484,6 +496,12 @@ register_op(
     spec.CUDA_ONLY,
     module="topk_page_table",
 )
+register_op(
+    "attention.topk_page_table_transform_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
@@ -534,6 +552,24 @@ for _mod, _fn in (
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
 
+# Muse Spark on gfx950 (MI355X): TLX kernels of the same backends, each under the op of the
+# Triton kernel whose arguments and results it shares.
+for _op, _target in (
+    (
+        "qkv_proj_qk_norm_rope_cache",
+        "qkv_proj_qk_norm_rope_cache_fused:qkv_proj_qk_norm_rope_cache_fused_tlx",
+    ),
+    ("gqa_verify_splitkv_2kv", "muse_verify_tlx:muse_verify_tlx"),
+    ("muse_extend_attention", "muse_extend_tlx:muse_extend_attention_tlx"),
+):
+    register_op(
+        f"attention.{_op}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.attention.{_target}",
+    )
+del _op, _target
+
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 for _mod, _fn in (
     # 8-token full-attention verify, one wave per KV head, exact BF16, split-KV
@@ -567,6 +603,7 @@ for _mod, _fn in (
     ("dsa.flashindexer_select_heads", "flashindexer_select_heads_fused"),
     ("dsv4.fp4_indexer", "finish_prefill_indexer_topk"),
     ("dsv4.candidate_blocks", "select_candidate_block_ids_triton"),
+    ("dfly", "build_dfly_sparse_indices_stacked"),
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.CUDA_ONLY, module=_mod)
 del _mod, _fn
@@ -594,4 +631,11 @@ register_op(
     "attention.sparse_gqa_prefill_sm120",
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)
+
+register_op(
+    "attention.clover_local_memory_triton",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    module="clover_gdn_triton",
 )

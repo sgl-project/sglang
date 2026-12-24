@@ -15,31 +15,31 @@ if TYPE_CHECKING:
 
 _SM120 = frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 
-for _ep_op in ("ep_scatter_sail", "ep_gather"):
-    register_op(
-        f"moe.{_ep_op}", KernelBackend.TRITON, spec.CUDA_ONLY, module="ep_moe_kernels"
-    )
-del _ep_op
+for _op, _mod, _caps in (
+    ("moe.ep_scatter_sail", "ep_moe_kernels", spec.CUDA_ONLY),
+    ("moe.ep_gather", "ep_moe_kernels", spec.CUDA_ONLY),
+    ("moe.moe_finalize_gate_add", None, spec.CUDA_ONLY),
+    ("moe.pack_shared_routed", "ergo", spec.CUDA_OR_HIP),
+    ("moe.expert_rmsnorm_weighted_sum_indexed", "ep_moe_kernels", spec.CUDA_OR_HIP),
+    ("moe.shared_expert_gate", None, spec.CUDA_SM90_PLUS),
+    ("moe.beam_decode_gemv", None, spec.CUDA_SM103_ONLY),
+):
+    register_op(_op, KernelBackend.TRITON, _caps, module=_mod)
+del _op, _mod, _caps
 
-register_op("moe.moe_finalize_gate_add", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op(
-    "moe.pack_shared_routed", KernelBackend.TRITON, spec.CUDA_OR_HIP, module="ergo"
-)
-register_op(
-    "moe.expert_rmsnorm_weighted_sum_indexed",
+    "moe.clover_block_coreset",
     KernelBackend.TRITON,
-    spec.CUDA_OR_HIP,
-    module="ep_moe_kernels",
-)
-register_op("moe.shared_expert_gate", KernelBackend.TRITON, spec.CUDA_SM90_PLUS)
-register_op(
-    "moe.beam_decode_gemv",
-    KernelBackend.TRITON,
-    capabilities=spec.CUDA_SM103_ONLY,
+    spec.CUDA_SM9X_SM10X,
+    target="sglang.kernels.ops.moe.clover_coreset_triton:clover_block_coreset_triton",
 )
 register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
+
+for _op in ("moe.prims_ts_token_routes", "moe.expert_rmsnorm_permuted_routes"):
+    register_op(_op, KernelBackend.TRITON, spec.CUDA_ONLY, module="prims_ts_routes")
+del _op
 
 register_op(
     "moe.moe_align_block_size",
@@ -173,12 +173,12 @@ register_op("moe.moe_align_small_numel", KernelBackend.TRITON, spec.CUDA_ONLY)
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.
 register_op("moe.shuffle_rows_with_scales", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("moe.eplb_copy_rows", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 # EPLB logical->physical expert id remap fused with the per-expert count.
-register_op("moe.eplb_map_and_record", KernelBackend.TRITON, module="eplb_map_record")
-register_op(
-    "moe.record_physical_counts", KernelBackend.TRITON, module="eplb_map_record"
-)
+for _op in ("moe.eplb_map_and_record", "moe.record_physical_counts"):
+    register_op(_op, KernelBackend.TRITON, module="eplb_map_record")
+del _op
 
 
 # Kernels introduced with Kimi-K3, inventoried by logical operator group.
@@ -198,14 +198,14 @@ register_op(
     module="gemma4_routing",
 )
 register_op("moe.gemma4_fused_routing", KernelBackend.TRITON, module="gemma4_routing")
-register_op("moe.mask_topk_ids", KernelBackend.JIT, spec.CUDA_OR_HIP, module="dsv4")
-register_op(
-    "moe.mask_topk_ids_to_int64", KernelBackend.JIT, spec.CUDA_ONLY, module="dsv4"
-)
-register_op("moe.hash_topk", KernelBackend.JIT, spec.CUDA_OR_HIP, module="dsv4")
-register_op(
-    "moe.mega_moe_pre_dispatch", KernelBackend.JIT, spec.CUDA_OR_HIP, module="dsv4"
-)
+for _op, _caps in (
+    ("moe.mask_topk_ids", spec.CUDA_OR_HIP),
+    ("moe.mask_topk_ids_to_int64", spec.CUDA_ONLY),
+    ("moe.hash_topk", spec.CUDA_OR_HIP),
+    ("moe.mega_moe_pre_dispatch", spec.CUDA_OR_HIP),
+):
+    register_op(_op, KernelBackend.JIT, _caps, module="dsv4")
+del _op, _caps
 register_op(
     "moe.megamoe_route_stage_nvfp4",
     KernelBackend.JIT,
@@ -236,11 +236,32 @@ register_op(
 
 # gfx950 TLX kernels; see "TLX kernel backend" in kernels/README.md.
 register_op(
+    "moe.tlx_moe_mxfp4_sort_quant",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.tlx:moe_mxfp4_sort_quant",
+)
+register_op(
     "moe.tlx_moe",
     KernelBackend.TLX,
     spec.HIP_ONLY,
     target="sglang.kernels.ops.moe.tlx_moe:moe",
 )
+# Muse Spark: the fused split-K router/pooler on the TLX main loop, beside the Triton kernel below.
+register_op(
+    "moe.joint_router_pooler_topk",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.joint_router_pooler_topk_fused:joint_router_pooler_topk_fused_tlx",
+)
+for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
+    register_op(
+        f"moe.tlx_{_fn}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.moe.tlx:{_fn}",
+    )
+del _fn
 
 
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
@@ -299,3 +320,5 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
 del _name
 
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
+register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
+register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)

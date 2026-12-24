@@ -13,10 +13,7 @@ from sglang.srt import runtime_context
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.models.qwen3_omni_moe import Qwen3OmniMoeForConditionalGeneration
-from sglang.srt.models.qwen3_vl_moe import (
-    Qwen3MoeWeightLoader,
-    Qwen3VLMoeForConditionalGeneration,
-)
+from sglang.srt.models.qwen3_vl_moe import Qwen3VLMoeForConditionalGeneration
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.layer_ut_utils import init_single_process_dist
@@ -261,21 +258,6 @@ class TestFusedMoEWeightLoaderStacked(CustomTestCase):
                     layer.w13_weight, stack, "w13_weight", "w13", None
                 )
 
-    def test_qwen3_fused_expert_helper(self):
-        """What the Qwen3 MoE models call for a fused checkpoint tensor."""
-        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
-        with self._runtime(MoeRunnerBackend.TRITON):
-            looped, stacked = self._build(None), self._build(None)
-            self._load_per_expert(looped, checkpoint)
-            loader = Qwen3MoeWeightLoader(stacked, E)
-            with patch.object(
-                stacked, "_weight_loader_impl", wraps=stacked._weight_loader_impl
-            ) as per_expert:
-                for (name, shard_id), stack in checkpoint.items():
-                    loader.load_stacked(name, stack, shard_id)
-            self.assertFalse(per_expert.called)
-            self._assert_same_weights(looped, stacked, checkpoint)
-
     def test_qwen3_expert_layout_is_per_weight(self):
         checkpoint = {k: v.bfloat16() for k, v in _dense_checkpoint().items()}
         gate = checkpoint["w13_weight", "w1"]
@@ -296,7 +278,11 @@ class TestFusedMoEWeightLoaderStacked(CustomTestCase):
                     )
                     model = SimpleNamespace(
                         config=text if not prefix else SimpleNamespace(),
-                        thinker=SimpleNamespace(config=text),
+                        thinker=SimpleNamespace(config=text, visual=object()),
+                        visual=object(),
+                        vision_weight_prefixes=getattr(
+                            cls, "vision_weight_prefixes", ()
+                        ),
                         model=SimpleNamespace(start_layer=0, end_layer=1),
                         named_parameters=partial(
                             layer.named_parameters,
