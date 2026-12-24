@@ -14,6 +14,7 @@ from sglang.kernels.ops.speculative.dflash import (
 )
 from sglang.kernels.ops.speculative.dspark.dispatch import inputs_on_cuda
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
 from sglang.srt.speculative.dflash_utils import (
     _dflash_top_p_renorm_prob,
@@ -603,9 +604,9 @@ def gather_two_level_bonus_triton(
     return out
 
 
-try:
+if get_platform().has_flashinfer:
     from flashinfer.sampling import softmax as _flashinfer_softmax
-except ImportError:
+else:
     _flashinfer_softmax = None
 
 

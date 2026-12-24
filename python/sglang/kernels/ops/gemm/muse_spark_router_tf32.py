@@ -13,6 +13,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.srt.runtime_context import get_platform
 
 # Up to 512 tokens (DFlash decode c <= 64): from 1024 cuBLAS split-K was faster in SM107 serving.
 MAX_TOKENS = 512
@@ -55,6 +56,8 @@ _SM103_TACTICS = (
 @cache
 def _mm_tf32():
     """``flashinfer.mm_tf32`` when this FlashInfer has it and CuTe DSL is installed, else None."""
+    if not get_platform().has_flashinfer:
+        return None
     try:
         from flashinfer import mm_tf32
         from flashinfer.cute_dsl import is_cute_dsl_available

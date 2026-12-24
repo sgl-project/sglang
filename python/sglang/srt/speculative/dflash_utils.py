@@ -32,6 +32,7 @@ from sglang.srt.runtime_context import (
     get_context,
     get_model,
     get_parallel,
+    get_platform,
     get_resources,
     get_schedule,
     get_spec,
@@ -52,12 +53,9 @@ if _is_cuda:
         dflash_simulated_accept,
     )
 
-try:
+if get_platform().has_flashinfer:
     from flashinfer.sampling import softmax as _flashinfer_softmax
-except ImportError:
-    _flashinfer_softmax = None
-    _MissingJITCacheError: Any = ()
-else:
+
     try:
         from flashinfer.jit import MissingJITCacheError as _MissingJITCacheError
     except ImportError:
@@ -67,6 +65,9 @@ else:
             )
         except ImportError:
             _MissingJITCacheError = ()
+else:
+    _flashinfer_softmax = None
+    _MissingJITCacheError: Any = ()
 
 
 DEFAULT_DFLASH_MASK_TOKEN = "<|MASK|>"

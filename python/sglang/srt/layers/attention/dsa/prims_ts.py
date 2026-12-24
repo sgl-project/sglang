@@ -15,6 +15,8 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.runtime_context import get_platform
+
 logger = logging.getLogger(__name__)
 
 # Each row count up to this gets its own kept plan, for graph shapes and eager
@@ -43,6 +45,8 @@ def check_prims_ts_sparse_mla_support(
             f"(kv_lora_rank 512, qk_rope_head_dim 64); got {kv_lora_rank}, "
             f"{qk_rope_head_dim}."
         )
+    if not get_platform().has_flashinfer:
+        raise ValueError("Prims-TS sparse MLA requires enabled FlashInfer support.")
     if torch.cuda.get_device_capability(device) not in _SUPPORTED_DEVICE_CAPABILITIES:
         raise ValueError("Prims-TS sparse MLA requires SM100, SM103 or SM107.")
     try:

@@ -532,6 +532,7 @@ class TestPLAKDADispatch(CustomTestCase):
                         family=LinearAttnFamily.KDA, kda_gate_lower_bound=bound
                     ),
                     platform=LinearAttnPlatformFacts(
+                        has_flashinfer=is_cuda,
                         is_cuda=is_cuda,
                         is_npu=False,
                         device_capability=(10, 0) if is_cuda else None,

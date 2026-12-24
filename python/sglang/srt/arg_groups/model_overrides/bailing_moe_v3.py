@@ -44,6 +44,12 @@ def _bailing_moe_v3_overrides(server_args: Any, hf_config: Any) -> dict:
         return {}
 
     model_arch = hf_config.architectures[0]
+    if not get_platform().has_flashinfer:
+        raise ValueError(
+            f"{model_arch} with FP8 weights and MXFP4 experts requires FlashInfer "
+            "for automatic MoE runner selection. Choose a compatible "
+            "--moe-runner-backend or enable FlashInfer."
+        )
     logger.info(
         "Bailing V3 mixed FP8/MXFP4 checkpoint: "
         "moe_runner_backend=flashinfer_mxfp4 for %s.",

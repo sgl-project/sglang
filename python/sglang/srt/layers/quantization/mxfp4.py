@@ -60,7 +60,6 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     get_device_capability,
     is_cpu,
-    is_flashinfer_available,
     is_gfx95_supported,
     is_hip,
     is_sail,
@@ -145,7 +144,7 @@ def _prepare_flashinfer_mxfp8_activations(
     return x, prepared_packed_topk, x_quant, x_scale
 
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     from flashinfer import (
         nvfp4_block_scale_interleave,
     )

@@ -63,7 +63,7 @@ def _worker_gpu(
     ``tp_ep`` as the tensor and expert parallel sizes."""
     # The platform flags describe device 0.
     is_blackwell = (device_0_capability or capability) >= (10, 0)
-    platform = SimpleNamespace(is_blackwell=is_blackwell)
+    platform = SimpleNamespace(is_blackwell=is_blackwell, has_flashinfer=True)
     parallel = SimpleNamespace(tp_size=tp_ep[0], moe_ep_size=tp_ep[1])
     capabilities = {0: device_0_capability or capability, 1: capability}
     with (
@@ -186,6 +186,18 @@ class TestNvFp4MoeAutoBackend(CustomTestCase):
                 self.assertTrue(method.enable_flashinfer_trtllm_moe)
                 self.assertTrue(method.use_flashinfer_trtllm_weight_layout)
                 self.assertTrue(runner.is_flashinfer_trtllm())
+
+    def test_auto_without_flashinfer_uses_marlin_for_weights_and_runner(self):
+        for capability in ((10, 0), (11, 0), (12, 0), (12, 1)):
+            with (
+                self.subTest(capability=capability),
+                _device(capability, MoeRunnerBackend.AUTO),
+            ):
+                modelopt_quant.get_platform().has_flashinfer = False
+                method = _method()
+                self.assertFalse(method.enable_flashinfer_cutlass_moe)
+                self.assertFalse(method.use_flashinfer_trtllm_weight_layout)
+                self.assertTrue(_create_runner(method).is_marlin())
 
     def test_auto_on_hopper_falls_back_to_marlin(self):
         for is_w4a16 in (False, True):

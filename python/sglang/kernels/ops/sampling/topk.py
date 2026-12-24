@@ -5,9 +5,9 @@ from __future__ import annotations
 import torch
 
 from sglang._lazy_import import LazyImport
-from sglang.srt.utils import is_flashinfer_available
+from sglang.srt.runtime_context import get_platform
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     # Resolved on first call, like the renorm kernels.
     _flashinfer_top_k = LazyImport("flashinfer", "top_k")
 else:

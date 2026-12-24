@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.kda_input_pack import contiguous_kda_inputs
 from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
@@ -86,6 +87,8 @@ class FlashInferKDAPrefillKernel(LinearAttnKernelBase):
     supports_safe_gate = True
 
     def __init__(self):
+        if not get_platform().has_flashinfer:
+            raise ValueError("FlashInfer KDA prefill is unavailable or disabled.")
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3), (10, 7)):
             raise ValueError("FlashInfer KDA prefill requires SM100, SM103 or SM107")
         from flashinfer import kda

@@ -626,6 +626,8 @@ def _handle_uno(server_args: ServerArgs) -> None:
 
     if not cfg.device.startswith("cuda"):
         raise ValueError("UNO only supports CUDA.")
+    if not get_platform().has_flashinfer:
+        raise ValueError("UNO requires enabled FlashInfer support")
     if cfg.speculative_draft_model_path is not None:
         raise ValueError(
             "UNO reuses the target model and does not accept "
@@ -1198,8 +1200,9 @@ def _keep_mla_draft_off_trtllm_mha(
 ) -> Optional[str]:
     # trtllm_mha serves only MHA/GQA layers and implies CUDA.
     if is_mla and draft_backend == "trtllm_mha":
-        logger.warning("MLA drafts cannot use 'trtllm_mha'; using 'flashinfer'.")
-        return "flashinfer"
+        backend = "flashinfer" if get_platform().has_flashinfer else "triton"
+        logger.warning("MLA drafts cannot use 'trtllm_mha'; using %r.", backend)
+        return backend
     return draft_backend
 
 
@@ -1277,18 +1280,14 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
                     "get_default_speculative_draft_attention_backend()."
                 )
             return fallback_backend
-        # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
-        return (
-            "triton"
-            if (get_platform().is_xpu or get_platform().is_hip)
-            else "flashinfer"
-        )
+        return "flashinfer" if get_platform().has_flashinfer else "triton"
 
     draft_backend = cfg.speculative_draft_attention_backend
     if (
         draft_backend is None
         and not current_platform.is_out_of_tree()
         and get_platform().is_sm100
+        and get_platform().has_flashinfer
         and cfg.page_size in (16, 32, 64)
         and not cfg.enable_page_major_kv_layout
         and is_dmtp_draft_config(draft_hf_config())

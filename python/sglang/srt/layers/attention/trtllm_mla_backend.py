@@ -76,13 +76,14 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
 from sglang.srt.runtime_context import (
     get_buffer,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
 )
 from sglang.srt.speculative.dflash_utils import mla_draft_compact_window_narrows
-from sglang.srt.utils import is_flashinfer_available, is_float4_e2m1fn_x2
+from sglang.srt.utils import is_float4_e2m1fn_x2
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     import flashinfer
 
 if TYPE_CHECKING:

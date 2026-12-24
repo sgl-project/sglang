@@ -96,6 +96,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_forward,
     get_parallel,
+    get_platform,
     get_spec,
     should_skip_vision_tower,
 )
@@ -523,7 +524,7 @@ class FlashIndexPool(nn.Module):
         rows = positions.shape[0]
         chunk = max(1, self._LOGITS_BUDGET // (4 * num_groups)) if not decode else rows
 
-        if decode and count > 0:
+        if decode and count > 0 and get_platform().has_flashinfer:
             from flashinfer.topk import top_k_ragged_transform
 
             # Decode CUDA graphs size the logits for the longest context; select
@@ -641,6 +642,9 @@ def _topk(logits: torch.Tensor, k: int):
     if logits.shape[1] <= k:
         idx = torch.arange(logits.shape[1], device=logits.device)
         return logits, idx.expand(logits.shape[0], -1).contiguous()
+    if not get_platform().has_flashinfer:
+        return torch.topk(logits, k, sorted=False)
+
     import flashinfer
 
     return flashinfer.top_k(logits, k)

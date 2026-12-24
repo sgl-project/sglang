@@ -250,6 +250,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                     )
         elif (
             hyv4_routed_experts_are_mxfp4(quant_cfg)
+            and get_platform().has_flashinfer
             and cfg.moe_runner_backend == "auto"
             and cfg.device == "cuda"
             and cfg.moe_a2a_backend == "none"
@@ -353,7 +354,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
             logger.warning("Setting page size to 128 for DeepSeek DSA on XPU.")
     else:
         # DeepSeek V3/R1/V3.1
-        if get_platform().is_sm100:
+        if get_platform().is_sm100 and get_platform().has_flashinfer:
             if (
                 cfg.attention_backend is None
                 and cfg.prefill_attention_backend is None

@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 
 
 fp4_quantize = None
-try:
+if get_platform().has_flashinfer:
     from flashinfer import fp4_quantize as _flashinfer_fp4_quantize
 
     _flashinfer_fp4_quantize_backend = "cute-dsl" if get_platform().is_sm100 else "cuda"
@@ -83,8 +83,6 @@ try:
         op_name="flashinfer_fp4_quantize",
         fake_impl=_flashinfer_fp4_quantize_fake,
     )
-except ImportError:
-    fp4_quantize = None
 
 
 class Fp4GemmRunnerBackend(Enum):
@@ -149,12 +147,14 @@ def initialize_fp4_gemm_config() -> None:
 
     backend = get_exec().kernel.fp4_gemm_runner_backend
     if backend == "auto":
-        if get_platform().is_sm100:
+        if get_platform().is_sm100 and get_platform().has_flashinfer:
             backend = "flashinfer_cutedsl"
         elif is_cuda() and (10, 0) > get_device_capability() >= (8, 0):
             backend = "marlin"
-        else:
+        elif get_platform().has_flashinfer:
             backend = "flashinfer_cutlass"
+        elif is_cuda() and get_device_capability() >= (8, 0):
+            backend = "marlin"
 
     FP4_GEMM_RUNNER_BACKEND = Fp4GemmRunnerBackend(backend)
 

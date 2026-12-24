@@ -84,6 +84,7 @@ from sglang.srt.arg_groups.moe_hook import (
     validate_deepep_v2_speculative_draft,
 )
 from sglang.srt.arg_groups.overrides import (
+    collect_model_override_declarations,
     declare_resolution,
     max_speculative_num_draft_tokens,
     resolution_result,
@@ -220,6 +221,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
         self,
         *,
         platform="blackwell",
+        flashinfer=True,
         checkpoint="modelopt_fp4",
         arch="MuseSparkForConditionalGeneration",
         draft_arch="DFlash2DraftModel",
@@ -250,6 +252,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
             patch.dict(os.environ),
             override_platform(
                 is_cuda=platform != "amd",
+                has_flashinfer=flashinfer and platform != "amd",
                 is_hip=platform == "amd",
                 is_sm100=platform == "blackwell",
                 is_sm90=platform == "hopper",
@@ -295,6 +298,9 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
 
     def test_megamoe_conditions_and_opt_out(self):
         self.assertTrue(self.resolve().enable_megamoe_for_layernorm_sp)
+        without_flashinfer = self.resolve(flashinfer=False)
+        self.assertFalse(without_flashinfer.enable_megamoe_for_layernorm_sp)
+        self.assertEqual(without_flashinfer.moe_runner_backend, "auto")
         self.assertTrue(
             self.resolve(disaggregation_mode="prefill").enable_megamoe_for_layernorm_sp
         )
@@ -444,6 +450,7 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     with (
                         override_platform(
                             is_cuda=True,
+                            has_flashinfer=True,
                             is_hip=False,
                             is_sm100=platform == "blackwell",
                             is_sm90=platform == "hopper",
@@ -557,6 +564,29 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
 
 
 class TestPrepareServerArgs(CustomTestCase):
+    def test_bailing_mixed_fp8_mxfp4_auto_runner_requires_flashinfer(self):
+        arch = "BailingMoeV3ForCausalLM"
+        hf_config = SimpleNamespace(architectures=[arch])
+
+        def declarations(**options):
+            args = ServerArgs(model_path="dummy", device="cuda", **options)
+            args._model_config = SimpleNamespace(
+                quantization="fp8", is_fp4_experts=True
+            )
+            return dict(collect_model_override_declarations(arch, args, hf_config))
+
+        with override_platform(is_sm100=True, is_hip=False, has_flashinfer=False):
+            with self.assertRaisesRegex(
+                ValueError, "MXFP4 experts requires FlashInfer"
+            ):
+                declarations()
+            self.assertEqual(declarations(moe_runner_backend="marlin"), {})
+
+        with override_platform(is_sm100=True, is_hip=False, has_flashinfer=True):
+            self.assertIn(
+                {"moe_runner_backend": "flashinfer_mxfp4"}, declarations().values()
+            )
+
     def test_optimistic_prefill_allows_l2_write_through_only(self):
         for policy, expected in (
             ("write_back", 2),
@@ -1324,6 +1354,39 @@ class TestPrepareServerArgs(CustomTestCase):
             )
         )
 
+    @override_platform(is_cuda=True, is_hip=False, is_npu=False, is_xpu=False)
+    def test_quantized_moe_defaults_respect_flashinfer_availability(self):
+        from sglang.srt.arg_groups.validation_hook import validate_flashinfer_backends
+
+        for quantization, sm, enabled, disabled in (
+            ("modelopt_fp4", 110, "flashinfer_cutlass", "marlin"),
+            ("modelopt_fp4", 120, "flashinfer_cutlass", "marlin"),
+            ("mxfp8", 100, "flashinfer_trtllm", "auto"),
+        ):
+            for available in (False, True):
+                with (
+                    self.subTest(quantization=quantization, sm=sm, available=available),
+                    override_platform(
+                        is_sm100=sm == 100,
+                        is_sm110=sm == 110,
+                        is_sm120=sm == 120,
+                        has_flashinfer=available,
+                    ),
+                ):
+                    args = ServerArgs(model_path="dummy", quantization=quantization)
+                    handle_missing_default_values(args)
+                    handle_moe_kernel_config(args)
+                    handle_speculative_decoding(args)
+                    validate_flashinfer_backends(args)
+                    for field in (
+                        "moe_runner_backend",
+                        "speculative_moe_runner_backend",
+                    ):
+                        self.assertEqual(
+                            resolution_result(args, field),
+                            enabled if available else disabled,
+                        )
+
     def test_moe_runner_backend_explicitness_ignores_resolved_defaults(self):
         # NVFP4 MoE layers refuse what FlashInfer CUTLASS cannot run yet only
         # when the user did not pick it, so the modelopt_fp4 default on SM120,
@@ -1334,7 +1397,7 @@ class TestPrepareServerArgs(CustomTestCase):
             handle_moe_kernel_config(args)
             return args
 
-        with override_platform(is_sm120=True):
+        with override_platform(is_sm120=True, has_flashinfer=True):
             for kwargs, backend, explicit in (
                 (dict(quantization="modelopt_fp4"), "flashinfer_cutlass", False),
                 (
@@ -1386,7 +1449,7 @@ class TestPrepareServerArgs(CustomTestCase):
 
         fp4 = dict(quantization="modelopt_fp4")
         explicit_cutlass = dict(fp4, moe_runner_backend="flashinfer_cutlass")
-        with override_platform(is_sm120=True):
+        with override_platform(is_sm120=True, has_flashinfer=True):
             for kwargs, draft_backend, explicit in (
                 (explicit_cutlass, "flashinfer_cutlass", True),
                 (
@@ -2419,6 +2482,47 @@ class TestHiSparseDsaBackendPolicy(CustomTestCase):
                 "dsa_decode_backend", defaults["dsa_decode_backend"]
             ),
         }
+
+    @override_platform(is_hip=False, is_xpu=False)
+    def test_glm_fp8_requires_flashinfer_on_sm12(self):
+        config = SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"])
+        for capability in ((12, 0), (12, 1)):
+            options = dict(
+                hf_config=config, capability=capability, enable_hisparse=False
+            )
+            with (
+                self.subTest(capability=capability),
+                override_platform(has_flashinfer=False),
+            ):
+                with self.assertRaisesRegex(ValueError, "GLM DSA.*requires FlashInfer"):
+                    self._resolve("fp8_e4m3", **options)
+            with (
+                self.subTest(capability=capability),
+                override_platform(has_flashinfer=True),
+            ):
+                resolved = self._resolve("fp8_e4m3", **options)
+                self.assertEqual(
+                    resolved["dsa_prefill_backend"], "flashinfer_sparse_mla"
+                )
+                self.assertEqual(
+                    resolved["dsa_decode_backend"], "flashinfer_sparse_mla"
+                )
+
+        with override_platform(has_flashinfer=False):
+            config.index_kpool = 4
+            explicit = dict(
+                dsa_prefill_backend="tilelang", dsa_decode_backend="tilelang"
+            )
+            self.assertEqual(
+                self._resolve(
+                    "fp8_e4m3",
+                    hf_config=config,
+                    capability=(12, 0),
+                    enable_hisparse=False,
+                    **explicit,
+                ),
+                explicit,
+            )
 
     @override_platform(is_hip=False, is_xpu=False)
     def test_hisparse_defaults_to_flashmla_sparse_on_cuda_bfloat16(self):

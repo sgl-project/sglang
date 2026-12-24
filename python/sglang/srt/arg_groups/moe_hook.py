@@ -533,6 +533,8 @@ def validate_flashinfer_megamoe_sm120(server_args: Any) -> None:
             "SM120: the default draft MoE runner (flashinfer_trtllm) is "
             "SM100-only. Set --speculative-moe-runner-backend explicitly."
         )
+    if not get_platform().has_flashinfer:
+        raise ValueError("SM120 MegaMoE requires enabled FlashInfer support.")
     try:
         from flashinfer.moe_ep import (  # noqa: F401
             Sm120_Mxfp4_Mxfp8_Bf16_Cake_MegaMoeConfig,

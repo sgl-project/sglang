@@ -19,8 +19,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils.device import is_flashinfer_available
+from sglang.srt.runtime_context import get_parallel, get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -262,7 +261,7 @@ def configure_logger(server_args, prefix: str = ""):
     if parent_process() is not None:
         logging.getLogger("huggingface_hub.utils._http").setLevel(logging.ERROR)
 
-    if is_flashinfer_available():
+    if get_platform().has_flashinfer:
         from flashinfer.jit.core import logger as flashinfer_logger
 
         flashinfer_logger.setLevel(logging.ERROR)

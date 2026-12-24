@@ -1054,6 +1054,7 @@ class DeepseekV2MoE(nn.Module):
             fc1_n = self.shared_experts.gate_up_proj.output_size_per_partition
             if (
                 get_platform().is_sm100
+                and get_platform().has_flashinfer
                 # The fused kernel bypasses the LoRA wrappers.
                 and not (get_lora().enable_lora or get_lora().lora_paths)
                 and isinstance(

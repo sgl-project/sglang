@@ -4,13 +4,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-from flashinfer import top_k as _flashinfer_top_k
 
 from sglang.kernels.ops.speculative.reject_sampling import (
     chain_speculative_sampling_triton,
 )
 from sglang.kernels.ops.speculative.top_p_mass import top_p_for_top_k_support
 from sglang.srt.environ import envs
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.speculative.dflash_utils import (
     _adjust_top_p_for_top_k,
     _get_or_create_chain_verify_buffers,
@@ -148,12 +148,14 @@ def _build_sparse_target_support_tensors(
     # Runs outside torch.compile: Dynamo cannot trace FlashInfer's stream-keyed
     # scratch-buffer lookup, which calls torch._C._cuda_getCurrentRawStream since 0.7.4.
     logits = next_token_logits.contiguous()
-    topk_logits, topk_ids = _flashinfer_top_k(
-        logits,
-        max_top_k,
-        sorted=True,
-        deterministic=False,
-    )
+    if get_platform().has_flashinfer:
+        from flashinfer import top_k
+
+        topk_logits, topk_ids = top_k(
+            logits, max_top_k, sorted=True, deterministic=False
+        )
+    else:
+        topk_logits, topk_ids = torch.topk(logits, max_top_k)
     adjusted_top_ps = None
     if top_ps is not None and _FUSED_TOP_P_MASS:
         adjusted_top_ps = top_p_for_top_k_support(

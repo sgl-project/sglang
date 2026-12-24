@@ -1271,7 +1271,7 @@ def is_mnnvl_fabric_device() -> bool:
 def is_fi_a2a_supported(
     *, dcp_size: int, tp_size: int, pp_size: int, nnodes: int
 ) -> bool:
-    if not get_platform().is_sm100:
+    if not (get_platform().has_flashinfer and get_platform().is_sm100):
         return False
     if is_mnnvl_fabric_device():
         return True
@@ -1460,7 +1460,7 @@ def get_compiler_backend(mode=None) -> str:
 def set_cuda_arch():
     if (
         current_platform.is_cuda() or current_platform.is_sail()
-    ) and is_flashinfer_available():
+    ) and get_platform().has_flashinfer:
         capability = torch.cuda.get_device_capability()
         arch = f"{capability[0]}.{capability[1]}"
         os.environ["FLASHINFER_CUDA_ARCH_LIST"] = (

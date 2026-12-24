@@ -5,13 +5,13 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    can_default_to_flashinfer_moe,
     model_config_of,
     register_dspark_dp_a2a_backends,
     resolving_view,
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import is_flashinfer_available
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         and quant.get("quant_method") == "fp8"
         and quant.get("weight_block_size") == [32, 32]
         and quant.get("scale_fmt") == "ue8m0"
-        and is_flashinfer_available()
+        and get_platform().has_flashinfer
     ):
         overrides["fp8_gemm_runner_backend"] = "flashinfer_cutedsl"
         logger.info("Use flashinfer_cutedsl for DeepSeek-V4.1 MXFP8 dense GEMMs.")
@@ -76,7 +76,7 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         f"Use dsv4 attention backend for {model_arch}, setting page_size to {page_size}."
     )
 
-    if cfg.moe_runner_backend == "auto":
+    if can_default_to_flashinfer_moe(cfg):
         model_config = model_config_of(server_args)
         # nvidia/DeepSeek-V4-Pro-NVFP4 uses the routed TRT-LLM runner.
         if model_config.nvfp4_moe_meta is not None:

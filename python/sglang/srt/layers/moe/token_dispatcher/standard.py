@@ -29,7 +29,7 @@ from sglang.srt.layers.moe.utils import (
     get_moe_runner_backend,
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
-from sglang.srt.runtime_context import get_lora, get_parallel
+from sglang.srt.runtime_context import get_lora, get_parallel, get_platform
 from sglang.srt.utils.device import get_device, is_hip
 
 _MASK_DP_PAD_MOE = _envs.SGLANG_OPT_MASK_DP_PAD_MOE.get()
@@ -37,19 +37,6 @@ _MASK_DP_PAD_TOPK_HIP = is_hip() and _envs.SGLANG_HIP_DP_MASK_PAD_TOPK.get()
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.utils import MoeRunnerBackendLike
-
-
-try:
-    from flashinfer import (
-        nvfp4_block_scale_interleave as nvfp4_block_scale_interleave_flashinfer,
-    )
-
-    from sglang.srt.layers.quantization.fp4_utils import (
-        fp4_quantize as fp4_quantize_flashinfer,
-    )
-except ImportError:
-    fp4_quantize_flashinfer = None
-    nvfp4_block_scale_interleave_flashinfer = None
 
 
 class GatheredMxfp8Scale(NamedTuple):
@@ -208,15 +195,12 @@ class StandardDispatcher(BaseDispatcher):
             hidden_states_scale = None
         elif needs_dp_allgather:
             # all-gather fp4 hidden states
-            if (
-                fp4_quantize_flashinfer is None
-                or nvfp4_block_scale_interleave_flashinfer is None
-            ):
-                raise RuntimeError(
-                    "FlashInfer fp4_quantize and nvfp4_block_scale_interleave "
-                    "are required for the flashinfer_cutlass FP4 all-gather "
-                    "path."
-                )
+            if not get_platform().has_flashinfer:
+                raise RuntimeError("FlashInfer is required for FP4 all-gather.")
+            from flashinfer import nvfp4_block_scale_interleave
+
+            from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
+
             global_scale = self.quant_config.get("input_global_scale", None)
             assert global_scale is not None, "input_global_scale is not set"
             topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
@@ -226,7 +210,7 @@ class StandardDispatcher(BaseDispatcher):
                 get_parallel().tp_group, disabled=not is_allocation_symmetric()
             ):
                 if hidden_states.shape[0] > 0:
-                    x, x_sf = fp4_quantize_flashinfer(
+                    x, x_sf = fp4_quantize(
                         hidden_states, global_scale, is_sf_swizzled_layout=False
                     )
                 else:
@@ -241,7 +225,7 @@ class StandardDispatcher(BaseDispatcher):
                 [topk_weights, topk_ids, x, x_sf], sizes=get_dp_global_num_tokens()
             )
             # TODO: fuse into cutlass moe
-            x_sf = nvfp4_block_scale_interleave_flashinfer(x_sf)
+            x_sf = nvfp4_block_scale_interleave(x_sf)
 
             hidden_states = x
             hidden_states_scale = x_sf

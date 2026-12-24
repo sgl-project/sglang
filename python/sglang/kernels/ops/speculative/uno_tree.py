@@ -16,8 +16,9 @@ from dataclasses import dataclass
 import torch
 import triton
 import triton.language as tl
-from flashinfer import top_k as _flashinfer_top_k
 from torch import Tensor
+
+from sglang.srt.runtime_context import get_platform
 
 
 @dataclass(frozen=True)
@@ -473,6 +474,8 @@ def build_uno_tree_proposal(
             "EAGLE's parent-list ABI cannot represent this UNO tree: "
             f"Q-1={max_nodes - 1} exceeds K*(depth-1)+1={parent_width}"
         )
+    if max_nodes > 1 and not get_platform().has_flashinfer:
+        raise RuntimeError("UNO tree construction requires enabled FlashInfer support")
     _temperature_rows(
         temperature,
         batch_size=batch_size,
@@ -527,6 +530,8 @@ def build_uno_tree_proposal(
 
     candidate_shape = (batch_size, num_depths, candidate_top_k)
     flat_logits = draft_logits.contiguous().view(batch_size * num_depths, vocab_size)
+    from flashinfer import top_k as _flashinfer_top_k
+
     flat_top_values, flat_top_token_ids = _flashinfer_top_k(
         flat_logits,
         candidate_top_k,

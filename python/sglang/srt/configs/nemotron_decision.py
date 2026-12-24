@@ -14,7 +14,6 @@ from transformers import PretrainedConfig
 from transformers.utils import cached_file
 
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils.device import is_flashinfer_available
 
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
@@ -79,7 +78,7 @@ def nemotron_decision_packing_error(
 
 
 def supports_packed_decision_device(device: str) -> bool:
-    return device == "cuda" and get_platform().is_cuda and is_flashinfer_available()
+    return device == "cuda" and get_platform().is_cuda and get_platform().has_flashinfer
 
 
 def load_nemotron_decision_config(model_path: str, revision: str | None) -> dict:

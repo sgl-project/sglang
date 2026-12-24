@@ -26,6 +26,7 @@ from sglang.srt.layers.attention.linear.selection import (
 )
 from sglang.srt.mem_cache.kv.layout.parts import ADDRESS_GRANULE_BYTES
 from sglang.srt.runtime_context import (
+    get_platform,
     mamba_cache_chunk_size,
 )
 from sglang.srt.utils import is_cuda
@@ -154,6 +155,8 @@ def _get_flashinfer_gdn_kernels():
         _flashinfer_gated_delta_rule_mtp, \
         _flashinfer_gated_delta_rule_decode, \
         _flashinfer_gated_delta_rule_mtp_bf16
+    if not get_platform().has_flashinfer:
+        return False, None, None, None, None
     if _flashinfer_gdn_available is None:
         try:
             os.environ.setdefault("FLASHINFER_DISABLE_VERSION_CHECK", "1")
@@ -198,6 +201,8 @@ def _context_parallel_sequence_counts(num_heads: int, device: torch.device) -> l
     """The sequence counts for which FlashInfer's automatic policy
     (``use_cp="auto"``) runs the context-parallel prefill with ``num_heads``
     local heads on ``device``; empty when it never does."""
+    if not get_platform().has_flashinfer:
+        return []
     try:
         from flashinfer.gdn_kernels.delta_rule_dsl.varlen_helper import (
             should_use_cp_host,

@@ -42,7 +42,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
     is_cuda,
-    is_flashinfer_available,
     is_gfx95_supported,
     is_gfx1250_supported,
 )
@@ -50,7 +49,7 @@ from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 _use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_cuda = is_cuda()
-_is_flashinfer_available = is_flashinfer_available()
+_is_flashinfer_available = get_platform().has_flashinfer
 _is_sm90_supported = _is_cuda and get_platform().is_sm90
 _is_sm100_supported = _is_cuda and get_platform().is_sm100
 _use_aiter = use_aiter()

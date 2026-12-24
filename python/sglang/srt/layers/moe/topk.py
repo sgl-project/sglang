@@ -75,6 +75,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_lora,
     get_parallel,
+    get_platform,
     get_server_args,
     process_model_config,
 )
@@ -229,10 +230,12 @@ def _use_aiter_topk_gating_softmax(
     )
 
 
-if _is_cuda:
-    try:
-        from flashinfer.fused_moe import fused_topk_deepseek as _fused_topk_deepseek
+fused_topk_deepseek = None
+if _is_cuda and get_platform().has_flashinfer and not _is_sail:
+    from flashinfer import fused_moe
 
+    _fused_topk_deepseek = getattr(fused_moe, "fused_topk_deepseek", None)
+    if _fused_topk_deepseek is not None:
         from sglang.srt.utils.custom_op import register_custom_op
 
         @register_custom_op(
@@ -262,8 +265,6 @@ if _is_cuda:
                 launch_with_pdl,
             )
 
-    except ImportError:
-        fused_topk_deepseek = None
 
 if _is_cuda or _is_hip or _is_xpu:
     if _is_xpu:

@@ -61,11 +61,14 @@ if _is_cuda:
         can_use_fused_qk_neox_rope,
     )
 
+if get_platform().has_flashinfer:
     # Resolved on first call: CUDA builds without FlashInfer must still import
     # this module.
     cudnn_batch_prefill_with_kv_cache = LazyImport(
         "flashinfer.prefill", "cudnn_batch_prefill_with_kv_cache"
     )
+
+if _is_cuda:
 
     def flash_attn_func(*args, ver: int = 3, **kwargs):
         if ver == 4:
@@ -1975,6 +1978,8 @@ class VisionAttention(nn.Module):
             backend = override_backend
         else:
             backend = _default_backend(passed_backend, head_size)
+        if backend == "flashinfer_cudnn" and not get_platform().has_flashinfer:
+            raise ValueError("flashinfer_cudnn requires enabled FlashInfer support")
         if backend == "fa3" and get_platform().is_blackwell:
             raise ValueError("The 'fa3' backend is not supported on Blackwell GPUs")
 

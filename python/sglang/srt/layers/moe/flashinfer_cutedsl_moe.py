@@ -3,21 +3,27 @@ from functools import lru_cache
 from typing import Optional
 
 import torch
-from flashinfer import (
-    scaled_fp4_grouped_quantize,
-    silu_and_mul_scaled_nvfp4_experts_quantize,
-)
-from flashinfer.cute_dsl.blockscaled_gemm import grouped_gemm_nt_masked
 
-_HAS_MASKED_GEMM_FUSED_SWIGLU_PARAMS = all(
-    name in inspect.signature(grouped_gemm_nt_masked).parameters
-    for name in (
-        "activation_type",
-        "a_per_token_scale",
-        "out_scale",
-        "out_global_scale",
+from sglang.srt.runtime_context import get_platform
+
+if get_platform().has_flashinfer:
+    from flashinfer import (
+        scaled_fp4_grouped_quantize,
+        silu_and_mul_scaled_nvfp4_experts_quantize,
     )
-)
+    from flashinfer.cute_dsl.blockscaled_gemm import grouped_gemm_nt_masked
+
+    _HAS_MASKED_GEMM_FUSED_SWIGLU_PARAMS = all(
+        name in inspect.signature(grouped_gemm_nt_masked).parameters
+        for name in (
+            "activation_type",
+            "a_per_token_scale",
+            "out_scale",
+            "out_global_scale",
+        )
+    )
+else:
+    _HAS_MASKED_GEMM_FUSED_SWIGLU_PARAMS = False
 
 
 @lru_cache(maxsize=None)
@@ -84,6 +90,9 @@ def flashinfer_cutedsl_moe_masked(
     Notes:
         - Assumes max(masked_m) == m.
     """
+
+    if not get_platform().has_flashinfer:
+        raise RuntimeError("Masked CuTe DSL MoE requires enabled FlashInfer support.")
 
     # === Assertions on dtypes ===
     assert w1.dtype == torch.uint8, f"w1 must be uint8 (fp4 packed), got {w1.dtype}"

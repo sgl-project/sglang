@@ -1,8 +1,8 @@
 import torch.distributed as dist
 
-from sglang.srt.utils import is_flashinfer_available
+from sglang.srt.runtime_context import get_platform
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     from flashinfer.comm.mnnvl import CommBackend
 else:
 

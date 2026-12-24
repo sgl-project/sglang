@@ -54,7 +54,12 @@ def _validate_features(cfg: Any, *, page_size: int) -> None:
 
 def _moe_runner_backend(cfg: Any) -> str:
     if cfg.moe_runner_backend == "auto":
-        return "flashinfer_trtllm_routed" if get_platform().is_sm100 else "triton"
+        platform = get_platform()
+        return (
+            "flashinfer_trtllm_routed"
+            if platform.is_sm100 and platform.has_flashinfer
+            else "triton"
+        )
     if cfg.moe_runner_backend not in ("triton", "flashinfer_trtllm_routed"):
         raise ValueError(
             "Step5 supports --moe-runner-backend triton or flashinfer_trtllm_routed"

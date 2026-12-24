@@ -37,6 +37,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.triton_utils import next_power_of_2
 
 logger = logging.getLogger(__name__)
@@ -176,7 +177,7 @@ def _route_kernel(
 
 
 def _trtllm_bf16_moe_supported(device: torch.device) -> bool:
-    if device.type != "cuda":
+    if device.type != "cuda" or not get_platform().has_flashinfer:
         return False
     # The TRT-LLM Gen BF16 MoE cubins are SM10x-only.
     if torch.cuda.get_device_capability(device)[0] != 10:

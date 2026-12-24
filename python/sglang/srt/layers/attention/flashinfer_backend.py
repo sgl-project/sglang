@@ -72,7 +72,7 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -86,7 +86,7 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._dynamo.config.suppress_errors = True
 
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     from flashinfer import (
         BatchDecodeWithPagedKVCacheWrapper,
         BatchPrefillWithPagedKVCacheWrapper,
@@ -370,6 +370,10 @@ class FlashInferAttnBackend(AttentionBackend):
         init_new_workspace: bool = False,
         window_kv_indptr_buf: Optional[torch.Tensor] = None,
     ):
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                f"{type(self).__name__} requires enabled FlashInfer support."
+            )
         super().__init__()
         self.prefill_backend = "fa2"
         self.decode_backend = "fa2"
@@ -3091,20 +3095,21 @@ def should_use_tensor_core(
     if forced is not None:
         return forced
 
-    # Try to use _grouped_size_compiled_for_decode_kernels if available
-    # This is for flashinfer <=0.1.6. Otherwise, there is an accuracy bug
-    try:
-        from flashinfer.decode import _grouped_size_compiled_for_decode_kernels
+    if get_platform().has_flashinfer:
+        # Try to use _grouped_size_compiled_for_decode_kernels if available
+        # This is for flashinfer <=0.1.6. Otherwise, there is an accuracy bug
+        try:
+            from flashinfer.decode import _grouped_size_compiled_for_decode_kernels
 
-        if not _grouped_size_compiled_for_decode_kernels(
-            num_attention_heads,
-            num_kv_heads,
-        ):
-            return True
-        else:
-            return False
-    except (ImportError, AttributeError):
-        pass
+            if not _grouped_size_compiled_for_decode_kernels(
+                num_attention_heads,
+                num_kv_heads,
+            ):
+                return True
+            else:
+                return False
+        except (ImportError, AttributeError):
+            pass
 
     # Calculate GQA group size
     gqa_group_size = num_attention_heads // num_kv_heads

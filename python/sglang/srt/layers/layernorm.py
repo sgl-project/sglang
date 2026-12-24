@@ -33,11 +33,10 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
     cpu_has_amx_support,
     is_cuda,
-    is_flashinfer_available,
     is_hip,
     is_mlu,
     is_musa,
@@ -48,7 +47,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
 _is_cuda = is_cuda()
-_is_flashinfer_available = is_flashinfer_available()
+_is_flashinfer_available = get_platform().has_flashinfer
 _is_hip = is_hip()
 _is_musa = is_musa()
 _is_npu = is_npu()

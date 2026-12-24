@@ -100,6 +100,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
 
     is_cuda: bool
     is_npu: bool
+    has_flashinfer: bool
     device_capability: Optional[tuple[int, int]]
     cuda_version: Optional[str]
     # Probed last: it imports FlashInfer modules and sets a process
@@ -110,6 +111,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
     @classmethod
     def probe(cls) -> LinearAttnPlatformFacts:
         from sglang.srt.platforms import current_platform
+        from sglang.srt.runtime_context import get_platform
         from sglang.srt.utils import is_cuda, is_npu, is_sail
 
         def flashinfer_gdn_prefill_available() -> bool:
@@ -123,6 +125,7 @@ class LinearAttnPlatformFacts(msgspec.Struct, frozen=True, kw_only=True):
         return cls(
             is_cuda=cuda,
             is_npu=is_npu(),
+            has_flashinfer=get_platform().has_flashinfer,
             device_capability=(
                 tuple(torch.cuda.get_device_capability()) if cuda else None
             ),
@@ -290,7 +293,7 @@ def _gdn_prefill_default(
     ):
         return None
 
-    if not platform.flashinfer_gdn_prefill_available():
+    if not platform.has_flashinfer or not platform.flashinfer_gdn_prefill_available():
         return None
 
     rank0_log(f"Defaulting SM{sm_major}0 GDN prefill backend to FlashInfer.")
@@ -309,7 +312,8 @@ def _kda_prefill_default(
     if platform.kda_prefill_backend is not None:
         return platform.kda_prefill_backend
     if (
-        not launch.deterministic_inference
+        platform.has_flashinfer
+        and not launch.deterministic_inference
         and not launch.two_batch_overlap
         and not launch.full_prefill_cuda_graph
         and platform.is_cuda

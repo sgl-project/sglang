@@ -445,13 +445,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
             create_decision_encoder,
         )
 
-        self.enterContext(override_platform(is_cuda=True))
-        self.enterContext(
-            patch(
-                "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
-                return_value=True,
-            )
-        )
+        self.enterContext(override_platform(is_cuda=True, has_flashinfer=True))
         self.enterContext(get_context().override_server_args(device="cuda"))
         self._separator_encoder()
         model_config = SimpleNamespace(
@@ -500,11 +494,7 @@ class TestNemotronDecisionEncoding(CustomTestCase):
         ):
             with (
                 self.subTest(is_cuda=is_cuda, device=device, flashinfer=flashinfer),
-                override_platform(is_cuda=is_cuda),
-                patch(
-                    "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
-                    return_value=flashinfer,
-                ),
+                override_platform(is_cuda=is_cuda, has_flashinfer=flashinfer),
                 get_context().override_server_args(device=device),
             ):
                 encoder = create_decision_encoder(model_config, self.tokenizer, 4096)

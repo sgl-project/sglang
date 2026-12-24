@@ -45,6 +45,7 @@ class SchedulerActor:
         dp_rank: Optional[int],
         dist_init_addr: Optional[str] = None,
     ):
+        from sglang.srt.arg_groups.validation_hook import validate_flashinfer_backends
         from sglang.srt.environ import envs
         from sglang.srt.managers.scheduler import (
             Scheduler,
@@ -78,6 +79,7 @@ class SchedulerActor:
             actual_gpu_id = gpu_id
             logger.info(f"[TP{tp_rank}] Using passed gpu_id: {gpu_id}")
 
+        validate_flashinfer_backends(server_args, ray_worker=True)
         dp_rank = resolve_spawn_dp_rank(dp_rank)
 
         # This actor takes the place of run_scheduler_process, which is where

@@ -249,9 +249,7 @@ class TestFlashInferCommFusion(CustomTestCase):
                     )
 
                     with (
-                        patch.object(
-                            fusion, "is_flashinfer_available", return_value=True
-                        ),
+                        override_platform(has_flashinfer=True),
                         get_parallel().override(attn_tp_size=world_size),
                         patch.object(
                             fusion, "ensure_workspace_initialized", return_value=True

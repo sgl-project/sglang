@@ -16,6 +16,7 @@ from sglang.srt.lora.moe.base_gemm_provider.base import (
     prepare_buffer,
 )
 from sglang.srt.lora.moe.quant_info import MoeLoraNvFp4A16QuantInfo
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.lora.workspace import LoraWorkspace
@@ -67,6 +68,10 @@ class CuteDslNvFp4W4A16Provider(MoeBaseProvider):
     derived_base_weights = "packed block-scale atoms"
 
     def __init__(self, quant_info: MoeLoraNvFp4A16QuantInfo):
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                "CuTe DSL W4A16 LoRA requires FlashInfer. Use --moe-runner-backend lora_marlin."
+            )
         device = quant_info.w13_weight.device
         capability = torch.cuda.get_device_capability(device)
         if capability[0] != 10:

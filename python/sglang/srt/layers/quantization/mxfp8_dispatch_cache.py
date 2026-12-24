@@ -9,10 +9,12 @@ from inspect import Parameter, signature
 
 from packaging.version import InvalidVersion, Version
 
-try:
+from sglang.srt.runtime_context import get_platform
+
+if get_platform().has_flashinfer:
     from flashinfer import __version__ as flashinfer_version
     from flashinfer.gemm import gemm_base
-except ImportError:
+else:
     flashinfer_version = ""
     gemm_base = None
 

@@ -104,15 +104,9 @@ def _make_per_tensor_scale_parameter(
     return scale
 
 
-try:
+enable_flashinfer_fp4_gemm = get_platform().has_flashinfer
+if enable_flashinfer_fp4_gemm:
     from flashinfer import mm_fp4 as flashinfer_fp4_gemm
-    from flashinfer import reorder_rows_for_gated_act_gemm, shuffle_matrix_sf_a
-
-    enable_flashinfer_fp4_gemm = True
-except ImportError:
-    enable_flashinfer_fp4_gemm = False
-    reorder_rows_for_gated_act_gemm = None
-    shuffle_matrix_sf_a = None
 
 # Initialize logger for the module
 logger = logging.getLogger(__name__)
@@ -2722,12 +2716,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         """The explicit backend, or what ``auto`` means on this worker's GPU for
         W4A4 and W4A16 layers alike: Marlin on SM80 to SM99, TRT-LLM on
         SM100-family GPUs and FlashInfer CUTLASS on SM11x and SM12x.
+        Without FlashInfer, use Marlin on SM80 and newer.
         Layers that an unrequested CUTLASS cannot run yet stop at load."""
         backend = moe_runner_backend
         if backend.is_auto():
             capability = _worker_device_capability() if is_cuda() else (0, 0)
-            backend = MoeRunnerBackend.FLASHINFER_TRTLLM
-            if (8, 0) <= capability < (10, 0):
+            if (8, 0) <= capability < (10, 0) or not get_platform().has_flashinfer:
                 backend = MoeRunnerBackend.MARLIN
             elif capability[0] in (11, 12):
                 parallel = get_parallel()
@@ -2742,6 +2736,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                         "--speculative-moe-runner-backend marlin too if it was passed."
                     )
                 backend = MoeRunnerBackend.FLASHINFER_CUTLASS
+            else:
+                backend = MoeRunnerBackend.FLASHINFER_TRTLLM
             logger.info_once(f"ModelOpt NVFP4 MoE: auto uses {backend.value}")
         if self.quant_config.is_w4a16 and not _keeps_w4a16_activations(backend):
             logger.warning_once(
@@ -3342,11 +3338,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
 
         # Weight processing based on strategy
-        if (
-            self.enable_flashinfer_trtllm_moe
-            and reorder_rows_for_gated_act_gemm is not None
-            and shuffle_matrix_sf_a is not None
-        ):
+        if self.enable_flashinfer_trtllm_moe and enable_flashinfer_fp4_gemm:
             # FlashInfer TRTLLM processing - handles both w13 and w2
             self._align_fp4_moe_weights_for_flashinfer_trtllm(layer)
             # TRTLLM doesn't read *_blockscale_swizzled; alias to free the

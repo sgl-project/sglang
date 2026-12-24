@@ -44,6 +44,10 @@ def _flashinfer_fallback(
     one the HALOps load path keeps in ``weight_scale_inv``, so swizzle here: this
     is the cold path by construction and the scale is ``[N, K // 32]`` bytes.
     """
+    if not get_platform().has_flashinfer:
+        raise RuntimeError(
+            "HALOps MXFP8 has no tile for this GEMM and its fallback requires FlashInfer."
+        )
     if weight_scale_fallback is None:
         raise RuntimeError(
             "HALOps MXFP8 has no tile for this GEMM and no canonical UE8M0 weight "

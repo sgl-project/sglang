@@ -25,7 +25,12 @@ from sglang.srt.models.qwen3_moe import (
     Qwen3MoeModel,
     Qwen3MoeSparseMoeBlock,
 )
-from sglang.srt.runtime_context import attention_backends, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    attention_backends,
+    get_exec,
+    get_parallel,
+    get_platform,
+)
 
 
 class FlintMLP(Qwen2MoeMLP):
@@ -263,6 +268,8 @@ class FlintForCausalLM(Qwen3MoeForCausalLM):
 
 
 def _require_flashinfer_cuda_norm() -> None:
+    if not get_platform().has_flashinfer:
+        return
     norm = sys.modules.get("flashinfer.norm")
     if norm is None:
         return

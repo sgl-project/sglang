@@ -7,6 +7,7 @@ from typing import Optional
 
 import torch
 
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import (
     is_cuda,
     is_gfx95_supported,
@@ -18,10 +19,8 @@ from sglang.srt.utils.device import (
 _is_npu = is_npu()
 _align_logits = is_cuda() or is_hip()
 
-try:
+if get_platform().has_flashinfer:
     import flashinfer.comm  # noqa: F401
-except ImportError:
-    pass
 
 try:
     import tilelang

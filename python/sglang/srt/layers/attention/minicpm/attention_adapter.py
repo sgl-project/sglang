@@ -10,7 +10,7 @@ from sglang.srt.layers.attention.flashattention_backend import FlashAttentionBac
 from sglang.srt.layers.attention.minicpm.sparse_utils import (
     MiniCPMSparseMetadata,
 )
-from sglang.srt.utils import is_flashinfer_available
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -87,7 +87,7 @@ class MiniCPMFlashInferAdapter:
         page_size: int,
         max_kv_tokens_per_row: int,
     ):
-        if not is_flashinfer_available():
+        if not get_platform().has_flashinfer:
             raise RuntimeError("minicpm_flashinfer requires the flashinfer package.")
 
         from sglang.srt.layers.attention.flashinfer_backend import (

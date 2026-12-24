@@ -548,6 +548,7 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
         backend_str = (
             "torch"
             if get_exec().deterministic.enable_deterministic_inference
+            or not get_platform().has_flashinfer
             else "cutedsl"
         )
 
@@ -576,6 +577,10 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
             _hopper_bf16_tiny_gemv = hopper_bf16_tiny_gemv
             _use_hopper_bf16_tiny_gemv = use_hopper_bf16_tiny_gemv
     elif backend.is_cutedsl():
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                "--bf16-gemm-backend cutedsl requires enabled FlashInfer support"
+            )
         if get_exec().deterministic.enable_deterministic_inference:
             raise ValueError(
                 "--bf16-gemm-backend cutedsl is batch-size dependent and cannot "
@@ -649,7 +654,8 @@ def initialize_bf16_gemm_config(model_architectures: Sequence[str] = ()) -> None
 
         _sm12x_bf16_gemv = sm12x_bf16_gemv
         _use_sm12x_bf16_gemv = use_sm12x_bf16_gemv
-        _b12x_bf16_gemv = b12x_bf16_gemv
+        if get_platform().has_flashinfer:
+            _b12x_bf16_gemv = b12x_bf16_gemv
 
     # Qwen models on SM120: one request's rows are one decode token, or its
     # speculative verify tokens.
@@ -975,7 +981,7 @@ def sm12x_fp32_lm_head(
     x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor]
 ) -> torch.Tensor:
     """FP32 logits of a BF16 LM head for sm12x_fp32_lm_head_applies operands."""
-    if x.numel() != x.shape[-1]:
+    if _b12x_bf16_gemv is None or x.numel() != x.shape[-1]:
         return _sm12x_bf16_gemv(x, weight, out_dtype=torch.float32, out=out)
     # One row: b12x's SIMT GEMV errs 4.1e-7 vs 7.4e-7 for cuBLAS and 1.2e-5 for
     # the Triton GEMV (2304 -> 201024, FP64 reference), at the same 608 us on RTX

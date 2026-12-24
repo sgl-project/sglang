@@ -31,11 +31,10 @@ from sglang.srt.layers.moe.utils import (
     get_deepep_output_dtype,
     is_tbo_enabled,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_parallel, get_platform
 from sglang.srt.utils import (
     get_cuda_version,
     is_blackwell,
-    is_flashinfer_available,
     is_hip,
     is_npu,
     is_sail,
@@ -94,7 +93,7 @@ def _set_nvshmem_qp_depth(num_max_dispatch_tokens_per_rank: int) -> None:
 
 
 def _is_mnnvl_fabric_supported() -> bool:
-    if not is_flashinfer_available():
+    if not get_platform().has_flashinfer:
         return False
 
     from flashinfer.comm.mnnvl import is_mnnvl_fabric_supported
@@ -123,6 +122,8 @@ def _quantize_per_token_nvfp4(
             torch.empty((0, hidden // 16), dtype=torch.uint8, device=device),
             torch.empty((0,), dtype=torch.float32, device=device),
         )
+    if not get_platform().has_flashinfer:
+        raise RuntimeError("DeepEP per-token NVFP4 quantization requires FlashInfer.")
     from flashinfer import SfLayout, nvfp4_quantize
     from flashinfer.quantization.nvfp4_quantization_utils import (
         nvfp4_per_token_scale_inv,

@@ -63,6 +63,7 @@ from sglang.srt.layers.attention.vision import (
     resolve_seqlens,
 )
 from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
 
@@ -173,6 +174,8 @@ def _fa4_available() -> bool:
 
 @functools.lru_cache(maxsize=1)
 def _flashinfer_cudnn_available() -> bool:
+    if not get_platform().has_flashinfer:
+        return False
     try:
         from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache  # noqa: F401
     except ImportError:
