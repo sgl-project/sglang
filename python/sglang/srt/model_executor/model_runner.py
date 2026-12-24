@@ -981,6 +981,11 @@ class ModelRunner:
             ),
         )
         allocate_mega_moe_buffers(self.model)
+        # Replicated full-head Q weights are persistent. Gather them before the
+        # KV-cache budget is profiled so they are charged like model weights
+        # instead of eating the runtime headroom (and triggering allocator OOM
+        # retries under long-context load).
+        self._maybe_prepare_replicated_q_proj()
 
     def init_memory_saver_adapter(self):
         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
@@ -1499,8 +1504,7 @@ class ModelRunner:
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
         check_verify_scratch_writers(self)
 
-        if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
-            self._prepare_replicated_q_proj()
+        self._maybe_prepare_replicated_q_proj()
         if get_parallel().dcp_enabled:
             # The owned route reads the replicated buffers prepared above.
             init_dcp_prefill_crossover(
@@ -1509,10 +1513,17 @@ class ModelRunner:
                 partial_dtype=self.dtype,
             )
 
+    def _maybe_prepare_replicated_q_proj(self) -> None:
+        parallel = get_parallel()
+        if parallel.dcp_enabled and parallel.dcp_replicate_q_proj:
+            self._prepare_replicated_q_proj()
+
     def _prepare_replicated_q_proj(self) -> None:
         # --dcp-replicate-q-proj: gather each rank's attn_tp head-shard of
         # q_b_proj / w_kc into full-head buffers once here (pre-capture) so the
         # MLA decode path can skip the per-layer Q all-gather.
+        if getattr(self, "_dcp_replicated_q_proj_prepared", False):
+            return
         from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
         dcp_group = get_parallel().dcp_group
@@ -1592,6 +1603,7 @@ class ModelRunner:
                 if w_vc is not None:
                     m.w_vc_qrep = dcp_group.all_gather(w_vc, dim=0)
             n_prepared += 1
+        self._dcp_replicated_q_proj_prepared = True
         logger.info(
             "dcp_replicate_q_proj: prepared full-head Q weights for %d MLA layers",
             n_prepared,

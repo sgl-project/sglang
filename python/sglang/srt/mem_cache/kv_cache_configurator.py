@@ -532,6 +532,9 @@ class KVCacheConfigurator:
     # The mamba state pool is a VA reservation backed after capture, its slot
     # count split from the post-capture budget with the KV pool's.
     post_capture_mamba_active: bool = field(init=False, default=False)
+    # Fixed runtime memory reserved beside the KV pool (NPU DCP gather/collective
+    # buffers). Kept so startup can compare it against the actual free HBM.
+    runtime_reserve_gb: float = field(init=False, default=0.0)
 
     @property
     def use_combined_kv_buffer(self) -> bool:
@@ -3895,6 +3898,7 @@ class KVCacheConfigurator:
         )
 
         slack_gb = pre_model_load_memory * (1 - get_schedule().mem_fraction_static)
+        runtime_reserve_gb = 0.0
         if (
             self.device == "npu"
             and not self.is_draft_worker
@@ -3922,10 +3926,12 @@ class KVCacheConfigurator:
                 kv_element_size=self.kv_cache_dtype.itemsize,
                 page_size=get_schedule().page_size,
             )
-            slack_gb += gather_bytes / (1 << 30)
+            runtime_reserve_gb = gather_bytes / (1 << 30)
+            slack_gb += runtime_reserve_gb
             logger.info(
-                "NPU DCP runtime gather reserve: %.3f GiB", gather_bytes / (1 << 30)
+                "NPU DCP runtime gather reserve: %.3f GiB", runtime_reserve_gb
             )
+        self.runtime_reserve_gb = runtime_reserve_gb
         # Every prefill batch fits a captured bucket when batches are capped at the
         # request slots; the exemption also needs an explicit Mamba size: a larger
         # rest_memory would otherwise auto-size a bigger physical Mamba pool below.
@@ -3972,16 +3978,29 @@ class KVCacheConfigurator:
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
-            # The multimodal reservation, draft KV ring, and DFLY buffers come
-            # out of the budget at any fraction, so the fraction has to leave
-            # room for them as well as for the weights.
-            reserved_gb = mm_reservation_gb + draft_kv_ring_gb + hyv4_dfly_buffer_gb
+            # The multimodal reservation, draft KV ring, DFLY buffers, and
+            # runtime gather reserve come out of the budget at any fraction, so
+            # the fraction has to leave room for them as well as for weights.
+            reserved_gb = (
+                mm_reservation_gb
+                + draft_kv_ring_gb
+                + hyv4_dfly_buffer_gb
+                + runtime_reserve_gb
+            )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
             suggested_mem_fraction_static = (
                 math.ceil(minimum_mem_fraction_static * 1000) / 1000
             )
+            runtime_hint = ""
+            if runtime_reserve_gb > 0:
+                runtime_hint = (
+                    f" The NPU runtime gather reserve alone needs "
+                    f"{runtime_reserve_gb:.2f} GB; lowering --max-total-tokens, "
+                    f"--dcp-size, or passing --no-dcp-replicate-q-proj can "
+                    f"reduce it."
+                )
             raise ValueError(
                 f"Loaded weights leave no GPU memory for the KV cache under "
                 f"--mem-fraction-static={get_schedule().mem_fraction_static}. "
@@ -3989,9 +4008,10 @@ class KVCacheConfigurator:
                 f"{suggested_mem_fraction_static:.3f} "
                 f"(minimum viable = 1 - (available - reserved)/pre = "
                 f"{minimum_mem_fraction_static:.4f}, with {reserved_gb:.2f} GB "
-                f"reserved for multimodal allocations, the draft KV ring, and "
-                f"DFLY buffers). "
+                f"reserved for multimodal allocations, the draft KV ring, "
+                f"DFLY buffers, and runtime gather/collective reserves). "
                 f"If using speculative decoding, draft weights are now counted."
+                f"{runtime_hint}"
             )
 
         return int(rest_memory * (1 << 30))  # return in bytes
