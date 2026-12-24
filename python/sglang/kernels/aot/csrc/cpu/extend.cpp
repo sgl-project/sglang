@@ -6,12 +6,29 @@ namespace {
 
 // Cap the scaled scores before masking: tanh would turn a masked -inf into
 // a finite score. Both the cached prefix and the new keys use this transform.
-inline void apply_logit_cap(float* scores, int rows, int cols, int stride, float sm_scale, float logit_cap) {
+C10_NOINLINE void apply_logit_cap(
+    float* scores,
+    int rows,
+    int cols,
+    int stride,
+    float sm_scale,
+    float logit_cap,
+    int query_start,
+    int64_t window,
+    bool causal) {
   using Vec = at::vec::Vectorized<float>;
   const Vec scale(sm_scale), cap(logit_cap), inv_cap(1.f / logit_cap);
   for (int row = 0; row < rows; ++row) {
-    float* ptr = scores + row * stride;
-    at::vec::map<float>([=](Vec x) { return cap * (x * scale * inv_cap).tanh(); }, ptr, ptr, cols);
+    // query_start is relative to the first key in this tile. Skip tanh on
+    // scores that the window or the causal mask will discard.
+    const int end = query_start + row + 1;
+    const int first = window > 0 && end > window ? end - window : 0;
+    const int last = causal ? std::min(end, cols) : cols;
+    if (first >= last) {
+      continue;
+    }
+    float* ptr = scores + row * stride + first;
+    at::vec::map<float>([=](Vec x) { return cap * (x * scale * inv_cap).tanh(); }, ptr, ptr, last - first);
   }
 }
 
@@ -201,7 +218,9 @@ void extend_attention_kernel_impl(
             /* C     */ s_i);
 
         if (logit_cap > 0.f) {
-          apply_logit_cap(s_i, m_size, n_size, BLOCK_N, qk_scale, logit_cap);
+          const int query_start = seq_len_prefix + m - n;
+          apply_logit_cap(
+              s_i, m_size, n_size, BLOCK_N, qk_scale, logit_cap, query_start, sliding_window_size, kv_from_cache);
         }
         for (int row = 0; row < m_size; ++row) {
           bool row_is_empty = false;
@@ -290,7 +309,8 @@ void extend_attention_kernel_impl(
               /* C     */ s_i);
 
           if (logit_cap > 0.f) {
-            apply_logit_cap(s_i, m_size, n_size, BLOCK_N, qk_scale, logit_cap);
+            apply_logit_cap(
+                s_i, m_size, n_size, BLOCK_N, qk_scale, logit_cap, m - n, sliding_window_size, is_causal && !tree_mask);
           }
           // apply tree mask (speculative TARGET_VERIFY) or causal mask
           if (tree_mask != nullptr) {
