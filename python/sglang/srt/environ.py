@@ -2370,6 +2370,9 @@ class Envs:
     SGLANG_BATCH_TOKENIZER_OUTPUTS = EnvBool(True)
     # Encode long rendered chat prompts as chunks on the tokenizers thread pool.
     SGLANG_PARALLEL_PROMPT_ENCODE = EnvBool(True)
+    # Token budget per tokenizer for long rendered chat prompts. Zero disables
+    # caching. Positive values retain prompt text and IDs across requests.
+    SGLANG_RENDERED_PROMPT_CACHE_TOKENS = EnvInt(0)
     # Shorter prompts use the single-call encode; below this the gain is eaten
     # by rayon dispatch and the id merge.
     SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS = EnvInt(32768)
