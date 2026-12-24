@@ -637,7 +637,13 @@ def _choose_num_kv_splits(
 
 
 @functools.cache
-def _num_sms(device_index: int) -> int:
+def _num_sms(device_type: str, device_index: int) -> int:
+    if device_type == "npu":
+        try:
+            props = torch.npu.get_device_properties(device_index)
+            return int(getattr(props, "cube_core_num", 0) or 24)
+        except Exception:
+            return 24
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
@@ -719,7 +725,7 @@ def _run_sparse_mqa(
     num_head_groups = triton.cdiv(h_q, block_h)
     index_topk = indices.shape[2]
     if num_splits is None or num_splits <= 0:
-        sm_count = _num_sms(q.device.index)
+        sm_count = _num_sms(q.device.type, q.device.index or 0)
         num_splits = _choose_num_kv_splits(s_q, num_head_groups, index_topk, sm_count)
     else:
         num_splits = min(num_splits, _MAX_KV_SPLITS)

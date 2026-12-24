@@ -44,6 +44,7 @@ from sglang.srt.model_executor.runner_utils.capture_mode import (
     get_capture_attention_variant,
 )
 from sglang.srt.runtime_context import get_exec, get_memory
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -106,6 +107,8 @@ def _mqa_schedule(lens: torch.Tensor, num_sms: int):
 
 
 def _select_kernels() -> str:
+    if is_npu():
+        return "triton"
     if torch.cuda.get_device_capability()[0] == 10:
         try:
             from sglang.kernels.ops.attention.flash_mla_interface import has_sparse_mqa
@@ -158,9 +161,12 @@ class SparseMqaAttnBackend(AttentionBackend):
             )
         # Score columns covered by the 64-key page table of a req_to_token row.
         self.score_width = -(-self.req_to_token.shape[1] // INDEX_PAGE) * INDEX_PAGE
-        from sglang.srt.layers.attention.dsa.utils import resolve_num_sms
+        if is_npu():
+            self.num_sms = 0
+        else:
+            from sglang.srt.layers.attention.dsa.utils import resolve_num_sms
 
-        self.num_sms = resolve_num_sms()
+            self.num_sms = resolve_num_sms()
         self.deterministic = get_exec().deterministic.enable_deterministic_inference
         # A restored prefix can occupy different physical pages.
         self.ordered = (
@@ -208,27 +214,32 @@ class SparseMqaAttnBackend(AttentionBackend):
                 )
                 return
             chunk = _score_chunk_size(self.score_width)
-            from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
-
+            npu = is_npu()
             pages = self.req_to_token[:, ::INDEX_PAGE][req] // INDEX_PAGE
-            planned = self.index_topk == 2048 and not self.ordered
+            planned = (not npu) and self.index_topk == 2048 and not self.ordered
             if mode.is_target_verify() and planned:
                 # Reuse the same per-query block table across all verify layers.
                 pages = pages[rows.requests]
+            if planned:
+                from sglang.kernels.ops.attention.dsv4.topk import plan_topk_v2
+
+                topk_plans = tuple(
+                    plan_topk_v2(rows.context_lens[i : i + chunk])
+                    for i in range(0, count, chunk)
+                )
+            else:
+                topk_plans = ()
             self._decode = SparseMqaDecodeMetadata(
                 rows=rows,
                 pages=pages,
                 starts=torch.zeros_like(rows.context_lens)
-                if self.index_topk == 2048 and not planned
+                if (not npu) and self.index_topk == 2048 and not planned
                 else None,
                 topk_lens=rows.context_lens.clamp(max=self.index_topk),
-                topk_plans=tuple(
-                    plan_topk_v2(rows.context_lens[i : i + chunk])
-                    for i in range(0, count, chunk)
-                )
-                if planned
-                else (),
-                schedules=tuple(
+                topk_plans=topk_plans,
+                schedules=()
+                if npu
+                else tuple(
                     _mqa_schedule(rows.context_lens[i : i + chunk], self.num_sms)
                     for i in range(0, count, chunk)
                 ),
@@ -559,8 +570,9 @@ class SparseMqaAttnBackend(AttentionBackend):
         )
         # A shared prefix counts once per request. Bound packed K to 128 MiB
         # and stay below the gather kernel's signed 32-bit byte offsets.
+        npu = is_npu()
         total = int(forward_batch.seq_lens_cpu.sum()) if max_len is not None else 0
-        packed = 0 < total <= 1 << 20 and self.index_topk == 2048
+        packed = (not npu) and 0 < total <= 1 << 20 and self.index_topk == 2048
         if packed:
             import deep_gemm
 
@@ -612,11 +624,56 @@ class SparseMqaAttnBackend(AttentionBackend):
                     else page_table[requests],
                     context_lens=context_lens,
                     score_width=width,
-                    schedule=decode.schedules[start // chunk]
-                    if decode
-                    else _mqa_schedule(context_lens, self.num_sms),
+                    schedule=None
+                    if npu
+                    else (
+                        decode.schedules[start // chunk]
+                        if decode
+                        else _mqa_schedule(context_lens, self.num_sms)
+                    ),
                 )
-            if decode and decode.topk_plans:
+            if npu:
+                max_cols = self.req_to_token.shape[1]
+                req_rows = req[requests].long().unsqueeze(1)
+                if self.ordered:
+                    from sglang.srt.layers.attention.dsa.kpool_fp8_index import (
+                        _deterministic_group_topk,
+                    )
+
+                    pos = _deterministic_group_topk(
+                        scores,
+                        context_lens.clamp(max=max_cols),
+                        self.index_topk,
+                        None,
+                    )
+                    valid = (pos >= 0) & (pos < max_cols)
+                    safe_pos = pos.masked_fill(~valid, 0)
+                    slots[part] = self.req_to_token[req_rows, safe_pos].masked_fill_(
+                        ~valid, -1
+                    )
+                else:
+                    width = scores.shape[1]
+                    pos_idx = torch.arange(width, device=scores.device)
+                    clamped_lens = context_lens.clamp(max=max_cols)
+                    valid_mask = pos_idx.unsqueeze(0) < clamped_lens.unsqueeze(1)
+                    masked_scores = scores.masked_fill(~valid_mask, float("-inf"))
+                    k = min(self.index_topk, width)
+                    top_vals, top_pos = torch.topk(masked_scores, k, dim=-1)
+                    valid_top = (
+                        torch.isfinite(top_vals)
+                        & (top_pos < clamped_lens.unsqueeze(1))
+                        & (top_pos < max_cols)
+                    )
+                    safe_pos = top_pos.masked_fill(~valid_top, 0)
+                    gathered = self.req_to_token[req_rows, safe_pos].masked_fill_(
+                        ~valid_top, -1
+                    )
+                    if k < self.index_topk:
+                        slots[part].fill_(-1)
+                        slots[part][:, :k] = gathered
+                    else:
+                        slots[part] = gathered
+            elif decode and decode.topk_plans:
                 topk_transform_paged_v2(
                     scores,
                     context_lens,
@@ -671,7 +728,7 @@ class SparseMqaAttnBackend(AttentionBackend):
         if fmha and not self.ordered:
             # Single-request FMHA uses identical logical offsets for K and V.
             return torch.stack((slots, slots), dim=1)
-        if self.index_topk == 2048 and self.ordered:
+        if self.index_topk == 2048 and self.ordered and not npu:
             return ordered_sparse_mqa_slots(
                 slots,
                 rows.context_lens,
