@@ -40,6 +40,10 @@ from sglang.srt.managers.req import LaunchedPrefillKV, Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.pp_launch_window import PPLaunchWindow
+from sglang.srt.managers.scheduler_components.pp_load_verdicts import (
+    MAX_VERDICT_ROWS,
+    PPLoadVerdicts,
+)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -205,6 +209,11 @@ class PPBatchMetadata:
     # Rank-local: whether the result stays on each stage. Decided once, at launch.
     pd_local_result: bool = False
 
+    @property
+    def awaits_load_verdict(self) -> bool:
+        """Whether a local result still needs the verdict the ring would bring."""
+        return self.pd_local_result and self.linker_load_reqs is not None
+
 
 class SchedulerPPMixin:
     _pp_flush_probe = False
@@ -231,6 +240,8 @@ class SchedulerPPMixin:
     ] = ()
     # SGLANG_ENABLE_PP_PD_LOCAL_RESULT, once every PD prefill stage voted for it.
     _pp_pd_local_result_on: bool = False
+    # Set where local results also cover micro-batches that load external KV.
+    _pp_load_verdicts: Optional[PPLoadVerdicts] = None
     # The KV-sharing sources the model splits its PP stages along; set by the PD
     # prefill loop.
     _pp_kv_source_layers: Optional[List[int]] = None
@@ -482,6 +493,21 @@ class SchedulerPPMixin:
         elif self.pp_group.is_last_rank or self._pp_pd_last_stage_sends_aux(req):
             self._pp_pd_send_last_chunk_early(req, wait_event, first_output_id)
 
+    def _pp_hold_for_load_verdict(self: Scheduler, mb_id: int, result) -> None:
+        """Free the slot and keep its micro-batch, unprocessed, behind the slots of
+        ``mbs``, where every check for requests in flight still finds it."""
+        batch = self.mbs[mb_id]
+        self._pp_load_verdicts.hold(batch, result, self.mb_metadata[mb_id])
+        self.mbs[mb_id] = self.last_mbs[mb_id] = None
+        self.mbs.append(batch)
+
+    def _pp_process_settled_loads(self: Scheduler) -> None:
+        for held, failed_rids in self._pp_load_verdicts.settle():
+            if held.metadata.awaits_load_verdict:
+                self._pp_apply_linker_verdict(held.batch, held.metadata, failed_rids)
+            self._pp_process_batch_result(held.batch, held.result)
+            del self.mbs[self.pp_loop_size]
+
     def _pp_pd_last_stage_sends_aux(
         self: Scheduler, req: Req, *, when_concluded: bool = False
     ) -> bool:
@@ -558,8 +584,14 @@ class SchedulerPPMixin:
             and batch.forward_mode == ForwardMode.EXTEND
             # A pure middle chunk already skips the ring, with nothing to keep.
             and not _pp_can_skip_output_comm(batch)
-            # The output trip carries the linker load verdict back to every stage.
-            and not batch.pp_linker_load
+            # Off the ring, a linker load's verdict takes the consensus store.
+            and (
+                not batch.pp_linker_load
+                or (
+                    self._pp_load_verdicts is not None
+                    and len(batch.reqs) <= MAX_VERDICT_ROWS
+                )
+            )
             and not batch.return_logprob
             and not any(
                 req.grammar is not None
@@ -645,6 +677,16 @@ class SchedulerPPMixin:
                 "only the last stage sends decode's aux "
                 "(SGLANG_ENABLE_PP_PD_LOCAL_RESULT)."
             )
+            if self.enable_unified_cache_external_linker:
+                self._pp_load_verdicts = PPLoadVerdicts(
+                    self.tree_cache.linker.pp_offload_store,
+                    pp_group=self.pp_group,
+                    pp_rank=get_parallel().pp_rank,
+                    pp_size=get_parallel().pp_size,
+                    attn_cp_cpu_group=self.attn_cp_cpu_group,
+                    attn_tp_cpu_group=self.attn_tp_cpu_group,
+                    send_window=PPSyncSendWindow(self.pp_loop_size),
+                )
         if early_send:
             self.disagg_prefill_early_send_on = True
             self.disagg_prefill_early_sent_rids = set()
@@ -776,11 +818,23 @@ class SchedulerPPMixin:
                         # Its early sends must be made first; the queue is in
                         # launch order, so later forwards stay queued on the GPU.
                         self._pp_pd_flush_early_sends(self.mbs[next_mb_id].forward_iter)
-                    self._pp_process_batch_result(
-                        self.mbs[next_mb_id],
-                        next_batch_result,
-                    )
-                    self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                    if (
+                        self._pp_load_verdicts is not None
+                        and self._pp_load_verdicts.must_hold(
+                            self.mbs[next_mb_id], self.mb_metadata[next_mb_id]
+                        )
+                    ):
+                        self._pp_hold_for_load_verdict(next_mb_id, next_batch_result)
+                    else:
+                        self._pp_process_batch_result(
+                            self.mbs[next_mb_id],
+                            next_batch_result,
+                        )
+                        self.last_mbs[next_mb_id] = self.mbs[next_mb_id]
+                if self._pp_load_verdicts is not None:
+                    self._pp_process_settled_loads()
+                    if len(self.mbs) > self.pp_loop_size:
+                        server_is_idle = False
 
                 self.process_disagg_prefill_transfer_queue()
                 if not self.pp_group.is_last_rank:
@@ -1723,7 +1777,11 @@ class SchedulerPPMixin:
                 # Stop the next chunk before it can cache or transfer failed KV.
                 self._pending_chunked_abort_req = self.chunked_req
         for req in linker_load_reqs or ():
-            req.pp_linker_verdict_pending = False
+            # A ring verdict may overtake the one an earlier chunk is held for.
+            req.pp_linker_verdict_pending = (
+                self._pp_load_verdicts is not None
+                and self._pp_load_verdicts.awaits(req)
+            )
 
     def _pp_prep_batch_result(
         self: Scheduler,
@@ -1737,7 +1795,9 @@ class SchedulerPPMixin:
         routed_experts_rows = pp_outputs.tensors.pop(PP_ROUTED_EXPERTS_KEY, None)
         # Not popped: the outputs travel on to the next stage, which applies it too.
         failed_load_rids = pp_outputs.tensors.get(_PP_FAILED_LOAD_KEY, ())
-        if failed_load_rids or mb_metadata.linker_load_reqs is not None:
+        if (
+            failed_load_rids or mb_metadata.linker_load_reqs is not None
+        ) and not mb_metadata.awaits_load_verdict:
             self._pp_apply_linker_verdict(batch, mb_metadata, failed_load_rids)
 
         if (
@@ -2545,6 +2605,13 @@ class SchedulerPPMixin:
                     forward_done=event,
                     pd_local_result=pd_local_result,
                 )
+                if (
+                    self.pp_group.is_last_rank
+                    and mb_metadata[mb_id].awaits_load_verdict
+                ):
+                    self._pp_load_verdicts.publish(
+                        cur_batch.reqs, result.pp_failed_load_rids
+                    )
                 if self.pp_group.is_last_rank:
                     # (last rank) buffer the outputs for async batch depth
                     tensor_dict = self._pp_prepare_tensor_dict(result, cur_batch)

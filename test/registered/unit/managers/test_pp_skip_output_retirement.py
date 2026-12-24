@@ -25,6 +25,7 @@ from sglang.srt.distributed.utils import get_last_pp_stage_layers
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import pp_load_verdicts
 from sglang.srt.managers.scheduler_pp_mixin import PPBatchMetadata, SchedulerPPMixin
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardLaunch
@@ -289,6 +290,10 @@ class _LoopStage(mock.Mock):
     _pp_make_local_result = SchedulerPPMixin._pp_make_local_result
     _pp_make_skip_output_result = SchedulerPPMixin._pp_make_skip_output_result
     _pp_result_done_event = SchedulerPPMixin._pp_result_done_event
+    _pp_load_verdicts = None
+    _pp_hold_for_load_verdict = SchedulerPPMixin._pp_hold_for_load_verdict
+    _pp_process_settled_loads = SchedulerPPMixin._pp_process_settled_loads
+    _pp_apply_linker_verdict = SchedulerPPMixin._pp_apply_linker_verdict
 
 
 def _run_loop(is_last_rank, kv_writes, hf_config=None):
@@ -367,6 +372,185 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     ):
         stage.event_loop_pp_disagg_prefill()
     return stage, forward_stream, order
+
+
+class _VerdictStore(dict):
+    """The consensus store of a first stage: the last stage's verdict shows up once
+    the loop has asked ``delay`` times."""
+
+    def __init__(self, delay, failed_rows):
+        super().__init__()
+        self.delay, self.failed_rows = delay, failed_rows
+
+    def collect(self, key):
+        assert key == "load-verdict-0"
+        self.delay -= 1
+        return [None, None if self.delay >= 0 else self.failed_rows]
+
+
+def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1):
+    """A micro-batch of requests a and b that loads external KV, off the output ring
+    of a PP2 stage: launched in iteration 0 and complete in iteration 1. The first
+    stage sees the last one's verdict ``delay`` settle rounds later; the last stage
+    learns of it at the same time. Returns the stage and what happened, in order,
+    each with its iteration."""
+    stage = _LoopStage()
+    stage.model_config.num_hidden_layers = 8
+    stage.model_config.hf_config = SimpleNamespace()
+    device = stage.device_module = _Device()
+    forward_stream, copy_stream = _Stream("forward"), _Stream("copy")
+    copy_stream.wait_stream = lambda stream: None
+    stage.forward_stream_ctx = device.stream(forward_stream)
+    stage.copy_stream, stage.copy_stream_ctx = copy_stream, device.stream(copy_stream)
+    stage.pp_comm_stream_ctx = contextlib.nullcontext()
+    rounds = [[]] * delay + [[tuple(failed_rids)]]
+    stage.pp_group = SimpleNamespace(
+        is_first_rank=not is_last_rank,
+        is_last_rank=is_last_rank,
+        cpu_group=None,
+        send_object=mock.Mock(return_value=[]),
+        recv_object=mock.Mock(side_effect=rounds),
+    )
+    stage.pp_loop_size = 2
+    stage.mbs, stage.mb_metadata = [None, None], [None, None]
+    stage.running_mbs, stage.last_mbs = [mock.Mock(), mock.Mock()], [None, None]
+    stage.last_rank_comm_queue, stage._pp_local_outputs = deque(), {}
+    stage.pp_outputs = stage._pp_skip_output_stream = None
+    stage.enable_staging = False
+    stage.enable_unified_cache_external_linker = True
+    stage._pp_recv_dict_from_prev_stage.side_effect = AssertionError
+    stage._pp_send_dict_to_next_stage.side_effect = AssertionError
+    stage._pp_recv_proxy_tensors.return_value = None
+    stage._pp_mark_linker_verdict_batch.return_value = None
+    stage.disagg_prefill_transfer_queue = []
+    reqs = [
+        _local_req(
+            rid=rid,
+            finished=lambda: False,
+            pp_linker_verdict_pending=True,
+            pp_linker_load_failed=False,
+        )
+        for rid in ("a", "b")
+    ]
+    batch = _local_batch(
+        reqs=reqs,
+        prefix_lens=[0, 0],
+        pp_linker_load=True,
+        spec_algorithm=SpeculativeAlgorithm.NONE,
+    )
+    store = _VerdictStore(delay, sum(1 << "ab".index(rid) for rid in failed_rids))
+    stage.tree_cache.linker.pp_offload_store = store
+    stage.chunked_req = reqs[0]
+    iteration, order = [-1], []
+    # Whole passes over the two slots, the last of them after the result.
+    num_iterations = 2 * (delay // 2 + 3)
+
+    def begin_iteration():
+        iteration[0] += 1
+        if iteration[0] == num_iterations:
+            raise StopIteration
+
+    def record(name):
+        order.append((iteration[0], name))
+
+    stage.increment_scheduler_iterations.side_effect = begin_iteration
+    stage.get_new_batch_prefill.side_effect = lambda running_batch: SimpleNamespace(
+        batch_to_run=batch if iteration[0] == 0 else None, running_batch=mock.Mock()
+    )
+    stage.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = lambda batch: batch
+
+    def forward(batch, pp_proxy_tensors):
+        result = _forward_result()
+        result.pp_failed_load_rids = tuple(failed_rids) if is_last_rank else ()
+        return result
+
+    def mark_failed(rows, rids):
+        assert rows == tuple(reqs)
+        record(f"failed {','.join(rids)}")
+        return [req for req in reqs if req.rid in rids]
+
+    stage.run_batch = forward
+    stage.tree_cache.mark_failed_linker_loads.side_effect = mark_failed
+    token_ids = torch.tensor([7, 8])
+    stage._pp_prepare_tensor_dict.return_value = {"next_token_ids": token_ids}
+    stage._pp_prep_batch_result.return_value = SimpleNamespace(next_token_ids=token_ids)
+
+    def process_result(batch, result):
+        record("result")
+        # Visible to every check for requests in flight until now.
+        assert stage.mbs[2:] == [batch]
+
+    stage._pp_process_batch_result.side_effect = process_result
+    stage._pp_ingest_requests.side_effect = lambda: record("ingest")
+    stage.on_idle.side_effect = lambda: record("idle")
+    parallel = SimpleNamespace(
+        pp_rank=int(is_last_rank), pp_size=2, pp_async_batch_depth=0
+    )
+    with (
+        mock.patch.object(scheduler_pp_mixin, "get_parallel", return_value=parallel),
+        mock.patch.object(scheduler_pp_mixin, "_is_npu", False),
+        mock.patch.object(
+            pp_load_verdicts, "all_reduce_attn_tp_cp", side_effect=lambda s, *_: s
+        ),
+        mock.patch(
+            "torch.distributed.all_gather_object",
+            side_effect=lambda votes, vote, group: votes.__setitem__(
+                slice(None), [(False, True)] * 2
+            ),
+        ),
+        mock.patch.object(_Event, "synchronize", lambda event: None, create=True),
+        contextlib.suppress(StopIteration),
+    ):
+        stage.event_loop_pp_disagg_prefill()
+    return stage, store, order
+
+
+class TestLocalResultWithLoad(CustomTestCase):
+    """A local result whose micro-batch loaded external KV needs the last stage's
+    verdict, and the loop reads requests while it is on its way."""
+
+    def test_every_stage_goes_on_until_the_verdict(self):
+        for is_last_rank in (False, True):
+            for delay in (0, 1, 3):
+                with self.subTest(is_last_rank=is_last_rank, delay=delay):
+                    stage, store, order = _run_loop_with_load(is_last_rank, delay=delay)
+                    # Complete in iteration 1, processed ``delay`` rounds later.
+                    self.assertEqual(
+                        [entry for entry in order if entry[1] == "result"],
+                        [(1 + delay, "result")],
+                    )
+                    ingested = [i for i, name in order if name == "ingest"]
+                    self.assertEqual(ingested, list(range(len(ingested))))
+                    self.assertGreater(ingested[-1], 1 + delay)
+                    self.assertEqual(stage.mbs, [None, None])
+                    self.assertFalse(stage.chunked_req.pp_linker_verdict_pending)
+                    self.assertEqual(store, {})
+
+    def test_not_idle_while_a_result_is_held(self):
+        # Launched in pass 0 (iterations 0 and 1), processed in iteration 5; pass 1
+        # launched nothing but held the result.
+        _, _, order = _run_loop_with_load(False, delay=4)
+        self.assertIn((5, "result"), order)
+        self.assertEqual([i for i, name in order if name == "idle"], [7, 9])
+
+    def test_a_failed_load_is_applied_before_the_result(self):
+        for is_last_rank in (False, True):
+            with self.subTest(is_last_rank=is_last_rank):
+                stage, _, order = _run_loop_with_load(is_last_rank, failed_rids=("a",))
+                self.assertEqual(
+                    [entry for entry in order if entry[1] not in ("ingest", "idle")],
+                    [(2, "failed a"), (2, "result")],
+                )
+                self.assertIs(stage._pending_chunked_abort_req, stage.chunked_req)
+
+    def test_only_with_the_linker_and_a_verdict_wide_enough(self):
+        stage = _local_stage(is_last_rank=False)
+        batch = _local_batch(pp_linker_load=True)
+        self.assertFalse(stage._pp_pd_local_result(batch))
+        stage._pp_load_verdicts = object()
+        self.assertTrue(stage._pp_pd_local_result(batch))
+        batch.reqs = [_local_req()] * (pp_load_verdicts.MAX_VERDICT_ROWS + 1)
+        self.assertFalse(stage._pp_pd_local_result(batch))
 
 
 class TestLocalResult(CustomTestCase):
