@@ -179,6 +179,8 @@ class FullTopKIndexer:
                     rows=rows,
                     plan=topk_plans[chunk_idx] if topk_plans is not None else None,
                 )
+                # The next allocation must fit the same single-tile budget.
+                del logits
             return
         q, lens, table, indices = data.paged_logits_args(metadata)
         logits = deep_gemm_fp4_paged_mqa_logits(
