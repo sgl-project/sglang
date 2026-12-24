@@ -32,7 +32,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
 )
 from sglang.multimodal_gen.runtime.models.encoders.base import TextEncoder
@@ -680,7 +680,7 @@ def test_custom_stage_cache_miss_prepares_offloaded_encoder(
     device = torch.device("cuda", torch.cuda.current_device())
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.managers.memory_managers."
-        "component_residency_strategies.get_local_torch_device",
+        "residency.strategies.get_local_torch_device",
         lambda: device,
     )
     executor, stage, encoder, args = make_group_executor(
@@ -1007,7 +1007,7 @@ def test_fsdp_group_reuse_agrees_across_shards_and_expires(tmp_path):
 def test_cache_hit_releases_weights_retained_after_warmup(monkeypatch):
     monkeypatch.setattr(
         "sglang.multimodal_gen.runtime.managers.memory_managers."
-        "component_residency_strategies.get_local_torch_device",
+        "residency.strategies.get_local_torch_device",
         lambda: torch.device("cuda"),
     )
     encoder = FullHiddenStateEncoder().eval()
