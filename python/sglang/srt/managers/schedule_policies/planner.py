@@ -278,8 +278,10 @@ class SchedulePlanner:
                 waiting_queue, ranker, processed_tokens, running_reqs
             )
 
-        # A queue match already touched every request while matching.
-        if not isinstance(plan, QueueMatch):
+        # A queue match already touched every request it matched.
+        if not isinstance(plan, QueueMatch) or any(
+            r.external_cache_hit_length is not None for r in waiting_queue
+        ):
             self._touch_waiting_prefixes(waiting_queue, bootstrap_queue)
         return waiting_queue
 
@@ -417,9 +419,15 @@ class SchedulePlanner:
         # share a prefix, only one runs, so the shared prefix is computed once.
         candidates = []
         for r in waiting_queue:
-            prefix_ids = r.origin_input_ids + r.output_ids
+            prefix_ids = (
+                r.origin_input_ids
+                if not r.output_ids
+                else (r.origin_input_ids + r.output_ids)
+            )
             self._match_for_ranking(r, prefix_ids)
-            if r.num_matched_prefix_tokens <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
+            published = r.external_cache_hit_length
+            cached = r.num_matched_prefix_tokens if published is None else published
+            if cached <= IN_BATCH_PREFIX_CACHING_CHECK_THRESHOLD:
                 threshold = IN_BATCH_PREFIX_CACHING_DEPRIORITIZE_THRESHOLD
                 if is_mm_page_proof_namespace(r.cache_salt):
                     # Require an entire cache page before counting a media match.
@@ -444,6 +452,11 @@ class SchedulePlanner:
         return temporary_deprioritized
 
     def _match_for_ranking(self, r: Req, token_ids=None) -> None:
+        if r.external_cache_hit_length is not None:
+            # PP stages must rank alike, so they rank by the prefix PP0 published
+            # with the request, never by what their own tree holds this pass.
+            r.num_matched_prefix_tokens = r.external_cache_hit_length
+            return
         # The external store lookup is a remote call plus a collective, so ranking
         # does it once per request and reuses the hit; admission looks up afresh.
         probe = r.external_hit_end is None

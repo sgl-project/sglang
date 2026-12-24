@@ -415,6 +415,7 @@ from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracke
 from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.prefill_plan import prefill_alignment
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.mem_cache.storage.mooncake_store import minimax_draft_state
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
     lender_hbm_segment_size,
@@ -4582,11 +4583,22 @@ class Scheduler(
     ) -> bool:
         # PP0 probes the store and publishes the boundary with the request; later
         # stages match within it. True when the request awaits the batched probe.
+        cache_linker = self.tree_cache.linker.cache_linker
+        if getattr(cache_linker, "restores_draft_ring", False):
+            if get_parallel().pp_rank == 0:
+                recv_req.draft_prefix_cap = minimax_draft_state.choose_boundary(
+                    req, cache_linker._pp_stores.probe_draft
+                )
+            elif recv_req.draft_prefix_cap is None:
+                raise RuntimeError("Missing PP0 draft checkpoint boundary")
+            req.draft_prefix_cap = recv_req.draft_prefix_cap
         if get_parallel().pp_rank != 0:
             req.external_cache_hit_length = recv_req.external_cache_hit_length
             req.external_cache_store_start = recv_req.external_cache_store_start
+            req.external_cache_store_prefix = recv_req.external_cache_store_prefix
             # Matching mutates the tree, so every stage replays PP0's arrival match.
             req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
+            minimax_draft_state.finalize_boundary(req)
             return False
         if batch_ingress:
             pending = self._linker_ingress_pending
@@ -4605,8 +4617,10 @@ class Scheduler(
 
     @staticmethod
     def _publish_pp_linker_boundary(req: Req, recv_req) -> None:
+        minimax_draft_state.finalize_boundary(req)
         recv_req.external_cache_hit_length = req.external_cache_hit_length
         recv_req.external_cache_store_start = req.external_cache_store_start
+        recv_req.external_cache_store_prefix = req.external_cache_store_prefix
         req.pp_external_boundary_frozen = True
 
     def _can_batch_linker_ingress_request(self, recv_req) -> bool:
@@ -5919,6 +5933,10 @@ class Scheduler(
                 continue
 
             with scan.match(req) as scope:
+                if minimax_draft_state.drop_unreachable(req):
+                    req.init_next_round_input(
+                        self.tree_cache, match_mode=scan.mode, match_scope=scope
+                    )
                 if adder.should_defer(req):
                     break
                 if self.enable_hicache_storage and not self._prepare_matched_prefetch(

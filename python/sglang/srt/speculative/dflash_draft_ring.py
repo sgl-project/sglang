@@ -297,6 +297,8 @@ class DFlashDraftKVRing:
             self.min_pos = torch.zeros(
                 req_to_token_rows, dtype=torch.int32, device=device
             )
+        # Host copy of min_pos on the rank that recorded it, for the KV linker.
+        self.floors = [0] * req_to_token_rows
         # The req_generation each slot's floor was recorded at.
         self._floor_generation = torch.full((req_to_token_rows,), -1, dtype=torch.int64)
 
@@ -405,17 +407,29 @@ class DFlashDraftKVRing:
         keep = positions.to(torch.int64) >= end_of_token - self.span
         return torch.where(keep, locs, torch.zeros_like(locs))
 
-    def record_floors(self, reqs, prefix_lens, req_generation: torch.Tensor) -> None:
+    def record_floors(
+        self,
+        reqs,
+        prefix_lens,
+        req_generation: torch.Tensor,
+        restored: Optional[List[bool]] = None,
+    ) -> None:
         """Sets a slot's floor on the first extend after the slot is allocated;
-        ``req_generation`` is the req pool's per-slot allocation count."""
+        ``req_generation`` is the req pool's per-slot allocation count. A slot whose
+        window was ``restored`` from a KV store holds it relative to position 0."""
         slots = torch.tensor([req.kv.req_pool_idx for req in reqs], dtype=torch.int64)
         generation = req_generation[slots]
         fresh = self._floor_generation[slots] != generation
+        if restored is not None and any(restored):
+            fresh |= torch.tensor(restored)
+            prefix_lens = [0 if r else p for r, p in zip(restored, prefix_lens)]
         if not bool(fresh.any()):
             return
         slots = slots[fresh]
         self._floor_generation[slots] = generation[fresh]
         floors = torch.tensor([int(p) for p in prefix_lens], dtype=torch.int32)[fresh]
+        for slot, floor in zip(slots.tolist(), floors.tolist()):
+            self.floors[slot] = floor
         device = self.min_pos.device
         self.min_pos[slots.to(device, non_blocking=True)] = floors.to(
             device, non_blocking=True

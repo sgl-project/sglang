@@ -586,11 +586,22 @@ class Req(ReqDllmMixin):
         # which later stages reuse instead of probing the store. None outside PP.
         self.external_cache_hit_length: Optional[int] = None
         self.pp_external_boundary_frozen = False
+        self.draft_restore_tokens = 0
+        self.draft_initialized_from = None
+        self.draft_prefix_cap = None
         # Where the part of that prefix PP0 found in the store starts, or None.
         self.external_cache_store_start: Optional[int] = None
+        # How much of the prefix the store holds from token 0 on: what a stage
+        # loads once its device prefix is evicted before admission. None when
+        # PP0 did not probe it.
+        self.external_cache_store_prefix: Optional[int] = None
         # Prefix end whose load verdict the PP ring still owes this request.
         self.pp_linker_verdict_end = 0
         self.pp_linker_verdict_pending = False
+        # Whether this stage, or one before it, failed to load part of that prefix.
+        # Known here before the ring's verdict; stages may differ, so it must not
+        # reach a scheduling decision.
+        self.pp_linker_load_failed = False
         # The branching point seqlen to track mamba state. If set, given by prefix
         # match, it will be the tracked seqlen in the ping pong buffer for the
         # right prefill pass.
@@ -1269,6 +1280,8 @@ class Req(ReqDllmMixin):
             )
 
     def pp_linker_owed_verdict_end(self) -> int:
+        if self.draft_restore_tokens:
+            return self.draft_restore_tokens
         if self.external_cache_store_start is None:
             return 0
         return self.external_cache_hit_length or 0
@@ -1276,6 +1289,10 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
+        if self.draft_prefix_cap is not None and self.kv.req_pool_idx is None:
+            # New request slots have no draft history. An ongoing chunk keeps
+            # its slot, and must not be truncated back to the arrival boundary.
+            max_prefix_len = min(max_prefix_len, self.draft_prefix_cap)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.bidir_prefix_len >= 0:
@@ -1819,12 +1836,14 @@ class Req(ReqDllmMixin):
         self.load_back_refusals = 0
         self.already_computed = 0
         self.kv.reset_for_retract()
+        self.draft_initialized_from = None
         self.prefill_weight_versions = None
         self.extend_batch_idx = 0
         self.decode_batch_idx = 0
         # A retracted request may load its published boundary again.
         self.pp_linker_verdict_end = self.pp_linker_owed_verdict_end()
         self.pp_linker_verdict_pending = False
+        self.pp_linker_load_failed = False
 
         # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()

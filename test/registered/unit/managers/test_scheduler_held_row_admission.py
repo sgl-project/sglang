@@ -34,6 +34,7 @@ class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
     session = None
+    draft_restore_tokens = 0
 
     def __init__(
         self,

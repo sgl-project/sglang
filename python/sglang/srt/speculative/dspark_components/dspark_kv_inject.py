@@ -111,6 +111,11 @@ class TargetHiddenKvInjector:
                 batch.reqs,
                 batch.prefix_lens,
                 self.model_runner.req_to_token_pool.req_generation,
+                # The KV linker put the window before this chunk back in the ring.
+                restored=[
+                    0 < req.draft_restore_tokens == n
+                    for req, n in zip(batch.reqs, batch.prefix_lens, strict=True)
+                ],
             )
             cache_loc = self.draft_kv_ring.extend_locs(
                 req_pool_indices=batch.req_pool_indices,

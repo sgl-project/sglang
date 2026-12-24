@@ -24,6 +24,13 @@ from sglang.srt.mem_cache.hicache_storage import (
 from sglang.srt.mem_cache.hybrid_cache.linker_pool_assembler import (
     resolve_hybrid_device_pool_group,
 )
+from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
+    DraftSnapshots,
+)
+from sglang.srt.mem_cache.storage.mooncake_store.minimax_pp_store import (
+    PipelineStores,
+    configure_stage,
+)
 from sglang.srt.mem_cache.unified_cache.linker_mla_dedup import (
     LinkerMLADedupBroadcaster,
 )
@@ -35,6 +42,7 @@ from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
 from sglang.srt.runtime_context import (
     get_model,
     get_parallel,
+    get_spec,
 )
 from sglang.srt.utils import freeze_gc, get_device_module
 
@@ -142,6 +150,8 @@ def _restorable_prefixes(transfer: PoolTransfer, page_exists: list[bool]) -> lis
 
 class MooncakeDirectLinker(UnifiedCacheLinker):
     supports_batched_lookup = True
+    # Plan the reads of later layer groups while the first one is read.
+    plan_groups_late = False
 
     def __init__(
         self,
@@ -174,6 +184,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
         extra_config = deepcopy(extra_config or {})
+        stage_pools = configure_stage(
+            extra_config,
+            pp_rank=params.pp_rank,
+            pp_size=params.pp_size,
+            tp_size=tp_size,
+        )
+        self.plan_groups_late = stage_pools is not None
         self.load_layer_group = max(
             1,
             int(extra_config.get("linker_load_layer_group", DEFAULT_LOAD_LAYER_GROUP)),
@@ -267,6 +284,18 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         }
         # PP0 probes every stage's keys, so it records each stage's suffixes.
         self.pp_stage_suffixes = self._gather_pp_stage_suffixes(params, local_suffixes)
+        self._pp_stores = None
+        self.draft_ring_snapshots = None
+        self.restores_draft_ring = False
+        if stage_pools is not None:
+            self.restores_draft_ring = get_spec().speculative_dflash_draft_kv_ring
+            if self.pp_rank == 0:
+                self._pp_stores = PipelineStores(
+                    self.storage,
+                    stage_pools,
+                    self.pp_stage_suffixes,
+                    draft_ring=self.restores_draft_ring,
+                )
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
                 params, local_suffixes
@@ -340,6 +369,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+
+    def draft_snapshots(self, ring):
+        if self.draft_ring_snapshots is None:
+            self.draft_ring_snapshots = DraftSnapshots(self, ring)
+        return self.draft_ring_snapshots
 
     def register_buffers(self) -> None:
         from sglang.srt.mem_cache.memory_pool import KVCache
@@ -425,6 +459,16 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         # Under PP, one query probes every stage's keys of every request.
         if self.pp_stage_suffixes is None or self.pp_rank != 0:
             return super().lookup_many(requests)
+        stores = getattr(self, "_pp_stores", None)
+        if stores is not None:
+            batches = [
+                list(next(t for t in transfers if t.name == PoolName.KV).keys)
+                for _, transfers in requests
+            ]
+            results = stores.lookup(batches)
+            for (rid, _), result in zip(requests, results):
+                self._record_lookup(rid, result)
+            return results
         keys: list[str] = []
         plans = []
         for index, (rid, transfers) in enumerate(requests):
@@ -480,6 +524,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         hashes: list[str],
         rid: str = "",
     ) -> LookupCoverage:
+        stores = getattr(self, "_pp_stores", None)
+        if stores is not None:
+            (present,) = stores.lookup([hashes])
+            return LookupCoverage(available_pages=present, valid_end_pages=present)
         children = self.pool_group.resolve_transfers(transfers, allow_partial=True)
         keys, pools = [], []
         for child in children:
@@ -769,16 +817,20 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 range(start, min(start + self.load_layer_group, self.num_layers))
                 for start in range(0, self.num_layers, self.load_layer_group)
             ]
+
+            def plan(group):
+                return [
+                    read
+                    for name, (keys, locations) in batches.items()
+                    for read in self._range_get_reads(name, keys, locations, group)
+                ]
+
             reads = []
             if self.staging is None:
-                reads = [
-                    [
-                        read
-                        for name, (keys, locations) in batches.items()
-                        for read in self._range_get_reads(name, keys, locations, group)
-                    ]
-                    for group in groups
-                ]
+                # A PP stage waits only for its first group, so there the later
+                # groups are planned while that one is read.
+                eager = groups[:1] if self.plan_groups_late else groups
+                reads = [plan(group) for group in eager]
             # Wait before opening sessions so the slot fence does not consume
             # their leases.
             if ready_event is not None:
@@ -798,7 +850,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                     self.layer_done_counter.complete(counter_index, layer)
                 return
             completed = 0
-            for group_reads in reads:
+            for index, group in enumerate(groups):
+                # A group that fails to plan drains like one that fails to submit.
+                group_reads = reads[index] if index < len(reads) else plan(group)
                 group_futures = []
                 futures.append(group_futures)
                 # Retain each future even if a later submit fails.
@@ -1063,6 +1117,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
 
     def reset(self) -> None:
         self.pending_loads.clear()
+        if getattr(self, "draft_ring_snapshots", None) is not None:
+            self.draft_ring_snapshots.discard_read()
         # Both load modes must stop writing before any destination is recycled.
         self.lookup_queue.join()
         self.load_queue.join()
@@ -1087,6 +1143,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.join()
         self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
+        if getattr(self, "_pp_stores", None) is not None:
+            self._pp_stores.close()
+        if getattr(self, "draft_ring_snapshots", None) is not None:
+            self.draft_ring_snapshots.close()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

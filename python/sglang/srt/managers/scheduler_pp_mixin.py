@@ -675,6 +675,20 @@ class SchedulerPPMixin:
                 self.cur_batch_for_debug = cur_batch
                 if cur_batch:
                     server_is_idle = False
+                    if (
+                        self.pp_group.is_last_rank
+                        and self.enable_unified_cache_external_linker
+                        and cur_batch.forward_mode.is_extend()
+                    ):
+                        # The first batch's restore allocates and registers the
+                        # snapshot lanes on the forward stream.
+                        snapshots = getattr(
+                            self.tree_cache.linker.cache_linker,
+                            "draft_ring_snapshots",
+                            None,
+                        )
+                        if snapshots is not None:
+                            snapshots.prefetch(cur_batch.reqs, cur_batch.prefix_lens)
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
 
                 if get_parallel().pp_async_batch_depth > 0:
@@ -2422,6 +2436,27 @@ class SchedulerPPMixin:
                     for tensor in pp_proxy_tensors.tensors.values():
                         if isinstance(tensor, torch.Tensor) and not tensor.is_cpu:
                             tensor.record_stream(self.forward_stream)
+                snapshots = None
+                if (
+                    self.pp_group.is_last_rank
+                    and self.enable_unified_cache_external_linker
+                    and cur_batch.forward_mode.is_extend()
+                    and getattr(
+                        self.tree_cache.linker.cache_linker,
+                        "restores_draft_ring",
+                        False,
+                    )
+                ):
+                    snapshots = self.tree_cache.linker.cache_linker.draft_snapshots(
+                        self.draft_worker.draft_kv_ring
+                    )
+                    for req, prefix in zip(
+                        cur_batch.reqs, cur_batch.prefix_lens, strict=True
+                    ):
+                        if not snapshots.restore(req, prefix):
+                            # A target may have been loaded while its matching
+                            # state was evicted. Reject with the PP-wide verdict.
+                            earlier_failures = (*earlier_failures, req.rid)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
                 if verdict_chunked_req is not None:
                     # After run_batch, so this forward's own early send still runs.
@@ -2430,6 +2465,17 @@ class SchedulerPPMixin:
                     result.pp_failed_load_rids = tuple(
                         dict.fromkeys((*earlier_failures, *result.pp_failed_load_rids))
                     )
+                if result.pp_failed_load_rids:
+                    for req in cur_batch.reqs:
+                        if req.rid in result.pp_failed_load_rids:
+                            req.pp_linker_load_failed = True
+                if snapshots is not None:
+                    for req in cur_batch.reqs:
+                        if (
+                            req.rid not in result.pp_failed_load_rids
+                            and not req.finished()
+                        ):
+                            snapshots.save(req)
                 self._pp_attach_proxy_metadata(result, layout)
                 set_time_batch(
                     cur_batch.reqs,

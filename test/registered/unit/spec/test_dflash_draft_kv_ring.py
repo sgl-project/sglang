@@ -541,6 +541,21 @@ class TestPagedDraftKVRing(CustomTestCase):
                 self.assertEqual(first.tolist(), (ends - torch.tensor(lens)).tolist())
                 self.assertTrue(torch.equal(rows, torch.cat(expected)))
 
+    def test_a_restored_window_starts_at_position_zero(self):
+        ring = _paged_ring()
+        generation = torch.zeros(4, dtype=torch.int64)
+        reqs = [SimpleNamespace(kv=SimpleNamespace(req_pool_idx=s)) for s in (1, 2)]
+        ring.record_floors(reqs, [4096, 8192], generation, restored=[False, True])
+        self.assertEqual(ring.min_pos.tolist(), [0, 4096, 0, 0])
+        # A later chunk keeps both floors, unless its window was restored.
+        ring.record_floors(reqs, [6144, 9216], generation, restored=[False, False])
+        self.assertEqual(ring.min_pos.tolist(), [0, 4096, 0, 0])
+        ring.record_floors(reqs, [8192, 10240], generation, restored=[True, False])
+        self.assertEqual(ring.min_pos.tolist(), [0, 0, 0, 0])
+        ring.record_floors(reqs, [512, 640], generation + 1)
+        self.assertEqual(ring.min_pos.tolist(), [0, 512, 640, 0])
+        self.assertEqual(ring.floors, [0, 512, 640, 0])
+
     def test_extend_starts_at_the_floor(self):
         ring = _paged_ring()
         reqs = torch.tensor([2])

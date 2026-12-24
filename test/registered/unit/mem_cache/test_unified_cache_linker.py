@@ -1386,6 +1386,84 @@ class TestUnifiedCacheLinkerPythonBackend(
             consumer.linker.release_request(req.cache_request_handle)
         self.assertEqual(consumer_linker.lookup_calls, [])
 
+    def _pp_stages_with_resident_prefix(self, resident, stored):
+        """PP0 and PP1 holding ``resident`` on device over a store of ``stored``."""
+        cfg = CacheConfig(page_size=2, kv_size=64, max_context_len=64)
+        self.cfg = cfg
+        stored_keys = defaultdict(set)
+        if stored:
+            producer, allocator, req_pool = build_fixture(cfg)
+            linker = _InMemoryUnifiedCacheLinker(stored_keys)
+            producer.init_cache_linker(linker)
+            self._insert(producer, allocator, req_pool, stored)
+            linker.complete_next_offload(True)
+            producer.check_hicache_events()
+        stages = []
+        for rank in range(2):
+            cache, allocator, req_pool = build_fixture(cfg)
+            linker = _InMemoryUnifiedCacheLinker(stored_keys)
+            cache.init_cache_linker(linker)
+            cache.pp_size, cache.pp_rank = 2, rank
+            with cache.linker.skip_offload_prefix(len(resident)):
+                self._insert(cache, allocator, req_pool, resident)
+            stages.append((cache, linker, req_pool))
+        return stages
+
+    def _pp_arrive(self, stages, key):
+        """Match one request on PP0 and hand its boundary to PP1."""
+        reqs = [self._make_req(req_pool) for _, _, req_pool in stages]
+        head, later = reqs
+        stages[0][0].match_prefix(MatchPrefixParams(key=key, req=head))
+        head.pp_external_boundary_frozen = True
+        later.external_cache_hit_length = head.external_cache_hit_length
+        later.external_cache_store_start = head.external_cache_store_start
+        later.external_cache_store_prefix = head.external_cache_store_prefix
+        stages[1][0].match_prefix(MatchPrefixParams(key=key, req=later))
+        return reqs
+
+    def test_pp_prefix_evicted_while_queued_loads_from_the_store(self):
+        tokens = list(range(1, 13))
+        key = RadixKey(array("q", tokens))
+        # (resident on device, stored) -> (published boundary, loaded at admission)
+        for resident, stored, boundary, loaded in (
+            (8, 8, 8, 8),  # A full device hit at arrival.
+            (8, 12, 12, 12),  # The store continues the device prefix.
+            (8, 4, 8, 4),  # Only part of the device prefix was offloaded.
+            (8, 0, 8, 0),
+        ):
+            with self.subTest(resident=resident, stored=stored):
+                stages = self._pp_stages_with_resident_prefix(
+                    tokens[:resident], tokens[:stored]
+                )
+                reqs = self._pp_arrive(stages, key)
+                lookups = len(stages[0][1].lookup_calls)
+                for (cache, linker, _), req in zip(stages, reqs):
+                    self.assertEqual(req.external_cache_hit_length, boundary)
+                    self.assertEqual(req.external_cache_store_prefix, loaded)
+                    cache.linker.release_request(req.cache_request_handle)
+                    cache.evict(EvictParams(num_tokens=resident))
+                    match = cache.match_prefix(MatchPrefixParams(key=key, req=req))
+                    self.assertEqual(match.device_prefix_len, 0)
+                    self.assertEqual(match.host_hit_length, loaded)
+                    self.assertEqual(cache.linker.has_hit(req.rid), bool(loaded))
+                    # The first forward must carry the verdict of this load.
+                    self.assertEqual(req.pp_linker_verdict_end, loaded)
+                    cache.linker.release_request(req.cache_request_handle)
+                self.assertEqual(len(stages[0][1].lookup_calls), lookups)
+                self.assertEqual(stages[1][1].lookup_calls, [])
+
+    def test_pp_prefix_still_resident_at_admission_loads_nothing_twice(self):
+        tokens = list(range(1, 13))
+        key = RadixKey(array("q", tokens))
+        stages = self._pp_stages_with_resident_prefix(tokens[:8], tokens)
+        reqs = self._pp_arrive(stages, key)
+        for (cache, _, _), req in zip(stages, reqs):
+            match = cache.match_prefix(MatchPrefixParams(key=key, req=req))
+            self.assertEqual(match.device_prefix_len, 8)
+            self.assertEqual(match.host_hit_length, 4)
+            self.assertEqual(req.pp_linker_verdict_end, 0)
+            cache.linker.release_request(req.cache_request_handle)
+
     def test_failed_split_offload_retries_and_reset_releases_locks(self):
         cfg = CacheConfig(page_size=1, kv_size=64, max_context_len=64)
         self.cfg = cfg

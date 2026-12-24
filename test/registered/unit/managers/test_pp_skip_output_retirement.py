@@ -295,6 +295,7 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     stage.last_rank_comm_queue, stage._pp_local_outputs = deque(), {}
     stage.pp_outputs = stage._pp_skip_output_stream = None
     stage.enable_staging = False
+    stage.enable_unified_cache_external_linker = False
     # A receive no send matches, or a send no stage receives, hangs the ring.
     stage._pp_recv_dict_from_prev_stage.side_effect = AssertionError
     stage._pp_send_dict_to_next_stage.side_effect = AssertionError
