@@ -17,6 +17,7 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.prefill_kv_plan 
     make_fp8_prefill_plan,
     make_fused_prefill_plan,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import get_context
 from sglang.test.ascend.sparse_kv_offload.batch_builder import make_extend_batch
@@ -329,6 +330,8 @@ def test_prepare_forward_kv_plan_capacity_boundaries():
 
 
 def test_fp8_prefill_plan_page_table_and_valid_mask():
+    if not is_npu_arch35():
+        pytest.skip("FP8 prefill plan requires arch35 (A5)")
     device = "npu"
     page_size = 128
     batch = SimpleNamespace(
@@ -389,6 +392,8 @@ def test_fp8_prefill_plan_page_table_and_valid_mask():
 
 
 def test_fp8_prefill_plan_empty_batch():
+    if not is_npu_arch35():
+        pytest.skip("FP8 prefill plan requires arch35 (A5)")
     device = "npu"
     batch = SimpleNamespace(
         batch_size=2,

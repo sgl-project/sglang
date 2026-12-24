@@ -1,4 +1,4 @@
-"""Nightly workspace-boundary and FP8 prefill-plan checks."""
+"""Nightly A3 workspace-boundary checks; FP8 prefill plans run on A5."""
 
 from __future__ import annotations
 
@@ -19,14 +19,6 @@ pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="NPU requir
 
 def test_prepare_forward_kv_plan_capacity_boundaries():
     cases.test_prepare_forward_kv_plan_capacity_boundaries()
-
-
-def test_fp8_prefill_plan_page_table_and_valid_mask():
-    cases.test_fp8_prefill_plan_page_table_and_valid_mask()
-
-
-def test_fp8_prefill_plan_empty_batch():
-    cases.test_fp8_prefill_plan_empty_batch()
 
 
 if __name__ == "__main__":

@@ -86,18 +86,19 @@ def test_host_kv_pool_bf16_copy_graph_and_alignment():
 
 
 def test_host_kv_pool_fp8_packed_copy_and_alignment():
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        pytest.skip("Packed FP8 HostKVPool requires arch35 (A5)")
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
         copy_fp8_kv_rows,
     )
-    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     torch.manual_seed(1704)
     packed_width = 656
     pool = _make_pool((packed_width,), torch.int8)
     try:
         _check_alignment(pool)
-        if not is_npu_arch35():
-            pytest.skip("Packed FP8 row copy requires arch35 (A5)")
         payload = torch.randint(
             -60,
             60,
