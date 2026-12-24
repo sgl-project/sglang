@@ -655,6 +655,17 @@ class CustomAllReduceV2:
         choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
         return choice is not None and choice.algo == AllReduceAlgo.ONE_SHOT_PUSH
 
+    def fits_push_slot(self, nbytes: int) -> bool:
+        """Whether a one-shot push kernel with its own size limit can post
+        ``nbytes`` to each peer. Unlike ``uses_one_shot_push`` this ignores the
+        tuned cutoff, which compares dense all-reduce algorithms."""
+        return (
+            not self.disabled
+            and self.forced_algo in (None, AllReduceAlgo.ONE_SHOT_PUSH)
+            and 0 < nbytes <= self._max_push_size
+            and nbytes % 16 == 0
+        )
+
     def uses_two_shot_push(self, nbytes: int) -> bool:
         if self.disabled or nbytes <= 0 or nbytes % 16:
             return False

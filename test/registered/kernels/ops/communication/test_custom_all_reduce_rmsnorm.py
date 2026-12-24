@@ -172,8 +172,8 @@ def test_dp_decode_push(rows: int):
         pytest.skip("DP4 x attention TP2 requires TP8")
     x, residual, gamma = _inputs(rows, rows)
     y, _, _ = _inputs(4 * rows, rows + 1)
-    if not comm.uses_one_shot_push(x.nbytes):
-        pytest.skip("DP slot is not on the one-shot path")
+    if not comm.fits_push_slot(x.nbytes):
+        pytest.skip("DP slot does not fit the push plane")
     slot = slice(coord.rank // 2 * rows, (coord.rank // 2 + 1) * rows)
 
     def run():

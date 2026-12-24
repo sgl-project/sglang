@@ -7,6 +7,14 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.communication.all_reduce import AllReduceAlgo
+from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 import (
+    AllReduceConfig,
+    Heuristic,
+)
+from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+    CustomAllReduceV2,
+)
 from sglang.srt.layers import dp_attention
 from sglang.srt.layers.layer_boundary import ops, prepare
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -16,7 +24,7 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class TestDpDecodePush(CustomTestCase):
-    def test_32_row_slot_uses_compressed_size_in_both_directions(self):
+    def test_32_row_slot_checks_one_slot_in_both_directions(self):
         batch = SimpleNamespace(
             batch_size=32, global_dp_buffer_len=128, dp_decode_slot_start=32
         )
@@ -28,7 +36,7 @@ class TestDpDecodePush(CustomTestCase):
             sizes.append(n)
             return n <= 768 * 1024
 
-        ca = SimpleNamespace(rank=2, uses_one_shot_push=eligible)
+        ca = SimpleNamespace(rank=2, fits_push_slot=eligible)
         parallel = SimpleNamespace(
             tp_size=8,
             tp_rank=2,
@@ -50,6 +58,36 @@ class TestDpDecodePush(CustomTestCase):
             self.assertIs(comm(batch, hidden[:32], True), ca)
             self.assertIs(comm(batch, hidden, False), ca)
             self.assertEqual(sizes, [448 * 1024] * 2)
+
+    def test_slot_limit_ignores_dense_one_shot_cutoff(self):
+        slot = 32 * 7168 * 2
+        cutoff = Heuristic(384 * 1024, 0, 0, two_shot_push_threshold=32 << 20)
+        ca = SimpleNamespace(
+            disabled=False,
+            forced_algo=None,
+            _max_push_size=2 << 20,
+            _can_use_graph=lambda: False,
+            config=AllReduceConfig(
+                graph=cutoff,
+                eager=cutoff,
+                num_push_blocks=64,
+                num_pull_blocks=32,
+                num_mc_blocks=None,
+            ),
+        )
+        fits = partial(CustomAllReduceV2.fits_push_slot, ca)
+        self.assertFalse(CustomAllReduceV2.uses_one_shot_push(ca, slot))
+        self.assertTrue(fits(slot))
+        self.assertFalse(fits(slot + 8))
+        ca._max_push_size = slot - 16
+        self.assertFalse(fits(slot))
+        ca._max_push_size = slot
+        ca.forced_algo = AllReduceAlgo.TWO_SHOT_PUSH
+        self.assertFalse(fits(slot))
+        ca.forced_algo = AllReduceAlgo.ONE_SHOT_PUSH
+        self.assertTrue(fits(slot))
+        ca.disabled = True
+        self.assertFalse(fits(slot))
 
     def test_fused_combine_only_for_plain_tp_read(self):
         group = object()
@@ -118,6 +156,27 @@ class TestDpDecodePush(CustomTestCase):
         torch.testing.assert_close(normed, full * 2)
         torch.testing.assert_close(back, full[4:6])
 
+    def test_dispatch_skips_the_push_for_a_sliced_residual(self):
+        batch = SimpleNamespace(batch_size=2, dp_decode_slot_start=4)
+        full = torch.ones(8, 4)
+        hidden, residual = full[:2].clone(), full[:2].clone()
+        parallel = SimpleNamespace(attn_tp_rank=0)
+        with (
+            patch.object(prepare, "get_parallel", return_value=parallel),
+            patch.object(prepare, "attn_tp_gather", return_value=residual) as sliced,
+            patch.object(prepare, "try_dp_decode_push") as push,
+            patch.object(prepare, "try_dp_decode_push_norm") as fuse,
+            patch.object(prepare, "dp_gather_sum", return_value=full) as gather,
+            patch.object(prepare, "dp_scatter") as scatter,
+        ):
+            prepare._dp_gather_sum_read(
+                hidden, residual[:1], batch, lambda x: x, gathers_residual=True
+            )
+        push.assert_not_called()
+        fuse.assert_not_called()
+        for step in (sliced, gather, scatter):
+            step.assert_called_once()
+
     def test_deferred_combine_keeps_other_groups_on_original_path(self):
         group = SimpleNamespace()
         batch = SimpleNamespace(dp_decode_slot_start=0)
@@ -137,11 +196,11 @@ class TestDpDecodePush(CustomTestCase):
             push.assert_called_once_with(batch, full)
             fallback.assert_called_once()
 
-    def test_push_requires_fixed_slots_and_one_shot_policy(self):
+    def test_push_requires_fixed_slots_and_push_capacity(self):
         batch = SimpleNamespace(batch_size=2, global_dp_buffer_len=8)
         hidden = torch.ones((2, 7168), dtype=torch.bfloat16)
         dp = SimpleNamespace(buffer_hidden_size=7168, buffer_dtype=torch.bfloat16)
-        ca = SimpleNamespace(rank=2, uses_one_shot_push=lambda n: False)
+        ca = SimpleNamespace(rank=2, fits_push_slot=lambda n: False)
         parallel = SimpleNamespace(
             tp_size=8,
             tp_rank=2,
@@ -162,7 +221,7 @@ class TestDpDecodePush(CustomTestCase):
             self.assertIsNone(push(batch, hidden, hidden))
             batch.dp_decode_slot_start = 2
             self.assertIsNone(push(batch, hidden, hidden))
-            ca.uses_one_shot_push = lambda n: True
+            ca.fits_push_slot = lambda n: True
             self.assertIsNone(push(batch, hidden, hidden.float()))
             self.assertIsNone(push(batch, hidden))
             batch.dp_decode_slot_start = 0

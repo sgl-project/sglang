@@ -758,7 +758,10 @@ def _dp_decode_push_comm(
     tokens: torch.Tensor,
     dispatch: bool,
 ) -> Optional[CustomAllReduceV2]:
-    """The one-shot limit applies to a single (dst, src) mailbox.
+    """The communicator to push one DP slot per peer on, or None to decline.
+
+    The size limit is the kernel's own 32 rows (448 KB per peer), not the
+    one-shot cutoff of the dense all-reduce, which sends all four slots.
 
     All ranks must agree on the operation and the fixed pair-to-slot mapping.
     Never branch on live request counts, data values or pointer alignment.
@@ -785,10 +788,7 @@ def _dp_decode_push_comm(
         or not tokens.is_contiguous()
         or not isinstance(ca, CustomAllReduceV2)
         or ca.rank != parallel.tp_rank
-        # Each peer receives one DP slot, not the full four-slot tensor.
-        or not ca.uses_one_shot_push(
-            rows * dp.buffer_hidden_size * tokens.element_size()
-        )
+        or not ca.fits_push_slot(rows * dp.buffer_hidden_size * tokens.element_size())
     ):
         return None
     from sglang.srt.utils import is_gfx1250_supported
