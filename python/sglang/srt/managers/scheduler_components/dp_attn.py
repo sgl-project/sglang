@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
 import torch
 
@@ -37,6 +37,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     cuda_graph_fully_disabled,
 )
 from sglang.srt.model_executor.encoder_swa_replay import folded_replay_rows
+from sglang.srt.model_executor.forward_batch_info import has_custom_prefill_readout_reqs
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import PrefillCudaGraphRunner
 from sglang.srt.observability.metrics_collector import (
@@ -467,6 +468,34 @@ def _has_bidir_prefill_reqs(batch: ScheduleBatch) -> bool:
     )
 
 
+def _allows_pooled_positions_prefill_graph(
+    prefill_graph_runner: PrefillCudaGraphRunner,
+    local_batch: ScheduleBatch,
+) -> bool:
+    """Mirror ModelRunner._prefill_cuda_graph_allows_pooled_positions in the DP vote.
+
+    The scheduler keeps ``token_indices_to_pool`` batches homogeneous, so
+    inspecting ``reqs[0]`` avoids walking ``local_batch.reqs`` on ordinary
+    batches while preventing a pooled-positions rank from voting replay and
+    then falling back to eager at forward time.
+    """
+    reqs = getattr(local_batch, "reqs", ())
+    if not isinstance(reqs, Sequence) or not reqs:
+        return True
+    first_req = reqs[0]
+    if getattr(first_req, "token_indices_to_pool", None) is None:
+        return True
+    parallel = get_parallel()
+    model_runner = getattr(prefill_graph_runner, "model_runner", None)
+    return (
+        getattr(model_runner, "is_generation", False)
+        and prefill_graph_runner._is_full_backend
+        and parallel.tp_size == 1
+        and parallel.pp_size == 1
+        and all(getattr(req, "decision_layout", None) is None for req in reqs)
+    )
+
+
 def _local_prefill_cuda_graph_vote(
     *,
     local_batch: Optional[ScheduleBatch],
@@ -546,6 +575,14 @@ def _local_prefill_cuda_graph_vote(
         and not backend_vote(local_batch)
     ):
         return False
+    if (
+        mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        and getattr(local_batch, "is_prefill_only", False)
+        and not _allows_pooled_positions_prefill_graph(
+            prefill_graph_runner, local_batch
+        )
+    ):
+        return False
     return prefill_graph_runner.can_replay_locally(
         batch_size=local_batch.batch_size(),
         num_tokens=num_tokens,
@@ -555,6 +592,12 @@ def _local_prefill_cuda_graph_vote(
         is_target_verify=mode.is_target_verify(),
         capture_hidden_mode=None,
         return_logprob=return_logprob,
+        has_custom_prefill_readout=(
+            mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and not return_logprob
+            and not prefill_graph_runner._uses_eager_prefill_tail()
+            and has_custom_prefill_readout_reqs(getattr(local_batch, "reqs", ()))
+        ),
         contains_mm_inputs=any(
             mm_input is not None and mm_input.contains_mm_input()
             for mm_input in local_batch.multimodal_inputs or ()
