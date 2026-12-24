@@ -5735,22 +5735,24 @@ class DeepseekV4ForCausalLM(
             dtype=torch.bfloat16,
             device=layer.hc_attn_fn.device,
         )
-        prewarm_mhc_pre(
-            # Template carrying dtype/device; buckets allocate their own sizes.
-            residual=residual,
-            fn=layer.hc_attn_fn,
-            hc_scale=layer.hc_attn_scale,
-            hc_base=layer.hc_attn_base,
-            rms_eps=layer.rms_norm_eps,
-            hc_pre_eps=layer.hc_eps,
-            hc_sinkhorn_eps=layer.hc_eps,
-            hc_post_mult_value=MHC_POST_MULT_VALUE,
-            sinkhorn_repeat=layer.hc_sinkhorn_iters,
-            n_splits=1,
-            n_splits_pre=32,
-            norm_weight=layer.input_layernorm.weight.data,
-            norm_eps=layer.input_layernorm.variance_epsilon,
-        )
+        # Main-model pre-from-prev layers use mhc.combine() and never call mhc_pre.
+        if not layer.hc_pre_from_prev_sublayer:
+            prewarm_mhc_pre(
+                # Template carrying dtype/device; buckets allocate their own sizes.
+                residual=residual,
+                fn=layer.hc_attn_fn,
+                hc_scale=layer.hc_attn_scale,
+                hc_base=layer.hc_attn_base,
+                rms_eps=layer.rms_norm_eps,
+                hc_pre_eps=layer.hc_eps,
+                hc_sinkhorn_eps=layer.hc_eps,
+                hc_post_mult_value=MHC_POST_MULT_VALUE,
+                sinkhorn_repeat=layer.hc_sinkhorn_iters,
+                n_splits=1,
+                n_splits_pre=32,
+                norm_weight=layer.input_layernorm.weight.data,
+                norm_eps=layer.input_layernorm.variance_epsilon,
+            )
         mhc_post(
             x=residual.new_zeros((1, layer.hidden_size)),
             residual=residual,
