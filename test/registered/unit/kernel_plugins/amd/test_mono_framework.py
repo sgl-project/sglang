@@ -9,6 +9,7 @@ from unittest.mock import patch
 import torch
 from msgspec.structs import replace
 
+from sglang.kernels.plugin_kernels.amd import ops
 from sglang.kernels.plugin_kernels.amd import spec as registry
 from sglang.kernels.plugin_kernels.amd.spec import (
     DeviceLimits,
@@ -176,6 +177,34 @@ def switched(mode="decode", tokens=1, spec=SPEC):
     served = binding._served_keys(mode=mode, widths=WIDTHS, tokens=tokens)
     binding._install_forward(model=lm, built=built, served=served, spec=spec)
     return lm, built
+
+
+class TestPluginOperators(CustomTestCase):
+    @patch.dict(ops._REGISTRY, clear=True)
+    def test_lazy_resolution_checks_compatibility_even_after_a_cache_hit(self):
+        register = partial(
+            ops.register_op,
+            devices=frozenset({"gfx950"}),
+            api_version=ops.OP_API_VERSION,
+        )
+        register(name="add", path="operator:add")
+        register(name="add", path="operator:add")
+        with self.assertRaises(ValueError):
+            register(name="add", path="operator:sub")
+
+        self.assertEqual(ops.require_op("add", isa="gfx950")(1, 2), 3)
+        with self.assertRaisesRegex(ImportError, "gfx942"):
+            ops.require_op("add", isa="gfx942")
+
+        # A plugin for an incompatible API can depend on unavailable libraries.
+        register(
+            name="old", path="no_such_module:op", api_version=ops.OP_API_VERSION - 1
+        )
+        with self.assertRaisesRegex(ImportError, "API version"):
+            ops.require_op("old", isa="gfx950")
+        register(name="broken", path="no_such_module:op")
+        with self.assertRaisesRegex(ImportError, "no_such_module"):
+            ops.require_op("broken", isa="gfx950")
 
 
 class TestMonokernelFramework(CustomTestCase):
