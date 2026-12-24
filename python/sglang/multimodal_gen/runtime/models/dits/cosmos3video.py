@@ -58,7 +58,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.modelopt_fp8_step_precision import (
+from sglang.multimodal_gen.runtime.layers.quantization.modelopt.step_precision import (
     GENERATION_PATH,
     MODELOPT_FP8_QUANT_CONFIGS,
     StepMixedPrecisionController,
@@ -78,7 +78,7 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT

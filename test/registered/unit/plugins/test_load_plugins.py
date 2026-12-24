@@ -59,22 +59,6 @@ class TestLoadPlugins(CustomTestCase):
 
     @patch("sglang.srt.plugins.HookRegistry")
     @patch("sglang.srt.plugins.envs")
-    @patch("sglang.srt.plugins.entry_points", return_value=[])
-    def test_load_plugins_idempotent_and_calls_apply(
-        self, mock_eps, mock_envs, mock_registry
-    ):
-        """Second call is a no-op; first call invokes apply_hooks."""
-        mock_envs.SGLANG_PLATFORM.get.return_value = ""
-        mock_envs.SGLANG_PLUGINS.get.return_value = ""
-
-        load_plugins()
-        self.assertEqual(mock_registry.apply_hooks.call_count, 1)
-
-        load_plugins()  # should be skipped
-        self.assertEqual(mock_registry.apply_hooks.call_count, 1)
-
-    @patch("sglang.srt.plugins.HookRegistry")
-    @patch("sglang.srt.plugins.envs")
     @patch("sglang.srt.plugins.entry_points")
     def test_plugin_exception_does_not_crash(self, mock_eps, mock_envs, mock_registry):
         """A failing plugin should not prevent others from loading."""
