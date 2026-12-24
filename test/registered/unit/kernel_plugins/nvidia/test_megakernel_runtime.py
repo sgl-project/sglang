@@ -12,12 +12,12 @@ from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.kernel_plugins import megakernel
+from sglang.srt.kernel_plugins.megakernel import binding
+from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 from sglang.srt.kernel_plugins.nvidia import (
-    binding,
     dspark_runtime_binding,
     kimi_k31_dflash_binding,
 )
-from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -28,6 +28,7 @@ from _fakes import (  # noqa: E402
     ANY_TP,
     ARCH,
     DRAFT,
+    FORWARD,
     ISA,
     SPEC,
     FakeDFlashRuntime,
@@ -59,7 +60,7 @@ def install(
     lm, hooks = Lm(), [] if hooks is None else hooks
     gpu = SimpleNamespace(multi_processor_count=160)
     with (
-        patch.object(binding, "get_device_target", return_value=ISA),
+        patch.object(FORWARD, "get_device_target", return_value=ISA),
         patch.object(binding, "deadline_s", return_value=30.0),
         patch.object(
             binding,
@@ -75,15 +76,14 @@ def install(
     ):
         runner = SimpleNamespace(
             model=lm,
-            server_args=SimpleNamespace(),
+            server_args=SimpleNamespace(enable_megakernel=True),
             model_config=SimpleNamespace(
                 hf_config=SimpleNamespace(architectures=list(archs))
             ),
             capture_tail_hooks=hooks,
             is_draft_worker=is_draft,
         )
-        with patch("sglang.srt.platforms.current_platform", binding.current_platform):
-            megakernel.install_megakernel(runner)
+        megakernel.install_megakernel(runner)
     return lm
 
 
@@ -248,11 +248,13 @@ class TestMegakernelRuntime(CustomTestCase):
         with patch.object(
             torch.cuda, "get_device_properties", return_value=gpu
         ) as props:
-            self.assertIn("160 SMs", binding._residency_reasons(spec)[0])
+            self.assertIn(
+                "160 SMs", FORWARD.device_reasons(spec, binding.get_device().gpu_id)[0]
+            )
         props.assert_called_once_with(3)
 
     def test_each_architecture_gets_its_registered_binding(self):
-        with patch.dict(binding._BINDINGS, {ARCH: OtherBinding}):
+        with patch.dict(FORWARD.adapters._BINDINGS, {ARCH: OtherBinding}):
             lm = install(tokens=1)
         self.assertIsInstance(lm.context.binding, OtherBinding)
         self.assertIs(lm.context.binding.model, lm)

@@ -12,6 +12,8 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     NumericsKind,
     Step,
 )
+from sglang.srt.kernel_plugins.megakernel.binding import ForwardBinding
+from sglang.srt.kernel_plugins.nvidia import adapters
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -127,11 +129,51 @@ def batch(rows):
     return SimpleNamespace(batch_size=rows, input_ids=torch.zeros(rows))
 
 
-def use_cuda_binding(test):
-    from sglang.srt.kernel_plugins.nvidia import binding
+class FakeForwardBinding(ForwardBinding):
+    entry_point = "fake_forward"
+    flag_sets_env = frozenset({REPLICATION})
+    adapters = adapters
 
+    def get_device_target(self, device_id):
+        return ISA
+
+    def target_before_init(self, device_id):
+        return ISA
+
+    def free_memory(self):
+        return 0
+
+    def is_capturing(self):
+        return torch.cuda.is_current_stream_capturing()
+
+    def check_spec(self, spec, why):
+        spec, reasons = super().check_spec(spec, why)
+        if spec is not None and not hasattr(spec.requires, "resident_blocks"):
+            return None, ["missing requires.resident_blocks"]
+        return spec, reasons
+
+    def device_reasons(self, spec, device_id):
+        sms = torch.cuda.get_device_properties(device_id).multi_processor_count
+        if sms < spec.requires.resident_blocks:
+            return [
+                f"partitioned GPUs: {sms} SMs, the persistent grids need {spec.requires.resident_blocks}"
+            ]
+        return []
+
+
+FORWARD = FakeForwardBinding()
+
+
+def use_cuda_binding(test):
+    from sglang.srt import platforms
+    from sglang.srt.kernel_plugins.nvidia import settings
+    from sglang.srt.platforms.cuda import CudaSRTPlatform
+
+    platform = CudaSRTPlatform()
+    test.enterContext(patch.object(settings, "current_platform", platform))
+    test.enterContext(patch.object(platforms, "_current_platform", platform))
     test.enterContext(
-        patch.object(binding, "current_platform", SimpleNamespace(is_cuda=lambda: True))
+        patch.object(platform, "get_megakernel_binding", return_value=FORWARD)
     )
 
 

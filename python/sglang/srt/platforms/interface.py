@@ -70,7 +70,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     when the caller does not choose. Read for out-of-tree platforms; in-tree
     devices decide in ``parallel_state``.
     ``supports_megakernel``: allow ``--enable-megakernel`` to select a
-    target-specific provider on this out-of-tree platform.
+    provider through this platform’s megakernel binding.
     ``supports_flashinfer``: FlashInfer can run on this platform when the
     package is installed and enabled.
     ``prefill_only_noop_kv_pool``: the platform builds its plain MHA KV pool
@@ -115,6 +115,16 @@ class SRTPlatform(DeviceMixin):
         Called after ServerArgs is parsed.
         """
         pass
+
+    def get_megakernel_binding(self, server_args):
+        """Return the integration used at launch and on each model worker."""
+        from sglang.srt.kernel_plugins.megakernel import PlatformBinding
+
+        if not (self.is_out_of_tree() and self.capabilities.supports_megakernel):
+            raise ValueError(
+                f"--enable-megakernel is unsupported on {self.device_name}"
+            )
+        return PlatformBinding()
 
     def get_megakernel_target(self) -> str | None:
         """Return the registration target, identically in launcher and workers.

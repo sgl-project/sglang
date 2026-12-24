@@ -18,12 +18,14 @@ kernels/plugin_kernels/      # provider contracts and registration
   amd/spec.py                #   AMD monokernel contract and registry
   <hardware>/<model>/        #   thin wrappers around the library's kernels
 srt/kernel_plugins/          # SGLang's integration
-  megakernel.py              #   shared install, TP agreement, preparation and dispatch
-  megakernel_validation.py   #   launch and worker requirement checks
-  nvidia/settings.py         #   NVIDIA provider launch settings
-  <hardware>/binding.py      #   startup checks, weight observation, TP agreement,
-                             #   CUDA graph coverage, forward dispatch and fallback,
-                             #   and the runtime state handed to the plugin
+  megakernel/__init__.py     #   platform binding interface and shared lifecycle
+  megakernel/binding.py      #   model forward integration and resource ownership
+  megakernel/views.py        #   pool, attention and step views
+  megakernel/dispatch.py     #   graph-aware step dispatch and fallback
+  megakernel/validation.py   #   launch and worker requirement checks
+  nvidia/settings.py         #   CUDA provider discovery
+  nvidia/adapters.py         #   model adapters for SRT graph runners
+  amd/binding.py             #   monokernel integration
 ```
 
 | Hardware | Server flag | Library |
@@ -35,13 +37,13 @@ srt/kernel_plugins/          # SGLang's integration
 ## How a plugin runs
 
 A library registers its specs through the `sglang.srt.plugins` entry point.
-With its server flag set, `srt/kernel_plugins/<hardware>/binding.py`:
-- checks the spec against the resolved configuration at argument resolution,
-  before the weights load, and stops the server listing every reason it cannot
-  serve;
-- builds the spec once the model is prepared;
-- replaces that model's forward for the steps the spec covers; every other step
-  runs the model's own forward.
+With the server flag enabled, SRT uses the active platform’s binding to perform the following steps.
+
+- Check the spec against the resolved configuration at argument resolution,
+  before the weights load, and stop the server listing every reason it cannot
+  serve.
+- Build the spec once the model is prepared.
+- Dispatch covered steps to the provider. Other steps run the model's own forward.
 
 The kernels stay in their libraries. Megakernel providers import the shared
 contract from `sglang.kernels.plugin_kernels.megakernel.spec`. AMD monokernel providers import `sglang.kernels.plugin_kernels.amd.spec`. The
@@ -80,6 +82,14 @@ registrations loaded at startup.
 
 ## Provider lifecycle
 
+`SRTPlatform.get_megakernel_binding(server_args)` chooses a `ProviderBinding`.
+An opted-in out-of-tree platform inherits `PlatformBinding`, which uses its
+target, pool and whole-step dispatch methods. CUDA loads
+`sgl_nvidia_mega.binding.NvidiaBinding`, a `ForwardBinding` that supplies
+device queries, SM residency checks and model adapters. CUDA architectures
+served by MSA continue through the monokernel pipeline. Both megakernel
+bindings produce a `MegakernelBuild` plan for the same installer.
+
 Providers can extend `MegakernelSpec` and `Requirements` in their own packages.
 For example, `sgl-nvidia-mega` supplies the binding key, tensor verify entry,
 prefill graph support and SM residency requirement. Only the CUDA binding
@@ -91,7 +101,7 @@ callbacks.
 2. After loading weights, each worker checks TP size, decode graph backend,
    environment and model configuration, then calls `model_disable_reasons`
    if provided.
-3. `install_provider` builds the selected spec and checks widths, preparation
+3. `install_megakernel` builds the selected spec and checks widths, preparation
    and binding-specific metadata across TP ranks. NVIDIA reports draft entries
    and graph variants. Platform delegates report the selection and pool layout.
    All ranks agree before staging dispatch. Only after staging succeeds on every
