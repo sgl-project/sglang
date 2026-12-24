@@ -1,7 +1,7 @@
 """ModelSlim MXFP8 scheme for pre-quantized weight inference on Ascend NPU (SRT).
 
 Loads ModelSlim and native MXFP8 checkpoints (float8_e4m3fn weights,
-uint8 scales) and runs MXFP8 matmul at inference.
+uint8 or E8M0 scales) and runs MXFP8 matmul at inference.
 
 This scheme owns weight creation and alignment of TP shards to checkpoint
 quantization blocks; weight post-processing and the forward pass are otherwise
@@ -23,6 +23,16 @@ from sglang.srt.layers.parameter import GroupQuantScaleParameter, ModelWeightPar
 from sglang.srt.layers.quantization.modelslim.schemes import ModelSlimLinearScheme
 
 MXFP8_BLOCK_SIZE = 32
+
+
+def _preserve_e8m0_bytes(loader):
+    def load(param, loaded_weight, *args, **kwargs):
+        # A numeric copy would store 1.0 as 1 instead of its exponent byte 127.
+        if loaded_weight.dtype == torch.float8_e8m0fnu:
+            loaded_weight = loaded_weight.view(torch.uint8)
+        return loader(param, loaded_weight, *args, **kwargs)
+
+    return load
 
 
 class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
@@ -65,7 +75,7 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
         )
         layer.register_parameter("weight", weight)
 
-        # Both formats store one uint8 scale per 32 input elements. Keep the
+        # Both formats store one scale byte per 32 input elements. Keep the
         # final partial block: Qwen3-VL has visual projections such as K=4304,
         # whose checkpoint scale shape is [out, ceil(4304/32)] = [out, 135].
         scale_dim = (
@@ -93,6 +103,9 @@ class ModelSlimMXFP8Scheme(ModelSlimLinearScheme):
                     f"{param.shape=} {loaded_weight.shape=}"
                 )
                 param.data.copy_(loaded_weight)
+
+        if self.scale_name == "weight_scale_inv" and scale_loader is not None:
+            scale_loader = _preserve_e8m0_bytes(scale_loader)
 
         weight_scale = GroupQuantScaleParameter(
             data=torch.empty(

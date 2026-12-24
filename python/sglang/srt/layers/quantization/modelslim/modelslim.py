@@ -1131,7 +1131,10 @@ class ModelSlimKVCacheMethod(QuantizeMethodBase):
 
 class ModelSlimLinearMethod(SchemeLinearMethodMixin, _NPULinearMethodBase):
     def __init__(self, quantization_config: QuantizationConfig):
-        super().__init__(quantization_config)
+        # GLM4 MoE Lite treats the presence of quant_config as a packed weight.
+        # Keep that attribute exclusive to the native MXFP8 path.
+        if not isinstance(quantization_config, ModelSlimConfig):
+            super().__init__(quantization_config)
         self.quantization_config = quantization_config
 
 

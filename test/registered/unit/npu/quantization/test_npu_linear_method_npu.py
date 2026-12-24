@@ -266,8 +266,8 @@ class TestSerializedMXFP8(CustomTestCase):
         config = fp8.Fp8Config.from_config(
             {"quant_method": "mxfp8", "activation_scheme": "dynamic"}
         )
-        q = torch.arange(16, dtype=torch.uint8).reshape(8, 2)
-        k, v = q[:4] + 32, q[:4] + 64
+        q = torch.arange(120, 136, dtype=torch.uint8).reshape(8, 2)
+        k, v = q[:4] - 8, q[:4] + 16
         for rank in range(8):
             group = SimpleNamespace(rank_in_group=rank, world_size=8)
             with (
@@ -282,11 +282,13 @@ class TestSerializedMXFP8(CustomTestCase):
                     64, 1, 8, 4, bias=False, quant_config=config
                 )
                 param = layer.weight_scale_inv
-                self.assertEqual(param.weight_loader, layer.weight_loader_v2)
-                for shard, raw in zip("qkv", (q, k, v)):
-                    param.weight_loader(param, raw, shard)
                 expected = torch.stack((q[rank], k[rank // 2], v[rank // 2]))
-                self.assertTrue(torch.equal(param, expected))
+                for dtype in (torch.uint8, torch.float8_e8m0fnu):
+                    with self.subTest(dtype=dtype):
+                        param.zero_()
+                        for shard, raw in zip("qkv", (q, k, v)):
+                            param.weight_loader(param, raw.view(dtype), shard)
+                        self.assertTrue(torch.equal(param, expected))
 
     def test_online_and_other_architectures_keep_existing_dispatch(self):
         online = fp8.Fp8Config(use_mxfp8=True)
