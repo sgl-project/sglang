@@ -45,19 +45,19 @@ These patterns do not qualify, even when the code they touch is hard to reach:
   plus hand-set attributes skips `__init__` and breaks on every new constructor
   field. Build the object through its real constructor, extract the testable
   logic into a plain module or function the test constructs directly, or drop
-  the test. `scripts/lint/check_test_constructor_bypass.py` rejects new
+  the test. `scripts/lint/check_test_anti_patterns.py` rejects new
   `.__new__(...)` calls in `test/registered/` and `python/sglang/test/`.
 - **Echoed constants and defaults.** Re-asserting a production constant,
   default, or one-line getter against its own value.
 - **Mock-call or wiring tests.** Cases whose only evidence is `assert_called*`,
   `assert_called_once_with`, or that a mock was constructed. Mock an external
   boundary only when the assertion still checks an observable result, state
-  transition, or error. `scripts/lint/check_test_mock_and_source_scans.py`
-  rejects new mock-only test functions in `test/registered/`.
+  transition, or error. `scripts/lint/check_test_anti_patterns.py` rejects new
+  mock-only test functions in `test/registered/`.
 - **AST or source-string code-shape scans.** Assertions over source text or
   ASTs that pin how a function body is written, literal code fragments, exact
   call-site counts, or `eval`-extracted expressions.
-  `scripts/lint/check_test_mock_and_source_scans.py` rejects new `ast.parse`,
+  `scripts/lint/check_test_anti_patterns.py` rejects new `ast.parse`,
   `inspect.getsource`, and `inspect.getsourcelines` calls in `test/registered/`;
   genuine repo-wide structural checks belong in `scripts/lint/` as pre-commit
   hooks.
