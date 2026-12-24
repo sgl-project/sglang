@@ -2644,10 +2644,9 @@ class ModelConfig:
             and checkpoint_quant_method == "quark"
         ):
             return False
-        # The draft shares the target's checkpoint config, so its exclude list
-        # covers every layer. Only an entry naming a draft layer says the
-        # draft's own experts are BF16; the MTP depths are appended after the
-        # trunk as model.layers.<num_hidden_layers + i>.
+        # The draft shares the target's checkpoint config, so exclude covers
+        # every layer; only the MTP depths, appended after the trunk as
+        # model.layers.<num_hidden_layers + i>, describe the draft itself.
         draft_prefixes = tuple(
             f"model.layers.{self.hf_text_config.num_hidden_layers + i}."
             for i in range(
@@ -2660,13 +2659,9 @@ class ModelConfig:
             if name.startswith(draft_prefixes)
         ]
         bf16_experts = [name for name in draft_excluded if ".mlp.experts." in name]
-        # mxfp4 covers the whole draft, so every linear falls back to
-        # UnquantizedLinearMethod and a quantized projection would lose its
-        # scale. A checkpoint that leaves the draft MoE in BF16 leaves the rest
-        # of that layer in BF16 too (GLM-5.2 MXFP4 excludes all of layer 78), so
-        # require the Q projection to be excluded as well, by name: GLM-5.3
-        # excludes self_attn.indexer.weights_proj while keeping its attention in
-        # block FP8.
+        # mxfp4 unquantizes every draft linear, so a projection the checkpoint
+        # quantized would lose its scale. A BF16 draft MoE comes with a BF16
+        # q_b_proj; GLM-5.3 excludes only indexer.weights_proj there.
         bf16_q_b_proj = any(
             name.endswith(".self_attn.q_b_proj") for name in draft_excluded
         )

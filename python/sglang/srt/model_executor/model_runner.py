@@ -3224,10 +3224,9 @@ def _is_block_fp8(layer: torch.nn.Module) -> bool:
     if not is_block_fp8_linear(layer):
         return False
     if getattr(layer, "aiter_bpreshuffled", False):
-        # _gather_block_fp8_linear unshuffles the (16, 16) layout, which needs
-        # N % 16 == 0 and K % 32 == 0; any other shape keeps the Q all-gather.
-        # The gfx1250 layout also swaps in an e8m0 scale that the replica's
-        # post-load step does not preshuffle again, so only fp32 scales qualify.
+        # _gather_block_fp8_linear unshuffles the (16, 16) layout: it needs
+        # N % 16 == 0, K % 32 == 0 and an fp32 scale (the gfx1250 e8m0 scale is
+        # not re-prepared for the replica); other shapes keep the Q all-gather.
         n, k = layer.weight.shape[-2:]
         return (
             layer.weight_scale_inv.dtype == torch.float32
