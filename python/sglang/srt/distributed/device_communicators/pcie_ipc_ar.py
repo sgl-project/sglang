@@ -2,9 +2,11 @@
 """FlashInfer PCIe-IPC all-reduce for switch-free intra-node machines.
 
 FlashInfer's ``pcie_ipc_comm`` targets hosts where every peer transfer crosses the
-CPU root complex -- no NVLink, no multicast. The existing custom all-reduce
-backends assume one of those fabrics, so on such a host every per-layer reduction
-falls back to NCCL, which leaves a large margin on the table at decode sizes.
+CPU root complex -- no NVLink, no multicast. With more than two GPUs the custom
+all-reduce backends need one of those fabrics, so on such a host every per-layer
+reduction falls back to NCCL, which leaves a large margin on the table at decode
+sizes. Two GPUs have V1 custom all-reduce over PCIe; these kernels go before it in
+CUDA graphs.
 
 Why the kernel wins here
 ------------------------
@@ -26,7 +28,7 @@ Message    FlashInfer   NCCL        Speed-up
 
 :meth:`PcieIpcAllReduceWorkspace.supports` reports whether the kernels can run
 a shape, not whether they beat NCCL on it, so the workspace bound below is what
-keeps the reductions this backend should not serve on NCCL.
+keeps away the reductions this backend should not serve.
 
 Workspace sizing
 ----------------
@@ -34,8 +36,9 @@ The workspace is sized for the widest decode reduction the runner will issue,
 ``max_bs * draft_tokens * hidden``. The bound is a row count, not a phase
 split: a prefill chunk narrower than it is admitted too. What the bound rules
 out is the full-width prefill chunk, which is orders of magnitude larger, and
-there NCCL's ring is the better algorithm. Measured at 8 ranks, TP8, 8k
-context, against NCCL as the baseline:
+there NCCL's ring is the better algorithm at 8 ranks. With two GPUs, V1 serves
+the reductions above the bound up to 8 MiB, and a larger bound can pay. Measured
+at 8 ranks, TP8, 8k context, against NCCL as the baseline:
 
 ===================  ==========  ==========  ===============
 Workspace            TTFT        TPOT        Output tok/s
@@ -77,7 +80,7 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_WORLD_SIZES = (2, 4, 8)
 
 # Fallback decode width when the server args are absent (unit tests, embedded
-# use). Covers the batch sizes we serve; anything larger stays on NCCL.
+# use). Covers the batch sizes we serve; anything larger is declined.
 _FALLBACK_DECODE_WIDTH = 64
 
 
@@ -118,8 +121,18 @@ def eligible_group(
 def _warn_untuned_dtype(dtype: torch.dtype) -> None:
     """Once per dtype: a per-layer warning would be issued thousands of times."""
     logger.warning(
-        "FlashInfer PCIe-IPC all-reduce serves bf16 only; %s reductions stay on NCCL.",
+        "FlashInfer PCIe-IPC all-reduce serves bf16 only; %s reductions use another "
+        "backend.",
         dtype,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _warn_unresolved_shape(shape: torch.Size) -> None:
+    logger.warning(
+        "FlashInfer PCIe-IPC all-reduce first saw shape %s inside a CUDA graph "
+        "capture; that graph uses another backend for it.",
+        tuple(shape),
     )
 
 
@@ -226,7 +239,7 @@ class PcieIpcCommunicator:
         except ImportError:
             logger.warning(
                 "SGLANG_ENABLE_PCIE_IPC_ALLREDUCE is set but this FlashInfer build has "
-                "no pcie_ipc_comm; falling back to NCCL all-reduce."
+                "no pcie_ipc_comm; reductions use another backend."
             )
             return
 
@@ -265,7 +278,7 @@ class PcieIpcCommunicator:
             width = self._max_rows if self._max_rows else _decode_width()
             if width is None:
                 # Admits a different set of batches than the server issues;
-                # every reduction outside it silently uses NCCL.
+                # every reduction outside it is silently declined.
                 logger.warning(
                     "FlashInfer PCIe-IPC is sizing its workspace from the fixed "
                     "fallback width %d, not from this server's decode config; "
@@ -286,7 +299,7 @@ class PcieIpcCommunicator:
         except Exception as e:
             logger.warning(
                 "FlashInfer PCIe-IPC workspace (max_numel=%d) failed: %s; "
-                "reductions stay on NCCL",
+                "reductions use another backend",
                 max_numel,
                 e,
             )
@@ -309,7 +322,8 @@ class PcieIpcCommunicator:
 
         Tuning runs here rather than on the first reduction, which may land
         inside graph capture or another autotune pass; ``_tune`` declines in
-        both, leaving the kernels on FlashInfer's seed policy.
+        both, leaving the kernels on FlashInfer's seed policy. No shape can be
+        resolved inside a capture, so an unresolved one uses another backend there.
 
         ``max_rows`` is the widest decode reduction the runner will issue.
         """
@@ -353,7 +367,8 @@ class PcieIpcCommunicator:
         if torch.cuda.is_current_stream_capturing():
             logger.warning(
                 "FlashInfer PCIe-IPC all-reduce reached its first reduction inside "
-                "a graph capture; skipping autotune and keeping the seed policy."
+                "a graph capture; skipping autotune. Graphs use another backend for "
+                "every shape that this backend did not reduce eagerly before."
             )
             return
         try:
@@ -385,11 +400,11 @@ class PcieIpcCommunicator:
         )
 
     def should_pcie_ipc_ar(self, inp: torch.Tensor) -> bool:
-        """Whether this reduction should go to the kernels rather than NCCL.
+        """Whether this reduction should go to the kernels rather than another backend.
 
         ``supports`` answers whether the kernels can run the tensor, not
-        whether they beat NCCL on it, so the size bound above is what keeps
-        prefill-sized reductions on NCCL.
+        whether they beat the other backends on it, so the size bound above is
+        what keeps prefill-sized reductions away from them.
         """
         if self.disabled or not inp.is_contiguous() or inp.dim() < 2:
             return False
@@ -401,7 +416,16 @@ class PcieIpcCommunicator:
             return False
         if inp.numel() > self.max_numel:
             return False
-        return self._workspace.supports(inp)
+        if not self._workspace.supports(inp):
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            # Raises for a shape that was neither tuned nor reduced before.
+            try:
+                self._workspace.tuned_launch_config(inp)
+            except RuntimeError:
+                _warn_unresolved_shape(inp.shape)
+                return False
+        return True
 
     def pcie_ipc_all_reduce(self, inp: torch.Tensor) -> Optional[torch.Tensor]:
         """All-reduce ``inp``, rebinding the workspace when the stream changes.

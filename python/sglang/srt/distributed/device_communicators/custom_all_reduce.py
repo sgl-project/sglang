@@ -72,6 +72,7 @@ class CustomAllreduce:
         self._IS_CAPTURING = False
         self.disabled = True  # This can be modified in-place by context manager in piecewise cuda graph runner
         self.original_disabled = True  # To store the original state
+        self.full_nvlink = False
         self.use_amd_deterministic_impl = _use_amd_deterministic_impl()
 
         if not ops.IS_CUSTOM_AR_AVAILABLE:

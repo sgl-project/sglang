@@ -1120,6 +1120,16 @@ class GroupCoordinator:
         except Exception:
             return None
 
+    def _should_pcie_ipc_all_reduce(
+        self, input_: torch.Tensor, should_use_pymscclpp_allreduce: bool
+    ) -> bool:
+        return (
+            self.pcie_ipc_comm is not None
+            and not self.pcie_ipc_comm.disabled
+            and not should_use_pymscclpp_allreduce
+            and self.pcie_ipc_comm.should_pcie_ipc_ar(input_)
+        )
+
     def _resolve_outplace_all_reduce_method(
         self,
         input_: torch.Tensor,
@@ -1137,6 +1147,23 @@ class GroupCoordinator:
             and self.tlx_ar_comm.should_all_reduce(input_)
         ):
             return "tlx"
+        if self.pcie_ipc_comm is not None:
+            from sglang.srt.distributed.device_communicators.custom_all_reduce import (
+                CustomAllreduce,
+            )
+
+            # On two GPUs without NVLink these kernels beat V1 in CUDA graphs.
+            # The warm-up in the capture context comes here too and resolves the shapes.
+            if (
+                isinstance(self.ca_comm, CustomAllreduce)
+                and self.ca_comm._IS_CAPTURING
+                and not self.ca_comm.full_nvlink
+                and self._should_pcie_ipc_all_reduce(
+                    input_=input_,
+                    should_use_pymscclpp_allreduce=should_use_pymscclpp_allreduce,
+                )
+            ):
+                return "pcie_ipc"
         if (
             self.ca_comm is not None
             and not self.ca_comm.disabled
@@ -1144,14 +1171,11 @@ class GroupCoordinator:
             and self.ca_comm.should_custom_ar(input_)
         ):
             return "ca"
-        # After ``ca``: the PCIe-IPC kernels are for hosts where no fabric-specific
-        # backend applies. They do not probe for NVLink, so on a host that has it
-        # this ordering is what keeps the faster backend in front of them.
-        if (
-            self.pcie_ipc_comm is not None
-            and not self.pcie_ipc_comm.disabled
-            and not should_use_pymscclpp_allreduce
-            and self.pcie_ipc_comm.should_pcie_ipc_ar(input_)
+        # After ``ca``: the PCIe-IPC kernels do not probe for NVLink,
+        # so this ordering keeps the faster backend in front of them on hosts that have it.
+        if self._should_pcie_ipc_all_reduce(
+            input_=input_,
+            should_use_pymscclpp_allreduce=should_use_pymscclpp_allreduce,
         ):
             return "pcie_ipc"
         if (
