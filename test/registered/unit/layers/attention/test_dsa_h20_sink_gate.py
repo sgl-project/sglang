@@ -138,7 +138,9 @@ def test_flashmla_sparse_dispatch(heads, width, kv_dtype, sink, expected):
 
 
 def test_learnable_sink_cli_backends_and_dfly_guard():
-    def resolve(prefill=None, decode=None, dcp_size=1, kv="bfloat16", cap=(9, 0)):
+    def resolve(
+        prefill=None, decode=None, dcp_size=1, kv="bfloat16", cap=(9, 0), hip=False
+    ):
         view = ResolvedView(
             SimpleNamespace(
                 dsa_prefill_backend=prefill,
@@ -148,7 +150,7 @@ def test_learnable_sink_cli_backends_and_dfly_guard():
             )
         )
         with patch("sglang.srt.arg_groups.overrides.get_platform") as mock_plat:
-            mock_plat.return_value.is_hip = False
+            mock_plat.return_value.is_hip = hip
             return _learnable_sink_dsa_backends(
                 view, model_arch=HY4F, kv_cache_dtype=kv, capability=cap
             )
@@ -165,6 +167,26 @@ def test_learnable_sink_cli_backends_and_dfly_guard():
         resolve(prefill="triton_sparse_mla", cap=(8, 0))
     with pytest.raises(ValueError, match="dcp-size"):
         resolve(decode="triton", dcp_size=2, cap=(10, 0))
+
+    # FlashMLA has no SM12x kernels: SM120/SM121 default to the Triton backends
+    # and refuse flashmla_sparse. ROCm devices reporting major 12 are unaffected.
+    triton_defaults = {
+        "dsa_prefill_backend": "triton_sparse_mla",
+        "dsa_decode_backend": "triton",
+    }
+    assert resolve(cap=(12, 0)) == triton_defaults
+    assert resolve(cap=(12, 1)) == triton_defaults
+    assert resolve(prefill="triton_sparse_mla", cap=(12, 1)) == {
+        "dsa_decode_backend": "triton"
+    }
+    with pytest.raises(ValueError, match="SM121, where FlashMLA has no kernels"):
+        resolve(prefill="flashmla_sparse", cap=(12, 1))
+    with pytest.raises(ValueError, match="SM120, where FlashMLA has no kernels"):
+        resolve(decode="flashmla_sparse", cap=(12, 0))
+    assert resolve(cap=(12, 0), hip=True) == {
+        "dsa_prefill_backend": "flashmla_sparse",
+        "dsa_decode_backend": "flashmla_sparse",
+    }
 
     # DFly admits both flashmla_sparse and triton decode backends.
     methods = {
