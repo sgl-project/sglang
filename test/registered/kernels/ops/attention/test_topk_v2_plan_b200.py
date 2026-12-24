@@ -30,6 +30,8 @@ register_cuda_ci(est_time=120, stage="base-b-kernel-unit", runner_config="4-gpu-
 PAGE_SIZE = 64
 TOPK = 512
 NONE = 0xFFFFFFFF  # cluster_threshold when no row goes to the pool
+NUM_CLUSTERS = 33  # the B200 C8 pool
+DEFAULT_THRESHOLD = 122880  # the smallest threshold of the default table
 
 
 def _has_b200_policy() -> bool:
@@ -116,6 +118,20 @@ ROUTING_CASES = {
     ),
     "b128_56x131072": (_mix(128, (56, 131072)), (90112, 56)),
     "b128_65x131072": (_mix(128, (65, 131072)), (163840, 0)),
+    # A pool of more items than clusters, with long rows among the medium ones.
+    "b96_1x262144_47x65537": (
+        _mix(96, (1, 262144), (47, 65537), rest=1000),
+        (65535, 48),
+    ),
+    "b96_8x262144_40x65537": (
+        _mix(96, (8, 262144), (40, 65537), rest=1000),
+        (65535, 48),
+    ),
+    "b96_1x262144_33x65537": (
+        _mix(96, (1, 262144), (33, 65537), rest=1000),
+        (49152, 34),
+    ),
+    "b128_20x262144_44x90113": (_mix(128, (20, 262144), (44, 90113)), (90112, 64)),
     # No row past the walk's lowest threshold: the plan writes an empty pool.
     "b64_all_8192": (_mix(64, rest=8192), (32768, 0)),
     "b256_all_8192": (_mix(256, rest=8192), (122880, 0)),
@@ -128,15 +144,57 @@ def _plan(lens, static_threshold=-1):
     seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
     plan = plan_topk_v2(seq_lens, static_threshold).cpu()
     threshold, count = int(plan[0, 0]) & NONE, int(plan[0, 1])
-    # The pool list is in batch order: it decides which cluster runs which row.
     items = list(map(tuple, plan[1 : 1 + count].tolist()))
     return lens, (threshold, count), items
+
+
+def _pool_list(lens, threshold):
+    # Past one wave the long rows take the last items of the light clusters.
+    items = [(i, n) for i, n in enumerate(lens) if n > threshold]
+    if len(items) <= NUM_CLUSTERS:
+        return items
+    long = [item for item in items if item[1] > DEFAULT_THRESHOLD]
+    medium = [item for item in items if item[1] <= DEFAULT_THRESHOLD]
+    first_light = (len(items) - 1) % NUM_CLUSTERS + 1
+    first_long = min(
+        max(first_light, NUM_CLUSTERS - min(len(long), NUM_CLUSTERS)), len(medium)
+    )
+    return medium[:first_long] + long + medium[first_long:]
 
 
 def _assert_plan(lens, static_threshold, expected) -> None:
     lens, header, items = _plan(lens, static_threshold)
     assert header == expected
-    assert items == [(i, n) for i, n in enumerate(lens) if n > expected[0]]
+    assert items == _pool_list(lens, expected[0])
+
+
+@requires_b200
+def test_b200_plan_long_rows_run_alone() -> None:
+    """Cluster c runs items N-1-c, N-1-c-33, ...: past one wave every long row
+    lands on a cluster that runs no other item, the lowest such clusters first."""
+    for count in (1, 8, 18):
+        lens, (_, num_items), items = _plan(
+            _mix(96, (count, 262144), (48 - count, 65537), rest=1000)
+        )
+        assert num_items == 48
+        clusters = [(num_items - 1 - i) % NUM_CLUSTERS for i in range(len(items))]
+        long = [c for c, (_, n) in zip(clusters, items) if n > DEFAULT_THRESHOLD]
+        assert all(clusters.count(c) == 1 for c in long), count
+        assert sorted(long) == list(
+            range(num_items - NUM_CLUSTERS, num_items - NUM_CLUSTERS + count)
+        )
+
+
+@requires_b200
+def test_b200_plan_long_rows_past_the_light_clusters() -> None:
+    """20 long rows, 2 light clusters: no two long rows share a cluster."""
+    lens, (_, num_items), items = _plan(_mix(128, (20, 262144), (44, 90113)))
+    assert num_items == 64
+    clusters = [(num_items - 1 - i) % NUM_CLUSTERS for i in range(num_items)]
+    long = [c for c, (_, n) in zip(clusters, items) if n > DEFAULT_THRESHOLD]
+    assert len(long) == len(set(long)) == 20
+    light = [c for c in set(clusters) if clusters.count(c) == 1]
+    assert len(light) == 2 and set(light) <= set(long)
 
 
 @requires_b200

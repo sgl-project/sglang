@@ -945,27 +945,55 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
     return;
   }
 
-  // Compact items with seq_len > threshold into metadata[1..N] in batch order: their batch ids
-  // are the work list the persistent cluster pool fetches. The order decides which cluster runs
-  // which row, and so which rows share SMs, so it comes from a ballot and a scan of the warp
-  // counts rather than from whichever warp reaches a shared counter first.
+  // Compact items with seq_len > threshold into metadata[1..N], in batch order within the long and
+  // the medium rows: the order decides which cluster runs which row, and so which rows share SMs,
+  // so it comes from ballots and scans of the warp counts, not from a shared counter.
   static_assert(kClusterMaxBatch <= kBlockSize && kBlockSize == device::kWarpThreads * device::kWarpThreads);
   __shared__ uint32_t s_warp_offset[device::kWarpThreads];
+  __shared__ uint32_t s_warp_offset_long[device::kWarpThreads];
+  __shared__ uint32_t s_count_long;
   const uint32_t lane = tx % device::kWarpThreads, warp = tx / device::kWarpThreads;
   const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
   assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
   const bool pooled = seq_len > cluster_threshold;
-  const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled);
-  if (lane == 0) s_warp_offset[warp] = __popc(ballot);
-  __syncthreads();
-  if (warp == 0) {
-    const uint32_t count = s_warp_offset[lane];
-    const uint32_t inclusive = device::warp::inclusive_sum(count, lane);
-    s_warp_offset[lane] = inclusive - count;
-    if (lane == device::kWarpThreads - 1) s_count = inclusive;
+  // Rows the default table admits, beside the medium rows only the B200 column adds.
+  const bool is_long = pooled && seq_len > kCandidates[kFirstDefault].threshold;
+  const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled && !is_long);
+  const uint32_t ballot_long = __ballot_sync(device::warp::kFullMask, is_long);
+  if (lane == 0) {
+    s_warp_offset[warp] = __popc(ballot);
+    s_warp_offset_long[warp] = __popc(ballot_long);
   }
   __syncthreads();
-  if (pooled) metadata[1 + s_warp_offset[warp] + __popc(ballot & ((1u << lane) - 1))] = {tx, seq_len};
+  if (warp == 0) {
+    const uint32_t count = s_warp_offset[lane], count_long = s_warp_offset_long[lane];
+    const uint32_t inclusive = device::warp::inclusive_sum(count, lane);
+    const uint32_t inclusive_long = device::warp::inclusive_sum(count_long, lane);
+    s_warp_offset[lane] = inclusive - count;
+    s_warp_offset_long[lane] = inclusive_long - count_long;
+    if (lane == device::kWarpThreads - 1) {
+      s_count = inclusive + inclusive_long;
+      s_count_long = inclusive_long;
+    }
+  }
+  __syncthreads();
+  if (pooled) {
+    const uint32_t below = (1u << lane) - 1;
+    const uint32_t rank = s_warp_offset[warp] + __popc(ballot & below);
+    const uint32_t rank_long = s_warp_offset_long[warp] + __popc(ballot_long & below);
+    const uint32_t num_items = s_count, num_long = s_count_long;
+    uint32_t pos = rank + rank_long;
+    if (kNumPersistentClusters > 0 && num_items > kNumPersistentClusters) {
+      // Cluster c runs items num_items-1-c, num_items-1-c-kNumPersistentClusters, ..., so items
+      // [first_light, kNumPersistentClusters) run on the clusters with one item fewer. The long rows
+      // take the last of them, the lowest such clusters; the medium rows fill the extra wave.
+      const uint32_t first_light = (num_items - 1) % kNumPersistentClusters + 1;
+      const uint32_t light_tail = kNumPersistentClusters - min(num_long, kNumPersistentClusters);
+      const uint32_t first_long = min(max(first_light, light_tail), num_items - num_long);
+      pos = is_long ? first_long + rank_long : rank + (rank < first_long ? 0 : num_long);
+    }
+    metadata[1 + pos] = {tx, seq_len};
+  }
   if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
 }
 
