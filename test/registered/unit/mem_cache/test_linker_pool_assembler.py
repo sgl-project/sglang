@@ -172,6 +172,10 @@ class TestDevicePoolEntry(CustomTestCase):
                         pool.get_prepared_layers_range_meta(locations, group),
                         expected,
                     )
+                    arrays = pool.get_prepared_layers_ranges(locations, group)
+                    self.assertEqual(
+                        arrays and tuple(a.tolist() for a in arrays), expected
+                    )
 
     def test_grouped_ranges_reject_unpacked_buffer_count_mismatch(self):
         pool = _kv_entry(
