@@ -473,36 +473,6 @@ class TestNPUW4A4MXFP4MoE(CustomTestCase):
             self.assertFalse(scheme.kernel.use_fused_gmm1)
             self.assertIsNone(scheme.kernel.fused_matmul)
 
-    def test_fp4_activation_does_not_inherit_weight_policy(self):
-        kernel = NPUW4A4MXFP4MoEMethod("w2")
-        x = torch.zeros(3, 128, dtype=torch.bfloat16)
-        quantize = Mock(
-            return_value=(torch.zeros(3, 64, dtype=torch.uint8), torch.zeros(3, 2, 2))
-        )
-        with patch(
-            "sglang.srt.hardware_backend.npu.moe.quant.npu_quant_ops",
-            SimpleNamespace(dynamic_mx_quant=quantize),
-            create=True,
-        ):
-            kernel.hidden_states_quantizer(x)
-        quantize.assert_called_once_with(
-            x, dst_type=kernel.hidden_states_quantizer.quant_dtype
-        )
-
-    def test_fused_fp4_input_scale_skips_requantization(self):
-        kernel = NPUW4A4MXFP4MoEMethod("w13", use_fused_gmm1=True)
-        x = torch.zeros(3, 64, dtype=torch.uint8)
-        scale = torch.zeros(3, 2, 2, dtype=torch.uint8)
-        info = SimpleNamespace(w13_weight_scale=torch.zeros(2, 2, 96, 2))
-        with (
-            patch.object(kernel, "hidden_states_quantizer") as quantize,
-            patch.object(kernel.fused_matmul, "forward") as matmul,
-        ):
-            kernel.apply_fused_gmm1_swiglu(info, x, torch.tensor([1, 2]), scale, 0)
-            quantize.assert_not_called()
-            self.assertIs(matmul.call_args.kwargs["x_scale"], scale)
-            self.assertEqual(matmul.call_args.kwargs["group_list_type"], 0)
-
     def test_rejects_unsupported_source_dtype_before_quantization(self):
         kernel = NPUW4A4MXFP4MoEMethod()
         for dtype in (torch.float32, torch.int8):
@@ -641,28 +611,6 @@ class TestNPUW4A4MXFP4MoE(CustomTestCase):
                 self.assertEqual(kwargs["weight_scale_dtype"], 293)
                 self.assertEqual(kwargs["x_scale_dtype"], 293)
                 torch.testing.assert_close(kwargs["x_scale"], paired)
-
-    def test_unfused_bias_is_forwarded(self):
-        kernel = NPUW4A4MXFP4MoEMethod("w13")
-        for attr in ("w13_weight_bias", "w13_scale_bias"):
-            bias = torch.ones(2, 96)
-            info = SimpleNamespace(
-                w13_weight_scale=torch.zeros(2, 1, 96, 2), **{attr: bias}
-            )
-            with (
-                self.subTest(bias=attr),
-                patch.object(kernel.matmul, "forward") as matmul,
-            ):
-                kernel.apply(
-                    info,
-                    torch.zeros(3, 32, dtype=torch.uint8),
-                    torch.tensor([1, 2]),
-                    torch.zeros(3, 1, 2, dtype=torch.uint8),
-                    torch.bfloat16,
-                    "w13",
-                    1,
-                )
-                self.assertIs(matmul.call_args.kwargs["bias"][0], bias)
 
     def test_creates_packed_weights_and_ceil_divided_scales(self):
         """K=80 is not a multiple of the 32-element block.

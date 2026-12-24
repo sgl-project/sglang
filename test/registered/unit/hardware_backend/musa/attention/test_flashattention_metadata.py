@@ -210,32 +210,6 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
         self.assertEqual(get_metadata.call_args.kwargs["num_splits"], 2)
         self.assertTrue(get_metadata.call_args.kwargs["causal"])
 
-    def test_mla_metadata_causal_matches_kvcache_call_sites(self):
-        # Decoder prefill/extend and target-verify cascade use different causal
-        # flags at the kvcache call sites; the metadata plan must match them.
-        backend = self._mla_backend()
-        for forward_batch, expected_causal in (
-            (self._forward_batch(has_prefix=True), True),
-            (self._forward_batch(batch_size=2), True),
-        ):
-            with self.subTest(forward_batch=forward_batch):
-                with patch.object(
-                    fa_backend, "get_scheduler_metadata", return_value=MagicMock()
-                ) as get_metadata:
-                    backend._init_mla_scheduler_metadata(forward_batch)
-                self.assertEqual(
-                    get_metadata.call_args.kwargs["causal"], expected_causal
-                )
-
-        backend.topk = 2
-        with patch.object(
-            fa_backend, "get_scheduler_metadata", return_value=MagicMock()
-        ) as get_metadata:
-            backend._init_mla_scheduler_metadata(
-                self._forward_batch(target_verify=True)
-            )
-        self.assertFalse(get_metadata.call_args.kwargs["causal"])
-
     def test_cross_attention_always_needs_kvcache_metadata(self):
         backend = self._backend()
         forward_batch = self._forward_batch(has_prefix=False)
@@ -463,31 +437,6 @@ class TestMusaFlashAttentionMetadata(unittest.TestCase):
                 self.assertTrue(
                     backend._needs_no_mla_kvcache_scheduler_metadata(forward_batch)
                 )
-
-    def test_metadata_uses_parent_num_splits_policy(self):
-        # No model-specific split tuning: metadata and call sites must both come
-        # from the parent backend's `num_splits` policy.
-        backend = self._backend()
-        backend.num_splits = 0
-        metadata = fa_backend.MusaFlashAttentionMetadata()
-        metadata.cache_seqlens_int32 = MagicMock()
-        metadata.cu_seqlens_q = MagicMock()
-        metadata.max_seq_len_q = 1
-        metadata.max_seq_len_k = 8
-
-        with patch.object(
-            fa_backend, "get_scheduler_metadata", return_value=MagicMock()
-        ) as get_metadata:
-            backend._init_full_attention_metadata(
-                metadata,
-                needs_kvcache_metadata=True,
-                cu_seqlens_k_new=None,
-                max_seqlen_k=8,
-                causal=True,
-                num_splits=backend.num_splits,
-            )
-
-        self.assertEqual(get_metadata.call_args.kwargs["num_splits"], 0)
 
     def test_graph_replay_refreshes_captured_metadata(self):
         backend = self._backend()

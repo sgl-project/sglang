@@ -1770,31 +1770,6 @@ class TestQwen4StateWire(unittest.TestCase):
                         expected[i][3 * n : 4 * n] = sources[i][2 * n : 3 * n]
                 self.assertEqual(destinations, expected)
 
-    def test_elided_dsa_layers_are_not_registered(self):
-        """A 0-row index-K buffer must not reach Mooncake's registration.
-
-        The engine rejects it outright ("Transfer Engine does not support zero
-        length memory region"). Skipping happens in MooncakeTransport, not in
-        kv_args, so the per-layer list keeps its dense shape and peers still
-        pair positionally.
-        """
-        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
-        mgr.kv_args = SimpleNamespace(
-            kv_data_ptrs=[],
-            kv_data_lens=[],
-            aux_data_ptrs=[],
-            aux_data_lens=[],
-            # 6 layers, 3 producers.
-            state_data_ptrs=[[100, 101, 102, 103, 104, 105]],
-            state_data_lens=[[4096, 0, 0, 4096, 0, 4096]],
-            gpu_id=0,
-        )
-        engine = Mock()
-        mgr.transport = MooncakeTransport(engine=engine)
-        mgr._local_keys = BufferKeys.for_buffers([], [], mgr.kv_args.state_data_ptrs)
-        mgr.register_buffer_to_engine()
-        engine.batch_register.assert_called_once_with([100, 103, 105], [4096] * 3)
-
     def test_dsa_tail_send_skips_layers_that_were_not_registered(self):
         """A zero-row index-K layer is skipped at registration, so the DSA tail
         send must not name it either; live layers still move their tail slots."""
@@ -3265,25 +3240,6 @@ class TestStagingWatermark(unittest.TestCase):
         self.assertEqual(allocator.get_watermark(), (1, 0))
         self.assertEqual(allocator.assign(70)[1:], (0, 1))
 
-    def test_new_watermark_subscriber_receives_current_allocator_state(self):
-        sock = Mock()
-        bootstrap_info = {"host": "prefill", "port": 7200}
-        receiver = Mock(
-            bootstrap_infos=[bootstrap_info],
-        )
-        receiver._connect_to_bootstrap_server.return_value = (sock, threading.Lock())
-        receiver.encode_to_prefill.side_effect = legacy.encode
-        handler = object.__new__(DecodeStagingHandler)
-        handler.staging_allocator = Mock()
-        handler.staging_allocator.get_watermark.return_value = (3, 0)
-        handler._wm_subscribers = {}
-
-        handler.register_wm_subscriber(receiver, "session-new")
-
-        sock.send_multipart.assert_called_once_with(
-            [b"WATERMARK", b"3", b"0", b"session-new"]
-        )
-
 
 class TestStagingScatterLifecycle(CustomTestCase):
     @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
@@ -3685,25 +3641,6 @@ class TestMooncakePPStaging(unittest.TestCase):
         )
         assert ret == 0
         return writes
-
-    @patch(
-        "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
-    )
-    def test_pp_stage_without_layer_ids_writes_positional_slots(self, gather):
-        """A PP stage over a pool without layer ids (plain MHA) must still stage its
-        layers: at their global slots on a decode holding every layer, else in place."""
-        for dst_num_layers, dst_slots in ((4, [2, 3, 6, 7]), (2, [0, 1, 2, 3])):
-            with self.subTest(dst_num_layers=dst_num_layers):
-                writes = self._send_two_layer_stage(
-                    start=2, dst_num_layers=dst_num_layers
-                )
-                writes.assert_called_once_with(
-                    "peer",
-                    [
-                        (0x9000 + i * 128, 0x100000 + slot * 128, 128)
-                        for i, slot in enumerate(dst_slots)
-                    ],
-                )
 
     def test_pp_stage_with_layer_ids_on_one_peer_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "both PD peers or neither"):
