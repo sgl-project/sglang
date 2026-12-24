@@ -44,6 +44,7 @@ from sglang.srt.managers.scheduler_components.pp_load_verdicts import (
     MAX_VERDICT_ROWS,
     PPLoadVerdicts,
 )
+from sglang.srt.managers.scheduler_components.pp_proxy_announcer import PPProxyAnnouncer
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -93,6 +94,10 @@ if TYPE_CHECKING:
 
 _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
 _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
+# Set in a proxy that was sent before its stage launched the forward. Of a batch with
+# external loads, the failed ones follow in a message of their own.
+_PP_ANNOUNCED_KEY = "pp_announced"
+_PP_LATE_FAILED_LOADS = "failed_loads"
 
 # The states SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND may send before the result, with
 # no MLA beside them. Others keep the result path.
@@ -119,6 +124,15 @@ def _pp_batch_layout(batch: ScheduleBatch, launch_seq: int) -> tuple:
             )
         ),
     )
+
+
+def _pp_text_prefill_rows(batch: ScheduleBatch) -> Optional[int]:
+    """Rows of the batch's proxy tensors when nothing else about them varies."""
+    if not batch.forward_mode.is_extend() or any(
+        req.multimodal_inputs is not None for req in batch.reqs
+    ):
+        return None
+    return sum(batch.extend_lens)
 
 
 def _pp_validate_batch_layout(
@@ -702,6 +716,7 @@ class SchedulerPPMixin:
             envs.SGLANG_PP_PD_PREFILL_LAUNCH_AHEAD.get(),
             is_first_stage=get_parallel().pp_rank == 0,
         )
+        proxy_announcer = PPProxyAnnouncer.create(self.pp_group)
 
         while True:
             server_is_idle = True
@@ -760,8 +775,11 @@ class SchedulerPPMixin:
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
+                announced = False
                 if cur_batch:
                     server_is_idle = False
+                    if proxy_announcer is not None:
+                        announced = self._pp_announce_proxy(proxy_announcer, cur_batch)
                     if (
                         self.pp_group.is_last_rank
                         and self.enable_unified_cache_external_linker
@@ -798,6 +816,10 @@ class SchedulerPPMixin:
                     )
                     if launch_window is not None:
                         launch_window.add(self.launch_event)
+                    if announced:
+                        self._pp_send_announced_proxy(
+                            proxy_announcer, cur_batch, result
+                        )
                     if early_send:
                         self._pp_pd_early_send_last_chunks(
                             cur_batch,
@@ -841,7 +863,9 @@ class SchedulerPPMixin:
                         server_is_idle = False
 
                 self.process_disagg_prefill_transfer_queue()
-                if cur_batch and not self.pp_group.is_last_rank:
+                if cur_batch and not self.pp_group.is_last_rank and not announced:
+                    if proxy_announcer is not None:
+                        self._pp_learn_proxy_layout(proxy_announcer, cur_batch, result)
                     self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
@@ -1638,6 +1662,57 @@ class SchedulerPPMixin:
                 ready_event=self.launch_event,
             )
         self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
+
+    def _pp_announce_proxy(
+        self: Scheduler, announcer: PPProxyAnnouncer, batch: ScheduleBatch
+    ) -> bool:
+        """Send the batch's proxy layout to the next stage before its launch."""
+        rows = _pp_text_prefill_rows(batch)
+        # The channel holds one message until its tensors are sent, and an output that
+        # travels the ring leaves before the launch.
+        if rows is None or self.pp_outputs:
+            return False
+        metadata = {"__msg_type__": "proxy", _PP_ANNOUNCED_KEY: True}
+        layout = self._pp_next_batch_layout(batch)
+        if layout is not None:
+            metadata[_PP_BATCH_LAYOUT_KEY] = layout
+        return announcer.announce(rows, metadata)
+
+    def _pp_learn_proxy_layout(
+        self: Scheduler,
+        announcer: PPProxyAnnouncer,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ) -> None:
+        rows = _pp_text_prefill_rows(batch)
+        if rows is not None:
+            announcer.learn(result.pp_hidden_states_proxy_tensors.tensors, rows)
+
+    def _pp_send_announced_proxy(
+        self: Scheduler,
+        announcer: PPProxyAnnouncer,
+        batch: ScheduleBatch,
+        result: GenerationBatchResult,
+    ) -> None:
+        self.send_proxy_work, copy = announcer.send(
+            result.pp_hidden_states_proxy_tensors.tensors, self.launch_event
+        )
+        self.send_proxy_requires_forward_fence = result.can_run_cuda_graph
+        if result.can_run_cuda_graph:
+            self.send_proxy_work.append(copy)
+        if batch.pp_linker_load:
+            self.send_proxy_work += self.pp_group.send_tensor_dict(
+                {
+                    "__msg_type__": _PP_LATE_FAILED_LOADS,
+                    _PP_FAILED_LOAD_KEY: result.pp_failed_load_rids,
+                },
+                async_send=True,
+            )
+
+    def _pp_recv_late_failed_loads(self: Scheduler) -> Tuple[str, ...]:
+        """The earlier stages' failed loads of a batch whose proxy was announced."""
+        message, _ = self._pp_recv_typed_dict(expected_kind=_PP_LATE_FAILED_LOADS)
+        return message[_PP_FAILED_LOAD_KEY]
 
     def _pp_recv_typed_dict(
         self: Scheduler,
@@ -2527,8 +2602,10 @@ class SchedulerPPMixin:
         verdict_chunked_req = self._pp_mark_linker_verdict_batch(cur_batch)
         pd_local_result = self._pp_pd_local_result(cur_batch)
         earlier_failures = ()
+        announced = False
         if pp_proxy_tensors is not None:
             earlier_failures = pp_proxy_tensors.tensors.pop(_PP_FAILED_LOAD_KEY, ())
+            announced = pp_proxy_tensors.tensors.pop(_PP_ANNOUNCED_KEY, False)
         with torch.profiler.record_function("run_batch"):
             with self.forward_stream_ctx:
                 self._pp_wait_forward_dependencies()
@@ -2565,6 +2642,11 @@ class SchedulerPPMixin:
                             # state was evicted. Reject with the PP-wide verdict.
                             earlier_failures = (*earlier_failures, req.rid)
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
+                if announced and cur_batch.pp_linker_load:
+                    earlier_failures = (
+                        *earlier_failures,
+                        *self._pp_recv_late_failed_loads(),
+                    )
                 if verdict_chunked_req is not None:
                     # After run_batch, so this forward's own early send still runs.
                     verdict_chunked_req.pp_linker_verdict_pending = True
@@ -2642,15 +2724,21 @@ class SchedulerPPMixin:
     ) -> Optional[tuple]:
         """With the external linker every stage admits from its own tree; an
         extend's requests and prepared lengths must match the first stage's."""
-        if not self.enable_unified_cache_external_linker or (
-            cur_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
-        ):
+        layout = self._pp_next_batch_layout(cur_batch)
+        if layout is None:
             return None
         self._pp_layout_launch_seq += 1
-        layout = _pp_batch_layout(cur_batch, self._pp_layout_launch_seq)
         if not self.pp_group.is_first_rank:
             _pp_validate_batch_layout(pp_proxy_tensors, layout, cur_batch)
         return layout
+
+    def _pp_next_batch_layout(self: Scheduler, batch: ScheduleBatch) -> Optional[tuple]:
+        """What the next launch, of ``batch``, sends for the stages to compare."""
+        if not self.enable_unified_cache_external_linker or (
+            batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+        ):
+            return None
+        return _pp_batch_layout(batch, self._pp_layout_launch_seq + 1)
 
     def _pp_mark_linker_verdict_batch(
         self: Scheduler, cur_batch: ScheduleBatch

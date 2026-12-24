@@ -223,6 +223,7 @@ def _local_req(**overrides):
         return_sampling_mask=False,
         bootstrap_host="10.0.0.1",
         disagg_pp_local_result=True,
+        multimodal_inputs=None,
     )
     return SimpleNamespace(**{**fields, **overrides})
 
@@ -312,7 +313,9 @@ def _run_loop(is_last_rank, kv_writes, hf_config=None):
     stage.forward_stream_ctx = device.stream(forward_stream)
     stage.copy_stream, stage.copy_stream_ctx = copy_stream, device.stream(copy_stream)
     stage.pp_comm_stream_ctx = contextlib.nullcontext()
-    stage.pp_group = SimpleNamespace(is_last_rank=is_last_rank, cpu_group=None)
+    stage.pp_group = SimpleNamespace(
+        is_last_rank=is_last_rank, cpu_group=None, pp_sdma=None
+    )
     stage.pp_loop_size = 2
     stage.mbs, stage.mb_metadata = [None, None], [None, None]
     stage.running_mbs, stage.last_mbs = [mock.Mock(), mock.Mock()], [None, None]
@@ -388,11 +391,12 @@ class _VerdictStore(dict):
         return [None, None if self.delay >= 0 else self.failed_rows]
 
 
-def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1):
+def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1, announces=None):
     """A micro-batch of requests a and b that loads external KV, off the output ring
     of a PP2 stage: launched in iteration 0 and complete in iteration 1. The first
     stage sees the last one's verdict ``delay`` settle rounds later; the last stage
-    learns of it at the same time. Returns the stage and what happened, in order,
+    learns of it at the same time. With ``announces``, whether an earlier stage's
+    announcer knows the proxy layout. Returns the stage and what happened, in order,
     each with its iteration."""
     stage = _LoopStage()
     stage.model_config.num_hidden_layers = 8
@@ -408,6 +412,8 @@ def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1):
         is_first_rank=not is_last_rank,
         is_last_rank=is_last_rank,
         cpu_group=None,
+        pp_sdma=None if announces is None else object(),
+        rank_in_group=int(is_last_rank),
         send_object=mock.Mock(return_value=[]),
         recv_object=mock.Mock(side_effect=rounds),
     )
@@ -435,6 +441,7 @@ def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1):
     batch = _local_batch(
         reqs=reqs,
         prefix_lens=[0, 0],
+        extend_lens=[3, 4],
         pp_linker_load=True,
         spec_algorithm=SpeculativeAlgorithm.NONE,
     )
@@ -486,6 +493,11 @@ def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1):
     stage._pp_send_reqs_to_next_stage.side_effect = lambda reqs: record("relay") or []
     stage._pp_send_capacity_digest.side_effect = lambda: record("digest")
     stage._pp_send_proxy_to_next_stage.side_effect = lambda result: record("proxy")
+    stage._pp_announce_proxy.side_effect = lambda *_: (
+        record("announce") or bool(announces)
+    )
+    stage._pp_learn_proxy_layout.side_effect = lambda *_: record("learn")
+    stage._pp_send_announced_proxy.side_effect = lambda *_: record("announced proxy")
     stage.on_idle.side_effect = lambda: record("idle")
     parallel = SimpleNamespace(
         pp_rank=int(is_last_rank), pp_size=2, pp_async_batch_depth=0
@@ -545,6 +557,59 @@ class TestLocalResultWithLoad(CustomTestCase):
         )
         _, _, order = _run_loop_with_load(is_last_rank=True)
         self.assertEqual([name for i, name in order if i == 0], ["ingest", "launch"])
+
+    def test_the_proxy_is_announced_before_the_launch(self):
+        _, _, order = _run_loop_with_load(is_last_rank=False, announces=True)
+        self.assertEqual(
+            [name for i, name in order if i == 0],
+            ["ingest", "relay", "digest", "announce", "launch", "announced proxy"],
+        )
+        # Not known yet: the whole proxy goes after the launch and teaches the layout.
+        _, _, order = _run_loop_with_load(is_last_rank=False, announces=False)
+        self.assertEqual(
+            [name for i, name in order if i == 0],
+            ["ingest", "relay", "digest", "announce", "launch", "learn", "proxy"],
+        )
+
+    def test_no_announcement_before_an_output_on_the_ring(self):
+        """With forwards in flight the last round's output leaves between the
+        announcement and the launch, and the channel takes one message at a time."""
+        stage, batch = _Stage(), _local_batch(extend_lens=[3, 4])
+        for outputs, announced in (
+            (PPProxyTensors({"next_token_ids": torch.tensor([7])}), False),
+            (None, True),
+        ):
+            with self.subTest(announced=announced):
+                announcer = mock.Mock(announce=mock.Mock(return_value=True))
+                stage.pp_outputs = outputs
+                self.assertIs(stage._pp_announce_proxy(announcer, batch), announced)
+                self.assertEqual(announcer.announce.call_count, int(announced))
+
+    def test_failed_loads_follow_an_announced_proxy(self):
+        """Stage 0 announced a batch with loads and stage 1 launched it: the loads
+        that failed on either end up in the result that stage 1 sends on."""
+        wire = deque()
+        sender, receiver = _Stage(), _Stage()
+        sender.pp_group = SimpleNamespace(
+            send_tensor_dict=lambda message, async_send: wire.append(message) or []
+        )
+        batch = _local_batch(reqs=[_local_req(rid="a")], pp_linker_load=True)
+        result = _forward_result()
+        result.pp_failed_load_rids = ("a",)
+        result.pp_hidden_states_proxy_tensors = PPProxyTensors({})
+        sender.launch_event = object()
+        announcer = mock.Mock(send=mock.Mock(return_value=([], object())))
+        sender._pp_send_announced_proxy(announcer, batch, result)
+        announcer.send.assert_called_once_with({}, sender.launch_event)
+
+        receiver._pp_recv_typed_dict = lambda expected_kind: (
+            wire.popleft() if wire[0]["__msg_type__"] == expected_kind else None,
+            None,
+        )
+        self.assertEqual(receiver._pp_recv_late_failed_loads(), ("a",))
+        # Without loads nothing follows, and stage 1 waits for nothing.
+        sender._pp_send_announced_proxy(announcer, _local_batch(), result)
+        self.assertEqual(len(wire), 0)
 
     def test_a_failed_load_is_applied_before_the_result(self):
         for is_last_rank in (False, True):
@@ -760,7 +825,7 @@ class TestLocalResult(CustomTestCase):
                     kv_manager = SimpleNamespace(pp_local_result_last_stage_layers=None)
                     stage.disagg_prefill_bootstrap_queue.kv_manager = kv_manager
                     stage.pp_group = SimpleNamespace(
-                        is_last_rank=bool(pp_rank), cpu_group=object()
+                        is_last_rank=bool(pp_rank), cpu_group=object(), pp_sdma=None
                     )
                     stage._pp_pd_local_result_on = False
                     stage.disagg_prefill_early_send_on = False
