@@ -118,6 +118,32 @@ class TestPendingChunkedAbortRace(CustomTestCase):
     def setUp(self):
         enter_scope(self, published_topology())
 
+    def test_dual_chunk_independent_and_prefix_abort(self):
+        from sglang.srt.managers.scheduler_components.pp_chunk_pair import PPChunkPair
+
+        for rid in ("job_10", "job_1"):
+            with self.subTest(rid=rid):
+                active, parked = _FakeReq("job_1"), _FakeReq("job_10")
+                sched = _make_scheduler(None, chunked_req=active, running_reqs=[])
+                sched.pp_chunk_pair = PPChunkPair()
+                move([parked], sched.chunked_reqs)
+                sched.abort_request(_timeout_abort("job_10"))
+                if rid == "job_1":
+                    sched.abort_request(_timeout_abort(rid))
+                with (
+                    patch.object(sched.request_retirer, "_detach"),
+                    patch.object(retirer_mod, "release_kv_cache"),
+                ):
+                    sched.process_pending_chunked_abort()
+                self.assertEqual(parked.finished_reason.status_code, 503)
+                self.assertIsNone(parked.owner_list)
+                self.assertIsNone(sched.pp_chunk_pair.pending_abort)
+                if rid == "job_1":
+                    self.assertIsNone(active.owner_list)
+                    self.assertIsNone(sched.chunked_req)
+                else:
+                    self.assertIs(sched.chunked_req, active)
+
     def test_req_left_chunked_slot_is_aborted(self):
         req = _FakeReq("zombie_rid")
         sched = _make_scheduler(req, chunked_req=None, running_reqs=[req])

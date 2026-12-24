@@ -127,6 +127,7 @@ from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
     decode_offloads_kvcache,
+    defers_decode_allocation,
     get_dsa_seed_metadata_dim,
     lacks_decode_peer,
     prepare_abort,
@@ -345,6 +346,7 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
 from sglang.srt.managers.scheduler_components.post_capture_transient import (
     measure_post_capture_transient,
 )
+from sglang.srt.managers.scheduler_components.pp_chunk_pair import PPChunkPair
 from sglang.srt.managers.scheduler_components.pp_prefill_budget import PPPrefillBudget
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -576,6 +578,7 @@ class Scheduler(
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     pp_prefill_budget: Optional[PPPrefillBudget] = None
+    pp_chunk_pair: Optional[PPChunkPair] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -1633,6 +1636,26 @@ class Scheduler(
                 direct_linker=self.enable_unified_cache_external_linker,
             )
             logger.info("Adaptive PP prefill configuration: %s", self.pp_prefill_budget)
+
+        self.pp_chunk_pair = None
+        if (
+            envs.SGLANG_M31_PP_DUAL_CHUNK.get()
+            and get_disagg().disaggregation_mode == "prefill"
+            and defers_decode_allocation(
+                get_disagg().disaggregation_decode_allocation_policy
+            )
+            and get_parallel().pp_size == 4
+            and get_parallel().tp_size == 1
+            and self.schedule_policy == "shortest-prefill-first"
+            and self.enable_unified_cache_external_linker
+            and self.chunked_prefill_size
+            and not self.is_mixed_chunk
+            and not get_schedule().enable_dynamic_chunking
+            and not self.enable_priority_scheduling
+            and is_minimax_sparse(self.model_config.hf_config)
+        ):
+            self.pp_chunk_pair = PPChunkPair()
+            logger.info("PP4 prefill can park one chunked request for a shorter one")
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -3344,6 +3367,9 @@ class Scheduler(
             ),
             get_stats=lambda: self.metrics_reporter.stats,
             get_chunked_req=lambda: self.chunked_req,
+            get_parked_chunk=(
+                self._parked_chunk if self.pp_chunk_pair is not None else None
+            ),
             get_request_lists=self.request_lists,
             get_disagg_decode_prealloc_queue=lambda: self.disagg_decode_prealloc_queue,
             get_spec_total_num_accept_tokens=lambda: (
@@ -5043,6 +5069,9 @@ class Scheduler(
         """The request between two chunks of its prefill, or None."""
         return next(iter(self.chunked_reqs), None)
 
+    def _parked_chunk(self) -> Optional[Req]:
+        return self.chunked_reqs[1] if len(self.chunked_reqs) == 2 else None
+
     def stash_chunked_request(self, req: Req):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
@@ -5064,6 +5093,11 @@ class Scheduler(
         its logprob offset is still accounted).
         Mirrors ``handle_bootstrap_failure``.
         """
+        if self.pp_chunk_pair is not None and self.pp_chunk_pair.pending_abort:
+            parked, reason = self.pp_chunk_pair.pending_abort
+            self.pp_chunk_pair.pending_abort = None
+            if parked in self.chunked_reqs:
+                self._abort_chunked_now(parked, reason)
         req = self._pending_chunked_abort_req
         if req is None or req.pp_linker_verdict_pending:
             # A held chunk still owns the forward rows its verdict reports on.
@@ -5088,6 +5122,10 @@ class Scheduler(
             )
             return
 
+        self._abort_chunked_now(req, abort_reason)
+        self._pending_chunked_abort_req = None
+
+    def _abort_chunked_now(self, req: Req, abort_reason: Optional[FINISH_ABORT]):
         sent_reason = req.discard_output_reason or abort_reason
         reason = sent_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
@@ -5100,7 +5138,6 @@ class Scheduler(
             req, finished_reason=sent_reason and reason.to_json()
         )
 
-        self._pending_chunked_abort_req = None
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
 
     def _build_hisparse_decode_batch(self, reqs):
@@ -5640,12 +5677,19 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
-        # The request between two chunks: in chunked_reqs, not in waiting_queue.
+        # Reserve a parked continuation's remaining KV before admitting any
+        # other rows. A zero-token continuation neither runs nor spends compute.
+        interrupt = None
         resumed_req = self.chunked_req
+        if self.pp_chunk_pair is not None and resumed_req is not None:
+            interrupt = self.pp_chunk_pair.prepare(self, adder, num_allocatable_reqs)
+            adder.pp_interrupt_req = interrupt
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
-            if adder.has_chunk_budget:
+            if interrupt is not None:
+                chunk_tokens = 0
+            elif adder.has_chunk_budget:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
                     resumed_req,
                     self.waiting_queue,
@@ -5830,7 +5874,13 @@ class Scheduler(
             else:
                 res = adder.add_one_req(
                     req,
-                    has_chunked_req=(self.chunked_req is not None),
+                    has_chunked_req=(
+                        self.chunked_req is not None
+                        and not (
+                            interrupt is req
+                            and PPChunkPair.may_interrupt(req, chunked_prefill_size)
+                        )
+                    ),
                     truncation_align_size=self.truncation_align_size,
                 )
             if len(adder.can_run_list) > prev_can_run_len:
@@ -5903,8 +5953,17 @@ class Scheduler(
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
             # Update chunked prefill
-            assert self.chunked_req is None
-            move([new_chunked_req], self.chunked_reqs)
+            assert self.chunked_req is None or (
+                interrupt is new_chunked_req
+                and len(self.chunked_reqs) == 1
+                and resumed_req not in can_run_set
+            )
+            if interrupt is new_chunked_req:
+                self.pp_chunk_pair.interruptions += 1
+                count = self.pp_chunk_pair.interruptions
+                if count % 64 == 1 and get_parallel().pp_rank == 0:
+                    logger.info("M31_PP_DUAL_CHUNK interruptions=%d", count)
+            move([new_chunked_req], self.chunked_reqs, at=0)
         move(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
@@ -7644,6 +7703,21 @@ class Scheduler(
     def _abort_chunked(self, recv_req: AbortReq) -> None:
         """Mark the chunked request; `process_pending_chunked_abort` aborts it at
         the next schedule."""
+        if self.pp_chunk_pair is not None and (parked := self._parked_chunk()):
+            if recv_req.matches(parked.rid) and (
+                recv_req.rid == parked.rid or self.pp_chunk_pair.pending_abort is None
+            ):
+                reason = (
+                    recv_req.finished_reason if recv_req.rid == parked.rid else None
+                )
+                self.pp_chunk_pair.pending_abort = (
+                    parked,
+                    reason
+                    and FINISH_ABORT(
+                        message=reason.get("message"),
+                        status_code=reason.get("status_code"),
+                    ),
+                )
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req

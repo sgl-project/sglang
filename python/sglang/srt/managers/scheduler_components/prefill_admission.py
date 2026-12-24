@@ -303,6 +303,7 @@ class PrefillAdder:
         # The requests holding this pass's budget: those it runs and a skipped
         # chunked request.
         self.counted_reqs: List[Req] = []
+        self.pp_interrupt_req: Optional[Req] = None
         self.preempt_list = []
         # `_decode_bound`'s share of the running batch, read once a pass.
         self._running_decode_tokens: Optional[float] = None
@@ -1447,7 +1448,13 @@ class PrefillAdder:
                         host_hit_length=0,
                         window_host_hit_lengths={},
                         truncation_align_size=truncation_align_size,
-                        has_chunked_req=has_chunked_req,
+                        # A skipped continuation still owns a row. PP4 only
+                        # allowed interruption at the promised prefix length.
+                        # Losing that hit must not start a second long prefill.
+                        has_chunked_req=(
+                            has_chunked_req
+                            or self.pp_interrupt_req is req
+                        ),
                     )
                     if isinstance(admission, AddReqResult):
                         return admission

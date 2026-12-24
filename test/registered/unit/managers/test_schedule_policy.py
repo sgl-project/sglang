@@ -254,6 +254,8 @@ class TestShortestPrefillFirst(_ServerArgsTestCase):
         req.num_matched_prefix_tokens = cached
         req.prefix_len = cached
         req.time_stats.wait_queue_entry_time = arrived
+        # PP uses processed tokens for stable cross-rank ordering, not wall clocks.
+        req.arrival_processed_tokens = arrived
         return req
 
     def rank(self, queue, deprioritized=()):

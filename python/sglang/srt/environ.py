@@ -1065,6 +1065,7 @@ class Envs:
     SGLANG_M31_PD_SEND_PROCESS = EnvBool(False)
     # Small PP producer step. Zero keeps the static prefill budget.
     SGLANG_M31_PP_PREFILL_STEP_TOKENS = EnvInt(0)
+    SGLANG_M31_PP_DUAL_CHUNK = EnvBool(False)
     # "te" (classic mooncake.engine) or "tent" (native `tent` module).
     SGLANG_MOONCAKE_TRANSFER_ENGINE = EnvStr("te")
     # JSON object deep-merged into the generated TENT config, e.g.

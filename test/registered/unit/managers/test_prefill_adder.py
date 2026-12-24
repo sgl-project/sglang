@@ -374,6 +374,38 @@ class TestPrefillAdder(CustomTestCase):
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
 
+    def test_parked_row_is_charged_and_interrupt_cannot_expand_on_load_miss(self):
+        for miss in (False, True):
+            with self.subTest(miss=miss):
+                adder = self.create_shortest_prefill_adder(chunk_tokens=512)
+                parked = self.create_shared_req("parked")
+                parked.full_untruncated_fill_ids = list(range(8192))
+                parked.prefix_len = 2048
+                original = adder.rem_total_tokens
+                self.assertIs(adder.add_chunked_req(parked, 0), parked)
+                self.assertEqual(adder.rem_chunk_tokens, 512)
+                self.assertGreaterEqual(original - adder.rem_total_tokens, 6144)
+                saved = adder.rem_total_tokens
+
+                req = self.create_shared_req("interruption")
+                req.full_untruncated_fill_ids = list(range(4096 if miss else 1024))
+                if miss:
+                    req.host_hit_length = 3072
+                    req.best_match_node = req.last_node
+                    req.needs_host_load_back.return_value = True
+                    self.mock_tree_cache.init_load_back.return_value = (
+                        0,
+                        req.last_node,
+                    )
+                adder.pp_interrupt_req = req
+                adder.add_one_req(
+                    req, has_chunked_req=False, truncation_align_size=None
+                )
+                self.assertEqual(adder.can_run_list, [] if miss else [req])
+                self.assertIs(adder.new_chunked_req, None if miss else req)
+                if miss:
+                    self.assertEqual(adder.rem_total_tokens, saved)
+
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
         while one is unfinished is refused and leaves the budget unchanged,
