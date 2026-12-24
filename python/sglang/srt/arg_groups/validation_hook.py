@@ -538,6 +538,9 @@ def check_server_args(server_args: Any):
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
     assert cfg.mm_decode_slots >= 0, "Multimodal decode slots must >= 0"
+    assert cfg.mm_feature_shm_budget_mb >= -1, (
+        "Multimodal /dev/shm feature budget must >= -1 (-1 disables, 0 is auto)"
+    )
     validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
