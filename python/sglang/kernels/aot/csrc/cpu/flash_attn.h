@@ -107,6 +107,10 @@ struct flash_attn_softmax {
     const Vec scale_vec = Vec(sm_scale);
     float* __restrict__ s_row = s_i + row * BLOCK_N;
     scalar_t* __restrict__ s_delta_row = s_delta2 + row * BLOCK_N;
+    if (n_size == 0) {
+      fill_stub(s_delta_row, 0.f, padded_n_size);
+      return;
+    }
     // s_i <- s_i * scale
     at::vec::map<float>([scale_vec](Vec x) { return x * scale_vec; }, s_row, s_row, n_size);
 
@@ -146,30 +150,24 @@ struct flash_attn_softmax {
 };
 
 #if defined(CPU_CAPABILITY_AVX512)
-// Fast 2^x (same Horner polynomial as _mm512_fexp_u20_ps in vec.h), skipping the per-element log2(e) multiply.
+// Fast 2^x for softmax inputs (x <= 0): clamp x >= -126 so vscalefps stays strictly normal
+// (avoiding subnormal/underflow microcode assists), and zero lanes < -126 via maskz.
 static inline __m512 fexp2_u20_ps(const __m512 vec_src_in) {
-  const __m512 vec_c0 = _mm512_set1_ps(0.00010703434948458272f);
-  const __m512 vec_c1 = _mm512_set1_ps(0.30354260500649682f);
-  const __m512 vec_c2 = _mm512_set1_ps(-0.22433836478672356f);
-  const __m512 vec_c3 = _mm512_set1_ps(-0.079204240219773236f);
-  const __m512 vec_a = _mm512_set1_ps(static_cast<float>(1 << 23));
-  const __m512 vec_b = _mm512_set1_ps(static_cast<float>(1 << 23) * 127.f);
+  const __m512 vec_c0 = _mm512_set1_ps(0.99981192f);
+  const __m512 vec_c1 = _mm512_set1_ps(0.69683878f);
+  const __m512 vec_c2 = _mm512_set1_ps(0.22412627f);
+  const __m512 vec_c3 = _mm512_set1_ps(0.07901990f);
   const __m512 vec_min = _mm512_set1_ps(-126.f);
-  const __m512 vec_max = _mm512_set1_ps(128.f);
 
-  const __mmask16 min_mask = _mm512_cmp_ps_mask(vec_src_in, vec_min, _CMP_LT_OS);
-  const __mmask16 max_mask = _mm512_cmp_ps_mask(vec_src_in, vec_max, _CMP_GT_OS);
+  const __mmask16 in_range = _mm512_cmp_ps_mask(vec_src_in, vec_min, _CMP_GE_OS);
+  const __m512 x = _mm512_max_ps(vec_src_in, vec_min);
+  const __m512 n = _mm512_roundscale_ps(x, _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC);
+  const __m512 f = _mm512_sub_ps(x, n);
 
-  const __m512 vec_frac = _mm512_sub_ps(vec_src_in, _mm512_floor_ps(vec_src_in));
-  __m512 vec_res = _mm512_fmadd_ps(vec_frac, vec_c3, vec_c2);
-  vec_res = _mm512_fmadd_ps(vec_frac, vec_res, vec_c1);
-  vec_res = _mm512_fmadd_ps(vec_frac, vec_res, vec_c0);
-
-  const __m512 vec_src = _mm512_sub_ps(vec_src_in, vec_res);
-  __m512i casted = _mm512_cvttps_epi32(_mm512_fmadd_ps(vec_a, vec_src, vec_b));
-  casted = _mm512_mask_mov_epi32(casted, min_mask, _mm512_setzero_si512());
-  casted = _mm512_mask_mov_epi32(casted, max_mask, _mm512_set1_epi32(0x7F800000));
-  return _mm512_castsi512_ps(casted);
+  __m512 p = _mm512_fmadd_ps(f, vec_c3, vec_c2);
+  p = _mm512_fmadd_ps(f, p, vec_c1);
+  p = _mm512_fmadd_ps(f, p, vec_c0);
+  return _mm512_maskz_scalef_ps(in_range, p, n);
 }
 
 template <int BLOCK_M, int BLOCK_N>
@@ -187,15 +185,19 @@ struct flash_attn_softmax<at::BFloat16, BLOCK_M, BLOCK_N> {
       const float sm_scale,
       int row,
       bool is_first = false) {
+    const float* __restrict__ s_row = s_i + row * BLOCK_N;
+    at::BFloat16* __restrict__ s_delta_row = s_delta2 + row * BLOCK_N;
+    if (n_size == 0) {
+      fill_stub(s_delta_row, 0.f, padded_n_size);
+      return;
+    }
+
     constexpr float NEG_INF = -std::numeric_limits<float>::infinity();
     const __m512 vneg_inf = _mm512_set1_ps(NEG_INF);
     const __m512 vscale = _mm512_set1_ps(sm_scale);
 
     const int n_remainder = n_size & 15;
     const __mmask16 vmask = static_cast<__mmask16>((1ULL << n_remainder) - 1);
-
-    const float* __restrict__ s_row = s_i + row * BLOCK_N;
-    at::BFloat16* __restrict__ s_delta_row = s_delta2 + row * BLOCK_N;
 
     // Pass 1: 2-way max reduction without touching s_i (when sm_scale > 0, max(s*scale) == max(s)*scale).
     float row_max;
@@ -238,20 +240,33 @@ struct flash_attn_softmax<at::BFloat16, BLOCK_M, BLOCK_N> {
       return;
     }
 
-    // Pass 2: 2-way fused exp2(s * (sm_scale*log2e) - m_i*log2e) -> sum + 512-bit BF16 store.
+    // Pass 2: 4-way fused exp2(s * (sm_scale*log2e) - m_i*log2e) -> sum + 512-bit BF16 store.
     constexpr float kLog2e = 1.4426950408889634074f;
     const __m512 vscale_log2e = _mm512_set1_ps(sm_scale * kLog2e);
     const __m512 vneg_mi_log2e = _mm512_set1_ps(-m_i * kLog2e);
     __m512 vsum0 = _mm512_setzero_ps();
     __m512 vsum1 = _mm512_setzero_ps();
+    __m512 vsum2 = _mm512_setzero_ps();
+    __m512 vsum3 = _mm512_setzero_ps();
     int n = 0;
+    for (; n <= n_size - 64; n += 64) {
+      __m512 va0 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n), vscale_log2e, vneg_mi_log2e));
+      __m512 va1 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n + 16), vscale_log2e, vneg_mi_log2e));
+      __m512 va2 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n + 32), vscale_log2e, vneg_mi_log2e));
+      __m512 va3 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n + 48), vscale_log2e, vneg_mi_log2e));
+      vsum0 = _mm512_add_ps(vsum0, va0);
+      vsum1 = _mm512_add_ps(vsum1, va1);
+      vsum2 = _mm512_add_ps(vsum2, va2);
+      vsum3 = _mm512_add_ps(vsum3, va3);
+      _mm512_storeu_si512(s_delta_row + n, (__m512i)(_mm512_cvtne2ps_pbh(va1, va0)));
+      _mm512_storeu_si512(s_delta_row + n + 32, (__m512i)(_mm512_cvtne2ps_pbh(va3, va2)));
+    }
     for (; n <= n_size - 32; n += 32) {
       __m512 va0 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n), vscale_log2e, vneg_mi_log2e));
       __m512 va1 = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n + 16), vscale_log2e, vneg_mi_log2e));
       vsum0 = _mm512_add_ps(vsum0, va0);
       vsum1 = _mm512_add_ps(vsum1, va1);
-      __m512i vb = (__m512i)(_mm512_cvtne2ps_pbh(va1, va0));
-      _mm512_storeu_si512(s_delta_row + n, vb);
+      _mm512_storeu_si512(s_delta_row + n, (__m512i)(_mm512_cvtne2ps_pbh(va1, va0)));
     }
     for (; n <= n_size - 16; n += 16) {
       __m512 va = fexp2_u20_ps(_mm512_fmadd_ps(_mm512_loadu_ps(s_row + n), vscale_log2e, vneg_mi_log2e));
@@ -267,15 +282,19 @@ struct flash_attn_softmax<at::BFloat16, BLOCK_M, BLOCK_N> {
       _mm256_mask_storeu_epi16(reinterpret_cast<__m256i*>(s_delta_row + n), vmask, vb);
     }
 
-    // pad s_delta with 0, pad_size range from [0, 1]
+    // Zero-pad s_delta[n_size .. padded_n_size) (handles both 16-alignment tail and causal mask tail).
     const int pad_size = padded_n_size - n_size;
     if (pad_size > 0) {
-      const __m512i vzero = _mm512_setzero_si512();
-      const __mmask32 vmask2 = static_cast<__mmask32>((1ULL << pad_size) - 1);
-      _mm512_mask_storeu_epi16(reinterpret_cast<__m512i*>(s_delta_row + n_size), vmask2, vzero);
+      if (pad_size <= 32) {
+        const __m512i vzero = _mm512_setzero_si512();
+        const __mmask32 vmask2 = static_cast<__mmask32>((1ULL << pad_size) - 1);
+        _mm512_mask_storeu_epi16(reinterpret_cast<__m512i*>(s_delta_row + n_size), vmask2, vzero);
+      } else {
+        fill_stub(s_delta_row + n_size, 0.f, pad_size);
+      }
     }
 
-    const float row_sum = _mm512_reduce_add_ps(_mm512_add_ps(vsum0, vsum1));
+    const float row_sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(vsum0, vsum1), _mm512_add_ps(vsum2, vsum3)));
     if (is_first) {
       s_prime[row] = row_sum;
       m_prime[row] = m_i;
