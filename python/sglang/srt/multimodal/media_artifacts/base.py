@@ -24,16 +24,19 @@ media, a prompt-specific ``MultimodalDataItem``, or a ViT embedding-cache entry.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional, Protocol, runtime_checkable
 
 import numpy as np
 import torch
 from PIL import Image
 
+from sglang.srt.environ import envs
+from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.multimodal.cache import (
     CacheLookup,
     CacheMiss,
@@ -47,6 +50,7 @@ from sglang.srt.multimodal.cache import (
 from sglang.srt.multimodal.cache.identity import (
     fast_uncached_media_identity,
     read_media_bytes,
+    resolve_multimodal_item_identity,
     should_use_batch_only_media_identity,
 )
 from sglang.srt.multimodal.media_budget import (
@@ -61,7 +65,7 @@ from sglang.srt.multimodal.media_io import (
     load_image,
     smart_to_rgb,
 )
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 
 # Arbitrary; each retry needs a new owner whose other input fails too. After
 # these, a request computes what is left itself.
@@ -96,6 +100,37 @@ class MediaArtifact(Protocol):
 
 
 @dataclass(frozen=True)
+class TensorMediaArtifact:
+    """Reusable tensor-backed media preprocessing artifact."""
+
+    content_digest: str
+    artifact_key: str
+    feature_hash: int
+    feature: Optional[torch.Tensor]
+    model_specific_data: dict[str, Any]
+    num_tokens: int
+
+    @property
+    def has_feature(self) -> bool:
+        return self.feature is not None
+
+    def cache_value(self) -> TensorMediaArtifact:
+        if self.feature is None or self.feature.device.type == "cpu":
+            return self
+        return replace(self, feature=None)
+
+    def cache_size_items(self) -> tuple[Any, ...]:
+        return (
+            self.content_digest,
+            self.artifact_key,
+            self.feature_hash,
+            self.feature,
+            self.model_specific_data,
+            self.num_tokens,
+        )
+
+
+@dataclass(frozen=True)
 class MediaArtifactInput:
     """One decoded raw multimodal input that missed the preprocess cache.
 
@@ -113,6 +148,8 @@ class MediaArtifactInput:
     modality: Modality
     # the original media input that has been loaded and decoded (e.g., PIL.Image)
     media: Any
+    # normalized per-item request options (e.g., max_long_side_pixel)
+    preprocess_kwargs: Mapping[str, Any] = field(default_factory=dict)
     # optional fast CPU BLAKE3 digest for in-batch ViT dedup when all caches are off
     uncached_identity: Optional[bytes] = None
 
@@ -156,16 +193,19 @@ class MediaArtifactCacheMixin:
         source: Any,
         *,
         modality: Optional[Modality] = None,
+        preprocess_kwargs: Optional[Mapping[str, Any]] = None,
     ) -> str:
         """Identify one artifact by media content and all preprocess choices."""
         if self.processor_fingerprint is None:
             raise RuntimeError("Artifact caching requires a processor fingerprint")
         modality = self._resolve_artifact_modality(modality)
+        if preprocess_kwargs is None:
+            preprocess_kwargs = self.artifact_preprocess_kwargs(source, modality)
         return build_artifact_key(
             content_digest,
             modality=modality.name.lower(),
             processor_fingerprint=self.processor_fingerprint,
-            preprocess_kwargs=self.artifact_preprocess_kwargs(source, modality),
+            preprocess_kwargs=preprocess_kwargs,
         )
 
     def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
@@ -220,6 +260,109 @@ class MediaArtifactCacheMixin:
                 f"{modality.name.lower()} artifact identity requires a model adapter"
             )
         return snapshot_media(source)
+
+    def compute_media_identity(
+        self,
+        *,
+        feature: Any,
+        metadata: Optional[Mapping[str, Any]] = None,
+        modality: Modality = Modality.IMAGE,
+    ) -> int:
+        """Compute the canonical 256-bit media identity matching uncached items."""
+        identity = resolve_multimodal_item_identity(
+            feature=feature,
+            precomputed_embeddings=None,
+            modality=modality.name,
+            input_format=MultimodalInputFormat.NORMAL.name,
+            metadata=metadata,
+            namespace=self.processor_fingerprint,
+        )
+        return int.from_bytes(identity, "big")
+
+    def build_tensor_artifact(
+        self,
+        entry: MediaArtifactInput,
+        *,
+        feature: torch.Tensor,
+        metadata: dict[str, Any],
+        num_tokens: int,
+        modality: Modality = Modality.IMAGE,
+    ) -> TensorMediaArtifact:
+        """Construct a TensorMediaArtifact with canonical media identity."""
+        feature_hash = self.compute_media_identity(
+            feature=feature,
+            metadata=metadata,
+            modality=modality,
+        )
+        return TensorMediaArtifact(
+            content_digest=entry.content_digest,
+            artifact_key=entry.artifact_key,
+            feature_hash=feature_hash,
+            feature=feature,
+            model_specific_data=metadata,
+            num_tokens=num_tokens,
+        )
+
+    def build_mm_item(
+        self,
+        artifact: TensorMediaArtifact,
+        *,
+        offsets: list[tuple[int, int]],
+        modality: Modality = Modality.IMAGE,
+    ) -> MultimodalDataItem:
+        """Materialize a request-owned MultimodalDataItem from a cached artifact."""
+        item = MultimodalDataItem(
+            modality=modality,
+            feature=artifact.feature,
+            offsets=offsets,
+            model_specific_data=deepcopy(artifact.model_specific_data),
+            processor_fingerprint=self.processor_fingerprint,
+        )
+        if envs.SGLANG_MM_SKIP_COMPUTE_HASH.get():
+            item.set_pad_value()
+        else:
+            item.set_identity(artifact.feature_hash.to_bytes(32, "big"))
+        return item
+
+    def build_image_grid_artifacts(
+        self,
+        entries: Sequence[MediaArtifactInput],
+        result: Mapping[str, Any],
+        *,
+        merge_size: int = 1,
+        cast_feature: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
+    ) -> list[TensorMediaArtifact]:
+        """Split batched pixel_values / image_grid_thw outputs into TensorMediaArtifacts."""
+        features = result["pixel_values"]
+        image_grid_thw = self._as_grid_batch(result["image_grid_thw"])
+        if image_grid_thw is None or image_grid_thw.shape[0] != len(entries):
+            got = 0 if image_grid_thw is None else image_grid_thw.shape[0]
+            raise ValueError(
+                f"Image processor grid count does not match entries: {got} != {len(entries)}"
+            )
+        feature_lengths = image_grid_thw.prod(dim=1).tolist()
+        if sum(feature_lengths) != features.shape[0]:
+            raise ValueError(
+                "Image processor feature count does not match image grids: "
+                f"{features.shape[0]} != {sum(feature_lengths)}"
+            )
+        merge_area = merge_size * merge_size
+        artifacts: list[TensorMediaArtifact] = []
+        for entry, part, grid in zip(
+            entries, features.split(feature_lengths), image_grid_thw
+        ):
+            feature = part.contiguous()
+            if cast_feature is not None:
+                feature = cast_feature(feature)
+            artifacts.append(
+                self.build_tensor_artifact(
+                    entry,
+                    feature=feature,
+                    metadata={"image_grid_thw": grid.unsqueeze(0)},
+                    num_tokens=int(grid[0] * grid[1] * grid[2]) // merge_area,
+                )
+            )
+        return artifacts
 
     def prepare_artifact_batch(
         self, entries: Sequence[MediaArtifactInput]
@@ -374,12 +517,21 @@ class MediaArtifactCacheMixin:
         #    "url": "https://example.com/image.jpg",
         #    "content_hash": "sha256:<64-hex>"
         # }
+        item_kwargs = [
+            dict(self.artifact_preprocess_kwargs(source, modality))
+            for source in media_data
+        ]
         load_indices = []
         for index, (source, caller_hash, allow_featureless) in enumerate(
             zip(media_data, content_hashes, featureless_hit_mask)
         ):
             if self.trust_mm_content_hashes and caller_hash is not None:
-                key = self._artifact_key(caller_hash, source, modality=modality)
+                key = self._artifact_key(
+                    caller_hash,
+                    source,
+                    modality=modality,
+                    preprocess_kwargs=item_kwargs[index],
+                )
                 keys[index] = key
                 artifact = self._get_cached_artifact(
                     key,
@@ -411,7 +563,10 @@ class MediaArtifactCacheMixin:
             snapshot = await worker_result(future, group)
             snapshots[index] = snapshot
             key = self._artifact_key(
-                snapshot.content_digest, media_data[index], modality=modality
+                snapshot.content_digest,
+                media_data[index],
+                modality=modality,
+                preprocess_kwargs=item_kwargs[index],
             )
             keys[index] = key
             artifacts[index] = self._get_cached_artifact(
@@ -451,6 +606,7 @@ class MediaArtifactCacheMixin:
                 previous_metadata=previous_metadata,
                 resolved_by_key=resolved_by_key,
                 modality=modality,
+                item_kwargs=item_kwargs,
             )
             if not pending_keys:
                 break
@@ -477,6 +633,7 @@ class MediaArtifactCacheMixin:
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        item_kwargs: Sequence[Mapping[str, Any]],
     ) -> tuple[list[str], Optional[int]]:
         """Compute the misses this request claims and wait for the others.
 
@@ -509,6 +666,7 @@ class MediaArtifactCacheMixin:
                     previous_metadata,
                     resolved_by_key,
                     modality,
+                    item_kwargs,
                 )
             )
             # shared work outlives cancellation of this request
@@ -793,13 +951,19 @@ class MediaArtifactCacheMixin:
         for source, snapshot_needed, uncached_key, future in zip(
             media_data, needs_snapshot, uncached_keys, load_futures
         ):
+            preprocess_kwargs = dict(self.artifact_preprocess_kwargs(source, modality))
             if snapshot_needed:
                 snapshot, media = await worker_result(future, load_futures)
                 content_digest = snapshot.content_digest
                 artifact_key = (
                     self._uncached_image_artifact_key(source, modality)
                     if can_skip_snapshot
-                    else self._artifact_key(content_digest, source, modality=modality)
+                    else self._artifact_key(
+                        content_digest,
+                        source,
+                        modality=modality,
+                        preprocess_kwargs=preprocess_kwargs,
+                    )
                 )
                 uncached_identity = (
                     fast_uncached_media_identity(
@@ -820,6 +984,7 @@ class MediaArtifactCacheMixin:
                     artifact_key=artifact_key,
                     modality=modality,
                     media=media,
+                    preprocess_kwargs=preprocess_kwargs,
                     uncached_identity=uncached_identity,
                 )
             )
@@ -859,6 +1024,7 @@ class MediaArtifactCacheMixin:
         previous_metadata: Mapping[str, MediaArtifact],
         resolved_by_key: dict[str, MediaArtifact],
         modality: Modality,
+        item_kwargs: Sequence[Mapping[str, Any]],
     ) -> None:
         """Decode and preprocess claimed misses, then wake concurrent waiters.
 
@@ -889,12 +1055,14 @@ class MediaArtifactCacheMixin:
             ):
                 failing_key = missed.key
                 media = await worker_result(future, decodes)
+                index = first_index_by_key[missed.key]
                 missed_media.append(
                     MediaArtifactInput(
                         content_digest=snapshot.content_digest,
                         artifact_key=missed.key,
                         modality=modality,
                         media=media,
+                        preprocess_kwargs=dict(item_kwargs[index]),
                     )
                 )
 
@@ -926,6 +1094,7 @@ class MediaArtifactCacheMixin:
                 previous = previous_metadata.get(missed.key)
                 if (
                     previous is not None
+                    and not envs.SGLANG_MM_SKIP_COMPUTE_HASH.get()
                     and previous.feature_hash != artifact.feature_hash
                 ):
                     raise RuntimeError(

@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
-from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
+from sglang.srt.multimodal.cache import MediaSnapshot
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
+from sglang.srt.multimodal.media_artifacts import (
+    MediaArtifactCacheMixin,
+    MediaArtifactInput,
+    TensorMediaArtifact,
+)
 from sglang.srt.multimodal.media_io import ImageData, download_remote_media
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
@@ -68,57 +74,132 @@ def build_encoder_inputs(images, modality: Modality) -> EncoderPreprocessOutput:
     )
 
 
-class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
+class Inkling2MultimodalProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor):
+    artifact_modality = Modality.IMAGE
     gpu_image_decode = False
     prefer_tokenized_input = True
 
     def __init__(self, hf_config, server_args, processor, *args, **kwargs):
-        super().__init__(hf_config, server_args, processor, *args, **kwargs)
         if hf_config.vision_config is None:
             raise ValueError("Inkling2 image requests require vision_config")
         self.image_processor = processor.image_processor
+        super().__init__(hf_config, server_args, processor, *args, **kwargs)
         self.IMAGE_TOKEN_ID = IMAGE_TOKEN_ID
 
-    def assemble(self, input_ids: list[int], image_data=None):
-        images = list(image_data or [])
-        count = input_ids.count(self.IMAGE_TOKEN_ID)
-        if count != len(images):
-            raise ValueError(
-                f"Image placeholder count {count} does not match image count {len(images)}"
-            )
-        features = self.image_processor.preprocess(
-            [_resolve_image(image) for image in images]
+    def preprocess_fingerprint_payload(self) -> dict[str, Any]:
+        payload = super().preprocess_fingerprint_payload()
+        payload.update(
+            {
+                "inkling2_image_processor": self.image_processor.name(),
+                "patch_size": getattr(self.image_processor, "patch_size", None),
+                "temporal_patch_size": getattr(
+                    self.image_processor, "temporal_patch_size", None
+                ),
+            }
         )
-        items = []
-        output = []
+        return payload
+
+    def decode_media_snapshot(self, snapshot: MediaSnapshot, modality: Modality) -> Any:
+        if modality != Modality.IMAGE:
+            raise ValueError("Inkling2 supports text and images only")
+        # Pass raw bytes or PIL.Image directly to Inkling2ImageProcessor so its
+        # RGBA checkerboard overlay, truncated-JPEG handling, and non-EXIF
+        # decoding remain identical to assemble().
+        return snapshot.data
+
+    def _split_preprocessed_images(
+        self, images: Sequence[Any], image_processor: Inkling2ImageProcessor
+    ) -> list[tuple[torch.Tensor, dict[str, torch.Tensor], int]]:
+        features = image_processor.preprocess(list(images))
+        results: list[tuple[torch.Tensor, dict[str, torch.Tensor], int]] = []
         patch_offset = 0
-        for token in input_ids:
-            if token != self.IMAGE_TOKEN_ID:
-                output.append(token)
-                continue
-            index = len(items)
-            num_tokens = features["num_tokens"][index]
-            start = len(output)
-            output.extend([self.IMAGE_TOKEN_ID] * num_tokens)
+        for index, num_tokens_raw in enumerate(features["num_tokens"]):
+            num_tokens = int(num_tokens_raw)
             patches = features["vision_patches_bthwc"][
                 patch_offset : patch_offset + num_tokens
             ]
-            grid = features["vision_grid_thw"][index : index + 1]
-            items.append(
-                MultimodalDataItem(
-                    modality=Modality.IMAGE,
-                    feature=patches,
-                    hash=resolve_multimodal_item_hash(feature=[patches, grid]),
-                    offsets=[(start, len(output) - 1)],
-                    model_specific_data={
-                        "vision_grid_thw": grid,
-                        "vision_original_thw": features["vision_original_thw"][
-                            index : index + 1
-                        ],
-                    },
-                )
-            )
+            metadata = {
+                "vision_grid_thw": features["vision_grid_thw"][
+                    index : index + 1
+                ].clone(),
+                "vision_original_thw": features["vision_original_thw"][
+                    index : index + 1
+                ].clone(),
+            }
             patch_offset += num_tokens
+            results.append((patches, metadata, num_tokens))
+        return results
+
+    def _validate_image_placeholders(
+        self, input_ids: Sequence[int], image_count: int
+    ) -> None:
+        count = sum(1 for token in input_ids if token == self.IMAGE_TOKEN_ID)
+        if count != image_count:
+            raise ValueError(
+                f"Image placeholder count {count} does not match image count {image_count}"
+            )
+
+    def prepare_artifact_batch(
+        self,
+        entries: Sequence[MediaArtifactInput],
+        *,
+        processor=None,
+    ) -> list[TensorMediaArtifact]:
+        if not entries:
+            return []
+        image_processor = (
+            processor.image_processor
+            if processor is not None and hasattr(processor, "image_processor")
+            else self.image_processor
+        )
+        preprocessed = self._split_preprocessed_images(
+            [entry.media for entry in entries], image_processor
+        )
+        return [
+            self.build_tensor_artifact(
+                entry, feature=patches, metadata=metadata, num_tokens=num_tokens
+            )
+            for entry, (patches, metadata, num_tokens) in zip(entries, preprocessed)
+        ]
+
+    def compose_image_artifacts(
+        self,
+        input_ids: Sequence[int],
+        artifacts: Sequence[TensorMediaArtifact],
+    ) -> MultimodalProcessorOutput:
+        output, offsets = self.expand_image_placeholders(
+            input_ids,
+            self.IMAGE_TOKEN_ID,
+            [artifact.num_tokens for artifact in artifacts],
+        )
+        items = [
+            self.build_mm_item(artifact, offsets=[offset])
+            for artifact, offset in zip(artifacts, offsets)
+        ]
+        return MultimodalProcessorOutput(
+            input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID
+        )
+
+    def assemble(self, input_ids: list[int], image_data=None):
+        images = list(image_data or [])
+        self._validate_image_placeholders(input_ids, len(images))
+        preprocessed = self._split_preprocessed_images(
+            [_resolve_image(image) for image in images], self.image_processor
+        )
+        output, offsets = self.expand_image_placeholders(
+            input_ids,
+            self.IMAGE_TOKEN_ID,
+            [num_tokens for _, _, num_tokens in preprocessed],
+        )
+        items = [
+            MultimodalDataItem(
+                modality=Modality.IMAGE,
+                feature=patches,
+                offsets=[offset],
+                model_specific_data=metadata,
+            )
+            for (patches, metadata, _), offset in zip(preprocessed, offsets)
+        ]
         return MultimodalProcessorOutput(
             input_ids=output, mm_items=items, im_token_id=self.IMAGE_TOKEN_ID
         )
@@ -182,6 +263,16 @@ class Inkling2MultimodalProcessor(BaseMultimodalProcessor):
             )
         if isinstance(input_ids, torch.Tensor):
             input_ids = input_ids.flatten().tolist()
+        input_ids_list = list(input_ids)
+        cache = getattr(self, "mm_preprocess_cache", None)
+        if cache is not None and cache.enabled and image_data:
+            images = list(image_data)
+            self._validate_image_placeholders(input_ids_list, len(images))
+            artifacts = await self.prepare_media_artifacts(
+                images,
+                content_hashes=getattr(request_obj, "mm_content_hashes", None),
+            )
+            return self.compose_image_artifacts(input_ids_list, artifacts)
         return await asyncio.get_running_loop().run_in_executor(
-            self.io_executor, self.assemble, list(input_ids), image_data
+            self.io_executor, self.assemble, input_ids_list, image_data
         )

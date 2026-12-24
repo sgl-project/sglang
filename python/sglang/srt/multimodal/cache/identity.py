@@ -19,7 +19,7 @@ import blake3
 import numpy as np
 import torch
 import transformers
-from PIL import Image
+from PIL import ExifTags, Image
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.cache.digest import dataclass_items
@@ -163,11 +163,16 @@ class MediaSnapshot:
 
 
 def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
+    from sglang.srt.multimodal.media_io import get_effective_exif_orientation
+
     try:
         snapshot = image.copy()
         snapshot.load()
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
+    orientation = get_effective_exif_orientation(image)
+    if get_effective_exif_orientation(snapshot) != orientation:
+        snapshot.getexif()[ExifTags.Base.Orientation] = orientation
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (
@@ -186,6 +191,7 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
         b"pil",
         snapshot.mode.encode(),
         json.dumps(snapshot.size).encode(),
+        f"orientation:{orientation}".encode(),
         palette_mode,
         palette,
         transparency_payload,
