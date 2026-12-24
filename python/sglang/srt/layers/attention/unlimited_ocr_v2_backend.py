@@ -1354,6 +1354,8 @@ class UnlimitedOCRV2AttnBackend(AttentionBackend):
                 cu_seqlens_q=md.cu_seqlens_q,
                 device=self.device,
                 out=row2req_out,
+                # Eager prefill: one query row per real token, known on the host.
+                total_q=None if md.use_prefill_twin else md.num_tokens,
             )
         kbar_refresh_tail(
             kv_cache=kv,
