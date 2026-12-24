@@ -412,6 +412,35 @@ class TestDispatcherInit(CustomTestCase):
         super().setUp()
         self.enterContext(_NpuAllocationsOnCpu())
 
+    def test_arch22_bf16_draft_uses_padded_mc2(self):
+        """A BF16 draft needs its own GMM paths and a working MC2 padding mask."""
+        config = AscendOpsConfig(prefill="fused_op", decode="fused_op")
+        layer = SimpleNamespace(
+            is_draft=True, w13_weight=torch.ones(2, 8, 4, dtype=torch.bfloat16)
+        )
+        runner = disp.MoeRunnerConfig(
+            layer=layer,
+            num_experts=4,
+            num_local_experts=2,
+            top_k=1,
+            hidden_size=_HIDDEN,
+        )
+        with (
+            patch.object(disp, "get_parallel", return_value=_parallel()),
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            patch.object(disp, "max_prefill_buffer_tokens", return_value=8),
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(4),
+        ):
+            d = AscendOpsDispatcher(runner, config)
+        draft = d.moe_ascend_ops_config
+        self.assertEqual((draft.prefill, draft.decode), ("alltoallv", "low_latency"))
+        self.assertEqual((config.prefill, config.decode), ("fused_op", "fused_op"))
+        *_, mask = d._pad_batch(*_topk(2), num_tokens=2, padded_bs=4)
+        self.assertEqual(mask.tolist(), [True, True, False, False])
+
     def test_default_prefill(self):
         with patch(
             "sglang.srt.layers.moe.token_dispatcher.ascend_ops.get_parallel",
@@ -496,6 +525,31 @@ class TestMegaMoEStateContract(CustomTestCase):
         d = _dispatcher(ep_size=4, _fused_decode_capacity=8, _fused_buffer_capacity=8)
         d.moe_ascend_ops_config = AscendOpsConfig(decode="fused_op")
         return d
+
+    def test_arch22_bf16_experts_keep_nd_layout(self):
+        """MegaMoE needs contiguous ND weights for each transposed BF16 expert."""
+        from sglang.srt.hardware_backend.npu.moe import mega_moe
+
+        layer = SimpleNamespace(dispatcher=self._fused_dispatcher())
+        weight = torch.arange(48, dtype=torch.bfloat16).reshape(2, 4, 6).transpose(1, 2)
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.utils.is_npu_arch35",
+                return_value=False,
+            ),
+            patch.object(
+                mega_moe,
+                "format_cast",
+                create=True,
+                side_effect=AssertionError("BF16 MegaMoE weights must stay in ND"),
+            ),
+        ):
+            self.assertTrue(
+                mega_moe.prepare_mega_moe_arch22_weights(layer, "w13", weight)
+            )
+        experts = layer._mega_moe_w13_weights
+        self.assertTrue(all(expert.is_contiguous() for expert in experts))
+        torch.testing.assert_close(torch.stack(experts), weight)
 
     def test_valid_topk_ids_flag_is_consumed_once(self):
         d = self._fused_dispatcher()

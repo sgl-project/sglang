@@ -228,7 +228,7 @@ def prepare_arch35_workspace(model, device) -> None:
 def prepare_mega_moe_arch22_weights(
     layer, prefix, weight, *, packed_int4=False
 ) -> bool:
-    """Build per-expert NZ tensors for arch22.
+    """Build arch22 expert weights in ND for BF16 and NZ for INT8/INT4.
 
     Returns True when the per-expert list is the canonical storage, i.e. the
     caller must release the stacked grouped-matmul weight. Returns False when
@@ -243,17 +243,15 @@ def prepare_mega_moe_arch22_weights(
     if is_npu_arch35():
         return False
 
-    # Slice the original ND tensor before the grouped matmul path casts the
-    # entire stack to NZ. Each expert needs its own NZ storage descriptor.
     name = f"_mega_moe_{prefix}_weights"
     previous = getattr(layer, name, None)
     experts = []
     for source_expert in weight.unbind(0):
         # A contiguous expert view can still share the full stack's storage.
-        # Give format_cast an expert-sized base for its NZ allocation.
         expert = weight.new_empty(source_expert.shape)
         expert.copy_(source_expert)
-        expert = format_cast(expert, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
+        if expert.dtype != torch.bfloat16:
+            expert = format_cast(expert, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ))
         if packed_int4:
             expert = expert.view(torch.int32)
         experts.append(expert)

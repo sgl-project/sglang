@@ -6,7 +6,7 @@ AllGather, AllToAllV and MC2 communication paths and selects the fused MegaMoE p
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, NamedTuple, Optional
 
 import torch
@@ -184,6 +184,8 @@ class AscendOpsDispatcher(BaseDispatcher):
         self.quant_config: Optional[dict] = None
         self._ep_comm_name: Optional[str] = None
         self._pad_buffers: dict[tuple, tuple] = {}
+        if self.moe_ascend_ops_config.uses_fused_op:
+            self._init_fused_op(moe_runner_config)
         self._mc2_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
         self._mc2_mask = None
         if (
@@ -194,8 +196,6 @@ class AscendOpsDispatcher(BaseDispatcher):
             self._mc2_mask = (
                 torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
             )
-        if self.moe_ascend_ops_config.uses_fused_op:
-            self._init_fused_op(moe_runner_config)
         if self.moe_ascend_ops_config.prefill == "allgather":
             if not (
                 parallel.tp_size == parallel.moe_ep_size
@@ -208,6 +208,22 @@ class AscendOpsDispatcher(BaseDispatcher):
 
     def _init_fused_op(self, config: MoeRunnerConfig) -> None:
         from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        is_arch35 = is_npu_arch35()
+        if (
+            not is_arch35
+            and getattr(config.layer, "is_draft", False)
+            and config.layer.w13_weight.dtype == torch.bfloat16
+        ):
+            # A BF16 draft cannot share a quantized target's MegaMoE EP buffer.
+            # Select the GMM paths before allocating the MC2 padding mask.
+            ops = self.moe_ascend_ops_config
+            self.moe_ascend_ops_config = replace(
+                ops,
+                prefill="alltoallv" if ops.prefill == "fused_op" else ops.prefill,
+                decode="low_latency",
+            )
+            return
 
         if (
             self.ep_size < 2
@@ -226,7 +242,6 @@ class AscendOpsDispatcher(BaseDispatcher):
         if not config.is_gated:
             raise ValueError("ascend_ops fused_op requires a gated expert FFN")
 
-        is_arch35 = is_npu_arch35()
         if self.moe_ascend_ops_config.prefill == "fused_op":
             prefill_capacity = (
                 max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
