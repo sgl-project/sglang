@@ -131,7 +131,6 @@ def _compatible(cfg, hf_config, quantization) -> bool:
         or cfg.attn_dp_size != 1
         or cfg.attn_cp_size != 1
         or cfg.dcp_size != 1
-        or cfg.disaggregation_mode == "prefill"
         or cfg.enable_lora
         or cfg.lora_paths
         or cfg.enable_amd_monokernel

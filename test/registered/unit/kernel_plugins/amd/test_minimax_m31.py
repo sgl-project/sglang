@@ -110,6 +110,12 @@ class TestMiniMaxM31TP4(CustomTestCase):
         no_graph = _args(disaggregation_mode="decode", disable_cuda_graph=True)
         self.assertFalse(_compatible(no_graph, hf, "quark"))
 
+    def test_pd_prefill_servers_keep_the_prefill_graph(self):
+        hf = _checkpoint()
+        self.assertTrue(_compatible(_args(disaggregation_mode="prefill"), hf, "quark"))
+        no_graph = _args(disaggregation_mode="prefill", disable_prefill_cuda_graph=True)
+        self.assertFalse(_compatible(no_graph, hf, "quark"))
+
     def test_tp1_prefill_stages(self):
         hf = _checkpoint()
         stage = dict(
@@ -139,7 +145,6 @@ class TestMiniMaxM31TP4(CustomTestCase):
             ("pp_size", 2),
             ("attn_dp_size", 2),
             ("ep_size", 4),
-            ("disaggregation_mode", "prefill"),
             ("enable_lora", True),
             ("chunked_prefill_size", 65536),
             ("chunked_prefill_size", -1),
