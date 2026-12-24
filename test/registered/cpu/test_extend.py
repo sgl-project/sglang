@@ -62,7 +62,6 @@ class TestExtendAttention(CustomTestCase):
         causal=False,
         is_cross_attn=False,
     ):
-
         assert seq_lens.shape[0] == extend_prefix_lens.shape[0]
         assert seq_lens.shape[0] == extend_seq_lens.shape[0]
 
@@ -419,6 +418,54 @@ class TestExtendAttention(CustomTestCase):
                     b_seq_len_extend=extend,
                     kv_from_cache=True,
                 )
+
+    def test_extend_attention_uncached_extend_beyond_req_table_with_large_window(
+        self,
+    ):
+        dtype = torch.bfloat16
+        q_extend = torch.randn((20, 4, 32), dtype=dtype)
+        k_prefix = torch.randn((12, 1, 32), dtype=dtype)
+        v_prefix = torch.randn_like(k_prefix)
+        k_extend = torch.randn((20, 1, 32), dtype=dtype)
+        v_extend = torch.randn_like(k_extend)
+        k_buffer = torch.empty((16, 1, 32), dtype=dtype)
+        v_buffer = torch.empty_like(k_buffer)
+        k_buffer[:12], v_buffer[:12] = k_prefix, v_prefix
+        req_to_token = torch.zeros((1, 16), dtype=torch.int64)
+        req_to_token[0, :12] = torch.arange(12)
+        req_pool_indices = torch.zeros(1, dtype=torch.int64)
+        seq_lens, extend_seq_lens = torch.tensor([32]), torch.tensor([20])
+        extend_start_loc = torch.zeros(1, dtype=torch.int64)
+        output = torch.empty_like(q_extend)
+        extend_args = (
+            (q_extend, k_extend, v_extend, output, k_buffer, v_buffer, 1.0, 1.0)
+            + (req_to_token, req_pool_indices)
+            + (seq_lens, extend_seq_lens, extend_start_loc)
+            + (20, 1.0 / (32**0.5), 0.0, False, 64, None, None, None, True)
+        )
+        torch.ops.sgl_kernel.extend_attention_cpu(*extend_args)
+
+        full_k, full_v = (
+            torch.cat((k_prefix, k_extend)),
+            torch.cat((v_prefix, v_extend)),
+        )
+        reference_req_to_token = torch.arange(32, dtype=torch.int64).view(1, 32)
+        reference = torch.empty_like(output)
+        reference_args = (q_extend, reference, full_k, full_v) + (
+            reference_req_to_token,
+            req_pool_indices,
+            seq_lens,
+            torch.tensor([12]),
+            extend_seq_lens,
+        )
+        self._run_sdpa_forward_extend(
+            *reference_args,
+            scaling=1.0 / (32**0.5),
+            enable_gqa=True,
+            causal=True,
+            is_cross_attn=False,
+        )
+        torch.testing.assert_close(output, reference, atol=2e-2, rtol=2e-2)
 
     def test_extend_attention_large_seq_causal_mask(self):
         self._test_extend_attention_once(

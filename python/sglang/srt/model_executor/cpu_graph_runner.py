@@ -1621,6 +1621,14 @@ class CPUGraphRunner:
                 continue
             dim = value.ndim - 1 if name == "mrope_positions" else 0
             _mark_dynamic_axis(value, dim, max_value=self.dynamic_decode_max_bs)
+        attn_backend = getattr(
+            getattr(self, "model_runner", None), "attn_backend", None
+        )
+        swa_out_cache_loc = getattr(attn_backend, "swa_out_cache_loc", None)
+        if swa_out_cache_loc is not None:
+            _mark_dynamic_axis(
+                swa_out_cache_loc, 0, max_value=self.dynamic_decode_max_bs
+            )
 
     def _refresh_dynamic_forward_batch_metadata(
         self,
@@ -1935,10 +1943,10 @@ class CPUGraphRunner:
                         dynamic_forward_batch = self._prepare_dynamic_decode_batch(
                             forward_batch, skip
                         )
-                        self._mark_dynamic_decode_inputs(dynamic_forward_batch)
                         self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
                             dynamic_forward_batch
                         )
+                        self._mark_dynamic_decode_inputs(dynamic_forward_batch)
                         with forward_context(
                             ForwardContext(attn_backend=self.model_runner.attn_backend),
                             forward_batch=dynamic_forward_batch,
@@ -2122,6 +2130,14 @@ class CPUGraphRunner:
             1,
             max_value=self.dynamic_prefill_max_tokens,
         )
+        attn_backend = getattr(
+            getattr(self, "model_runner", None), "attn_backend", None
+        )
+        swa_out_cache_loc = getattr(attn_backend, "swa_out_cache_loc", None)
+        if swa_out_cache_loc is not None:
+            _mark_dynamic_axis(
+                swa_out_cache_loc, 0, max_value=self.dynamic_prefill_max_tokens
+            )
 
     def _mark_dynamic_prefill_metadata(self) -> None:
         backend = self.model_runner.attn_backend
@@ -2133,6 +2149,9 @@ class CPUGraphRunner:
                     getattr(metadata, "mamba_cache_indices", None),
                     max_value=self.prefill_max_bs + 1,
                 )
+        swa_out_cache_loc = getattr(backend, "swa_out_cache_loc", None)
+        if swa_out_cache_loc is not None:
+            _mark_dynamic(swa_out_cache_loc, max_value=self.dynamic_prefill_max_tokens)
 
     # ------------------------------------------------------------------
     # Prefill (EXTEND) graph: capture / warmup

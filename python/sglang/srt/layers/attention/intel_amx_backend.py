@@ -329,7 +329,7 @@ class IntelAMXAttnBackend(AttentionBackend):
             )
         else:
             full_to_swa_mapping = None
-        self.extend_attention_fwd(
+        extend_args = (
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             k,
             v,
@@ -352,8 +352,11 @@ class IntelAMXAttnBackend(AttentionBackend):
             sinks,
             tree_mask,
             is_causal,
-            full_to_swa_mapping,
         )
+        if full_to_swa_mapping is None:
+            self.extend_attention_fwd(*extend_args)
+        else:
+            self.extend_attention_fwd(*extend_args, full_to_swa_mapping)
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def forward_decode(
@@ -428,7 +431,7 @@ class IntelAMXAttnBackend(AttentionBackend):
             )
         else:
             full_to_swa_mapping = None
-        self.decode_attention_fwd(
+        decode_args = (
             q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
             key_buffer,
             value_buffer,
@@ -448,8 +451,11 @@ class IntelAMXAttnBackend(AttentionBackend):
             layer.sliding_window_size + 1,
             forward_batch.encoder_lens,
             sinks,
-            full_to_swa_mapping,
         )
+        if full_to_swa_mapping is None:
+            self.decode_attention_fwd(*decode_args)
+        else:
+            self.decode_attention_fwd(*decode_args, full_to_swa_mapping)
         return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _get_attn_logits_buffer(

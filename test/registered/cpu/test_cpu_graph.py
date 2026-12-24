@@ -486,6 +486,51 @@ class TestCPUGraph(CustomTestCase):
                     f"Unexpected recompile on decode batch size {bs}: count={compile_count[0]}",
                 )
 
+    def test_dynamic_decode_initializes_metadata_before_marking_swa_locations(self):
+        runner = _make_cpu_graph_runner()
+        runner.disable_padding, runner.max_bs = True, 2
+        runner.graphs = runner.graphs_cross = {}
+        runner.dynamic_decode_max_bs = 8
+        events, axes = [], []
+        backend = SimpleNamespace(swa_out_cache_loc=None)
+        swa_out_cache_loc = torch.empty(4, dtype=torch.int64)
+        backend.init_forward_metadata_replay_cpu_graph = lambda batch: (
+            setattr(backend, "swa_out_cache_loc", swa_out_cache_loc),
+            events.append("metadata"),
+        )
+        runner.model_runner = SimpleNamespace(attn_backend=backend)
+        runner.decode_dynamic_graphs = {True: lambda *args: events.append("graph")}
+        runner.decode_dynamic_batch_templates = {}
+        batch = _make_cpu_prefill_forward_batch(num_tokens=3, batch_size=1)
+        batch.forward_mode, batch.batch_size = ForwardMode.DECODE, 3
+        mark = lambda tensor, dim, max_value=None: (
+            (events.append("mark"), axes.append((dim, max_value)))
+            if tensor is backend.swa_out_cache_loc
+            else None
+        )
+        with patch.object(cpu_graph_runner_module, "_mark_dynamic_axis", mark):
+            runner.execute(batch)
+        self.assertEqual(events, ["metadata", "mark", "graph"])
+        self.assertEqual(axes, [(0, 8)])
+        prefill = []
+        with patch.object(
+            cpu_graph_runner_module,
+            "_mark_dynamic",
+            side_effect=lambda *args, max_value=None: (
+                prefill.append(max_value)
+                if len(args) == 1 and args[0] is backend.swa_out_cache_loc
+                else None
+            ),
+        ):
+            runner._mark_dynamic_prefill_metadata()
+        self.assertEqual(prefill, [1024])
+        with (
+            patch.object(cpu_graph_runner_module, "_mark_dynamic"),
+            patch.object(cpu_graph_runner_module, "_mark_dynamic_axis", mark),
+        ):
+            runner._mark_dynamic_token_axis(batch)
+        self.assertEqual(axes[-1], (0, 1024))
+
     def test_cpu_graph_default_decode_buckets_are_generated(self):
         args = self._resolve_cpu_graph_args()
 
