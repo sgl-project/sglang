@@ -641,21 +641,29 @@ void tinygemm_kernel(
     int64_t ldc,
     bool brg);
 
+bool use_fp8_brgemm();
+
+template <typename out_t, bool per_tensor_act, bool grouped_weight>
+void tinygemm_kernel(
+    const at::Float8_e4m3fn* a,
+    const at::Float8_e4m3fn* b,
+    out_t* out,
+    float* buffer,
+    float* partial,
+    const float* a_scales,
+    const float* b_scales,
+    const float* bias,
+    int64_t m,
+    int64_t k,
+    int64_t ldc,
+    int64_t block_k,
+    int64_t groups);
+
 enum class FP8ScaleMode {
   BlockWise,
   PerChannel,
   PerTensor,
 };
-
-at::Tensor fp8_scaled_mm_cpu(
-    at::Tensor& mat1,
-    at::Tensor& mat2,
-    at::Tensor& scales2,
-    std::vector<int64_t> block_size,
-    const std::optional<at::Tensor>& bias,
-    at::ScalarType out_dtype,
-    bool is_vnni,
-    const std::optional<at::Tensor>& input_scale);
 
 // fp8 weight-only quantization (block-wise, per-channel, or per-tensor)
 template <typename scalar_t, typename out_t = scalar_t, FP8ScaleMode scale_mode = FP8ScaleMode::BlockWise>
