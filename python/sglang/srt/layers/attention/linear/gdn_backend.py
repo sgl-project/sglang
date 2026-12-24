@@ -112,10 +112,13 @@ def _use_fused_prefill_prepare(
 ) -> bool:
     # HIP Triton folds Q/K norm and gating into the split; CUDA prepares QKV
     # inside the FlashInfer backend. A backend with its own _prefill_gates
-    # keeps its gate formula, so it must not take the fused path.
+    # keeps its gate formula, so it must not take the fused path. The gfx950
+    # Gluon prefill (packed state checkpoints) normalizes Q/K itself and only
+    # runs with the in-kernel norm on.
     return (
         is_hip()
         and isinstance(extend_kernel, TritonGDNKernel)
+        and not extend_kernel.uses_state_checkpoints
         and not own_prefill_gates
         and not strided_target_verify_qkv
         and layer.q_dim + layer.k_dim + layer.v_dim <= MAX_FUSED_QKV_SPLIT_DIM

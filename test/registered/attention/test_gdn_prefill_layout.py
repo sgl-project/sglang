@@ -387,8 +387,14 @@ class TestGdnContracts(CustomTestCase):
             "chunk_gated_delta_rule",
             side_effect=lambda **call: (call["use_qk_l2norm_in_kernel"], None),
         ):
+            # extend records the Q/V head dims from their shapes.
+            qv = torch.empty(1, 0, 1, 128)
             return gdn_triton.TritonGDNKernel().extend(
-                *([None] * 5),
+                qv,
+                None,
+                qv,
+                None,
+                None,
                 ssm_states=None,
                 cache_indices=None,
                 query_start_loc=None,
@@ -405,7 +411,10 @@ class TestGdnContracts(CustomTestCase):
             TritonGDNKernel,
         )
 
-        def fused(kernel=TritonGDNKernel(), own_gates=False, strided=False, **over):
+        fla_kernel = TritonGDNKernel()
+        fla_kernel.uses_state_checkpoints = False
+
+        def fused(kernel=fla_kernel, own_gates=False, strided=False, **over):
             # Qwen3.8-Flash-Next TP2: 8 Q/K heads, 24 V heads, head dim 128.
             heads = dict(num_q_heads=8, num_k_heads=8, num_v_heads=24)
             dims = dict(head_q_dim=128, head_k_dim=128, head_v_dim=128)
@@ -420,8 +429,13 @@ class TestGdnContracts(CustomTestCase):
                 strided_target_verify_qkv=strided,
             )
 
+        gluon_kernel = TritonGDNKernel()
+        gluon_kernel.uses_state_checkpoints = True
+
         with mock.patch.object(gdn_backend, "is_hip", return_value=True):
             self.assertTrue(fused())
+            # The gfx950 Gluon prefill needs raw Q/K and the in-kernel norm.
+            self.assertFalse(fused(kernel=gluon_kernel))
             self.assertFalse(fused(own_gates=True))
             self.assertFalse(fused(kernel=object()))
             self.assertFalse(fused(strided=True))
