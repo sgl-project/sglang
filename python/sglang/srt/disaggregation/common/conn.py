@@ -3524,6 +3524,9 @@ class CommonKVReceiver(BaseKVReceiver):
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
     _stall_reported: bool = False
+    # When a poll first found the KV complete and the metadata row empty.
+    _metadata_wait_start: Optional[float] = None
+    _metadata_stall_reported: bool = False
     # The last control message sent to each prefill rank, until the room ends.
     _unanswered: List[Tuple[dict, List[bytes]]] = []
     _repeats_destinations: bool = False
@@ -3739,6 +3742,30 @@ class CommonKVReceiver(BaseKVReceiver):
                 return timeout
             self._repeat_unanswered()
         return status
+
+    def poll_without_metadata(self) -> KVPoll:
+        """With SGLANG_MOONCAKE_SEND_AUX_TCP the metadata row shares a connection
+        with the control messages. A reset connection loses both, but only the
+        control messages are repeated, so an overdue row fails the request."""
+        now = time.monotonic()
+        if self._metadata_wait_start is None:
+            self._metadata_wait_start = now
+        elapsed = now - self._metadata_wait_start
+        if elapsed >= STALLED_ROOM_REPORT_S and not self._metadata_stall_reported:
+            self._metadata_stall_reported = True
+            logger.warning(
+                "Room %s: decode has the KV but still waits for the metadata row "
+                "after %.0fs",
+                self.bootstrap_room,
+                elapsed,
+            )
+        if elapsed < self.kv_mgr.waiting_timeout:
+            return KVPoll.Transferring
+        self.kv_mgr.record_failure(
+            self.bootstrap_room,
+            f"The metadata row did not arrive within {elapsed:.0f}s of the KV",
+        )
+        return KVPoll.Failed
 
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
