@@ -92,6 +92,12 @@ from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import NextBatchPlan, ScheduleBatch
 from sglang.srt.managers.scheduler_components.inflight_steps import InflightStep
+from sglang.srt.managers.scheduler_components.prefill_busy_clock import (
+    PrefillBusyClock,
+    _is_health_check_req,
+    _observe_intake_clock,
+    has_pd_prefill_busy_work,
+)
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -625,6 +631,13 @@ def _send_waiter(scheduler) -> NetworkTransferWaiter:
     )
 
 
+def _get_pd_prefill_clock(scheduler: object) -> Optional[PrefillBusyClock]:
+    if getattr(scheduler, "disaggregation_mode", None) != DisaggregationMode.PREFILL:
+        return None
+    get_clock = getattr(scheduler, "_get_prefill_busy_clock", None)
+    return get_clock() if callable(get_clock) else None
+
+
 class PrefillBootstrapQueue:
     """
     Store the requests in bootstrapping
@@ -664,7 +677,13 @@ class PrefillBootstrapQueue:
         self.pp_size = parallel.pp_size
         self.gpu_id = gpu_id
         self.bootstrap_port = bootstrap_port
-        self.queue = IndexedReqList(ListKind.PD_BOOTSTRAP, abort=self._abort)
+        self._reserved_rids: set[str] = set()
+        self.queue = IndexedReqList(
+            ListKind.PD_BOOTSTRAP,
+            abort=self._abort,
+            on_leave=self._on_bootstrap_leave,
+            index_by_rid=True,
+        )
         # Requests decode reserved KV for that wait on a metadata buffer.
         self.num_reserved_reqs = 0
         self.scheduler = scheduler
@@ -944,7 +963,22 @@ class PrefillBootstrapQueue:
         req.time_stats.set_bootstrap_done_time()
         self.init_sender(req, req.disagg_kv_sender.pop_decode_prefix_len())
         req.pending_bootstrap = False
+        queue = getattr(self, "queue", None)
+        if queue is not None and req in queue and not _is_health_check_req(req):
+            reserved_rids = getattr(self, "_reserved_rids", None)
+            if reserved_rids is not None:
+                reserved_rids.add(req.rid)
+            pending_false = getattr(queue, "_pending_false_rids", None)
+            if pending_false is not None:
+                pending_false.add(req.rid)
         return True
+
+    def _on_bootstrap_leave(self, reqs: List[Req]) -> None:
+        if self._reserved_rids:
+            for req in reqs:
+                self._reserved_rids.discard(req.rid)
+            if not self._reserved_rids:
+                self._reserved_rids.clear()
 
     def init_sender(self, req: Req, decode_prefix_len: int) -> None:
         """Size the sender for the KV past the prefix decode already holds."""
@@ -1062,12 +1096,19 @@ class PrefillBootstrapQueue:
         if polls is None:
             self.admit_room_waiters()
         bootstrapped_reqs = []
+        reserved_rids: set[str] = set()
         num_reserved = 0
 
         if len(self.queue) == 0:
             self.num_reserved_reqs = 0
+            if getattr(self, "_reserved_rids", None):
+                self._reserved_rids = reserved_rids
             return []
 
+        poll_start_ns = time.monotonic_ns() if polls is None else None
+        clock = _get_pd_prefill_clock(self.scheduler)
+        if clock is not None and poll_start_ns is not None:
+            clock._advance_to(poll_start_ns)
         # The polls are reduced across ranks in this order.
         queue = list(self.queue)
         if polls is not None:
@@ -1089,6 +1130,15 @@ class PrefillBootstrapQueue:
                 self.scheduler.attn_cp_cpu_group,
                 self.scheduler.attn_tp_cpu_group,
             )
+        poll_window: Optional[tuple[int, int]] = None
+        if poll_start_ns is not None and clock is not None:
+            post_poll_ns = time.monotonic_ns()
+            if clock._advance_to(post_poll_ns) or post_poll_ns < poll_start_ns:
+                poll_start_ns = post_poll_ns
+            poll_window = (poll_start_ns, post_poll_ns)
+        elif clock is not None:
+            poll_window = getattr(self.scheduler, "_active_poll_window", None)
+        opened_poll_window = clock is None or clock.is_open_or_paused
 
         for req, poll in zip(queue, polls):
             if poll == KVPoll.Failed:
@@ -1097,6 +1147,13 @@ class PrefillBootstrapQueue:
                 if not req.is_retracted and self.can_prefill_before_bootstrap(req):
                     if not self.ensure_metadata_buffer(req):
                         continue  # no more metadata buffer
+                    if (
+                        not opened_poll_window
+                        and poll_window is not None
+                        and not _is_health_check_req(req)
+                    ):
+                        clock._mark_busy(poll_window[0], poll_window[1])
+                        opened_poll_window = True
                     req.prefill_attempt_count += 1
                     bootstrapped_reqs.append(req)
                     req.time_stats.set_wait_queue_entry_time()
@@ -1104,13 +1161,26 @@ class PrefillBootstrapQueue:
                         self.scheduler.processed_tokens_counter
                     )
             elif poll == KVPoll.WaitingForInput:
+                if (
+                    not opened_poll_window
+                    and poll_window is not None
+                    and not _is_health_check_req(req)
+                ):
+                    # Decode already reserved this request: bank the completed
+                    # poll immediately before sender initialization.
+                    clock._mark_busy(poll_window[0], poll_window[1])
+                    opened_poll_window = True
                 if should_force_retry(req):  # skip checking for testing
                     if not self.ensure_metadata_buffer(req):
                         num_reserved += 1
+                        if not _is_health_check_req(req):
+                            reserved_rids.add(req.rid)
                         continue  # no more metadata buffer
                     req.prefill_attempt_count += 1
                 elif not self.finalize_bootstrap(req):
                     num_reserved += 1
+                    if not _is_health_check_req(req):
+                        reserved_rids.add(req.rid)
                     continue
                 bootstrapped_reqs.append(req)
                 req.time_stats.set_wait_queue_entry_time()
@@ -1126,6 +1196,17 @@ class PrefillBootstrapQueue:
 
         move(bootstrapped_reqs, dst)
         self.num_reserved_reqs = num_reserved
+        if reserved_rids or getattr(self, "_reserved_rids", None):
+            self._reserved_rids = reserved_rids
+        if (bootstrapped_reqs or reserved_rids) and poll_start_ns is not None:
+            if clock is not None and clock._busy_since_ns is not None:
+                clock._advance_to(time.monotonic_ns())
+            else:
+                maybe_open = getattr(
+                    self.scheduler, "_maybe_open_pd_prefill_busy_clock", None
+                )
+                if maybe_open is not None:
+                    maybe_open(poll_start_ns)
 
         return bootstrapped_reqs
 
@@ -1162,6 +1243,112 @@ class SchedulerDisaggregationPrefillMixin:
     # stall a pass once.
     disagg_prefill_release_waited: float = 0.0
     disagg_metadata_buffers: Optional[MetadataBuffers] = None
+
+    def _is_pd_prefill_mode(self: Scheduler) -> bool:
+        return (
+            getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
+        )
+
+    def _has_pd_prefill_busy_work(self: Scheduler) -> bool:
+        return self._is_pd_prefill_mode() and has_pd_prefill_busy_work(self)
+
+    def _get_prefill_busy_clock(self: Scheduler) -> PrefillBusyClock:
+        clock = getattr(self, "prefill_busy_clock", None)
+        if clock is None:
+            clock = self.prefill_busy_clock = PrefillBusyClock()
+        return clock
+
+    def _maybe_open_pd_prefill_busy_clock(
+        self: Scheduler, event_ns: Optional[int] = None
+    ) -> None:
+        if not self._is_pd_prefill_mode():
+            return
+        clock = self._get_prefill_busy_clock()
+        if clock.is_open_or_paused:
+            return
+        pre_ns = clock._now_ns()
+        if (event_ns is not None and pre_ns < event_ns) or (
+            clock._last_observed_ns is not None and pre_ns < clock._last_observed_ns
+        ):
+            event_ns = pre_ns
+        clock._advance_to(pre_ns)
+        if has_pd_prefill_busy_work(self):
+            clock._mark_busy(event_ns, pre_ns)
+            clock._advance_to(clock._now_ns())
+
+    def _flush_pd_prefill_intake_sync_work(self: Scheduler) -> None:
+        sync_ns = getattr(self, "_intake_sync_work_ns", 0)
+        if sync_ns > 0 and self._is_pd_prefill_mode():
+            end_ns = getattr(self, "_intake_sync_end_ns", None)
+            if end_ns is None:
+                end_ns = time.monotonic_ns()
+            self._get_prefill_busy_clock().bank_closed_ns(sync_ns, end_ns)
+        self._intake_sync_work_ns = 0
+        self._intake_sync_end_ns = None
+
+    def _sync_pd_prefill_busy_clock(
+        self: Scheduler, open_at_ns: Optional[int] = None
+    ) -> None:
+        if not self._is_pd_prefill_mode():
+            return
+        clock = self._get_prefill_busy_clock()
+        pre_ns = clock._now_ns()
+        pre_rolled_back = (open_at_ns is not None and pre_ns < open_at_ns) or (
+            clock._last_observed_ns is not None and pre_ns < clock._last_observed_ns
+        )
+        if not clock._paused:
+            if pre_rolled_back:
+                _observe_intake_clock(self, clock, pre_ns)
+                open_at_ns = pre_ns
+            else:
+                clock._advance_to(pre_ns)
+        if has_pd_prefill_busy_work(self):
+            if not clock._paused:
+                self._intake_sync_work_ns = 0
+                self._intake_sync_end_ns = None
+                clock._mark_busy(open_at_ns, pre_ns)
+                _observe_intake_clock(self, clock, clock._now_ns())
+        else:
+            self._flush_pd_prefill_intake_sync_work()
+            close_ns = clock.mark_idle()
+            if getattr(self, "_intake_recv_start_ns", None) is not None:
+                self._intake_recv_start_ns = close_ns
+
+    def _close_pd_prefill_busy_clock(self: Scheduler) -> None:
+        if self._is_pd_prefill_mode():
+            self._flush_pd_prefill_intake_sync_work()
+            close_ns = self._get_prefill_busy_clock().mark_idle()
+            if getattr(self, "_intake_recv_start_ns", None) is not None:
+                self._intake_recv_start_ns = close_ns
+
+    def _close_pd_prefill_busy_clock_if_idle(self: Scheduler) -> None:
+        if not self._is_pd_prefill_mode():
+            return
+        clock = self._get_prefill_busy_clock()
+        pre_ns = clock._now_ns()
+        if not clock._paused:
+            _observe_intake_clock(self, clock, pre_ns)
+        if not has_pd_prefill_busy_work(self):
+            self._flush_pd_prefill_intake_sync_work()
+            close_ns = clock.mark_idle()
+            if getattr(self, "_intake_recv_start_ns", None) is not None:
+                self._intake_recv_start_ns = close_ns
+        elif not clock._paused:
+            _observe_intake_clock(self, clock, clock._now_ns())
+
+    def _pause_pd_prefill_busy_clock(self: Scheduler) -> None:
+        self._flush_pd_prefill_intake_sync_work()
+        pause_ns = self._get_prefill_busy_clock().pause()
+        if getattr(self, "_intake_recv_start_ns", None) is not None:
+            self._intake_recv_start_ns = pause_ns
+
+    def _resume_pd_prefill_busy_clock(self: Scheduler) -> None:
+        resume_ns = self._get_prefill_busy_clock().resume(
+            busy=self._has_pd_prefill_busy_work()
+        )
+        if getattr(self, "_intake_recv_start_ns", None) is not None:
+            self._intake_recv_start_ns = resume_ns
 
     def maybe_prefetch_staging_for_batch(self: Scheduler, batch: ScheduleBatch) -> None:
         """Pre-send STAGING_REQ so decode allocates staging during GPU forward."""
@@ -2217,6 +2404,8 @@ class SchedulerDisaggregationPrefillMixin:
             )
             self._release_mm_inputs(req)
 
+        if not self.disagg_prefill_transfer_queue:
+            self._sync_pd_prefill_busy_clock()
         return done_reqs
 
     def _release_transferred_req(self: Scheduler, req: Req) -> None:
@@ -2402,6 +2591,10 @@ class SchedulerDisaggregationPrefillMixin:
         ]
         if not (bootstrap_queue.queue or waiting or parked):
             return []
+        poll_start_ns = time.monotonic_ns()
+        clock = _get_pd_prefill_clock(self)
+        if clock is not None:
+            clock._advance_to(poll_start_ns)
         queued = list(bootstrap_queue.queue)
         local_result = None
         if self._pp_pd_local_result_on:
@@ -2431,12 +2624,23 @@ class SchedulerDisaggregationPrefillMixin:
                 local_result=local_result,
             )
         )
+        poll_window: Optional[tuple[int, int]] = None
+        if clock is not None:
+            post_poll_ns = time.monotonic_ns()
+            if clock._advance_to(post_poll_ns) or post_poll_ns < poll_start_ns:
+                poll_start_ns = post_poll_ns
+            poll_window = (poll_start_ns, post_poll_ns)
         self._drop_failed_waiting_bootstrap(waiting=waiting, polls=waiting_polls)
-        bootstrapped = bootstrap_queue.move_bootstrapped(dst, polls=queued_polls)
+        self._active_poll_window = poll_window
+        try:
+            bootstrapped = bootstrap_queue.move_bootstrapped(dst, polls=queued_polls)
+        finally:
+            self._active_poll_window = None
         if local_result is not None:
             for req, eligible in zip(queued, local_result, strict=True):
                 req.disagg_pp_local_result = eligible and not req.pending_bootstrap
         self._resolve_parked_bootstrap(parked=parked, polls=parked_polls)
+        self._sync_pd_prefill_busy_clock(open_at_ns=poll_start_ns)
         return bootstrapped
 
     def _drop_failed_waiting_bootstrap(

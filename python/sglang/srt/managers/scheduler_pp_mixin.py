@@ -745,6 +745,13 @@ class SchedulerPPMixin:
                 self._sched_idled = True
                 if len(self.disagg_prefill_transfer_queue) == 0:
                     self.on_idle()
+                else:
+                    # Keep /v1/loads and LoadStat live across a PP transfer tail,
+                    # which skips on_idle() while PD_SENDING is non-empty.
+                    self._sync_pd_prefill_busy_clock()
+                    maybe_publish = getattr(self, "_maybe_publish_stall_load", None)
+                    if maybe_publish is not None:
+                        maybe_publish()
 
     @DynamicGradMode()
     def event_loop_pp_disagg_decode(self: Scheduler):

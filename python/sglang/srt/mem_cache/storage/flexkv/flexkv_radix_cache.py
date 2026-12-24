@@ -482,6 +482,9 @@ class FlexKVRadixCache(RadixCache):
                 if node is not None:
                     self.dec_lock_ref(node)
 
+    def has_pending_cache_operations(self) -> bool:
+        return bool(self._inflight_store_nodes)
+
     # ------------------------------------------------------------------
     # Optional pass-throughs used by the scheduler
     # ------------------------------------------------------------------

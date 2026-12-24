@@ -363,6 +363,11 @@ from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     PrefillAdder,
 )
+from sglang.srt.managers.scheduler_components.prefill_busy_clock import (
+    PrefillBusyClock,
+    batch_has_pd_prefill_work,
+    track_pd_prefill_sync_work,
+)
 from sglang.srt.managers.scheduler_components.profiler_manager import (
     SchedulerProfilerManager,
 )
@@ -605,6 +610,10 @@ class Scheduler(
     # Class-level default so on_idle's stall gate works even if a fork
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
+    _last_intake_dispatched: bool = False
+    _intake_recv_start_ns: Optional[int] = None
+    _intake_sync_work_ns: int = 0
+    _intake_sync_end_ns: Optional[int] = None
     # The reason the abort recorded in `_pending_chunked_abort_req` came with, if any.
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
@@ -2778,10 +2787,12 @@ class Scheduler(
         value, held requests included, exists for the pipeline stages that
         relay requests onward.
         """
+        uocr_released = False
         if self.uocr_runtime is not None:
             # Document windows released while their predecessor's KV was freed.
-            released = self.uocr_runtime.released
-            for req in list(released):
+            released = list(self.uocr_runtime.released)
+            uocr_released = bool(released)
+            for req in released:
                 self._add_request_to_queue(req)
         local_reqs = []
         # Avoid re-enqueuing timeout aborts while dispatch is stopped at a pause.
@@ -2792,16 +2803,67 @@ class Scheduler(
             and get_parallel().attn_cp_rank == 0
         ):
             local_reqs = self._poll_timeout_aborts()
+        is_pd_prefill = (
+            getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
+        )
         recv_start_ns = time.monotonic_ns()
+        pd_recv_start_ns = recv_start_ns
+        clock = self._get_prefill_busy_clock() if is_pd_prefill else None
+        if clock is not None:
+            clock._advance_to(pd_recv_start_ns)
         received_reqs = self.request_receiver.recv_requests(local_reqs=local_reqs)
+        if clock is not None:
+            post_recv_ns = time.monotonic_ns()
+            if clock._advance_to(post_recv_ns) or post_recv_ns < pd_recv_start_ns:
+                pd_recv_start_ns = post_recv_ns
         recv_reqs = self.pause_state.take_inputs(
             received_reqs, stop_at_pause=stop_at_pause
         )
+        if clock is not None:
+            post_take_ns = time.monotonic_ns()
+            if clock._advance_to(post_take_ns) or post_take_ns < pd_recv_start_ns:
+                pd_recv_start_ns = post_take_ns
 
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
-        self.process_input_requests(recv_reqs)
+        if clock is None:
+            self.process_input_requests(recv_reqs)
+            return received_reqs
+
+        post_metrics_ns = time.monotonic_ns()
+        if clock._advance_to(post_metrics_ns) or post_metrics_ns < pd_recv_start_ns:
+            pd_recv_start_ns = post_metrics_ns
+
+        gate = getattr(self, "kv_release_gate", None)
+        gate_had_held = gate is not None and gate.holds_inputs()
+        self._last_intake_dispatched = False
+        self._intake_recv_start_ns = pd_recv_start_ns
+        self._intake_sync_work_ns = 0
+        self._intake_sync_end_ns = None
+        try:
+            self.process_input_requests(recv_reqs)
+            has_pending = getattr(self.request_receiver, "has_pending", None)
+            receiver_pending = callable(has_pending) and has_pending() is True
+            dispatched = self._last_intake_dispatched or (
+                gate_had_held and not gate.holds_inputs()
+            )
+            if (
+                recv_reqs
+                or uocr_released
+                or receiver_pending
+                or dispatched
+                or self._intake_sync_work_ns > 0
+            ):
+                self._sync_pd_prefill_busy_clock(open_at_ns=self._intake_recv_start_ns)
+        except BaseException:
+            self._flush_pd_prefill_intake_sync_work()
+            raise
+        finally:
+            self._intake_recv_start_ns = None
+            self._intake_sync_work_ns = 0
+            self._intake_sync_end_ns = None
         return received_reqs
 
     def _process_input_request(self, recv_req) -> None:
@@ -2866,14 +2928,33 @@ class Scheduler(
         )
         # Every rank and pipeline stage releases and resumes the KV cache in
         # the same iteration, so each holds and dispatches the same inputs.
-        inputs = (
-            recv_reqs
-            if self.kv_release_gate is None
-            else self.kv_release_gate.admit(recv_reqs)
+        pd_prefill = (
+            getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
         )
+        gate = getattr(self, "kv_release_gate", None)
+        inputs = recv_reqs if gate is None else gate.admit(recv_reqs)
         try:
-            for recv_req in inputs:
-                self._process_input_request(recv_req)
+            if not pd_prefill:
+                for recv_req in inputs:
+                    self._process_input_request(recv_req)
+            else:
+                for recv_req in inputs:
+                    self._last_intake_dispatched = True
+                    is_control = not self._tokenized_requests(recv_req)
+                    was_closed = gate is not None and gate.closed
+                    if is_control or was_closed:
+                        self._sync_pd_prefill_busy_clock(
+                            open_at_ns=self._intake_recv_start_ns
+                        )
+                    self._process_input_request(recv_req)
+                    if was_closed and not gate.closed:
+                        # KV restoration (/resume_memory_occupation or /checkpoint/restore)
+                        # is admin lifecycle work, not prefill work: fence the busy clock
+                        # so requests released from the gate count only after restore ends.
+                        self._close_pd_prefill_busy_clock()
+                    elif is_control:
+                        self._close_pd_prefill_busy_clock_if_idle()
             self._flush_linker_ingress_batch()
         finally:
             self._linker_ingress_pending = None
@@ -3446,6 +3527,7 @@ class Scheduler(
         self.total_prefill_uncached_tokens = 0
         self.total_prefill_busy_us = 0
         self.total_prefill_steps = 0
+        self.prefill_busy_clock = PrefillBusyClock()
         self.decode_moment_totals: list[float] = [0.0] * 6
         self._prev_step: Optional[Tuple[int, float, bool]] = None
         self._prev_prefill_end_ts: Optional[float] = None
@@ -3487,7 +3569,7 @@ class Scheduler(
             get_total_prefill_uncached_tokens=lambda: (
                 self.total_prefill_uncached_tokens
             ),
-            get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
+            get_total_prefill_busy_us=self._get_total_prefill_busy_us,
             get_total_prefill_steps=lambda: self.total_prefill_steps,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
@@ -3510,6 +3592,22 @@ class Scheduler(
                 else None
             ),
         )
+
+    def _get_total_prefill_busy_us(self) -> int:
+        """Prefill busy time: non-bootstrap busy wall time on PD prefill, else step time."""
+        if (
+            getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
+        ):
+            return self._get_prefill_busy_clock().read_us()
+        return getattr(self, "total_prefill_busy_us", 0)
+
+    def _carry_prefill_busy_us(self, busy_us: int) -> None:
+        """Continue the published prefill busy time from busy_us across a role switch."""
+        self.total_prefill_busy_us = busy_us
+        self._prev_step = None
+        self._prev_prefill_end_ts = None
+        self._get_prefill_busy_clock().restart(busy_us)
 
     def init_kv_weight_version_tracker(self) -> None:
         self.kv_weight_version_tracker = KvWeightVersionTracker.maybe_create(
@@ -4577,13 +4675,17 @@ class Scheduler(
             if any(item[0].rid == req.rid for item in pending):
                 self._flush_linker_ingress_batch()
                 pending = self._linker_ingress_pending
-            plan = self.tree_cache.linker.prepare_ingress_match(req)
+            with track_pd_prefill_sync_work(self, req):
+                plan = self.tree_cache.linker.prepare_ingress_match(req)
             pending.append((req, recv_req, plan))
             # Arbitrary bound on one probe's size; no measurement behind it.
             if len(pending) >= 16:
                 self._flush_linker_ingress_batch()
             return True
-        req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
+        with track_pd_prefill_sync_work(self, req):
+            req.init_next_round_input(
+                self.tree_cache, match_mode=PrefixMatchMode.PROBE
+            )
         self._publish_pp_linker_boundary(req, recv_req)
         return False
 
@@ -4635,7 +4737,14 @@ class Scheduler(
         self._linker_ingress_pending = []
         linker = self.tree_cache.linker
         try:
-            linker.finish_ingress_matches([plan for _, _, plan in pending])
+            all_health_check = all(
+                is_health_check_generate_req(req) for req, _, _ in pending
+            )
+            if all_health_check:
+                linker.finish_ingress_matches([plan for _, _, plan in pending])
+            else:
+                with track_pd_prefill_sync_work(self):
+                    linker.finish_ingress_matches([plan for _, _, plan in pending])
             for req, recv_req, _ in pending:
                 self._publish_pp_linker_boundary(req, recv_req)
                 self._finish_generate_request(req)
@@ -4675,61 +4784,69 @@ class Scheduler(
             self.enable_unified_cache_external_linker
             and self.tree_cache.linker is not None
         ):
-            return self.tree_cache.linker.prefetch(req)
+            with track_pd_prefill_sync_work(self, req):
+                return self.tree_cache.linker.prefetch(req)
         if self.enable_hicache_storage or self.enable_lmcache:
-            req.init_next_round_input(self.tree_cache, match_mode=PrefixMatchMode.PROBE)
-            tree_cache = self.tree_cache
-            buffer_mode = get_memory().hicache_host_memory_mode == "buffer_only"
-            last_host_node = req.last_host_node
-            # Buffer mode host-backups nothing, so match_prefix anchors at
-            # root; re-anchor on the deepest device node. The anchor is only
-            # read for hash/extra-key context here (never locked), so a device
-            # node serves. Cache mode keeps the is_backuped gate below: its
-            # write-through prefix is contiguous from root, so an unbacked
-            # anchor means a guaranteed storage miss.
-            if (
-                buffer_mode
-                and tree_cache.is_root(last_host_node)
-                and not tree_cache.is_root(req.last_node)
-            ):
-                last_host_node = req.last_node
-
-            matched_len = req.prefix_len + req.host_hit_length
-            req.storage_prefetch_last_match_len = matched_len
-
-            if (
-                tree_cache.is_backuped(last_host_node)
-                or tree_cache.is_root(last_host_node)
-                or (
+            with track_pd_prefill_sync_work(self, req):
+                req.init_next_round_input(
+                    self.tree_cache, match_mode=PrefixMatchMode.PROBE
+                )
+                tree_cache = self.tree_cache
+                buffer_mode = get_memory().hicache_host_memory_mode == "buffer_only"
+                last_host_node = req.last_host_node
+                # Buffer mode host-backups nothing, so match_prefix anchors at
+                # root; re-anchor on the deepest device node. The anchor is only
+                # read for hash/extra-key context here (never locked), so a device
+                # node serves. Cache mode keeps the is_backuped gate below: its
+                # write-through prefix is contiguous from root, so an unbacked
+                # anchor means a guaranteed storage miss.
+                if (
                     buffer_mode
-                    and tree_cache.get_last_hash_value(last_host_node) is not None
-                )
-            ):
-                match_end = storage_prefetch_end(
-                    tree_cache,
-                    req,
-                    req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
-                )
-                new_input_tokens = req.full_untruncated_fill_ids[matched_len:match_end]
-                prefix_keys = (
-                    tree_cache.get_prefix_hash_values(last_host_node)
-                    if tree_cache.hicache_storage_pass_prefix_keys
-                    else None
-                )
-                return tree_cache.prefetch_from_storage(
-                    req.cache_request_handle,
-                    last_host_node,
-                    new_input_tokens,
-                    tree_cache.get_last_hash_value(last_host_node),
-                    prefix_keys,
-                    matched_prefix_tokens=req.full_untruncated_fill_ids[:matched_len],
-                    extra_key=req.extra_key,
-                    cache_salt=req.cache_salt,
-                    storage_hit_end=storage_hit_end,
-                    kv_hints=req.kv_hints,
-                    media_identity=req.media_prefix_identity,
-                    request_cache_salt=req._user_cache_salt,
-                )
+                    and tree_cache.is_root(last_host_node)
+                    and not tree_cache.is_root(req.last_node)
+                ):
+                    last_host_node = req.last_node
+
+                matched_len = req.prefix_len + req.host_hit_length
+                req.storage_prefetch_last_match_len = matched_len
+
+                if (
+                    tree_cache.is_backuped(last_host_node)
+                    or tree_cache.is_root(last_host_node)
+                    or (
+                        buffer_mode
+                        and tree_cache.get_last_hash_value(last_host_node) is not None
+                    )
+                ):
+                    match_end = storage_prefetch_end(
+                        tree_cache,
+                        req,
+                        req._compute_max_prefix_len(len(req.full_untruncated_fill_ids)),
+                    )
+                    new_input_tokens = req.full_untruncated_fill_ids[
+                        matched_len:match_end
+                    ]
+                    prefix_keys = (
+                        tree_cache.get_prefix_hash_values(last_host_node)
+                        if tree_cache.hicache_storage_pass_prefix_keys
+                        else None
+                    )
+                    return tree_cache.prefetch_from_storage(
+                        req.cache_request_handle,
+                        last_host_node,
+                        new_input_tokens,
+                        tree_cache.get_last_hash_value(last_host_node),
+                        prefix_keys,
+                        matched_prefix_tokens=req.full_untruncated_fill_ids[
+                            :matched_len
+                        ],
+                        extra_key=req.extra_key,
+                        cache_salt=req.cache_salt,
+                        storage_hit_end=storage_hit_end,
+                        kv_hints=req.kv_hints,
+                        media_identity=req.media_prefix_identity,
+                        request_cache_salt=req._user_cache_salt,
+                    )
 
     def _process_storage_prefetch_retries(self):
         """Issue due L3 attempts in the current waiting-queue order."""
@@ -5252,6 +5369,10 @@ class Scheduler(
         if (
             self.enable_hierarchical_cache
             or get_memory().enable_flexkv
+            or (
+                self.disaggregation_mode == DisaggregationMode.PREFILL
+                and get_memory().radix_cache_backend == "flexkv"
+            )
             or (
                 self.enable_unified_cache_external_linker
                 and self.tree_cache.linker is not None
@@ -6258,7 +6379,21 @@ class Scheduler(
         """The bookkeeping of every step launch, before its forward is issued.
         Returns the unified pool's launch record, which the step's result
         carries to `_on_step_processed`."""
-        self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+        now_ns = time.monotonic_ns()
+        is_pd_prefill = (
+            getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
+        )
+        clock = self._get_prefill_busy_clock() if is_pd_prefill else None
+        if clock is not None:
+            clock._advance_to(now_ns)
+            if batch_has_pd_prefill_work(batch):
+                clock._mark_busy(now_ns, now_ns)
+            else:
+                self._sync_pd_prefill_busy_clock()
+        self.metrics_reporter.record_scheduler_active(now_ns)
+        if clock is not None:
+            clock._advance_to(time.monotonic_ns())
         self.forward_ct += 1
         if self.gc_controller is not None:
             self.gc_controller.on_batch(self.forward_ct)
@@ -7075,27 +7210,32 @@ class Scheduler(
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
+        pd_prefill = (
+            getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
+        )
         # Extend and idle results always publish; decode steps are throttled
         # to the publish interval. An idle batch exists only to join
         # attention-DP collectives while other ranks have work, and on_idle
         # never runs then, so a throttled idle rank's snapshot would lag its
         # queues by many group steps.
         force_publish = batch.forward_mode.is_extend() or batch.forward_mode.is_idle()
-        snapshot = self.publish_load_snapshot(force=force_publish)
-        # Router-facing gauge on the dedicated PUB socket, reusing the
-        # snapshot above rather than walking the queues again.
-        self.load_publisher.publish_load_stat(
-            self.load_inquirer.get_loads,
-            force=force_publish,
-            snapshot=snapshot,
-        )
+        if not pd_prefill:
+            snapshot = self.publish_load_snapshot(force=force_publish)
+            # Router-facing gauge on the dedicated PUB socket, reusing the
+            # snapshot above rather than walking the queues again.
+            self.load_publisher.publish_load_stat(
+                self.load_inquirer.get_loads,
+                force=force_publish,
+                snapshot=snapshot,
+            )
 
         if batch.forward_mode.is_decode():
             self.batch_result_processor.process_batch_result_decode(batch, result)
         elif batch.forward_mode.is_extend():
             if batch.is_dllm():
                 self.process_batch_result_dllm(batch, result)
-            elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            elif pd_prefill:
                 self.process_batch_result_disagg_prefill(batch, result)
             else:
                 self.batch_result_processor.process_batch_result_prefill(batch, result)
@@ -7115,6 +7255,21 @@ class Scheduler(
         self.tree_cache.flush_pending_backups()
 
         self._record_step_counters(batch, result)
+        if pd_prefill:
+            is_idle = getattr(batch.forward_mode, "is_idle", None)
+            if (callable(is_idle) and is_idle()) or not getattr(
+                self, "disagg_prefill_transfer_queue", None
+            ):
+                self._sync_pd_prefill_busy_clock()
+            # Publish after host GPU synchronization (copy_done.synchronize()),
+            # token crediting, PD_SENDING insertion, and empty-transfer/idle
+            # clock sync so token and busy-time deltas reflect the finished step.
+            snapshot = self.publish_load_snapshot(force=force_publish)
+            self.load_publisher.publish_load_stat(
+                self.load_inquirer.get_loads,
+                force=force_publish,
+                snapshot=snapshot,
+            )
 
         self.metrics_reporter.log_batch_result_stats(batch, result)
 
@@ -7138,6 +7293,15 @@ class Scheduler(
         if not (is_prefill or mode.is_decode() or mode.is_target_verify()):
             return
         if all(is_health_check_generate_req(req) for req in batch.reqs):
+            return
+        if (
+            is_prefill
+            and getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
+        ):
+            # PD prefill busy time comes from prefill_busy_clock.
+            self.total_prefill_uncached_tokens += batch.extend_num_tokens
+            self.total_prefill_steps += 1
             return
         start_iter, start_ts = batch.forward_iter, batch.launch_ts
         prev = self._prev_step
@@ -7297,6 +7461,16 @@ class Scheduler(
         # The only drain on an idle cohort; settle_warmup's deadline releases it there.
         self._publish_pending_elastic_scale(model_runner)
 
+    def _maybe_publish_stall_load(self) -> None:
+        now = time.monotonic()
+        last_ts = self._last_stall_publish_ts
+        if now < last_ts or now - last_ts >= LOAD_STALL_REFRESH_S:
+            self._last_stall_publish_ts = now
+            snapshot = self.publish_load_snapshot(force=True)
+            self.load_publisher.publish_load_stat(
+                self.load_inquirer.get_loads, force=True, snapshot=snapshot
+            )
+
     @scheduler_stage_method(SCHEDULER_STAGE_IDLE)
     def on_idle(self):
         """Idle housekeeping: guard, check, metrics, reset, sleep."""
@@ -7314,14 +7488,9 @@ class Scheduler(
         # post-flush below.
         fully_idle = self.is_fully_idle()
         if not fully_idle:
+            self._sync_pd_prefill_busy_clock()
             self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
-            now = time.monotonic()
-            if now - self._last_stall_publish_ts >= LOAD_STALL_REFRESH_S:
-                self._last_stall_publish_ts = now
-                snapshot = self.publish_load_snapshot(force=True)
-                self.load_publisher.publish_load_stat(
-                    self.load_inquirer.get_loads, force=True, snapshot=snapshot
-                )
+            self._maybe_publish_stall_load()
             if (
                 self.enable_hicache_storage
                 or self.disaggregation_mode != DisaggregationMode.NULL
@@ -7339,6 +7508,7 @@ class Scheduler(
                 time.sleep(0)
             self.request_receiver.wait_for_progress()
             return
+        self._sync_pd_prefill_busy_clock()
         self.metrics_reporter.record_scheduler_idle()
 
         if self.enable_unified_memory:
@@ -7356,20 +7526,34 @@ class Scheduler(
         # reset token ratio
         self.new_token_ratio_tracker.reset()
 
-        # Fully-idle publish, post-flush so the gauge reflects compacted KV.
-        # Forced (immediate) so the busy->idle transition is never delayed.
-        snapshot = self.publish_load_snapshot(force=True)
-        self.load_publisher.publish_load_stat(
-            self.load_inquirer.get_loads, force=True, snapshot=snapshot
-        )
-
-        if self.deferred_responses.has_pending():
-            # Held responses are released by polling, not by a socket event:
-            # keep polling, and yield the GIL to the completion's worker.
+        if (
+            getattr(self, "disaggregation_mode", DisaggregationMode.NULL)
+            == DisaggregationMode.PREFILL
+            and self._has_pd_prefill_busy_work() is True
+        ):
+            # Unretired peer-linker publications hold radix locks outside
+            # is_fully_idle() until all attention ranks retire them in
+            # check_prefetch_events(): refresh load on the stall cadence and
+            # yield the GIL instead of blocking in maybe_sleep_on_idle().
+            self._maybe_publish_stall_load()
             time.sleep(0)
         else:
-            # sleep until next event
-            self.maybe_sleep_on_idle()
+            self._close_pd_prefill_busy_clock()
+            # Fully-idle publish, post-flush so the gauge reflects compacted KV.
+            # Forced (immediate) so the busy->idle transition is never delayed.
+            snapshot = self.publish_load_snapshot(force=True)
+            self.load_publisher.publish_load_stat(
+                self.load_inquirer.get_loads, force=True, snapshot=snapshot
+            )
+
+            if self.deferred_responses.has_pending():
+                # Held responses are released by polling, not by a socket event:
+                # keep polling, and yield the GIL to the completion's worker.
+                time.sleep(0)
+            else:
+                # sleep until next event
+                self.maybe_sleep_on_idle()
+        self._sync_pd_prefill_busy_clock()
         self.metrics_reporter.record_scheduler_idle()
 
     def process_paused_linker_io(self) -> None:
@@ -7597,7 +7781,13 @@ class Scheduler(
         elif not self.is_fully_idle():
             message = "Reject external linker update: scheduler is not idle."
         else:
-            success, message = self.tree_cache.linker_attachment.update(recv_req.attach)
+            self._close_pd_prefill_busy_clock()
+            try:
+                success, message = self.tree_cache.linker_attachment.update(
+                    recv_req.attach
+                )
+            finally:
+                self._close_pd_prefill_busy_clock()
             return UpdateCacheLinkerReqOutput(success=success, message=message)
         return UpdateCacheLinkerReqOutput(success=False, message=message)
 
@@ -7607,40 +7797,45 @@ class Scheduler(
         """Flush memory pools (e.g., KV cache, Mamba cache) and optionally empty device allocator cache."""
         # After the PP vote, every stage must enter reset on the same iteration.
         if pp_all_idle or self.is_fully_idle(ignore_waiting=self.pause_state.paused):
-            self.cur_batch_for_debug = None
-            self.last_batch = None
-            if self.uocr_runtime is not None:
-                # Before the pool clear, which returns the retained windows' KV.
-                self._abort_uocr_doc_windows(
-                    self.uocr_runtime.reset(),
-                    finished_reason={
-                        "type": "abort",
-                        "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
-                        "message": "The cache was flushed while this document "
-                        "window waited for the previous one.",
-                    },
-                )
-            self.tree_cache.reset()
-            self.req_to_token_pool.clear()
-            self.token_to_kv_pool_allocator.clear()
-            self.req_to_token_pool.reset_aux_cache_allocator()
-            self.grammar_manager.clear()
-            self.metrics_reporter.reset_metrics()
+            self._close_pd_prefill_busy_clock()
+            try:
+                self.cur_batch_for_debug = None
+                self.last_batch = None
+                if self.uocr_runtime is not None:
+                    # Before the pool clear, which returns the retained windows' KV.
+                    self._abort_uocr_doc_windows(
+                        self.uocr_runtime.reset(),
+                        finished_reason={
+                            "type": "abort",
+                            "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+                            "message": "The cache was flushed while this document "
+                            "window waited for the previous one.",
+                        },
+                    )
+                self.tree_cache.reset()
+                self._close_pd_prefill_busy_clock()
+                self.req_to_token_pool.clear()
+                self.token_to_kv_pool_allocator.clear()
+                self.req_to_token_pool.reset_aux_cache_allocator()
+                self.grammar_manager.clear()
+                self.metrics_reporter.reset_metrics()
 
-            if self.draft_worker:
-                self.draft_worker.clear_cache_pool()
+                if self.draft_worker:
+                    self.draft_worker.clear_cache_pool()
 
-            # Encoder outputs depend on the weights; drop them before empty_cache().
-            clear_mm_embedding_cache()
+                # Encoder outputs depend on the weights; drop them before empty_cache().
+                clear_mm_embedding_cache()
 
-            if empty_cache:
-                current_platform.empty_cache()
-            # Per-DP-group leader logs once: ranks within a DP group are
-            # state-synchronous, but DP groups may diverge.
-            if self.metrics_reporter.is_stats_logging_rank:
-                logger.info("Cache flushed successfully!")
-            self.invariant_checker.run(CheckPhase.FLUSH)
-            self.gc_controller.on_cache_reset()
+                if empty_cache:
+                    current_platform.empty_cache()
+                # Per-DP-group leader logs once: ranks within a DP group are
+                # state-synchronous, but DP groups may diverge.
+                if self.metrics_reporter.is_stats_logging_rank:
+                    logger.info("Cache flushed successfully!")
+                self.invariant_checker.run(CheckPhase.FLUSH)
+                self.gc_controller.on_cache_reset()
+            finally:
+                self._close_pd_prefill_busy_clock()
             success = True
         else:
             logging.warning(
@@ -7901,11 +8096,13 @@ class Scheduler(
             # the standard code paths. This avoids duplicating batch
             # manipulation logic and the accounting bugs that come with it.
             self.pause_state.start_window()
+            self._pause_pd_prefill_busy_clock()
             return
 
         if get_parallel().pp_size > 1:
             # The PP loops hold this pause until no micro-batch is in flight.
             self.pause_state.start_window()
+            self._pause_pd_prefill_busy_clock()
             self._pp_retract_microbatches()
             self._publish_paused_state()
             return
@@ -7923,6 +8120,7 @@ class Scheduler(
             self._drain_mlx_pending_jobs()
         # The pause starts once the in-flight result has drained.
         self.pause_state.start_window()
+        self._pause_pd_prefill_busy_clock()
         self._retract_batches([(self.running_batch, self.last_batch)])
         self.last_batch = None
         self.cur_batch_for_debug = None
@@ -8043,6 +8241,7 @@ class Scheduler(
         ):
             self.disagg_decode_prealloc_queue.enqueue_held_rebootstrap()
         self.pause_state.resume()
+        self._resume_pd_prefill_busy_clock()
 
     def handle_scale_elastic_ep(
         self, recv_req: ScaleElasticEPReqInput

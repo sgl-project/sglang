@@ -372,6 +372,10 @@ class BufferModePipeline:
         # prefill admission, and load-backs in flight (keyed by synthetic
         # negative ack id).
         self.pending_hit_allocs: deque = deque()
+        self._parked_hit_ops: dict[CacheRequestHandle, object] = {}
+        clear_live = getattr(self._cache, "_clear_live_parked_prefetches", None)
+        if callable(clear_live):
+            clear_live()
         self._staged_admission_defers: dict[CacheRequestHandle, int] = {}
         self._prefetch_prefix_ctx: dict[
             CacheRequestHandle,
@@ -503,6 +507,31 @@ class BufferModePipeline:
         ack. A component that drops rows a pending write still reads asks
         here first; the pipeline pins the node only from D2H launch to ack."""
         return node_id in self.inflight_backup_pools
+
+    def park_hit_alloc(self, operation: object) -> None:
+        """Park a storage hit awaiting staging capacity and sync O(1) tracking."""
+        self.pending_hit_allocs.append(operation)
+        parked_ops = getattr(self, "_parked_hit_ops", None)
+        if parked_ops is None:
+            parked_ops = {}
+            self._parked_hit_ops = parked_ops
+        parked_ops[operation.handle] = operation
+        sync = getattr(self._cache, "_sync_parked_prefetch_state", None)
+        if callable(sync):
+            sync(operation.handle)
+
+    def pop_parked_hit_alloc(self) -> object:
+        """Pop the head parked storage hit and sync O(1) tracking."""
+        operation = self.pending_hit_allocs.popleft()
+        parked_ops = getattr(self, "_parked_hit_ops", None)
+        if parked_ops is not None and parked_ops.get(operation.handle) is operation:
+            parked_ops.pop(operation.handle, None)
+            if not parked_ops:
+                parked_ops.clear()
+        sync = getattr(self._cache, "_sync_parked_prefetch_state", None)
+        if callable(sync):
+            sync(operation.handle)
+        return operation
 
     def order_parked_hits(
         self, requests: Sequence[CacheRequestHandle]
@@ -1520,6 +1549,9 @@ class BufferModePipeline:
         operation.hash_value = operation.hash_value[: alloc_len // cache.page_size]
         operation.host_indices = host_indices
         cache.ongoing_prefetch[request] = info._replace(host_indices=host_indices)
+        sync = getattr(cache, "_sync_parked_prefetch_state", None)
+        if callable(sync):
+            sync(request)
         operation.buffer_host_occupied_units = self.host_allocation_units(
             host_indices, operation.pool_transfers
         )
@@ -1903,6 +1935,9 @@ class BufferModePipeline:
         return False so admission waits for the remaining tail."""
         cache = self._cache
         info = cache.ongoing_prefetch.pop(request)
+        sync = getattr(cache, "_sync_parked_prefetch_state", None)
+        if callable(sync):
+            sync(request)
         host_indices = info.host_indices
         operation = info.operation
         comp_xfers = info.comp_xfers
