@@ -6,10 +6,79 @@ accept a target prefix after the last stage had evicted its draft state.
 
 import logging
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 
 logger = logging.getLogger(__name__)
+
+
+class StoreObserver:
+    """Scheduler-side totals with sampled host latency. No additional RPCs."""
+
+    @classmethod
+    def configure(cls, config, rank, pools, mode):
+        every = config.pop("m31_pp_sample_every", 0)
+        if type(every) is not int or every < 0:
+            raise ValueError("m31_pp_sample_every must be a nonnegative integer")
+        if not every:
+            return None
+        if pools is None or mode != "layer_wise":
+            raise ValueError("Store observation requires four layer-wise stores")
+        return cls(rank, every)
+
+    def __init__(self, rank, every):
+        self.rank = rank
+        self.every = every
+        self.totals = {}
+
+    def start(self, phase):
+        n = self.totals.get(phase, {}).get("calls", 0)
+        return time.perf_counter_ns() if n % self.every == 0 else None
+
+    def record(self, phase, start=None, **counts):
+        if phase not in self.totals:
+            self.totals[phase] = Counter()
+        total = self.totals[phase]
+        total.update(counts)
+        if start is not None:
+            elapsed = (time.perf_counter_ns() - start) // 1000
+            total["samples"] += 1
+            total["sample_us"] += elapsed
+            total["max_us"] = max(total["max_us"], elapsed)
+        total["calls"] += 1
+        if (total["calls"] - 1) % self.every == 0:
+            self._log(phase, total)
+
+    def _log(self, phase, total):
+        logger.info(
+            "M31_PP_STORE stage=%d phase=%s %s",
+            self.rank,
+            phase,
+            " ".join(f"{k}={v}" for k, v in total.items()),
+        )
+
+    def report(self):
+        for phase, total in self.totals.items():
+            self._log(phase, total)
+
+    def admission(self, req):
+        # First admissions only. Continuation chunks retain their own slots.
+        frozen = req.external_cache_hit_length or 0
+        start = req.external_cache_store_start
+        admitted = req.prefix_len
+        loaded = req.host_loaded_length
+        lost = max(0, frozen - admitted)
+        self.record(
+            "admit",
+            frozen=frozen,
+            admitted=admitted,
+            loaded=loaded,
+            lost=lost,
+            lost_device=lost if start is None else 0,
+            lost_anchor=lost if start is not None and admitted - loaded < start else 0,
+            checkpoint=int(bool(req.m31_draft_restore_tokens)),
+        )
 
 
 class PipelineWaits:
@@ -70,7 +139,15 @@ class PipelineStores:
     """PP0 owns the local data client plus lightweight remote metadata clients."""
 
     def __init__(
-        self, storage, pools, suffixes, *, make_client=None, draft_ring=False, waits=None
+        self,
+        storage,
+        pools,
+        suffixes,
+        *,
+        make_client=None,
+        draft_ring=False,
+        waits=None,
+        observer=None,
     ):
         if len(pools) != 4 or len(suffixes) != len(pools):
             raise ValueError("Missing stage suffixes for four-pool lookup")
@@ -80,6 +157,7 @@ class PipelineStores:
             make_client = MooncakeDistributedStore
         self._storage = storage
         self._waits = waits
+        self._observer = observer
         self._probes = [storage._batch_exist]
         self._suffixes = []
         for stage, mapping in enumerate(suffixes):
@@ -113,13 +191,33 @@ class PipelineStores:
 
     def probe_draft(self, keys):
         # Acquire the last stage's lease before PP0 freezes the hit.
-        if self._waits is None:
+        observer = self._observer
+        if self._waits is None and observer is None:
             return self._probes[-1](self._storage._tag_keys(keys))
-        start = time.perf_counter()
+        stamp = observer.start("draft") if observer is not None else None
+        if self._waits is not None:
+            start = time.perf_counter()
+        found = None
         try:
-            return self._probes[-1](self._storage._tag_keys(keys))
+            found = self._probes[-1](self._storage._tag_keys(keys))
+            return found
         finally:
-            self._waits.record("draft_probe", time.perf_counter() - start)
+            if self._waits is not None:
+                self._waits.record("draft_probe", time.perf_counter() - start)
+            if observer is not None:
+                valid = (
+                    found is not None
+                    and len(found) == len(keys)
+                    and all(flag in (0, 1) for flag in found)
+                )
+                hit = valid and any(flag == 1 for flag in found)
+                observer.record(
+                    "draft",
+                    stamp,
+                    hit=int(hit),
+                    miss=int(valid and not hit),
+                    error=int(not valid),
+                )
 
     def _probe(self, stage, pages):
         # Bound the RPC size even when many million-token requests arrive together.
@@ -142,6 +240,8 @@ class PipelineStores:
         pages = [p for group in page_batches for p in group]
         if not pages:
             return [[] for _ in page_batches]
+        observer = self._observer
+        stamp = observer.start("target") if observer is not None else None
         if self._waits is not None:
             start = time.perf_counter()
         futures = [self._workers.submit(self._probe, stage, pages)
@@ -154,12 +254,16 @@ class PipelineStores:
             for f in futures:
                 f.exception()
             logger.exception("Mooncake PP lookup failed, recomputing the prefix")
+            if observer is not None:
+                observer.record("target", stamp, errors=1, error_pages=len(pages))
             return [[] for _ in page_batches]
         finally:
             if self._waits is not None:
                 self._waits.record("target_probe", time.perf_counter() - start)
         output = []
         offset = 0
+        if observer is not None:
+            counts = Counter()
         for group in page_batches:
             end = offset + len(group)
             for stage_hits in hits:
@@ -167,7 +271,19 @@ class PipelineStores:
                 if hole >= 0:
                     end = hole
             output.append(list(range(1, end - offset + 1)))
+            if observer is not None and len(group):
+                counts["requests"] += 1
+                counts["hit_pages"] += end - offset
+                if end == offset + len(group):
+                    counts["full"] += 1
+                else:
+                    counts["zero" if end == offset else "partial"] += 1
+                    # One boundary can be missing on several stages.
+                    for rank, present in enumerate(hits):
+                        counts[f"gap{rank}"] += int(not present[end])
             offset += len(group)
+        if observer is not None:
+            observer.record("target", stamp, pages=len(pages), **counts)
         return output
 
     def close(self):

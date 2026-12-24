@@ -174,7 +174,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         rank_replicated = self.pool_group.rank_replicated
         self.offload_owner = not rank_replicated or tp_rank == 0
         extra_config = deepcopy(extra_config or {})
-        from .minimax_pp_store import PipelineStores, PipelineWaits, configure_stage
+        from .minimax_pp_store import (
+            PipelineStores,
+            PipelineWaits,
+            StoreObserver,
+            configure_stage,
+        )
 
         stage_pools = configure_stage(
             extra_config, pp_rank=params.pp_rank, pp_size=params.pp_size,
@@ -188,6 +193,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             1, int(extra_config.get("linker_load_threads", DEFAULT_LOAD_THREADS))
         )
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        self.m31_observer = StoreObserver.configure(
+            extra_config, params.pp_rank, stage_pools, self.load_mode
+        )
         self.m31_pipeline_get = extra_config.pop("m31_pipeline_get", False)
         self.m31_prefetch_draft = extra_config.pop("m31_prefetch_draft", False)
         timing = extra_config.pop("m31_pp_timing", False)
@@ -295,6 +303,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self._m31_pp_stores = PipelineStores(
                 self.storage, stage_pools, self.pp_stage_suffixes,
                 draft_ring=self.m31_ring, waits=self.m31_waits,
+                observer=self.m31_observer,
             )
         if self.pp_stage_suffixes is not None:
             self.uniform_attn_keys = self._attn_group_keys_are_uniform(
@@ -1138,6 +1147,8 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             self.m31_snapshots.close()
         if getattr(self, "m31_waits", None) is not None:
             self.m31_waits.report()
+        if getattr(self, "m31_observer", None) is not None:
+            self.m31_observer.report()
         self.storage.close()
         if self.mla_broadcaster is not None:
             self.mla_broadcaster.destroy()

@@ -76,6 +76,8 @@ def slices(end):
 class DraftSnapshots:
     """PP3-only GPU staging. A writer retains its lane through RDMA completion."""
 
+    observer = None
+
     def __init__(self, linker, ring):
         import torch
 
@@ -96,6 +98,7 @@ class DraftSnapshots:
         linker._register_buffer(self.lanes.data_ptr(), self.lanes.numel())
         self.read_done = None
         self.waits = getattr(linker, "m31_waits", None)
+        self.observer = getattr(linker, "m31_observer", None)
         self.pending_read = None
         self.reader = None
         if getattr(linker, "m31_prefetch_draft", False):
@@ -138,6 +141,8 @@ class DraftSnapshots:
         # Never publish stale rows from the previous owner of a recycled slot.
         initialized = req.m31_draft_initialized_from
         if initialized is None or initialized > max(0, end - WINDOW):
+            if self.observer is not None:
+                self.observer.record("save", incomplete=1)
             return
         for i, job in enumerate(self.jobs):
             if job is not None and not job.done():
@@ -148,9 +153,13 @@ class DraftSnapshots:
             ready = self.torch.cuda.Event()
             ready.record()
             self.jobs[i] = self.writer.submit(self._put, ready, lane, key, size)
+            if self.observer is not None:
+                self.observer.record("save", submitted=1)
             return
         # Skip rather than block when the write queue is full. No corresponding
         # hit is published, so the next request will rebuild its tail.
+        if self.observer is not None:
+            self.observer.record("save", busy=1)
 
     def _read(self, key, prefix, previous):
         # The previous consumer enqueued device copies out of the same lane.
@@ -221,6 +230,13 @@ class DraftSnapshots:
             phase = "draft_sync"
         if self.waits is not None:
             self.waits.record(phase, time.perf_counter() - start)
+        if self.observer is not None:
+            self.observer.record(
+                "restore",
+                hit=int(ok),
+                miss=int(not ok),
+                prefetched=int(phase == "draft_prefetched"),
+            )
         if not ok:
             return False
         self._copy(self.lanes[-1], req.kv.req_pool_idx, prefix, restore=True)

@@ -5884,6 +5884,12 @@ class Scheduler(
                     truncation_align_size=self.truncation_align_size,
                 )
             if len(adder.can_run_list) > prev_can_run_len:
+                if self._uses_pp_linker_boundary() and get_parallel().pp_rank == 0:
+                    observer = getattr(
+                        self.tree_cache.linker.cache_linker, "m31_observer", None
+                    )
+                    if observer is not None and not req.retracted_stain:
+                        observer.admission(req)
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:

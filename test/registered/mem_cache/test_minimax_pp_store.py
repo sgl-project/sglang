@@ -5,7 +5,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 
 source = Path(__file__).resolve().parents[3] / (
@@ -21,6 +21,50 @@ dspec = importlib.util.spec_from_file_location(
 )
 state = importlib.util.module_from_spec(dspec)
 dspec.loader.exec_module(state)
+
+
+class TestStoreObserver(unittest.TestCase):
+    def test_sample_every_is_opt_in_and_requires_stage_pools(self):
+        for config in ({}, {"m31_pp_sample_every": 0}):
+            self.assertIsNone(pp.StoreObserver.configure(config, 0, None, "prefetch"))
+            self.assertEqual(config, {})
+        for value, pools, mode in (
+            (-1, [], "layer_wise"),
+            ("1", [], "layer_wise"),
+            (True, [], "layer_wise"),
+            (1, None, "layer_wise"),
+            (1, [], "prefetch"),
+        ):
+            with self.assertRaises(ValueError):
+                pp.StoreObserver.configure(
+                    {"m31_pp_sample_every": value}, 0, pools, mode
+                )
+
+    def test_admission_distinguishes_lost_anchor_from_lost_device_hit(self):
+        observer = pp.StoreObserver(0, 64)
+        for start, loaded, admitted in ((None, 0, 128), (256, 0, 128), (0, 384, 512)):
+            observer.admission(
+                SimpleNamespace(
+                    external_cache_hit_length=512,
+                    external_cache_store_start=start,
+                    prefix_len=admitted,
+                    host_loaded_length=loaded,
+                    m31_draft_restore_tokens=512 if loaded else 0,
+                )
+            )
+        self.assertEqual(
+            observer.totals["admit"],
+            dict(
+                calls=3,
+                frozen=1536,
+                admitted=768,
+                loaded=384,
+                lost=768,
+                lost_anchor=384,
+                lost_device=384,
+                checkpoint=1,
+            ),
+        )
 
 
 class TestDraftOverlap(unittest.TestCase):
@@ -96,6 +140,22 @@ class TestDraftOverlap(unittest.TestCase):
         self.assertIsNone(self.snap.pending_read)
         self.get.assert_not_called()
 
+    def test_observation_separates_busy_skips_and_failed_reads(self):
+        self.req.multimodal_inputs = self.req.positional_embed_overrides = None
+        self.snap.jobs = [SimpleNamespace(done=lambda: False)] * 4
+        self.snap.observer = pp.StoreObserver(3, 32)
+        self.snap.save(self.req)
+        self.snap.prefetch([self.req], [8192])
+        self.assertTrue(self.snap.restore(self.req, 8192))
+        self.snap.save(self.req)
+        self.get.return_value = [8191]
+        self.assertFalse(self.snap.restore(self.req, 8192))
+        totals = self.snap.observer.totals
+        self.assertEqual(totals["save"], dict(calls=2, incomplete=1, busy=1))
+        self.assertEqual(totals["restore"], dict(calls=2, hit=1, miss=1, prefetched=1))
+        self.assertEqual(self.get.call_count, 2)
+        self.snap._copy.assert_called_once()
+
 
 class TestStageStores(unittest.TestCase):
     def setUp(self):
@@ -127,12 +187,84 @@ class TestStageStores(unittest.TestCase):
         self.clients.append(client)
         return client
 
-    def stores(self):
+    def stores(self, observer=None):
         stores = pp.PipelineStores(
-            self.storage, self.pools, self.maps, make_client=self.client
+            self.storage,
+            self.pools,
+            self.maps,
+            make_client=self.client,
+            observer=observer,
         )
         self.addCleanup(stores.close)
         return stores
+
+    def test_sampled_target_timing_and_early_holes_without_new_probes(self):
+        observer = pp.StoreObserver.configure(
+            {"m31_pp_sample_every": 2}, 0, self.pools, "layer_wise"
+        )
+        stores = self.stores(observer)
+        self.missing.update({"tag/b_s1_k", "tag/b_s2_indexer", "tag/d_s0_k"})
+        stores._probes = [Mock(wraps=f) for f in stores._probes]
+        with (
+            patch.object(
+                pp.time, "perf_counter_ns", side_effect=[1000, 4000, 5000, 11000]
+            ),
+            self.assertLogs(pp.logger, "INFO") as logs,
+        ):
+            for _ in range(3):
+                batches = [["secret", "b", "c"], ["d"], ["e", "f"], []]
+                self.assertEqual(stores.lookup(batches), [[1], [], [1, 2], []])
+        self.assertEqual(len(logs.output), 2)
+        self.assertNotIn("secret", str(logs.output))
+        self.assertEqual([f.call_count for f in stores._probes], [3] * 4)
+        self.assertEqual(
+            observer.totals["target"],
+            dict(
+                calls=3,
+                samples=2,
+                sample_us=9,
+                max_us=6,
+                requests=9,
+                pages=18,
+                hit_pages=9,
+                full=3,
+                partial=3,
+                zero=3,
+                gap0=3,
+                gap1=3,
+                gap2=3,
+                gap3=0,
+            ),
+        )
+
+    def test_draft_misses_exclude_failed_probes_and_preserve_exception(self):
+        observer = pp.StoreObserver(0, 128)
+        stores = self.stores(observer)
+        replies = [[1, 0], [0, 0], [], [-1, 0]]
+        probe = stores._probes[-1] = Mock(side_effect=[*replies, RuntimeError("RPC")])
+        for reply in replies:
+            self.assertIs(stores.probe_draft(["a", "b"]), reply)
+        with self.assertRaisesRegex(RuntimeError, "RPC"):
+            stores.probe_draft(["a", "b"])
+        self.assertEqual(probe.call_count, 5)
+        totals = observer.totals["draft"]
+        self.assertEqual((totals["hit"], totals["miss"], totals["error"]), (1, 1, 3))
+        self.assertEqual(totals["samples"], 1)
+
+    def test_unobserved_lookups_leave_clock_alone(self):
+        stores = self.stores()
+        with patch.object(pp.time, "perf_counter_ns", side_effect=AssertionError):
+            self.assertEqual(stores.lookup([["a"]]), [[1]])
+            self.assertEqual(stores.probe_draft(["a_s3_draft"]), [1])
+
+    def test_failed_target_lookup_is_not_a_cache_miss(self):
+        observer = pp.StoreObserver(0, 32)
+        self.storage._batch_exist = lambda _keys: []
+        with self.assertLogs(pp.logger, "ERROR"):
+            self.assertEqual(self.stores(observer).lookup([["a", "b"]]), [[]])
+        totals = observer.totals["target"]
+        self.assertEqual((totals["errors"], totals["error_pages"]), (1, 2))
+        self.assertNotIn("zero", totals)
 
     def test_ring_only_draft_on_pp3(self):
         del self.maps[-1]["draft"]
