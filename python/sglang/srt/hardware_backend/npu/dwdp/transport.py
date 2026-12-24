@@ -1,241 +1,181 @@
-"""Immutable expert shards shared through ACL, copied on a caller's NPU stream.
+"""Ascend DWDP physical memory, FABRIC exchange and stream-ordered peer reads."""
 
-Resident shards use shareable physical allocations. Local pool pages back the
-remote regions of composite compute views; kernels never read remote memory.
-"""
-
-from __future__ import annotations
-
-import ctypes
 import socket
-from dataclasses import dataclass
+from ctypes import (
+    CDLL,
+    POINTER,
+    byref,
+    c_int,
+    c_int32,
+    c_size_t,
+    c_uint64,
+    c_void_p,
+    create_string_buffer,
+)
 
 from sglang.srt.utils import round_up
 
+from .buffer import tensor_from_pointer
 
-def _check(ret: int, operation: str) -> None:
-    if ret != 0:
-        raise RuntimeError(f"NPU DWDP: {operation} failed with ACL error {ret}")
+_FABRIC = 2
+_HANDLE_BYTES = 128  # aclrtMemFabricHandle.data
+_DEVICE_TO_DEVICE = 3
+
+
+def _call(fn, *args):
+    """Check both pyACL (value, status) and status-only ACL calls."""
+    result = fn(*args)
+    value, status = result if isinstance(result, tuple) else (None, result)
+    if status:
+        raise RuntimeError(f"NPU DWDP: {fn.__name__} failed with ACL error {status}")
+    return value
 
 
 class _FabricHandleAPI:
     """CANN V2 ABI, which is not exposed by all pyACL versions."""
 
     def __init__(self):
-        self.lib = ctypes.CDLL("libascendcl.so")
-        for name, args in (
-            (
-                "aclrtMemExportToShareableHandleV2",
-                [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_int, ctypes.c_void_p],
-            ),
-            (
-                "aclrtMemSetPidToShareableHandleV2",
-                [
-                    ctypes.c_void_p,
-                    ctypes.c_int,
-                    ctypes.POINTER(ctypes.c_int32),
-                    ctypes.c_size_t,
-                ],
-            ),
-            (
-                "aclrtMemImportFromShareableHandleV2",
-                [
-                    ctypes.c_void_p,
-                    ctypes.c_int,
-                    ctypes.c_uint64,
-                    ctypes.POINTER(ctypes.c_void_p),
-                ],
-            ),
-        ):
-            function = getattr(self.lib, name)
-            function.argtypes, function.restype = args, ctypes.c_int
+        lib = CDLL("libascendcl.so")
+        self.export = lib.aclrtMemExportToShareableHandleV2
+        self.export.argtypes = [c_void_p, c_uint64, c_int, c_void_p]
+        self.authorize = lib.aclrtMemSetPidToShareableHandleV2
+        self.authorize.argtypes = [c_void_p, c_int, POINTER(c_int32), c_size_t]
+        self.import_ = lib.aclrtMemImportFromShareableHandleV2
+        self.import_.argtypes = [c_void_p, c_int, c_uint64, POINTER(c_void_p)]
 
-    def export_handle(self, handle: int, peer_pids: list[int]) -> bytes:
-        share = ctypes.create_string_buffer(128)  # aclrtMemFabricHandle.data[128]
-        _check(
-            self.lib.aclrtMemExportToShareableHandleV2(handle, 0, 2, share),
-            "aclrtMemExportToShareableHandleV2(FABRIC)",
-        )
-        pids = (ctypes.c_int32 * len(peer_pids))(*peer_pids)
-        _check(
-            self.lib.aclrtMemSetPidToShareableHandleV2(share, 2, pids, len(pids)),
-            "aclrtMemSetPidToShareableHandleV2(FABRIC)",
-        )
+    def export_handle(self, handle, peer_pids):
+        share = create_string_buffer(_HANDLE_BYTES)
+        _call(self.export, handle, 0, _FABRIC, share)
+        pids = (c_int32 * len(peer_pids))(*peer_pids)
+        _call(self.authorize, share, _FABRIC, pids, len(pids))
         return share.raw
 
-    def import_handle(self, share: bytes) -> int:
-        if len(share) != 128:
+    def import_handle(self, share):
+        if len(share) != _HANDLE_BYTES:
             raise ValueError("NPU DWDP: invalid FABRIC handle size")
-        share = ctypes.create_string_buffer(share, 128)
-        handle = ctypes.c_void_p()
-        _check(
-            self.lib.aclrtMemImportFromShareableHandleV2(
-                share, 2, 0, ctypes.byref(handle)
-            ),
-            "aclrtMemImportFromShareableHandleV2(FABRIC)",
-        )
+        handle = c_void_p()
+        _call(self.import_, share, _FABRIC, 0, byref(handle))
         return handle.value
 
 
-@dataclass
-class _Allocation:
-    handle: int
-    size: int
-    pointer: int = 0
-    mapped: bool = False
+class _Mappings:
+    """Track each successful VMM operation until its inverse succeeds."""
+
+    def __init__(self, rt):
+        self.rt = rt
+        self._cleanup = []
+
+    def reserve(self, size):
+        ptr = _call(self.rt.reserve_mem_address, size, 0, 0, 1)
+        self._cleanup.append((self.rt.release_mem_address, ptr))
+        return ptr
+
+    def map(self, ptr, size, handle):
+        _call(self.rt.map_mem, ptr, size, 0, handle, 0)
+        self._cleanup.append((self.rt.unmap_mem, ptr))
+
+    def own(self, handle):
+        self._cleanup.append((self.rt.free_physical, handle))
+        return handle
+
+    def map_shard(self, handle, size):
+        ptr = self.reserve(size)
+        self.map(ptr, size, handle)
+        return ptr
+
+    def release(self):
+        while self._cleanup:
+            _call(*self._cleanup[-1])
+            self._cleanup.pop()
 
 
 class NpuWeightTransport:
-    """Publish once, then read immutable peer shards without peer forwards.
-
-    FABRIC capability is checked by the actual ACL calls, independently of the
-    SoC name. This backend requires a compatible driver, CANN and topology.
-    """
-
-    def __init__(self, device):
+    def __init__(self, device, rank):
         import acl
 
         self.rt = acl.rt
         self.device = device
+        self.rank = rank
         self._fabric = _FabricHandleAPI()
-        self.local_allocations: dict[tuple[int, str], _Allocation] = {}
-        self._imports: list[_Allocation] = []
-        self.exports: dict[tuple[int, str], tuple[bytes, int, int, int]] = {}
-        self._peer_shards: dict[tuple[int, int, str], tuple[int, int]] = {}
-        self._allocations: list[_Allocation] = []
-        self._prop = dict(
-            handleType=0,
-            allocationType=0,
-            memAttr=4,  # ACL_HBM_MEM_HUGE
-            location=dict(type=1, id=device.index),
-            reserve=0,
+        self._local = _Mappings(self.rt)
+        self._imports = _Mappings(self.rt)
+        self.views = _Mappings(self.rt)
+        self.handles = {}
+        self.exports = {}
+        self._copies = {}
+        self._prop = {
+            "handleType": 0,
+            "allocationType": 0,
+            "memAttr": 4,  # ACL_HBM_MEM_HUGE
+            "location": {"type": 1, "id": device.index},
+            "reserve": 0,
+        }
+        self.granularity = _call(self.rt.mem_get_allocation_granularity, self._prop, 0)
+
+    def identity(self):
+        return (
+            socket.gethostname(),
+            self.device.index,
+            _call(self.rt.device_get_bare_tgid),
         )
-        self.granularity, ret = self.rt.mem_get_allocation_granularity(self._prop, 0)
-        _check(ret, "mem_get_allocation_granularity")
 
-    def identity(self) -> tuple[str, int, int]:
-        pid, ret = self.rt.device_get_bare_tgid()
-        _check(ret, "device_get_bare_tgid")
-        return socket.gethostname(), self.device.index, pid
+    def allocate(self, size):
+        return self._local.own(_call(self.rt.malloc_physical, size, self._prop, 0))
 
-    def allocate(self, size: int) -> _Allocation:
-        handle, ret = self.rt.malloc_physical(size, self._prop, 0)
-        _check(ret, "malloc_physical")
-        allocation = _Allocation(handle, size)
-        self._allocations.append(allocation)
-        return allocation
-
-    def reserve(self, size: int) -> int:
-        ptr, ret = self.rt.reserve_mem_address(size, 0, 0, 1)
-        _check(ret, "reserve_mem_address")
-        return ptr
-
-    def map(self, pointer: int, size: int, handle: int) -> None:
-        _check(self.rt.map_mem(pointer, size, 0, handle, 0), "map_mem")
-
-    def unmap(self, pointer: int) -> None:
-        _check(self.rt.unmap_mem(pointer), "unmap expert shard")
-
-    def release_address(self, pointer: int) -> None:
-        _check(self.rt.release_mem_address(pointer), "release expert address")
-
-    def _map(self, allocation: _Allocation) -> None:
-        ptr = self.reserve(allocation.size)
-        allocation.pointer = ptr
-        self.map(ptr, allocation.size, allocation.handle)
-        allocation.mapped = True
-
-    def publish(self, key, tensor, peer_pids: list[int], data_offset=0):
+    def publish(self, key, tensor, peer_pids):
         """Publish a contiguous ND shard and return its resident view."""
-        from .buffer import tensor_from_pointer
-
         nbytes = tensor.nbytes
-        size = round_up(data_offset + nbytes, self.granularity)
-        allocation = self.allocate(size)
-        self._map(allocation)
-        _check(
-            self.rt.memcpy(
-                allocation.pointer + data_offset,
-                size - data_offset,
-                tensor.data_ptr(),
-                nbytes,
-                3,
-            ),
-            "copy resident expert shard",
-        )
-        share = self._fabric.export_handle(allocation.handle, peer_pids)
-        self.exports[key] = (share, size, data_offset, nbytes)
-        self.local_allocations[key] = allocation
-        return tensor_from_pointer(
-            allocation.pointer + data_offset,
+        offset = self.rank * nbytes % self.granularity
+        size = round_up(offset + nbytes, self.granularity)
+        handle = self.allocate(size)
+        ptr = self._local.map_shard(handle, size) + offset
+        _call(
+            self.rt.memcpy,
+            ptr,
+            size - offset,
+            tensor.data_ptr(),
             nbytes,
-            shape=tuple(tensor.shape),
-            dtype=tensor.dtype,
-            device=self.device,
+            _DEVICE_TO_DEVICE,
         )
+        share = self._fabric.export_handle(handle, peer_pids)
+        self.exports[key] = (share, size, offset, nbytes)
+        self.handles[key] = (handle, size)
+        return tensor_from_pointer(ptr, nbytes, tensor.shape, tensor.dtype, self.device)
 
-    def import_peers(self, metadata: list[dict], rank: int, identities: list) -> None:
-        host, device_id, _ = identities[rank]
-        for peer, shards in enumerate(metadata):
-            if peer == rank:
-                continue
+    def import_peers(self, metadata, identities, tensors):
+        host, device, _ = identities[self.rank]
+        peers = [r for r in range(len(metadata)) if r != self.rank]
+        for peer in peers:
             peer_host, peer_device, _ = identities[peer]
-            if peer_host == host and peer_device != device_id:
-                can_access, ret = self.rt.device_can_access_peer(device_id, peer_device)
-                _check(ret, "device_can_access_peer")
-                if not can_access:
+            if peer_host == host and peer_device != device:
+                if not _call(self.rt.device_can_access_peer, device, peer_device):
                     raise RuntimeError(
                         f"NPU DWDP: no peer access to device {peer_device}"
                     )
-                _check(
-                    self.rt.device_enable_peer_access(peer_device, 0),
-                    "device_enable_peer_access",
-                )
-            for (layer, name), (share, size, offset, nbytes) in shards.items():
-                allocation = _Allocation(self._fabric.import_handle(share), size)
-                self._imports.append(allocation)
-                self._map(allocation)
-                self._peer_shards[peer, layer, name] = (
-                    allocation.pointer + offset,
-                    nbytes,
-                )
+                _call(self.rt.device_enable_peer_access, peer_device, 0)
 
-    def copy_shard(
-        self, rank: int, peer: int, key, destination: int, nbytes: int, stream
-    ):
-        if peer == rank:
-            raise ValueError("NPU DWDP must not prefetch a resident shard")
-        source, capacity = self._peer_shards[peer, *key]
-        if not 0 < nbytes <= capacity:
-            raise ValueError("NPU DWDP: expert copy exceeds the published shard")
-        # A native ACL D2D copy is submitted to this exact NPU stream. Recording
-        # a ready event on it therefore includes the actual remote read, unlike
-        # recording an unrelated event after a host-side transfer request.
-        _check(
-            self.rt.memcpy_async(
-                destination, nbytes, source, nbytes, 3, stream.npu_stream
-            ),
-            "memcpy_async expert shard",
-        )
+        # Virtual addresses are stable across forwards, including slot reuse.
+        self._copies = {layer: [] for layer in tensors}
+        for layer, name in self.exports:
+            nbytes = tensors[layer][name].nbytes // len(metadata)
+            dst = tensors[layer][name].data_ptr()
+            for peer in peers:
+                share, size, offset, capacity = metadata[peer][layer, name]
+                if capacity != nbytes or not 0 <= offset <= size - nbytes:
+                    raise ValueError(f"NPU DWDP: invalid {name} shard from rank {peer}")
+                handle = self._imports.own(self._fabric.import_handle(share))
+                src = self._imports.map_shard(handle, size) + offset
+                self._copies[layer].append((dst + peer * nbytes, src, nbytes))
 
-    def _release(self, allocations: list[_Allocation]) -> None:
-        while allocations:
-            allocation = allocations[-1]
-            if allocation.mapped:
-                self.unmap(allocation.pointer)
-                allocation.mapped = False
-            if allocation.pointer:
-                self.release_address(allocation.pointer)
-                allocation.pointer = 0
-            _check(self.rt.free_physical(allocation.handle), "free expert handle")
-            allocations.pop()
+    def prefetch(self, layer, stream):
+        copy = self.rt.memcpy_async
+        for dst, src, size in self._copies[layer]:
+            _call(copy, dst, size, src, size, _DEVICE_TO_DEVICE, stream)
 
-    def close_imports(self) -> None:
-        self._release(self._imports)
-        self._peer_shards.clear()
+    def close_imports(self):
+        self._copies.clear()
+        self.views.release()
+        self._imports.release()
 
-    def close(self) -> None:
-        self.close_imports()
-        self._release(self._allocations)
-        self.local_allocations.clear()
-        self.exports.clear()
+    def close(self):
+        self._local.release()

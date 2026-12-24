@@ -1,113 +1,67 @@
-"""Composite ND views: resident local shards plus two remote-only page slots.
-
-Remote bytes sharing a resident boundary page are copied into that page's
-padding. Only the owning rank's logical expert slice is exposed to peers.
-"""
+"""Composite ND expert views with resident local shards and two remote page pools."""
 
 import torch
 
 from sglang.srt.layers.moe.dwdp.layout import PageAlignedLayout
 
 
-def tensor_from_pointer(pointer, nbytes, *, shape, dtype, device):
+def tensor_from_pointer(pointer, nbytes, shape, dtype, device):
     import torch_npu
 
-    # Non-owning storage: the buffer/transport must outlive every tensor view.
+    # The transport owns the mapping. Only the ND tensor descriptor is new.
     storage = torch_npu._C._construct_storage_from_data_pointer(pointer, device, nbytes)
-    stride, steps = [], 1
-    for dimension in reversed(shape):
-        stride.append(steps)
-        steps *= dimension
     return torch_npu._C._construct_NPU_Tensor_From_Storage_And_Metadata(
-        dict(
-            size=shape,
-            stride=tuple(reversed(stride)),
-            nbytes=nbytes,
-            dtype=dtype,
-            data_ptr=pointer,
-            storage_offset=0,
-            device=device,
-            npu_format=2,
-            layout=torch.strided,
-            requires_grad=False,
-        ),
+        {
+            "size": tuple(shape),
+            "stride": torch.empty(shape, device="meta").stride(),
+            "dtype": dtype,
+            "storage_offset": 0,
+            "npu_format": 2,
+        },
         storage,
     )
 
 
-class NpuWeightBuffer:
-    def __init__(self, specs, transport, rank):
-        self.layer_indices = sorted(specs)
-        self._slots = {li: i % 2 for i, li in enumerate(self.layer_indices)}
-        self._transport = transport
-        self.tensors = {li: {} for li in specs}
-        self._reservations, self._mappings = [], []
-        layouts = {}
-        page_size = 8 * transport.granularity
-        slot_sizes = [0, 0]
-        for li, weights in specs.items():
-            total = 0
-            for name, spec in weights.items():
-                local = spec.local_experts
-                layout = PageAlignedLayout.compute(
-                    expert_bytes=spec.expert_bytes,
-                    num_experts=spec.num_experts,
-                    local_start=rank * local,
-                    local_end=(rank + 1) * local,
-                    granularity=transport.granularity,
-                    pool_granularity=page_size,
-                    handle_phys_size=transport.local_allocations[li, name].size,
-                )
-                layouts[li, name] = layout
-                total += layout.pre_size + layout.post_size
-            slot = self._slots[li]
-            slot_sizes[slot] = max(slot_sizes[slot], total)
-        # Physical pages belong to the transport; all composite mappings are
-        # removed before it frees either pool pages or resident source handles.
-        self.slot_sizes = slot_sizes
-        pool = [
-            [transport.allocate(page_size) for _ in range(size // page_size)]
-            for size in slot_sizes
-        ]
-        try:
-            for li, weights in specs.items():
-                pages = iter(pool[self._slots[li]])
-                for name, spec in weights.items():
-                    layout = layouts[li, name]
-                    pointer = transport.reserve(layout.total_size)
-                    self._reservations.append(pointer)
-                    for offset, size in (
-                        (0, layout.pre_size),
-                        (layout.pre_size + layout.mnnvl_size, layout.post_size),
-                    ):
-                        for page in range(size // page_size):
-                            address = pointer + offset + page * page_size
-                            allocation = next(pages)
-                            transport.map(address, page_size, allocation.handle)
-                            self._mappings.append(address)
-                    address = pointer + layout.pre_size
-                    allocation = transport.local_allocations[li, name]
-                    transport.map(address, layout.mnnvl_size, allocation.handle)
-                    self._mappings.append(address)
-                    self.tensors[li][name] = tensor_from_pointer(
-                        pointer + layout.pre_padding,
-                        layout.expert_bytes * layout.num_experts,
-                        shape=spec.full_shape,
-                        dtype=spec.dtype,
-                        device=transport.device,
-                    )
-        except Exception:
-            self.release()
-            raise
-
-    def buffer_index_for_layer(self, layer):
-        return self._slots[layer]
-
-    def release(self):
-        self.tensors.clear()
-        while self._mappings:
-            self._transport.unmap(self._mappings[-1])
-            self._mappings.pop()
-        while self._reservations:
-            self._transport.release_address(self._reservations[-1])
-            self._reservations.pop()
+def bind_expert_weights(layers, specs, transport):
+    """Grow each slot to its largest layer, reusing pages in mapping order."""
+    page_size = 8 * transport.granularity
+    pools = ([], [])
+    tensors = {}
+    for i, (layer, experts) in enumerate(layers.items()):
+        pool = pools[i % 2]
+        used = 0
+        weights = {}
+        for name, spec in specs[layer].items():
+            handle, size = transport.handles[layer, name]
+            start = transport.rank * spec.local_experts
+            layout = PageAlignedLayout.compute(
+                expert_bytes=spec.expert_bytes,
+                num_experts=spec.num_experts,
+                local_start=start,
+                local_end=start + spec.local_experts,
+                granularity=transport.granularity,
+                pool_granularity=page_size,
+                handle_phys_size=size,
+            )
+            ptr = transport.views.reserve(layout.total_size)
+            local = ptr + layout.pre_size
+            transport.views.map(local, layout.mnnvl_size, handle)
+            for base, count in (
+                (ptr, layout.pre_pages),
+                (local + layout.mnnvl_size, layout.post_pages),
+            ):
+                for page in range(count):
+                    if used == len(pool):
+                        pool.append(transport.allocate(page_size))
+                    transport.views.map(base + page * page_size, page_size, pool[used])
+                    used += 1
+            weights[name] = tensor_from_pointer(
+                ptr + layout.pre_padding,
+                layout.expert_bytes * spec.num_experts,
+                spec.full_shape,
+                spec.dtype,
+                transport.device,
+            )
+        experts.bind_full_expert_weights(weights)
+        tensors[layer] = weights
+    return tensors

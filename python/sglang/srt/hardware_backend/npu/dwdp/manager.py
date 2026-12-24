@@ -4,15 +4,11 @@ All ranks keep their own tokens. Peer shards are immutable for the manager's
 lifetime; only local stream events coordinate slot readers and writers.
 """
 
-from __future__ import annotations
-
-import bisect
 import logging
 
 import torch
 import torch.distributed as dist
 
-from sglang.srt.hardware_backend.npu.dwdp.transport import NpuWeightTransport
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -28,44 +24,32 @@ class NpuDwdpManager:
         self._group = parallel.tp_group
         self.device = torch.device("npu", torch.npu.current_device())
         self._transport = None
-        self._weight_buffer = None
-        self._moe_layers = []
-        self._specs = {}
         self._setup_complete = False
         self._imports_started = False
-        self._epoch = 0
         self._pending = [None, None]
-
-    @staticmethod
-    def _collect_moe_layers(model):
-        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
-
-        decoder = model.model if hasattr(model, "model") else model
-        moe_layers = []
-        for layer_idx, layer in enumerate(decoder.layers):
-            experts = next(
-                (m for m in layer.modules() if isinstance(m, FusedMoE)), None
-            )
-            if experts is not None:
-                moe_layers.append((layer_idx, experts))
-        return moe_layers
 
     def _collect_weight_specs(self, model):
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
             NPUW4A8Int8MoEMethod,
         )
         from sglang.srt.layers.moe.dwdp.layout import build_layer_weight_specs
+        from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 
-        layers = self._collect_moe_layers(model)
+        layers = {}
+        for li, layer in enumerate(getattr(model, "model", model).layers):
+            for module in layer.modules():
+                if isinstance(module, FusedMoE):
+                    layers[li] = module
+                    break
         if not layers:
             raise ValueError("NPU DWDP found no FusedMoE layers")
-        counts = {experts.num_global_routed_experts for _, experts in layers}
+        counts = {experts.num_global_routed_experts for experts in layers.values()}
         if len(counts) != 1 or next(iter(counts)) % self.dwdp_size:
             raise ValueError("NPU DWDP requires uniform experts divisible by dwdp_size")
-        self.num_experts = counts.pop()
-        self._local_experts = self.num_experts // self.dwdp_size
+        num_experts = counts.pop()
+        self._local_experts = num_experts // self.dwdp_size
         params = {}
-        for li, experts in layers:
+        for li, experts in layers.items():
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
                 kernel = getattr(experts, name.replace("_weight", "_kernel"), None)
@@ -85,23 +69,23 @@ class NpuDwdpManager:
                         f"NPU DWDP invalid {name} shard: {weight.shape} on {weight.device}"
                     )
                 params[li, name] = weight
-        self._moe_layers = layers
-        self._specs = build_layer_weight_specs(params, self.num_experts)
+        return layers, build_layer_weight_specs(params, num_experts)
 
-    def _setup_stage(self, operation, function):
+    def _setup_stage(self, function, *args):
         value, error = None, None
         try:
-            value = function()
-        except Exception as exc:
+            value = function(*args)
+        except Exception as exc:  # noqa: BLE001 - all ranks must exchange failures
             error = f"{type(exc).__name__}: {exc}"
         errors = self._group.all_gather_object(error)
         if any(errors):
-            raise RuntimeError(f"NPU DWDP {operation} failed: {errors}")
+            raise RuntimeError(f"NPU DWDP {function.__name__} failed: {errors}")
         return value
 
     def setup(self, model) -> None:
         if self._setup_complete:
             return
+        from sglang.srt.hardware_backend.npu.dwdp.transport import NpuWeightTransport
         from sglang.srt.model_executor.cuda_graph_config import (
             cuda_graph_fully_disabled,
         )
@@ -112,30 +96,24 @@ class NpuDwdpManager:
             raise ValueError("NPU DWDP requires graphs disabled")
         if get_parallel().attn_dcp_size != 1:
             raise ValueError("NPU DWDP requires DCP1")
-        self._setup_stage("weight metadata", lambda: self._collect_weight_specs(model))
+        layers, specs = self._setup_stage(self._collect_weight_specs, model)
+        self._layer_indices = list(layers)
+        self._positions = {li: i for i, li in enumerate(layers)}
         try:
-            self._transport = self._setup_stage(
-                "transport initialization", lambda: NpuWeightTransport(self.device)
+            transport = self._setup_stage(
+                NpuWeightTransport, self.device, self.dwdp_rank
             )
-            identity = self._setup_stage("identity", self._transport.identity)
+            self._transport = transport
+            identity = self._setup_stage(transport.identity)
             identities = self._group.all_gather_object(identity)
             peer_pids = [
                 pid for r, (_, _, pid) in enumerate(identities) if r != self.dwdp_rank
             ]
-            self._setup_stage(
-                "weight publication", lambda: self._publish_weights(peer_pids)
-            )
-            self._setup_stage("composite buffer mapping", self._bind_weights)
-            metadata = self._group.all_gather_object(self._transport.exports)
+            tensors = self._setup_stage(self._publish_weights, layers, specs, peer_pids)
+            metadata = self._group.all_gather_object(transport.exports)
             self._imports_started = True
-            self._setup_stage(
-                "peer import",
-                lambda: self._transport.import_peers(
-                    metadata, self.dwdp_rank, identities
-                ),
-            )
-            self._allgather_small_params()
-            self._layer_indices = self._weight_buffer.layer_indices
+            self._setup_stage(transport.import_peers, metadata, identities, tensors)
+            self._allgather_small_params(layers)
             self._copy_stream = torch.npu.Stream(device=self.device)
             self._ready = [torch.npu.Event() for _ in range(2)]
             self._consumed = [torch.npu.Event() for _ in range(2)]
@@ -147,14 +125,16 @@ class NpuDwdpManager:
             logger.info(
                 "NPU DWDP ready: %d ranks, %d MoE layers, native ACL prefetch, two remote-only VMM slots",
                 self.dwdp_size,
-                len(self._moe_layers),
+                len(layers),
             )
         except Exception:
             self.cleanup()
             raise
 
-    def _publish_weights(self, peer_pids) -> None:
-        for li, experts in self._moe_layers:
+    def _publish_weights(self, layers, specs, peer_pids):
+        from sglang.srt.hardware_backend.npu.dwdp.buffer import bind_expert_weights
+
+        for li, experts in layers.items():
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
                 # W4A8 packs the INT8 NZ allocation as an INT32 view. Convert
@@ -166,8 +146,7 @@ class NpuDwdpManager:
                 if weight.dtype == torch.int32:
                     data = data.view(torch.int32)
                 torch.npu.current_stream(self.device).synchronize()
-                offset = self.dwdp_rank * data.nbytes % self._transport.granularity
-                local = self._transport.publish((li, name), data, peer_pids, offset)
+                local = self._transport.publish((li, name), data, peer_pids)
                 # Drop loader storage one weight at a time. This temporary
                 # view aliases the resident shard until full views are bound.
                 experts.replace_expert_tensor(name, local)
@@ -176,17 +155,10 @@ class NpuDwdpManager:
             del data
             torch.npu.empty_cache()
 
-    def _bind_weights(self):
-        from sglang.srt.hardware_backend.npu.dwdp.buffer import NpuWeightBuffer
+        return bind_expert_weights(layers, specs, self._transport)
 
-        self._weight_buffer = NpuWeightBuffer(
-            self._specs, self._transport, self.dwdp_rank
-        )
-        for li, experts in self._moe_layers:
-            experts.bind_full_expert_weights(self._weight_buffer.tensors[li])
-
-    def _allgather_small_params(self) -> None:
-        for _, experts in self._moe_layers:
+    def _allgather_small_params(self, layers) -> None:
+        for experts in layers.values():
             for name, data in experts.named_per_expert_tensors(self._local_experts):
                 data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
                 shards = [torch.empty_like(data) for _ in range(self.dwdp_size)]
@@ -199,36 +171,25 @@ class NpuDwdpManager:
                     full = full.to(torch.float16)
                 experts.replace_expert_tensor(name, full)
 
-    def _prefetch_layer(self, layer: int) -> None:
-        slot = self._weight_buffer.buffer_index_for_layer(layer)
+    def _prefetch_layer(self, position: int) -> None:
+        layer = self._layer_indices[position]
+        slot = position % 2
         with torch.npu.stream(self._copy_stream):
             self._copy_stream.wait_event(self._consumed[slot])
-            for name, full in self._weight_buffer.tensors[layer].items():
-                shard_bytes = full.nbytes // self.dwdp_size
-                for peer in range(self.dwdp_size):
-                    if peer == self.dwdp_rank:
-                        continue
-                    self._transport.copy_shard(
-                        self.dwdp_rank,
-                        peer,
-                        (layer, name),
-                        full.data_ptr() + peer * shard_bytes,
-                        shard_bytes,
-                        self._copy_stream,
-                    )
+            self._transport.prefetch(layer, self._copy_stream.npu_stream)
             self._ready[slot].record(self._copy_stream)
-        self._pending[slot] = (self._epoch, layer)
+        self._pending[slot] = layer
 
     def prefetch_first_layers(self) -> None:
         if not self._setup_complete:
             raise RuntimeError("NPU DWDP is not initialized")
-        self._epoch += 1
-        for layer in self._layer_indices[:2]:
-            self._prefetch_layer(layer)
+        self._pending = [None, None]
+        for position in range(min(2, len(self._layer_indices))):
+            self._prefetch_layer(position)
 
     def _slot_for_current_layer(self, layer: int) -> int:
-        slot = self._weight_buffer.buffer_index_for_layer(layer)
-        if self._pending[slot] != (self._epoch, layer):
+        slot = self._positions[layer] % 2
+        if self._pending[slot] != layer:
             raise RuntimeError(f"NPU DWDP layer {layer} has no current-batch prefetch")
         return slot
 
@@ -239,22 +200,21 @@ class NpuDwdpManager:
     def record_compute_and_prefetch_next(self, layer_idx: int) -> None:
         slot = self._slot_for_current_layer(layer_idx)
         self._consumed[slot].record(torch.npu.current_stream(self.device))
-        next_next = bisect.bisect_right(self._layer_indices, layer_idx) + 1
-        if next_next < len(self._layer_indices):
-            self._prefetch_layer(self._layer_indices[next_next])
+        self._pending[slot] = None
+        following = self._positions[layer_idx] + 2
+        if following < len(self._layer_indices):
+            self._prefetch_layer(following)
 
     def cleanup(self) -> None:
         if self._transport is None:
             return
         torch.npu.synchronize(self.device)
-        if self._weight_buffer is not None:
-            self._weight_buffer.release()
-            self._weight_buffer = None
         self._transport.close_imports()
         # Every consumer must drop imported mappings before any owner releases
         # immutable source weights. This is teardown, never a forward barrier.
         if self._imports_started:
             self._group.barrier()
+            self._imports_started = False
         self._transport.close()
         self._transport = None
         self._setup_complete = False
