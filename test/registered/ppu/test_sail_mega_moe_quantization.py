@@ -1,6 +1,5 @@
 """SAIL INT8/FP8 MegaMoE platform contracts; numerical tests use separate PPU files."""
 
-import ast
 import copy
 import importlib.util
 import multiprocessing as mp
@@ -1967,23 +1966,20 @@ class TestSailMegaMoEQuantization(CustomTestCase):
                 / "test/manual/moe/verify_sail_megamoe_isolation.py"
             )
         )
-        gate = verifier["CudaProjection"]
-        projection = verifier["MigrationProjection"]
 
         def projected(source):
-            return projection().visit(gate().visit(ast.parse(source)))
+            (entry,) = verifier["definitions"](source).values()
+            return verifier["dump"](verifier["migration_ast"](entry, source))
 
         original = "def run():\n    cuda_kernel()\n"
         guarded = (
             "def run():\n    if get_platform().is_sail:\n"
             "        ppu_kernel()\n    else:\n        cuda_kernel()\n"
         )
-        self.assertEqual(ast.dump(projected(original)), ast.dump(projected(guarded)))
+        self.assertEqual(projected(original), projected(guarded))
         self.assertNotEqual(
-            ast.dump(projected(original)),
-            ast.dump(
-                projected(guarded.replace("cuda_kernel()", "wrong_cuda_kernel()"))
-            ),
+            projected(original),
+            projected(guarded.replace("cuda_kernel()", "wrong_cuda_kernel()")),
         )
         used_input = (
             "def apply_weights(dispatch_output):\n"
@@ -1992,9 +1988,7 @@ class TestSailMegaMoEQuantization(CustomTestCase):
         missing_input = used_input.replace(
             "    x = dispatch_output.hidden_states\n", ""
         )
-        self.assertNotEqual(
-            ast.dump(projected(used_input)), ast.dump(projected(missing_input))
-        )
+        self.assertNotEqual(projected(used_input), projected(missing_input))
         for source in (
             "def run():\n    self.use_ppu_mega_moe = True\n",
             "def run():\n    valid_rows = torch.ones(1)\n",

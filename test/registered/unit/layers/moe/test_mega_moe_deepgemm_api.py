@@ -108,15 +108,15 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
             patch.object(
                 fp8, "get_moe_runner_backend", return_value=MoeRunnerBackend.LORA_TRITON
             ),
-            patch.object(fp8.Fp8MoEMethod, "create_fp8_moe_weight_") as create,
             patch.object(sail_mxfp4, "mixed_fp4_scale_kwargs") as sail_policy,
         ):
             method = fp8.Fp8MoEMethod(config)
-            method.create_weights(SimpleNamespace(), 1, 128, 128, torch.bfloat16)
-        create.assert_called_once()
-        self.assertEqual(
-            create.call_args.kwargs["fp4_scale_dtype"], torch.float8_e8m0fnu
-        )
+            layer = torch.nn.Module()
+            layer.moe_tp_size = 1
+            layer.moe_runner_config = SimpleNamespace(is_gated=True)
+            method.create_weights(layer, 1, 128, 128, torch.bfloat16)
+        self.assertEqual(layer.w13_weight_scale_inv.dtype, torch.float8_e8m0fnu)
+        self.assertEqual(layer.w2_weight_scale_inv.dtype, torch.float8_e8m0fnu)
         sail_policy.assert_not_called()
 
     def test_sail_buffer_collection_owns_stream_scope_and_deduplicates(self):
@@ -187,7 +187,6 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     get_stream.assert_not_called()
 
     def test_isolation_expands_shared_helper_bodies_without_hiding_changes(self):
-        import ast
         import runpy
         from pathlib import Path
 
@@ -199,9 +198,8 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
         )
 
         def project(source):
-            return ast.dump(
-                verifier["migration_ast"](ast.parse(source).body[0], source)
-            )
+            entry = next(iter(verifier["definitions"](source).values()))
+            return verifier["dump"](verifier["migration_ast"](entry, source))
 
         cases = (
             (
@@ -381,7 +379,6 @@ class TestDeepGemmMegaMoeApi(CustomTestCase):
                     )
 
     def test_isolation_rejects_compressed_fp8_tail_changes(self):
-        import ast
         import runpy
         import textwrap
         from pathlib import Path
@@ -424,11 +421,12 @@ return self.runner.run(dispatch_output, quant_info)
         )
 
         def project(source):
-            return ast.dump(
-                verifier["migration_ast"](ast.parse(source).body[0], source)
-            )
+            entry = next(iter(verifier["definitions"](source).values()))
+            return verifier["dump"](verifier["migration_ast"](entry, source))
 
-        expected = ast.dump(ast.parse(original).body[0])
+        expected = verifier["dump"](
+            verifier["definitions"](original)["CompressedTensorsW8A8Fp8MoE"]
+        )
         self.assertEqual(expected, project(original))
         self.assertNotEqual(expected, project(cleaned))
         for old, new in (
@@ -781,8 +779,8 @@ return self.runner.run(dispatch_output, quant_info)
                 mega_moe._MEGA_MOE_SYMM_BUFFER.clear()
                 self.deep_gemm.destroy_localizer.reset_mock()
                 group = object()
-                self._get_test_buffer(group)
-                self._get_test_buffer(group)
+                buffer = self._get_test_buffer(group)
+                self.assertIs(self._get_test_buffer(group), buffer)
                 self.assertEqual(
                     self.deep_gemm.destroy_localizer.call_count, expected_calls
                 )
@@ -1980,6 +1978,7 @@ return self.runner.run(dispatch_output, quant_info)
         sail_mega_moe._mega_moe_hit_state()["logged"] = False
         with patch.object(sail_mega_moe._MEGA_HIT_LOGGER, "warning") as warning:
             sail_mega_moe._log_mega_moe_hit(self._fake_hit_moe("layers.0.mlp"))
+            self.assertTrue(sail_mega_moe._mega_moe_hit_state()["logged"])
             self.assertEqual(warning.call_count, 1)
             for tag in ("layers.1.mlp", "layers.2.mlp", "layers.3.mlp"):
                 sail_mega_moe._log_mega_moe_hit(self._fake_hit_moe(tag))
