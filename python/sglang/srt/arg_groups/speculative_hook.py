@@ -90,10 +90,8 @@ def _disable_overlap_schedule_for_cpu(server_args: ServerArgs) -> None:
     )
 
 
-def _require_intel_amx_attention_for_cpu(
-    server_args: ServerArgs, algorithm: str
-) -> None:
-    """On CPU only intel_amx runs the block verify and the draft block."""
+def _validate_block_speculation_on_cpu(server_args: ServerArgs, algorithm: str) -> None:
+    """On CPU only intel_amx runs the block verify and the draft block, both eager."""
     cfg = resolving_view(server_args)
     if cfg.device != "cpu" or current_platform.is_out_of_tree():
         return
@@ -105,6 +103,11 @@ def _require_intel_amx_attention_for_cpu(
             f"{algorithm} speculative decoding on CPU requires the intel_amx "
             f"attention backend, got prefill={prefill!r}, decode={decode!r}, "
             f"draft={draft!r}."
+        )
+    if cfg.enable_torch_compile:
+        raise ValueError(
+            f"{algorithm} speculative decoding on CPU does not support "
+            "--enable-torch-compile."
         )
 
 
@@ -397,7 +400,7 @@ def _handle_dflash(server_args: ServerArgs) -> None:
             f"{type(current_platform).__name__} on device {cfg.device!r}."
         )
 
-    _require_intel_amx_attention_for_cpu(server_args, algorithm)
+    _validate_block_speculation_on_cpu(server_args, algorithm)
     _disable_overlap_schedule_for_cpu(server_args)
 
     if attn_dp_enabled_of(cfg) and cfg.device != "npu":

@@ -52,6 +52,10 @@ class TestDFlashCPUAdmission(CustomTestCase):
             ):
                 _handle_dflash(self._args(**fields))
 
+    def test_torch_compile_fails_at_startup(self):
+        with self.assertRaisesRegex(ValueError, "--enable-torch-compile"):
+            _handle_dflash(self._args(enable_torch_compile=True))
+
     def test_cuda_keeps_the_overlap_schedule(self):
         args = self._args(
             device="cuda",
