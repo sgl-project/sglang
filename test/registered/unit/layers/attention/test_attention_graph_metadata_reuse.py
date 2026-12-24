@@ -253,6 +253,9 @@ class TestHybridBackendForwardMetadata(CustomTestCase):
         for backend in (split, dots):
             with (
                 self.subTest(backend=type(backend).__name__),
+                patch.object(
+                    dots, "select_draft_step_out_cache_loc", return_value=None
+                ),
                 patch.object(dots, "_init_prefill_metadata"),
             ):
                 backend.init_forward_metadata(step)
