@@ -104,21 +104,9 @@ def _make_per_tensor_scale_parameter(
     return scale
 
 
-if get_platform().has_flashinfer:
-    try:
-        from flashinfer import mm_fp4 as flashinfer_fp4_gemm
-        from flashinfer import reorder_rows_for_gated_act_gemm, shuffle_matrix_sf_a
-
-        enable_flashinfer_fp4_gemm = True
-    except ImportError:
-        enable_flashinfer_fp4_gemm = False
-        reorder_rows_for_gated_act_gemm = None
-        shuffle_matrix_a = None
-        shuffle_matrix_sf_a = None
-else:
-    enable_flashinfer_fp4_gemm = False
-    reorder_rows_for_gated_act_gemm = None
-    shuffle_matrix_sf_a = None
+enable_flashinfer_fp4_gemm = get_platform().has_flashinfer
+if enable_flashinfer_fp4_gemm:
+    from flashinfer import mm_fp4 as flashinfer_fp4_gemm
 
 # Initialize logger for the module
 logger = logging.getLogger(__name__)
@@ -3348,11 +3336,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return
 
         # Weight processing based on strategy
-        if (
-            self.enable_flashinfer_trtllm_moe
-            and reorder_rows_for_gated_act_gemm is not None
-            and shuffle_matrix_sf_a is not None
-        ):
+        if self.enable_flashinfer_trtllm_moe and enable_flashinfer_fp4_gemm:
             # FlashInfer TRTLLM processing - handles both w13 and w2
             self._align_fp4_moe_weights_for_flashinfer_trtllm(layer)
             # TRTLLM doesn't read *_blockscale_swizzled; alias to free the

@@ -162,11 +162,9 @@ def _resolve_trtllm_sparse_decode():
     # SM121/GB10.
     if not get_platform().has_flashinfer or not (is_sm100_supported() or is_sm120()):
         return None
-    try:
-        from flashinfer.decode import trtllm_batch_decode_with_kv_cache
-    except ImportError:
-        return None
-    return trtllm_batch_decode_with_kv_cache
+    from flashinfer import decode
+
+    return getattr(decode, "trtllm_batch_decode_with_kv_cache", None)
 
 
 @lru_cache(maxsize=1)

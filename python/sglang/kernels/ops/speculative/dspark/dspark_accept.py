@@ -605,10 +605,7 @@ def gather_two_level_bonus_triton(
 
 
 if get_platform().has_flashinfer:
-    try:
-        from flashinfer.sampling import softmax as _flashinfer_softmax
-    except ImportError:
-        _flashinfer_softmax = None
+    from flashinfer.sampling import softmax as _flashinfer_softmax
 else:
     _flashinfer_softmax = None
 

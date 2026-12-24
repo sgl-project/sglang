@@ -342,8 +342,7 @@ class TestNvfp4MoeScaleLoading(CustomTestCase):
                     runner_backend=MoeRunnerBackend.FLASHINFER_TRTLLM,
                     a2a_backend=MoeA2ABackend.NONE,
                 ),
-                mock.patch.object(modelopt_quant, "reorder_rows_for_gated_act_gemm"),
-                mock.patch.object(modelopt_quant, "shuffle_matrix_sf_a"),
+                mock.patch.object(modelopt_quant, "enable_flashinfer_fp4_gemm", True),
             ):
                 layer = _nvfp4_loader_layer()
                 layer.w13_weight_scale_2.data.copy_(torch.tensor([[0.25, 1.0]]))

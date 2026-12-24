@@ -45,25 +45,6 @@ from sglang.srt.runtime_context import (
     max_prefill_buffer_tokens,
 )
 
-if get_platform().has_flashinfer:
-    try:
-        from flashinfer import nvfp4_block_scale_interleave
-        from flashinfer.moe_ep import (
-            BootstrapConfig,
-            MoEEpCommParams,
-            NVLinkOneSidedAlltoAll,
-            NVLinkOneSidedConfig,
-            create_communication,
-        )
-
-        from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
-
-        use_flashinfer = True
-    except ImportError:
-        use_flashinfer = False
-else:
-    use_flashinfer = False
-
 logger = logging.getLogger(__name__)
 
 
@@ -161,11 +142,15 @@ class FlashinferDispatcher(BaseDispatcher):
         enable_sp_prefill_a2a: bool = False,
     ):
         super().__init__()
-        if not use_flashinfer:
-            raise ImportError(
-                "Flashinfer is not installed or does not support A2A. "
-                "Please install the appropriate version of Flashinfer."
-            )
+        if not get_platform().has_flashinfer:
+            raise ImportError("FlashInfer is required for one-sided NVLink A2A.")
+        from flashinfer.moe_ep import (
+            BootstrapConfig,
+            MoEEpCommParams,
+            NVLinkOneSidedAlltoAll,
+            NVLinkOneSidedConfig,
+            create_communication,
+        )
 
         self.runner_backend = (
             moe_runner_config.runner_backend if moe_runner_config is not None else None
@@ -397,6 +382,8 @@ class FlashinferDispatcher(BaseDispatcher):
             global_scale = (self.quant_config or {}).get("input_global_scale", None)
             assert global_scale is not None
             if x.shape[0] > 0:
+                from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
+
                 x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
             else:
                 x = torch.zeros(
@@ -509,6 +496,8 @@ class FlashinferDispatcher(BaseDispatcher):
                 and self.runner_backend is not None
                 and self.runner_backend.is_flashinfer_cutlass()
             ):
+                from flashinfer import nvfp4_block_scale_interleave
+
                 x_sf = nvfp4_block_scale_interleave(x_sf)
 
             # Provide an output tensor to fused_moe so it writes directly to our buffer

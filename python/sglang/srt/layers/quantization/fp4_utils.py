@@ -16,15 +16,10 @@ from sglang.srt.utils.device import get_device_capability, is_cuda
 logger = logging.getLogger(__name__)
 
 
-_flashinfer_fp4_quantize = None
-if get_platform().has_flashinfer:
-    try:
-        from flashinfer import fp4_quantize as _flashinfer_fp4_quantize
-    except ImportError:
-        pass
-
 fp4_quantize = None
-if _flashinfer_fp4_quantize is not None:
+if get_platform().has_flashinfer:
+    from flashinfer import fp4_quantize as _flashinfer_fp4_quantize
+
     _flashinfer_fp4_quantize_backend = "cute-dsl" if get_platform().is_sm100 else "cuda"
 
     def _round_up(x: int, y: int) -> int:

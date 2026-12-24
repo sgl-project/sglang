@@ -104,6 +104,7 @@ class TestNvFp4MoeDispatch(CustomTestCase):
         from sglang.srt.layers.quantization.mxfp4_marlin_moe import (
             Mxfp4MarlinMoEMethod,
         )
+        from sglang.srt.runtime_context import override_platform
         from sglang.test.test_utils import published_topology
 
         config = modelopt_quant.HybridFp8NvFp4Config(
@@ -120,6 +121,7 @@ class TestNvFp4MoeDispatch(CustomTestCase):
         capabilities = {"sm90": (9, 0), "sm100": (10, 0), "sm120": (12, 0)}
         # The CUTLASS method needs FlashInfer at construction, so it is stubbed on CPU.
         with (
+            override_platform(has_flashinfer=True),
             published_topology(moe_runner_backend="flashinfer_cutlass"),
             mock.patch.object(
                 modelopt_quant,

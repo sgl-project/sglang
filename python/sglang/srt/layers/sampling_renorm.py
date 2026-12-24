@@ -29,10 +29,7 @@ from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 if get_platform().has_flashinfer:
-    try:
-        import flashinfer.sampling as _flashinfer_sampling
-    except ImportError:  # pragma: no cover - non-CUDA builds
-        _flashinfer_sampling = None
+    import flashinfer.sampling as _flashinfer_sampling
 else:
     _flashinfer_sampling = None
 

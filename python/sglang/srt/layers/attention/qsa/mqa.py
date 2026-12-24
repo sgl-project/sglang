@@ -20,10 +20,7 @@ _is_npu = is_npu()
 _align_logits = is_cuda() or is_hip()
 
 if get_platform().has_flashinfer:
-    try:
-        import flashinfer.comm  # noqa: F401
-    except ImportError:
-        pass
+    import flashinfer.comm  # noqa: F401
 
 try:
     import tilelang
