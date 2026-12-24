@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -61,7 +61,7 @@ def prepare(model):
         return
     if envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
         model._mxfp8_ctx_kv_cache = _stacked_kv(projections)
-    qknr = tp4_ops().draft_qkv
+    qknr = mono.attention().draft_qkv
     qknr.warmup_qkv_norm_rope_inplace(
         16, 1, model.layers[0].self_attn.q_norm.weight.device
     )
@@ -89,18 +89,18 @@ def prepare(model):
 
 def _can_fuse(model, tp, device):
     """All ranks must agree before opening peer handles or recording graphs."""
-    ops = tp4_ops()
-    host = ops.reduce_residual_host
-    ar = ops.reduce_residual
+    collectives = mono.comm(tp.world_size)
+    host = collectives.reduce_residual_host
+    ar = collectives.reduce_residual
     peers = host.exchange(device.index, tp.rank_in_group, tp.cpu_group)
     layers = [layer.decoder_layer for layer in model.layers]
     norms = [model.norm]
     for layer in layers:
         norms.extend((layer.input_layernorm, layer.post_attention_layernorm))
     supported = (
-        not ar.unsupported_reason(4, 6144)
-        and torch.cuda.device_count() >= 4
-        and len(set(peers)) == 4
+        not ar.unsupported_reason(tp.world_size, 6144)
+        and torch.cuda.device_count() >= tp.world_size
+        and len(set(peers)) == tp.world_size
         and all(
             torch.cuda.can_device_access_peer(device.index, peer)
             for peer in peers
@@ -154,13 +154,14 @@ def warmup_vocab_gather_norm(model):
 
 class _DraftRuntime:
     def __init__(self, tp, device, first):
-        ops = tp4_ops()
-        norm = ops.rmsnorm
-        comm = ops.reduce_norm
-        activation = ops.swiglu
-        gate = ops.gate_up
-        self.vocab = ops.vocab_norm
-        self.gemm = ops.gemm
+        norm = mono.norm().rmsnorm
+        collectives = mono.comm(tp.world_size)
+        comm = collectives.reduce_norm
+        activation = mono.norm().swiglu
+        projections = mono.gemm()
+        gate = projections.gate_up
+        self.vocab = collectives.vocab_norm
+        self.gemm = projections.linear
         self.norm = norm.gemma_rmsnorm_mxfp8
         self.swiglu = activation.swiglu_oai_mxfp8
         self.gate_swiglu = gate.mxfp8_gateup_swiglu_bf16

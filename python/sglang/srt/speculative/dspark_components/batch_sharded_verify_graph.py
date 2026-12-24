@@ -33,9 +33,9 @@ class LocalVerifyGraphs:
     """The exchange and Markov walk write directly into the captured inputs."""
 
     def __init__(self, device):
-        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
-        self.top_p = tp4_ops().top_p
+        self.top_p = mono.sampling().top_p
         self.top_p.warmup_top_p_mask(device)
         self.top_p.warmup_fused_temp_top_p_softmax(device)
         self.device = device

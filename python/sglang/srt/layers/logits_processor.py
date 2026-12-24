@@ -137,9 +137,9 @@ def minimax_gfx950_lm_head(
         or not out.is_contiguous()
     ):
         out = None
-    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
-    op = tp4_ops().lm_head
+    op = mono.gemm().lm_head
     return op.bf16_gemm_n50016_k6144(hidden, packed, out=out, shuffled=True)
 
 

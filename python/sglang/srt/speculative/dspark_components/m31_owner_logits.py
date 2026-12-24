@@ -121,7 +121,7 @@ class Tp4OwnerLogits:
     """Each rank gathers just its requests, verifies them, then shares the decisions."""
 
     def __init__(self, group, device):
-        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
         self.device = device
         self.group = group
@@ -134,14 +134,15 @@ class Tp4OwnerLogits:
             for cyclic in ((False, True) if bs < CYCLIC_MIN_BATCH else (True,))
         }
         max_rows = MAX_BATCH * STRIDE
-        ops = tp4_ops()
-        self.target = ops.vocab_exchange.RowAllToAll(
+        collectives = mono.comm(group.world_size)
+        self.target = collectives.vocab_exchange.RowAllToAll(
             self.rank, group.cpu_group, device, max_rows=max_rows
         )
         group.on_destroy(self.target.close)
         self.target.warmup()
-        self.project = ops.lm_head.bf16_gemm_n50016_k6144
-        gemm = ops.lm_head_host
+        projections = mono.gemm()
+        self.project = projections.lm_head.bf16_gemm_n50016_k6144
+        gemm = projections.lm_head_host
         gemm.warmup_bf16_gemm_n50016_k6144(device, shuffled=True, mode="publish")
         # The GEMM selects a rotating IPC slot with a device counter. This view
         # identifies a publication without synchronizing to read the counter.
@@ -150,7 +151,7 @@ class Tp4OwnerLogits:
             .view(torch.bfloat16)
             .view(max_rows, WIDTH)
         )
-        self.decisions = ops.gather_sampler.SamplerAllGather(
+        self.decisions = collectives.gather_sampler.SamplerAllGather(
             self.rank, group.cpu_group, device
         )
         group.on_destroy(self.decisions.close)
@@ -430,25 +431,29 @@ class _DraftWalk:
         )
 
     def __init__(self, group, cache, sampler):
-        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+        from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
         rank, device = group.rank_in_group, cache.device
         self.cache = cache
-        ops = tp4_ops()
-        self.exchange = ops.vocab_exchange.RowAllToAll(
+        collectives = mono.comm(group.world_size)
+        self.exchange = collectives.vocab_exchange.RowAllToAll(
             rank, group.cpu_group, device, max_rows=MAX_BATCH * GAMMA
         )
         group.on_destroy(self.exchange.close)
-        self.gather = ops.gather_tokens.I64C7AllGather(rank, group.cpu_group, device)
+        self.gather = collectives.gather_tokens.I64C7AllGather(
+            rank, group.cpu_group, device
+        )
         group.on_destroy(self.gather.close)
         self.exchange.warmup()
         self.gather.warmup()
-        self.packed = ops.vocab_project
+        projections = mono.gemm()
+        self.packed = projections.vocab_project
         self.packed.warmup_bf16_gemm_packed_rows(device)
-        partials = ops.sample_partials
+        sampling = mono.sampling()
+        partials = sampling.sample_partials
         partials.warmup_gumbel_partials_bias(device)
         self.partials = partials.gumbel_partials_bias
-        combine = ops.sample_combine
+        combine = sampling.sample_combine
         combine.warmup_gumbel_combine_markov_embed(device)
         self.combine = combine.gumbel_combine_markov_embed_packed
         head = sampler.model.lm_head
@@ -457,15 +462,14 @@ class _DraftWalk:
         scales = getattr(head, "_minimax_gfx950_mxfp8_s", None)
         if q is not None and scales is not None:
             self.mx_weight = (q, scales)
-            projection = ops.draft_head
+            projection = projections.draft_head
             projection.warmup_mxfp8_gemm_n50016_k6144(device, publish=True)
             projection.warmup_mxfp8_gemm_n50016_k6144(device, publish=False)
             self.project = projection.mxfp8_gemm_n50016_k6144
         self.w1 = sampler.markov_head.markov_w1.weight
         self.w2 = sampler.markov_head.markov_w2.weight
         self.w2_shard = self.w2[rank * WIDTH : (rank + 1) * WIDTH].contiguous()
-        walker = ops.sample_walk
-        self.small = walker.MarkovTP4Walker(rank, group.cpu_group, device)
+        self.small = collectives.SamplerWalk(rank, group.cpu_group, device)
         group.on_destroy(self.small.close)
         self.small.warmup(self.w1, self.w2_shard, gamma=GAMMA)
 

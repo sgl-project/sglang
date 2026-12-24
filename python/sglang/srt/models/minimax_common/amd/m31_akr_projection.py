@@ -13,7 +13,7 @@ import logging
 
 import torch
 
-from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
@@ -84,7 +84,7 @@ class AkrProjection(LinearMethodBase):
     """For checkpoint-loaded TP4 projections. No FP8 block fallback after packing."""
 
     def __init__(self, shape):
-        self.gemm = tp4_ops().gemm
+        self.gemm = mono.gemm().linear
         self.shape = shape
         self._packed = False
 

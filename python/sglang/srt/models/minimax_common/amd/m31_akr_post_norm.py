@@ -193,7 +193,7 @@ def _ffn_and_read(decoder, layer, x, batch, owned_residual=False):
 
 def _install_vocab_gather(model, tp, host, device):
     """The target owns the IPC mapping. The draft borrows the same embedding."""
-    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     embed = model.embed_tokens
@@ -210,9 +210,9 @@ def _install_vocab_gather(model, tp, host, device):
     )
     if not all(host.exchange(eligible, tp.rank_in_group, tp.cpu_group)):
         return
-    ops = tp4_ops()
-    gather = ops.vocab_gather
-    norm = ops.vocab_norm
+    collectives = mono.comm(tp.world_size)
+    gather = collectives.vocab_gather
+    norm = collectives.vocab_norm
     vg = gather.VocabGather(embed.weight.detach(), tp.rank_in_group, tp.cpu_group)
     tp.on_destroy(vg.close)
     vg.warm_up()
@@ -229,12 +229,12 @@ def install(target):
 
     if not tp4_enabled() or target.model is None or not _supported(get_parallel()):
         return
-    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
-    ops = tp4_ops()
-    ar = ops.reduce_residual
-    host = ops.reduce_residual_host
     tp = get_parallel().tp_group
+    collectives = mono.comm(tp.world_size)
+    ar = collectives.reduce_residual
+    host = collectives.reduce_residual_host
     rank = tp.rank_in_group
     device = torch.device("cuda", torch.cuda.current_device())
     peers = host.exchange(device.index, rank, tp.cpu_group)

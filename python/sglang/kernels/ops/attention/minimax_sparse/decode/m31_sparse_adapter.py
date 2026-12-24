@@ -7,7 +7,7 @@ import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.attention.minimax_sparse.common.utils import unit_scale
-from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
 
 class SparseDecode:
@@ -17,7 +17,7 @@ class SparseDecode:
         self.req_to_token = req_to_token
         self.lengths = lengths.int().contiguous()
         self.slot_ids = slot_ids.int().contiguous()
-        self.plan = tp4_ops().SparseDecodePlan(lengths.numel())
+        self.plan = mono.attention().SparseDecodePlan(lengths.numel())
 
     def try_launch(
         self,
@@ -72,7 +72,7 @@ class SparseDecode:
 
 def warmup(device: torch.device) -> None:
     """Compile both local top-16 prologues before the first capture."""
-    plan = tp4_ops().SparseDecodePlan
+    plan = mono.attention().SparseDecodePlan
     raw = torch.zeros((2, 18432), dtype=torch.uint8, device=device)
 
     def cache(offset):

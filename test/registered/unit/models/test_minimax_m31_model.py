@@ -3,7 +3,7 @@
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -142,6 +142,30 @@ def gfx950():
 
 
 class TestMiniMaxM31Rocm(CustomTestCase):
+    def test_declined_mxfp8_projection_uses_original_block_method(self):
+        # A local layout miss must leave checkpoint data available to the
+        # configured block-FP8 backend, including AITER on gfx950.
+        method = Mock(use_mxfp8=True, convert_mxfp8_to_block=True)
+        weight = torch.zeros(256, 128, dtype=torch.float8_e4m3fn)
+        scales = torch.ones(256, 4, dtype=torch.uint8)
+        with (
+            patch.object(minimax_m3, "_is_gfx95_supported", True),
+            patch.object(minimax_m3, "tp4_enabled", return_value=True, create=True),
+            patch.object(
+                minimax_m3, "get_parallel", return_value=SimpleNamespace(attn_tp_size=4)
+            ),
+        ):
+            proj = minimax_m3._FusedQKVIndexProj(
+                method, weight, scales, 128, [128, 128], torch.bfloat16
+            )
+        self.assertFalse(proj._m31_akr_mxfp8)
+        method.process_weights_after_loading_block_quant.assert_called_once_with(proj)
+        self.assertEqual(proj.weight.data_ptr(), weight.data_ptr())
+        self.assertEqual(proj.weight_scale_inv.data_ptr(), scales.data_ptr())
+        x = torch.zeros(1, 128, dtype=torch.bfloat16)
+        self.assertIs(proj(x), method.apply.return_value)
+        method.apply.assert_called_once_with(proj, x, None)
+
     def test_quark_pool_size_matches_storage(self):
         """Budget all three packed streams, including index K, on each TP4 rank."""
         from sglang.srt.environ import envs

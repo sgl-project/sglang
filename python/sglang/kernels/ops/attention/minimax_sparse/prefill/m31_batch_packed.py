@@ -55,7 +55,7 @@ def _slab(k: Nvfp4Cache, v: Nvfp4Cache):
 
 
 def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, scale):
-    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
     ids, positions, start, req, pos, span = workspace.meta
     source = _slab(k, v)
@@ -81,8 +81,7 @@ def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, sc
     ):
         return None
 
-    ops = tp4_ops()
-    pack = ops.pack_prefill
+    pack = mono.attention().pack_prefill
     if pack is None:
         return None
 
@@ -105,7 +104,7 @@ def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, sc
     else:
         dst = None
     out = torch.empty_like(q) if dst is None else q
-    ops.sparse_prefill.nvfp4_sparse_prefill(
+    mono.attention().sparse_prefill.nvfp4_sparse_prefill(
         q,
         packed,
         top,

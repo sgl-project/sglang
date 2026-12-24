@@ -4,7 +4,7 @@
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
-from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
 
 def _index_pages(cache: Nvfp4Cache) -> torch.Tensor:
@@ -57,7 +57,7 @@ class AmdFp8PrefillIndexer:
         req = torch.searchsorted(self.cu_seqlens[1:], rows, right=True)
         positions = rows + (prefix_lens - self.cu_seqlens[:-1])[req]
         self.num_valid_pages = (positions + 128) // 128
-        indexer = tp4_ops().prefill_index
+        indexer = mono.attention().prefill_index
         self.select = indexer.index_prefill_top16
         width = indexer.score_width(max_seq_len)
         self.score = torch.empty(

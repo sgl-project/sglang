@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.attention.minimax_sparse.decode import m31_sparse_adapter
-from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
     _index_pages,
     _page_table,
@@ -35,11 +35,11 @@ def _score_width(bound: int) -> int:
     return _WINDOW + padded(pages - _WINDOW)
 
 
-def _check_hip_runtime() -> None:
+def _check_hip_runtime(hip_runtime) -> None:
     # Multiple HIP runtimes can be loaded in one process. An IPC allocation
     # through the wrong library would silently place every rank on device 0.
 
-    hip = tp4_ops().hip_runtime.load_hip_runtime()
+    hip = hip_runtime.load_hip_runtime()
     torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
     ordinal = ctypes.c_int(-1)
     if (
@@ -55,18 +55,19 @@ class IndexPool:
     """Allocate IPC buffers once on each of the four participating ranks."""
 
     def __init__(self, group, device, bound: int, draft_rows: int):
-        if dist.get_world_size(group) != 4 or draft_rows not in (4, 8):
+        world_size = dist.get_world_size(group)
+        if world_size != 4 or draft_rows not in (4, 8):
             raise ValueError(
                 "MiniMax TP4 scoring requires 4 ranks and 4 or 8 draft rows"
             )
-        _check_hip_runtime()
+        comm = mono.comm(world_size)
+        _check_hip_runtime(comm.hip_runtime)
         self.bound = bound
         self.draft_rows = draft_rows
-        ops = tp4_ops()
-        self.local = ops.decode_index
-        self.wide = ops.index_topk
+        self.local = mono.attention().decode_index
+        self.wide = mono.attention().index_topk
         self.wide_kernel = None
-        self.cp = ops.index_split.IndexSplit4RankOwned(
+        self.cp = comm.IndexSplit(
             dist.get_rank(group),
             group,
             device,

@@ -145,15 +145,21 @@ def _environment_compatible() -> bool:
     )
 
 
-def _kernels_ready() -> bool:
-    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+def _kernels_ready(world_size: int) -> bool:
+    from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 
     try:
-        ops = tp4_ops()
+        # Resolve the entire serving path before converting the first weight.
+        linear = mono.gemm().linear
+        mono.attention()
+        mono.moe()
+        mono.norm()
+        mono.sampling()
+        mono.comm(world_size)
     except (ImportError, OSError) as exc:
         logger.warning("MiniMax-M3.1 TP4 disabled: %s", exc)
         return False
-    if not _has_complete_table(ops.gemm):
+    if not _has_complete_table(linear):
         logger.warning("MiniMax-M3.1 TP4 disabled: incomplete MXFP8 shape coverage")
         return False
     return True
@@ -166,7 +172,7 @@ def _enabled(cfg, hf_config, quantization) -> bool:
         get_platform().is_hip
         and _environment_compatible()
         and _compatible(cfg, hf_config, quantization)
-        and _kernels_ready()
+        and _kernels_ready(cfg.tp_size)
     )
 
 

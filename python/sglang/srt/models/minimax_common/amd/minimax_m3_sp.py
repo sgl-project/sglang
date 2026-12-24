@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.attention.minimax_sparse.prefill import m31_batch_packed
-from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
+from sglang.kernels.plugin_kernels.amd import minimax_m31 as mono
 from sglang.srt.distributed.parallel_state import get_attn_tp_group, get_tp_group
 from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -132,8 +132,7 @@ def pack_before_quant(model):
         model.start_layer == 0 and model.end_layer == 60, "the full 60-layer model"
     )
     _require(model.use_gemma_norm and model.finalize_norm is None, "Gemma norms")
-    ops = tp4_ops()
-    gemm, moe = ops.gemm, ops.moe
+    gemm, moe = mono.gemm().linear, mono.moe().experts
     local_shared = get_disagg().disaggregation_mode != "decode"
     for layer in model.layers:
         attn = layer.self_attn
@@ -167,9 +166,9 @@ def pack_before_quant(model):
 
 def _verify_ipc_runtime(tp, device, paired):
     """Check every rank before allocating shared buffers or waiting on peers."""
-    ops = tp4_ops()
-    host = ops.collectives
-    runtime = ops.hip_runtime
+    collectives = mono.comm(tp.world_size)
+    host = collectives.ipc
+    runtime = collectives.hip_runtime
 
     def address(symbol):
         return ctypes.cast(symbol, ctypes.c_void_p).value
@@ -179,7 +178,7 @@ def _verify_ipc_runtime(tp, device, paired):
         torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
         handles = [runtime.load_hip_runtime()]
         if paired:
-            sdma = ops.sdma
+            sdma = collectives.sdma
             handles.append(sdma.hip())
             if address(sdma.hsa().hsa_init) != address(torch_lib.hsa_init):
                 raise RuntimeError("SDMA and PyTorch selected different HSA runtimes")
@@ -255,10 +254,10 @@ class Prefill:
             return
         tp = _tp()
         self.rank = tp.rank_in_group
-        ops = tp4_ops()
-        self.lib = ops.handoffs
-        self.gemm = ops.gemm
-        moe = ops.moe
+        collectives = mono.comm(tp.world_size)
+        self.lib = collectives.handoffs
+        self.gemm = mono.gemm().linear
+        moe = mono.moe().experts
         moe.set_dbo_query(_OVERLAP.get)
         weights = None
         for layer in model.layers:
@@ -291,7 +290,7 @@ class Prefill:
         self.single = self.lib.SeqParallelHandoffs(*args, MAX_BATCH)
         tp.on_destroy(self.single.close)
         self.single.warm_up(*first._m31_sp_o, weights)
-        slab = ops.qkv_peer
+        slab = collectives.qkv_peer
         slab.warmup_qkv_peer_slab(device)
         moe.warm_up_shared_dense_full(device)
         self.pair = None
