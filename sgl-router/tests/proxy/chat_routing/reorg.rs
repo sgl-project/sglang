@@ -77,17 +77,17 @@ impl Policy for FirstPolicy {
 }
 
 #[derive(Debug)]
-struct RejectAll;
+struct RejectAll(&'static str);
 
 impl EngineAdmission for RejectAll {
     fn check(&self, _: &Worker, _: &EngineMetrics) -> Result<Decision, PickError> {
-        Ok(Decision::Reject("full".into()))
+        Ok(Decision::Reject(self.0.into()))
     }
 }
 
 fn rejecting_policy() -> Arc<FirstPolicy> {
     Arc::new(FirstPolicy {
-        admission: Arc::new(RejectAll),
+        admission: Arc::new(RejectAll("full")),
         ..Default::default()
     })
 }
@@ -605,6 +605,56 @@ async fn admission_exhaustion_is_preserved_when_later_buckets_are_empty() {
 }
 
 #[tokio::test]
+async fn admission_exhaustion_counts_one_stage_or_mixed_across_buckets() {
+    let prefill = MockWorker::start(vec![]).await;
+    let decode = MockWorker::start(vec![]).await;
+    let pd = |name, policy| {
+        Bucket::new(
+            name,
+            BucketGroups::Pd {
+                prefill: group("p", policy),
+                decode: group("d", rejecting_policy()),
+            },
+        )
+    };
+    for stage in ["prefill", "mixed"] {
+        let waiting = Arc::new(FirstPolicy {
+            admission: Arc::new(RejectAll("max_waiting_requests")),
+            ..Default::default()
+        });
+        let mut buckets = vec![pd("a-first", waiting)];
+        if stage == "mixed" {
+            buckets.push(pd("b-second", Arc::new(FirstPolicy::default())));
+        }
+        let ctx = context(
+            &[
+                ("p", Stage::Prefill, &prefill),
+                ("d", Stage::Decode, &decode),
+            ],
+            buckets,
+        );
+        let response = build_router(ctx.clone())
+            .oneshot(request(body("hi")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let m = ctx.metrics.render();
+        let nonzero: Vec<_> = m
+            .lines()
+            .filter(|line| {
+                line.starts_with("sgl_router_admission_exhausted_total{") && !line.ends_with(" 0")
+            })
+            .collect();
+        assert_eq!(
+            nonzero,
+            [format!(
+                r#"sgl_router_admission_exhausted_total{{stage="{stage}",reason="max_waiting_requests"}} 1"#
+            )]
+        );
+    }
+}
+
+#[tokio::test]
 async fn invalid_policy_signal_stops_bucket_iteration() {
     let worker = MockWorker::start(vec![]).await;
     let invalid = Arc::new(FirstPolicy {
@@ -671,7 +721,7 @@ async fn cache_aware_routes_tokenized_prompt_and_rechecks_the_next_bucket() {
     };
     let mut rejecting =
         CacheAwarePolicy::new(source.clone(), table.clone(), config.clone()).unwrap();
-    rejecting.admission = Arc::new(RejectAll);
+    rejecting.admission = Arc::new(RejectAll("full"));
     let mut first = Bucket::new(
         "first",
         BucketGroups::Plain(EngineGroup {

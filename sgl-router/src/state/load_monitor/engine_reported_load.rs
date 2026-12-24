@@ -109,6 +109,14 @@ pub struct RankLoad {
     pub at: Instant,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RankLoadError {
+    SingleRank,
+    NoLoad,
+    IncompleteRanks,
+    StaleTtl,
+}
+
 /// Engine-reported per-worker scheduling load: capacity, queue pressure, and prefill estimates.
 ///
 /// Shared by cache-aware, power-of-two, session-aware, and decode selection and admission.
@@ -627,13 +635,25 @@ impl EngineReportedLoadTable {
     /// the request's ingress snapshot because in PD mode the decode rank is
     /// chosen after the admission wait.
     pub fn fresh_rank_loads(&self, worker_url: &str, now: Instant) -> Option<Vec<RankLoad>> {
-        let mut observed: HashMap<u32, (RankLoad, bool)> = HashMap::new();
+        self.rank_loads(worker_url, now, None).ok()
+    }
+
+    /// Live decode additionally requires dense ranks and a shorter TTL.
+    pub(crate) fn rank_loads(
+        &self,
+        worker_url: &str,
+        now: Instant,
+        decode: Option<(usize, Duration)>,
+    ) -> Result<Vec<RankLoad>, RankLoadError> {
+        if matches!(decode, Some((0..=1, _))) {
+            return Err(RankLoadError::SingleRank);
+        }
+        let mut observed = HashMap::new();
         for entry in self.by_rank.iter() {
             if entry.key().0 != worker_url {
                 continue;
             }
             let LoadEntry { load, at, .. } = entry.value();
-            let fresh = now.saturating_duration_since(*at) <= self.freshness;
             let reading = RankLoad {
                 rank: entry.key().1,
                 // Queued requests hold no KV yet, so in-use tokens alone make
@@ -645,7 +665,10 @@ impl EngineReportedLoadTable {
                 num_reqs: load.num_running_reqs.saturating_add(load.num_waiting_reqs),
                 at: *at,
             };
-            observed.insert(reading.rank, (reading, fresh));
+            observed.insert(reading.rank, reading);
+        }
+        if observed.is_empty() {
+            return Err(RankLoadError::NoLoad);
         }
         let mut required: Vec<u32> = self
             .expected
@@ -656,17 +679,29 @@ impl EngineReportedLoadTable {
         if required.is_empty() {
             required = observed.keys().copied().collect();
         }
-        if required.is_empty() {
-            return None;
-        }
         required.sort_unstable();
-        required
-            .into_iter()
-            .map(|rank| match observed.get(&rank) {
-                Some(&(reading, true)) => Some(reading),
-                _ => None,
-            })
-            .collect()
+        let mut ttl = self.freshness;
+        if let Some((n, max_age)) = decode {
+            if required.len() != n {
+                return Err(RankLoadError::IncompleteRanks);
+            }
+            ttl = ttl.min(max_age);
+        }
+        // A missing rank takes precedence even if another reading has expired.
+        let mut rows = Vec::with_capacity(required.len());
+        let mut stale = false;
+        for (i, rank) in required.into_iter().enumerate() {
+            if decode.is_some() && rank as usize != i {
+                return Err(RankLoadError::IncompleteRanks);
+            }
+            let row = observed.get(&rank).ok_or(RankLoadError::IncompleteRanks)?;
+            stale |= now.saturating_duration_since(row.at) > ttl;
+            rows.push(*row);
+        }
+        if stale {
+            return Err(RankLoadError::StaleTtl);
+        }
+        Ok(rows)
     }
 
     /// Captures one immutable view for all routing decisions in a request.

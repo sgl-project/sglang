@@ -251,6 +251,7 @@ pub struct Worker {
     /// Timestamped ledger for requests whose policy reads Engine Load;
     /// answers [`Worker::slots_acquired_since`].
     slots: Arc<SlotRegistry>,
+    last_prefill_spill: Arc<parking_lot::Mutex<Option<Instant>>>,
     /// Hostname parsed from `url` at construction time and cached.
     /// Used as the `bootstrap_host` field on PD-disagg requests so the
     /// prefill engine can match incoming KV-transfer requests from
@@ -324,6 +325,7 @@ impl Worker {
             breaker,
             active_requests,
             slots,
+            last_prefill_spill: Arc::default(),
             bootstrap_host,
             bootstrap_port: spec.bootstrap_port,
             pooled_at: tokio::time::Instant::now(),
@@ -333,7 +335,7 @@ impl Worker {
             dp_rank_slots: (0..dp_ranks.max(1))
                 .map(|_| SlotRegistry::default())
                 .collect(),
-            dp_rank_turn: AtomicUsize::new(0),
+            dp_rank_turn: AtomicUsize::new(rand::random()),
             openai,
             supports_inline_system,
             prefill_answers_alone,
@@ -410,6 +412,13 @@ impl Worker {
         }
         self.active_requests = Arc::clone(&prev.active_requests);
         self.slots = Arc::clone(&prev.slots);
+        self.last_prefill_spill = Arc::clone(&prev.last_prefill_spill);
+        // Per-rank counters too, while the engine has as many ranks: rank
+        // guards still in flight release into these arrays.
+        if prev.dp_ranks() == self.dp_ranks() {
+            self.dp_rank_inflight = Arc::clone(&prev.dp_rank_inflight);
+            self.dp_rank_slots = Arc::clone(&prev.dp_rank_slots);
+        }
     }
 
     /// A prefill whose bootstrap port `/server_info` has not reported.
@@ -494,6 +503,17 @@ impl Worker {
     /// after `since`.
     pub fn dp_rank_dispatched_since(&self, rank: u32, since: Instant) -> usize {
         self.dp_rank_slots[rank as usize].count_acquired_since(since)
+    }
+
+    /// Reserve at selection time so concurrent picks cannot all spill onto
+    /// the same queue before dispatch. Wait for every rank to report again.
+    pub(crate) fn try_prefill_spill(&self, captured_at: Instant) -> bool {
+        let mut last = self.last_prefill_spill.lock();
+        if last.is_some_and(|at| at >= captured_at) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
     }
 
     pub fn router_inflight_load(&self) -> usize {
@@ -752,6 +772,12 @@ mod tests {
             model_ids: vec![ModelId("m".into())],
             ..Default::default()
         })
+    }
+
+    #[test]
+    fn dp_rank_turn_starts_independently_per_worker() {
+        let first = test_worker().next_dp_rank_turn();
+        assert!((0..4).any(|_| test_worker().next_dp_rank_turn() != first));
     }
 
     #[test]
