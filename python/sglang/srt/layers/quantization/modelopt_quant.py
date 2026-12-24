@@ -2386,7 +2386,10 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
             )
 
             # Slice output to remove N-dimension padding
-            out = slice_nvfp4_output(out, output_size)
+            if getattr(layer, "return_padded_view", False):
+                out = out[..., :output_size]
+            else:
+                out = slice_nvfp4_output(out, output_size)
 
             if bias is not None:
                 out = out + bias

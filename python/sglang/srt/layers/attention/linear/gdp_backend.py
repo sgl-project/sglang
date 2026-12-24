@@ -31,6 +31,10 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.gdp_verify_glue import (
+    seed_state,
+    verify_rows,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
@@ -172,23 +176,22 @@ def gdp_verify_flashinfer(
     batch = num_tokens // num_draft_tokens
     head_v_dim = value.shape[-1]
     flat = scratch.view(-1, *scratch.shape[2:])
-    base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
     slots = cache_indices[:batch]
+    read_rows, write_rows = verify_rows(slots, scratch_rows[:batch], num_draft_tokens)
     # Seed step 0 with the live state: the kernel reads a row's state before it
     # writes that row's token-0 state over it.
-    flat[base] = ssm_states[slots.clamp(min=0).long()]
-    steps = torch.arange(num_draft_tokens, device=base.device)
+    seed_state(ssm_states, flat, slots, scratch_rows[:batch], num_draft_tokens)
     out, _ = cake_gated_delta_product_mtp(
         q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
         k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
         v=value.view(batch, num_draft_tokens, n, num_heads, head_v_dim),
         initial_state=flat,
-        initial_state_indices=torch.where(slots >= 0, base, -1).to(torch.int32),
+        initial_state_indices=read_rows,
         A_log=layer.A_log,
         a=a.view(batch, num_draft_tokens, num_heads),
         dt_bias=layer.dt_bias,
         b=b.view(batch, num_draft_tokens, n, num_heads),
-        ssm_state_indices=(base[:, None] + steps).to(torch.int32),
+        ssm_state_indices=write_rows,
         disable_state_update=False,
         use_qk_l2norm=True,
     )
@@ -480,10 +483,17 @@ class GDPAttnBackend(MambaAttnBackendBase):
         scratch_rows = select_verify_intermediate_state_indices(
             self.verify_intermediate_state_indices,
             forward_batch.req_pool_indices,
-            cache_indices[:batch] >= 0,
+            lambda: cache_indices[:batch] >= 0,
             self.req_to_token_pool.size,
         )
-        mixed = causal_conv1d_update(
+        n, heads = self.num_householder, layer.num_v_heads
+        value = mixed_qkv.new_empty(
+            batch, num_draft_tokens, n * heads * layer.head_v_dim
+        )
+        key = mixed_qkv.new_empty(batch, num_draft_tokens, n * heads * layer.head_k_dim)
+        query = mixed_qkv.new_empty(batch, num_draft_tokens, heads * layer.head_k_dim)
+        # The conv writes q/k/v densely, so verify needs no repack copies.
+        causal_conv1d_update(
             mixed_qkv.view(batch, num_draft_tokens, -1).transpose(1, 2),
             layer_cache.conv[0],
             layer.conv_weights,
@@ -492,9 +502,11 @@ class GDPAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices[:batch],
             intermediate_conv_window=layer_cache.intermediate_conv_window[0],
             intermediate_state_indices=scratch_rows[:batch],
+            split_out=(value, key, query),
         )
-        mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
-        query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
+        value = value.view(-1, n, heads, layer.head_v_dim)
+        key = key.view(-1, n, heads, layer.head_k_dim)
+        query = query.view(-1, heads, layer.head_k_dim)
         return gdp_verify_flashinfer(
             layer=layer,
             query=query,
