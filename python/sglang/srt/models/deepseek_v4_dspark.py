@@ -54,7 +54,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     lm_head_vp_group,
 )
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    DeepSeekV4TokenToKVPool,
+    uses_draft_swa_ring,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -92,7 +95,7 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
 )
-from sglang.srt.utils import is_gfx1250_supported, is_npu
+from sglang.srt.utils import is_gfx1250_supported, is_npu, print_warning_once
 
 logger = logging.getLogger(__name__)
 
@@ -827,6 +830,26 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if self.lm_head is not None:
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
+        self._npu_fused_commit_kv = None
+        if _is_npu and envs.SGLANG_NPU_DSV4_FUSED_COMMIT_KV.get():
+            if not uses_draft_swa_ring() or is_unified_kv_triton():
+                print_warning_once(
+                    "NPU DSpark fused KV commit requires a per-request SWA ring "
+                    "(--enable-encoder-swa-bounded-replay) with the V4 FP8 layout."
+                )
+            else:
+                from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
+                    NPUDSparkCommitKV,
+                )
+
+                self._npu_fused_commit_kv = NPUDSparkCommitKV.maybe_create(
+                    [stage.self_attn for stage in self.stages]
+                )
+                if self._npu_fused_commit_kv is not None:
+                    self._derived_weight_cache_error = (
+                        NPUDSparkCommitKV.weight_update_error
+                    )
+
     @property
     def enable_confidence_head(self) -> bool:
         return self.confidence_head is not None
@@ -852,7 +875,27 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         positions: torch.Tensor,
         pool: DeepSeekV4TokenToKVPool,
     ) -> None:
-        kvs = self.project_commit_kv(main_hidden=main_hidden, pool=pool)
+        fused_commit = self._npu_fused_commit_kv
+        if (
+            fused_commit is not None
+            and pool.swa_req_ring_size is not None
+            and not is_unified_kv_triton()
+        ):
+            main_x, wkv_linears, use_low_latency = self._prepare_commit_kv_input(
+                main_hidden
+            )
+            if fused_commit.try_commit(main_x, swa_loc, positions, pool):
+                return
+            kvs = self._project_prepared_commit_kv(
+                main_x, wkv_linears, pool, use_low_latency
+            )
+        else:
+            if fused_commit is not None:
+                print_warning_once(
+                    "NPU DSpark fused KV commit falling back: "
+                    "the active pool is not a supported SWA ring."
+                )
+            kvs = self.project_commit_kv(main_hidden=main_hidden, pool=pool)
         self.store_commit_kv(kvs=kvs, swa_loc=swa_loc, positions=positions, pool=pool)
 
     def project_commit_kv(
@@ -860,6 +903,16 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     ) -> List[torch.Tensor]:
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
+        main_x, wkv_linears, use_low_latency = self._prepare_commit_kv_input(
+            main_hidden
+        )
+        return self._project_prepared_commit_kv(
+            main_x, wkv_linears, pool, use_low_latency
+        )
+
+    def _prepare_commit_kv_input(
+        self, main_hidden: torch.Tensor
+    ) -> tuple[torch.Tensor | Mxfp8SwizzledInput, list[nn.Module], bool]:
         from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
 
         use_low_latency = (
@@ -868,6 +921,15 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         projected = self._project_main_hidden(main_hidden, use_low_latency)
         wkv_linears = [stage.self_attn.wkv for stage in self.stages]
         main_x = self._commit_kv_input(projected, wkv_linears, use_low_latency)
+        return main_x, wkv_linears, use_low_latency
+
+    def _project_prepared_commit_kv(
+        self,
+        main_x: torch.Tensor | Mxfp8SwizzledInput,
+        wkv_linears: list[nn.Module],
+        pool: DeepSeekV4TokenToKVPool,
+        use_low_latency: bool,
+    ) -> List[torch.Tensor]:
         return CommitKvProj.execute(
             main_x=main_x,
             wkv_linears=wkv_linears,
@@ -1176,6 +1238,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if self._npu_fused_commit_kv is not None:
+            self._npu_fused_commit_kv.invalidate_weights()
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
 

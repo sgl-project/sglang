@@ -48,6 +48,11 @@ This document provides a list of commonly used environment variables and aims to
       <td><code>false</code></td>
     </tr>
     <tr>
+      <td><code>SGLANG_NPU_DSV4_FUSED_COMMIT_KV</code></td>
+      <td>Set to <code>1</code> to fuse three MXFP8 WKV projections, normalization, RoPE, and FP8 cache writes for DeepSeek-V4-family DSpark drafts on Ascend A5. Requires the <code>dspark_commit_kv</code> operator from sgl-kernel-npu, <code>--enable-encoder-swa-bounded-replay</code>, and a 608-byte V4 draft per-request SWA ring. Paged SWA uses the existing commit path. Restart with this option disabled before online weight updates. The previous name, <code>SGLANG_NPU_DSV41_FUSED_COMMIT_KV</code>, is a deprecated alias.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT</code></td>
       <td>Disable casting model weight tensor to a specific NPU <br/> ACL format.</td>
       <td><code>false</code></td>
