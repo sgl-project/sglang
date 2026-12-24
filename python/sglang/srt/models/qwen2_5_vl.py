@@ -687,6 +687,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
             ".attn.qkv.": ".attn.qkv_proj.",
         },
         orig_to_new_prefix={
+            "attn.qkv.": "attn.qkv_proj.",
             # mapping for new names in checkpoint saved after transformers v4.52
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
@@ -696,6 +697,7 @@ class Qwen2_5_VLForConditionalGeneration(nn.Module):
         },
         orig_to_new_suffix={
             ".attn.qkv": ".attn.qkv_proj",
+            "attn.qkv": "attn.qkv_proj",
         },
     )
 

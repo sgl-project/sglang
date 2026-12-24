@@ -1404,6 +1404,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             ".attn.qkv.": ".attn.qkv_proj.",
         },
         orig_to_new_prefix={
+            "attn.qkv.": "attn.qkv_proj.",
             # mapping for new names in checkpoint saved after transformers v4.52
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
@@ -1413,6 +1414,7 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         },
         orig_to_new_suffix={
             ".attn.qkv": ".attn.qkv_proj",
+            "attn.qkv": "attn.qkv_proj",
         },
     )
 
@@ -1435,7 +1437,6 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         else:
             vision_quant_config = resolve_vision_quant_config(
                 quant_config,
-                allow_serialized_fp8=True,
                 vision_name_mapper=VISION_ATTN_QKV_MAPPER,
                 preserved_types=(ModelSlimConfig,),
                 preserved_name_mapper=Qwen3VLForConditionalGeneration.hf_to_sglang_mapper,

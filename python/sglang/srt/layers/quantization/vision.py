@@ -10,9 +10,15 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config
 from sglang.srt.model_loader.auto_loader import WeightsMapper
 
-# idempotent suffix rewrite for HF vision QKV names (`attn.qkv` -> `attn.qkv_proj`)
+# idempotent rewrite for HF vision QKV names (`attn.qkv` -> `attn.qkv_proj`),
+# covering dotted paths, parameter suffixes, and bare `attn.qkv` env entries
 VISION_ATTN_QKV_MAPPER = WeightsMapper(
-    orig_to_new_suffix={".attn.qkv": ".attn.qkv_proj"}
+    orig_to_new_substr={".attn.qkv.": ".attn.qkv_proj."},
+    orig_to_new_prefix={"attn.qkv.": "attn.qkv_proj."},
+    orig_to_new_suffix={
+        ".attn.qkv": ".attn.qkv_proj",
+        "attn.qkv": "attn.qkv_proj",
+    },
 )
 
 
@@ -39,9 +45,13 @@ def _expand_fp8_ignored_layers(
         if vision_name_mapper is not None:
             for mapped in vision_name_mapper.apply_list([stripped]):
                 _add(mapped)
-                base = mapped.removeprefix("model.")
-                _add(base)
-                _add(f"model.{base}")
+                if mapped.startswith("model."):
+                    _add(mapped.removeprefix("model."))
+                elif mapped.startswith(("visual.", "vision_tower.")) or mapped in (
+                    "visual",
+                    "vision_tower",
+                ):
+                    _add(f"model.{mapped}")
     return expanded
 
 
@@ -58,9 +68,9 @@ def resolve_vision_quant_config(
 
     1. Non-MXFP8 ``Fp8Config`` is forwarded for online FP8, and for serialized
        FP8 checkpoints only when ``allow_serialized_fp8`` is True.
-    2. Online FP8 sets ``require_online_alignment_16`` on a shallow copy so
-       non-16-aligned TP shards stay in source precision instead of falling
-       onto slow or crashing kernels.
+    2. Online FP8 sets ``require_online_shape_alignment`` on a shallow copy so
+       TP shards incompatible with CUTLASS (16-aligned) or Marlin (N % 64,
+       K % 128) stay in source precision instead of crashing or slowing down.
     3. ``ignored_layers`` is copied and expanded idempotently with
        ``vision_name_mapper`` without mutating the language model's config.
     """
@@ -86,7 +96,7 @@ def resolve_vision_quant_config(
             vision_name_mapper,
         )
         if not quant_config.is_checkpoint_fp8_serialized:
-            vision_quant_config.require_online_alignment_16 = True
+            vision_quant_config.require_online_shape_alignment = True
         return vision_quant_config
 
     return quant_config if pass_through_other else None

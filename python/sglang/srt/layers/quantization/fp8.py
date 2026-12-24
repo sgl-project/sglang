@@ -96,6 +96,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
+from sglang.srt.layers.quantization.marlin_utils import check_marlin_supports_shape
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
     prepare_fp8_layer_for_marlin,
@@ -291,7 +292,7 @@ class Fp8Config(QuantizationConfig):
         is_fp4_experts: bool = False,
         kv_cache_quant_algo: Optional[str] = None,
         scale_fmt: Optional[str] = None,
-        require_online_alignment_16: bool = False,
+        require_online_shape_alignment: bool = False,
     ) -> None:
         super().__init__()
         # DSV4 mxfp4-packed (True) vs converted FP8 (False); injected by
@@ -300,7 +301,7 @@ class Fp8Config(QuantizationConfig):
         self.dequant_fp4_to_fp8 = False
         self.is_dsv4_fp4_experts = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
-        self.require_online_alignment_16 = require_online_alignment_16
+        self.require_online_shape_alignment = require_online_shape_alignment
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
         if activation_scheme not in ACTIVATION_SCHEMES:
@@ -381,7 +382,7 @@ class Fp8Config(QuantizationConfig):
             cls.get_from_keys_or(config, ["packed_modules_mapping"], {}) or {}
         )
         ignored_layers = cls.get_from_keys_or(
-            config, ["ignored_layers", "modules_to_not_convert"], None
+            config, ["ignored_layers", "modules_to_not_convert", "ignore"], None
         )
         if ignored_layers:
             # Keep both "model." and non-"model." variants for robust prefix matching.
@@ -415,15 +416,39 @@ class Fp8Config(QuantizationConfig):
             scale_fmt=scale_fmt,
         )
 
+    @staticmethod
+    def _online_fp8_shape_supported(layer: torch.nn.Module) -> bool:
+        from sglang.srt.distributed.utils import get_group_rank_size
+        from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+        # online FP8 CUTLASS requires 16-aligned local (K, N); unaligned shards
+        # fall onto slow triton_scaled_mm or fail K % 4 quant, and Marlin on
+        # non-native-FP8 GPUs (e.g. A100) requires N % 64 == 0 and K % 128 == 0
+        _, tp_size = get_group_rank_size(layer.tp_group)
+        if isinstance(layer, RowParallelLinear):
+            local_k = layer.input_size // tp_size
+            local_n = layer.output_size
+        elif isinstance(layer, ColumnParallelLinear):
+            local_k = layer.input_size
+            local_n = layer.output_size // tp_size
+        else:
+            local_k = layer.input_size
+            local_n = layer.output_size
+        if local_k % 16 != 0 or local_n % 16 != 0:
+            return False
+        if _use_marlin_fp8():
+            return check_marlin_supports_shape(
+                output_size_per_partition=local_n,
+                input_size_per_partition=local_k,
+                input_size=layer.input_size,
+                group_size=-1,
+            )[0]
+        return True
+
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
     ) -> Optional[QuantizeMethodBase]:
-        from sglang.srt.distributed.utils import get_group_rank_size
-        from sglang.srt.layers.linear import (
-            ColumnParallelLinear,
-            LinearBase,
-            RowParallelLinear,
-        )
+        from sglang.srt.layers.linear import LinearBase
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
         from sglang.srt.layers.radix_attention import RadixAttention
 
@@ -433,25 +458,13 @@ class Fp8Config(QuantizationConfig):
             ):
                 return UnquantizedLinearMethod()
             if (
-                self.require_online_alignment_16
+                self.require_online_shape_alignment
                 and not self.is_checkpoint_fp8_serialized
                 and not self.use_mxfp8
                 and self.weight_block_size is None
+                and not self._online_fp8_shape_supported(layer)
             ):
-                # online FP8 CUTLASS requires 16-aligned local (K, N); unaligned
-                # shards fall onto slow triton_scaled_mm or fail K % 4 quant
-                _, tp_size = get_group_rank_size(layer.tp_group)
-                if isinstance(layer, RowParallelLinear):
-                    local_k = layer.input_size // tp_size
-                    local_n = layer.output_size
-                elif isinstance(layer, ColumnParallelLinear):
-                    local_k = layer.input_size
-                    local_n = layer.output_size // tp_size
-                else:
-                    local_k = layer.input_size
-                    local_n = layer.output_size
-                if local_k % 16 != 0 or local_n % 16 != 0:
-                    return UnquantizedLinearMethod()
+                return UnquantizedLinearMethod()
             if is_npu() and self.use_mxfp8:
                 from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
                     NPUMXFP8LinearMethod,
@@ -577,6 +590,12 @@ class Fp8Config(QuantizationConfig):
             )
 
 
+def _use_marlin_fp8() -> bool:
+    return _is_cuda and (
+        envs.SGLANG_FORCE_FP8_MARLIN.get() or can_auto_enable_marlin_fp8()
+    )
+
+
 def _loading_presharded() -> bool:
     """Whether the weights being processed come from a presharded cache.
 
@@ -619,11 +638,7 @@ class Fp8LinearMethod(LinearMethodBase):
 
         # For GPUs that lack FP8 hardware support, we can leverage the Marlin
         # kernel for fast weight-only FP8 quantization
-        self.use_marlin = False
-        if _is_cuda:
-            force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
-            auto_enable = can_auto_enable_marlin_fp8()
-            self.use_marlin = force_marlin or auto_enable
+        self.use_marlin = _use_marlin_fp8()
 
         # On XPU devices without an FP8 matrix engine, sgl-kernel-xpu runs the
         # dense GEMM weight-only (W8A16), the XPU counterpart of Marlin.
