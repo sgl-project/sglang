@@ -14,6 +14,13 @@ register_amd_ci(est_time=40, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 class TestPrefillLanes(CustomTestCase):
+    def test_lanes_per_batch_size(self):
+        from sglang.srt.models.minimax_common.amd.minimax_m3_sp_pair import partitions
+
+        sizes = {2047: 0, 2048: 1, 16383: 1, 16384: 2, 32768: 2, 32769: 0}
+        self.assertEqual({n: len(partitions(n, True)) for n in sizes}, sizes)
+        self.assertEqual(len(partitions(16384, False)), 1)
+
     def test_causal_split(self):
         from sglang.srt.model_executor.forward_batch_info import ForwardBatch
         from sglang.srt.model_executor.forward_mode import ForwardMode
