@@ -3023,6 +3023,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         skipped_visual_count = 0
 
         for name, loaded_weight in weights:
+            if f"pooler.head.{name}" in params_dict:
+                name = f"pooler.head.{name}"
             if name.startswith("pooler.head.") and name in params_dict:
                 default_weight_loader(params_dict[name], loaded_weight)
                 loaded_params.add(name)

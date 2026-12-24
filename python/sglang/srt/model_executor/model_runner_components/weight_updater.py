@@ -272,13 +272,13 @@ class WeightUpdater:
                 return weights
             return ((name, w) for name, w in weights if weight_name_filter(name))
 
-        def model_load_weights(model, iter, active_loader, active_load_format):
+        def model_load_weights(model, iter, active_loader):
             # A half held by an earlier load (a failed one, say) must not pair
             # with this load's other half.
             _discard_pending_weight_halves(model)
             # Expert loaders may copy in parallel; restore before any thread writes.
             DefaultModelLoader.restore_weights_before_loading(model, target_device)
-            with _model_source_scope(self.model_config, active_load_format):
+            with _model_source_scope(self.model_config, original_model_path):
                 if (
                     weight_name_filter is not None
                     and type(active_loader) is DefaultModelLoader
@@ -304,7 +304,7 @@ class WeightUpdater:
                 message = f"Failed to get weights iterator: {e}."
                 return False, message
             try:
-                model = model_load_weights(model, iter, loader, load_config.load_format)
+                model = model_load_weights(model, iter, loader)
             except Exception as e:
                 del iter
                 gc.collect()
@@ -331,7 +331,6 @@ class WeightUpdater:
                             model,
                             get_weight_iter(rollback_loader),
                             rollback_loader,
-                            original.load_format,
                         )
                         if weight_name_filter is not None:
                             # a partial restore cannot repair an earlier invalid load
@@ -714,17 +713,16 @@ def _partial_weight_update_scope():
 
 
 def _model_source_scope(
-    model_config: ModelConfig, load_format: Optional[str]
+    model_config: ModelConfig, weights_path: str
 ) -> ContextManager[Any]:
     if not get_context().is_config_namespace_published("model"):
         return contextlib.nullcontext()
-    overrides: dict[str, Any] = {
-        "model_path": model_config.model_path,
-        "revision": model_config.revision,
-    }
-    if load_format is not None:
-        overrides["load_format"] = load_format
-    return get_model().override(**overrides)
+    if get_model().model_path != weights_path:
+        return contextlib.nullcontext()
+    return get_model().override(
+        model_path=model_config.model_path,
+        revision=model_config.revision,
+    )
 
 
 @runtime_checkable

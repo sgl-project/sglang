@@ -17,7 +17,7 @@ from unittest import mock
 import pybase64
 import torch
 from PIL import Image
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from transformers import AutoTokenizer, Qwen2VLImageProcessor
 
 from sglang.srt.configs.load_config import LoadConfig
@@ -42,7 +42,11 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.srt.multimodal.media_io import ImageData
+from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.multimodal.serving_preprocessing import resolve_hf_image_token_counts
+from sglang.srt.multimodal.token_space_mm_process.serving_processor import (
+    TokenSpaceSGLangProcessor,
+)
 from sglang.srt.runtime_context import (
     SpawnRanks,
     get_context,
@@ -501,6 +505,15 @@ class TestClefQwen4Support(CustomTestCase):
         with self.assertRaises(TypeError):
             JointSchemaHead(**load_joint_head_config(with_unknown, None))
 
+        obj_uri = f"s3://bucket/{Path(with_dropout).name}"
+        with mock.patch(
+            "sglang.srt.configs.model_config.ObjectStorageModel.get_path",
+            return_value=with_dropout,
+        ) as get_path_mock:
+            resolved = load_joint_head_config(obj_uri, None)
+        get_path_mock.assert_called_once_with(obj_uri)
+        self.assertEqual(resolved, loaded)
+
     def test_qwen4_model_config_and_server_args_detect_joint_head(self):
         head_cfg = {**_TINY_JOINT_HEAD_CONFIG, "hidden_size": 2048}
         clef_dir = self._write_checkpoint(_QWEN4_CLEF_CONFIG, head_cfg)
@@ -631,6 +644,14 @@ class TestClefQwen4Support(CustomTestCase):
         ).state_dict()
         trunc_head.pop("residual_gate")
         save_file(trunc_head, str(Path(dir_truncated_head) / "joint_head.safetensors"))
+        dir_bad_shape_head = write_disk_ckpt(3.0, head_val=3.0)
+        bad_shape_head = JointSchemaHead(
+            **{k: v for k, v in _TINY_JOINT_HEAD_CONFIG.items() if k != "dropout"}
+        ).state_dict()
+        bad_shape_head["residual_gate"] = torch.zeros(2)
+        save_file(
+            bad_shape_head, str(Path(dir_bad_shape_head) / "joint_head.safetensors")
+        )
         dir_bad_backbone = write_disk_ckpt(2.0, head_val=2.0, bad_lm_shape=True)
 
         stub_super_init, config = self._stub_qwen4_model_and_config()
@@ -718,6 +739,7 @@ class TestClefQwen4Support(CustomTestCase):
                     "does not match the loaded joint-schema head configuration",
                 ),
                 (dir_truncated_head, "keys or shapes do not match"),
+                (dir_bad_shape_head, "keys or shapes do not match"),
             ):
                 with (
                     self.subTest(bad_dir=bad_dir),
@@ -767,6 +789,16 @@ class TestClefQwen4Support(CustomTestCase):
             self.assertAlmostEqual(clef_model.lm_head.weight[0, 0].item(), 8.0)
             self.assertAlmostEqual(clef_model.pooler.head.residual_gate.item(), 7.0)
             self.assertAlmostEqual(attn_weight[0, 0].item(), 0.25)
+
+            stored_head = load_file(str(Path(dir_b) / "joint_head.safetensors"))
+            stored_head["residual_gate"] = torch.tensor(5.5)
+            stored_head["joint_logit_scale"] = torch.tensor(2.25)
+            ok, msg = updater.update_weights_from_tensor(list(stored_head.items()))
+            self.assertTrue(ok, msg)
+            self.assertAlmostEqual(clef_model.pooler.head.residual_gate.item(), 5.5)
+            self.assertAlmostEqual(
+                clef_model.pooler.head.joint_logit_scale.item(), 2.25
+            )
             self.assertIsNone(updater.end_weight_update(run_post_load=False))
 
             bucket = FlattenedTensorBucket(
@@ -843,6 +875,24 @@ class TestClefQwen4Support(CustomTestCase):
             ok, msg = plain_updater.update_weights_from_disk(dir_a, "auto")
             self.assertFalse(ok)
             self.assertAlmostEqual(plain_model.lm_head.weight[0, 0].item(), 4.0)
+
+            publish(
+                ServerArgs(
+                    model_path=dir_plain, device="cuda", load_format="presharded"
+                ),
+                role="test",
+            )
+            adapter_cfg = SimpleNamespace(model_path="base/qwen")
+            with weight_updater._model_source_scope(adapter_cfg, "base/qwen"):
+                self.assertEqual(get_model().model_path, dir_plain)
+                self.assertEqual(get_model().load_format, "presharded")
+            same_cfg = SimpleNamespace(model_path=dir_b, revision="rev-b")
+            with weight_updater._model_source_scope(same_cfg, dir_plain):
+                self.assertEqual(get_model().model_path, dir_b)
+                self.assertEqual(get_model().revision, "rev-b")
+                self.assertEqual(get_model().load_format, "presharded")
+            self.assertEqual(get_model().model_path, dir_plain)
+            self.assertIsNone(get_model().revision)
 
     def test_warmup_routes_qwen4_joint_head_to_systemone(self):
         head_cfg = {**_TINY_JOINT_HEAD_CONFIG, "hidden_size": 2048}
@@ -927,13 +977,81 @@ class TestClefQwen4Support(CustomTestCase):
             resolve_hf_image_token_counts(qwen4_proc, tensor_images), expected
         )
 
-        standard_proc = SimpleNamespace(
-            _get_num_multimodal_tokens=lambda image_sizes: SimpleNamespace(
+        cap_config = {"size": {"shortest_edge": 65536, "longest_edge": 262144}}
+        expected_cap = [
+            int(
+                image_processor(
+                    images=[img], size=cap_config["size"], return_tensors="pt"
+                )["image_grid_thw"][0]
+                .prod()
+                .item()
+                // (image_processor.merge_size**2)
+            )
+            for img in pil_images
+        ]
+        self.assertEqual(
+            resolve_hf_image_token_counts(qwen4_proc, pil_images, cap_config),
+            expected_cap,
+        )
+        self.assertLess(expected_cap[1], expected[1])
+
+        floor_config = {"min_pixels": 1048576}
+        expected_floor = [
+            int(
+                image_processor(
+                    images=[img],
+                    size={"shortest_edge": 1048576, "longest_edge": 16777216},
+                    return_tensors="pt",
+                )["image_grid_thw"][0]
+                .prod()
+                .item()
+                // (image_processor.merge_size**2)
+            )
+            for img in pil_images
+        ]
+        self.assertEqual(
+            resolve_hf_image_token_counts(qwen4_proc, pil_images, floor_config),
+            expected_floor,
+        )
+        self.assertGreater(expected_floor[1], expected[1])
+
+        seen_kwargs = {}
+
+        def fake_count(image_sizes, **kwargs):
+            seen_kwargs.clear()
+            seen_kwargs.update(kwargs)
+            return SimpleNamespace(
                 num_image_tokens=[len(image_sizes) * 10 for _ in image_sizes]
+            )
+
+        standard_proc = SimpleNamespace(_get_num_multimodal_tokens=fake_count)
+        self.assertEqual(
+            resolve_hf_image_token_counts(standard_proc, pil_images), [30, 30, 30]
+        )
+        self.assertEqual(seen_kwargs, {})
+        self.assertEqual(
+            resolve_hf_image_token_counts(standard_proc, pil_images, cap_config),
+            [30, 30, 30],
+        )
+        self.assertEqual(seen_kwargs["size"], cap_config["size"])
+        self.assertEqual(seen_kwargs["min_pixels"], 65536)
+        self.assertEqual(seen_kwargs["max_pixels"], 262144)
+
+        base_stub = SimpleNamespace(_processor=qwen4_proc, image_config=cap_config)
+        self.assertEqual(
+            BaseMultimodalProcessor.resolve_image_token_counts(base_stub, pil_images),
+            expected_cap,
+        )
+        token_space_stub = SimpleNamespace(
+            _core=SimpleNamespace(
+                _processor=qwen4_proc, mm_process_config={"image": cap_config}
             )
         )
         self.assertEqual(
-            resolve_hf_image_token_counts(standard_proc, pil_images), [30, 30, 30]
+            TokenSpaceSGLangProcessor.resolve_image_token_counts(
+                token_space_stub, pil_images
+            ),
+            expected_cap,
         )
 
 

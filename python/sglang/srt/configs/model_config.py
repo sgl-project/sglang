@@ -456,6 +456,8 @@ JOINT_SCHEMA_HEAD_ARCHITECTURES = (
 def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """joint_head_config.json of a Clef checkpoint, whose joint schema head
     answers /v1/systemone decisions from the backbone's hidden states."""
+    if is_runai_obj_uri(model_path):
+        model_path = ObjectStorageModel.get_path(model_path)
     path = cached_file(
         model_path,
         "joint_head_config.json",
