@@ -277,8 +277,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_deferred_decode_kv_release = True
     # send_kvcache_page_row_slice / send_kvcache_slice and maybe_send_extra.
     supports_minimax_heterogeneous_tp = True
-    # Set by a prefill rank whose main KV pool is made of page rows.
-    main_kv_slab: Optional[torch.Tensor] = None
+    # Main KV and index K, set by a prefill rank whose pools are made of page rows.
+    page_row_slabs: Tuple[torch.Tensor, ...] = ()
 
     def __init__(
         self,
@@ -2609,8 +2609,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     ) -> Optional[str]:
         """Check the request before the legacy page truncation or any DMA.
 
-        Main KV arrives in chunks. Index K is the entire uncached suffix,
-        published only on the final chunk, including for a full prefix hit.
+        Main KV arrives in chunks, usually with its index rows. The final chunk
+        names the index rows of the entire uncached suffix, none on a full hit.
         """
         if len(chunk.prefill_kv_indices) != len(dst_pages):
             return "M3.1 prefill and decode KV chunk page counts differ"
@@ -2649,9 +2649,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             return self._draft_head_packer
 
-    def set_main_kv_slab(self, slab: torch.Tensor) -> None:
-        """The ``[layer, page, row bytes]`` page-row pool, for GPU packing."""
-        self.main_kv_slab = slab
+    def set_page_row_slabs(self, *slabs: torch.Tensor) -> None:
+        """The ``[layer, page, row bytes]`` pools of main KV and index K, for GPU
+        packing."""
+        self.page_row_slabs = slabs
+
+    def _packs_page_rows(self) -> bool:
+        return (
+            bool(self.page_row_slabs)
+            and getattr(self.engine, "supports_process_pages", False) is not True
+            and envs.SGLANG_M31_PD_PACK_ROWS.get()
+        )
+
+    def _peer_index_rows(
+        self, req: TransferInfo, peer: KVArgsRegisterInfo
+    ) -> Optional[Tuple[List[int], List[int]]]:
+        """The index row pointers and lengths of an M3.1 peer when each KV chunk can
+        bring the index rows of its pages; None when they follow the last chunk."""
+        if not self._packs_page_rows():
+            return None
+        index = self.kv_args.state_types.index(StateType.MINIMAX_INDEX_K)
+        # One entry per state; the last chunk's page check reports a missing one.
+        rows = (req.dst_state_indices or [None] * (index + 1))[index]
+        if rows is None or not np.array_equal(rows, req.dst_kv_indices):
+            return None
+        return peer.dst_state_data_ptrs[index], peer.dst_state_item_lens[index]
 
     def _get_page_row_packer(self):
         # Built on the first heterogeneous-TP send, so same-TP serving holds no staging.
@@ -2662,7 +2684,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 raise RuntimeError("KV transfer requested after Mooncake teardown")
             if self._page_row_packer is None:
                 self._page_row_packer = PageRowPacker(
-                    slab=self.main_kv_slab,
+                    slabs=self.page_row_slabs,
                     count=len(self.transfer_queues),
                     register=self.engine.batch_register,
                     deregister=self.engine.batch_deregister,
@@ -2672,22 +2694,16 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def _send_packed_page_rows(
         self,
         mooncake_session_id: str,
-        jobs: List[dict],
+        groups: List[List[dict]],
         src_pages: npt.NDArray[np.int32],
         dst_pages: npt.NDArray[np.int32],
     ) -> Optional[int]:
-        """Pack the target rows on GPU and send them; None when they need the
-        direct path, with nothing sent."""
-        if (
-            self.main_kv_slab is None
-            or not jobs
-            or not src_pages.size
-            or getattr(self.engine, "supports_process_pages", False) is True
-            or not envs.SGLANG_M31_PD_PACK_ROWS.get()
-        ):
+        """Pack the target rows, and the index rows if given, on GPU and send them;
+        None when they need the direct path, with nothing sent."""
+        if not self._packs_page_rows() or not groups[0] or not src_pages.size:
             return None
         packer = self._get_page_row_packer()
-        if not packer.accepts(jobs):
+        if not packer.accepts(groups):
             return None
 
         def write(src, dst, lengths) -> int:
@@ -2707,7 +2723,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         return packer.send(
-            jobs=jobs,
+            groups=groups,
             src_page_indices=src_pages,
             dst_page_indices=dst_pages,
             write=write,
@@ -2726,10 +2742,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         dst_layer_ids: List[int],
         executor: concurrent.futures.ThreadPoolExecutor,
         draft_start: int = 0,
+        dst_index_rows: Optional[Tuple[List[int], List[int]]] = None,
     ) -> int:
         """Head-sliced send for the MSA-v1 NVFP4 page-row main KV and its draft KV.
 
-        Draft KV is sent only for this chunk's pages from `draft_start` on.
+        Draft KV is sent only for this chunk's pages from `draft_start` on, and the
+        pages' index rows only when `dst_index_rows` says where they go.
         """
         from sglang.srt.disaggregation.common.head_slice_layout import (
             paged_segment_addresses,
@@ -2745,6 +2763,11 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                     dst_kv_item_lens=dst_kv_item_lens,
                     dst_layer_ids=dst_layer_ids,
                 )
+            )
+            index_jobs = (
+                self._plan_index_rows(*dst_index_rows, dst_layer_ids)
+                if dst_index_rows is not None
+                else []
             )
             # Built lazily: its staging allocation and registration can fail,
             # and a raise from this thread would stop the transfer worker.
@@ -2772,7 +2795,10 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             return -1
         try:
             packed = self._send_packed_page_rows(
-                mooncake_session_id, segment_jobs, prefill_kv_indices, dst_kv_indices
+                mooncake_session_id,
+                [segment_jobs, index_jobs] if index_jobs else [segment_jobs],
+                prefill_kv_indices,
+                dst_kv_indices,
             )
         except RuntimeError as e:
             # Allocation, registration or packing; a failed write returns its status.
@@ -2782,6 +2808,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             if packed != 0:
                 return packed
             segment_jobs = []
+        else:
+            segment_jobs = segment_jobs + index_jobs
 
         native_pages = (
             envs.SGLANG_M31_PD_DESCRIPTORS.get()
@@ -2992,6 +3020,35 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                 )
             )
         return segment_jobs, draft_segment_jobs, draft_jobs
+
+    def _plan_index_rows(
+        self, dst_ptrs: List[int], dst_item_lens: List[int], dst_layer_ids: List[int]
+    ) -> List[dict]:
+        """One whole-row job per layer. Every decode rank holds the full index."""
+        from sglang.srt.disaggregation.common.head_slice_layout import HeadSliceSegment
+
+        index = self.kv_args.state_types.index(StateType.MINIMAX_INDEX_K)
+        src_ptrs = self.kv_args.state_data_ptrs[index]
+        jobs = []
+        for i, j in build_transfer_entry_pairs(
+            self.kv_args.kv_layer_ids, dst_layer_ids, len(src_ptrs), len(dst_ptrs)
+        ):
+            row_bytes = self.kv_args.state_item_lens[index][i]
+            if dst_item_lens[j] != row_bytes:
+                raise ValueError(
+                    f"index row width differs at entry {i}: local {row_bytes}, "
+                    f"peer {dst_item_lens[j]}"
+                )
+            jobs.append(
+                dict(
+                    src_base_ptr=src_ptrs[i],
+                    dst_base_ptr=dst_ptrs[j],
+                    src_page_bytes=row_bytes,
+                    dst_page_bytes=row_bytes,
+                    segments=[HeadSliceSegment(0, 0, row_bytes)],
+                )
+            )
+        return jobs
 
     def send_aux(
         self,
@@ -3950,6 +4007,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             target_rank_registration_info.requires_dcp_relayout
                         )
                         chunked_dst_device_kv_indice = None
+                        dst_index_rows = None
                         if is_dcp_transfer:
                             if req.dst_device_kv_indices is not None:
                                 raise RuntimeError(
@@ -3975,6 +4033,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                         failure_reason=mismatch,
                                     )
                                     break
+                                dst_index_rows = self._peer_index_rows(
+                                    req, target_rank_registration_info
+                                )
                             if req.dst_device_kv_indices is not None:
                                 chunked_dst_device_kv_indice = (
                                     req.dst_device_kv_indices[kv_chunk.index_slice]
@@ -4163,6 +4224,7 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                                     chunk_page_start=kv_chunk.index_slice.start,
                                     total_pages=len(req.dst_kv_indices),
                                 ),
+                                dst_index_rows=dst_index_rows,
                             )
                         elif (
                             self.enable_staging
@@ -4230,7 +4292,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
                             ):
                                 skip_types = (
                                     {StateType.MINIMAX_INDEX_K}
-                                    if page_row_staged_peer
+                                    if dst_index_rows is not None
+                                    or page_row_staged_peer
                                     and self.kv_buffer_tensors.get("has_index_k", False)
                                     else None
                                 )

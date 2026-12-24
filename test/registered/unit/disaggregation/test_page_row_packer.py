@@ -11,7 +11,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.head_slice_layout import (
+    HeadSliceSegment,
     page_row_head_segments,
     paged_segment_addresses,
 )
@@ -23,7 +25,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
-LAYERS, PAGES, HEADS = 3, 40, 4
+LAYERS, PAGES, HEADS, INDEX_ROW = 3, 40, 4, 9216
 
 
 def copy_ranges(src, dst, lengths) -> int:
@@ -51,6 +53,9 @@ class TestPageRowPacker(unittest.TestCase):
         rng = np.random.default_rng(7)
         self.slab = torch.from_numpy(
             rng.integers(0, 256, (LAYERS, PAGES, self.src_row), dtype=np.uint8)
+        )
+        self.index_slab = torch.from_numpy(
+            rng.integers(0, 256, (LAYERS, PAGES, INDEX_ROW), dtype=np.uint8)
         )
         self.src_pages = rng.permutation(PAGES)[:23].astype(np.int32)
         # Two runs once sorted, 3-14 and 20-30, in an order no sender would merge.
@@ -82,9 +87,21 @@ class TestPageRowPacker(unittest.TestCase):
             for i in range(LAYERS)
         ]
 
+    def index_jobs(self, dst):
+        return [
+            dict(
+                src_base_ptr=self.index_slab[i].data_ptr(),
+                dst_base_ptr=dst[i].data_ptr(),
+                src_page_bytes=INDEX_ROW,
+                dst_page_bytes=INDEX_ROW,
+                segments=[HeadSliceSegment(0, 0, INDEX_ROW)],
+            )
+            for i in range(LAYERS)
+        ]
+
     def packer(self, **kwargs):
         packer = PageRowPacker(
-            slab=self.slab,
+            slabs=(self.slab, self.index_slab),
             count=kwargs.pop("count", 2),
             register=self.register,
             deregister=self.deregister,
@@ -93,8 +110,8 @@ class TestPageRowPacker(unittest.TestCase):
         self.addCleanup(packer.close)
         return packer
 
-    def pool(self):
-        return torch.zeros((LAYERS, PAGES, self.dst_row), dtype=torch.uint8)
+    def pool(self, row=None):
+        return torch.zeros((LAYERS, PAGES, row or self.dst_row), dtype=torch.uint8)
 
     def direct(self, rank):
         """What the four-cut path leaves in the decode pool."""
@@ -109,9 +126,9 @@ class TestPageRowPacker(unittest.TestCase):
             )
         return dst
 
-    def send(self, packer, jobs, write):
+    def send(self, packer, groups, write):
         return packer.send(
-            jobs=jobs,
+            groups=groups,
             src_page_indices=self.src_pages,
             dst_page_indices=self.dst_pages,
             write=write,
@@ -133,38 +150,57 @@ class TestPageRowPacker(unittest.TestCase):
                         return copy_ranges(src, to, lengths)
 
                     jobs = self.jobs(rank, dst)
-                    self.assertTrue(packer.accepts(jobs))
-                    self.assertEqual(self.send(packer, jobs, write), 0)
+                    self.assertTrue(packer.accepts([jobs]))
+                    self.assertEqual(self.send(packer, [jobs], write), 0)
                     self.assertTrue(torch.equal(dst, self.direct(rank)))
                     self.assertEqual(counts, writes)
+
+    def test_index_rows_travel_beside_the_kv(self):
+        per_page = LAYERS * (self.dst_row + INDEX_ROW)
+        for pages in (PAGES, 5):
+            with self.subTest(pages=pages):
+                packer = self.packer(buffer_bytes=pages * per_page)
+                dst, dst_index = self.pool(), self.pool(INDEX_ROW)
+                groups = [self.jobs(3, dst), self.index_jobs(dst_index)]
+                self.assertTrue(packer.accepts(groups))
+                self.assertEqual(self.send(packer, groups, copy_ranges), 0)
+                self.assertTrue(torch.equal(dst, self.direct(3)))
+                want = self.pool(INDEX_ROW)
+                want[:, self.dst_pages.tolist()] = self.index_slab[
+                    :, self.src_pages.tolist()
+                ]
+                self.assertTrue(torch.equal(dst_index, want))
+        small = self.packer(buffer_bytes=per_page - 8)
+        self.assertFalse(small.accepts(groups))
+        self.assertTrue(small.accepts(groups[:1]))
 
     def test_accepts_only_whole_rows_of_every_layer(self):
         packer = self.packer()
         jobs = self.jobs(0, self.pool())
-        self.assertFalse(packer.accepts(jobs[:-1]))
-        self.assertFalse(packer.accepts(jobs[::-1]))
+        self.assertFalse(packer.accepts([jobs[:-1]]))
+        self.assertFalse(packer.accepts([jobs[::-1]]))
         partial = [dict(j, segments=j["segments"][:-1]) for j in jobs]
-        self.assertFalse(packer.accepts(partial))
+        self.assertFalse(packer.accepts([partial]))
         small = self.packer(buffer_bytes=LAYERS * self.dst_row - 8)
-        self.assertFalse(small.accepts(jobs))
+        self.assertFalse(small.accepts([jobs]))
 
     def test_failed_write_retires_its_buffer(self):
         packer = self.packer(count=2)
         jobs = self.jobs(1, self.pool())
         write = Mock(return_value=-1)
-        self.assertEqual(self.send(packer, jobs, write), -1)
-        self.assertEqual(self.send(packer, jobs, Mock(return_value=0)), 0)
-        self.assertEqual(self.send(packer, jobs, write), -1)
+        self.assertEqual(self.send(packer, [jobs], write), -1)
+        self.assertEqual(self.send(packer, [jobs], Mock(return_value=0)), 0)
+        self.assertEqual(self.send(packer, [jobs], write), -1)
         self.assertEqual(len(self.retired), 2)
         # Nothing is left to send from; the caller takes the direct path.
-        self.assertIsNone(self.send(packer, jobs, write))
+        self.assertIsNone(self.send(packer, [jobs], write))
         self.assertEqual(write.call_count, 2)
         packer.close()
         self.deregister.assert_not_called()
 
     def manager(self):
         manager = object.__new__(MooncakeKVManager)
-        manager.main_kv_slab = self.slab
+        manager.page_row_slabs = (self.slab, self.index_slab)
         manager._page_row_packer = None
         manager._page_row_packer_lock = threading.Lock()
         manager._stopped = False
@@ -183,15 +219,38 @@ class TestPageRowPacker(unittest.TestCase):
         manager = self.manager()
         dst = self.pool()
         jobs = self.jobs(2, dst)
-        args = ("peer", jobs, self.src_pages, self.dst_pages)
+        args = ("peer", [jobs], self.src_pages, self.dst_pages)
         with envs.SGLANG_M31_PD_PACK_ROWS.override(False):
             self.assertIsNone(manager._send_packed_page_rows(*args))
-        self.assertIsNone(manager._send_packed_page_rows("peer", jobs[:1], *args[2:]))
+        self.assertIsNone(manager._send_packed_page_rows("peer", [jobs[:1]], *args[2:]))
         manager.engine.batch_transfer_sync.assert_not_called()
         self.assertEqual(manager._send_packed_page_rows(*args), 0)
         self.addCleanup(manager._page_row_packer.close)
         manager.engine.batch_transfer_sync.assert_called_once()
         self.assertTrue(torch.equal(dst, self.direct(2)))
+
+    def test_index_follows_the_kv_only_at_the_same_pages(self):
+        manager = self.manager()
+        manager.kv_args = SimpleNamespace(
+            state_types=[StateType.DRAFT_RING, StateType.MINIMAX_INDEX_K],
+        )
+        peer = SimpleNamespace(
+            dst_state_data_ptrs=[[], [10, 20, 30]],
+            dst_state_item_lens=[[], [INDEX_ROW] * 3],
+        )
+        pages = self.dst_pages
+
+        def rows(states):
+            req = SimpleNamespace(dst_kv_indices=pages, dst_state_indices=states)
+            return manager._peer_index_rows(req, peer)
+
+        self.assertEqual(rows([None, pages.copy()]), ([10, 20, 30], [INDEX_ROW] * 3))
+        self.assertIsNone(rows([None, pages[::-1]]))
+        self.assertIsNone(rows([None, pages[1:]]))
+        self.assertIsNone(rows([None, None]))
+        self.assertIsNone(rows([]))
+        with envs.SGLANG_M31_PD_PACK_ROWS.override(False):
+            self.assertIsNone(rows([None, pages]))
 
 
 if __name__ == "__main__":

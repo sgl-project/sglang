@@ -1056,7 +1056,8 @@ class Envs:
     # Share Mooncake range plans across layers and use native array writes
     # when the installed classic transfer engine advertises support.
     SGLANG_M31_PD_DESCRIPTORS = EnvBool(False)
-    # Pack each decode rank's page-row heads on the prefill GPU before the write.
+    # Pack each decode rank's page-row heads on the prefill GPU before the write,
+    # and send index K with its KV pages instead of after the last chunk.
     SGLANG_M31_PD_PACK_ROWS = EnvBool(True)
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
