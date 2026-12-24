@@ -20,6 +20,7 @@ from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
     NVFP4PerTokenLinearMethod,
     default_exclusion_reason,
     quantize_weight_nvfp4,
+    try_apply_shared_nvfp4_pair,
 )
 
 _GROUP = SimpleNamespace(world_size=1, rank_in_group=0)
@@ -254,6 +255,127 @@ class TestNVFP4PerTokenGemm(unittest.TestCase):
         self.assertEqual(layer.weight.dtype, torch.uint8)
         error = (output.float() - reference).norm() / reference.norm()
         self.assertLess(error.item(), 0.15)
+
+
+class TestSharedNVFP4Pair(unittest.TestCase):
+    """Shared online NVFP4 activation quantization across sibling gate/up projections."""
+
+    @unittest.skipUnless(_blackwell(), "requires Blackwell GPU")
+    def test_shared_pair_parity_and_quant_count_both_modes(self):
+        import flashinfer
+
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            modelopt_quant as mq,
+        )
+        from sglang.multimodal_gen.runtime.layers.quantization import (
+            nvfp4_online as nvo,
+        )
+
+        modes = [False]
+        if _sm100():
+            modes.append(True)
+
+        for per_token in modes:
+            with self.subTest(per_token=per_token):
+                torch.manual_seed(7)
+                cfg = NVFP4OnlineConfig(per_token=per_token, default_exclusions=False)
+                gate = ReplicatedLinear(
+                    256,
+                    512,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=cfg,
+                    prefix="transformer_blocks.3.img_mlp.gate_layer",
+                ).cuda()
+                up = ReplicatedLinear(
+                    256,
+                    512,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=cfg,
+                    prefix="transformer_blocks.3.img_mlp.proj",
+                ).cuda()
+                with torch.no_grad():
+                    gate.weight.normal_(0, 0.02)
+                    up.weight.normal_(0, 0.02)
+                    gate.quant_method.process_weights_after_loading(gate)
+                    up.quant_method.process_weights_after_loading(up)
+
+                x = torch.randn(1, 64, 256, device="cuda", dtype=torch.bfloat16)
+                calls = [0]
+                if per_token:
+                    orig_q, sf_layout, fp4_gemm = nvo._get_per_token_fp4_ops()
+
+                    def counting_q(*args, **kwargs):
+                        calls[0] += 1
+                        return orig_q(*args, **kwargs)
+
+                    orig_fi = flashinfer.nvfp4_quantize
+                    flashinfer.nvfp4_quantize = counting_q
+                    nvo._CACHED_PER_TOKEN_OPS = (counting_q, sf_layout, fp4_gemm)
+                else:
+                    orig_getter = nvo._get_fp4_quantize_op
+                    orig_op = orig_getter()
+
+                    def counting_op(*args, **kwargs):
+                        calls[0] += 1
+                        return orig_op(*args, **kwargs)
+
+                    nvo._get_fp4_quantize_op = lambda: counting_op
+                    mq._get_fp4_quantize_op = lambda: counting_op
+
+                try:
+                    with torch.no_grad():
+                        calls[0] = 0
+                        g_ref = gate(x)[0]
+                        u_ref = up(x)[0]
+                        sep_calls = calls[0]
+
+                        calls[0] = 0
+                        shared = try_apply_shared_nvfp4_pair(gate, up, x)
+                        shared_calls = calls[0]
+                finally:
+                    if per_token:
+                        flashinfer.nvfp4_quantize = orig_fi
+                        nvo._CACHED_PER_TOKEN_OPS = (orig_q, sf_layout, fp4_gemm)
+                    else:
+                        nvo._get_fp4_quantize_op = orig_getter
+                        mq._get_fp4_quantize_op = orig_getter
+
+                self.assertIsNotNone(shared)
+                g_sh, u_sh = shared
+                self.assertEqual(sep_calls, 2)
+                self.assertEqual(shared_calls, 1)
+                self.assertTrue(torch.equal(g_ref, g_sh))
+                self.assertTrue(torch.equal(u_ref, u_sh))
+
+                # Unquantized layer (e.g., edge block) safely falls back.
+                gate.nvfp4_online_quantized = False
+                self.assertIsNone(try_apply_shared_nvfp4_pair(gate, up, x))
+                gate.nvfp4_online_quantized = True
+
+                # Hooked layer safely falls back.
+                handle = gate.register_forward_hook(lambda m, i, o: o)
+                try:
+                    self.assertIsNone(try_apply_shared_nvfp4_pair(gate, up, x))
+                finally:
+                    handle.remove()
+
+                # Subclassed/adapter-wrapped layer safely falls back.
+                class _AdapterWrapped(ReplicatedLinear):
+                    pass
+
+                wrapped = _AdapterWrapped(
+                    256,
+                    512,
+                    bias=False,
+                    params_dtype=torch.bfloat16,
+                    quant_config=cfg,
+                    prefix="transformer_blocks.3.img_mlp.gate_layer",
+                ).cuda()
+                with torch.no_grad():
+                    wrapped.quant_method.process_weights_after_loading(wrapped)
+                self.assertIsNone(try_apply_shared_nvfp4_pair(wrapped, up, x))
 
 
 if __name__ == "__main__":

@@ -27,7 +27,9 @@ import torch.nn.functional as F
 from torch.nn import Parameter
 
 from sglang.multimodal_gen.runtime.layers.linear import (
+    ColumnParallelLinear,
     LinearBase,
+    ReplicatedLinear,
     UnquantizedLinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
@@ -435,10 +437,171 @@ class NVFP4PerTokenLinearMethod(_SrtNvFp4OnlineLinearMethod):
             self.quant_config.note_quantized(bf16_bytes)
 
 
+_CACHED_PER_TOKEN_OPS = None
+_SHARED_LINEAR_TYPES = (ColumnParallelLinear, ReplicatedLinear)
+
+
+def _get_per_token_fp4_ops():
+    global _CACHED_PER_TOKEN_OPS
+    if _CACHED_PER_TOKEN_OPS is None:
+        from flashinfer import SfLayout, nvfp4_quantize
+
+        from sglang.srt.layers.quantization.modelopt_quant import fp4_gemm
+
+        _CACHED_PER_TOKEN_OPS = (nvfp4_quantize, SfLayout.layout_128x4, fp4_gemm)
+    return _CACHED_PER_TOKEN_OPS
+
+
+def _get_pair_weight_scale_2(
+    layer_a: torch.nn.Module,
+    layer_b: torch.nn.Module,
+) -> torch.Tensor:
+    w2_a = layer_a.weight_scale_2
+    w2_b = layer_b.weight_scale_2
+    cached = getattr(layer_a, "_nvfp4_pair_w2_cache", None)
+    if (
+        cached is not None
+        and cached[0] is w2_a
+        and cached[1] is w2_b
+        and cached[2] == w2_a._version
+        and cached[3] == w2_b._version
+        and cached[4].device == w2_a.device
+    ):
+        return cached[4]
+    pair = torch.stack((w2_a.reshape(()), w2_b.reshape(()))).unsqueeze(1)
+    layer_a._nvfp4_pair_w2_cache = (w2_a, w2_b, w2_a._version, w2_b._version, pair)
+    return pair
+
+
+def try_apply_shared_nvfp4_pair(
+    layer_a: torch.nn.Module,
+    layer_b: torch.nn.Module,
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Share online NVFP4 activation quantization across two sibling projections.
+
+    Both layers receive the exact same quantized activation tensor and block
+    scales while preserving each layer's own weight scale, bias, and GEMM.
+    Returns ``None`` when either layer is unquantized, wrapped by an adapter
+    or hook, or has an incompatible quantization layout.
+    """
+    if (
+        type(layer_a) not in _SHARED_LINEAR_TYPES
+        or type(layer_b) not in _SHARED_LINEAR_TYPES
+        or not x.is_cuda
+        or x.dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return None
+    method_a = layer_a.quant_method
+    method_b = layer_b.quant_method
+    if (
+        type(method_a) is not type(method_b)
+        or not getattr(layer_a, "nvfp4_online_quantized", False)
+        or not getattr(layer_b, "nvfp4_online_quantized", False)
+        or getattr(layer_a, "gather_output", False)
+        or getattr(layer_b, "gather_output", False)
+        or getattr(layer_a, "skip_bias_add", False)
+        or getattr(layer_b, "skip_bias_add", False)
+        or layer_a._forward_pre_hooks
+        or layer_b._forward_pre_hooks
+        or layer_a._forward_hooks
+        or layer_b._forward_hooks
+        or layer_a.weight.device != x.device
+        or layer_b.weight.device != x.device
+    ):
+        return None
+
+    if isinstance(method_a, NVFP4PerTokenLinearMethod):
+        if (
+            layer_a.weight.dtype != torch.uint8
+            or layer_b.weight.dtype != torch.uint8
+            or not hasattr(layer_a, "input_global_scale_inv")
+            or not hasattr(layer_b, "input_global_scale_inv")
+            or layer_a.input_global_scale_inv.device != x.device
+            or layer_b.input_global_scale_inv.device != x.device
+        ):
+            return None
+        nvfp4_quantize, sf_layout, fp4_gemm = _get_per_token_fp4_ops()
+        x_2d = x.reshape(-1, x.shape[-1])
+        x_fp4, x_scale, act_scale = nvfp4_quantize(
+            x_2d,
+            layer_a.input_global_scale_inv,
+            sfLayout=sf_layout,
+            per_token_activation=True,
+            backend="cute-dsl",
+            out_scale=None,
+            # FlashInfer < 0.7.6 (flashinfer#7288): scalar-alpha PDL race on bs=1 CUDA graph.
+            enable_pdl=False if x_2d.shape[0] == 1 else None,
+        )
+        alphas = act_scale.unsqueeze(0) * _get_pair_weight_scale_2(layer_a, layer_b)
+        out_a = fp4_gemm(
+            x_fp4,
+            layer_a.weight.T,
+            x_scale,
+            layer_a.weight_scale.T,
+            alphas[0],
+            x.dtype,
+            layer_a.weight.shape[0],
+        )
+        if layer_a.bias is not None:
+            out_a = out_a + layer_a.bias
+        out_b = fp4_gemm(
+            x_fp4,
+            layer_b.weight.T,
+            x_scale,
+            layer_b.weight_scale.T,
+            alphas[1],
+            x.dtype,
+            layer_b.weight.shape[0],
+        )
+        if layer_b.bias is not None:
+            out_b = out_b + layer_b.bias
+        return (
+            out_a.view(*x.shape[:-1], layer_a.weight.shape[0]),
+            out_b.view(*x.shape[:-1], layer_b.weight.shape[0]),
+        )
+
+    if isinstance(method_a, NVFP4OnlineLinearMethod):
+        if (
+            getattr(layer_a, "input_is_parallel", False)
+            != getattr(layer_b, "input_is_parallel", False)
+            or getattr(layer_a, "tp_size", 1) != getattr(layer_b, "tp_size", 1)
+            or getattr(layer_a, "fp4_gemm_backend", None)
+            != getattr(layer_b, "fp4_gemm_backend", None)
+        ):
+            return None
+        x_2d = x.reshape(-1, x.shape[-1])
+        input_scale = _activation_scale(layer_a, x_2d)
+        x_fp4, x_scale = _get_fp4_quantize_op()(
+            x_2d, input_scale, is_global_scale_inversed=True
+        )
+        alphas = input_scale * _get_pair_weight_scale_2(layer_a, layer_b)
+        out_a = apply_nvfp4_gemm_prequantized(
+            layer_a,
+            x_fp4,
+            x_scale,
+            x.dtype,
+            layer_a.bias,
+            alpha=alphas[0],
+        ).view(*x.shape[:-1], layer_a.output_size_per_partition)
+        out_b = apply_nvfp4_gemm_prequantized(
+            layer_b,
+            x_fp4,
+            x_scale,
+            x.dtype,
+            layer_b.bias,
+            alpha=alphas[1],
+        ).view(*x.shape[:-1], layer_b.output_size_per_partition)
+        return out_a, out_b
+
+    return None
+
+
 __all__ = [
     "NVFP4OnlineConfig",
     "NVFP4OnlineLinearMethod",
     "NVFP4PerTokenLinearMethod",
     "default_exclusion_reason",
     "quantize_weight_nvfp4",
+    "try_apply_shared_nvfp4_pair",
 ]

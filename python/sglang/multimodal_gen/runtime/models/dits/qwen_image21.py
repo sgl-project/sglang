@@ -62,6 +62,9 @@ from sglang.multimodal_gen.runtime.layers.quantization.convrot.kitchen import (
     ConvRotInt8ComfyKitchenLinearMethod,
     comfy_kitchen_swiglu_mlp,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.nvfp4_online import (
+    try_apply_shared_nvfp4_pair,
+)
 from sglang.multimodal_gen.runtime.layers.rotary_embedding.utils import rope_positions
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
@@ -625,7 +628,11 @@ class QwenImage21FeedForward(nn.Module):
             return comfy_kitchen_swiglu_mlp(
                 x, *packed, self.gate_layer.quant_method.group_size, self.out
             )
-        gate, value = self.gate_layer(x)[0], self.proj(x)[0]
+        shared = try_apply_shared_nvfp4_pair(self.gate_layer, self.proj, x)
+        if shared is not None:
+            gate, value = shared
+        else:
+            gate, value = self.gate_layer(x)[0], self.proj(x)[0]
         if _is_cuda and gate.dtype is torch.bfloat16:
             hidden = _SILU_MUL_FUSION.run(
                 lambda: fused_silu_mul_bitexact(gate, value),
