@@ -84,6 +84,11 @@ _TRIAL_TOKEN_BYTES = 8
 # CPU time a trial may use before its average cost per token is judged, so a
 # reallocation spike of a cheap grammar is not mistaken for its steady cost.
 _TRIAL_GRACE_S = 1.0
+_TOO_EXPENSIVE = (
+    "too expensive to enforce, matching it takes more than "
+    f"{_MAX_TOKEN_COST_S * 1000:g} ms per token. "
+    "Simplify its nested or ambiguous repetitions."
+)
 
 
 def _iter_text_constraints(spec: Any) -> Iterator[Tuple[str, str]]:
@@ -159,10 +164,20 @@ class XGrammarGrammar(BaseGrammarObject):
         self.grammar_stats = grammar_stats
         self.batch_matcher = batch_matcher
 
+    def _timed(self, call: Callable, *args):
+        """Run one matcher call of a decode step and flag the grammar when it took
+        too long. The trial at compile time matches only the start of an output, so
+        a costly part behind a long prefix or in another branch shows up here."""
+        start = time.thread_time()
+        result = call(*args)
+        if time.thread_time() - start > _MAX_TOKEN_COST_S:
+            self.error = f"The grammar is {_TOO_EXPENSIVE}"
+        return result
+
     def accept_token(self, token: int):
         if not self.is_terminated():
             self.current_token = token
-            accepted = self.matcher.accept_token(token)
+            accepted = self._timed(self.matcher.accept_token, token)
             if not accepted:
                 # log for debugging
                 raise ValueError(
@@ -207,7 +222,7 @@ class XGrammarGrammar(BaseGrammarObject):
         return _allocate_token_bitmask(vocab_size, batch_size)
 
     def fill_vocab_mask(self, vocab_mask: torch.Tensor, idx: int) -> None:
-        self.matcher.fill_next_token_bitmask(vocab_mask, idx)
+        self._timed(self.matcher.fill_next_token_bitmask, vocab_mask, idx)
 
     def fill_vocab_mask_batched(
         self, entries: List[GrammarRow], vocab_mask: torch.Tensor
@@ -472,11 +487,7 @@ class XGrammarGrammarBackend(BaseGrammarBackend):
             key=key, ctx=grammar.ctx
         ):
             logger.error(f"Rejecting too expensive {key[0]} grammar: {key[1][:1000]}")
-            return InvalidGrammarObject(
-                "too expensive to enforce, matching it takes more than "
-                f"{_MAX_TOKEN_COST_S * 1000:g} ms per token. "
-                "Simplify its nested or ambiguous repetitions."
-            )
+            return InvalidGrammarObject(_TOO_EXPENSIVE)
         return grammar
 
     def _is_too_expensive(self, key: Tuple[str, str], ctx: CompiledGrammar) -> bool:

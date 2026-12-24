@@ -4976,6 +4976,35 @@ class Scheduler(
                             )
                         )
 
+        # A request whose grammar got too slow to enforce leaves the same way. Every
+        # rank runs the matcher, but their clocks do not agree on the step it
+        # crossed the limit.
+        pending = {abort.rid for abort in aborts}
+        for batch in self._collect_inflight_batches():
+            if batch is None or not batch.has_grammar:
+                continue
+            for req in batch.reqs:
+                if (
+                    req.grammar is None
+                    or not req.grammar.error
+                    or req.rid in pending
+                    or req.finished()
+                    or req.to_finish is not None
+                ):
+                    continue
+                pending.add(req.rid)
+                aborts.append(
+                    AbortReq(
+                        rid=req.rid,
+                        abort_message=req.grammar.error,
+                        finished_reason={
+                            "type": "abort",
+                            "status_code": HTTPStatus.BAD_REQUEST,
+                            "message": req.grammar.error,
+                        },
+                    )
+                )
+
         return aborts
 
     def handle_embedding_request(
@@ -7838,11 +7867,13 @@ class Scheduler(
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
                 if recv_req.abort_message:
-                    # Timeout aborts carry an SLA message + 503 for the client.
+                    # Aborts the scheduler decided on carry a message and a status
+                    # for the client: 503 for a timeout.
+                    status_code = (recv_req.finished_reason or {}).get(
+                        "status_code", HTTPStatus.SERVICE_UNAVAILABLE
+                    )
                     req.request_finish(
-                        FINISH_ABORT(
-                            recv_req.abort_message, HTTPStatus.SERVICE_UNAVAILABLE
-                        )
+                        FINISH_ABORT(recv_req.abort_message, status_code)
                     )
                 else:
                     req.request_finish(FINISH_ABORT())

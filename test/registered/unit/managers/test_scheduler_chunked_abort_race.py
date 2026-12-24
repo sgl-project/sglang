@@ -165,6 +165,23 @@ class TestPendingChunkedAbortRace(CustomTestCase):
         self.assertEqual(abort_req.finished_reason, req.finished_reason.to_json())
         self.assertEqual(abort_req.finished_reason["message"], _TIMEOUT_MESSAGE)
 
+    def test_too_slow_grammar_aborts_its_request_with_a_400(self):
+        """A grammar flagged while generating leaves as a timeout does, with its
+        own message and status."""
+        slow, fine = _FakeReq("slow"), _FakeReq("fine")
+        slow.grammar = SimpleNamespace(error="The grammar is too expensive.")
+        fine.grammar = SimpleNamespace(error=None)
+        sched = _make_scheduler(None, chunked_req=None, running_reqs=[slow, fine])
+        sched.running_batch.has_grammar = True
+
+        (abort,) = sched._poll_timeout_aborts()
+        sched.abort_request(abort)
+
+        self.assertEqual(slow.to_finish.message, "The grammar is too expensive.")
+        self.assertEqual(slow.to_finish.status_code, 400)
+        self.assertIsNone(fine.to_finish)
+        self.assertEqual(sched._poll_timeout_aborts(), [])
+
     def test_timeout_abort_of_a_prefix_rid_sends_no_reason(self):
         """A timeout of `job_1` also matches `job_10` by prefix; `job_10` must not
         be told it timed out."""
