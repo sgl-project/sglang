@@ -36,6 +36,7 @@ register_op(
     "elementwise.row_scale_bf16", KernelBackend.JIT, spec.CUDA_ONLY, module="row_scale"
 )
 register_op("elementwise.row_sum", KernelBackend.JIT, spec.CUDA_ONLY)
+register_op("elementwise.clamp_max_bound", KernelBackend.TRITON, spec.CUDA_ONLY)
 register_op(
     "elementwise.apply_log_scaling_tau", KernelBackend.TRITON, module="row_scale"
 )
