@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.choices import (
     removed_choice_message,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     ep_offset_joiner_of,
     model_config_of,
     resolved_view,
@@ -660,6 +661,7 @@ def check_server_args(server_args: Any):
 
     validate_device_sampling_backend(cfg.sampling_backend, cfg.device)
     validate_device_lora_backend(cfg.lora_backend, cfg.device)
+    _check_deepseek_attention_backends(server_args, cfg)
 
     # grpc_port is None for HTTP-only launches, so the == comparison is
     # already False there; no explicit None check needed.
@@ -938,6 +940,50 @@ def validate_device_lora_backend(lora_backend: str, device: str) -> None:
         raise ValueError(
             f"--lora-backend intel_xpu requires --device xpu, got --device {device}"
         )
+
+
+def _check_deepseek_attention_backends(server_args: Any, cfg: Any) -> None:
+    prefill_backend, decode_backend = attention_backends_of(cfg)
+    has_main_deepseek_backend = "dsa" in (
+        prefill_backend,
+        decode_backend,
+    ) or "dsv4" in (prefill_backend, decode_backend)
+    has_draft_deepseek_backend = cfg.speculative_draft_attention_backend in (
+        "dsa",
+        "dsv4",
+    )
+    if not has_main_deepseek_backend and not has_draft_deepseek_backend:
+        return
+
+    if has_main_deepseek_backend:
+        from sglang.srt.connector import ConnectorType
+        from sglang.srt.utils.common import parse_connector_type
+
+        has_model_config = getattr(server_args, "_model_config", None) is not None
+        if has_model_config or (
+            cfg.model_path.lower() not in ("none", "dummy")
+            and parse_connector_type(cfg.model_path) != ConnectorType.INSTANCE
+        ):
+            from sglang.srt.arg_groups.attention_hook import (
+                validate_deepseek_attention_backends,
+            )
+
+            model_config = model_config_of(server_args)
+            validate_deepseek_attention_backends(
+                prefill_backend=prefill_backend,
+                decode_backend=decode_backend,
+                hf_config=model_config.hf_config,
+                head_dim=model_config.head_dim,
+                page_size=cfg.page_size,
+                device=cfg.device,
+            )
+
+    if has_draft_deepseek_backend:
+        from sglang.srt.arg_groups.speculative_hook import (
+            validate_deepseek_draft_attention_backend,
+        )
+
+        validate_deepseek_draft_attention_backend(server_args)
 
 
 def validate_ib_devices(device_str: Optional[str]) -> Optional[str]:
