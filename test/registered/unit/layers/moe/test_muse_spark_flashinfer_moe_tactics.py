@@ -1,5 +1,6 @@
-"""Shipped Muse Spark FlashInfer MoE tactics (routed FP4 and BF16 records): preloaded ahead of
-auto-saved user caches, skipped on a metadata mismatch, and only for Muse Spark target models."""
+"""Shipped Muse Spark FlashInfer MoE tactics (routed FP4 and BF16 records): preloaded in the
+managed autotune path ahead of auto-saved store entries, skipped when cache reuse is off or
+metadata mismatches, and scoped to Muse Spark target models."""
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -35,6 +36,21 @@ _ALLOWED_BACKENDS = {
     ),
 }
 _KEY = "('flashinfer::trtllm_fp4_block_scale_moe', 'MoERunner', ((128, 0),), ('Module', 8))"
+_DUMMY_OP = "sglang_test::muse_spark_shipped_tactics"
+_DUMMY_TIMES = {-1: 4.0, 0: 3.0, 1: 1.0, 2: 2.0}
+
+
+def _dummy_runner():
+    from flashinfer.autotuner import TunableRunner
+
+    class DummyRunner(TunableRunner):
+        def get_valid_tactics(self, inputs, profile):
+            return [0, 1, 2]
+
+        def forward(self, inputs, tactic=-1, do_preparation=False, **kwargs):
+            return inputs[0]
+
+    return DummyRunner()
 
 
 def _parse_tactic_key(key: str):
@@ -70,7 +86,7 @@ class TestShippedMoeTactics(CustomTestCase):
 
         self.tuner = AutoTuner.get()
         self.tuner.clear_cache()
-        self.addCleanup(self.tuner.clear_cache)
+        self.addCleanup(self._reset_tuner)
         self.metadata = _collect_metadata()
         shipped._tried.clear()
         self.addCleanup(shipped._tried.clear)
@@ -94,30 +110,31 @@ class TestShippedMoeTactics(CustomTestCase):
             context.__enter__()
             self.addCleanup(context.__exit__, None, None, None)
 
+    def _reset_tuner(self):
+        self.tuner.clear_cache()
+        self.tuner._managed_cache = None
+        self.tuner._managed_stores.clear()
+
     def _write(self, path, metadata, entries):
         path.write_text(json.dumps({"_metadata": metadata, **entries}))
 
-    def test_shipped_tactic_overrides_existing_user_cache(self):
-        other_key = _KEY.replace("128", "256")
-        self._write(self.file, self.metadata, {_KEY: ["MoERunner", [16, 67]]})
-        user_cache = self.dir / "user.json"
-        self._write(
-            user_cache,
-            self.metadata,
-            {
-                _KEY: ["MoERunner", [32, 109]],
-                other_key: ["MoERunner", [64, 99]],
-            },
-        )
+    def test_shipped_tactic_overrides_managed_store_and_respects_cache_disable(self):
+        from flashinfer import autotune_v2_reload
+        from flashinfer.autotuner import AutoTuner, TuningConfig
+
         runner = _runner()
+        managed_root = self.dir / "managed"
+        inputs = [torch.zeros(8, 16)]
+        config = TuningConfig()
+        profiled = []
+
+        def fake_profile(_self, _runner_obj, _inputs, tactic, _cfg, **_kw):
+            profiled.append(tactic)
+            return float(_DUMMY_TIMES[tactic])
+
         with (
             patch.object(
-                autotune, "uses_flashinfer_managed_autotune_cache", return_value=False
-            ),
-            patch.object(
-                autotune,
-                "flashinfer_autotune_cache_path",
-                return_value=user_cache,
+                autotune, "_process_managed_cache_root", return_value=managed_root
             ),
             patch.object(autotune, "get_flashinfer_autotune_skip_ops", return_value=set()),
             patch.object(
@@ -125,16 +142,62 @@ class TestShippedMoeTactics(CustomTestCase):
                 "get_exec",
                 return_value=SimpleNamespace(moe=SimpleNamespace(moe_runner_backend=_BACKEND)),
             ),
-            autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True),
+            patch.object(AutoTuner, "_profile_single_kernel", fake_profile),
             # TP 4 like the shipped file; a None CPU group keeps the timing reduction local.
             get_parallel().override(tp_group=SimpleNamespace(world_size=4, cpu_group=None)),
         ):
-            # Shipped tactic overrides the overlapping key while keeping other cached entries.
-            with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
-                self.assertEqual(self.tuner._file_configs[_KEY], ("MoERunner", (16, 67)))
-                self.assertEqual(
-                    self.tuner._file_configs[other_key], ("MoERunner", (64, 99))
+            # 1. Seed the managed store on disk with auto-tuned winner tactic=1 (no shipped file).
+            with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True):
+                with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
+                    _, chosen = self.tuner.choose_one(
+                        _DUMMY_OP, [_dummy_runner()], config, inputs
+                    )
+                self.assertEqual(chosen, 1)
+                self.assertTrue(profiled)
+
+            # Read the exact cache key persisted to the managed store on disk.
+            (entry_file,) = managed_root.rglob("entries/*.json")
+            dummy_key = json.loads(entry_file.read_text())["key"]
+
+            # 2. Simulate restart with a shipped file specifying tactic=2 for the same key.
+            self._write(self.file, self.metadata, {dummy_key: ["DummyRunner", 2]})
+            self._reset_tuner()
+            autotune_v2_reload()
+            shipped._tried.clear()
+            profiled.clear()
+
+            # Cache reuse on: shipped tactic (2) takes precedence over managed store (1),
+            # without re-profiling, and persists into serving after the context exits.
+            with autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(True):
+                with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
+                    _, chosen = self.tuner.choose_one(
+                        _DUMMY_OP, [_dummy_runner()], config, inputs
+                    )
+                self.assertEqual(chosen, 2)
+                self.assertFalse(profiled)
+                _, served = self.tuner.choose_one(
+                    _DUMMY_OP, [_dummy_runner()], config, inputs
                 )
+                self.assertEqual(served, 2)
+
+            # 3. Cache reuse off: shipped tactics are bypassed and fresh tuning picks 1.
+            self._reset_tuner()
+            autotune_v2_reload()
+            shipped._tried.clear()
+            profiled.clear()
+            fresh_root = self.dir / "managed_fresh"
+            with (
+                patch.object(
+                    autotune, "_process_managed_cache_root", return_value=fresh_root
+                ),
+                autotune.envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.override(False),
+            ):
+                with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
+                    _, chosen = self.tuner.choose_one(
+                        _DUMMY_OP, [_dummy_runner()], config, inputs
+                    )
+                self.assertEqual(chosen, 1)
+                self.assertTrue(profiled)
 
     def test_metadata_mismatch_falls_back_to_autotune(self):
         self._write(
