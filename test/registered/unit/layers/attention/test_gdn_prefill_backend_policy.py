@@ -391,6 +391,7 @@ class TestFlashInferGDNPrefillBackendPolicy(CustomTestCase):
         dispatcher = object.__new__(GDNKernelDispatcher)
         dispatcher.extend_kernel = extend_kernel
         backend = object.__new__(GDNAttnBackend)
+        backend.state_pool = None
         backend.kernel_dispatcher = dispatcher
         backend._track_mamba_state_extend = MagicMock()
         backend._convolve_prefill = lambda layer, batch, qkv, *_: qkv

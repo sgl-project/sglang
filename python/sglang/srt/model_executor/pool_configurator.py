@@ -237,6 +237,12 @@ def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
     return True
 
 
+def _get_dsa_pool_cls() -> type[DSATokenToKVPool]:
+    from sglang.srt.platforms import current_platform
+
+    return current_platform.get_kv_pool_cls(kind="dsa") or DSATokenToKVPool
+
+
 def _get_dsa_cache_layer_ids(kvc: KVCacheConfigurator, num_layers: int) -> list[int]:
     """Global layer ids represented by the local DSA pool's dense layer slots."""
     if kvc.mambaish_config and not kvc.is_draft_worker:
@@ -441,7 +447,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # host-expanded logical IDs.  Account for the entire dense
                     # address space that KVCacheConfigurator allocates below.
                     draft_loc_space_scale = parse_hisparse_config().host_to_device_ratio
-                if is_deepseek_dsa(kvc.model_config.hf_config):
+                from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+
+                if uses_sparse_mqa(kvc.model_config.hf_config):
+                    from sglang.srt.mem_cache.sparse_mqa_kv_pool import (
+                        SparseMqaTokenToKVPool,
+                    )
+
+                    # The repeated MTP block owns one KV layer, even at depth three.
+                    self._cell_size += SparseMqaTokenToKVPool.bytes_per_token(
+                        dtype=_eagle_draft_kv_cache_dtype(kvc), num_layers=1
+                    )
+                elif is_deepseek_dsa(kvc.model_config.hf_config):
                     draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
                     if (
                         self._fused_sparse_kv
@@ -580,6 +597,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if dcp_size is None:
             dcp_size = get_parallel().attn_dcp_size
 
+        from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+
+        if uses_sparse_mqa(model_config.hf_config):
+            from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+            return SparseMqaTokenToKVPool.bytes_per_token(
+                dtype=kv_cache_dtype, num_layers=effective_num_layers
+            )
         if kvc.modelslim_cache_layout is not None:
             cell_size = (
                 kvc.modelslim_cache_layout.bytes_per_token * effective_num_layers
@@ -844,8 +869,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         """``kv_cache_dtype`` is the main KV dtype the indexer sits next to,
         the runner's by default; a draft with its own dtype passes that."""
         index_head_dim = get_dsa_index_head_dim(kvc.model_config.hf_config)
+        pool_cls = _get_dsa_pool_cls()
         indexer_size_per_token = ceil_div(
-            DSATokenToKVPool.index_bytes_per_token_for(
+            pool_cls.index_bytes_per_token_for(
                 index_head_dim,
                 get_exec().kernel.enable_fp4_indexer
                 or get_exec().kernel.enable_dsa_fp4_indexer,
@@ -853,7 +879,7 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             get_dsa_index_kpool(kvc.model_config.hf_config),
         )
         element_size = torch._utils._element_size(
-            DSATokenToKVPool.index_k_with_scale_buffer_dtype
+            pool_cls.index_k_with_scale_buffer_dtype
         )
         dtype = kvc.kv_cache_dtype if kv_cache_dtype is None else kv_cache_dtype
         if _is_npu:
@@ -1098,14 +1124,15 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             self._full_per_token = full_kv_elements * kv_size
             if is_deepseek_dsa(model_config.hf_config):
                 index_head_dim = get_dsa_index_head_dim(model_config.hf_config)
+                pool_cls = _get_dsa_pool_cls()
                 index_elements = ceil_div(
-                    DSATokenToKVPool.index_bytes_per_token_for(
+                    pool_cls.index_bytes_per_token_for(
                         index_head_dim, get_exec().kernel.enable_fp4_indexer
                     ),
                     get_dsa_index_kpool(model_config.hf_config),
                 )
                 self._full_per_token += index_elements * torch._utils._element_size(
-                    DSATokenToKVPool.index_k_with_scale_buffer_dtype
+                    pool_cls.index_k_with_scale_buffer_dtype
                 )
             self._swa_per_token = swa_kv_elements * kv_size
         else:
