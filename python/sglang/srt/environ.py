@@ -893,11 +893,6 @@ class Envs:
     # computed dynamically at runtime based on cpu_count; see disaggregation backends.
     SGLANG_DISAGGREGATION_THREAD_POOL_SIZE = EnvInt(None)
     SGLANG_DISAGGREGATION_QUEUE_SIZE = EnvInt(4)
-    # PD DCP pack: skip ordering each gather after the transfer worker's current
-    # stream, which on the legacy default stream waits for the running forward.
-    SGLANG_DCP_PACK_SKIP_PRODUCER_WAIT = EnvBool(False)
-    # Priority of the PD DCP pack gather stream (negative is higher; 0 keeps default).
-    SGLANG_DCP_PACK_STREAM_PRIORITY = EnvInt(0)
     SGLANG_DISAGG_CUSTOMIZED_INFO_MAX_BYTES = EnvInt(0)
     # Enable on both P and D with the same --sampling-mask-max-tokens value.
     SGLANG_ENABLE_DISAGG_SAMPLING_MASK = EnvBool(False)

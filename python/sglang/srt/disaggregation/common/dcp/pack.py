@@ -85,23 +85,16 @@ def try_pack_dcp_src(
         else None
     )
     gather_stream = pack_buffer.get_gather_stream()
-    skip_producer_wait = pack_buffer.skips_producer_wait()
-    if not skip_producer_wait:
-        gather_stream.wait_stream(pack_buffer.producer_stream())
+    # The gather is not ordered against the worker thread's current stream.
+    # That stream is the legacy default one, whose event waits for every
+    # blocking stream's queued work, which includes the running prefill
+    # forward, four times per chunk; TransferKVChunk.wait_event, synchronized
+    # before the gather, is what orders it. The row-index copy goes on the
+    # gather stream, still before the gather it feeds.
+    with device_stream_context(gather_stream):
         row_indices = torch.as_tensor(
             src_token_indices, device=pack.device, dtype=torch.int64
         )
-    with device_stream_context(gather_stream):
-        if skip_producer_wait:
-            # The wait above is redundant: the worker thread's current stream is
-            # the legacy default stream, whose event waits for every blocking
-            # stream's queued work, i.e. the running prefill forward, and
-            # TransferKVChunk.wait_event already orders the gather. Skipping it
-            # puts the row-index copy on the gather stream, still before the
-            # gather it feeds.
-            row_indices = torch.as_tensor(
-                src_token_indices, device=pack.device, dtype=torch.int64
-            )
         if pack.device.type == "npu":
             pack_buffer.pack_rows(
                 active_ptrs, row_indices, pack, active_lens, active_src_lens
