@@ -164,6 +164,19 @@ _DEEPSEEK_R1_TEMPLATE = (
 )
 
 
+def test_qwen38_flash_next_effort_header_does_not_select_qwen4():
+    """Qwen3.8-Flash-Next must retain Qwen3 reasoning and XML tool parsing."""
+    template = (
+        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}"
+        "{%- if resolved_reasoning_effort == 'xhigh' %}"
+        "Reasoning effort is set to xhigh.{%- endif %}" + _QWEN35_TEMPLATE
+    )
+    force, config = detect_reasoning_pattern(template)
+    tokenizer = _DummyTokenizer([])
+    assert detect_reasoning_parser(template, tokenizer, config, force) == "qwen3"
+    assert detect_tool_call_parser(template, tokenizer, config, force) == "qwen3_coder"
+
+
 class TestTemplateManagerReasoningDetection(CustomTestCase):
     def _detect(self, template, vocab):
         force, config = detect_reasoning_pattern(template)
