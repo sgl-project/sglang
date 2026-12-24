@@ -60,6 +60,7 @@ class TestDefaultCheckpointSelection(CustomTestCase):
                 weight_loader_prefetch_checkpoints=False,
                 weight_loader_prefetch_num_threads=1,
                 weight_loader_drop_cache_after_load=False,
+                weight_loader_cooperative="auto",
             ),
         ):
             loaded = dict(self.loader._get_all_weights(self.config, self.model))
@@ -298,7 +299,249 @@ class TestDefaultModelLoader(CustomTestCase):
                     resolved_source=resolved_source,
                     startup_prefetch_started=True,
                     startup_prefetch_active=True,
+                    allow_cooperative=True,
                 )
+
+
+class TestCooperativeReadAhead(CustomTestCase):
+    def test_explicit_limit_does_not_need_the_host_memory_limit(self):
+        """A host whose cgroup cannot be read must still start when the user
+        sets max_inflight_bytes; without it, the error names that setting."""
+
+        def unreadable_cgroup():
+            raise RuntimeError("Cannot locate the process memory cgroup")
+
+        with patch.object(loader_mod, "host_memory_headroom_bytes", unreadable_cgroup):
+            self.assertEqual(
+                loader_mod._cooperative_inflight_bytes({"max_inflight_bytes": 7}), 7
+            )
+            with self.assertRaisesRegex(RuntimeError, "max_inflight_bytes"):
+                loader_mod._cooperative_inflight_bytes({})
+
+    def test_default_splits_host_memory_over_dp_replicas_too(self):
+        """Each --dp-size replica is its own world of TP ranks that all pin
+        read-ahead on the same host: TP2 x DP4 on one node is 8 ranks, not 2."""
+        headroom = 64 << 30
+        with (
+            patch.object(
+                loader_mod, "host_memory_headroom_bytes", return_value=headroom
+            ),
+            patch.object(
+                loader_mod,
+                "get_parallel",
+                return_value=SimpleNamespace(dp_size=4, nnodes=1),
+            ),
+            patch.object(torch.distributed, "get_world_size", return_value=2),
+        ):
+            self.assertEqual(
+                loader_mod._cooperative_inflight_bytes({}), headroom // (4 * 8)
+            )
+
+
+class TestCooperativeAutoSelection(CustomTestCase):
+    def test_auto_rules_match_verified_combinations_only(self):
+        self.assertTrue(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="DeepseekV4ForCausalLM",
+                tp_size=8,
+                nnodes=2,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="DeepseekV4ForCausalLM",
+                tp_size=8,
+                nnodes=1,
+                target="cuda",
+            )
+        )
+        self.assertTrue(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="NemotronHForCausalLM",
+                tp_size=8,
+                nnodes=1,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="NemotronHForCausalLM",
+                tp_size=1,
+                nnodes=1,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="LlamaForCausalLM",
+                tp_size=8,
+                nnodes=2,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="NemotronHForCausalLM",
+                tp_size=8,
+                nnodes=2,
+                target=None,
+            )
+        )
+
+    def test_group_selection_respects_mode_and_vram_guard(self):
+        group = SimpleNamespace(world_size=8, device_group=None, cpu_group=None)
+        source = loader_mod.DefaultModelLoader.Source(
+            model_or_path="/tmp/fake",
+            revision=None,
+            streams_checkpoint_weights=lambda: True,
+            model_class_name="NemotronHForCausalLM",
+        )
+        with (
+            patch.object(loader_mod, "_cooperative_load_target", return_value="cuda"),
+            patch.object(
+                loader_mod, "model_parallel_is_initialized", return_value=True
+            ),
+            patch.object(loader_mod, "get_tp_group", return_value=group),
+            patch.object(
+                loader_mod, "get_parallel", return_value=SimpleNamespace(nnodes=1)
+            ),
+            patch.object(
+                loader_mod, "cooperative_load_unsupported_reason", return_value=None
+            ),
+            patch.object(
+                loader_mod,
+                "cooperative_shard_manifest_digest",
+                return_value="digest-ok",
+            ),
+        ):
+            with self.assertRaises(ValueError):
+                loader_mod._cooperative_load_group(
+                    source=source, hf_weights_files=[], mode="invalid"
+                )
+            with patch.object(
+                loader_mod, "_local_cooperative_vram_headroom", return_value=1 << 30
+            ):
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="off"
+                    )
+                )
+                self.assertIs(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="auto"
+                    ),
+                    group,
+                )
+                self.assertIs(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="on"
+                    ),
+                    group,
+                )
+            with patch.object(
+                loader_mod, "_local_cooperative_vram_headroom", return_value=-1
+            ):
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="auto"
+                    )
+                )
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="on"
+                    )
+                )
+
+    def test_group_selection_rejects_divergent_ranks_and_single_node_tp_in_pp(self):
+        group = SimpleNamespace(world_size=2, device_group=None, cpu_group="fake_cpu")
+        source = loader_mod.DefaultModelLoader.Source(
+            model_or_path="/tmp/fake",
+            revision=None,
+            streams_checkpoint_weights=lambda: True,
+            model_class_name="DeepseekV4ForCausalLM",
+        )
+
+        def fake_all_gather(responses):
+            def _gather(out, _local, group=None):
+                for i, val in enumerate(responses):
+                    out[i] = val
+
+            return _gather
+
+        with (
+            patch.object(loader_mod, "_cooperative_load_target", return_value="cuda"),
+            patch.object(
+                loader_mod, "model_parallel_is_initialized", return_value=True
+            ),
+            patch.object(loader_mod, "get_tp_group", return_value=group),
+            patch.object(
+                loader_mod, "cooperative_load_unsupported_reason", return_value=None
+            ),
+            patch.object(
+                loader_mod,
+                "cooperative_shard_manifest_digest",
+                return_value="digest-a",
+            ),
+            patch.object(
+                loader_mod, "_local_cooperative_vram_headroom", return_value=1 << 30
+            ),
+        ):
+            # 2-node PP where this TP group sits on 1 node -> auto must reject.
+            with patch.object(
+                torch.distributed,
+                "all_gather_object",
+                side_effect=fake_all_gather(
+                    [
+                        (None, "digest-a", 1 << 30, "node-0"),
+                        (None, "digest-a", 1 << 30, "node-0"),
+                    ]
+                ),
+            ):
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="auto"
+                    )
+                )
+            # Divergent manifest digest across TP ranks -> must reject even in "on".
+            with patch.object(
+                torch.distributed,
+                "all_gather_object",
+                side_effect=fake_all_gather(
+                    [
+                        (None, "digest-a", 1 << 30, "node-0"),
+                        (None, "digest-b", 1 << 30, "node-1"),
+                    ]
+                ),
+            ):
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="on"
+                    )
+                )
+            # Matching 2-node TP group -> auto enables.
+            with patch.object(
+                torch.distributed,
+                "all_gather_object",
+                side_effect=fake_all_gather(
+                    [
+                        (None, "digest-a", 1 << 30, "node-0"),
+                        (None, "digest-a", 1 << 30, "node-1"),
+                    ]
+                ),
+            ):
+                self.assertIs(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="auto"
+                    ),
+                    group,
+                )
+
+    def test_lilicorr_gguf_loader_accepts_allow_cooperative_kwarg(self):
+        import inspect
+
+        sig = inspect.signature(loader_mod.LiLiCorrGGUFModelLoader._get_all_weights)
+        self.assertIn("allow_cooperative", sig.parameters)
 
 
 def _shard_loaders():

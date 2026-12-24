@@ -43,6 +43,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.auto_loader import WeightsMapper
+from sglang.srt.model_loader.deepseek_v4_names import (
+    remap_weight_name_to_dpsk_hf_format,
+)
+from sglang.srt.model_loader.weight_utils import streams_checkpoint_weights
 from sglang.srt.models import deepseek_v4_boundary as hc_boundary
 from sglang.srt.models.deepseek_common.utils import _is_cuda, _is_npu
 from sglang.srt.models.deepseek_v4 import (
@@ -322,8 +326,19 @@ class DeepseekV4ForCausalLMNextN(DeepseekV4ForCausalLM):
             hidden_states_before_norm=pre_hc_head,
         )
 
+    @streams_checkpoint_weights()
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         super().load_weights(weights, is_nextn=True)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        # Lets the loader skip shards without the draft's layer; loaders that read
+        # whole shards (no mmap, cooperative load) would read the full checkpoint.
+        # Mirrors the nextn prefix check of DeepseekV4ForCausalLM.load_weights.
+        n = self.config.num_hidden_layers
+        remapped = remap_weight_name_to_dpsk_hf_format(
+            name, is_nextn=True, num_hidden_layers=n
+        )
+        return not remapped.startswith(f"model.layers.{0 if n == 1 else n}.")
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
         super().post_load_weights(is_nextn=True, weight_names=weight_names)

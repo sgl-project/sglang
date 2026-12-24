@@ -13,7 +13,9 @@ import hashlib
 import itertools
 import json
 import logging
+import math
 import os
+import queue
 import re
 import struct
 import tempfile
@@ -21,6 +23,7 @@ import threading
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     Generator,
@@ -1623,6 +1626,710 @@ def fastsafetensors_weights_iterator(
         if drop_cache_after_load:
             for loaded_file in rank_file_map.get(rank, []):
                 _drop_file_cache_after_load(loaded_file)
+
+
+_SAFETENSORS_DTYPES = {
+    "F64": torch.float64,
+    "F32": torch.float32,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "I64": torch.int64,
+    "I32": torch.int32,
+    "I16": torch.int16,
+    "I8": torch.int8,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+    "F8_E4M3": torch.float8_e4m3fn,
+    "F8_E4M3FNUZ": torch.float8_e4m3fnuz,
+    "F8_E5M2": torch.float8_e5m2,
+    "F8_E5M2FNUZ": torch.float8_e5m2fnuz,
+    "F8_E8M0": torch.float8_e8m0fnu,
+    "F4": torch.float4_e2m1fn_x2,
+    "U16": torch.uint16,
+    "U32": torch.uint32,
+    "U64": torch.uint64,
+    "C64": torch.complex64,
+}
+# F4 packs two values per byte: the header shape counts values, while safetensors
+# returns float4_e2m1fn_x2 with the last dimension halved.
+_SAFETENSORS_VALUES_PER_ELEMENT = {"F4": 2}
+
+
+def streams_checkpoint_weights(unless: Optional[Callable[[Any], bool]] = None):
+    """Mark a model's ``load_weights`` as consuming the weights as a stream, copying
+    each tensor before taking the next and keeping none, so
+    ``--weight-loader-cooperative`` may pass it views of shared GPU shard copies.
+    ``unless(model)`` is True for configurations whose load collects the weights."""
+
+    def mark(load_weights):
+        load_weights.collects_checkpoint_weights = unless or (lambda model: False)
+        return load_weights
+
+    return mark
+
+
+def model_streams_checkpoint_weights(model: torch.nn.Module) -> bool:
+    # Read off the class's own load_weights, so an override that collects the
+    # weights does not inherit the mark of a streaming parent.
+    load_weights = getattr(type(model), "load_weights", None)
+    collects = getattr(load_weights, "collects_checkpoint_weights", None)
+    return collects is not None and not collects(model)
+
+
+_MAX_SAFETENSORS_HEADER_BYTES = 100 << 20
+
+
+def _read_safetensors_header_bytes(path: str) -> Tuple[bytes, int]:
+    """Read raw safetensors JSON header bytes and file size with bounds checks."""
+    with open(path, "rb") as f:
+        file_size = os.fstat(f.fileno()).st_size
+        prefix = f.read(8)
+        if len(prefix) != 8:
+            raise ValueError(f"{path}: truncated safetensors header length")
+        (header_len,) = struct.unpack("<Q", prefix)
+        if header_len > _MAX_SAFETENSORS_HEADER_BYTES or 8 + header_len > file_size:
+            raise ValueError(
+                f"{path}: invalid safetensors header length {header_len} "
+                f"for file size {file_size}"
+            )
+        header_bytes = f.read(header_len)
+        if len(header_bytes) != header_len:
+            raise ValueError(
+                f"{path}: truncated safetensors header "
+                f"({len(header_bytes)} of {header_len} bytes)"
+            )
+    return header_bytes, file_size
+
+
+def _read_safetensors_header_dict(path: str) -> Tuple[dict, int, int]:
+    """Parse a safetensors header dict, returning ``(header, data_base, file_size)``."""
+    header_bytes, file_size = _read_safetensors_header_bytes(path)
+    header = json.loads(header_bytes)
+    if not isinstance(header, dict):
+        raise ValueError(f"{path}: safetensors header must be a JSON object")
+    return header, 8 + len(header_bytes), file_size
+
+
+def cooperative_shard_manifest_digest(hf_weights_files: List[str]) -> str:
+    """Digest of sorted shard basenames, sizes, and raw safetensors headers so
+    all TP ranks can verify they see an identical shard manifest before
+    entering collective broadcasts."""
+    hasher = hashlib.sha256()
+    for path in sorted(hf_weights_files):
+        header_bytes, file_size = _read_safetensors_header_bytes(path)
+        name_bytes = os.path.basename(path).encode("utf-8")
+        hasher.update(
+            struct.pack("<QQQ", len(name_bytes), file_size, len(header_bytes))
+        )
+        hasher.update(name_bytes)
+        hasher.update(hashlib.sha256(header_bytes).digest())
+    return hasher.hexdigest()
+
+
+def cooperative_load_unsupported_reason(hf_weights_files: List[str]) -> Optional[str]:
+    """Why the cooperative loader cannot parse these shards, or None if it can."""
+    for path in hf_weights_files:
+        try:
+            header, _, _ = _read_safetensors_header_dict(path)
+        except (OSError, ValueError) as exc:
+            return f"{path}: invalid safetensors header ({exc})"
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            if not isinstance(info, dict) or "dtype" not in info:
+                return f"{path}: malformed tensor metadata for {name}"
+            if info["dtype"] not in _SAFETENSORS_DTYPES:
+                return f"{path}: {name} has dtype {info['dtype']}"
+    return None
+
+
+# Minimum contiguous range per reader thread when splitting a shard across
+# workers: keeps per-fd kernel sequential read-ahead effective while allowing
+# multiple concurrent streams on high-latency storage (e.g. NFS/GPFS) or large shards.
+_COOPERATIVE_MIN_CHUNK_BYTES = 128 << 20
+_COOPERATIVE_CHUNK_ALIGN_BYTES = 1 << 20
+# Double-buffered pinned bounce block per reader slot when streaming to CUDA.
+# Avoids giant cold cudaHostAlloc stalls (e.g. 8 x 16 GiB = 128 GiB) and overlaps
+# storage reads with PCIe H2D transfers. Capped to _COOPERATIVE_MAX_BOUNCE_SLOTS
+# (max 512 MiB/rank) so high num_threads settings do not over-pin host RAM.
+_COOPERATIVE_BOUNCE_BYTES = 32 << 20
+_COOPERATIVE_MAX_BOUNCE_SLOTS = 8
+# Safety margin above the 3 overlapping GPU shard buffers (one owned read-ahead
+# shard + one current broadcast receive shard + one previously yielded shard
+# held by the consumer loop) required to stream directly to GPU.
+_COOPERATIVE_GPU_STREAM_HEADROOM_BYTES = 2 << 30
+
+
+def _read_exact(
+    f, view: memoryview, *, path: str, start: int, end: int, done_prefix: int = 0
+) -> None:
+    """Fill ``view`` completely from ``f`` or raise ``EOFError``."""
+    want = len(view)
+    got = 0
+    while got < want:
+        n = f.readinto(view[got:want])
+        if not n:
+            raise EOFError(
+                f"{path}: read {done_prefix + got} of {end - start} bytes "
+                f"at offset {start}"
+            )
+        got += n
+
+
+def _read_range_into_view(path: str, view: memoryview, start: int, end: int) -> None:
+    """Read ``[start, end)`` sequentially through its own file descriptor so the
+    kernel keeps per-fd sequential read-ahead intact."""
+    with open(path, "rb", buffering=0) as f:
+        if start:
+            f.seek(start)
+        _read_exact(f, view[start:end], path=path, start=start, end=end)
+
+
+class _PinnedBouncePool:
+    """Pool of double-buffered pinned host bounce pairs + dedicated CUDA copy
+    streams for overlapping storage/host reads with asynchronous PCIe H2D."""
+
+    def __init__(self, device: torch.device, num_slots: int, block_bytes: int) -> None:
+        self._device = device
+        self._num_slots = max(1, num_slots)
+        self._block_bytes = block_bytes
+        self._slots: queue.SimpleQueue = queue.SimpleQueue()
+        self._views: List[memoryview] = []
+        with torch.cuda.device(device):
+            for _ in range(self._num_slots):
+                b0 = torch.empty(block_bytes, dtype=torch.uint8, pin_memory=True)
+                b1 = torch.empty(block_bytes, dtype=torch.uint8, pin_memory=True)
+                v0 = memoryview(b0.numpy())
+                v1 = memoryview(b1.numpy())
+                self._views.extend((v0, v1))
+                self._slots.put(((b0, b1), (v0, v1), torch.cuda.Stream(device=device)))
+
+    def _stream_blocks(
+        self,
+        dst: torch.Tensor,
+        start: int,
+        end: int,
+        fill_block: Callable[[torch.Tensor, memoryview, int, int], None],
+        *,
+        ready_event: Optional[torch.cuda.Event] = None,
+    ) -> None:
+        """Stream ``[start, end)`` into ``dst[start:end]`` using one double-buffered
+        slot, calling ``fill_block(buf, view, pos, want)`` for each block."""
+        slot = self._slots.get()
+        bufs, views, stream = slot
+        events: List[Optional[torch.cuda.Event]] = [None, None]
+        pending_untracked_copy = False
+        try:
+            with torch.cuda.device(self._device):
+                if ready_event is not None:
+                    stream.wait_event(ready_event)
+                pos = start
+                idx = 0
+                while pos < end:
+                    if events[idx] is not None:
+                        events[idx].synchronize()
+                    want = min(self._block_bytes, end - pos)
+                    fill_block(bufs[idx], views[idx], pos, want)
+                    with torch.cuda.stream(stream):
+                        pending_untracked_copy = True
+                        dst[pos : pos + want].copy_(bufs[idx][:want], non_blocking=True)
+                        ev = torch.cuda.Event()
+                        ev.record(stream)
+                        events[idx] = ev
+                        pending_untracked_copy = False
+                    pos += want
+                    idx ^= 1
+        finally:
+            try:
+                if pending_untracked_copy:
+                    stream.synchronize()
+                for ev in events:
+                    if ev is not None:
+                        ev.synchronize()
+            finally:
+                self._slots.put(slot)
+
+    def stream_file_range(
+        self,
+        path: str,
+        dst: torch.Tensor,
+        start: int,
+        end: int,
+        *,
+        ready_event: Optional[torch.cuda.Event] = None,
+    ) -> None:
+        """Stream file bytes ``[start, end)`` directly into ``dst[start:end]``."""
+        with open(path, "rb", buffering=0) as f:
+            if start:
+                f.seek(start)
+            self._stream_blocks(
+                dst,
+                start,
+                end,
+                lambda _buf, view, pos, want: _read_exact(
+                    f,
+                    view[:want],
+                    path=path,
+                    start=start,
+                    end=end,
+                    done_prefix=pos - start,
+                ),
+                ready_event=ready_event,
+            )
+
+    def copy_host_tensor(
+        self,
+        host: torch.Tensor,
+        dst: torch.Tensor,
+        *,
+        ready_event: Optional[torch.cuda.Event] = None,
+    ) -> None:
+        """Copy a pageable host tensor into ``dst`` via a pinned bounce slot."""
+        self._stream_blocks(
+            dst,
+            0,
+            host.numel(),
+            lambda buf, _view, pos, want: buf[:want].copy_(host[pos : pos + want]),
+            ready_event=ready_event,
+        )
+
+    def close(self) -> None:
+        for view in self._views:
+            view.release()
+        self._views.clear()
+        self._slots = queue.SimpleQueue()
+
+
+def _read_file_into_buffer(path: str, pin_memory: bool) -> torch.Tensor:
+    size = os.path.getsize(path)
+    buffer = torch.empty(size, dtype=torch.uint8, pin_memory=pin_memory)
+    view = memoryview(buffer.numpy())
+    try:
+        _read_range_into_view(path, view, 0, size)
+    finally:
+        view.release()
+    return buffer
+
+
+def _cooperative_chunk_count(size: int, max_workers: int) -> int:
+    if max_workers <= 1 or size < 2 * _COOPERATIVE_MIN_CHUNK_BYTES:
+        return 1
+    return min(max_workers, size // _COOPERATIVE_MIN_CHUNK_BYTES)
+
+
+def _cooperative_chunk_ranges(size: int, num_chunks: int) -> List[Tuple[int, int]]:
+    align = min(_COOPERATIVE_CHUNK_ALIGN_BYTES, _COOPERATIVE_MIN_CHUNK_BYTES)
+    raw_chunk = (size + num_chunks - 1) // num_chunks
+    chunk_size = ((raw_chunk + align - 1) // align) * align
+    return [
+        (start, min(start + chunk_size, size)) for start in range(0, size, chunk_size)
+    ]
+
+
+def _has_gpu_stream_headroom(
+    device: torch.device, shard_bytes: int, max_shard_bytes: int
+) -> bool:
+    """True when free VRAM can hold an owned read-ahead shard, the current
+    broadcast receive shard, and a previously yielded shard with safety
+    headroom."""
+    free_vram, _ = torch.cuda.mem_get_info(device)
+    needed = shard_bytes + 2 * max_shard_bytes + _COOPERATIVE_GPU_STREAM_HEADROOM_BYTES
+    return free_vram >= needed
+
+
+def _submit_shard_read(
+    executor: concurrent.futures.Executor,
+    path: str,
+    size: int,
+    pin_memory: bool,
+    max_workers: int,
+) -> Callable[[], torch.Tensor]:
+    num_chunks = _cooperative_chunk_count(size, max_workers)
+    if num_chunks <= 1:
+        future = executor.submit(_read_file_into_buffer, path, pin_memory)
+        return future.result
+
+    buffer = torch.empty(size, dtype=torch.uint8, pin_memory=pin_memory)
+    view = memoryview(buffer.numpy())
+    futures = [
+        executor.submit(_read_range_into_view, path, view, start, end)
+        for start, end in _cooperative_chunk_ranges(size, num_chunks)
+    ]
+
+    def result() -> torch.Tensor:
+        first_exc: Optional[BaseException] = None
+        try:
+            for future in futures:
+                try:
+                    future.result()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+            if first_exc is not None:
+                raise first_exc
+            return buffer
+        finally:
+            view.release()
+
+    return result
+
+
+def _submit_shard_stream_to_device(
+    executor: concurrent.futures.Executor,
+    path: str,
+    size: int,
+    device: torch.device,
+    shard_pool,
+    bounce_pool: _PinnedBouncePool,
+    max_workers: int,
+) -> Callable[[], torch.Tensor]:
+    with _allocate_in(shard_pool, device):
+        dst = torch.empty(size, dtype=torch.uint8, device=device)
+    # Wait for the allocating stream to finish any prior work on recycled
+    # MemPool storage before dedicated copy streams write into dst.
+    ready_event = torch.cuda.Event()
+    ready_event.record(torch.cuda.current_stream(device))
+    num_chunks = _cooperative_chunk_count(
+        size, min(max_workers, bounce_pool._num_slots)
+    )
+    futures = [
+        executor.submit(
+            bounce_pool.stream_file_range,
+            path,
+            dst,
+            start,
+            end,
+            ready_event=ready_event,
+        )
+        for start, end in _cooperative_chunk_ranges(size, num_chunks)
+    ]
+
+    def result() -> torch.Tensor:
+        first_exc: Optional[BaseException] = None
+        for future in futures:
+            try:
+                future.result()
+            except BaseException as exc:
+                if first_exc is None:
+                    first_exc = exc
+        if first_exc is not None:
+            raise first_exc
+        return dst
+
+    return result
+
+
+def _prepare_shard_buffer(
+    *,
+    path: str,
+    host: Optional[torch.Tensor],
+    device: torch.device,
+    shard_pool,
+    bounce_pool: Optional[_PinnedBouncePool],
+) -> torch.Tensor:
+    """Allocate a shard buffer on ``device`` (populating it from ``host`` when
+    this rank owns the shard and read it into host memory)."""
+    with _allocate_in(shard_pool, device):
+        if host is not None and bounce_pool is not None:
+            buffer = torch.empty(host.numel(), dtype=torch.uint8, device=device)
+            ready_event = torch.cuda.Event()
+            ready_event.record(torch.cuda.current_stream(device))
+            bounce_pool.copy_host_tensor(host, buffer, ready_event=ready_event)
+            return buffer
+        if host is not None:
+            return host.to(device)
+        return torch.empty(os.path.getsize(path), dtype=torch.uint8, device=device)
+
+
+def _read_safetensors_header(path: str) -> Tuple[dict, int]:
+    """The header dict and the byte offset where tensor data starts."""
+    header, base, file_size = _read_safetensors_header_dict(path)
+    _check_safetensors_layout(header, data_bytes=file_size - base, path=path)
+    return header, base
+
+
+def _check_safetensors_layout(header: dict, *, data_bytes: int, path: str) -> None:
+    """Reject what safetensors rejects: invalid metadata, a size that does not
+    match the shape and dtype, and tensors that overlap, leave gaps or do not
+    fill the data section."""
+    spans = []
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        if not isinstance(info, dict):
+            raise ValueError(f"{path}: {name} metadata must be a JSON object")
+        dtype = info.get("dtype")
+        if dtype not in _SAFETENSORS_DTYPES:
+            raise ValueError(f"{path}: {name} has unsupported dtype {dtype!r}")
+        shape = info.get("shape")
+        if not isinstance(shape, list) or any(
+            not isinstance(dim, int) or isinstance(dim, bool) or dim < 0
+            for dim in shape
+        ):
+            raise ValueError(f"{path}: {name} has invalid shape {shape!r}")
+        offsets = info.get("data_offsets")
+        if (
+            not isinstance(offsets, (list, tuple))
+            or len(offsets) != 2
+            or any(
+                not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in offsets
+            )
+        ):
+            raise ValueError(f"{path}: {name} has invalid data_offsets {offsets!r}")
+        start, end = offsets
+        if start > end or end > data_bytes:
+            raise ValueError(
+                f"{path}: {name} data_offsets [{start}, {end}] out of range "
+                f"for {data_bytes} data bytes"
+            )
+        per_element = _SAFETENSORS_VALUES_PER_ELEMENT.get(dtype, 1)
+        if per_element > 1 and (not shape or shape[-1] % per_element != 0):
+            raise ValueError(
+                f"{path}: {name} shape {shape} last dim must be divisible by "
+                f"{per_element} for {dtype}"
+            )
+        values = math.prod(shape)
+        nbytes = values // per_element * _SAFETENSORS_DTYPES[dtype].itemsize
+        if values % per_element or end - start != nbytes:
+            raise ValueError(
+                f"{path}: {name} spans {end - start} bytes, but shape "
+                f"{shape} of {dtype} needs {nbytes}"
+            )
+        spans.append((start, end, name))
+    position = 0
+    for start, end, name in sorted(spans):
+        if start != position:
+            raise ValueError(
+                f"{path}: {name} starts at data byte {start}, expected {position}"
+            )
+        position = end
+    if position != data_bytes:
+        raise ValueError(f"{path}: tensors cover {position} of {data_bytes} bytes")
+
+
+def _safetensors_views(
+    buffer: torch.Tensor, header: dict, base: int
+) -> Dict[str, torch.Tensor]:
+    tensors = {}
+    for name, info in header.items():
+        if name == "__metadata__":
+            continue
+        start, end = info["data_offsets"]
+        raw = buffer[base + start : base + end]
+        dtype = _SAFETENSORS_DTYPES[info["dtype"]]
+        shape = list(info["shape"])
+        if shape:
+            shape[-1] //= _SAFETENSORS_VALUES_PER_ELEMENT.get(info["dtype"], 1)
+        try:
+            tensor = raw.view(dtype)
+        except RuntimeError:
+            # A misaligned offset cannot be reinterpreted in place.
+            tensor = raw.clone().view(dtype)
+        tensors[name] = tensor.reshape(shape)
+    return tensors
+
+
+def cooperative_safetensors_weights_iterator(
+    hf_weights_files: List[str],
+    *,
+    max_workers: int,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    broadcast: Callable[[torch.Tensor, int], object],
+    max_inflight_bytes: Optional[int] = None,
+    drop_cache_after_load: bool = False,
+    cpu_group: Optional[Any] = None,
+) -> Generator[Tuple[str, torch.Tensor], None, None]:
+    """Split the shards over a group of ranks that load the same checkpoint.
+
+    Rank ``i % world_size`` reads shard ``i`` (splitting large shards into
+    aligned contiguous chunks across independent file descriptors) and streams
+    it to ``device`` through small reusable pinned bounce buffers;
+    ``broadcast(buffer, src)`` hands it to the other ranks, so host memory sees
+    each shard once per group instead of once per rank. Every rank must consume
+    the iterator in full: each shard is one collective. Tensors are views of the
+    device copy of their shard. At most ``max_workers + 1`` own shards are read
+    ahead, and no more than ``max_inflight_bytes`` of host read-ahead unless a
+    single shard is larger.
+    """
+    is_cuda = device.type == "cuda"
+    # Owners go by position, so every rank needs the same order;
+    # SGLANG_SORT_WEIGHT_FILES staggers the file list per rank.
+    hf_weights_files = sorted(hf_weights_files)
+    owners = [i % world_size for i in range(len(hf_weights_files))]
+    own_files = collections.deque(
+        path for path, owner in zip(hf_weights_files, owners) if owner == rank
+    )
+    max_shard_bytes = max((os.path.getsize(p) for p in hf_weights_files), default=0)
+    # A private pool keeps other tensors out of the shard copies' segments; one that
+    # landed there would keep a whole freed segment from going back to the KV pool.
+    shard_pool = torch.cuda.MemPool() if is_cuda else None
+    bounce_slots = min(max(1, max_workers), _COOPERATIVE_MAX_BOUNCE_SLOTS)
+    bounce_pool = (
+        _PinnedBouncePool(device, bounce_slots, _COOPERATIVE_BOUNCE_BYTES)
+        if is_cuda and own_files
+        else None
+    )
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            reads: collections.deque = collections.deque()
+            inflight_bytes = 0
+
+            def read_ahead():
+                nonlocal inflight_bytes
+                while own_files and len(reads) <= max_workers:
+                    # When streaming directly to GPU, keep at most one owned
+                    # shard in flight per rank instead of spilling extra shards
+                    # into pageable host memory (which adds a host->bounce copy).
+                    if is_cuda and reads and reads[0][2]:
+                        return
+                    size = os.path.getsize(own_files[0])
+                    if (
+                        reads
+                        and max_inflight_bytes is not None
+                        and inflight_bytes + size > max_inflight_bytes
+                    ):
+                        return
+                    path = own_files.popleft()
+                    if (
+                        bounce_pool is not None
+                        and not reads
+                        and _has_gpu_stream_headroom(device, size, max_shard_bytes)
+                    ):
+                        read = _submit_shard_stream_to_device(
+                            executor,
+                            path,
+                            size,
+                            device,
+                            shard_pool,
+                            bounce_pool,
+                            max_workers,
+                        )
+                        reads.append((size, read, True))
+                        return
+                    read = _submit_shard_read(executor, path, size, False, max_workers)
+                    reads.append((size, read, False))
+                    inflight_bytes += size
+
+            pending_exc: Optional[BaseException] = None
+            try:
+                read_ahead()
+            except Exception as exc:
+                pending_exc = exc
+
+            for path, owner in zip(hf_weights_files, owners):
+                header = None
+                base = 0
+                buffer = None
+                host = None
+                local_exc: Optional[BaseException] = pending_exc
+                pending_exc = None
+                if local_exc is None:
+                    try:
+                        header, base = _read_safetensors_header(path)
+                        if owner == rank:
+                            size, read, on_device = reads.popleft()
+                            try:
+                                if on_device:
+                                    buffer = read()
+                                else:
+                                    host = read()
+                                    inflight_bytes -= size
+                            finally:
+                                # The closure holds the shard buffer too; the
+                                # release below can only return buffers nothing
+                                # references.
+                                del read
+                            if drop_cache_after_load:
+                                _drop_file_cache_after_load(path)
+                        if buffer is None:
+                            buffer = _prepare_shard_buffer(
+                                path=path,
+                                host=host,
+                                device=device,
+                                shard_pool=shard_pool,
+                                bounce_pool=bounce_pool,
+                            )
+                        del host
+                    except Exception as exc:
+                        local_exc = exc
+
+                if cpu_group is not None:
+                    local_err = (
+                        f"rank {rank}: {type(local_exc).__name__}: {local_exc}"
+                        if local_exc is not None
+                        else None
+                    )
+                    errors: List[Optional[str]] = [None] * world_size
+                    torch.distributed.all_gather_object(
+                        errors, local_err, group=cpu_group
+                    )
+                    if local_exc is not None:
+                        raise local_exc
+                    first_remote_err = next((e for e in errors if e is not None), None)
+                    if first_remote_err is not None:
+                        raise RuntimeError(
+                            f"Cooperative weight load aborted for {path}: "
+                            f"{first_remote_err}"
+                        )
+                elif local_exc is not None:
+                    raise local_exc
+
+                # TODO(@yz-wqf): Pipeline reads, broadcasts, and yields at sub-shard
+                # (chunk / tensor-group) granularity instead of whole-shard barriers:
+                # this overlaps I/O and collectives with Python load_weights() for
+                # checkpoints with tens of thousands of small tensors, and decouples
+                # peak GPU staging VRAM from single-shard size when VRAM is tight.
+                # TODO(@yz-wqf): Support direct object-storage streaming (S3/GCS)
+                # without FUSE mounts and expand opt-in beyond explicitly decorated
+                # @streams_checkpoint_weights models.
+                broadcast(buffer, owner)
+                # A view kept past the next yield pins the whole shard copy; loaders
+                # copy tensors they keep when marked as backed by reused buffers.
+                setattr(buffer.untyped_storage(), RUNAI_STREAMER_TENSOR_ATTR, True)
+                views = _safetensors_views(buffer, header=header, base=base)
+                del buffer
+                for name in sorted(views):
+                    tensor = views.pop(name)
+                    setattr(tensor, RUNAI_STREAMER_TENSOR_ATTR, True)
+                    yield name, tensor
+                    del tensor
+                if owner == rank:
+                    # Start streaming the next owned shard after this shard's GPU
+                    # copy is freed, so VRAM headroom reflects the freed shard.
+                    try:
+                        read_ahead()
+                    except Exception as exc:
+                        pending_exc = exc
+            if pending_exc is not None:
+                raise pending_exc
+    finally:
+        if bounce_pool is not None:
+            bounce_pool.close()
+            bounce_pool = None
+        if is_cuda:
+            _release_cached_pinned_memory()
+        # Dropping the pool lets the next empty_cache() return its segments, once the
+        # model holds no more views of the shard copies.
+        shard_pool = None
+        # TODO(perf): weight loaders fed device tensors leave freed temporaries cached,
+        # where a model built next (a NextN draft) can pin partly used segments that
+        # the KV pool then cannot have; an empty_cache() here would prevent it.
+
+
+def _allocate_in(pool, device: torch.device):
+    if pool is None:
+        return contextlib.nullcontext()
+    return torch.cuda.use_mem_pool(pool, device)
+
+
+def _release_cached_pinned_memory() -> None:
+    """Return the caching host allocator's free pinned blocks to the system."""
+    if hasattr(torch, "accelerator") and hasattr(torch.accelerator, "empty_host_cache"):
+        torch.accelerator.empty_host_cache()
+    elif hasattr(torch._C, "_host_emptyCache"):
+        torch._C._host_emptyCache()
 
 
 def buffered_multi_thread_safetensors_weights_iterator(

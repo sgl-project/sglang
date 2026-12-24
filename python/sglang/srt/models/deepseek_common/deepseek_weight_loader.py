@@ -334,6 +334,14 @@ class NextNDisabledConfig:
 NextNConfig = NextNEnabledConfig | NextNDisabledConfig
 
 
+def collects_weights_to_requantize(model) -> bool:
+    # do_load_weights then collects all weights to requantize some of them to FP8;
+    # the same conditions as _maybe_quant_weights_to_fp8_ue8m0.
+    return envs.SGLANG_NVFP4_CKPT_FP8_GEMM_IN_ATTN.get() or (
+        enable_nextn_moe_bf16_cast_to_fp8(model.quant_config)
+    )
+
+
 class DeepseekV2WeightLoaderMixin:
     """Mixin for loading weights in DeepSeek V2/V3 models."""
 

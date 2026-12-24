@@ -625,5 +625,6 @@ POSITIONAL_FIELD_ORDER = (
     "mscclpp_mode",
     "mscclpp_ep_layout",
     "disable_flash_rebalance",
+    "weight_loader_cooperative",
 )
 # fmt: on
