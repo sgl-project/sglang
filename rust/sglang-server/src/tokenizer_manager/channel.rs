@@ -14,12 +14,13 @@ use bytes::Bytes;
 use crate::message::request::SchedulerRequest;
 
 /// ToSchedulerTx: TokenizerManager → scheduler `recv_requests`.
-/// Producers are Rust TM workers; the single consumer is the Python thread.
+/// Intake is the sole producer and the Python thread the sole consumer.
 /// Carries [`SchedulerRequest`] (scalar msgpack header + named buffers), not a
 /// single msgpack blob, so no tensor ever goes through msgpack or gets copied.
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 pub struct ToSchedulerTx {
     tx: flume::Sender<SchedulerRequest>,
+    cap: usize,
     priority_tx: flume::Sender<SchedulerRequest>,
     pushed: Arc<PushedCounters>,
 }
@@ -40,6 +41,8 @@ pub struct ToSchedulerTx {
 pub struct PushedCounters {
     reqs: AtomicU64,
     tokens: AtomicU64,
+    /// The requests accepted and not pushed yet, also counted in `reqs`.
+    unpushed_reqs: AtomicU64,
 }
 
 impl PushedCounters {
@@ -52,10 +55,16 @@ impl PushedCounters {
         )
     }
 
+    /// The generation requests the frontend accepted and has not pushed yet.
+    pub fn unpushed_requests(&self) -> u64 {
+        self.unpushed_reqs.load(Ordering::SeqCst)
+    }
+
     /// Count a generation request the frontend accepted, with the
     /// `input_tokens` it has so far, until the returned [`Unpushed`] is
     /// dropped.
     pub fn accept(self: &Arc<Self>, input_tokens: u64) -> Unpushed {
+        self.unpushed_reqs.fetch_add(1, Ordering::SeqCst);
         self.add(1, input_tokens);
         Unpushed {
             counters: self.clone(),
@@ -90,6 +99,7 @@ pub struct Unpushed {
 impl Drop for Unpushed {
     fn drop(&mut self) {
         self.counters.sub(1, self.tokens);
+        self.counters.unpushed_reqs.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -116,7 +126,15 @@ impl ToSchedulerTx {
     /// caller can fail the request rather than block a worker thread.
     #[inline]
     pub fn try_push(&self, msg: SchedulerRequest) -> bool {
-        self.tx.try_send(msg).is_ok()
+        (self.cap == 0 || self.tx.len() < self.cap) && self.tx.try_send(msg).is_ok()
+    }
+
+    pub fn push_ordered_abort(&self, msg: SchedulerRequest) -> bool {
+        if self.cap == 0 || self.tx.is_empty() {
+            self.push_priority(msg)
+        } else {
+            self.tx.send(msg).is_ok()
+        }
     }
 
     /// [`try_push`](Self::try_push) for a generation request of
@@ -267,14 +285,20 @@ impl FromSchedulerRx {
     }
 }
 
-/// Build both halves of a bounded ring.
+/// Intake enforces the ring limit for ordinary requests so ordered aborts
+/// can always join the same FIFO. Zero capacity remains a rendezvous.
 pub fn to_scheduler(cap: usize) -> (ToSchedulerTx, ToSchedulerRx) {
-    let (tx, rx) = flume::bounded(cap);
+    let (tx, rx) = if cap == 0 {
+        flume::bounded(0)
+    } else {
+        flume::unbounded()
+    };
     let (priority_tx, priority_rx) = flume::unbounded();
     let (wake_tx, wake_rx) = flume::unbounded();
     (
         ToSchedulerTx {
             tx,
+            cap,
             priority_tx,
             pushed: Arc::default(),
         },
@@ -354,6 +378,17 @@ mod tests {
         rx.drain(2);
         assert!(tx.try_push(msg(b"control")));
         assert_eq!(pushed.get(), (2, 13));
+    }
+
+    #[test]
+    fn disconnect_bypasses_capacity_but_preserves_order_across_drains() {
+        let (tx, rx) = to_scheduler(1);
+        assert!(tx.try_push(msg(b"request")));
+        assert!(tx.push_ordered_abort(msg(b"abort")));
+        assert!(!tx.try_push(msg(b"full")));
+        assert_eq!(rx.drain(1)[0].header, b"request"[..]);
+        assert_eq!(rx.drain(1)[0].header, b"abort"[..]);
+        assert!(tx.try_push(msg(b"next")));
     }
 
     #[test]

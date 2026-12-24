@@ -96,6 +96,7 @@ fn report(
                 total_prefill_uncached_tokens: 0,
                 total_prefill_busy_us: 0,
             }),
+            telemetry: None,
         },
         at,
     );
@@ -430,6 +431,7 @@ async fn balanced_affinity_requires_both_thresholds_and_fresh_load() {
 async fn balanced_charges_capped_out_prefix_holders_only_their_uncached_tokens() {
     // The candidate cap keeps only the owner, but the alternative holds 7 of 8
     // tokens: 20 vs 5 + 1 switches, where charging the whole prompt would not.
+    // Pins load_factor so the assertion is about what each side is charged.
     let engines = [engine("owner", 0), engine("warm", 9)];
     let model = ModelId("m".into());
     let table = EngineReportedLoadTable::new();
@@ -440,6 +442,7 @@ async fn balanced_charges_capped_out_prefix_holders_only_their_uncached_tokens()
         table,
         AffinityConfig {
             mode: AffinityMode::Balanced,
+            load_factor: 2.0,
             load_gap: Some(10),
             cache_candidate_min_workers: 1,
             ..config()
@@ -462,6 +465,7 @@ async fn balanced_charges_capped_out_prefix_holders_only_their_uncached_tokens()
 async fn balanced_credits_the_prefix_once_per_batch() {
     // A 16-token batch whose longest prompt the owner fully caches: 30 + 8 vs
     // 0 + 16 switches, where crediting the whole batch (30 vs 16) would not.
+    // Pins load_factor so the assertion is about what each side is charged.
     let engines = [engine("owner", 0), engine("cold", 9)];
     let model = ModelId("m".into());
     let table = EngineReportedLoadTable::new();
@@ -472,6 +476,7 @@ async fn balanced_credits_the_prefix_once_per_batch() {
         table,
         AffinityConfig {
             mode: AffinityMode::Balanced,
+            load_factor: 2.0,
             load_gap: Some(10),
             ..config()
         },
@@ -511,6 +516,7 @@ async fn balanced_by_running_requests_uses_basic_load_and_default_gap() {
                     num_tokens: 10,
                     max_total_num_tokens: 100,
                     native_cache: None,
+                    telemetry: None,
                 },
                 Instant::now(),
             );

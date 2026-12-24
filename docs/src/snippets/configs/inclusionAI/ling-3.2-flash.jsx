@@ -45,12 +45,12 @@ export const config = {
   modelNames: { default: "inclusionAI/Ling-3.2-flash" },
 
   dockerImages: {
-    h200: "lmsysorg/sglang:ling-3.2-flash",
-    gb300: "lmsysorg/sglang:ling-3.2-flash",
-    b200: "lmsysorg/sglang:ling-3.2-flash",
-    "h20-3e": "lmsysorg/sglang:ling-3.2-flash",
-    h100: "lmsysorg/sglang:ling-3.2-flash",
-    h800: "lmsysorg/sglang:ling-3.2-flash",
+    h200: "lmsysorg/sglang:v1.0.1",
+    gb300: "lmsysorg/sglang:v1.0.1",
+    b200: "lmsysorg/sglang:v1.0.1",
+    "h20-3e": "lmsysorg/sglang:v1.0.1",
+    h100: "lmsysorg/sglang:v1.0.1",
+    h800: "lmsysorg/sglang:v1.0.1",
   },
 
   // The image targets NVIDIA GPUs.
@@ -76,7 +76,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\

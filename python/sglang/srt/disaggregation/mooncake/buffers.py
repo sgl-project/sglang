@@ -9,7 +9,16 @@ import msgspec
 import numpy as np
 import numpy.typing as npt
 
-from sglang.srt.disaggregation.transport.base import BufferKey
+from sglang.srt.disaggregation.transport.base import BufferDesc, BufferKey
+
+
+class MooncakeBufferDesc(msgspec.Struct, BufferDesc, frozen=True):
+    """A decode rank's Mooncake session and one base address per exported
+    buffer, in export order: KV, aux, each state type's, then the staging ring
+    when the decode has one. Not a wire format: each codec maps it to its own."""
+
+    session_id: str
+    bases: List[int]
 
 
 class BufferKind(enum.IntEnum):
@@ -72,6 +81,31 @@ class BufferKeys(msgspec.Struct, frozen=True):
                 for i, ptrs in enumerate(state_data_ptrs)
             ),
         )
+
+    def flat(self) -> List[MooncakeBufferKey]:
+        """Every key, in registration message order."""
+        keys = list(self.kv) + list(self.aux)
+        for state_keys in self.state:
+            keys += state_keys
+        return keys
+
+    def unflatten(
+        self, values: Sequence[int]
+    ) -> Tuple[List[int], List[int], List[List[int]]]:
+        """Split values given in flat() order back into the KV, aux and state
+        layout."""
+        expected = len(self.kv) + len(self.aux) + sum(len(keys) for keys in self.state)
+        if len(values) != expected:
+            raise ValueError(f"Expected {expected} buffer values, got {len(values)}")
+        offset = 0
+
+        def take(keys):
+            nonlocal offset
+            start = offset
+            offset += len(keys)
+            return list(values[start:offset])
+
+        return take(self.kv), take(self.aux), [take(keys) for keys in self.state]
 
     def pair(
         self,
