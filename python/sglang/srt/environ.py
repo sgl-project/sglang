@@ -1469,14 +1469,18 @@ class Envs:
     # --decode-attention-backend triton; gfx1250 with bf16 activations, no DCP
     # and qk_rope_head_dim > 0, else startup raises). "auto" is "triton" there,
     # else "asm". Explicit values are honored as-is.
-    # On gfx1250 without DCP, "asm" runs fp8 MLA decode on aiter's
-    # non-persistent page-64 asm kernel. That kernel reads seg-packed KV pages,
-    # so "asm" also switches the MLA pool to that layout; every pool reader and
-    # writer must go through the pool. Startup raises unless: --attention-backend
-    # aiter for prefill and decode, fp8_e4m3 KV, page size 64, a 512 + 64
-    # latent, 8/16/32/64/128 heads per rank, no speculative decoding, sliding
-    # window or sinks, no host KV pool (HiCache, decode KV offload, host_pool
-    # retraction), and no PD disaggregation.
+    # On gfx1250, "asm" runs fp8 MLA decode on aiter's non-persistent page-64
+    # asm kernel. That kernel reads seg-packed KV pages, so "asm" also switches
+    # the MLA pool to that layout; every pool reader and writer must go through
+    # the pool. Under DCP each rank keeps its token-interleaved shard in that
+    # layout and returns the LSE for the cross-rank merge; there "auto" also
+    # resolves to "asm" but keeps the DCP asm decode on token-major pages, so
+    # only an explicit "asm" selects this kernel. Startup raises unless:
+    # --attention-backend aiter for prefill and decode, fp8_e4m3 KV, page size
+    # 64, a 512 + 64 latent, 8/16/32/64/128 heads per rank (gathered over the
+    # DCP group), no speculative decoding, sliding window or sinks, no host KV
+    # pool (HiCache, decode KV offload, host_pool retraction), and no PD
+    # disaggregation.
     SGLANG_AITER_MLA_DECODE_BACKEND = EnvStr("auto")
     # Select the AITER MLA kernel for target verify, "asm" or "gluon".
     SGLANG_AITER_MLA_VERIFY_BACKEND = EnvStr("asm")

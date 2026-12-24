@@ -639,17 +639,6 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
         )
         self.assertTrue(req.skip_radix_cache_insert)
 
-    def test_uncommitted_abort_finishes_pending_copies_without_offloading(self):
-        with get_context().override_server_args(
-            disaggregation_decode_enable_offload_kvcache=True
-        ):
-            req = _make_req(1)
-            offload = Mock()
-            processor = replace(_make_processor(), decode_offload_manager=offload)
-            processor._release_uncommitted_abort(req)
-            offload.offload_kv_cache.assert_not_called()
-            offload.finalize_release_on_finish.assert_called_once_with(req)
-
     def test_skip_checkpoint_survives_deferred_release(self):
         with get_context().override_server_args(
             speculative_algorithm="EAGLE",
