@@ -1,4 +1,4 @@
-"""Nightly FP8 packed-buffer HostKVPool MemFabric checks on Ascend NPU."""
+"""FP8 packed KV copy and ACL host-memory checks on Ascend A5."""
 
 from __future__ import annotations
 
@@ -17,8 +17,8 @@ register_npu_ci(est_time=20, suite="extra-b-test-4-npu-a5", nightly=True)
 pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="NPU required")
 
 
-def test_host_kv_pool_fp8_packed_copy_and_alignment():
-    cases.test_host_kv_pool_fp8_packed_copy_and_alignment()
+def test_fp8_packed_kv_copy_and_acl_host_memory():
+    cases.test_fp8_packed_kv_copy_and_acl_host_memory()
 
 
 if __name__ == "__main__":

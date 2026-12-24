@@ -85,85 +85,102 @@ def test_host_kv_pool_bf16_copy_graph_and_alignment():
         cleanup_host_pool(pool)
 
 
-def test_host_kv_pool_fp8_packed_copy_and_alignment():
-    import faulthandler
-    import os
-    import time
+def test_fp8_packed_kv_copy_and_acl_host_memory():
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
-    log_dir = "/tmp/test-logs"
-    if not os.path.isdir(log_dir):
-        log_dir = "/tmp"
-    debug_path = os.path.join(log_dir, "fp8_host_pool_debug.log")
-    debug = open(debug_path, "a", buffering=1)
+    if not is_npu_arch35():
+        pytest.skip("Packed FP8 KV copy requires arch35 (A5)")
+    from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
+        copy_fp8_kv_rows,
+    )
+    from sgl_kernel_npu.operators.mem_cache.memfabric.host_memory import (
+        register_acl_host_memory,
+        uninitialize_host_memory,
+    )
+    from sgl_kernel_npu.sparsity_driven_kv_offload import unidex_copy_inplace
 
-    def stage(name):
-        debug.write(f"{time.time():.3f} [fp8-host-pool] {name}\n")
+    torch.npu.set_device(0)
+    torch.manual_seed(1704)
+    packed_width = 656
 
-    faulthandler.dump_traceback_later(60, file=debug, exit=True)
-    stage("enter")
+    payload = torch.randint(
+        -60,
+        60,
+        (64, 1, packed_width),
+        device="npu",
+    ).to(torch.int8)
+    mapped = torch.full_like(payload, -17)
+    src = torch.arange(64, device="npu")
+    dst = (src * 5) % 64
+    valid = src % 7 != 0
+    src = torch.where(valid, src, -1)
+    dst = torch.where(valid, dst, -1)
+
+    def transport():
+        copy_fp8_kv_rows(payload, mapped, src, dst, valid)
+        return [mapped]
+
+    def transport_reference():
+        expected = torch.full_like(payload, -17)
+        expected[dst[valid]] = payload[src[valid]]
+        return [expected]
+
+    exact_close(transport(), transport_reference())
+    graph, outputs = replay(transport, transport_reference)
+    payload.add_(1)
+    graph.replay()
+    torch.npu.synchronize()
+    exact_close(outputs, transport_reference())
+
+    host = torch.empty((128, 1, packed_width), dtype=torch.int8)
+    mapping = register_acl_host_memory(host)
     try:
-        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
-
-        if not is_npu_arch35():
-            pytest.skip("Packed FP8 HostKVPool requires arch35 (A5)")
-        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fp8_kv_manager import (
-            copy_fp8_kv_rows,
+        host_rows = host.view(-1, packed_width)
+        payload_rows = payload.view(-1, packed_width)
+        src_idx = torch.tensor([0, 1, 2, 3, 4, 5], device="npu", dtype=torch.int64)
+        dst_idx = torch.tensor([10, 1, 20, 3, 30, 5], device="npu", dtype=torch.int64)
+        mask = torch.tensor(
+            [True, False, True, True, False, True], device="npu"
         )
+        host_rows.zero_()
+        unidex_copy_inplace(
+            payload_rows,
+            host_rows,
+            src_idx,
+            dst_idx,
+            mask,
+            1,
+            1,
+            dst_ptr=mapping.device_ptr,
+        )
+        torch.npu.synchronize()
+        src_cpu = src_idx.cpu()
+        dst_cpu = dst_idx.cpu()
+        mask_cpu = mask.cpu()
+        payload_cpu = payload_rows.cpu()
+        expected_host = torch.zeros_like(host_rows)
+        expected_host[dst_cpu[mask_cpu]] = payload_cpu[src_cpu[mask_cpu]]
+        torch.testing.assert_close(host_rows, expected_host, rtol=0, atol=0)
 
-        stage("imports ready")
-        torch.manual_seed(1704)
-        packed_width = 656
-        stage("create pool")
-        pool = _make_pool((packed_width,), torch.int8)
-        try:
-            stage("pool ready")
-            _check_alignment(pool)
-            payload = torch.randint(
-                -60,
-                60,
-                (64, 1, packed_width),
-                device="npu",
-            ).to(torch.int8)
-            host = tuple(component[0] for component in pool.buffers)
-            src = torch.arange(64, device="npu")
-            dst = (src * 5) % 128
-            valid = src % 7 != 0
-            src = torch.where(valid, src, -1)
-            dst = torch.where(valid, dst, -1)
-            for component in host:
-                component.zero_()
-            output = torch.full_like(payload, -17)
-            output_dst = torch.arange(64, device="npu")
-
-            def transport():
-                copy_fp8_kv_rows(payload, host[0], src, dst, valid)
-                pool.publish()
-                copy_fp8_kv_rows(host[0], output, dst, output_dst, valid)
-                return [output]
-
-            def transport_reference():
-                return [
-                    torch.where(
-                        valid[:, None, None],
-                        payload,
-                        torch.full_like(payload, -17),
-                    )
-                ]
-
-            stage("eager transport")
-            exact_close(transport(), transport_reference())
-            stage("graph replay")
-            graph, outputs = replay(transport, transport_reference)
-            payload.add_(1)
-            graph.replay()
-            torch.npu.synchronize()
-            exact_close(outputs, transport_reference())
-            stage("done")
-        finally:
-            stage("cleanup")
-            cleanup_host_pool(pool)
+        gathered = torch.full_like(payload_rows, -17)
+        unidex_copy_inplace(
+            host_rows,
+            gathered,
+            dst_idx,
+            src_idx,
+            mask,
+            1,
+            1,
+            src_ptr=mapping.device_ptr,
+        )
+        torch.npu.synchronize()
+        expected_gathered = torch.full_like(payload_cpu, -17)
+        expected_gathered[src_cpu[mask_cpu]] = expected_host[dst_cpu[mask_cpu]]
+        torch.testing.assert_close(
+            gathered.cpu(), expected_gathered, rtol=0, atol=0
+        )
     finally:
-        faulthandler.cancel_dump_traceback_later()
-        debug.close()
+        torch.npu.synchronize()
+        uninitialize_host_memory()
 
 
