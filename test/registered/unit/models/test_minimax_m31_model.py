@@ -192,6 +192,7 @@ class TestMiniMaxM31DSparkDraft(CustomTestCase):
             get_parallel().override(tp_size=1, attn_tp_size=1, attn_tp_rank=0),
             set_default_torch_dtype(torch.bfloat16),
             torch.device(device),
+            patch("sglang.srt.layers.rotary_embedding.base._is_cpu", True),
         ):
             return DSparkMiniMaxDraftModel(config)
 
