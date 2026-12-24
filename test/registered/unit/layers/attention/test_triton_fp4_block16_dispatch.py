@@ -11,10 +11,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Unit tests for TritonAttnBackend FP4 block-16 dispatch, page_size gating, and caching."""
+"""Unit tests for TritonAttnBackend FP4-MX block-16 dispatch, layout gating, and caching."""
 
 from __future__ import annotations
 
+import logging
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -45,12 +46,29 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class _FakeCudaRawTensor:
-    """Minimal 3D CUDA-flagged raw KV buffer stub for CPU dispatch unit tests."""
+    """Minimal CUDA-flagged raw KV buffer stub for CPU dispatch unit tests."""
 
-    def __init__(self, shape: tuple[int, ...]):
+    def __init__(
+        self,
+        shape: tuple[int, ...],
+        *,
+        strides: tuple[int, ...] | None = None,
+        is_cuda: bool = True,
+    ):
         self.shape = shape
         self.ndim = len(shape)
-        self.is_cuda = True
+        self.is_cuda = is_cuda
+        if strides is None:
+            computed = []
+            acc = 1
+            for dim in reversed(shape):
+                computed.append(acc)
+                acc *= dim
+            strides = tuple(reversed(computed))
+        self._strides = strides
+
+    def stride(self, dim: int) -> int:
+        return self._strides[dim]
 
 
 class _FakeKVPool:
@@ -63,6 +81,10 @@ class _FakeKVPool:
         head_dim: int = 64,
         layer_num: int = 2,
         start_layer: int = 0,
+        raw_k=None,
+        raw_v=None,
+        raw_ks=None,
+        raw_vs=None,
     ):
         self.is_quantized_kv_cache = quant_method is not None
         self.quant_method = quant_method
@@ -79,10 +101,14 @@ class _FakeKVPool:
         self._v_plain = torch.zeros(
             (pool_size, kv_heads, head_dim), dtype=torch.bfloat16
         )
-        self._raw_k = _FakeCudaRawTensor((pool_size, kv_heads, head_dim // 2))
-        self._raw_v = _FakeCudaRawTensor((pool_size, kv_heads, head_dim // 2))
-        self._raw_ks = _FakeCudaRawTensor((pool_size, kv_heads, head_dim // 16))
-        self._raw_vs = _FakeCudaRawTensor((pool_size, kv_heads, head_dim // 16))
+        self._raw_k = raw_k or _FakeCudaRawTensor((pool_size, kv_heads, head_dim // 2))
+        self._raw_v = raw_v or _FakeCudaRawTensor((pool_size, kv_heads, head_dim // 2))
+        self._raw_ks = raw_ks or _FakeCudaRawTensor(
+            (pool_size, (kv_heads * head_dim) // 16)
+        )
+        self._raw_vs = raw_vs or _FakeCudaRawTensor(
+            (pool_size, (kv_heads * head_dim) // 16)
+        )
         self.plain_read_calls = 0
         self.raw_read_calls = 0
         self.layer_router = PlainPoolRouter(self, IdSpaceKind.FULL.value)
@@ -196,19 +222,12 @@ def _make_backend(pool: _FakeKVPool, *, page_size: int = 1) -> TritonAttnBackend
     return backend
 
 
-@pytest.mark.parametrize(
-    "quant_cls,expected_ue8m0",
-    [
-        (FP4MXBlock16KVCacheMethod, True),
-        (FP4E4M3Block16KVCacheMethod, False),
-    ],
-)
-def test_page_size_one_uses_fp4_block16_decode_and_extend_fast_paths(
-    quant_cls, expected_ue8m0
-):
-    quant_method = quant_cls()
-    pool = _FakeKVPool(quant_method=quant_method)
-    backend = _make_backend(pool, page_size=1)
+@pytest.mark.parametrize("page_size", [1, 16])
+def test_flat_fp4_mx_uses_fast_paths_across_page_sizes(page_size):
+    """Flat 3D FP4-MX pools use fused decode and identity-indexed compact extend
+    for both page_size=1 and page_size=16."""
+    pool = _FakeKVPool(quant_method=FP4MXBlock16KVCacheMethod())
+    backend = _make_backend(pool, page_size=page_size)
 
     assert backend._fp4_block16_kv_enabled is True
     assert backend.decode_attention_fp4_block16_fwd is not None
@@ -250,15 +269,14 @@ def test_page_size_one_uses_fp4_block16_decode_and_extend_fast_paths(
         out_cache_loc=torch.tensor([12, 22], dtype=torch.int32),
     )
 
-    # Standard decode path uses fused FP4 kernel.
+    # Standard decode uses fused FP4-MX kernel without full-pool dequantization.
     backend.forward_decode(q, k, v, layer, decode_batch, save_kv_cache=False)
     assert len(fp4_decode_calls) == 1
     assert len(fallback_decode_calls) == 0
-    assert fp4_decode_calls[0][1]["is_ue8m0"] is expected_ue8m0
     assert pool.plain_read_calls == 0
     assert 0 in waited_layers
 
-    # DCP decode path also uses fused FP4 kernel when page_size == 1.
+    # DCP decode stays on the regular decode_attention_fwd path (writer rejects DCP).
     backend.dcp_size = 2
     fake_group = SimpleNamespace(all_gather=lambda x, dim=1: x)
     with (
@@ -276,25 +294,48 @@ def test_page_size_one_uses_fp4_block16_decode_and_extend_fast_paths(
         ),
     ):
         backend.forward_decode(q, k, v, layer, decode_batch, save_kv_cache=False)
-    assert len(fp4_decode_calls) == 2
-    assert len(fallback_decode_calls) == 0
-    assert fp4_decode_calls[1][1]["is_ue8m0"] is expected_ue8m0
+    assert len(fp4_decode_calls) == 1
+    assert len(fallback_decode_calls) == 1
     backend.dcp_size = 1
+    pool.plain_read_calls = 0
 
-    # Extend row-selective path compacts kv_indices and returns page_size=1.
+    # Compact prefix extend passes kv_indptr and uses identity_kv_indices=True without arange.
+    kv_indptr = torch.tensor([0, 3, 6], dtype=torch.int32)
     kv_indices = torch.tensor([10, 11, 12, 20, 21, 22], dtype=torch.int32)
-    ck, cv, cidx, cpage = backend._read_extend_kv_for_indices(
-        0, kv_indices, ForwardMode.EXTEND
-    )
+    with patch.object(
+        torch, "arange", side_effect=AssertionError("unexpected arange launch")
+    ):
+        ck, cv, cidx, cpage, is_identity = backend._read_extend_kv_for_indices(
+            0,
+            kv_indices,
+            ForwardMode.EXTEND,
+            kv_indptr=kv_indptr,
+            allow_identity_indices=True,
+        )
     assert len(gather_calls) == 1
-    assert gather_calls[0][1]["is_ue8m0"] is expected_ue8m0
+    assert gather_calls[0][1]["kv_indptr"] is kv_indptr
     assert ck.shape == (6, 4, 64)
     assert cv.shape == (6, 4, 64)
-    assert torch.equal(cidx, torch.arange(6, dtype=torch.int32))
+    assert cidx is kv_indices
     assert cpage == 1
+    assert is_identity is True
     assert pool.plain_read_calls == 0
 
-    # forward_extend with k=None, v=None also uses row-selective gather on page_size == 1.
+    # Consumers that require explicit IDs (e.g. unified deterministic extend) still get arange.
+    ck2, cv2, cidx2, cpage2, is_identity2 = backend._read_extend_kv_for_indices(
+        0,
+        kv_indices,
+        ForwardMode.EXTEND,
+        kv_indptr=kv_indptr,
+        allow_identity_indices=False,
+    )
+    assert len(gather_calls) == 2
+    assert gather_calls[1][1]["kv_indptr"] is kv_indptr
+    assert torch.equal(cidx2, torch.arange(6, dtype=torch.int32))
+    assert cpage2 == 1
+    assert is_identity2 is False
+
+    # forward_extend with k=None, v=None gathers cache_loc and sets identity_kv_indices=True.
     extend_calls = []
     backend.extend_attention_fwd = lambda *a, **kw: extend_calls.append((a, kw))
     q_ext = torch.zeros((4, 8 * 64), dtype=torch.bfloat16)
@@ -307,106 +348,62 @@ def test_page_size_one_uses_fp4_block16_decode_and_extend_fast_paths(
         extend_seq_lens_cpu=[2, 2],
     )
     backend.forward_extend(q_ext, None, None, layer, extend_batch, save_kv_cache=False)
-    assert len(gather_calls) == 3  # 1 earlier + 1 for k/v read + 1 for kv_indices
+    assert len(gather_calls) == 4  # 2 earlier + 1 for k/v read + 1 for kv_indices
+    assert gather_calls[3][1]["kv_indptr"] is backend.forward_metadata.kv_indptr
     assert len(extend_calls) == 1
     assert extend_calls[0][1]["page_size"] == 1
+    assert extend_calls[0][1]["identity_kv_indices"] is True
     assert pool.plain_read_calls == 0
 
 
-@pytest.mark.parametrize(
-    "quant_cls", [FP4MXBlock16KVCacheMethod, FP4E4M3Block16KVCacheMethod]
-)
-def test_page_size_gt_one_falls_back_in_decode_and_extend(quant_cls):
-    quant_method = quant_cls()
-    pool = _FakeKVPool(quant_method=quant_method)
-    backend = _make_backend(pool, page_size=16)
+def test_e4m3_block16_is_not_dispatched_on_triton_backend():
+    """FP4-E4M3 block-16 is restricted to compressed QSA and skipped by Triton."""
+    pool = _FakeKVPool(quant_method=FP4E4M3Block16KVCacheMethod())
+    backend = _make_backend(pool, page_size=1)
 
+    assert backend._fp4_block16_kv_enabled is False
     assert backend._get_fp4_block16_raw_kv(0) is None
     assert pool.raw_read_calls == 0
 
-    fp4_decode_calls = []
-    fallback_decode_calls = []
-    gather_calls = []
 
-    backend.decode_attention_fp4_block16_fwd = lambda *a, **kw: fp4_decode_calls.append(
-        (a, kw)
-    )
-    backend.decode_attention_fwd = lambda *a, **kw: fallback_decode_calls.append(
-        (a, kw)
-    )
-    backend.gather_dequant_fp4_block16_kv = lambda *a, **kw: gather_calls.append(
-        (a, kw)
-    )
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"raw_k": _FakeCudaRawTensor((64, 16, 4, 32))},  # 4D non-flat layout
+        {
+            "raw_k": _FakeCudaRawTensor((1024, 4, 32), strides=(256, 64, 2))
+        },  # strided inner dim
+        {
+            "raw_ks": _FakeCudaRawTensor((1024, 4, 4), strides=(32, 8, 2))
+        },  # strided scale
+        {"raw_k": _FakeCudaRawTensor((1024, 4, 32), is_cuda=False)},  # non-CUDA buffer
+    ],
+)
+def test_non_flat_raw_layout_falls_back_and_logs_once(bad_kwargs, caplog):
+    pool = _FakeKVPool(quant_method=FP4MXBlock16KVCacheMethod(), **bad_kwargs)
+    backend = _make_backend(pool, page_size=16)
 
-    layer = _make_layer()
-    q = torch.zeros((2, 8 * 64), dtype=torch.bfloat16)
-    k = torch.zeros((2, 4, 64), dtype=torch.bfloat16)
-    v = torch.zeros((2, 4, 64), dtype=torch.bfloat16)
-    decode_batch = SimpleNamespace(
-        batch_size=2,
-        seq_lens_sum=6,
-        forward_mode=ForwardMode.DECODE,
-        out_cache_loc=torch.tensor([12, 22], dtype=torch.int32),
-    )
-
-    # Standard decode must fall back to paged decode_attention_fwd(page_size=16).
-    backend.forward_decode(q, k, v, layer, decode_batch, save_kv_cache=False)
-    assert len(fp4_decode_calls) == 0
-    assert len(fallback_decode_calls) == 1
-    assert fallback_decode_calls[0][1]["page_size"] == 16
-    assert pool.raw_read_calls == 0
-    assert pool.plain_read_calls > 0
-
-    # DCP decode must also fall back when page_size > 1.
-    backend.dcp_size = 2
-    fake_group = SimpleNamespace(all_gather=lambda x, dim=1: x)
-    with (
-        patch(
-            "sglang.srt.layers.attention.triton_backend.get_parallel",
-            return_value=SimpleNamespace(dcp_group=fake_group),
-        ),
-        patch(
-            "sglang.srt.layers.attention.triton_backend.use_symmetric_memory",
-            return_value=nullcontext(),
-        ),
-        patch(
-            "sglang.srt.layers.attention.triton_backend.cp_lse_ag_out_rs_mha",
-            side_effect=lambda o_for_decode, _lse, _group: o_for_decode,
-        ),
+    with caplog.at_level(
+        logging.WARNING, logger="sglang.srt.layers.attention.triton_backend"
     ):
-        backend.forward_decode(q, k, v, layer, decode_batch, save_kv_cache=False)
-    assert len(fp4_decode_calls) == 0
-    assert len(fallback_decode_calls) == 2
-    backend.dcp_size = 1
+        assert backend._get_fp4_block16_raw_kv(0) is None
+        assert backend._get_fp4_block16_raw_kv(1) is None
+    warnings = [
+        r for r in caplog.records if "Falling back to full-pool FP4-MX" in r.message
+    ]
+    assert len(warnings) == 1
 
-    # Extend must not gather-dequantize or override page_size when page_size > 1.
     kv_indices = torch.tensor([0, 1, 2], dtype=torch.int32)
-    kb, vb, out_indices, out_page_size = backend._read_extend_kv_for_indices(
-        0, kv_indices, ForwardMode.EXTEND
+    kb, vb, out_indices, out_page_size, is_identity = (
+        backend._read_extend_kv_for_indices(
+            0, kv_indices, ForwardMode.EXTEND, allow_identity_indices=True
+        )
     )
-    assert len(gather_calls) == 0
     assert kb is pool._k_plain
     assert vb is pool._v_plain
     assert out_indices is kv_indices
     assert out_page_size == 16
-
-    # forward_extend with k=None, v=None must also fall back with page_size == 16.
-    extend_calls = []
-    backend.extend_attention_fwd = lambda *a, **kw: extend_calls.append((a, kw))
-    q_ext = torch.zeros((4, 8 * 64), dtype=torch.bfloat16)
-    extend_batch = SimpleNamespace(
-        batch_size=2,
-        forward_mode=ForwardMode.EXTEND,
-        mha_one_shot=False,
-        attn_attend_prefix_cache=False,
-        out_cache_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
-        extend_seq_lens_cpu=[2, 2],
-    )
-    backend.forward_extend(q_ext, None, None, layer, extend_batch, save_kv_cache=False)
-    assert len(gather_calls) == 0
-    assert len(extend_calls) == 1
-    assert extend_calls[0][1]["page_size"] == 16
-    assert pool.raw_read_calls == 0
+    assert is_identity is False
 
 
 def test_non_fp4_pool_caches_disabled_flag_and_pool_swap_refreshes():
@@ -429,7 +426,7 @@ def test_non_fp4_pool_caches_disabled_flag_and_pool_swap_refreshes():
     raw = backend._get_fp4_block16_raw_kv(0)
     assert backend._fp4_block16_kv_enabled is True
     assert raw is not None
-    assert raw[4] is True  # is_ue8m0
+    assert raw[4] is torch.bfloat16
 
     # Swapping back disables it again.
     backend.token_to_kv_pool = plain_pool

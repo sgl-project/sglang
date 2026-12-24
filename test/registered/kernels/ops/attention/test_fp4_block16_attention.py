@@ -11,7 +11,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Unit tests for row-selective FP4 block-16 Triton KV attention kernels."""
+"""Unit tests for row-selective FP4-MX block-16 Triton KV attention kernels."""
 
 from __future__ import annotations
 
@@ -21,13 +21,10 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.decode_attention import decode_attention_fwd
+from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd
 from sglang.kernels.ops.attention.fp4_block16_attention import (
     decode_attention_fp4_block16_fwd,
     gather_dequant_fp4_block16_kv,
-)
-from sglang.kernels.ops.quantization.fp4_compressed_kv import (
-    dequantize_compressed_kv_fp4,
-    store_compressed_kv_fp4_pair,
 )
 from sglang.srt.layers.quantization.kvfp4_tensor import FP4MXBlock16KVQuantizeUtil
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -35,13 +32,12 @@ from sglang.test.ci.ci_register import register_cuda_ci
 register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 
-def _make_fp4_pools(
+def _make_fp4_mx_pools(
     pool_size: int,
     kv_heads: int,
     head_dim: int,
     active_slots: torch.Tensor,
     *,
-    is_ue8m0: bool,
     dtype: torch.dtype = torch.bfloat16,
 ):
     device = "cuda"
@@ -51,6 +47,12 @@ def _make_fp4_pools(
     v_fp4 = torch.zeros(
         (pool_size, kv_heads, head_dim // 2), dtype=torch.uint8, device=device
     )
+    k_scale = torch.zeros(
+        (pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8, device=device
+    )
+    v_scale = torch.zeros(
+        (pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8, device=device
+    )
 
     src_k = torch.randn(
         (active_slots.numel(), kv_heads, head_dim), dtype=dtype, device=device
@@ -58,53 +60,26 @@ def _make_fp4_pools(
     src_v = torch.randn(
         (active_slots.numel(), kv_heads, head_dim), dtype=dtype, device=device
     )
+    qk, sk = FP4MXBlock16KVQuantizeUtil.batched_quantize(src_k)
+    qv, sv = FP4MXBlock16KVQuantizeUtil.batched_quantize(src_v)
+    k_fp4[active_slots] = qk
+    v_fp4[active_slots] = qv
+    k_scale[active_slots] = sk
+    v_scale[active_slots] = sv
 
-    if is_ue8m0:
-        k_scale = torch.zeros(
-            (pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8, device=device
-        )
-        v_scale = torch.zeros(
-            (pool_size, (kv_heads * head_dim) // 16), dtype=torch.uint8, device=device
-        )
-        qk, sk = FP4MXBlock16KVQuantizeUtil.batched_quantize(src_k)
-        qv, sv = FP4MXBlock16KVQuantizeUtil.batched_quantize(src_v)
-        k_fp4[active_slots] = qk
-        v_fp4[active_slots] = qv
-        k_scale[active_slots] = sk
-        v_scale[active_slots] = sv
-        ref_k = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
-            k_fp4, k_scale, dtype=dtype
-        )
-        ref_v = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
-            v_fp4, v_scale, dtype=dtype
-        )
-    else:
-        k_scale = torch.zeros(
-            (pool_size, kv_heads, head_dim // 16), dtype=torch.uint8, device=device
-        )
-        v_scale = torch.zeros(
-            (pool_size, kv_heads, head_dim // 16), dtype=torch.uint8, device=device
-        )
-        store_compressed_kv_fp4_pair(
-            src_k, src_v, active_slots, k_fp4, k_scale, v_fp4, v_scale
-        )
-        ref_k = dequantize_compressed_kv_fp4(k_fp4, k_scale, dtype=dtype)
-        ref_v = dequantize_compressed_kv_fp4(v_fp4, v_scale, dtype=dtype)
-        k_scale = k_scale.view(torch.float8_e4m3fn)
-        v_scale = v_scale.view(torch.float8_e4m3fn)
-
+    ref_k = FP4MXBlock16KVQuantizeUtil.batched_dequantize(k_fp4, k_scale, dtype=dtype)
+    ref_v = FP4MXBlock16KVQuantizeUtil.batched_dequantize(v_fp4, v_scale, dtype=dtype)
     return k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v
 
 
-@pytest.mark.parametrize("is_ue8m0", [True, False])
 @pytest.mark.parametrize("head_dim", [64, 128])
-def test_gather_dequant_fp4_block16_matches_reference(is_ue8m0, head_dim):
+def test_gather_dequant_fp4_block16_matches_reference(head_dim):
     torch.manual_seed(0)
     pool_size = 4096
     kv_heads = 8
     active_slots = torch.randperm(pool_size, device="cuda", dtype=torch.int32)[:137]
-    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_pools(
-        pool_size, kv_heads, head_dim, active_slots, is_ue8m0=is_ue8m0
+    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_mx_pools(
+        pool_size, kv_heads, head_dim, active_slots
     )
 
     got_k, got_v = gather_dequant_fp4_block16_kv(
@@ -113,7 +88,6 @@ def test_gather_dequant_fp4_block16_matches_reference(is_ue8m0, head_dim):
         v_fp4,
         v_scale,
         active_slots,
-        is_ue8m0=is_ue8m0,
         out_dtype=torch.bfloat16,
     )
     torch.testing.assert_close(got_k, ref_k[active_slots], rtol=0, atol=0)
@@ -126,20 +100,63 @@ def test_gather_dequant_fp4_block16_matches_reference(is_ue8m0, head_dim):
         v_fp4,
         v_scale,
         empty_idx,
-        is_ue8m0=is_ue8m0,
         out_dtype=torch.bfloat16,
     )
     assert ek.shape == (0, kv_heads, head_dim)
     assert ev.shape == (0, kv_heads, head_dim)
 
 
-@pytest.mark.parametrize("is_ue8m0", [True, False])
+def test_gather_dequant_fp4_block16_guards_uninitialized_tail_with_kv_indptr():
+    """Over-allocated kv_indices (e.g. deterministic tile-aligned SWA prefill)
+    must never load or dereference uninitialized tail entries past kv_indptr[-1]."""
+    torch.manual_seed(42)
+    pool_size = 1024
+    kv_heads, head_dim = 8, 128
+    live_slots = torch.randperm(pool_size, device="cuda", dtype=torch.int32)[:128]
+    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_mx_pools(
+        pool_size, kv_heads, head_dim, live_slots
+    )
+
+    # 128-token first chunk with 255-entry tile-aligned buffer and wildly OOB tail.
+    padded_indices = torch.full((255,), 1 << 30, dtype=torch.int32, device="cuda")
+    padded_indices[:128] = live_slots
+    padded_indices[128::2] = -987654321
+    for indptr_vals in ([0, 128], [0, 41, 128]):
+        kv_indptr = torch.tensor(indptr_vals, dtype=torch.int32, device="cuda")
+        got_k, got_v = gather_dequant_fp4_block16_kv(
+            k_fp4,
+            k_scale,
+            v_fp4,
+            v_scale,
+            padded_indices,
+            kv_indptr=kv_indptr,
+            out_dtype=torch.bfloat16,
+        )
+        torch.cuda.synchronize()
+        assert got_k.shape == (255, kv_heads, head_dim)
+        torch.testing.assert_close(got_k[:128], ref_k[live_slots], rtol=0, atol=0)
+        torch.testing.assert_close(got_v[:128], ref_v[live_slots], rtol=0, atol=0)
+
+    # All-empty live range (kv_indptr[-1] == 0) must skip every poisoned entry.
+    all_poison = torch.full((64,), 1 << 30, dtype=torch.int32, device="cuda")
+    zero_indptr = torch.tensor([0, 0], dtype=torch.int32, device="cuda")
+    gather_dequant_fp4_block16_kv(
+        k_fp4,
+        k_scale,
+        v_fp4,
+        v_scale,
+        all_poison,
+        kv_indptr=zero_indptr,
+        out_dtype=torch.bfloat16,
+    )
+    torch.cuda.synchronize()
+
+
 @pytest.mark.parametrize(
-    "q_heads,kv_heads,head_dim", [(8, 8, 128), (16, 8, 128), (32, 4, 64)]
+    "q_heads,kv_heads,head_dim",
+    [(8, 8, 128), (16, 8, 128), (32, 4, 64), (40, 8, 128), (20, 1, 96)],
 )
-def test_decode_attention_fp4_block16_matches_full_dequant(
-    is_ue8m0, q_heads, kv_heads, head_dim
-):
+def test_decode_attention_fp4_block16_matches_full_dequant(q_heads, kv_heads, head_dim):
     torch.manual_seed(1)
     seq_lens = [1, 17, 70, 513]
     batch = len(seq_lens)
@@ -149,8 +166,8 @@ def test_decode_attention_fp4_block16_matches_full_dequant(
     active_slots = torch.randperm(pool_size, device="cuda", dtype=torch.int32)[
         :total_kv
     ]
-    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_pools(
-        pool_size, kv_heads, head_dim, active_slots, is_ue8m0=is_ue8m0
+    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_mx_pools(
+        pool_size, kv_heads, head_dim, active_slots
     )
     kv_indptr = torch.tensor([0, 1, 18, 88, 601], dtype=torch.int32, device="cuda")
     q = torch.randn((batch, q_heads, head_dim), dtype=torch.bfloat16, device="cuda")
@@ -198,9 +215,160 @@ def test_decode_attention_fp4_block16_matches_full_dequant(
         num_kv_splits,
         max_kv_splits,
         sm_scale,
-        is_ue8m0=is_ue8m0,
     )
     torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2)
+
+
+def test_page_size_16_decode_and_identity_extend_match_paged_reference():
+    """With --page-size 16, FP4-MX still stores flat token rows and pack_read_stream
+    emits flat token IDs; both fused decode and identity-indexed compact extend must
+    match paged full-pool references."""
+    torch.manual_seed(7)
+    page_size = 16
+    q_heads, kv_heads, head_dim = 16, 8, 128
+    num_pages = 256
+    pool_size = num_pages * page_size
+    prefix_lens = [35, 140]
+    extend_lens = [19, 32]
+    batch = len(prefix_lens)
+
+    # Simulate pack_read_stream token IDs emitted from non-contiguous 16-token pages.
+    perm_pages = torch.randperm(num_pages, device="cuda", dtype=torch.int32)
+    page_cursor = 0
+    per_req_slots = []
+    for plen in prefix_lens:
+        n_pg = (plen + page_size - 1) // page_size
+        pages = perm_pages[page_cursor : page_cursor + n_pg]
+        page_cursor += n_pg
+        pos = torch.arange(plen, device="cuda", dtype=torch.int32)
+        per_req_slots.append(pages[pos // page_size] * page_size + (pos % page_size))
+    kv_indices = torch.cat(per_req_slots, dim=0)
+    kv_indptr = torch.tensor(
+        [0, prefix_lens[0], sum(prefix_lens)], dtype=torch.int32, device="cuda"
+    )
+
+    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_mx_pools(
+        pool_size, kv_heads, head_dim, kv_indices
+    )
+    sm_scale = head_dim**-0.5
+
+    # 1. Decode parity against decode_attention_fwd(..., page_size=16).
+    q_dec = torch.randn((batch, q_heads, head_dim), dtype=torch.bfloat16, device="cuda")
+    max_kv_splits = 4
+    num_kv_splits = torch.full((batch,), 4, dtype=torch.int32, device="cuda")
+    o_dec_ref = torch.empty_like(q_dec)
+    decode_attention_fwd(
+        q_dec,
+        ref_k,
+        ref_v,
+        o_dec_ref,
+        kv_indptr,
+        kv_indices,
+        torch.empty(
+            (batch, q_heads, max_kv_splits, head_dim),
+            dtype=torch.float32,
+            device="cuda",
+        ),
+        torch.empty(
+            (batch, q_heads, max_kv_splits), dtype=torch.float32, device="cuda"
+        ),
+        num_kv_splits,
+        max_kv_splits,
+        sm_scale,
+        1.0,
+        1.0,
+        page_size=page_size,
+    )
+    o_dec_got = torch.empty_like(q_dec)
+    decode_attention_fp4_block16_fwd(
+        q_dec,
+        k_fp4,
+        k_scale,
+        v_fp4,
+        v_scale,
+        o_dec_got,
+        kv_indptr,
+        kv_indices,
+        torch.empty(
+            (batch, q_heads, max_kv_splits, head_dim),
+            dtype=torch.float32,
+            device="cuda",
+        ),
+        torch.empty(
+            (batch, q_heads, max_kv_splits), dtype=torch.float32, device="cuda"
+        ),
+        num_kv_splits,
+        max_kv_splits,
+        sm_scale,
+    )
+    torch.testing.assert_close(o_dec_got, o_dec_ref, rtol=1e-2, atol=1e-2)
+
+    # 2. Cached-prefix extend parity using identity_kv_indices=True (no arange).
+    total_ext = sum(extend_lens)
+    qo_indptr = torch.tensor(
+        [0, extend_lens[0], total_ext], dtype=torch.int32, device="cuda"
+    )
+    q_ext = torch.randn(
+        (total_ext, q_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    k_ext = torch.randn(
+        (total_ext, kv_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    v_ext = torch.randn(
+        (total_ext, kv_heads, head_dim), dtype=torch.bfloat16, device="cuda"
+    )
+    o_ext_ref = torch.empty_like(q_ext)
+    extend_attention_fwd(
+        q_ext,
+        k_ext,
+        v_ext,
+        o_ext_ref,
+        ref_k,
+        ref_v,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        None,
+        True,
+        None,
+        max(extend_lens),
+        1.0,
+        1.0,
+        sm_scale=sm_scale,
+        page_size=page_size,
+    )
+
+    compact_k, compact_v = gather_dequant_fp4_block16_kv(
+        k_fp4,
+        k_scale,
+        v_fp4,
+        v_scale,
+        kv_indices,
+        kv_indptr=kv_indptr,
+        out_dtype=torch.bfloat16,
+    )
+    o_ext_got = torch.empty_like(q_ext)
+    extend_attention_fwd(
+        q_ext,
+        k_ext,
+        v_ext,
+        o_ext_got,
+        compact_k,
+        compact_v,
+        qo_indptr,
+        kv_indptr,
+        kv_indices,
+        None,
+        True,
+        None,
+        max(extend_lens),
+        1.0,
+        1.0,
+        sm_scale=sm_scale,
+        page_size=1,
+        identity_kv_indices=True,
+    )
+    torch.testing.assert_close(o_ext_got, o_ext_ref, rtol=1e-2, atol=1e-2)
 
 
 def test_decode_attention_fp4_block16_cuda_graph_replay():
@@ -213,8 +381,8 @@ def test_decode_attention_fp4_block16_cuda_graph_replay():
     sm_scale = head_dim**-0.5
 
     all_slots = torch.randperm(pool_size, device="cuda", dtype=torch.int32)[:max_kv]
-    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_pools(
-        pool_size, kv_heads, head_dim, all_slots, is_ue8m0=True
+    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_mx_pools(
+        pool_size, kv_heads, head_dim, all_slots
     )
 
     q = torch.randn((batch, q_heads, head_dim), dtype=torch.bfloat16, device="cuda")
@@ -245,7 +413,6 @@ def test_decode_attention_fp4_block16_cuda_graph_replay():
         num_kv_splits,
         max_kv_splits,
         sm_scale,
-        is_ue8m0=True,
     )
     torch.cuda.synchronize()
 
@@ -265,7 +432,6 @@ def test_decode_attention_fp4_block16_cuda_graph_replay():
             num_kv_splits,
             max_kv_splits,
             sm_scale,
-            is_ue8m0=True,
         )
 
     # Replay with completely different, much longer sequence lengths

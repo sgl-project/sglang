@@ -11,11 +11,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 # ==============================================================================
-"""Row-selective Triton kernels for block-16 FP4 KV caches (`fp4_mx_block16` and `fp4_e4m3_block16`).
+"""Row-selective Triton kernels for block-16 FP4-MX KV caches (`fp4_mx_block16`).
 
 Avoids full-pool KV dequantization by:
 1. Fusing on-the-fly FP4 dequantization into the split-KV Triton decode stage-1 kernel
-   (O(active KV tokens), zero extra KV workspace, CUDA-graph capture/replay safe).
+   (O(active KV tokens), zero extra KV workspace, CUDA-graph capture/replay safe),
+   using grouped GQA Tensor Core `tl.dot` when `kv_group_num > 1` and zero-SFU bitwise
+   E2M1/UE8M0 decoding with coalesced packed-byte and group-scale loads.
 2. Gathering and dequantizing only the active `kv_indices` rows for eager extend/prefill.
 """
 
@@ -28,30 +30,73 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.attention.decode_attention import (
+    _GROUPED_BLOCK_H,
     _MIN_BLOCK_KV,
     _decode_softmax_reducev_fwd,
+    _grouped_head_tiles,
     tanh,
 )
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
 
 
 @triton.jit
-def _dequant_fp4_block16_e2m1(byte, high, scale_byte, IS_UE8M0: tl.constexpr):
-    """Dequantize packed E2M1 FP4 nibbles with block-16 UE8M0 or FP8-E4M3 scales."""
-    nib = tl.where(high, byte >> 4, byte & 15).to(tl.int32)
-    e = (nib >> 1) & 3
-    man = (nib & 1).to(tl.float32)
-    mag = tl.where(
-        e == 0,
-        man * 0.5,
-        (1.0 + man * 0.5) * tl.exp2((e - 1).to(tl.float32)),
+def _e2m1_nibbles_to_f32(nib):
+    """Convert 4-bit E2M1 nibbles (int32 in 0..15) to float32 without SFU exp2."""
+    sign = (nib & 8) << 28
+    mag = nib & 7
+    # mag == 0 -> 0.0 (0x00000000)
+    # mag == 1 -> 0.5 (0x3F000000)
+    # mag in 2..7 -> (0x3F000000 + (mag << 22)) == {1.0, 1.5, 2.0, 3.0, 4.0, 6.0}
+    mag_bits = tl.where(
+        mag >= 2,
+        0x3F000000 + (mag << 22),
+        tl.where(mag == 1, 0x3F000000, 0),
     )
-    val = tl.where((nib & 8) != 0, -mag, mag)
-    if IS_UE8M0:
-        scale = tl.exp2(scale_byte.to(tl.float32) - 127.0)
-    else:
-        scale = scale_byte.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-    return val * scale
+    return (sign | mag_bits).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _ue8m0_to_f32(scale_byte):
+    """Convert uint8 UE8M0 exponent bytes to exact 2^(scale_byte - 127) without SFU exp2."""
+    sb = scale_byte.to(tl.int32)
+    # Split sb = e1 + e2 so both (e1 + 64) in [64..191] and (e2 + 63) in [63..191]
+    # are strictly normal IEEE-754 float32 exponents; exact for all sb in [0, 255].
+    e1 = sb >> 1
+    e2 = sb - e1
+    s1 = ((e1 + 64) << 23).to(tl.float32, bitcast=True)
+    s2 = ((e2 + 63) << 23).to(tl.float32, bitcast=True)
+    return s1 * s2
+
+
+@triton.jit
+def _dequant_fp4_mx_row_1d(
+    packed_bytes,
+    scale_bytes,
+    BLOCK_D: tl.constexpr,
+):
+    """Dequantize one packed FP4-MX row `[BLOCK_D // 2]` + `[BLOCK_D // 16]` -> `[BLOCK_D]`."""
+    BLOCK_GROUPS: tl.constexpr = BLOCK_D // 16
+    packed_i32 = packed_bytes.to(tl.int32).reshape(BLOCK_GROUPS, 8)
+    scale_f32 = _ue8m0_to_f32(scale_bytes).reshape(BLOCK_GROUPS, 1)
+    lo = _e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
+    hi = _e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
+    return tl.interleave(lo, hi).reshape(BLOCK_D)
+
+
+@triton.jit
+def _dequant_fp4_mx_tile_2d(
+    packed_bytes,
+    scale_bytes,
+    BLOCK_N: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Dequantize a 2D FP4-MX tile `[BLOCK_N, BLOCK_D // 2]` + `[BLOCK_N, BLOCK_D // 16]`."""
+    BLOCK_GROUPS: tl.constexpr = BLOCK_D // 16
+    packed_i32 = packed_bytes.to(tl.int32).reshape(BLOCK_N, BLOCK_GROUPS, 8)
+    scale_f32 = _ue8m0_to_f32(scale_bytes).reshape(BLOCK_N, BLOCK_GROUPS, 1)
+    lo = _e2m1_nibbles_to_f32(packed_i32 & 15) * scale_f32
+    hi = _e2m1_nibbles_to_f32((packed_i32 >> 4) & 15) * scale_f32
+    return tl.interleave(lo, hi).reshape(BLOCK_N, BLOCK_D)
 
 
 @triton.jit
@@ -61,8 +106,10 @@ def _gather_dequant_fp4_block16_kv_kernel(
     v_fp4_ptr,
     v_scale_ptr,
     kv_indices_ptr,
+    kv_indptr_ptr,
     out_k_ptr,
     out_v_ptr,
+    live_end_idx,
     stride_k_bs,
     stride_k_h,
     stride_ks_bs,
@@ -79,48 +126,58 @@ def _gather_dequant_fp4_block16_kv_kernel(
     Lv: tl.constexpr,
     BLOCK_DK: tl.constexpr,
     BLOCK_DV: tl.constexpr,
-    IS_UE8M0: tl.constexpr,
+    HAS_LIVE_END: tl.constexpr,
 ):
     tok_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1).to(tl.int64)
+    if HAS_LIVE_END:
+        live_end = tl.load(kv_indptr_ptr + live_end_idx).to(tl.int64)
+        if tok_idx >= live_end:
+            return
     slot = tl.load(kv_indices_ptr + tok_idx).to(tl.int64)
 
-    offs_dk = tl.arange(0, BLOCK_DK)
-    mask_dk = offs_dk < Lk
-    k_byte = tl.load(
-        k_fp4_ptr + slot * stride_k_bs + head_idx * stride_k_h + (offs_dk // 2),
-        mask=mask_dk,
+    BLOCK_HALF_DK: tl.constexpr = BLOCK_DK // 2
+    BLOCK_GRP_K: tl.constexpr = BLOCK_DK // 16
+    offs_hdk = tl.arange(0, BLOCK_HALF_DK)
+    offs_gk = tl.arange(0, BLOCK_GRP_K)
+    k_packed = tl.load(
+        k_fp4_ptr + slot * stride_k_bs + head_idx * stride_k_h + offs_hdk,
+        mask=offs_hdk < (Lk // 2),
         other=0,
     )
     k_sb = tl.load(
-        k_scale_ptr + slot * stride_ks_bs + head_idx * stride_ks_h + (offs_dk // 16),
-        mask=mask_dk,
+        k_scale_ptr + slot * stride_ks_bs + head_idx * stride_ks_h + offs_gk,
+        mask=offs_gk < (Lk // 16),
         other=0,
     )
-    k_val = _dequant_fp4_block16_e2m1(k_byte, (offs_dk & 1) != 0, k_sb, IS_UE8M0)
+    k_val = _dequant_fp4_mx_row_1d(k_packed, k_sb, BLOCK_DK)
+    offs_dk = tl.arange(0, BLOCK_DK)
     tl.store(
         out_k_ptr + tok_idx * stride_ok_bs + head_idx * stride_ok_h + offs_dk,
         k_val.to(out_k_ptr.dtype.element_ty),
-        mask=mask_dk,
+        mask=offs_dk < Lk,
     )
 
-    offs_dv = tl.arange(0, BLOCK_DV)
-    mask_dv = offs_dv < Lv
-    v_byte = tl.load(
-        v_fp4_ptr + slot * stride_v_bs + head_idx * stride_v_h + (offs_dv // 2),
-        mask=mask_dv,
+    BLOCK_HALF_DV: tl.constexpr = BLOCK_DV // 2
+    BLOCK_GRP_V: tl.constexpr = BLOCK_DV // 16
+    offs_hdv = tl.arange(0, BLOCK_HALF_DV)
+    offs_gv = tl.arange(0, BLOCK_GRP_V)
+    v_packed = tl.load(
+        v_fp4_ptr + slot * stride_v_bs + head_idx * stride_v_h + offs_hdv,
+        mask=offs_hdv < (Lv // 2),
         other=0,
     )
     v_sb = tl.load(
-        v_scale_ptr + slot * stride_vs_bs + head_idx * stride_vs_h + (offs_dv // 16),
-        mask=mask_dv,
+        v_scale_ptr + slot * stride_vs_bs + head_idx * stride_vs_h + offs_gv,
+        mask=offs_gv < (Lv // 16),
         other=0,
     )
-    v_val = _dequant_fp4_block16_e2m1(v_byte, (offs_dv & 1) != 0, v_sb, IS_UE8M0)
+    v_val = _dequant_fp4_mx_row_1d(v_packed, v_sb, BLOCK_DV)
+    offs_dv = tl.arange(0, BLOCK_DV)
     tl.store(
         out_v_ptr + tok_idx * stride_ov_bs + head_idx * stride_ov_h + offs_dv,
         v_val.to(out_v_ptr.dtype.element_ty),
-        mask=mask_dv,
+        mask=offs_dv < Lv,
     )
 
 
@@ -142,14 +199,20 @@ def gather_dequant_fp4_block16_kv(
     v_scale: torch.Tensor,
     kv_indices: torch.Tensor,
     *,
-    is_ue8m0: bool,
+    kv_indptr: Optional[torch.Tensor] = None,
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Gather and dequantize only the active `kv_indices` rows from packed FP4 pools."""
+    """Gather and dequantize only the active `kv_indices` rows from packed FP4-MX pools.
+
+    When ``kv_indptr`` is supplied, entries at or past ``kv_indptr[-1]`` are skipped on
+    device so over-allocated buffers (e.g. deterministic tile-aligned SWA ``kv_indices``)
+    never dereference uninitialized tail entries.
+    """
     pool_size, head_num, half_dk = k_fp4.shape
     half_dv = v_fp4.shape[2]
     dk = half_dk * 2
     dv = half_dv * 2
+    assert dk % 16 == 0 and dv % 16 == 0
     num_tokens = kv_indices.numel()
 
     out_k = torch.empty(
@@ -166,14 +229,19 @@ def gather_dequant_fp4_block16_kv(
     assert k_fp4.stride(2) == 1 and v_fp4.stride(2) == 1
     assert k_scale_3d.stride(2) == 1 and v_scale_3d.stride(2) == 1
 
+    has_live_end = kv_indptr is not None and kv_indptr.numel() > 0
+    live_end_idx = kv_indptr.numel() - 1 if has_live_end else 0
+
     _gather_dequant_fp4_block16_kv_kernel[(num_tokens, head_num)](
         k_fp4,
         k_scale_3d,
         v_fp4,
         v_scale_3d,
         kv_indices,
+        kv_indptr if has_live_end else kv_indices,
         out_k,
         out_v,
+        live_end_idx,
         k_fp4.stride(0),
         k_fp4.stride(1),
         k_scale_3d.stride(0),
@@ -190,8 +258,8 @@ def gather_dequant_fp4_block16_kv(
         Lv=dv,
         BLOCK_DK=triton.next_power_of_2(dk),
         BLOCK_DV=triton.next_power_of_2(dv),
-        IS_UE8M0=is_ue8m0,
-        num_warps=4,
+        HAS_LIVE_END=has_live_end,
+        num_warps=2,
     )
     return out_k, out_v
 
@@ -231,7 +299,6 @@ def _fwd_kernel_fp4_block16_stage1(
     Lk: tl.constexpr,
     Lv: tl.constexpr,
     xai_temperature_len: tl.constexpr,
-    IS_UE8M0: tl.constexpr,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -247,6 +314,19 @@ def _fwd_kernel_fp4_block16_stage1(
     offs_dv = tl.arange(0, BLOCK_DV)
     mask_d = offs_d < Lk
     mask_dv = offs_dv < Lv
+
+    BLOCK_HALF_DK: tl.constexpr = BLOCK_DMODEL // 2
+    BLOCK_GRP_K: tl.constexpr = BLOCK_DMODEL // 16
+    BLOCK_HALF_DV: tl.constexpr = BLOCK_DV // 2
+    BLOCK_GRP_V: tl.constexpr = BLOCK_DV // 16
+    offs_hdk = tl.arange(0, BLOCK_HALF_DK)
+    offs_gk = tl.arange(0, BLOCK_GRP_K)
+    offs_hdv = tl.arange(0, BLOCK_HALF_DV)
+    offs_gv = tl.arange(0, BLOCK_GRP_V)
+    mask_hdk = offs_hdk < (Lk // 2)
+    mask_gk = offs_gk < (Lk // 16)
+    mask_hdv = offs_hdv < (Lv // 2)
+    mask_gv = offs_gv < (Lv // 16)
 
     cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch)
     cur_batch_seq_len = tl.load(kv_indptr + cur_batch + 1) - cur_batch_kv_start_idx
@@ -272,7 +352,12 @@ def _fwd_kernel_fp4_block16_stage1(
 
     if split_kv_end > split_kv_start:
         q = tl.load(Q + off_q, mask=mask_d, other=0.0).to(tl.float32)
-        for start_n in range(split_kv_start, split_kv_end, BLOCK_N):
+        base_k = cur_kv_head * stride_k_h + offs_hdk[None, :]
+        base_ks = cur_kv_head * stride_ks_h + offs_gk[None, :]
+        base_v = cur_kv_head * stride_v_h + offs_hdv[None, :]
+        base_vs = cur_kv_head * stride_vs_h + offs_gv[None, :]
+
+        for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
             offs_n = start_n + tl.arange(0, BLOCK_N)
             mask_n = offs_n < split_kv_end
             kv_loc = tl.load(
@@ -281,25 +366,17 @@ def _fwd_kernel_fp4_block16_stage1(
                 other=0,
             ).to(tl.int64)
 
-            k_byte = tl.load(
-                K_FP4
-                + kv_loc[:, None] * stride_k_bs
-                + cur_kv_head * stride_k_h
-                + (offs_d[None, :] // 2),
-                mask=mask_n[:, None] & mask_d[None, :],
+            k_packed = tl.load(
+                K_FP4 + kv_loc[:, None] * stride_k_bs + base_k,
+                mask=mask_n[:, None] & mask_hdk[None, :],
                 other=0,
             )
             k_sb = tl.load(
-                K_Scale
-                + kv_loc[:, None] * stride_ks_bs
-                + cur_kv_head * stride_ks_h
-                + (offs_d[None, :] // 16),
-                mask=mask_n[:, None] & mask_d[None, :],
+                K_Scale + kv_loc[:, None] * stride_ks_bs + base_ks,
+                mask=mask_n[:, None] & mask_gk[None, :],
                 other=0,
             )
-            k = _dequant_fp4_block16_e2m1(
-                k_byte, (offs_d[None, :] & 1) != 0, k_sb, IS_UE8M0
-            )
+            k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL)
             qk = tl.sum(q[None, :] * k, 1) * sm_scale_withk
 
             if logit_cap > 0:
@@ -324,25 +401,17 @@ def _fwd_kernel_fp4_block16_stage1(
 
             qk = tl.where(mask_n, qk, float("-inf"))
 
-            v_byte = tl.load(
-                V_FP4
-                + kv_loc[:, None] * stride_v_bs
-                + cur_kv_head * stride_v_h
-                + (offs_dv[None, :] // 2),
-                mask=mask_n[:, None] & mask_dv[None, :],
+            v_packed = tl.load(
+                V_FP4 + kv_loc[:, None] * stride_v_bs + base_v,
+                mask=mask_n[:, None] & mask_hdv[None, :],
                 other=0,
             )
             v_sb = tl.load(
-                V_Scale
-                + kv_loc[:, None] * stride_vs_bs
-                + cur_kv_head * stride_vs_h
-                + (offs_dv[None, :] // 16),
-                mask=mask_n[:, None] & mask_dv[None, :],
+                V_Scale + kv_loc[:, None] * stride_vs_bs + base_vs,
+                mask=mask_n[:, None] & mask_gv[None, :],
                 other=0,
             )
-            v = _dequant_fp4_block16_e2m1(
-                v_byte, (offs_dv[None, :] & 1) != 0, v_sb, IS_UE8M0
-            )
+            v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV)
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
             re_scale = tl.exp(e_max - n_e_max)
@@ -369,6 +438,205 @@ def _fwd_kernel_fp4_block16_stage1(
         tl.store(Att_Lse + offs_mid_o_1, e_max + tl.log(e_sum))
 
 
+@triton.jit
+def _fwd_grouped_kernel_fp4_block16_stage1(
+    Q,
+    K_FP4,
+    K_Scale,
+    V_FP4,
+    V_Scale,
+    sm_scale_withk,
+    kv_indptr,
+    kv_indices,
+    Att_Out,
+    Att_Lse,
+    num_kv_splits,
+    stride_qbs,
+    stride_qh,
+    stride_k_bs,
+    stride_k_h,
+    stride_ks_bs,
+    stride_ks_h,
+    stride_v_bs,
+    stride_v_h,
+    stride_vs_bs,
+    stride_vs_h,
+    stride_mid_ob,
+    stride_mid_oh,
+    stride_mid_os,
+    kv_group_num: tl.constexpr,
+    q_head_num: tl.constexpr,
+    BLOCK_DMODEL: tl.constexpr,
+    BLOCK_DV: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    MIN_BLOCK_KV: tl.constexpr,
+    logit_cap: tl.constexpr,
+    Lk: tl.constexpr,
+    Lv: tl.constexpr,
+    xai_temperature_len: tl.constexpr,
+    USE_PDL: tl.constexpr = False,
+    SCORE_MOD: tl.constexpr = None,
+    Aux0=None,
+    aux0_stride_t=0,
+    aux0_stride_h=0,
+    aux0_len=0,
+):
+    cur_batch = tl.program_id(0).to(tl.int64)
+    cur_head_id = tl.program_id(1)
+    split_kv_id = tl.program_id(2)
+    cur_kv_head = cur_head_id // tl.cdiv(kv_group_num, BLOCK_H)
+
+    if BLOCK_H < kv_group_num:
+        VALID_BLOCK_H: tl.constexpr = BLOCK_H
+    else:
+        VALID_BLOCK_H: tl.constexpr = kv_group_num
+    cur_head = cur_head_id * VALID_BLOCK_H + tl.arange(0, BLOCK_H)
+    mask_h = cur_head < (cur_head_id + 1) * VALID_BLOCK_H
+    if kv_group_num % VALID_BLOCK_H != 0:
+        tile_in_group = cur_head_id % tl.cdiv(kv_group_num, BLOCK_H)
+        head_in_group = tile_in_group * BLOCK_H + tl.arange(0, BLOCK_H)
+        cur_head = cur_kv_head * kv_group_num + head_in_group
+        mask_h = head_in_group < kv_group_num
+    mask_h = mask_h & (cur_head < q_head_num)
+
+    offs_d = tl.arange(0, BLOCK_DMODEL)
+    offs_dv = tl.arange(0, BLOCK_DV)
+    mask_d = offs_d < Lk
+    mask_dv = offs_dv < Lv
+
+    BLOCK_HALF_DK: tl.constexpr = BLOCK_DMODEL // 2
+    BLOCK_GRP_K: tl.constexpr = BLOCK_DMODEL // 16
+    BLOCK_HALF_DV: tl.constexpr = BLOCK_DV // 2
+    BLOCK_GRP_V: tl.constexpr = BLOCK_DV // 16
+    offs_hdk = tl.arange(0, BLOCK_HALF_DK)
+    offs_gk = tl.arange(0, BLOCK_GRP_K)
+    offs_hdv = tl.arange(0, BLOCK_HALF_DV)
+    offs_gv = tl.arange(0, BLOCK_GRP_V)
+    mask_hdk = offs_hdk < (Lk // 2)
+    mask_gk = offs_gk < (Lk // 16)
+    mask_hdv = offs_hdv < (Lv // 2)
+    mask_gv = offs_gv < (Lv // 16)
+
+    cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch)
+    cur_batch_seq_len = tl.load(kv_indptr + cur_batch + 1) - cur_batch_kv_start_idx
+    kv_splits = tl.load(num_kv_splits + cur_batch)
+
+    if xai_temperature_len > 0:
+        offs_qidx = cur_batch_seq_len - 1
+        xai_temperature_scale = 1.0 / tl.log2(float(xai_temperature_len))
+        _qtemp = tl.log2(offs_qidx.to(tl.float32)) * xai_temperature_scale
+        xai_temperature_reg = tl.where(offs_qidx > xai_temperature_len, _qtemp, 1.0)
+
+    offs_q = cur_batch * stride_qbs + cur_head[:, None] * stride_qh + offs_d[None, :]
+
+    kv_len_per_split = (
+        tl.cdiv(tl.cdiv(cur_batch_seq_len, kv_splits), MIN_BLOCK_KV) * MIN_BLOCK_KV
+    )
+    split_kv_start = kv_len_per_split * split_kv_id
+    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
+
+    e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
+    e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
+    acc = tl.zeros([BLOCK_H, BLOCK_DV], dtype=tl.float32)
+
+    if split_kv_end > split_kv_start:
+        q = tl.load(Q + offs_q, mask=mask_h[:, None] & mask_d[None, :], other=0.0)
+        base_k = cur_kv_head * stride_k_h + offs_hdk[None, :]
+        base_ks = cur_kv_head * stride_ks_h + offs_gk[None, :]
+        base_v = cur_kv_head * stride_v_h + offs_hdv[None, :]
+        base_vs = cur_kv_head * stride_vs_h + offs_gv[None, :]
+
+        for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
+            offs_n = start_n + tl.arange(0, BLOCK_N)
+            mask_n = offs_n < split_kv_end
+            kv_loc = tl.load(
+                kv_indices + cur_batch_kv_start_idx + offs_n,
+                mask=mask_n,
+                other=0,
+            ).to(tl.int64)
+
+            k_packed = tl.load(
+                K_FP4 + kv_loc[:, None] * stride_k_bs + base_k,
+                mask=mask_n[:, None] & mask_hdk[None, :],
+                other=0,
+            )
+            k_sb = tl.load(
+                K_Scale + kv_loc[:, None] * stride_ks_bs + base_ks,
+                mask=mask_n[:, None] & mask_gk[None, :],
+                other=0,
+            )
+            k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL).to(
+                q.dtype
+            )
+            qk = tl.dot(q, tl.trans(k)) * sm_scale_withk
+
+            if logit_cap > 0:
+                qk = logit_cap * tanh(qk / logit_cap)
+
+            if xai_temperature_len > 0:
+                qk *= xai_temperature_reg
+
+            if SCORE_MOD is not None:
+                qk = SCORE_MOD(
+                    qk,
+                    cur_batch_seq_len - 1,
+                    offs_n[None, :],
+                    cur_batch,
+                    cur_head[:, None],
+                    mask_h[:, None] & mask_n[None, :],
+                    Aux0,
+                    aux0_stride_t,
+                    aux0_stride_h,
+                    aux0_len,
+                )
+
+            qk = tl.where(mask_h[:, None] & mask_n[None, :], qk, float("-inf"))
+
+            v_packed = tl.load(
+                V_FP4 + kv_loc[:, None] * stride_v_bs + base_v,
+                mask=mask_n[:, None] & mask_hdv[None, :],
+                other=0,
+            )
+            v_sb = tl.load(
+                V_Scale + kv_loc[:, None] * stride_vs_bs + base_vs,
+                mask=mask_n[:, None] & mask_gv[None, :],
+                other=0,
+            )
+            v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV).to(q.dtype)
+
+            n_e_max = tl.maximum(tl.max(qk, 1), e_max)
+            re_scale = tl.exp(e_max - n_e_max)
+            p = tl.exp(qk - n_e_max[:, None])
+            acc *= re_scale[:, None]
+            acc += tl.dot(p.to(q.dtype), v)
+
+            e_sum = e_sum * re_scale + tl.sum(p, 1)
+            e_max = n_e_max
+
+        offs_mid_o = (
+            cur_batch * stride_mid_ob
+            + cur_head[:, None] * stride_mid_oh
+            + split_kv_id * stride_mid_os
+            + offs_dv[None, :]
+        )
+        tl.store(
+            Att_Out + offs_mid_o,
+            acc / e_sum[:, None],
+            mask=mask_h[:, None] & mask_dv[None, :],
+        )
+
+        offs_mid_o_1 = (
+            cur_batch * stride_mid_ob
+            + cur_head * stride_mid_oh
+            + split_kv_id * stride_mid_os
+        ) // Lv
+        tl.store(Att_Lse + offs_mid_o_1, e_max + tl.log(e_sum), mask=mask_h)
+
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
 @torch.compiler.disable
 def decode_attention_fp4_block16_fwd(
     q: torch.Tensor,
@@ -387,7 +655,6 @@ def decode_attention_fp4_block16_fwd(
     k_scale_factor: float = 1.0,
     v_scale_factor: float = 1.0,
     *,
-    is_ue8m0: bool,
     logit_cap: float = 0.0,
     sinks: Optional[torch.Tensor] = None,
     xai_temperature_len: int = -1,
@@ -411,6 +678,7 @@ def decode_attention_fp4_block16_fwd(
     Lv = v_fp4.shape[2] * 2
     assert half_dk * 2 == Lk
     assert o.shape[-1] == Lv
+    assert Lk % 16 == 0 and Lv % 16 == 0
     kv_group_num = head_num // kv_head_num
 
     k_scale_3d = _reshape_block16_scales_3d(k_scale, pool_size, kv_head_num, Lk)
@@ -418,57 +686,106 @@ def decode_attention_fp4_block16_fwd(
     assert k_fp4.stride(2) == 1 and v_fp4.stride(2) == 1
     assert k_scale_3d.stride(2) == 1 and v_scale_3d.stride(2) == 1
 
-    BLOCK_N = 32
+    BLOCK_N = 64
     BLOCK_DMODEL = triton.next_power_of_2(Lk)
     BLOCK_DV = triton.next_power_of_2(Lv)
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
         score_mod, aux_tensors
     )
 
-    grid = (batch, head_num, max_kv_splits)
-    _fwd_kernel_fp4_block16_stage1[grid](
-        q,
-        k_fp4,
-        k_scale_3d,
-        v_fp4,
-        v_scale_3d,
-        sm_scale * k_scale_factor,
-        kv_indptr,
-        kv_indices,
-        attn_logits,
-        attn_lse,
-        num_kv_splits,
-        q.stride(0),
-        q.stride(1),
-        k_fp4.stride(0),
-        k_fp4.stride(1),
-        k_scale_3d.stride(0),
-        k_scale_3d.stride(1),
-        v_fp4.stride(0),
-        v_fp4.stride(1),
-        v_scale_3d.stride(0),
-        v_scale_3d.stride(1),
-        attn_logits.stride(0),
-        attn_logits.stride(1),
-        attn_logits.stride(2),
-        kv_group_num=kv_group_num,
-        BLOCK_DMODEL=BLOCK_DMODEL,
-        BLOCK_DV=BLOCK_DV,
-        BLOCK_N=BLOCK_N,
-        MIN_BLOCK_KV=_MIN_BLOCK_KV,
-        logit_cap=logit_cap,
-        Lk=Lk,
-        Lv=Lv,
-        xai_temperature_len=xai_temperature_len,
-        IS_UE8M0=is_ue8m0,
-        SCORE_MOD=score_mod,
-        Aux0=aux0,
-        aux0_stride_t=aux0_stride_t,
-        aux0_stride_h=aux0_stride_h,
-        aux0_len=aux0_len,
-        num_warps=4,
-        num_stages=2,
-    )
+    if kv_group_num > 1:
+        head_tiles = _grouped_head_tiles(head_num, kv_group_num)
+        grid = (batch, head_tiles, max_kv_splits)
+        _fwd_grouped_kernel_fp4_block16_stage1[grid](
+            q,
+            k_fp4,
+            k_scale_3d,
+            v_fp4,
+            v_scale_3d,
+            sm_scale * k_scale_factor,
+            kv_indptr,
+            kv_indices,
+            attn_logits,
+            attn_lse,
+            num_kv_splits,
+            q.stride(0),
+            q.stride(1),
+            k_fp4.stride(0),
+            k_fp4.stride(1),
+            k_scale_3d.stride(0),
+            k_scale_3d.stride(1),
+            v_fp4.stride(0),
+            v_fp4.stride(1),
+            v_scale_3d.stride(0),
+            v_scale_3d.stride(1),
+            attn_logits.stride(0),
+            attn_logits.stride(1),
+            attn_logits.stride(2),
+            kv_group_num=kv_group_num,
+            q_head_num=head_num,
+            BLOCK_DMODEL=BLOCK_DMODEL,
+            BLOCK_DV=BLOCK_DV,
+            BLOCK_N=BLOCK_N,
+            BLOCK_H=_GROUPED_BLOCK_H,
+            MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            logit_cap=logit_cap,
+            Lk=Lk,
+            Lv=Lv,
+            xai_temperature_len=xai_temperature_len,
+            USE_PDL=use_pdl,
+            SCORE_MOD=score_mod,
+            Aux0=aux0,
+            aux0_stride_t=aux0_stride_t,
+            aux0_stride_h=aux0_stride_h,
+            aux0_len=aux0_len,
+            num_warps=4,
+            num_stages=2,
+            **({"launch_pdl": True} if use_pdl else {}),
+        )
+    else:
+        grid = (batch, head_num, max_kv_splits)
+        _fwd_kernel_fp4_block16_stage1[grid](
+            q,
+            k_fp4,
+            k_scale_3d,
+            v_fp4,
+            v_scale_3d,
+            sm_scale * k_scale_factor,
+            kv_indptr,
+            kv_indices,
+            attn_logits,
+            attn_lse,
+            num_kv_splits,
+            q.stride(0),
+            q.stride(1),
+            k_fp4.stride(0),
+            k_fp4.stride(1),
+            k_scale_3d.stride(0),
+            k_scale_3d.stride(1),
+            v_fp4.stride(0),
+            v_fp4.stride(1),
+            v_scale_3d.stride(0),
+            v_scale_3d.stride(1),
+            attn_logits.stride(0),
+            attn_logits.stride(1),
+            attn_logits.stride(2),
+            kv_group_num=kv_group_num,
+            BLOCK_DMODEL=BLOCK_DMODEL,
+            BLOCK_DV=BLOCK_DV,
+            BLOCK_N=BLOCK_N,
+            MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            logit_cap=logit_cap,
+            Lk=Lk,
+            Lv=Lv,
+            xai_temperature_len=xai_temperature_len,
+            SCORE_MOD=score_mod,
+            Aux0=aux0,
+            aux0_stride_t=aux0_stride_t,
+            aux0_stride_h=aux0_stride_h,
+            aux0_len=aux0_len,
+            num_warps=4,
+            num_stages=2,
+        )
 
     # `_decode_softmax_reducev_fwd` uses `v_buffer` solely for `Lv = v_buffer.shape[-1]`,
     # so passing `o` supplies the full unpacked value head dimension.
