@@ -15,6 +15,7 @@ from sglang.kernels.ops.kvcache.hicache import (
     can_use_page_unified_load_back_jit_kernel,
     can_use_page_unified_write_back_jit_kernel,
 )
+from sglang.srt.environ import envs
 from sglang.srt.mem_cache.host_memory import available_host_memory_bytes
 from sglang.srt.mem_cache.pool_host._kvcacheio import (
     xpu_transfer_ops_take_row_stride,
@@ -44,7 +45,9 @@ _is_xpu = is_xpu()
 _is_hip = is_hip()
 
 # Host RAM to leave free when sizing HiCache pools (OS, other processes).
-HICACHE_HOST_MEMORY_RESERVE_BYTES: int = 10 * (1024**3)
+HICACHE_HOST_MEMORY_RESERVE_BYTES: int = (
+    envs.SGLANG_TEST_HICACHE_HOST_MEMORY_RESERVE_GB.get() * 1024**3
+)
 
 _WRITE_BACK_STAGING_PAGE_CHUNK = 64
 

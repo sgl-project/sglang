@@ -253,6 +253,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_KERNEL_API_DUMP_DIR` | Output directory for level-10 kernel API input/output dumps. `%i` is replaced with the process PID. | `sglang_kernel_api_dumps` |
 | `SGLANG_KERNEL_API_DUMP_INCLUDE` | Comma-separated wildcard patterns for kernel API names to include in level-10 dumps. | Not set |
 | `SGLANG_KERNEL_API_DUMP_EXCLUDE` | Comma-separated wildcard patterns for kernel API names to exclude from level-10 dumps. | Not set |
+| `SGLANG_TEST_HICACHE_HOST_MEMORY_RESERVE_GB` | Host memory in GiB that hierarchical cache pools must leave free. CI lowers it so that unit tests with tiny pools can share a small machine. | `10` |
 | `SGLANG_TEST_HICACHE_BACKEND_RANDOM_DELAY` | When set, each hierarchical cache storage backend call is delayed by a random duration drawn uniformly from `[0, N)` seconds, where `N` is the variable value. Each rank uses an independent random sequence, skewing storage IO timing across TP/PP ranks to expose race conditions and rank divergence. | Not set |
 | `SGLANG_TEST_HICACHE_BACKEND_RANDOM_FAILURE` | When set to a probability `p` in `[0, 1]`, each hierarchical cache storage backend call randomly fails with probability `p` (a failed call degrades to a cache miss or an unsuccessful write). Each rank uses an independent random sequence. Can be combined with `SGLANG_ENABLE_RANK_CONSENSUS_CHECKER=1` to detect rank divergence under storage failures. | Not set |
 

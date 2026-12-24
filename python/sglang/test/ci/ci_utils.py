@@ -332,6 +332,9 @@ def _run_files_parallel_fork(
         "OMP_NUM_THREADS": "1",
         "MKL_NUM_THREADS": "1",
         "OPENBLAS_NUM_THREADS": "1",
+        # The other workers' memory must not fail a test that builds a tiny host pool.
+        # Not 0: the tests of the reserve itself would pass without it.
+        "SGLANG_TEST_HICACHE_HOST_MEMORY_RESERVE_GB": "1",
     }
     state_lock = threading.Lock()
     stop_event = threading.Event()

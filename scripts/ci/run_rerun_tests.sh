@@ -75,7 +75,7 @@ import os, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 concurrency, partition, cmds = max(1, int(sys.argv[1])), sys.argv[2], sys.argv[3:]
-total, env = len(cmds), {**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1"}
+total, env = len(cmds), {**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "SGLANG_TEST_HICACHE_HOST_MEMORY_RESERVE_GB": "1"}
 lock, failed, suite_start = threading.Lock(), [], time.monotonic()
 
 with tempfile.TemporaryDirectory(prefix="sglang-rerun-cpu-") as log_dir:
