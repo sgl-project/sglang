@@ -103,3 +103,91 @@ def dflash_ring_block_locs(
         num_warps=1 if block <= 128 else 4,
     )
     return out
+
+
+@triton.jit
+def _dflash_ring_pack_kv_indices_kernel(
+    req_pool_indices_ptr,
+    indptr_ptr,
+    kv_start_idx_ptr,
+    out_ptr,
+    req_pool_indices_stride,
+    kv_start_idx_stride,
+    rows_per_req,
+    sink_rows,
+    HAS_START_IDX: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req_idx = tl.program_id(0)
+    start_out = tl.load(indptr_ptr + req_idx)
+    end_out = tl.load(indptr_ptr + req_idx + 1)
+    length = end_out - start_out
+    if length <= 0:
+        return
+    req = tl.load(req_pool_indices_ptr + req_idx * req_pool_indices_stride).to(tl.int64)
+    base = sink_rows + req * rows_per_req
+    kv_start = (
+        tl.load(kv_start_idx_ptr + req_idx * kv_start_idx_stride).to(tl.int64)
+        if HAS_START_IDX
+        else tl.full((), 0, tl.int64)
+    )
+    for off in range(0, length, BLOCK):
+        j = off + tl.arange(0, BLOCK)
+        mask = j < length
+        pos = kv_start + j.to(tl.int64)
+        row = pos % rows_per_req
+        row = tl.where(row < 0, row + rows_per_req, row)
+        val = (base + row).to(tl.int32)
+        tl.store(out_ptr + start_out + j, val, mask=mask)
+
+
+def dflash_ring_pack_kv_indices(
+    *,
+    req_pool_indices: torch.Tensor,
+    indptr: torch.Tensor,
+    out: torch.Tensor,
+    rows_per_req: int,
+    sink_rows: int,
+    kv_start_idx: Optional[torch.Tensor] = None,
+) -> None:
+    """Pack paged-ring KV token locs directly into CSR ``out`` for FlashInfer.
+
+    For each request ``i`` and offset ``j in [0, indptr[i+1] - indptr[i])``:
+      ``out[indptr[i] + j] = sink_rows + req[i] * rows_per_req + (start[i] + j) % rows_per_req``.
+    """
+    bs = int(req_pool_indices.numel())
+    if bs == 0:
+        return
+    if req_pool_indices.device.type == "cpu":
+        indptr_list = indptr[: bs + 1].tolist()
+        reqs_list = req_pool_indices.tolist()
+        starts_list = (
+            kv_start_idx[:bs].tolist() if kv_start_idx is not None else [0] * bs
+        )
+        for i in range(bs):
+            s_out, e_out = int(indptr_list[i]), int(indptr_list[i + 1])
+            length = e_out - s_out
+            if length <= 0:
+                continue
+            j = torch.arange(length, dtype=torch.int64)
+            pos = int(starts_list[i]) + j
+            locs = (
+                sink_rows
+                + int(reqs_list[i]) * rows_per_req
+                + torch.remainder(pos, rows_per_req)
+            )
+            out[s_out:e_out] = locs.to(out.dtype)
+        return
+    _dflash_ring_pack_kv_indices_kernel[(bs,)](
+        req_pool_indices,
+        indptr,
+        req_pool_indices if kv_start_idx is None else kv_start_idx,
+        out,
+        req_pool_indices.stride(0),
+        0 if kv_start_idx is None else kv_start_idx.stride(0),
+        int(rows_per_req),
+        int(sink_rows),
+        HAS_START_IDX=kv_start_idx is not None,
+        BLOCK=256,
+        num_warps=4,
+    )
