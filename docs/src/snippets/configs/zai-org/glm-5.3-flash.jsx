@@ -14,7 +14,8 @@ export const config = {
       id: "strategy",
       title: "Strategy",
       options: [
-        { id: "low-latency", label: "Low Latency", subtitle: "MTP 5/1/6" },
+        { id: "low-latency", label: "Low Latency", subtitle: "MTP 5/1/6", showWhen: (s) => s.hw !== "mi355x" || !["c4", "c8"].includes(s.conc) },
+        { id: "low-latency", label: "Low Latency", subtitle: "MTP 3/1/4", showWhen: (s) => s.hw === "mi355x" && ["c4", "c8"].includes(s.conc) },
         {
           id: "high-throughput",
           label: "High Throughput",
@@ -61,8 +62,8 @@ export const config = {
     return (
       s.kvDsaPair === pairing &&
       s.mmTransport === "auto" &&
-      s.hicache === "off" &&
-      s.bcg === "off"
+      ["off", "mi355x-c64-l2"].includes(s.hicache) &&
+      s.bcg === (s.hw === "mi355x" && s.strategy === "low-latency" ? "mi355x-on" : "off")
     );
   },
 
@@ -78,6 +79,68 @@ export const config = {
       ],
     },
 
+    // AgentX concurrency for MI355X Low Latency. The cells carry 1–4; the other
+    // picks rewrite MTP depth, ReplaySSM, monokernel and batch limits. Keep this
+    // row above hicache, whose options depend on it.
+    {
+      id: "conc",
+      showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency",
+      title: "Concurrency",
+      default: "c4",
+      options: [
+        { id: "c4", label: "1–4" },
+        {
+          id: "c8",
+          label: "8",
+          stripPrefixes: ["--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 16", "--cuda-graph-max-bs-decode 16"],
+        },
+        {
+          id: "c16",
+          label: "16",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 32", "--cuda-graph-max-bs-decode 32",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+        {
+          id: "c24",
+          label: "24",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 48", "--cuda-graph-max-bs-decode 48",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+        {
+          id: "c32",
+          label: "32",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode"],
+          flags: ["--max-running-requests 64", "--cuda-graph-max-bs-decode 64",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+        {
+          id: "c40",
+          label: "40",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode", "--enable-amd-monokernel"],
+          flags: ["--max-running-requests 80", "--cuda-graph-max-bs-decode 80",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+          hints: ["The monokernel is off because its ReplaySSM launch covers at most 32 requests."],
+        },
+        {
+          id: "c48",
+          label: "48",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode", "--enable-amd-monokernel"],
+          flags: ["--max-running-requests 96", "--cuda-graph-max-bs-decode 96",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+          hints: ["The monokernel is off because its ReplaySSM launch covers at most 32 requests."],
+        },
+        {
+          id: "c64",
+          label: "64",
+          stripPrefixes: ["--speculative-num-steps", "--speculative-num-draft-tokens", "--max-running-requests", "--cuda-graph-max-bs-decode", "--enable-amd-monokernel"],
+          flags: ["--max-running-requests 80", "--cuda-graph-max-bs-decode 80",
+            "--speculative-num-steps 5", "--speculative-num-draft-tokens 6", "--enable-linear-replayssm-spec"],
+        },
+      ],
+    },
     {
       id: "kvDsaPair",
       showWhen: (s) => !["a3", "a5"].includes(s.hw),
@@ -153,16 +216,32 @@ export const config = {
     {
       id: "bcg",
       showWhen: (s) => !["a3", "a5"].includes(s.hw),
-      title: "Breakable Cuda Graph",
+      title: "Breakable CUDA Graph",
       default: "off",
+      // The MI355X Low Latency cells carry the breakable flags, so that selection
+      // gets its own pair: On keeps them and comes first, so it is the default there.
       options: [
-        { id: "off", label: "Off" },
+        {
+          id: "mi355x-on",
+          label: "On",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency",
+        },
+        {
+          id: "mi355x-off",
+          label: "Off",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency",
+          stripPrefixes: ["--cuda-graph-backend-prefill", "--cuda-graph-max-bs-prefill"],
+        },
+        { id: "off", label: "Off", showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency") },
         {
           id: "on",
           label: "On",
-          disabled: (s) => ["mi355x", "tpu7x"].includes(s.hw),
-          disableReason: "The breakable prefill CUDA graph path is not qualified on ROCm or TPU.",
-          flags: ["--cuda-graph-backend-prefill breakable"],
+          showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency"),
+          disabled: (s) => s.hw === "tpu7x",
+          disableReason: "The breakable prefill CUDA graph path is not qualified on TPU.",
+          flags: (s) => s.hw === "mi355x"
+            ? ["--cuda-graph-backend-prefill breakable", "--cuda-graph-max-bs-prefill 2560"]
+            : ["--cuda-graph-backend-prefill breakable"],
           hints: ["Enables breakable prefill CUDA graphs; requires a build with PR #38522."],
         },
       ],
@@ -202,19 +281,41 @@ export const config = {
       title: "HiCache",
       default: "off",
       options: [
-        { id: "off", label: "Off" },
+        // MI355X concurrency 64 is measured with HiCache, so it gets its own pair:
+        // L1 + L2 comes first, so it is the default there.
+        {
+          id: "mi355x-c64-l2",
+          label: "L1 + L2",
+          subtitle: "Host memory",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64",
+          stripPrefixes: ["--mamba-full-memory-ratio"],
+          flags: ["--mamba-full-memory-ratio 0.5", "--enable-hierarchical-cache", "--hicache-size 216",
+            "--hicache-write-policy write_back", "--hicache-io-backend kernel",
+            "--hicache-mem-layout page_first"],
+          hints: ["About 864 GB of host memory for TP4. The monokernel is off because it does not support HiCache."],
+        },
+        {
+          id: "mi355x-c64-off",
+          label: "Off",
+          showWhen: (s) => s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64",
+        },
+        { id: "off", label: "Off", showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64") },
         {
           id: "l2",
           label: "L1 + L2",
           subtitle: "Host memory",
+          showWhen: (s) => !(s.hw === "mi355x" && s.strategy === "low-latency" && s.conc === "c64"),
           disabled: (s) => s.hw === "tpu7x",
           disableReason: "HiCache is not qualified for GLM-5.3-Flash on TPU7x.",
+          // The AMD monokernel refuses HiCache at startup.
+          stripPrefixes: ["--enable-amd-monokernel"],
           flags: (s) => s.hw === "mi355x"
-            ? ["--enable-hierarchical-cache", "--hicache-size 180",
-              "--hicache-write-policy write_through"]
+            ? ["--enable-hierarchical-cache", "--hicache-size 216",
+              "--hicache-write-policy write_back", "--hicache-io-backend kernel",
+              "--hicache-mem-layout page_first"]
             : ["--enable-hierarchical-cache", "--hicache-size 32"],
           hints: (s) => s.hw === "mi355x"
-            ? ["About 750 GB of host memory per node; the measured MI355X agentic recipe."]
+            ? ["About 864 GB of host memory for TP4. The monokernel is off because it does not support HiCache. For the AgentX concurrency-64 recipe, select Low Latency and Concurrency 64."]
             : ["32 GB host tier; the default ratio can demand more host RAM than the node has free."],
         },
         {
@@ -223,6 +324,8 @@ export const config = {
           subtitle: "Mooncake",
           disabled: (s) => s.hw === "tpu7x",
           disableReason: "HiCache is not qualified for GLM-5.3-Flash on TPU7x.",
+          // The AMD monokernel refuses HiCache at startup.
+          stripPrefixes: ["--enable-amd-monokernel"],
           flags: ["--enable-hierarchical-cache", "--hicache-size 32", "--hicache-storage-backend mooncake"],
           env: ["SGLANG_HICACHE_MOONCAKE_CONFIG_PATH={{MOONCAKE_CONFIG}}"],
           hints: ["Start Mooncake and place the configuration file on every serving node."],
@@ -263,7 +366,7 @@ export const config = {
     "a5|w8a8-mxfp8": "GLM-5.3-Flash",
     default: "zai-org/GLM-5.3-Flash",
     nvfp4: "RadixArk/GLM-5.3-Flash-NVFP4",
-    "mi355x|mxfp4": "OneNexus/GLM-5.3-Flash-MXFP4",
+    "mi355x|mxfp4": "amd/GLM-5.3-Flash-Quark-MXFP4",
     "nvfp4-nvda": "nvidia/GLM-5.3-Flash-NVFP4",
   },
 
@@ -399,15 +502,15 @@ sgl-eval run gsm8k \\
             label: "flashinfer_trtllm",
             flags: ["--moe-runner-backend flashinfer_trtllm"],
             disable: { hw: ["h100", "h200", "mi355x", "tpu7x"] },
-            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300; Hopper uses DeepGemm, MI355X uses AITER and TPU7x its own Pallas MoE kernel.",
+            disableReason: "Use flashinfer_trtllm on B200, B300, GB200 or GB300. Hopper uses DeepGEMM, MI355X uses AITER and TPU7x uses its own Pallas MoE kernel.",
           },
           {
             id: "deep_gemm",
-            label: "DeepGemm",
+            label: "DeepGEMM",
             flags: ["--moe-runner-backend deep_gemm"],
             disable: [
-              { when: { hw: ["mi355x"] }, reason: "DeepGemm is a CUDA backend; MI355X uses AITER." },
-              { when: { hw: ["tpu7x"] }, reason: "DeepGemm is a CUDA backend; TPU7x uses its own Pallas MoE kernel." },
+              { when: { hw: ["mi355x"] }, reason: "DeepGEMM is a CUDA backend. MI355X uses AITER." },
+              { when: { hw: ["tpu7x"] }, reason: "DeepGEMM is a CUDA backend. TPU7x uses its own Pallas MoE kernel." },
             ],
           },
           {
@@ -435,10 +538,11 @@ sgl-eval run gsm8k \\
     pdDisagg: {
       modes: [
         { id: "off", label: "Off" },
+        // A prefill server also refuses ReplaySSM, which only runs in spec verify.
         { id: "prefill", label: "Prefill",
-          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy"] },
+          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy", "--enable-amd-monokernel", "--enable-linear-replayssm-spec"] },
         { id: "decode", label: "Decode",
-          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy"] },
+          stripFlags: ["--attn-cp-size", "--enable-prefill-cp", "--cp-strategy", "--enable-amd-monokernel"] },
       ],
       transferBackends: [{ id: "mooncake", label: "Mooncake" }],
       notes: [{ mode: ["prefill", "decode"], when: { hw: ["tpu7x"] },
@@ -501,7 +605,7 @@ sgl-eval run gsm8k \\
             "--speculative-draft-model-path incoai/GLM-5.3-Flash-DFlash2",
             "--speculative-draft-attention-backend fa4",
           ],
-          note: "⚠️ The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
+          note: "The draft checkpoint incoai/GLM-5.3-Flash-DFlash2 is access-gated: request access on its Hugging Face page, then download it alongside the target before serving.",
           disable: [
             { when: { hw: ["mi355x", "tpu7x"] }, reason: "The FA4 draft-attention path is CUDA-only." },
             {
@@ -753,14 +857,15 @@ sgl-eval run gsm8k \\
         "--port {{PORT}}",
       ],
     },
-    // Four MI355X VFs, TP4/EP4. The MXFP4 Low Latency chunk and memory fraction
-    // come from AgentX with the 180 GB/rank HiCache L2 tier; the other cells
-    // are supported starting points, not measurements of every overlay.
+    // Four MI355X VFs, TP4/EP1. Low Latency cells are the AgentX c1–4
+    // monokernel base (FP8 KV + MTP 3/1/4); the conc overlay derives c8–64. Keep TileLang DSA; Triton needs #41615.
     {
       match: { hw: "mi355x", strategy: "low-latency", quant: "fp8" },
       nnodes: 1,
       verified: false,
       env: [
+        "ROCM_QUICK_REDUCE_QUANTIZATION=NONE", "AITER_QUICK_REDUCE_QUANTIZATION=NONE",
+        "SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04",
         "SGLANG_USE_AITER=1", "AITER_ONLINE_TUNE=0",
         "SGLANG_OPT_FUSED_KDA_VERIFY=1", "SGLANG_DSA_FUSE_TOPK=0",
         "SGLANG_ENABLE_WAR_BARRIER=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
@@ -769,24 +874,25 @@ sgl-eval run gsm8k \\
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
         "--quantization fp8",
-        "--tp-size 4", "--ep-size 4",
-        "--page-size 64",
-        "--mem-fraction-static 0.82", "--max-running-requests 96",
-        "--cuda-graph-max-bs-decode 96", "--min-free-slots-delay 1",
-        "--chunked-prefill-size 8192", "--max-prefill-tokens 8192",
-        "--prefill-decode-interval 0",
+        "--tp-size 4", "--ep-size 1",
+        "--mem-fraction-static 0.85", "--max-running-requests 8",
+        "--cuda-graph-max-bs-decode 8",
+        "--chunked-prefill-size 16384",
         "--dsa-prefill-backend tilelang", "--dsa-decode-backend tilelang",
-        "--linear-attn-verify-backend triton", "--kv-cache-dtype fp8_e4m3",
+        "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend aiter",
-        "--speculative-algorithm EAGLE", "--speculative-num-steps 5",
-        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 6",
-        "--speculative-attention-mode prefill",
-        "--speculative-accept-threshold-single 1.0",
-        "--speculative-accept-threshold-acc 1.0",
-        "--speculative-moe-a2a-backend none",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer",
+        "--mamba-full-memory-ratio 0.9",
+        "--hybrid-cache-checkpoints-level 3",
+        "--cuda-graph-backend-prefill breakable",
+        "--cuda-graph-max-bs-prefill 2560",
+        "--speculative-algorithm EAGLE", "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4",
+        "--enable-amd-monokernel",
         "--reasoning-parser glm45",
         "--tool-call-parser glm47", "--watchdog-timeout 1800",
-        "--dist-timeout 600", "--host {{HOST_IP}}", "--port {{PORT}}",
+        "--host {{HOST_IP}}", "--port {{PORT}}",
       ],
     },
     {
@@ -794,6 +900,8 @@ sgl-eval run gsm8k \\
       nnodes: 1,
       verified: false,
       env: [
+        "ROCM_QUICK_REDUCE_QUANTIZATION=NONE", "AITER_QUICK_REDUCE_QUANTIZATION=NONE",
+        "SGLANG_DSA_MQA_LOGITS_FREE_MEM_FRACTION=0.04",
         "SGLANG_USE_AITER=1", "AITER_ONLINE_TUNE=0",
         "SGLANG_OPT_FUSED_KDA_VERIFY=1", "SGLANG_DSA_FUSE_TOPK=0",
         "SGLANG_ENABLE_WAR_BARRIER=1", "SGLANG_FORCE_COARSE_WAR_BARRIER=1",
@@ -801,25 +909,25 @@ sgl-eval run gsm8k \\
       flags: [
         "--model-path {{MODEL_NAME}}",
         "--trust-remote-code",
-        "--quantization quark",
-        "--tp-size 4", "--ep-size 4",
-        "--page-size 64",
-        "--mem-fraction-static 0.85", "--max-running-requests 96",
-        "--cuda-graph-max-bs-decode 96", "--min-free-slots-delay 1",
-        "--chunked-prefill-size 65536", "--max-prefill-tokens 65536",
-        "--prefill-decode-interval 0",
+        "--tp-size 4", "--ep-size 1",
+        "--mem-fraction-static 0.85", "--max-running-requests 8",
+        "--cuda-graph-max-bs-decode 8",
+        "--chunked-prefill-size 16384",
         "--dsa-prefill-backend tilelang", "--dsa-decode-backend tilelang",
-        "--linear-attn-verify-backend triton", "--kv-cache-dtype fp8_e4m3",
+        "--kv-cache-dtype fp8_e4m3",
         "--moe-runner-backend aiter",
-        "--speculative-algorithm EAGLE", "--speculative-num-steps 5",
-        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 6",
-        "--speculative-attention-mode prefill",
-        "--speculative-accept-threshold-single 1.0",
-        "--speculative-accept-threshold-acc 1.0",
-        "--speculative-moe-a2a-backend none",
+        "--mamba-ssm-dtype bfloat16",
+        "--mamba-radix-cache-strategy extra_buffer",
+        "--mamba-full-memory-ratio 0.9",
+        "--hybrid-cache-checkpoints-level 3",
+        "--cuda-graph-backend-prefill breakable",
+        "--cuda-graph-max-bs-prefill 2560",
+        "--speculative-algorithm EAGLE", "--speculative-num-steps 3",
+        "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4",
+        "--enable-amd-monokernel",
         "--reasoning-parser glm45",
         "--tool-call-parser glm47", "--watchdog-timeout 1800",
-        "--dist-timeout 600", "--host {{HOST_IP}}", "--port {{PORT}}",
+        "--host {{HOST_IP}}", "--port {{PORT}}",
       ],
     },
     {

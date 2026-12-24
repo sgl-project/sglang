@@ -25,6 +25,7 @@ def tool_call_constraint_key(
     parallel_tool_calls: Optional[bool],
     thinking_mode: bool,
     stripped_excludes: Optional[Iterable[str]],
+    full_assistant_constraint: bool = False,
 ) -> Optional[bytes]:
     """Everything the constraint build reads, or None when it cannot be keyed."""
     if isinstance(tool_choice, ToolChoice):
@@ -40,6 +41,7 @@ def tool_call_constraint_key(
                 parallel_tool_calls,
                 thinking_mode,
                 None if stripped_excludes is None else tuple(stripped_excludes),
+                full_assistant_constraint,
                 tuple(_tool_key(tool) for tool in tools),
             )
         )
@@ -84,8 +86,8 @@ class ToolCallConstraintCache:
     def put(
         self, key: bytes, constraint: Optional[ToolCallConstraint]
     ) -> Optional[ToolCallConstraint]:
-        """Serialize `constraint` as `to_sampling_params` would, store it, and
-        return it; constraints of other kinds are returned unchanged."""
+        """Store `constraint` in the serialized form `to_sampling_params` sends
+        and return it; other kinds pass through uncached."""
         if constraint is None:
             return None
         kind, value = constraint
@@ -93,6 +95,8 @@ class ToolCallConstraintCache:
             serialized = convert_json_schema_to_str(value.model_dump(by_alias=True))
         elif kind == "json_schema" and isinstance(value, dict):
             serialized = convert_json_schema_to_str(value)
+        elif kind in ("ebnf", "full_assistant_ebnf") and isinstance(value, str):
+            serialized = value
         else:
             return constraint
         constraint = (kind, serialized)
