@@ -25582,6 +25582,13 @@ impl ::serde::Serialize for DeploymentInfo {
         if let Some(v) = &self.grpc_kv_events_block_size {
             ::serde::ser::SerializeMap::serialize_entry(&mut map, "grpc_kv_events_block_size", v)?;
         }
+        if let Some(v) = &self.disaggregation_decode_allocation_policy {
+            ::serde::ser::SerializeMap::serialize_entry(
+                &mut map,
+                "disaggregation_decode_allocation_policy",
+                v,
+            )?;
+        }
         ::serde::ser::SerializeMap::end(map)
     }
 }
@@ -25619,6 +25626,7 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                 let mut f_kv_event_sources = None;
                 let mut f_node_listeners = None;
                 let mut f_grpc_kv_events_block_size = None;
+                let mut f_disaggregation_decode_allocation_policy = None;
                 while let Some(key) = map.next_key::<::std::borrow::Cow<'_, str>>()? {
                     match key.as_ref() {
                         "disaggregation_bootstrap_port" => {
@@ -25777,6 +25785,15 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                             }
                             f_grpc_kv_events_block_size = Some(map.next_value::<Option<u32>>()?);
                         }
+                        "disaggregation_decode_allocation_policy" => {
+                            if f_disaggregation_decode_allocation_policy.is_some() {
+                                return Err(::serde::de::Error::duplicate_field(
+                                    "disaggregation_decode_allocation_policy",
+                                ));
+                            }
+                            f_disaggregation_decode_allocation_policy =
+                                Some(map.next_value::<Option<::prost::alloc::string::String>>()?);
+                        }
                         _ => {
                             map.next_value::<::serde::de::IgnoredAny>()?;
                         }
@@ -25804,6 +25821,8 @@ impl<'de> ::serde::Deserialize<'de> for DeploymentInfo {
                     kv_event_sources: f_kv_event_sources.unwrap_or_default(),
                     node_listeners: f_node_listeners.unwrap_or_default(),
                     grpc_kv_events_block_size: f_grpc_kv_events_block_size.flatten(),
+                    disaggregation_decode_allocation_policy:
+                        f_disaggregation_decode_allocation_policy.flatten(),
                 })
             }
         }

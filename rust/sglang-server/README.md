@@ -38,6 +38,11 @@ Set `SGLANG_GRPC_DECODE_RESUME=1` on the native Decode listener. Check that
 `GetServerInfo.decode_resume` is true before using `Generate.enable_resume`.
 The opt-in accepts one streaming text sequence and sends incremental output.
 Apply the same P/D bootstrap and rank selection as for ordinary `Generate`.
+The verification client accepts the deferred-placement wire contract from
+[#58704](https://github.com/sgl-project/sglang/pull/58704). When Prefill
+advertises `prefill_start`, it waits for the first `PrefillStarted` before
+contacting Decode. That event carries no replay cursor. Older listeners use
+early placement. The runtime change to emit this signal is tracked separately.
 
 1. Read `Attached` and retain its opaque handle, fence, and confirmed cursor.
    If the connection drops before this message, the outcome is unknown. Avoid
@@ -97,5 +102,8 @@ Reports with the same `pool_id` draw on the same slots and should be counted
 once. The listener samples its pool during the RPC. Another caller can claim
 the last slot before `Generate`, which then returns `RESOURCE_EXHAUSTED`.
 Send `ResumeGenerate` and ACKs to the original owner even when its pool is
-full. To exercise the pre-dispatch check on a P/D pair, pass
-`--require-replay-slot` to `verify_decode_resume`.
+full. With `--require-replay-slot`, `verify_decode_resume` checks candidate
+`--decode-endpoint` values in order at placement time (before Prefill for early
+placement, after `PrefillStarted` for deferred placement). It skips unknown or
+full pools, rejects instance/rank changes, and never switches endpoints after
+issuing Decode `Generate`, even if admission fails.
