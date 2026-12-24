@@ -915,7 +915,7 @@ def phase_b_triton(
         final_z = dummy
 
     d_splits, nw_override, ns_override, acc_override = _pick_phase_b_d_splits(
-        BLOCK_D, dot_precision=dot_precision
+        dot_precision=dot_precision
     )
     if d_splits > 1:
         D_TILE = BLOCK_D // d_splits
@@ -1199,7 +1199,7 @@ def _phase_b_dtile_kernel(
 _PHASE_B_DTILE_ARCH_CACHE: dict = {}  # (dev, dot_prec) -> (d_splits, nw, ns, acc)
 
 
-def _pick_phase_b_d_splits(BLOCK_D: int, dot_precision: int = 0):
+def _pick_phase_b_d_splits(dot_precision: int = 0):
     """Returns (d_splits, nw_override, ns_override, acc_override).
 
     `d_splits=1` → baseline `_phase_b_kernel` with `_CHUNKWISE_TUNING` config.

@@ -85,6 +85,10 @@ def _rmsnorm_tanh_residual_kernel(
 
     x_offsets = row * x_row_stride + offsets
     x = load_partial_sum(x_ptr + x_offsets, peer_ptr + x_offsets, mask, HAS_PEER)
+    if ROUND_SCALE_SQUARE and not HAS_PEER:
+        # Preserve the standalone kernel's bf16x2 FMA reduction layout when the
+        # fused scale epilogue is compiled into the same CTA.
+        x = tl.where(mask, x, 0.0)
     square = (x * x).to(tl.bfloat16)
     mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
     rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
