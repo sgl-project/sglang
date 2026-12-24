@@ -1,7 +1,8 @@
-"""SWA cache and MXFP8 layout checks for the DSpark commit integration."""
+"""SWA ring and MXFP8 layout checks for the DSpark commit integration."""
 
 import sys
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -42,36 +43,20 @@ def _attention_inputs(width=128):
     return attentions, weights, scales, gammas
 
 
-def _pool(device, row_bytes=608, size=16, pages=2, *, paged=False, reserve_sink=False):
-    physical_rows = pages * 16
-    backing = [
+def _pool(device, row_bytes=608, size=16, pages=2):
+    buffers = [
         torch.full(
-            (physical_rows + int(reserve_sink), row_bytes),
-            0x55,
-            dtype=torch.uint8,
-            device=device,
-        )
+            (pages, 16, 1, row_bytes), 0x55, dtype=torch.uint8, device=device
+        ).view(torch.float8_e4m3fn)
         for _ in range(3)
     ]
-    buffers = [
-        cache[:physical_rows].view(torch.float8_e4m3fn).view(pages, 16, 1, row_bytes)
-        for cache in backing
-    ]
     pool = SimpleNamespace(
-        swa_req_ring_size=None if paged else 16,
+        swa_req_ring_size=16,
         request_window=None,
-        swa_kv_pool=SimpleNamespace(
-            size=size,
-            layout=NPUDSV4KVLayout.V4_FP8,
-            kernel_page_size=16,
-            get_dspark_commit_buffer=lambda layer_id: (
-                backing[layer_id] if reserve_sink else None
-            ),
-        ),
+        swa_kv_pool=SimpleNamespace(size=size, layout=NPUDSV4KVLayout.V4_FP8),
         qk_nope_head_dim=448,
         qk_rope_head_dim=64,
         get_swa_raw_buffer=lambda layer_id: buffers[layer_id - 3],
-        _swa_local_layer_id=lambda layer_id: layer_id - 3,
     )
     return pool, buffers
 
@@ -109,7 +94,7 @@ class TestNPUDSparkCommitKV(unittest.TestCase):
         attns, *_ = _attention_inputs()
         helper = commit_mod.NPUDSparkCommitKV(attns, Mock())
         pool, buffers = _pool("cpu")
-        views = helper._cache_views(pool, torch.device("cpu"))
+        views = helper._ring_views(pool, torch.device("cpu"))
         for view, original in zip(views, buffers):
             self.assertEqual(view.shape, (17, 608))
             self.assertEqual(view.data_ptr(), original.data_ptr())
@@ -118,57 +103,67 @@ class TestNPUDSparkCommitKV(unittest.TestCase):
             self.assertEqual(physical[16, 0].item(), 0)
             self.assertEqual(physical[17, 0].item(), 0x55)
         pool.layer_shard_enabled = True
-        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
         pool.layer_shard_enabled = False
         pool.swa_req_ring_size = None
-        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
         pool, _ = _pool("cpu", row_bytes=640)
-        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
         pool, _ = _pool("cpu", pages=1)
-        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
         pool, _ = _pool("cpu")
         pool.swa_kv_pool.layout = NPUDSV4KVLayout.V41_SWA_FP8
-        self.assertIsNone(helper._cache_views(pool, torch.device("cpu")))
+        self.assertIsNone(helper._ring_views(pool, torch.device("cpu")))
 
-    def test_paged_views_keep_last_allocatable_row_and_private_sink(self):
-        attns, *_ = _attention_inputs()
-        helper = commit_mod.NPUDSparkCommitKV(attns, Mock())
-        pool, buffers = _pool("cpu", paged=True, reserve_sink=True)
-        views = helper._cache_views(pool, torch.device("cpu"))
-        for view, original in zip(views, buffers):
-            physical = original.view(torch.uint8).view(-1, 608)
-            self.assertEqual(view.shape, (33, 608))
-            self.assertEqual(physical.shape, (32, 608))
-            self.assertEqual(view.data_ptr(), physical.data_ptr())
-            view[31, 0] = 0x12
-            view[32, 0] = 0x34
-            self.assertEqual(physical[31, 0].item(), 0x12)
-            self.assertEqual(view[32, 0].item(), 0x34)
-        slots = torch.tensor([-1, 0, 15, 16, 31, 40], dtype=torch.int32)
-        expected = torch.tensor([-1, -1, -1, 16, 31, 40], dtype=torch.int32)
-        self.assertTrue(torch.equal(helper._commit_slots(pool, slots), expected))
-        ring, _ = _pool("cpu")
-        self.assertTrue(torch.equal(helper._commit_slots(ring, slots), slots))
-        unreserved, _ = _pool("cpu", paged=True)
-        self.assertIsNone(helper._cache_views(unreserved, torch.device("cpu")))
-
-    def test_model_entrypoint_uses_prepared_input_on_fallback(self):
+    def test_model_entrypoint_commits_selected_rows(self):
+        """Only ring commits may bypass the existing projection and store path."""
         from sglang.srt.models import deepseek_v4_dspark as model_mod
 
-        x, slots, positions, pool = object(), object(), object(), object()
-        main_x, linears, kvs = object(), object(), object()
-        for fused in (True, False):
-            with self.subTest(fused=fused):
+        x = torch.tensor([[1.0], [2.0]])
+        slots = torch.tensor([0, 2])
+        positions = torch.tensor([4, 5])
+        linears = [0, 1, 2]
+        expected = torch.tensor([[6.0, 0, 9, 0], [7, 0, 10, 0], [8, 0, 11, 0]])
+
+        # CPU stand-ins for the shared projection, stage projections and cache
+        # writes make both paths observable without the optional NPU operator.
+        def prepare(main_hidden):
+            return main_hidden * 2, linears, False
+
+        def project(main_x, wkv_linears, pool, use_low_latency):
+            return torch.stack([main_x[:, 0] + stage for stage in wkv_linears])
+
+        def store(*, kvs, swa_loc, positions, pool):
+            pool.cache[:, swa_loc] = kvs + positions
+
+        for ring_size, fused in ((16, True), (16, False), (None, True)):
+            with self.subTest(ring_size=ring_size, fused=fused):
+                pool = SimpleNamespace(
+                    swa_req_ring_size=ring_size, cache=torch.zeros(3, 4)
+                )
+
+                def try_commit(main_x, swa_loc, positions, pool):
+                    if pool.swa_req_ring_size is None:
+                        raise AssertionError("Fused commit received paged SWA")
+                    if fused:
+                        store(
+                            kvs=project(main_x, linears, pool, False),
+                            swa_loc=swa_loc,
+                            positions=positions,
+                            pool=pool,
+                        )
+                    return fused
+
                 model = SimpleNamespace(
                     _npu_fused_commit_kv=SimpleNamespace(
-                        try_commit=Mock(return_value=fused)
+                        try_commit=Mock(side_effect=try_commit)
                     ),
-                    _prepare_commit_kv_input=Mock(
-                        return_value=(main_x, linears, False)
-                    ),
-                    _project_prepared_commit_kv=Mock(return_value=kvs),
-                    project_commit_kv=Mock(),
-                    store_commit_kv=Mock(),
+                    _prepare_commit_kv_input=Mock(side_effect=prepare),
+                    _project_prepared_commit_kv=Mock(side_effect=project),
+                    store_commit_kv=Mock(side_effect=store),
+                )
+                model.project_commit_kv = partial(
+                    model_mod.DeepseekV4ForCausalLMDSpark.project_commit_kv, model
                 )
                 with patch.object(
                     model_mod, "is_unified_kv_triton", return_value=False
@@ -180,21 +175,18 @@ class TestNPUDSparkCommitKV(unittest.TestCase):
                         positions=positions,
                         pool=pool,
                     )
+                self.assertTrue(torch.equal(pool.cache, expected))
                 model._prepare_commit_kv_input.assert_called_once_with(x)
-                model._npu_fused_commit_kv.try_commit.assert_called_once_with(
-                    main_x, slots, positions, pool
-                )
-                model.project_commit_kv.assert_not_called()
-                if fused:
+                if ring_size is None:
+                    model._npu_fused_commit_kv.try_commit.assert_not_called()
+                else:
+                    model._npu_fused_commit_kv.try_commit.assert_called_once()
+                if ring_size is not None and fused:
                     model._project_prepared_commit_kv.assert_not_called()
                     model.store_commit_kv.assert_not_called()
                 else:
-                    model._project_prepared_commit_kv.assert_called_once_with(
-                        main_x, linears, pool, False
-                    )
-                    model.store_commit_kv.assert_called_once_with(
-                        kvs=kvs, swa_loc=slots, positions=positions, pool=pool
-                    )
+                    model._project_prepared_commit_kv.assert_called_once()
+                    model.store_commit_kv.assert_called_once()
 
 
 if __name__ == "__main__":

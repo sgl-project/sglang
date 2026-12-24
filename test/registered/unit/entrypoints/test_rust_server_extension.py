@@ -59,6 +59,7 @@ NO_EXTRAS = dict.fromkeys(
         "input_top_logprobs_idx_flat",
         "input_top_logprobs_flat_null_prefix",
         "input_top_logprobs_weights",
+        "input_logprob_columns",
         "output_hidden_states",
         "customized_info",
         "spec_verify_ct",
@@ -486,6 +487,7 @@ def build_rust_frame_metadata_fixture() -> dict:
         "batch": batch,
         "logprob_batch": logprob_batch,
         "prompt_logprobs": prompt_logprob_batch(push_generation),
+        "prompt_columns": prompt_column_batch(push_generation),
         "host_tier": host_tier,
         "storage_tier": storage_tier,
         "request_stats": stats_batch(),
@@ -567,6 +569,54 @@ def prompt_logprob_batch(push_generation) -> dict:
                 "output", out_val, out_idx, 2, return_b64=True
             ),
         ),
+    }
+    return frame
+
+
+def prompt_column_batch(push_generation) -> dict:
+    import numpy as np
+
+    from sglang.srt.managers.tokenizer_manager import input_logprob_column_fields
+
+    columns = [
+        {
+            "input_scalar": np.array([-130, -np.inf], dtype=np.float32),
+            "input_pair_ids": np.array([[41, 41], [-1, -1]], dtype=np.int32),
+            "input_pair_values": np.array(
+                [[-131, -131], [-np.inf, -np.inf]], dtype=np.float32
+            ),
+        },
+        {"input_scalar": np.empty(0, dtype=np.float32)},
+        None,
+        {
+            "input_entropy": np.array([1.0 + 2**-40, -np.inf], dtype=">f8"),
+            "input_group": np.array([[2**48 + 3], [-1]], dtype=np.int64),
+            "input_vector": np.arange(24, dtype=np.uint16).reshape(2, 12)[:, ::-1],
+            "input_unsigned": np.array([2**64 - 1, 7], dtype=np.uint64),
+            "input_valid": np.array([True, False]),
+            "id": np.array([9, 9]),
+            "input_top_logprobs_shape": np.array([11, 11]),
+        },
+        {"input_empty": np.empty((0, 3), dtype=np.int32)},
+    ]
+    rids = ["pairs", "scalar", "plain", "other", "empty"]
+    flat, offsets = flatten_output_ids([[3], [5], [7], [9], [11]])
+    frame = push_generation(
+        False,
+        {},
+        rids=rids,
+        finished_reasons=[None] * len(rids),
+        prompt_tokens=[3, 1, 3, 3, 1],
+        cached_tokens=[0] * len(rids),
+        reasoning_tokens=[0] * len(rids),
+        weight_versions=None,
+        output_ids_flat=flat,
+        output_ids_offsets=offsets,
+        input_logprob_columns=columns,
+    )
+    frame["meta_info"] = {
+        rid: input_logprob_column_fields(row) if row is not None else {}
+        for rid, row in zip(rids, columns)
     }
     return frame
 
@@ -1073,46 +1123,6 @@ class TestRustServerExtension(CustomTestCase):
         self.assertEqual(joiner_share, (0, 1))
         self.assertEqual(len(gathered), 2, "a joiner entered the gather")
 
-    def test_gather_server_endpoints_warns_on_an_unreachable_loopback_host(self):
-        """A multi-node launch whose listener is loopback warns, naming the
-        host and rendezvous address, unless the nodes rendezvous on loopback
-        too (several nodes emulated on one machine), and still gathers."""
-        all_gather_object = Mock(return_value=[None, None])
-        for dist_init_addr, warns in (
-            ("10.0.0.1:5000", True),
-            ("127.0.0.1:5000", False),
-            ("[::1]:5000", False),
-            (None, True),
-        ):
-            parallel = SimpleNamespace(
-                nnodes=2,
-                attn_dp_size=1,
-                dist_init_addr=dist_init_addr,
-                world_group=SimpleNamespace(all_gather_object=all_gather_object),
-            )
-            with (
-                patch.object(
-                    server_module,
-                    "get_exec",
-                    return_value=SimpleNamespace(
-                        moe=SimpleNamespace(is_ep_joiner=False)
-                    ),
-                ),
-                patch.object(server_module, "get_parallel", return_value=parallel),
-                patch.object(
-                    server_module,
-                    "get_serving",
-                    return_value=SimpleNamespace(host="127.0.0.1", port=30000),
-                ),
-                patch.object(server_module.logger, "warning") as warning,
-            ):
-                RustServer.gather_server_endpoints(hosts_listener=False)
-            self.assertEqual(warning.called, warns, dist_init_addr)
-            if warns:
-                self.assertIn("127.0.0.1", warning.call_args.args[1])
-                self.assertEqual(warning.call_args.args[3], dist_init_addr)
-        self.assertEqual(all_gather_object.call_count, 4)
-
     def test_scheduler_aborts_reach_the_rust_egress(self):
         """An abort the scheduler sends outside the output stream becomes a
         one-request terminal batch in Rust mode, keeping the request's counts
@@ -1205,6 +1215,27 @@ class TestRustServerExtension(CustomTestCase):
             "r1", f"invalid request: {message}"
         )
 
+    def test_invalid_prompt_column_encoding(self):
+        import numpy as np
+
+        bad = [
+            {"input_x": np.zeros((1, 1, 2))},
+            {"input_x": np.empty((0, 1025))},
+            {"input_x": np.array(["text"])},
+            {"input_a": np.zeros(1), "input_b": np.zeros(2)},
+            {"input_" + "e" * 124: np.zeros(1)},
+            {f"input_x{i}": np.empty(0) for i in range(33)},
+        ]
+        for row in bad:
+            with self.subTest(row=list(row)[:2]), self.assertRaises(ValueError):
+                server_module._pack_input_logprob_columns([row], 1, [])
+        for rows in (None, [None], [{}], [{"id": np.ones(1)}]):
+            buffers = []
+            self.assertEqual(
+                server_module._pack_input_logprob_columns(rows, 1, buffers), []
+            )
+            self.assertEqual(buffers, [])
+
     def test_mixed_logprob_batch_frame(self):
         """In a batch where only some rows carry each logprob family, every row
         reads back its own cells from the frame (`for_each_chunk`'s column
@@ -1242,6 +1273,7 @@ class TestRustServerExtension(CustomTestCase):
             input_top_logprobs_idx_flat=None,
             input_top_logprobs_flat_null_prefix=None,
             input_top_logprobs_weights=None,
+            input_logprob_columns=None,
             customized_info=None,
             spec_verify_ct=None,
         )

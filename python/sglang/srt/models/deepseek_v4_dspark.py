@@ -54,7 +54,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
     lm_head_vp_group,
 )
-from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+    DeepSeekV4TokenToKVPool,
+    uses_draft_swa_ring,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.runner import get_is_capture_mode
@@ -831,6 +834,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         if (
             _is_npu
             and envs.SGLANG_NPU_DSV41_FUSED_COMMIT_KV.get()
+            and uses_draft_swa_ring()
             and not is_unified_kv_triton()
         ):
             from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
@@ -869,7 +873,11 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         pool: DeepSeekV4TokenToKVPool,
     ) -> None:
         fused_commit = self._npu_fused_commit_kv
-        if fused_commit is not None and not is_unified_kv_triton():
+        if (
+            fused_commit is not None
+            and pool.swa_req_ring_size is not None
+            and not is_unified_kv_triton()
+        ):
             main_x, wkv_linears, use_low_latency = self._prepare_commit_kv_input(
                 main_hidden
             )
