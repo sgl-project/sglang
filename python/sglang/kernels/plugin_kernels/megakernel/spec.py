@@ -36,8 +36,8 @@ class Requirements(msgspec.Struct, frozen=True):
     dtypes: frozenset[str] = frozenset()
     # the decode CUDA graph backends the served steps run under
     decode_graph_backends: frozenset[str] = frozenset({"full", "disabled"})
-    # Override the startup default for a resolved argument. An empty set accepts
-    # any value for that argument; an omitted key retains the startup default.
+    # Allowed values for resolved launch arguments. SGLang imposes no constraint
+    # on omitted keys or empty sets. Providers can add checks in config_disable_reasons.
     server_args: Mapping[str, frozenset] = {}
     # an HF config field -> the value the kernels are built for
     hf_config: Mapping[str, Any] = {}

@@ -54,4 +54,10 @@ def load_binding(cfg):
         raise ValueError(
             f"{FLAG} requires an updated sgl-nvidia-mega with provider binding support"
         ) from exc
+    # Early v6 providers relied on SGLang to reject unsupported launch options.
+    if not getattr(BINDING, "validates_launch_options", False):
+        raise ValueError(
+            f"{FLAG} requires an updated sgl-nvidia-mega with provider-side "
+            "launch validation"
+        )
     return BINDING
