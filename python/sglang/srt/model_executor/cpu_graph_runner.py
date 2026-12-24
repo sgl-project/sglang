@@ -1621,6 +1621,14 @@ class CPUGraphRunner:
                 continue
             dim = value.ndim - 1 if name == "mrope_positions" else 0
             _mark_dynamic_axis(value, dim, max_value=self.dynamic_decode_max_bs)
+        attn_backend = getattr(
+            getattr(self, "model_runner", None), "attn_backend", None
+        )
+        swa_out_cache_loc = getattr(attn_backend, "swa_out_cache_loc", None)
+        if swa_out_cache_loc is not None:
+            _mark_dynamic_axis(
+                swa_out_cache_loc, 0, max_value=self.dynamic_decode_max_bs
+            )
 
     def _refresh_dynamic_forward_batch_metadata(
         self,
@@ -1935,10 +1943,10 @@ class CPUGraphRunner:
                         dynamic_forward_batch = self._prepare_dynamic_decode_batch(
                             forward_batch, skip
                         )
-                        self._mark_dynamic_decode_inputs(dynamic_forward_batch)
                         self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
                             dynamic_forward_batch
                         )
+                        self._mark_dynamic_decode_inputs(dynamic_forward_batch)
                         with forward_context(
                             ForwardContext(attn_backend=self.model_runner.attn_backend),
                             forward_batch=dynamic_forward_batch,
@@ -2163,7 +2171,12 @@ class CPUGraphRunner:
         return model
 
     def _run_prefill_once(
-        self, compiled_fn: Callable, forward_batch: ForwardBatch, **kwargs
+        self,
+        compiled_fn: Callable,
+        forward_batch: ForwardBatch,
+        *,
+        dynamic_token_axis: bool = False,
+        **kwargs,
     ):
         # Metadata prep happens *outside* the compiled callable, exactly like
         # decode already does above -- CPU never needs a separate "capture-time"
@@ -2182,6 +2195,19 @@ class CPUGraphRunner:
                 self.model_runner.attn_backend.init_forward_metadata_replay_cpu_graph(
                     forward_batch
                 )
+                swa_out_cache_loc = getattr(
+                    self.model_runner.attn_backend, "swa_out_cache_loc", None
+                )
+                if (
+                    self.enable_torch_compile
+                    and dynamic_token_axis
+                    and swa_out_cache_loc is not None
+                ):
+                    _mark_dynamic_axis(
+                        swa_out_cache_loc,
+                        0,
+                        max_value=self.dynamic_prefill_max_tokens,
+                    )
                 if self.enable_torch_compile and forward_batch.batch_size >= 2:
                     self._mark_dynamic_prefill_metadata()
                 with _disable_cpu_graph_custom_op_aliasing_check(), torch.no_grad():
@@ -2237,7 +2263,12 @@ class CPUGraphRunner:
             # capture_one_batch_size above).
             for _ in range(2):
                 get_parallel().tp_group.barrier()
-                self._run_prefill_once(compiled_fn, fb, **warmup_kwargs)
+                if mark_token_axis_dynamic:
+                    self._run_prefill_once(
+                        compiled_fn, fb, dynamic_token_axis=True, **warmup_kwargs
+                    )
+                else:
+                    self._run_prefill_once(compiled_fn, fb, **warmup_kwargs)
 
     def _compile_prefill_bucket(self, num_tokens: int) -> Callable:
         with patch_model(
@@ -2581,7 +2612,12 @@ class CPUGraphRunner:
         if self.enable_torch_compile and using_dynamic_fallback:
             self._mark_dynamic_token_axis(forward_batch)
 
-        output = self._run_prefill_once(compiled_fn, forward_batch, **kwargs)
+        if using_dynamic_fallback:
+            output = self._run_prefill_once(
+                compiled_fn, forward_batch, dynamic_token_axis=True, **kwargs
+            )
+        else:
+            output = self._run_prefill_once(compiled_fn, forward_batch, **kwargs)
         if isinstance(output, LogitsProcessorOutput):
             if output.hidden_states is not None:
                 output.hidden_states = output.hidden_states[:raw_num_tokens]

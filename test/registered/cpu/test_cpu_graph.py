@@ -486,6 +486,49 @@ class TestCPUGraph(CustomTestCase):
                     f"Unexpected recompile on decode batch size {bs}: count={compile_count[0]}",
                 )
 
+    def test_dynamic_decode_initializes_metadata_before_marking_swa_locations(self):
+        runner = _make_cpu_graph_runner()
+        runner.disable_padding, runner.max_bs = True, 2
+        runner.graphs = runner.graphs_cross = {}
+        runner.dynamic_decode_max_bs, runner.enable_torch_compile = 8, True
+        runner._prefill_uses_eager_logits_tail = False
+        runner.prefill_dynamic_batch_template = None
+        events, axes = [], []
+        backend = SimpleNamespace(swa_out_cache_loc=None)
+
+        def init_metadata(batch):
+            backend.swa_out_cache_loc = torch.empty(4, dtype=torch.int64)
+            events.append("metadata")
+
+        backend.init_forward_metadata_replay_cpu_graph = init_metadata
+        runner.model_runner = SimpleNamespace(attn_backend=backend)
+        runner.decode_dynamic_graphs = {True: lambda *args: events.append("graph")}
+        runner.decode_dynamic_batch_templates = {}
+        batch = _make_cpu_prefill_forward_batch(num_tokens=3, batch_size=1)
+        batch.forward_mode, batch.batch_size = ForwardMode.DECODE, 3
+        mark = lambda tensor, dim, max_value=None: (
+            (events.append("mark"), axes.append((dim, max_value)))
+            if tensor is backend.swa_out_cache_loc
+            else None
+        )
+        with patch.object(cpu_graph_runner_module, "_mark_dynamic_axis", mark):
+            runner.execute(batch)
+        self.assertEqual(events, ["metadata", "mark", "graph"])
+        self.assertEqual(axes, [(0, 8)])
+
+        for dynamic in (False, True):
+            events.clear()
+            axes.clear()
+            batch = _make_cpu_prefill_forward_batch(num_tokens=6, batch_size=2)
+            previous = backend.swa_out_cache_loc
+            with patch.object(cpu_graph_runner_module, "_mark_dynamic_axis", mark):
+                runner._run_prefill_once(
+                    lambda *args: None, batch, dynamic_token_axis=dynamic
+                )
+            self.assertIsNot(backend.swa_out_cache_loc, previous)
+            self.assertEqual(events, ["metadata", "mark"] if dynamic else ["metadata"])
+            self.assertEqual(axes, [(0, 1024)] if dynamic else [])
+
     def test_cpu_graph_default_decode_buckets_are_generated(self):
         args = self._resolve_cpu_graph_args()
 
@@ -974,8 +1017,8 @@ class TestCPUGraph(CustomTestCase):
         forward_batch = _make_cpu_prefill_forward_batch(num_tokens=129)
         selected = []
 
-        def run_prefill_once(compiled_fn, batch):
-            selected.append((compiled_fn, batch))
+        def run_prefill_once(compiled_fn, batch, **kwargs):
+            selected.append((compiled_fn, batch, kwargs))
             return object()
 
         with patch.object(runner, "_run_prefill_once", side_effect=run_prefill_once):
@@ -983,6 +1026,7 @@ class TestCPUGraph(CustomTestCase):
 
         self.assertIs(selected[0][0], runner.prefill_dynamic_graph)
         self.assertIs(selected[0][1], forward_batch)
+        self.assertEqual(selected[0][2], {"dynamic_token_axis": True})
 
     def test_prefill_padding_bucket_is_preferred_over_dynamic_fallback(self):
         runner = _make_cpu_graph_runner()
@@ -1015,8 +1059,8 @@ class TestCPUGraph(CustomTestCase):
         forward_batch = _make_cpu_prefill_forward_batch(num_tokens=129, batch_size=1)
         selected = []
 
-        def run_prefill_once(compiled_fn, batch):
-            selected.append((compiled_fn, batch))
+        def run_prefill_once(compiled_fn, batch, **kwargs):
+            selected.append((compiled_fn, batch, kwargs))
             return object()
 
         with patch.object(runner, "_run_prefill_once", side_effect=run_prefill_once):
@@ -1024,6 +1068,7 @@ class TestCPUGraph(CustomTestCase):
 
         self.assertIs(selected[0][0], runner.prefill_dynamic_graph_bs1)
         self.assertIs(selected[0][1], forward_batch)
+        self.assertEqual(selected[0][2], {"dynamic_token_axis": True})
 
     def test_can_run_prefill_graph_bs1_with_dynamic_fallback(self):
         runner = _make_cpu_graph_runner()
@@ -1093,8 +1138,8 @@ class TestCPUGraph(CustomTestCase):
 
         selected = []
 
-        def run_prefill_once(compiled_fn, batch):
-            selected.append((compiled_fn, batch))
+        def run_prefill_once(compiled_fn, batch, **kwargs):
+            selected.append((compiled_fn, batch, kwargs))
             return LogitsProcessorOutput(
                 next_token_logits=torch.zeros(2, 4),
                 hidden_states=torch.randn(300, 16),
@@ -1105,6 +1150,7 @@ class TestCPUGraph(CustomTestCase):
 
         self.assertIs(selected[0][0], runner.prefill_dynamic_graph)
         self.assertEqual(selected[0][1].capture_hidden_mode, CaptureHiddenMode.FULL)
+        self.assertEqual(selected[0][2], {"dynamic_token_axis": True})
         self.assertEqual(out.hidden_states.shape, (300, 16))
 
     def test_prefill_graph_rejects_unsupported_hidden_modes_and_norm_states(self):

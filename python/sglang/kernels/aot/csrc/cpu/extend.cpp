@@ -1,3 +1,5 @@
+#include <limits>
+
 #include "common.h"
 #include "flash_attn.h"
 #include "gemm.h"
@@ -121,7 +123,8 @@ void extend_attention_kernel_impl(
       const int64_t req_to_token_row_offset = static_cast<int64_t>(req_pool_id) * max_context_len;
       int kv_offset = (has_encoder_lens && (!is_cross_attn)) ? encoder_lens[bs] : 0;
       TORCH_CHECK(seq_len_prefix >= 0, "prefix len < 0!");
-      TORCH_CHECK(seq_len <= max_context_len, "seq_len out of scope!");
+      const int64_t req_to_token_seq_len = (!kv_from_cache && !is_cross_attn) ? seq_len_prefix : seq_len;
+      TORCH_CHECK(req_to_token_seq_len <= max_context_len, "seq_len out of scope!");
       TORCH_CHECK(req_pool_id < max_num_reqs, "req_pool_id out of scope!");
 
       if (is_prefix_skipped) {
@@ -533,11 +536,11 @@ void extend_attention_cpu(
   int max_num_reqs = req_to_token.size(0);
   int max_context_len = req_to_token.size(1);
   int max_total_num_tokens = k_buffer.size(0);
-  // A window larger than the request table is equivalent to full context.
-  // Normalize it before the int-indexed kernel path to avoid narrowing a
-  // large int64_t window into a negative value.
-  if (sliding_window_size > max_context_len) {
-    sliding_window_size = max_context_len;
+  // The kernel stores window-derived column bounds in int; cap before that
+  // narrowing, but do not cap at the request-table width. Uncached extend
+  // keys can continue beyond that table and still be within the SWA window.
+  if (sliding_window_size > std::numeric_limits<int>::max()) {
+    sliding_window_size = std::numeric_limits<int>::max();
   }
 
   int num_heads = q_extend.size(1);

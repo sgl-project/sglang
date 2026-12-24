@@ -73,6 +73,7 @@ def _batch(size, live, *, prepared=True):
 def _attention_backend():
     return SimpleNamespace(
         init_forward_metadata=lambda batch: None,
+        init_forward_metadata_replay_cpu_graph=lambda batch: None,
         init_forward_metadata_out_graph=lambda batch, **kwargs: None,
         init_forward_metadata_in_graph=lambda batch: None,
         shared_read_ends=lambda mode: SharedReadEnds.UNKNOWN,
