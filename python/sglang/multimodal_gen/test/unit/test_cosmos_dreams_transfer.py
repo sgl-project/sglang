@@ -80,7 +80,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.c
     synthetic_control_frames,
     transfer_scale_ratio,
 )
-from sglang.multimodal_gen.runtime.warmup_request_builder import (
+from sglang.multimodal_gen.runtime.warmup.request_builder import (
     _lighter_valid_num_frames,
 )
 
@@ -1261,7 +1261,7 @@ class TestTransferDirectResize(unittest.TestCase):
                         cosmos3, "streamed_video_output_path", return_value="/tmp/t.mp4"
                     ),
                     mock.patch(
-                        "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open",
+                        "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open",
                         side_effect=opener,
                     ),
                 ):

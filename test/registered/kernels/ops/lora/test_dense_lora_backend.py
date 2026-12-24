@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -142,6 +143,21 @@ def _prepare(
     )
 
 
+@contextmanager
+def _warmup_stream(stream):
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        yield
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+def _capture(stream, forward, *args):
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        forward(*args)
+    return graph
+
+
 @pytest.mark.parametrize("kind", ["qkv", "merged", "row", "replicated", "column"])
 @pytest.mark.parametrize("batch_name", ["decode13", "prefill4", "prefill_one_request"])
 def test_wrappers_match_legacy(kind, batch_name):
@@ -253,11 +269,9 @@ def test_prefill_graph_admits_any_request_count_within_the_token_bucket(
     _prepare(ours, capture, use_prefill_cuda_graph=True)
     assert not ours.runner.workspace.routes
     stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
+    with _warmup_stream(stream):
         forward()
         warmup_route = ours.runner.route(table.large.block_size)
-    torch.cuda.current_stream().wait_stream(stream)
     key = ("sorted", table.large.block_size, SLOTS)
     assert _cached_route_keys(ours.runner) == {key}
     buffers = route_buffers(warmup_route)
@@ -336,12 +350,13 @@ def test_variable_bucket_graphs_replay_without_dense_host_work(monkeypatch, pref
     layer_qkv, layer_row = wrap_qkv(ours), wrap_row(ours)
     x_qkv = torch.randn(64, k_qkv, device=DEVICE, dtype=DTYPE)
     x_row = torch.randn(64, k_row, device=DEVICE, dtype=DTYPE)
-    out_qkv = torch.empty(
-        64, layer_qkv.base_layer.weight.shape[0], device=DEVICE, dtype=DTYPE
-    )
-    out_row = torch.empty(
-        64, layer_row.base_layer.weight.shape[0], device=DEVICE, dtype=DTYPE
-    )
+
+    def output_buffer(layer):
+        return torch.empty(
+            64, layer.base_layer.weight.shape[0], device=DEVICE, dtype=DTYPE
+        )
+
+    out_qkv, out_row = output_buffer(layer_qkv), output_buffer(layer_row)
     build_route = ours.runner._build_route
     builds = []  # per route build: was the current stream capturing?
 
@@ -359,8 +374,7 @@ def test_variable_bucket_graphs_replay_without_dense_host_work(monkeypatch, pref
     def prepare(batch):
         _prepare(ours, batch, not prefill, use_prefill_cuda_graph=prefill)
 
-    graphs = {}
-    stream = torch.cuda.Stream()  # one stream for every bucket, as in a graph runner
+    graphs, stream = {}, torch.cuda.Stream()  # one stream shared across buckets
     for bucket in (64, 16):
 
         def forward(bucket=bucket):
@@ -373,15 +387,11 @@ def test_variable_bucket_graphs_replay_without_dense_host_work(monkeypatch, pref
         assert len(table.queries) == queries
         assert ours.runner._token_slots.numel() == 64
         assert ours.runner.token_slots.numel() == 11
-        stream.wait_stream(torch.cuda.current_stream())
-        with torch.cuda.stream(stream):
+        with _warmup_stream(stream):
             forward()
             forward()
-        torch.cuda.current_stream().wait_stream(stream)
         count = len(builds)
-        graphs[bucket] = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graphs[bucket], stream=stream):
-            forward()
+        graphs[bucket] = _capture(stream, forward)
         # The warm-up route is rebuilt exactly once, inside the capture.
         assert builds[count:] == [True]
         assert ours.runner._token_slots.numel() == 64
@@ -510,9 +520,8 @@ def test_pruned_chunked_lm_head_numeric_and_single_binding(monkeypatch):
     from sglang.srt.lora.dense.plan import DensePlan, Overlap
     from sglang.srt.lora.layers import get_lora_layer
 
-    monkeypatch.setenv("SGLANG_ENABLE_LOGPROB_CHUNK", "true")
     monkeypatch.setenv("SGLANG_LOGPROB_CHUNK_SIZE", "4")
-    assert envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
+    assert envs.SGLANG_LOGPROB_CHUNK_SIZE.get() == 4
     backend = TritonV2LoRABackend(SLOTS, DEVICE)
     backend.validate_lora_targets(None, {"lm_head"})
     backend.lm_head_runner._plan_tables[POOL_RANK] = _FixedPlanTable(
@@ -614,36 +623,25 @@ def test_vocab_layers_use_unified_forward(site, overlap, graph_mode):
 
     def prepare(lengths, slots, ranks, scales):
         fb, _, _, _ = _batch(lengths, slots, not prefill)
-        _prepare_batch(
-            backend,
-            fb,
-            slots,
-            ranks,
-            scales,
-            graph_mode and not prefill,
-            graph_mode and prefill,
-        )
+        decode_graph = graph_mode and not prefill
+        prefill_graph = graph_mode and prefill
+        _prepare_batch(backend, fb, slots, ranks, scales, decode_graph, prefill_graph)
 
     def forward(bucket):
         backend.reset_routing_cache()
         output[:bucket].copy_(layer(x[:bucket]))
 
-    graphs = {}
-    stream = torch.cuda.Stream()  # one stream for every bucket, as in a graph runner
+    graphs, stream = {}, torch.cuda.Stream()  # one stream shared across buckets
     for bucket in (64, 16):
         lengths = [bucket // 2, bucket // 2] if prefill else [1] * bucket
         slots = [i % SLOTS for i in range(len(lengths))]
         prepare(lengths, slots, RANKS, SCALINGS)
         forward(bucket)
         if graph_mode:
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            with _warmup_stream(stream):
                 forward(bucket)
-            torch.cuda.current_stream().wait_stream(stream)
             prepare(lengths, slots, RANKS, SCALINGS)
-            graphs[bucket] = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graphs[bucket], stream=stream):
-                forward(bucket)
+            graphs[bucket] = _capture(stream, forward, bucket)
 
     for step, bucket in enumerate((64, 16, 64, 16)):
         lengths = [5, 0, 3, 1] if prefill else [1] * 9
@@ -708,8 +706,7 @@ def test_graph_phases_replay_with_changed_ranks_scales_and_old_buckets(verify):
             fb.spec_info = SimpleNamespace(draft_token_num=width)
         _prepare_batch(backend, fb, slots, ranks, scales, not prefill, prefill)
 
-    graphs = {}
-    stream = torch.cuda.Stream()  # one stream for every bucket, as in a graph runner
+    graphs, stream = {}, torch.cuda.Stream()  # one stream shared across buckets
     for prefill in (False, True):
         for bucket in (64, 32):
             lengths = [bucket] if prefill else [width] * (bucket // width)
@@ -720,15 +717,10 @@ def test_graph_phases_replay_with_changed_ranks_scales_and_old_buckets(verify):
                 backend.reset_routing_cache()
                 output[:bucket].copy_(layer(x[:bucket])[0])
 
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
+            with _warmup_stream(stream):
                 forward()
-            torch.cuda.current_stream().wait_stream(stream)
             prepare(prefill, lengths, slots, RANKS, SCALINGS)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                forward()
-            graphs[prefill, bucket] = graph
+            graphs[prefill, bucket] = _capture(stream, forward)
 
     for step, (prefill, bucket) in enumerate(
         ((False, 64), (True, 32), (False, 32), (True, 64)) * 2

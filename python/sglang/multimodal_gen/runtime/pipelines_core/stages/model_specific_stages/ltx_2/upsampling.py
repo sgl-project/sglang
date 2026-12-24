@@ -78,7 +78,7 @@ class LTX2UpsampleStage(PipelineStage):
         return [ComponentUse(stage_name, "spatial_upsampler")]
 
     def _upsample_video_latents(
-        self, latents: torch.Tensor, server_args: ServerArgs, device: torch.device
+        self, latents: torch.Tensor, device: torch.device
     ) -> torch.Tensor:
         vae_mean = self.vae.latents_mean.view(1, -1, 1, 1, 1).to(
             device=device, dtype=latents.dtype
@@ -126,7 +126,7 @@ class LTX2UpsampleStage(PipelineStage):
 
     def forward(self, batch: Req, server_args: ServerArgs) -> Req:
         device = get_local_torch_device()
-        latents = self._upsample_video_latents(batch.latents, server_args, device)
+        latents = self._upsample_video_latents(batch.latents, device)
         logger.info("Upsampled video latents: %s", list(latents.shape))
         self._restore_full_resolution(batch)
         batch.image_latent = None

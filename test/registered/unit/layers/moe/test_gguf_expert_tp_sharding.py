@@ -23,6 +23,7 @@ def _load_local_shard(*, weight, shard_id, tp_size, tp_rank, quant_type=_Q8_0):
     layer = SimpleNamespace(
         moe_tp_size=tp_size,
         moe_tp_rank=tp_rank,
+        use_presharded_weights=False,
         w2_qweight_type=SimpleNamespace(weight_type=int(quant_type)),
     )
     param = GGUFUninitializedParameter(requires_grad=False)
