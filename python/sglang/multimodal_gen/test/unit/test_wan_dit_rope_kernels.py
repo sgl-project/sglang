@@ -8,8 +8,8 @@ import pytest
 import torch
 from torch import nn
 
-from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.cfg_policy import CFGBranch
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.runtime.distributed.parallelism import (
     cfg as cfg_parallel_utils,
 )
