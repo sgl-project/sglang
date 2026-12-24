@@ -26,9 +26,11 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import (
     aiter_prefers_bf16_input,
     aiter_takes_fp8_group_input,
+    boundary_checks_sp_entry,
     deepgemm_prefers_bf16_input,
     deepgemm_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
+    norm_read_uses_sp,
 )
 from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
     maybe_enable_silu_fp4_quant_fusion,
@@ -666,11 +668,18 @@ class Qwen3DecoderLayer(nn.Module):
                     else ""
                     for linear in linears
                 )
+                self._checks_sp_entry = boundary_checks_sp_entry(self.attn_boundary)
         if not any(self._decode_quant_formats) or not fp8_group_quant_fusion_allowed():
             return "", ""
         # The layer input may be an opaque OwedOutput; positions has one entry
         # per token (in its last dim under M-RoPE).
         num_tokens = positions.shape[-1]
+        if not use_aiter_fp8 and norm_read_uses_sp(
+            getattr(self, "_checks_sp_entry", False),
+            forward_batch.forward_mode,
+            num_tokens,
+        ):
+            return "", ""
         # A read that the input moves after (attention DP, scattered rows,
         # layer-norm SP) cannot hand on the quantized input.
         return tuple(
@@ -681,9 +690,7 @@ class Qwen3DecoderLayer(nn.Module):
                 and not (
                     aiter_prefers_bf16_input(linear, num_tokens)
                     if use_aiter_fp8
-                    else deepgemm_prefers_bf16_input(
-                        linear, num_tokens, forward_batch.forward_mode
-                    )
+                    else deepgemm_prefers_bf16_input(linear, num_tokens)
                 )
                 else ""
             )

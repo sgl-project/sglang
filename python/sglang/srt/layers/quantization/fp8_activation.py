@@ -102,17 +102,42 @@ def deepgemm_takes_fp8_group_input(linear) -> bool:
     )
 
 
-def deepgemm_prefers_bf16_input(
-    linear,
+def boundary_checks_sp_entry(boundary) -> bool:
+    """Whether ``boundary`` enters the layer stack with a SEQUENCE_PARALLEL path."""
+    from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+
+    plan = getattr(boundary, "plan", None)
+    return bool(
+        plan is not None
+        and plan.enters_stack
+        and BatchVariant.SEQUENCE_PARALLEL in plan.paths
+    )
+
+
+def norm_read_uses_sp(
+    checks_sp_entry: bool,
+    forward_mode: ForwardMode,
     num_tokens: int,
-    forward_mode: ForwardMode | None = None,
 ) -> bool:
+    """Whether LayerNorm SP applies to this layer's norm read.
+
+    Only the first boundary entering the layer stack with a SEQUENCE_PARALLEL
+    path needs ``layernorm_sp.runs_sp`` before ``StageBoundary._select`` writes
+    ``sp_active`` on EXTEND; all subsequent layers and non-SP/decode forwards
+    reuse ``get_forward().sp_active``.
+    """
+    if checks_sp_entry:
+        return forward_mode == ForwardMode.EXTEND and layernorm_sp.runs_sp(
+            forward_mode, num_tokens
+        )
+    return bool(get_forward().sp_active)
+
+
+def deepgemm_prefers_bf16_input(linear, num_tokens: int) -> bool:
     """Whether ``linear`` should keep a BF16 input instead of pre-quantizing:
     sequence-parallel column projections all-gather BF16 first, and small-M
     W8A16 projections bypass FP8 activation quantization for M <= 16."""
-    if get_forward().sp_active or (
-        forward_mode is not None and layernorm_sp.runs_sp(forward_mode, num_tokens)
-    ):
+    if get_forward().sp_active:
         return True
     return bool(
         getattr(linear, "small_m_w8a16", False)
@@ -165,16 +190,14 @@ def resolve_deepgemm_norm_quant_formats(
             for norm, boundary, linear in zip(norms, boundaries, linears)
         )
         layer._quant_formats_cache = cache
+        layer._checks_sp_entry = boundary_checks_sp_entry(layer.attn_boundary)
     if not any(cache) or not fp8_group_quant_fusion_allowed():
         return "", ""
     num_tokens = positions.shape[-1] if positions is not None else 0
-    if get_forward().sp_active or (
-        layernorm_sp.runs_sp(forward_batch.forward_mode, num_tokens)
-        if positions is not None
-        else (
-            forward_batch.forward_mode == ForwardMode.EXTEND
-            and layernorm_sp.layernorm_sp_enabled()
-        )
+    if norm_read_uses_sp(
+        getattr(layer, "_checks_sp_entry", False),
+        forward_batch.forward_mode,
+        num_tokens,
     ):
         return "", ""
     return tuple(
@@ -182,9 +205,7 @@ def resolve_deepgemm_norm_quant_formats(
             quant
             if quant
             and boundary.reads_quantized(forward_batch)
-            and not deepgemm_prefers_bf16_input(
-                linear, num_tokens, forward_batch.forward_mode
-            )
+            and not deepgemm_prefers_bf16_input(linear, num_tokens)
             else ""
         )
         for quant, boundary, linear in zip(cache, boundaries, linears)

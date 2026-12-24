@@ -402,14 +402,23 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                         ):
                             self.assertEqual(seen_types[tag], torch.Tensor, tag)
 
-                        # Fused Blackwell tri-fusion path.
+                        # Fused Blackwell tri-fusion path (SP off must never call runs_sp).
+                        from sglang.srt.layers import layernorm_sp
+
                         fb_fused = NS(
                             forward_mode=mode,
                             attn_cp_metadata=None,
                             residual_stream=ResidualStream(),
                         )
                         seen_types.clear()
-                        with get_exec().graph.override(cuda_graph_config=cg_cfg):
+                        with (
+                            get_exec().graph.override(cuda_graph_config=cg_cfg),
+                            mock.patch.object(
+                                layernorm_sp,
+                                "runs_sp",
+                                side_effect=AssertionError("unexpected runs_sp"),
+                            ),
+                        ):
                             h_fused = x.clone()
                             for layer in layers:
                                 h_fused = layer(pos, h_fused, fb_fused)
@@ -600,19 +609,29 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
                     h_ref = layer(pos, h_ref, fb_ref)
                 r_ref = fb_ref.residual_stream.residual
 
+            from sglang.srt.layers import layernorm_sp
+
             fb_sp = NS(
                 forward_mode=ForwardMode.EXTEND,
                 attn_cp_metadata=None,
                 residual_stream=ResidualStream(),
             )
             seen_types.clear()
-            with get_forward().scoped(sp_active=False):
+            with (
+                get_forward().scoped(sp_active=False),
+                mock.patch.object(
+                    layernorm_sp, "runs_sp", wraps=layernorm_sp.runs_sp
+                ) as runs_sp_spy,
+            ):
                 h_sp = x.clone()
                 for layer in layers:
                     h_sp = layer(pos, h_sp, fb_sp)
                 sp_after_extend = get_forward().sp_active
             r_sp = fb_sp.residual_stream.residual
 
+            # Layer 0 checks runs_sp once in _quant_formats and once in StageBoundary._select;
+            # layer 1 reuses sp_active without calling runs_sp again.
+            self.assertEqual(runs_sp_spy.call_count, 2)
             self.assertTrue(sp_after_extend)
             for tag in (
                 "l0_qkv",
@@ -626,17 +645,24 @@ class TestDenseSiluAndMulQuant(CustomTestCase):
             torch.testing.assert_close(h_sp, h_ref, rtol=0, atol=0)
             torch.testing.assert_close(r_sp, r_ref, rtol=0, atol=0)
 
-            # Subsequent DECODE (after exit gather resets sp_active=False) still fuses all three sites.
+            # Subsequent DECODE (after exit gather resets sp_active=False) still fuses all three sites
+            # without calling runs_sp from _quant_formats (only StageBoundary._select checks layer 0).
             fb_dec = NS(
                 forward_mode=ForwardMode.DECODE,
                 attn_cp_metadata=None,
                 residual_stream=ResidualStream(),
             )
             seen_types.clear()
-            with get_forward().scoped(sp_active=False):
+            with (
+                get_forward().scoped(sp_active=False),
+                mock.patch.object(
+                    layernorm_sp, "runs_sp", wraps=layernorm_sp.runs_sp
+                ) as runs_sp_dec_spy,
+            ):
                 h_dec = x[:4].clone()
                 for layer in layers:
                     h_dec = layer(pos[:4], h_dec, fb_dec)
+            self.assertEqual(runs_sp_dec_spy.call_count, 1)
             for tag in (
                 "l0_qkv",
                 "l0_gate_up",
