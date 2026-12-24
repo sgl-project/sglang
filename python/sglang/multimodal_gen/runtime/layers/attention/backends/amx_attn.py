@@ -66,9 +66,9 @@ class AMXATTNImpl(AttentionImpl):
             value.reshape(bsz * seqlen_k, nheads_k, value.shape[-1]),
             _get_cu_seqlens(bsz, seqlen_q),
             _get_cu_seqlens(bsz, seqlen_k),
-            seqlen_q,
-            seqlen_k,
-            self.causal,
-            self.softmax_scale,
+            max_seqlen_q=seqlen_q,
+            max_seqlen_k=seqlen_k,
+            softmax_scale=self.softmax_scale,
+            causal=self.causal,
         )
         return out.view(bsz, seqlen_q, nheads_q, -1)

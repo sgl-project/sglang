@@ -112,6 +112,10 @@ struct flash_attn_softmax {
     float m_i =
         at::vec::reduce_all<float>([](Vec& x, Vec& y) { return at::vec::maximum(x, y); }, s_i + row * BLOCK_N, n_size);
     m_i = std::max(m_i, m_prime[row]);
+    if (m_i == -std::numeric_limits<float>::infinity()) {
+      fill_stub(s_delta2 + row * BLOCK_N, 0.f, padded_n_size);
+      return;
+    }
 
     // m_delta <- exp(m' - m_i)
     float m_delta = std::exp(m_prime[row] - m_i);
@@ -191,6 +195,10 @@ struct flash_attn_softmax<at::BFloat16, BLOCK_M, BLOCK_N> {
     // m_i: max value per row
     float m_i = _mm512_reduce_max_ps(vmax);
     m_i = std::max(m_i, m_prime[m]);
+    if (m_i == NEG_INF) {
+      fill_stub(s_delta2 + m * BLOCK_N, 0.f, padded_n_size);
+      return;
+    }
     vmax = _mm512_set1_ps(m_i);
 
     // m_delta <- exp(m' - m_i)

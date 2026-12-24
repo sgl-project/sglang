@@ -1395,8 +1395,8 @@ class VisionAMXAttention(nn.Module):
             cu_seqlens_k=cu_seqlens,
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
+            softmax_scale=softmax_scale,
             causal=False,
-            sm_scale=softmax_scale,
         )
 
         return output

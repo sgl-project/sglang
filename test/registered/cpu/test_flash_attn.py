@@ -37,15 +37,51 @@ def flash_attn_varlen_ref(
     for b in range(batch):
         start_q, end_q = cu_q[b], cu_q[b + 1]
         start_k, end_k = cu_k[b], cu_k[b + 1]
+        sq = end_q - start_q
+        sk = end_k - start_k
 
-        out[:, :, start_q:end_q, :] = F.scaled_dot_product_attention(
-            q[:, :, start_q:end_q, :],
-            k[:, :, start_k:end_k, :],
-            v[:, :, start_k:end_k, :],
-            is_causal=is_causal,
-            enable_gqa=enable_gqa,
-            scale=softmax_scale,
-        )
+        q_b = q[:, :, start_q:end_q, :]
+        k_b = k[:, :, start_k:end_k, :]
+        v_b = v[:, :, start_k:end_k, :]
+
+        if is_causal and sq != sk:
+            # Tri Dao FA2/FA3 bottom-right causal alignment: col <= row + sk - sq
+            row_idx = torch.arange(sq).unsqueeze(1)
+            col_idx = torch.arange(sk).unsqueeze(0)
+            attn_mask = col_idx <= (row_idx + sk - sq)
+            # Rows with all-False mask must produce 0 (not NaN)
+            empty_rows = ~attn_mask.any(dim=1)
+            if empty_rows.any():
+                attn_mask_safe = attn_mask.clone()
+                attn_mask_safe[empty_rows, 0] = True
+                res = F.scaled_dot_product_attention(
+                    q_b,
+                    k_b,
+                    v_b,
+                    attn_mask=attn_mask_safe,
+                    enable_gqa=enable_gqa,
+                    scale=softmax_scale,
+                )
+                res[:, :, empty_rows, :] = 0
+                out[:, :, start_q:end_q, :] = res
+            else:
+                out[:, :, start_q:end_q, :] = F.scaled_dot_product_attention(
+                    q_b,
+                    k_b,
+                    v_b,
+                    attn_mask=attn_mask,
+                    enable_gqa=enable_gqa,
+                    scale=softmax_scale,
+                )
+        else:
+            out[:, :, start_q:end_q, :] = F.scaled_dot_product_attention(
+                q_b,
+                k_b,
+                v_b,
+                is_causal=is_causal,
+                enable_gqa=enable_gqa,
+                scale=softmax_scale,
+            )
 
     # [1, H, T, D] -> [T, H, D]
     return out.transpose(1, 2).squeeze(0)
@@ -141,10 +177,10 @@ class TestFlashAttn(CustomTestCase):
             v,
             cu_seqlens_q,
             cu_seqlens_k,
-            seqlens_q.max().item(),
-            seqlens_k.max().item(),
-            is_causal,
-            softmax_scale,
+            max_seqlen_q=seqlens_q.max().item(),
+            max_seqlen_k=seqlens_k.max().item(),
+            softmax_scale=softmax_scale,
+            causal=is_causal,
         )
 
         atol = rtol = precision[dtype]
@@ -208,10 +244,10 @@ class TestFlashAttn(CustomTestCase):
             v,
             cu_seqlens_q,
             cu_seqlens_k,
-            seqlens_q.max().item(),
-            seqlens_k.max().item(),
-            is_causal,
-            softmax_scale,
+            max_seqlen_q=seqlens_q.max().item(),
+            max_seqlen_k=seqlens_k.max().item(),
+            softmax_scale=softmax_scale,
+            causal=is_causal,
         )
 
         atol = rtol = precision[dtype]
@@ -237,7 +273,14 @@ class TestFlashAttn(CustomTestCase):
             q, k, v, cu_seqlens, cu_seqlens, is_causal=True, enable_gqa=True
         )
         out = flash_attn_varlen_func(
-            q, k, v, cu_seqlens, cu_seqlens, max_seqlen, max_seqlen, True
+            q,
+            k,
+            v,
+            cu_seqlens,
+            cu_seqlens,
+            max_seqlen_q=max_seqlen,
+            max_seqlen_k=max_seqlen,
+            causal=True,
         )
 
         atol = rtol = precision[dtype]
@@ -250,6 +293,48 @@ class TestFlashAttn(CustomTestCase):
         # Varlen path: sequences with different lengths, has_varlen_sequences
         # returns True → dispatches to flash_attn_varlen_kernel_impl
         self._test_flash_attn_large_seq_causal_mask_once([5000, 4999])
+
+    def test_flash_attn_fa3_api_compat(self):
+        dtype = torch.bfloat16
+        q = torch.randn(64, 8, 64, dtype=dtype)
+        k = torch.randn(64, 8, 64, dtype=dtype)
+        v = torch.randn(64, 8, 64, dtype=dtype)
+        cu = torch.tensor([0, 32, 64], dtype=torch.int32)
+
+        # Omitted max_seqlen_q/k, default causal=False, window_size=(-1, -1), pre-allocated out
+        out_buf = torch.empty_like(q)
+        out = flash_attn_varlen_func(q, k, v, cu, cu, window_size=(-1, -1), out=out_buf)
+        self.assertEqual(out.data_ptr(), out_buf.data_ptr())
+        out_ref = flash_attn_varlen_ref(
+            q, k, v, cu, cu, is_causal=False, enable_gqa=False
+        )
+        torch.testing.assert_close(
+            out_ref, out, atol=precision[dtype], rtol=precision[dtype]
+        )
+
+        # Unsupported FA2/FA3 args raise RuntimeError at entry
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(q, k, v, cu, cu, window_size=(16, 0))
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(q, k, v, cu, cu, softcap=50.0)
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(q, k, v, cu, cu, return_softmax_lse=True)
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(q, k, v, cu, cu, sinks=torch.zeros(8, dtype=dtype))
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(
+                q, k, v, cu, cu, seqused_q=torch.tensor([32, 32], dtype=torch.int32)
+            )
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(
+                q, k, v, cu, cu, page_table=torch.zeros(2, 4, dtype=torch.int32)
+            )
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(q, k, v, cu, cu, attention_chunk=16)
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(q, k, v, cu, cu, num_splits=2)
+        with self.assertRaises(RuntimeError):
+            flash_attn_varlen_func(q, k, v, cu, cu, only_qv=True)
 
 
 if __name__ == "__main__":
