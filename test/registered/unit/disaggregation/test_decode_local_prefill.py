@@ -538,6 +538,61 @@ class TestDecodeLocalPrefillMemory(CustomTestCase):
         # 8192-token chunks need (8192 - 2048) * 1.5 MB more than decode alone.
         self.assertEqual(reserves[True] - reserves[False], (8192 - 2048) * 1.5)
 
+    def test_mega_packed_query_rows_cover_local_chunks(self):
+        """DeepSeek-V4 Mega packs queries into a preallocated buffer; a local
+        prefill chunk has chunk-size rows, far more than the decode batch."""
+        from sglang.srt.layers.attention.deepseek_v4_mega_backend import (
+            max_packed_query_rows,
+        )
+        from sglang.srt.model_executor.cuda_graph_config import (
+            default_cuda_graph_config,
+        )
+
+        rows = {}
+        for local_prefill in (False, True):
+            reset_context()
+            args = ServerArgs(
+                model_path="dummy",
+                disaggregation_mode="decode",
+                disaggregation_decode_enable_local_prefill=local_prefill,
+                chunked_prefill_size=8192,
+                max_running_requests=16,
+            )
+            # The arg pipeline parses this before any backend reads it.
+            args.cuda_graph_config = default_cuda_graph_config()
+            publish(args, role="test")
+            rows[local_prefill] = max_packed_query_rows(
+                max_running_requests=16, rows_per_request=1
+            )
+        reset_context()
+        self.assertLess(rows[False], 8192)
+        self.assertGreaterEqual(rows[True], 8192)
+
+    def test_cutlass_moe_tunes_for_local_prefill_chunks(self):
+        """The cutlass MoE autotune range must cover a local prefill chunk, not
+        just the decode call sizes."""
+        from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
+            _cutlass_moe_tune_max_num_tokens,
+        )
+
+        tuned = {}
+        for local_prefill in (False, True):
+            reset_context()
+            publish(
+                ServerArgs(
+                    model_path="dummy",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_enable_local_prefill=local_prefill,
+                    chunked_prefill_size=4096,
+                    max_running_requests=16,
+                ),
+                role="test",
+            )
+            tuned[local_prefill] = _cutlass_moe_tune_max_num_tokens(8)
+        reset_context()
+        self.assertEqual(tuned[False], 8)
+        self.assertGreaterEqual(tuned[True], 4096)
+
     def test_prealloc_counts_rows_parked_in_last_batch(self):
         """After a MIXED step the decoding rows wait in last_batch until the
         next merge; dropping their decode reservations would let transfers

@@ -15,6 +15,7 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
+from sglang.srt.arg_groups.model_override_base import is_decode_only
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -201,9 +202,10 @@ _FLASHINFER_DEFAULT_TUNE_MAX_NUM_TOKENS = 8192
 
 
 # Tune range: the DP-gathered prefill chunk, capped at FlashInfer's default;
-# PD decode servers run no prefill, so they size it per call.
+# PD decode servers without local prefill run no prefill, so they size it
+# per call.
 def _cutlass_moe_tune_max_num_tokens(num_tokens: int) -> int:
-    if get_disagg().disaggregation_mode == "decode":
+    if is_decode_only(get_disagg()):
         return next_power_of_2(num_tokens)
     prefill_tokens = max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
     return min(

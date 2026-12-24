@@ -118,6 +118,12 @@ serves both. `--chunked-prefill-size` bounds the tokens of one local prefill
 step, and with it the decode steps that step delays; `--enable-mixed-chunk`
 lets running requests decode in the same step.
 
+The router's marking decision reads the prefix tree, not the decode server's
+load: a marked request adds its uncached tokens (at most N) of prefill work to
+that decode server even when it is busy, where the normal PD path would have
+used a prefill server. Pick N for the uncached work the decode fleet can
+absorb; a load-aware fallback is future work.
+
 The decode server reserves the remaining chunks of an in-flight local prefill
 when it admits transferred requests. A locally prefilled request that is
 retracted is prefilled again on the decode server rather than resumed from a
