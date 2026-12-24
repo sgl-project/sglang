@@ -69,8 +69,9 @@ def resolve_vision_quant_config(
     1. Non-MXFP8 ``Fp8Config`` is forwarded for online FP8, and for serialized
        FP8 checkpoints only when ``allow_serialized_fp8`` is True.
     2. Online FP8 sets ``require_online_shape_alignment`` on a shallow copy so
-       TP shards incompatible with CUTLASS (16-aligned) or Marlin (N % 64,
-       K % 128) stay in source precision instead of crashing or slowing down.
+       TP shards incompatible with CUTLASS (16-aligned) or channelwise Marlin
+       ((K % 128, N % 64) or (K % 64, N % 128)) stay in source precision
+       instead of crashing or slowing down.
     3. ``ignored_layers`` is copied and expanded idempotently with
        ``vision_name_mapper`` without mutating the language model's config.
     """
@@ -97,6 +98,7 @@ def resolve_vision_quant_config(
         )
         if not quant_config.is_checkpoint_fp8_serialized:
             vision_quant_config.require_online_shape_alignment = True
+            vision_quant_config._logged_online_shape_fallback = False
         return vision_quant_config
 
     return quant_config if pass_through_other else None

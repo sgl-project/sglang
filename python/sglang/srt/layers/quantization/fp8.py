@@ -96,7 +96,6 @@ from sglang.srt.layers.quantization.fp8_utils import (
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
 from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
-from sglang.srt.layers.quantization.marlin_utils import check_marlin_supports_shape
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     check_lora_marlin_fp8_moe_layer,
     prepare_fp8_layer_for_marlin,
@@ -302,6 +301,7 @@ class Fp8Config(QuantizationConfig):
         self.is_dsv4_fp4_experts = False
         self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized
         self.require_online_shape_alignment = require_online_shape_alignment
+        self._logged_online_shape_fallback = False
         if is_checkpoint_fp8_serialized:
             log_info_on_rank0(logger, "Detected fp8 checkpoint.")
         if activation_scheme not in ACTIVATION_SCHEMES:
@@ -416,15 +416,14 @@ class Fp8Config(QuantizationConfig):
             scale_fmt=scale_fmt,
         )
 
-    @staticmethod
-    def _online_fp8_shape_supported(layer: torch.nn.Module) -> bool:
+    def _online_fp8_shape_supported(self, layer: torch.nn.Module, prefix: str) -> bool:
         from sglang.srt.distributed.utils import get_group_rank_size
         from sglang.srt.layers.linear import ColumnParallelLinear, RowParallelLinear
 
         # online FP8 CUTLASS requires 16-aligned local (K, N); unaligned shards
-        # fall onto slow triton_scaled_mm or fail K % 4 quant, and Marlin on
-        # non-native-FP8 GPUs (e.g. A100) requires N % 64 == 0 and K % 128 == 0
-        _, tp_size = get_group_rank_size(layer.tp_group)
+        # fall onto slow triton_scaled_mm or fail K % 4 quant, and channelwise
+        # Marlin FP8 supports (thread_k, thread_n) tiles (128, 64) and (64, 128)
+        tp_rank, tp_size = get_group_rank_size(layer.tp_group)
         if isinstance(layer, RowParallelLinear):
             local_k = layer.input_size // tp_size
             local_n = layer.output_size
@@ -434,16 +433,27 @@ class Fp8Config(QuantizationConfig):
         else:
             local_k = layer.input_size
             local_n = layer.output_size
-        if local_k % 16 != 0 or local_n % 16 != 0:
-            return False
-        if _use_marlin_fp8():
-            return check_marlin_supports_shape(
-                output_size_per_partition=local_n,
-                input_size_per_partition=local_k,
-                input_size=layer.input_size,
-                group_size=-1,
-            )[0]
-        return True
+        use_marlin = _use_marlin_fp8()
+        if use_marlin:
+            supported = any(
+                local_k % tk == 0 and local_n % tn == 0
+                for tk, tn in _MARLIN_FP8_TILE_SHAPES
+            )
+        else:
+            supported = local_k % 16 == 0 and local_n % 16 == 0
+        if not supported and not self._logged_online_shape_fallback:
+            self._logged_online_shape_fallback = True
+            if tp_rank == 0:
+                backend = "Marlin FP8" if use_marlin else "online FP8"
+                logger.info(
+                    "Keeping unaligned layer %s (local K=%d, N=%d) in source "
+                    "precision for %s; subsequent unaligned layers will follow silently.",
+                    prefix or "<unnamed>",
+                    local_k,
+                    local_n,
+                    backend,
+                )
+        return supported
 
     def get_quant_method(
         self, layer: torch.nn.Module, prefix: str
@@ -462,7 +472,7 @@ class Fp8Config(QuantizationConfig):
                 and not self.is_checkpoint_fp8_serialized
                 and not self.use_mxfp8
                 and self.weight_block_size is None
-                and not self._online_fp8_shape_supported(layer)
+                and not self._online_fp8_shape_supported(layer, prefix)
             ):
                 return UnquantizedLinearMethod()
             if is_npu() and self.use_mxfp8:
@@ -588,6 +598,10 @@ class Fp8Config(QuantizationConfig):
             self.ignored_layers = list(
                 dict.fromkeys(hf_to_sglang_mapper.apply_list(self.ignored_layers))
             )
+
+
+# channelwise FP8 Marlin tiles (thread_k, thread_n) instantiated in gptq_marlin.cuh
+_MARLIN_FP8_TILE_SHAPES = ((128, 64), (64, 128))
 
 
 def _use_marlin_fp8() -> bool:

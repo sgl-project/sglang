@@ -10,7 +10,7 @@ import torch.nn.functional as F
 from sglang.srt.configs.qwen3_vl import Qwen3VLVisionConfig
 from sglang.srt.environ import envs
 from sglang.srt.layers import linear
-from sglang.srt.layers.linear import LinearBase
+from sglang.srt.layers.linear import LinearBase, ReplicatedLinear
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.quantization.vision import (
@@ -168,6 +168,51 @@ class TestQwen3VLMoeVisionModelFp8Cuda(CustomTestCase):
         self.assertIsInstance(blk.mlp.linear_fc1.quant_method, UnquantizedLinearMethod)
         self.assertIsInstance(blk.mlp.linear_fc2.quant_method, UnquantizedLinearMethod)
         self.assertGreater(cos, 0.99)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA GPU")
+    def test_cuda_marlin_online_fp8_64x128_tile_forward(self):
+        # Qwen3-VL attn.proj at TP=2 has local shape (K=576, N=1152), which uses
+        # Marlin's 64x128 FP8 tile across both small-batch and large-batch regimes
+        torch.manual_seed(0)
+        qcfg = resolve_vision_quant_config(
+            Fp8Config(is_checkpoint_fp8_serialized=False, activation_scheme="dynamic")
+        )
+        with (
+            envs.SGLANG_FORCE_FP8_MARLIN.override(True),
+            patch.object(linear, "_resolve_linear_group", return_value=self.group),
+        ):
+            lin_bf16 = ReplicatedLinear(576, 1152, bias=True, quant_config=None).to(
+                "cuda"
+            )
+            with torch.no_grad():
+                lin_bf16.weight.normal_(0.0, 0.02)
+                lin_bf16.bias.normal_(0.0, 0.01)
+            lin_fp8 = ReplicatedLinear(
+                576,
+                1152,
+                bias=True,
+                quant_config=qcfg,
+                prefix="model.visual.blocks.0.attn.proj",
+            ).to("cuda")
+            self.assertIsInstance(lin_fp8.quant_method, Fp8LinearMethod)
+            self.assertTrue(lin_fp8.quant_method.use_marlin)
+            lin_fp8.load_state_dict(lin_bf16.state_dict(), strict=True)
+            lin_fp8.quant_method.process_weights_after_loading(lin_fp8)
+
+            with torch.inference_mode():
+                for m in (1, 8, 16, 64, 512, 8160):
+                    with self.subTest(m=m):
+                        x = torch.randn(m, 576, dtype=torch.bfloat16, device="cuda")
+                        y_bf16, _ = lin_bf16(x)
+                        y_fp8, _ = lin_fp8(x)
+                        self.assertEqual(y_fp8.shape, y_bf16.shape)
+                        self.assertEqual(y_fp8.dtype, torch.bfloat16)
+                        cos = (
+                            F.cosine_similarity(y_bf16.float(), y_fp8.float(), dim=-1)
+                            .mean()
+                            .item()
+                        )
+                        self.assertGreater(cos, 0.995)
 
 
 if __name__ == "__main__":

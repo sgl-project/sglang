@@ -288,14 +288,18 @@ class TestOnlineFp8AlignmentGuard(CustomTestCase):
                     self.assertIsInstance(fc2.quant_method, expected_cls)
 
     def test_marlin_shape_alignment_keeps_unaligned_vision_shards_bf16(self):
-        # on A100 (or SGLANG_FORCE_FP8_MARLIN=1), Marlin requires N % 64 == 0
-        # and K % 128 == 0: Qwen3-VL fc1 (N=4304) and fc2 (K=4304) must stay BF16
-        # at TP=1, and proj (K=576) must also stay BF16 at TP=2
-        online_cfg = resolve_vision_quant_config(
-            Fp8Config(is_checkpoint_fp8_serialized=False, activation_scheme="dynamic")
-        )
+        # on A100 (or SGLANG_FORCE_FP8_MARLIN=1), channelwise FP8 Marlin
+        # supports (K % 128, N % 64) and (K % 64, N % 128) tiles:
+        # - TP=1: qkv (1152, 3456) and proj (1152, 1152) stay FP8; fc1/fc2 (4304) stay BF16
+        # - TP=2: qkv (1152, 1728) and proj (576, 1152, 64x128 tile) stay FP8; fc1/fc2 stay BF16
+        # - TP=4: qkv (1152, 864) and proj (288, 1152) fail both tiles and stay BF16
         for mode in ("auto_a100", "force_env"):
             with self.subTest(mode=mode):
+                online_cfg = resolve_vision_quant_config(
+                    Fp8Config(
+                        is_checkpoint_fp8_serialized=False, activation_scheme="dynamic"
+                    )
+                )
                 with (
                     patch.object(fp8_mod, "_is_cuda", True),
                     patch.object(
@@ -304,6 +308,7 @@ class TestOnlineFp8AlignmentGuard(CustomTestCase):
                         return_value=(mode == "auto_a100"),
                     ),
                     envs.SGLANG_FORCE_FP8_MARLIN.override(mode == "force_env"),
+                    self.assertLogs(fp8_mod.logger, level="INFO") as logs,
                 ):
                     qkv1, proj1, fc1_1, fc2_1 = _build_qwen3_block_linears(
                         online_cfg, tp_size=1
@@ -317,9 +322,23 @@ class TestOnlineFp8AlignmentGuard(CustomTestCase):
                         online_cfg, tp_size=2
                     )
                     self.assertIsInstance(qkv2.quant_method, Fp8LinearMethod)
-                    self.assertIsInstance(proj2.quant_method, UnquantizedLinearMethod)
+                    self.assertIsInstance(proj2.quant_method, Fp8LinearMethod)
                     self.assertIsInstance(fc1_2.quant_method, UnquantizedLinearMethod)
                     self.assertIsInstance(fc2_2.quant_method, UnquantizedLinearMethod)
+
+                    qkv4, proj4, fc1_4, fc2_4 = _build_qwen3_block_linears(
+                        online_cfg, tp_size=4
+                    )
+                    self.assertIsInstance(qkv4.quant_method, UnquantizedLinearMethod)
+                    self.assertIsInstance(proj4.quant_method, UnquantizedLinearMethod)
+                    self.assertIsInstance(fc1_4.quant_method, UnquantizedLinearMethod)
+                    self.assertIsInstance(fc2_4.quant_method, UnquantizedLinearMethod)
+
+                fallback_logs = [
+                    msg for msg in logs.output if "Keeping unaligned layer" in msg
+                ]
+                self.assertEqual(len(fallback_logs), 1)
+                self.assertIn("local K=1152, N=4304", fallback_logs[0])
 
     def test_default_fp8_config_keeps_small_dims_quantized(self):
         default_cfg = Fp8Config(is_checkpoint_fp8_serialized=False)
