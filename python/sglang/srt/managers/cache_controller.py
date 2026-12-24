@@ -14,7 +14,6 @@ limitations under the License.
 """
 
 
-import itertools
 import logging
 import threading
 import time
@@ -251,6 +250,8 @@ class PrefetchAck:
 
 class StorageOperation:
     counter = 0
+    # Assigned only to backups with shared TP pages.
+    shared_backup = None
 
     def __init__(
         self,
@@ -270,7 +271,6 @@ class StorageOperation:
         # hash_value is truncated to the hit boundary; the tail is the
         # absence signal that invalidates buffer-mode existence beliefs.
         self.all_hash_values: Optional[List[str]] = None
-        self.backup_id: Optional[int] = None
         # Prefetch-outcome accounting, set at enqueue by the tree cache.
         self.stats_requested_tokens = 0
         # Absolute token offset at which this storage-prefetched span starts.
@@ -399,10 +399,8 @@ class HiCacheController:
         enable_storage_metrics: bool = False,
         host_memory_mode: str = "cache",
         kv_storage: Optional[KVStorage] = None,
-        model_fingerprint: Optional[str] = None,
     ):
         self.tp_group = tp_group
-        self.model_fingerprint = model_fingerprint
         self.host_memory_mode = host_memory_mode
         # A unified pool's storage: copies are recorded on it, so a page move
         # waits for the copies that touch its pages.
@@ -703,6 +701,8 @@ class HiCacheController:
         prefetch_threshold: int = 256,
         model_name: Optional[str] = None,
         storage_backend_extra_config: Optional[dict] = None,
+        *,
+        _early_host_pools=(),
     ):
         """Attach (enable) storage backend at runtime.
 
@@ -711,6 +711,28 @@ class HiCacheController:
         """
         if self.enable_storage:
             raise RuntimeError("Storage backend already attached.")
+        initialize = partial(
+            self._attach_storage_backend,
+            storage_backend,
+            prefetch_threshold,
+            model_name,
+            storage_backend_extra_config,
+        )
+        if storage_backend == "mooncake":
+            from sglang.srt.mem_cache.storage.mooncake_store import pieceput
+
+            group = self.attn_tp_group or self.tp_group
+            return pieceput.attach(initialize, group, _early_host_pools)
+        initialize()
+
+    def _attach_storage_backend(
+        self,
+        storage_backend,
+        prefetch_threshold,
+        model_name,
+        storage_backend_extra_config,
+        finish_registration=None,
+    ):
         key_scheme = get_memory().hicache_storage_key_scheme
         if key_scheme != "unified" and self.storage_host_pool.layout == "page_unified":
             raise ValueError(
@@ -797,7 +819,6 @@ class HiCacheController:
             kv_sharded_store=kv_sharded_store,
         )
         self.storage_backend_type = storage_backend
-        self._backup_sequence = itertools.count()
         from sglang.srt.mem_cache.utils import get_hash_str
 
         self.get_hash_str = get_hash_str
@@ -810,7 +831,9 @@ class HiCacheController:
                 storage_backend, self.storage_config, self.storage_host_pool
             )
             self.storage_backend.register_mem_pool_host(self.storage_host_pool)
-            if not self._registers_host_pools_after_super_attach:
+            if finish_registration is not None:
+                finish_registration(self.storage_backend)
+            elif not self._registers_host_pools_after_super_attach:
                 self.storage_backend.on_host_pools_registered()
 
             self.enable_storage = True
@@ -1083,7 +1106,7 @@ class HiCacheController:
             logical_page_size=self.page_size if dcp_size > 1 else None,
             kv_sharded_store=kv_sharded_store,
             storage_writer_override=storage_writer_override,
-            model_fingerprint=getattr(self, "model_fingerprint", None),
+            kv_cache_dtype=anchor.dtype,
         )
 
     def _build_unified_plan(
@@ -1783,7 +1806,9 @@ class HiCacheController:
     def _enqueue_storage_backup(self, operation: StorageOperation) -> int:
         # TP ranks enqueue backups in lockstep. The generic operation ID also
         # counts rank-local prefetches, so it cannot identify a shared write.
-        operation.backup_id = next(self._backup_sequence)
+        begin = getattr(self.storage_backend, "begin_shared_backup", None)
+        if begin is not None:
+            operation.shared_backup = begin()
         self.backup_queue.put(operation)
         return operation.id
 
@@ -1827,11 +1852,14 @@ class HiCacheController:
             batch_host_indices = operation.host_indices[
                 i * self.page_size : (i + len(batch_hashes)) * self.page_size
             ]
+            if operation.shared_backup is not None:
+                operation.completed_tokens += operation.shared_backup.submit(
+                    self.page_set_func, batch_hashes, batch_host_indices
+                )
+                continue
             # Set one batch token, and record if success.
             # todo: allow partial success
-            extra_info = HiCacheStorageExtraInfo(
-                prefix_keys=prefix_keys, backup_id=operation.backup_id
-            )
+            extra_info = HiCacheStorageExtraInfo(prefix_keys=prefix_keys)
             success = self.page_set_func(batch_hashes, batch_host_indices, extra_info)
             if not success:
                 logger.warning(

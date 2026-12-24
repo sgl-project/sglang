@@ -75,7 +75,6 @@ class CacheInitParams:
     # Draft KV pools that share the target KV slots but are stored apart from it.
     sidecar_draft_device_pools: tuple[object, ...] = ()
     mtp_draft_mamba_pools: tuple[object, ...] = ()
-    model_fingerprint: Optional[str] = dataclasses.field(default=None, kw_only=True)
 
     # native MM trees retain full causal media identities in addition to raw tokens
     enable_media_prefix: bool = False

@@ -1173,10 +1173,14 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             )
             self.use_probe_key = False
 
-    def on_host_pools_registered(self) -> None:
+    @property
+    def begin_shared_backup(self):
+        return self.pieceput.begin_backup if self.pieceput is not None else None
+
+    def on_host_pools_registered(self, *, tp_group=None) -> None:
         from .pieceput import select_tp_pages
 
-        self.pieceput = select_tp_pages(self)
+        self.pieceput = select_tp_pages(self, tp_group)
 
     def register_mem_pool_host(self, mem_pool_host: HostKVCache):
         super().register_mem_pool_host(mem_pool_host)
@@ -1196,6 +1200,10 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
         # v2 here only registers additional hybrid pools.
         if host_pool_name == PoolName.KV:
             return
+        if self.pieceput is not None:
+            raise RuntimeError(
+                "Detach Mooncake before adding pools to a PiecePut layout"
+            )
         if host_pool_name == PoolName.DRAFT:
             self.registered_pools[host_pool_name] = host_pool
             super().register_buffer(host_pool.kv_buffer)
@@ -1970,12 +1978,12 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
 
         key_strs, buffer_ptrs, buffer_sizes = self._batch_preprocess(keys, host_indices)
 
+        start_time = time.perf_counter()
         with self.request_context(**self._request_context_from_extra_info(extra_info)):
-            start_time = time.perf_counter()
             get_results = self._get_batch_zero_copy_impl(
                 key_strs, buffer_ptrs, buffer_sizes
             )
-            end_time = time.perf_counter()
+        end_time = time.perf_counter()
 
         if self.enable_storage_metrics:
             self.prefetch_pgs.append(len(keys))
@@ -2002,7 +2010,7 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             keys = pages.keys(keys)
             if write:
                 ok, count, elapsed = pages.put(
-                    keys, host_indices, extra_info.backup_id if extra_info else None
+                    keys, host_indices, getattr(extra_info, "target", None)
                 )
             else:
                 ok, count, elapsed = pages.get(keys, host_indices)

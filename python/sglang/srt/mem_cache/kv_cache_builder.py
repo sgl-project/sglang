@@ -43,7 +43,6 @@ from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.hicache_auto_size import auto_size_hicache
-from sglang.srt.mem_cache.hicache_storage import model_fingerprint
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.memory.views import MHAKVView, MLAKVView
@@ -71,7 +70,6 @@ from sglang.srt.runtime_context import (
     get_context,
     get_disagg,
     get_memory,
-    get_model,
     get_parallel,
     get_schedule,
 )
@@ -516,21 +514,7 @@ def build_kv_cache(
     if model_config.is_multimodal and uses_transformers_backend:
         effective_chunked_prefill_size = None
 
-    fingerprint = None
-    if enable_hierarchical_cache:
-        model = get_model()
-        # Match the condition in load_kv_cache_scales.
-        scales = (
-            model.quantization_param_path
-            if model.kv_cache_dtype == "fp8_e4m3"
-            else None
-        )
-        fingerprint = model_fingerprint(
-            model_config, kv_scale_path=scales, sliding_window=sliding_window_size
-        )
-
     params = CacheInitParams(
-        model_fingerprint=fingerprint,
         disable=disable_radix_cache,
         req_to_token_pool=req_to_token_pool,
         token_to_kv_pool_allocator=token_to_kv_pool_allocator,

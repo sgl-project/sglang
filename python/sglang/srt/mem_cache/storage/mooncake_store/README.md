@@ -123,30 +123,27 @@ supported.
 
 ### One Mooncake object per TP page (PiecePut)
 
-The Mooncake backend automatically combines rank-local K/V ranges into one
-object per page when all attention TP ranks agree on the layout and a small
-registered-memory probe confirms range writes and reads on the actual Store.
-The C++ Python bindings from [Mooncake #5806](https://github.com/kvcache-ai/Mooncake/pull/5806)
-provide `PieceTarget` and `batch_piece_put` for writes. A zero result acknowledges
-that rank's range. The page becomes readable after all ranges have been committed.
-The backend fingerprints the checkpoint and resolved model configuration at
-cache setup. Changing RoPE, attention windows, normalization, compute dtype,
-quantization or external KV scales isolates the new pages. Compatible instances
-can reuse pages across restarts. The v2 keys do not read older PiecePut pages.
+When all attention TP ranks write the same pages, the Mooncake backend
+can store each page in one object. Each rank writes its K/V range with
+[`batch_piece_put`](https://github.com/kvcache-ai/Mooncake/pull/5806)
+and restores both buffers from a single snapshot. The page becomes readable
+when all ranges commit. This reduces primary KV keys by 75% at TP2, 87.5%
+at TP4 and 93.75% at TP8. KV bytes and auxiliary objects are unchanged.
 
-With matching, equal-width K/V in `page_first` or `page_first_direct`, all
-attention TP ranks must write the same logical pages. Each attention TP group
-negotiates independently. A page uses one primary object instead of two per
-rank. This reduces the number of primary keys by 75% at TP2, 87.5% at TP4,
-and 93.75% at TP8. The KV payload and any auxiliary pool objects remain.
+Each TP group selects the layout at attach time after checking for matching
+keys and probing registered writes and reads. Prefill and decode offload
+derive the same keys from the checkpoint revision, resolved model settings
+(including RoPE), logical KV dtype and page format. Compatible Hub and local
+snapshot paths can share pages. Set `extra_backend_tag` to isolate tenants.
 
-PiecePut requires the default placement (`replica_num=1`, `dfs_replica_num=0`).
-Custom replica counts keep the native path so the Store honors the requested
-placement. Single-rank groups, owner-filtered page sharding, replicated MLA,
-unified keys, pipeline or context parallelism, speculative decoding and layouts
-with extra scale buffers also retain native storage. The memory Store must
-support both PiecePut and snapshot range reads over TCP or RDMA. An
-unversioned local model keeps the native format.
+PiecePut requires 2–128 attention TP writers, a TCP or RDMA memory Store,
+default placement (`replica_num=1`, `dfs_replica_num=0`) and equal-width K/V
+in `page_first` or `page_first_direct`. Mamba is the only supported auxiliary
+pool. Detach storage before adding pools to a shared layout.
+The backend keeps native storage for incompatible bindings or layouts,
+unverified weights, standalone or SSD storage, group semantics, MLA, sharded
+or unified keys, split heads, pipeline or context parallelism, speculative
+decoding and pools with additional scale buffers.
 
 ## Install Mooncake
 

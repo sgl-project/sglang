@@ -385,10 +385,6 @@ class MHATokenToKVPoolHost(HostKVCache):
         self.host_kv_data_refs = self.k_data_refs + self.v_data_refs
         self._init_write_back_staging_buffers(buffer_info, write_back_staging)
 
-    @property
-    def has_kv_scales(self) -> bool:
-        return any(info.scales is not None for info in self._buffer_infos)
-
     def get_size_per_token(self):
         return (
             (self.head_dim + self.v_head_dim)

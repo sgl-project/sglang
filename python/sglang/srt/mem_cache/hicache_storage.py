@@ -1,18 +1,14 @@
 from __future__ import annotations
 
-import hashlib
-import json
 import logging
 import os
 import random
-import re
 import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, List, Optional, Sequence, Set
 
 import torch
@@ -20,7 +16,6 @@ import torch
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
-    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.mem_cache.hicache_key_scheme import UnifiedPoolPlan
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
@@ -28,57 +23,6 @@ logger = logging.getLogger(__name__)
 
 # Max pages per batched storage IO call.
 STORAGE_BATCH_SIZE = 128
-
-
-def model_fingerprint(
-    model: ModelConfig,
-    *,
-    kv_scale_path: str | None = None,
-    sliding_window: int | None = None,
-) -> str | None:
-    """Fingerprint the checkpoint and resolved model settings once at cache setup."""
-    hf = model.hf_config
-    revision = getattr(hf, "_commit_hash", None) or model.revision
-    if not re.fullmatch(r"[0-9a-f]{40}", revision or ""):
-        path = Path(model.model_path)
-        if not (
-            path.parent.name == "snapshots"
-            and re.fullmatch(r"[0-9a-f]{40}", path.name)
-            and (path / "config.json").is_file()
-        ):
-            return None
-        revision = path.name
-
-    # Drop local paths even in nested configs so replicas on different hosts agree.
-    def strip_metadata(fields):
-        for key in ("_name_or_path", "name_or_path", "transformers_version"):
-            fields.pop(key, None)
-        return fields
-
-    try:
-        # Capture defaults and merged overrides, including nested RoPE settings.
-        config = json.loads(
-            hf.to_json_string(use_diff=False), object_hook=strip_metadata
-        )
-        scales = None
-        if kv_scale_path:
-            with open(kv_scale_path, encoding="utf-8") as f:
-                scales = json.load(f)
-        identity = (
-            revision,
-            config,
-            str(model.dtype),
-            model.quantization,
-            sliding_window if sliding_window is not None else model.sliding_window_size,
-            scales,
-        )
-        encoded = json.dumps(
-            identity, sort_keys=True, separators=(",", ":"), allow_nan=False
-        )
-    except (AttributeError, OSError, TypeError, ValueError):
-        logger.warning("Cannot fingerprint the model for shared KV pages")
-        return None
-    return hashlib.sha256(encoded.encode()).hexdigest()
 
 
 @dataclass
@@ -118,7 +62,8 @@ class HiCacheStorageConfig:
     kv_sharded_store: bool = False
     # Page-interleaved storage elects writers according to page placement.
     storage_writer_override: Optional[bool] = None
-    model_fingerprint: Optional[str] = None
+    # Logical dtype, even when several FP8 formats share a uint8 host buffer.
+    kv_cache_dtype: Optional[torch.dtype] = None
 
     def __post_init__(self):
         if self.dcp_size < 1 or not 0 <= self.dcp_rank < self.dcp_size:
@@ -200,8 +145,6 @@ class HiCacheStorageExtraInfo:
     #       KV pool's write (with its sidecars) or an all-pages pool's write
     #       beside a logical KV carries it; trailing-window writes carry none.
     extra_info: Optional[dict] = None
-    # Stable across all batches of a backup and its TP peers.
-    backup_id: Optional[int] = None
 
 
 class PoolName(str, Enum):
@@ -501,6 +444,9 @@ class HiCacheStorage(ABC):
     # must back up on every rank, even where is_storage_writer elects one
     # writer for rank-replicated KV such as MLA.
     requires_rank_local_backup = False
+    # Optional per-backup handler for TP writers. Its submit() returns how many
+    # tokens this batch adds to the contiguous prefix, even after a local miss.
+    begin_shared_backup = None
     # Where HiCache does elect one writer, the backend keys MHA draft and
     # draft-SWA pools by rank, so every rank backs them up (see
     # HybridCacheController.should_backup).
@@ -835,6 +781,10 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
         return self._backend.consumes_kv_hints()
 
     @property
+    def begin_shared_backup(self):
+        return self._backend.begin_shared_backup
+
+    @property
     def requires_rank_local_backup(self) -> bool:
         return self._backend.requires_rank_local_backup
 
@@ -869,8 +819,8 @@ class HiCacheStorageFailureInjector(HiCacheStorage):
     def register_mem_host_pool_v2(self, host_pool: HostKVCache, host_pool_name):
         self._backend.register_mem_host_pool_v2(host_pool, host_pool_name)
 
-    def on_host_pools_registered(self) -> None:
-        self._backend.on_host_pools_registered()
+    def on_host_pools_registered(self, **kwargs) -> None:
+        self._backend.on_host_pools_registered(**kwargs)
 
     def batch_exists_v2(
         self,
