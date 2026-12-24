@@ -329,7 +329,9 @@ class TestNPUIndexerMemorySizing(CustomTestCase):
                     patch.object(
                         pc,
                         "get_memory",
-                        return_value=SimpleNamespace(enable_hisparse=False),
+                        return_value=SimpleNamespace(
+                            enable_hisparse=False, hisparse_backend="private"
+                        ),
                     ),
                 ):
                     actual = configurator._compute_dsa_indexer_cell_size(

@@ -6,7 +6,39 @@ metatags:
 
 HiSparse reduces per-request GPU memory consumption during the decode phase by maintaining only a small "hot" KV buffer on GPU while keeping complete KV data in CPU pinned memory. Combined with PD disaggregation, it enables significantly higher decode concurrency.
 
-> **Prerequisites**: HiSparse works with models that use **DeepSeek Sparse Attention (DSA)** architectures (e.g., DeepSeek-V3.2, GLM-5.1, GLM-5.3-Flash, and the DSA layers of Kimi-K3.1), **DeepSeek V4**, and **MiniMax M3**. These models natively select a subset of tokens for attention, making it possible to keep only the top-k KV on GPU while storing the full KV in host memory — without accuracy loss. Additionally, HiSparse currently requires **PD disaggregation mode** and is enabled on the **decode instance** only.
+Choose the host pool based on how you serve the model.
+
+- **Disaggregated prefill and decode (PD)**. Set `--enable-hisparse` on the decode instance to use a private host pool. This path supports DeepSeek Sparse Attention (DSA) models such as DeepSeek-V3.2, GLM-5.1, GLM-5.3-Flash, and the DSA layers of Kimi-K3.1, as well as DeepSeek V4 and MiniMax M3. For CUDA FP8 models with KPool tails, see [backend selection](#key-notes).
+- **Colocated prefill and decode**. Use `--hisparse-backend hicache` to share the HiCache host pool with the radix cache. This path requires unpooled DSA (`index_kpool = 1`).
+
+## DSA with the shared HiCache host tier (HiCache backend)
+
+For DeepSeek-V3.2 on NVIDIA CUDA, append these options to the
+[cookbook deployment](/cookbook/intro).
+
+```bash
+--hisparse-backend hicache \
+--enable-hierarchical-cache \
+--hicache-ratio 2 \
+--hicache-write-policy write_back \
+--hicache-mem-layout page_first \
+--page-size 64
+```
+
+You can also use `--hicache-mem-layout layer_first` to store host KV by layer.
+
+The HiCache backend supports chunked prefill and decode CUDA graphs. Hot slots are reserved
+before prefill and released when the request finishes. Resident KV is read
+directly from the GPU pool; hot slots are populated on demand after HiCache eviction.
+The HiCache backend cannot be combined with speculative decoding, `--enable-hisparse`, PD, PP/CP,
+hybrid SWA, mixed prefill/decode batches, sessions, or routed-expert recording.
+
+The HiCache backend keeps GPU indexes for Device KV pages and Host KV pages, sharing prefix
+indexes across requests. The default index capacity is `(1 + hicache_ratio)`
+times the Device KV capacity, plus page padding. A custom `expansion_ratio`
+sets the Host-addressed index region and must cover the actual HiCache host pool.
+
+The remaining sections describe the private host pool enabled by `--enable-hisparse`.
 
 ## Why HiSparse?
 
@@ -128,7 +160,7 @@ The prefetch is enabled automatically for eligible models (no pipeline paralleli
 
 ## Deployment
 
-HiSparse currently requires **PD disaggregation mode** and is enabled only on the **decode instance**.
+For this PD deployment, enable the private HiSparse host pool only on the **decode instance**.
 
 ### Prefill Instance
 

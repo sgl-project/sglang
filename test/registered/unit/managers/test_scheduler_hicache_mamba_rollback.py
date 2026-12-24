@@ -148,6 +148,7 @@ class TestSchedulerHiCacheMambaRollback(CustomTestCase):
         sched._maybe_log_schedule_decision = Mock()
         sched.page_size = 128
         sched.enable_hierarchical_cache = True
+        sched.hisparse_hicache_backend = None
         sched.enable_hicache_storage = True
         sched.enable_lmcache = False
         sched.enable_unified_cache_external_linker = False

@@ -2075,7 +2075,8 @@ class TestC128ComponentGating(CustomTestCase):
             patch(
                 "sglang.srt.mem_cache.registry.get_memory",
                 return_value=SimpleNamespace(
-                    enable_unified_cache_external_linker=False
+                    hisparse_backend="private",
+                    enable_unified_cache_external_linker=False,
                 ),
             ),
         ):

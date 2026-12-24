@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 gives, into one prefill batch within the token, KV, request, and state-slot
 budgets. Nothing here depends on the schedule policy."""
 
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from enum import Enum, auto
 from functools import lru_cache
 from typing import (
@@ -221,6 +221,7 @@ class PrefillAdder:
         waiting_queue_len: int = 0,
         prefill_tile_block_m: int = 64,
         kv_awaiting_transfer: bool = False,
+        hisparse_hicache_backend=None,
     ):
         self.page_size = page_size
         self.cuts = PrefillCuts.for_cache(
@@ -229,6 +230,7 @@ class PrefillAdder:
             exact_fill=_use_exact_chunk_fill() and block_tokens is None,
         )
         self.prefill_tile_block_m = prefill_tile_block_m
+        self.hisparse_hicache_backend = hisparse_hicache_backend
         self.tree_cache = tree_cache
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.logical_page_size = self.page_size
@@ -998,26 +1000,57 @@ class PrefillAdder:
         total_tokens, state_slots = self._prefill_charge(
             req, input_tokens=input_tokens, output_tokens=max_new
         )
+        hisparse = self.hisparse_hicache_backend
+        hisparse_temp = (
+            hisparse.temp_tokens_required(req, max_new_tokens=max_new)
+            if hisparse is not None
+            else 0
+        )
+        hisparse_idle = hisparse is not None and not (
+            has_chunked_req
+            or self.can_run_list
+            or (self.running_batch is not None and self.running_batch.reqs)
+            or self.kv_awaiting_transfer
+            or hisparse.pending
+        )
+        capacity_rejection = _REJECTED[
+            AddReqResult.UNSCHEDULABLE if hisparse_idle else AddReqResult.NO_TOKEN
+        ]
         if not self.memory_budget.state_slots_fit(state_slots):
             self.memory_budget.defer_for_state_slots(req)
             return _REJECTED[AddReqResult.NO_TOKEN]
 
         # The temporary pin excludes this prefix from the evictable budget.
         # Selection itself neither allocates slots nor materializes host hits.
-        with self._lock_node(req.last_node):
-            admission = self._select_prefill_admission(
-                req,
+        with (
+            self._lock_node(req.last_node),
+            ExitStack() if hisparse is not None else nullcontext() as rejection,
+        ):
+            selection = dict(
                 block=block,
-                total_tokens=total_tokens,
                 state_slots=state_slots,
                 host_hit_length=req.host_hit_length,
                 window_host_hit_lengths=req.window_host_hit_lengths,
                 truncation_align_size=truncation_align_size,
                 has_chunked_req=has_chunked_req,
             )
+            admission = self._select_prefill_admission(
+                req, total_tokens=total_tokens + hisparse_temp, **selection
+            )
+            force_resident = (
+                admission in (AddReqResult.NO_TOKEN, AddReqResult.UNSCHEDULABLE)
+                and hisparse_idle
+                and hisparse_temp > 0
+                and hisparse.fits_gpu_resident(req, max_new_tokens=max_new)
+            )
+            if force_resident:
+                admission = self._select_prefill_admission(
+                    req, total_tokens=total_tokens, **selection
+                )
             if isinstance(admission, AddReqResult):
                 if admission is AddReqResult.NO_TOKEN:
                     self._defer_staged_for_capacity_if_idle(req, pool="prefill_budget")
+                    return capacity_rejection
                 return _REJECTED[admission]
 
             # A rejected candidate must not report prefillable or queue H2D.
@@ -1034,6 +1067,26 @@ class PrefillAdder:
 
             if not self.memory_budget.prepare_state_slots(state_slots):
                 return _REJECTED[AddReqResult.NO_TOKEN]
+
+            if hisparse is not None:
+                already_reserved = req.rid in hisparse.pending
+                # Reserving hot slots can evict host leaves. Keep the matched
+                # suffix pinned until load-back takes ownership of its locks.
+                with (
+                    self._lock_node(req.best_match_node, lock_host=True)
+                    if req.needs_host_load_back()
+                    else nullcontext()
+                ):
+                    reserved = hisparse.reserve_prefill(
+                        req,
+                        max_new_tokens=max_new,
+                        allow_resident=hisparse_idle,
+                        force_resident=force_resident,
+                    )
+                if not reserved:
+                    return capacity_rejection
+                if not already_reserved:
+                    rejection.callback(hisparse.release_prefill, req.rid)
 
             # Reserve sharded scratch before any load-back is queued: a load
             # must be consumed by this batch, whose prefix gather waits on it.
@@ -1076,7 +1129,7 @@ class PrefillAdder:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )
-                        return _REJECTED[AddReqResult.NO_TOKEN]
+                        return capacity_rejection
                     promised_host_hit = req.host_hit_length
                     with self.memory_budget.load_back_scope(**load_budget):
                         loaded = self.tree_cache.init_load_back(
@@ -1134,6 +1187,8 @@ class PrefillAdder:
                         has_chunked_req=has_chunked_req,
                     )
                     if isinstance(admission, AddReqResult):
+                        if admission is AddReqResult.NO_TOKEN:
+                            return capacity_rejection
                         return _REJECTED[admission]
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
@@ -1171,6 +1226,8 @@ class PrefillAdder:
                     return _REJECTED[AddReqResult.OTHER]
 
             self._commit_prefill_admission(req, admission)
+            if rejection is not None:
+                rejection.pop_all()
 
         if match is not None:
             match.keep()

@@ -158,6 +158,7 @@ class TestAllPPLoras(CustomTestCase):
             enable_lora_overlap_loading=False,
             enable_priority_preemption=False,
             is_hybrid_swa=False,
+            hisparse_hicache_backend=None,
             chunked_reqs=IndexedReqList(ListKind.CHUNKED),
             min_free_slots_delayer=None,
             is_mixed_chunk=False,

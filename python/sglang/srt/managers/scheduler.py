@@ -1645,6 +1645,14 @@ class Scheduler(
 
     def init_hisparse_coordinator(self) -> None:
         self.hisparse_coordinator: Optional[HiSparseCoordinator] = None
+        self.hisparse_hicache_backend = None
+        if get_memory().hisparse_backend == "hicache":
+            self.hisparse_hicache_backend = (
+                self.tp_worker.model_runner.hisparse_hicache_backend
+            )
+            self.hisparse_hicache_backend.attach_tree(self.tree_cache)
+            self.hisparse_hicache_backend.forward_stream = self.forward_stream
+            return
         if not self.enable_hisparse:
             return
 
@@ -2499,6 +2507,8 @@ class Scheduler(
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
+        if self.hisparse_hicache_backend is not None:
+            self.hisparse_hicache_backend.destroy()
         self.tree_cache.release_host_resources()
         if self.decode_offload_manager is not None:
             self.decode_offload_manager.release_host_resources()
@@ -3609,6 +3619,7 @@ class Scheduler(
             token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
             tree_cache=self.tree_cache,
             hisparse_coordinator=self.hisparse_coordinator,
+            hisparse_hicache_backend=self.hisparse_hicache_backend,
             req_to_token_pool=self.req_to_token_pool,
             kv_weight_version_tracker=self.kv_weight_version_tracker,
             decode_offload_manager=self.decode_offload_manager,
@@ -5707,8 +5718,14 @@ class Scheduler(
         self, *, running_batch: ScheduleBatch, waiting_held_rows: int
     ) -> bool:
         """Reopen admission or reclaim a request row before ranking the queue."""
-        if self.enable_priority_preemption or self.is_hybrid_swa or waiting_held_rows:
-            # Reset batch_is_full to try preemption or admit session-owned rows.
+        if (
+            self.enable_priority_preemption
+            or self.is_hybrid_swa
+            or waiting_held_rows
+            or self.hisparse_hicache_backend is not None
+        ):
+            # A waiting request can reuse a held row, and HiSparse can free
+            # device slots by demotion before a running request finishes.
             running_batch.batch_is_full = False
         if running_batch.is_empty():
             # An empty batch has no request left to leave, and only a leaving
@@ -5804,6 +5821,7 @@ class Scheduler(
             waiting_queue_len=len(self.waiting_queue),
             prefill_tile_block_m=prefill_tile_block_m,
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
+            hisparse_hicache_backend=self.hisparse_hicache_backend,
         )
 
     def _prefill_running_loras(

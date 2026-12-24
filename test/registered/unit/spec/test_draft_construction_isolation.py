@@ -131,6 +131,7 @@ class TestSharedExpertsModelScope(CustomTestCase):
         runner.decode_cuda_graph_runner = None
         runner.prefill_cuda_graph_runner = None
         runner.hisparse_coordinator = None
+        runner.hisparse_hicache_buffer = None
         runner._prepare_eager_forward_batch = lambda batch: None
         runner._maybe_execute_deferred_mamba_cow_and_clear = lambda batch: None
         runner.eager_runner = SimpleNamespace(
