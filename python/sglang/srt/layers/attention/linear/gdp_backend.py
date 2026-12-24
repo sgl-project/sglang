@@ -31,6 +31,11 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.linear.kernels.gdp_triton import (
+    gdp_decode_triton,
+    gdp_prefill_triton,
+    gdp_verify_triton,
+)
 from sglang.srt.layers.attention.linear.utils import (
     build_verify_intermediate_state_indices,
     select_verify_intermediate_state_indices,
@@ -196,16 +201,16 @@ def gdp_verify_flashinfer(
 
 
 def _gdp_prefill_backend(device: torch.device) -> str:
-    """FlashInfer's GDP prefill engine for this GPU: cuDNN on SM100-family
-    parts, Cake on SM90; the Cake decode kernel covers both."""
+    """Select the GDP kernel backend for this GPU: FlashInfer cuDNN on SM100,
+    FlashInfer Cake on SM90, and Triton elsewhere (SM80/SM89/SM120, ROCm)."""
+    if torch.version.hip is not None:
+        return "triton"
     major, _ = torch.cuda.get_device_capability(device)
     if major == 10:
         return "cudnn"
     if major == 9:
         return "cake"
-    raise NotImplementedError(
-        f"Nemotron Shortcut GDP needs an SM90 or SM100-family GPU, got SM{major}x."
-    )
+    return "triton"
 
 
 class GDPTrackPlan(msgspec.Struct, frozen=True):
@@ -309,6 +314,7 @@ class GDPAttnBackend(MambaAttnBackendBase):
         self.num_householder = text_config.gdp_num_householder
         self.conv_states_shape = self.state_pool.mamba_cache.conv[0].shape
         self.prefill_backend = _gdp_prefill_backend(torch.device(self.device))
+        self._use_triton = self.prefill_backend == "triton"
         # Scratch row of each verify batch row (request slot i owns row i).
         self.verify_intermediate_state_indices = (
             build_verify_intermediate_state_indices(
@@ -384,7 +390,8 @@ class GDPAttnBackend(MambaAttnBackendBase):
             conv_state_indices=cache_indices,
         )
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        out = gdp_decode_flashinfer(
+        decode_fn = gdp_decode_triton if self._use_triton else gdp_decode_flashinfer
+        out = decode_fn(
             layer=layer,
             query=query,
             key=key,
@@ -495,7 +502,8 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
         mixed = mixed.transpose(1, 2).reshape(mixed_qkv.shape[0], -1)
         query, key, value = gdp_split_conv_output(mixed, **self._layer_dims(layer))
-        return gdp_verify_flashinfer(
+        verify_fn = gdp_verify_triton if self._use_triton else gdp_verify_flashinfer
+        return verify_fn(
             layer=layer,
             query=query,
             key=key,
@@ -512,6 +520,17 @@ class GDPAttnBackend(MambaAttnBackendBase):
     def _prefill(
         self, query, key, value, alpha, beta, ssm_states, cache_indices, cu_seqlens
     ) -> torch.Tensor:
+        if self._use_triton:
+            return gdp_prefill_triton(
+                query=query,
+                key=key,
+                value=value,
+                alpha=alpha,
+                beta=beta,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=cu_seqlens,
+            )
         return gdp_prefill_flashinfer(
             query=query,
             key=key,
