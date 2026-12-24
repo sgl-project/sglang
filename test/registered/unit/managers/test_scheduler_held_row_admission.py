@@ -23,7 +23,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     move,
 )
-from sglang.srt.runtime_context import get_context, get_parallel
+from sglang.srt.runtime_context import get_context
 
 register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
@@ -137,8 +137,6 @@ class TestHeldRowAdmission(CustomTestCase):
         s.enable_lora = False
         s.disagg_prefill_bootstrap_queue = None
         s.disagg_prefill_transfer_queue = []
-        s._pd_prefetch_reserved = {}
-        s._pd_prefetch_pending_rids = set()
         s.enable_hicache_storage = False
         s.enable_lmcache = False
         s.enable_unified_cache_external_linker = False
@@ -155,72 +153,6 @@ class TestHeldRowAdmission(CustomTestCase):
         s.running_reqs = KeyedReqList(ListKind.DECODING)
         s.prefill_launched_reqs = KeyedReqList(ListKind.PREFILL_LAUNCHED)
         return s
-
-    def test_interrupted_chunk_keeps_its_row_until_the_second_finishes(self):
-        from sglang.srt.managers.schedule_policies.rankers.shortest_prefill import (
-            ShortestPrefillFirstRanker,
-        )
-        from sglang.srt.managers.scheduler_components.pp_chunk_pair import PPChunkPair
-
-        step = 8192
-        charges = []
-
-        class _PairAdder(_Adder):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, **kwargs)
-                self.rem_chunk_tokens = step
-
-            def add_chunked_req(self, req, chunk_tokens, truncation_align_size=None):
-                charges.append((req.rid, chunk_tokens))
-                if not chunk_tokens:
-                    self.counted_reqs.append(req)
-                    return req
-                self._admit(req)
-                return req if req.rid == "long" else None
-
-            def add_one_req(self, req, has_chunked_req, truncation_align_size):
-                if has_chunked_req:
-                    return AddReqResult.OTHER
-                self._admit(req)
-                self.new_chunked_req = req
-                return AddReqResult.CONTINUE
-
-        long = _Req(True, "long", 16 * step, 2 * step)
-        mid = _Req(False, "mid", 12 * step, 10 * step)
-        for req in (long, mid):
-            req.pending_bootstrap = True
-            req.session = req.multimodal_inputs = None
-            req.extend_end = req.external_cache_hit_length = req.prefix_len
-            req.host_hit_length = 0
-            req.return_logprob = False
-            req.is_dllm = lambda: False
-
-        s = self._scheduler([], long, [mid], _PairAdder)
-        s.pp_chunk_pair = PPChunkPair()
-        s.schedule_planner.ranker = ShortestPrefillFirstRanker(None, 0.2)
-
-        def capture(can_run_list, *_args, chunked_req, **_kwargs):
-            raise _BatchBuilt([r.rid for r in can_run_list], chunked_req)
-
-        with (
-            get_context().override_server_args(pp_max_micro_batch_size=NUM_ROWS),
-            get_parallel().override(pp_rank=0),
-            patch.object(ScheduleBatch, "init_new", side_effect=capture),
-            patch("sglang.srt.managers.scheduler.set_time_batch"),
-        ):
-            for users, partial in ((["mid"], mid), (["mid"], None), (["long"], long)):
-                with self.assertRaises(_BatchBuilt) as built:
-                    s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
-                self.assertEqual(built.exception.args, (users, partial))
-                self.assertIs(long.owner_list, s.chunked_reqs)
-                if partial is mid:
-                    mid.kv.holds_kv = True
-                    self.assertEqual(list(s.chunked_reqs), [mid, long])
-        self.assertEqual(s.pp_chunk_pair.interruptions, 1)
-        self.assertEqual(
-            charges, [("long", 0), ("long", 0), ("mid", step), ("long", step)]
-        )
-        self.assertIs(mid.owner_list, s.prefill_launched_reqs)
 
     def test_bidir_and_input_embeds_requests_stay_in_separate_prefill_batches(self):
         for first_embeds in (True, False):

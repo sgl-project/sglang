@@ -1747,7 +1747,6 @@ class HybridCacheController(BaseHiCacheController):
         extra_pools: Optional[list[PoolTransfer]] = None,
         *,
         kv_event_metadata: Optional[dict] = None,
-        d2h_event=None,
     ) -> int:
         operation = StorageOperation(
             host_indices,
@@ -1757,7 +1756,6 @@ class HybridCacheController(BaseHiCacheController):
             pool_transfers=extra_pools,
             kv_event_metadata=kv_event_metadata,
         )
-        operation.d2h_event = d2h_event
         self.backup_queue.put(operation)
         return operation.id
 
@@ -2058,29 +2056,17 @@ class HybridCacheController(BaseHiCacheController):
             self._resolve_sidecar_nonkv_derived_pool_transfers(operation)
             try:
                 results = {}
-                chunk_exec = getattr(self, "_prefetch_chunk_executor", None)
-                tls = getattr(self, "_ack_sink_tls", None)
-                op_seq = getattr(tls, "op_seq", 0) if tls is not None else 0
-                for group_idx, (extra_info, transfers) in enumerate(
-                    _trailing_chain_groups(
-                        operation.prefix_keys,
-                        sidecar_hashes,
-                        transfers_nonkv,
-                        extra_info=_storage_read_extra(operation),
-                    )
+                for extra_info, transfers in _trailing_chain_groups(
+                    operation.prefix_keys,
+                    sidecar_hashes,
+                    transfers_nonkv,
+                    extra_info=_storage_read_extra(operation),
                 ):
-                    if chunk_exec is not None:
-                        group_res = chunk_exec.submit(
-                            (op_seq, (1 << 30) + group_idx),
-                            lambda t=transfers, ei=extra_info: self.storage_backend.batch_get_v2(
-                                t, extra_info=ei
-                            ),
-                        ).result()
-                    else:
-                        group_res = self.storage_backend.batch_get_v2(
+                    results.update(
+                        self.storage_backend.batch_get_v2(
                             transfers, extra_info=extra_info
                         )
-                    results.update(group_res)
+                    )
                 pool_hits = count_pool_hits(results)
             except Exception:
                 logger.exception(
@@ -2090,7 +2076,7 @@ class HybridCacheController(BaseHiCacheController):
         # Emit PrefetchAck to prefetch_sync_queue, even the operation has been canceled by the
         # scheduler thread.  The prefetch sync thread expects the same number of PrefetchAck objects
         # to perform all_reduce.
-        self._emit_prefetch_ack(
+        self.prefetch_sync_queue.put(
             PrefetchAck(
                 rid=operation.request_id,
                 operation=operation,
@@ -2123,12 +2109,11 @@ class HybridCacheController(BaseHiCacheController):
     def _page_backup_kv_with_trace(self, operation):
         """Write the main KV pool with hybrid RPC context."""
         prefix_keys = operation.prefix_keys
-        batch_size = self._storage_backup_batch_size()
-        for start in range(0, len(operation.hash_value), batch_size):
+        for start in range(0, len(operation.hash_value), STORAGE_BATCH_SIZE):
             if self.storage_stop_event.is_set():
                 # Stopping: no new backend writes; the ack carries what completed.
                 break
-            batch_hashes = operation.hash_value[start : start + batch_size]
+            batch_hashes = operation.hash_value[start : start + STORAGE_BATCH_SIZE]
             batch_host_indices = operation.host_indices[
                 start * self.page_size : (start + len(batch_hashes)) * self.page_size
             ]
@@ -2264,10 +2249,6 @@ class HybridCacheController(BaseHiCacheController):
                 operation = self.backup_queue.get(block=True, timeout=1)
                 if operation is None:
                     continue
-                d2h_ev = getattr(operation, "d2h_event", None)
-                if d2h_ev is not None:
-                    d2h_ev.synchronize()
-                    operation.d2h_event = None
                 self._page_backup_or_log(operation)
                 self.ack_backup_queue.put(operation)
             except Empty:

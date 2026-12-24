@@ -84,9 +84,8 @@ if TYPE_CHECKING:
 _PP_BATCH_LAYOUT_KEY = "pp_batch_layout"
 _PP_FAILED_LOAD_KEY = "pp_failed_load_rids"
 
-# Layouts a token-exact PD check covered with SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND
-# on: no transferred state but these, and no MLA beside them. Others keep the
-# result path.
+# The states SGLANG_ENABLE_PP_PD_PREFILL_EARLY_SEND may send before the result, with
+# no MLA beside them. Others keep the result path.
 # Mamba, the draft ring and the request row are the request's own slots, which only
 # its release frees. MiniMax index rows share the KV's pages, whose frees are held.
 _PP_PD_EARLY_SEND_STATE_TYPES: frozenset = frozenset(
@@ -602,12 +601,12 @@ class SchedulerPPMixin:
                         and self.enable_unified_cache_external_linker
                         and cur_batch.forward_mode.is_extend()
                     ):
-                        # Keep allocation and registration on the forward
-                        # stream. Reuse the private lane from the second batch.
+                        # The first batch's restore allocates and registers the
+                        # snapshot lanes on the forward stream.
                         snapshots = getattr(
                             self.tree_cache.linker.cache_linker, "m31_snapshots", None
                         )
-                        if snapshots is not None and snapshots.reader is not None:
+                        if snapshots is not None:
                             snapshots.prefetch(cur_batch.reqs, cur_batch.prefix_lens)
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
 

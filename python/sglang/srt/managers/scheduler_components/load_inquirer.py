@@ -63,7 +63,6 @@ class SchedulerLoadInquirer:
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
     get_total_prefill_steps: Callable[[], int] | None = None
-    get_parked_chunk: Callable | None = None
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
@@ -93,8 +92,6 @@ class SchedulerLoadInquirer:
         if self.get_chunked_req() is not None:
             req = self.get_chunked_req()
             num_pending_tokens += req.seqlen - req.prefix_len - chunk_deduct
-        if self.get_parked_chunk and (parked := self.get_parked_chunk()):
-            num_pending_tokens += parked.seqlen - parked.prefix_len
         return num_pending_tokens
 
     def get_num_waiting_uncached_tokens(self) -> int:
@@ -137,8 +134,6 @@ class SchedulerLoadInquirer:
         cr = self.get_chunked_req()
         if cr is not None:
             num_tokens += max(0, cr.seqlen - cr.prefix_len)
-        if self.get_parked_chunk and (parked := self.get_parked_chunk()):
-            num_tokens += max(0, parked.seqlen - parked.prefix_len)
         return num_tokens
 
     def get_loads(self) -> LoadSnapshot:
@@ -186,9 +181,6 @@ class SchedulerLoadInquirer:
         if chunked_req is not None:
             held = max(chunked_req.prefix_len, chunked_req.kv.kv_allocated_len)
             num_total_tokens += max(0, chunked_req.seqlen - held)
-        if self.get_parked_chunk and (parked := self.get_parked_chunk()):
-            held = max(parked.prefix_len, parked.kv.kv_allocated_len)
-            num_total_tokens += max(0, parked.seqlen - held)
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
 
         memory = None

@@ -69,7 +69,6 @@ from sglang.srt.mem_cache.storage.fast_file.lru_file_evictor import (
     LRUFileEvictor,
     setting,
 )
-from sglang.srt.utils import is_hip
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host import HostKVCache
@@ -78,7 +77,6 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_STORAGE_DIR = "/tmp/hicache"
 _DEFAULT_READ_WORKERS = 1
-_DEFAULT_WRITE_WORKERS = 8
 _DEFAULT_METADATA_TTL_S = 5.0
 
 
@@ -126,13 +124,6 @@ class HiCacheFastFile(HiCacheFile):
             raise ValueError(
                 f"HiCacheFastFile read_workers must be at least 1, got {self.read_workers}."
             )
-        self.write_workers = int(
-            setting(extra_config, "write_workers", _DEFAULT_WRITE_WORKERS)
-        )
-        if self.write_workers < 1:
-            raise ValueError(
-                f"HiCacheFastFile write_workers must be at least 1, got {self.write_workers}."
-            )
         self.enable_metadata_cache = bool(
             setting(extra_config, "enable_metadata_cache", False)
         )
@@ -174,12 +165,6 @@ class HiCacheFastFile(HiCacheFile):
             self._read_executor = ThreadPoolExecutor(
                 max_workers=self.read_workers,
                 thread_name_prefix=f"HiCacheFastFileRead-{storage_config.tp_rank}",
-            )
-        self._write_executor: Optional[ThreadPoolExecutor] = None
-        if self.write_workers > 1:
-            self._write_executor = ThreadPoolExecutor(
-                max_workers=self.write_workers,
-                thread_name_prefix=f"HiCacheFastFileWrite-{storage_config.tp_rank}",
             )
         if not self._vector_io_supported:
             logger.warning(
@@ -283,8 +268,6 @@ class HiCacheFastFile(HiCacheFile):
             )
 
     def _supports_direct_io(self, host_pool: HostKVCache) -> bool:
-        if is_hip():
-            return False
         if (
             not self._vector_io_supported
             or host_pool.layout not in self._DIRECT_IO_LAYOUTS
@@ -539,12 +522,7 @@ class HiCacheFastFile(HiCacheFile):
     def _staged_read_page(
         self, pool_name: str, key: str, host_pool: HostKVCache, page_offset: int
     ) -> tuple[bool, int]:
-        _pb = getattr(host_pool, "page_bytes", None)
-        if isinstance(_pb, int) and _pb > 0:
-            target = torch.empty(_pb, dtype=host_pool.dtype, device="cpu", pin_memory=False)
-        else:
-            _tmp = host_pool.get_dummy_flat_data_page()
-            target = torch.empty(_tmp.shape, dtype=_tmp.dtype, device="cpu", pin_memory=False) if _tmp.is_pinned() else _tmp
+        target = host_pool.get_dummy_flat_data_page()
         storage_key = self._log_key(pool_name, key)
         if not self._read_page_buffers(
             storage_key, [self._tensor_buffer(target, writable=True)]
@@ -557,12 +535,6 @@ class HiCacheFastFile(HiCacheFile):
         self, pool_name: str, key: str, host_pool: HostKVCache, page_offset: int
     ) -> tuple[bool, int]:
         data_page = host_pool.get_data_page(page_offset, flat=True)
-        if data_page.is_pinned() or not data_page.is_contiguous():
-            data_page = data_page.contiguous().clone()
-            if data_page.is_pinned():
-                buf = torch.empty(data_page.shape, dtype=data_page.dtype, device="cpu", pin_memory=False)
-                buf.copy_(data_page)
-                data_page = buf
         return self._write_page_buffers(
             self._log_key(pool_name, key),
             [self._tensor_buffer(data_page, writable=False)],
@@ -608,17 +580,10 @@ class HiCacheFastFile(HiCacheFile):
                     if ok
                 )
                 return results, sum(results), num_bytes
-            if self._write_executor is not None and len(storage_keys) > 1:
-                futs = [
-                    self._write_executor.submit(self._write_page_buffers, sk, bufs)
-                    for sk, bufs in zip(storage_keys, page_buffers)
-                ]
-                sized = [f.result() for f in futs]
-            else:
-                sized = [
-                    self._write_page_buffers(storage_key, buffers)
-                    for storage_key, buffers in zip(storage_keys, page_buffers)
-                ]
+            sized = [
+                self._write_page_buffers(storage_key, buffers)
+                for storage_key, buffers in zip(storage_keys, page_buffers)
+            ]
         else:
             op = self._staged_read_page if read else self._staged_write_page
             offsets = [host_indices[i * page_size].item() for i in range(len(keys))]
@@ -627,16 +592,9 @@ class HiCacheFastFile(HiCacheFile):
                     op, [pool_name] * len(keys), keys, [host_pool] * len(keys), offsets
                 )
             else:
-                if self._write_executor is not None and len(keys) > 1:
-                    futs = [
-                        self._write_executor.submit(op, pool_name, key, host_pool, o)
-                        for key, o in zip(keys, offsets)
-                    ]
-                    sized = [f.result() for f in futs]
-                else:
-                    sized = [
-                        op(pool_name, key, host_pool, o) for key, o in zip(keys, offsets)
-                    ]
+                sized = [
+                    op(pool_name, key, host_pool, o) for key, o in zip(keys, offsets)
+                ]
         results = [ok for ok, _ in sized]
         pages = sum(1 for _, num_bytes in sized if num_bytes)
         return results, pages, sum(num_bytes for _, num_bytes in sized)
@@ -869,8 +827,4 @@ class HiCacheFastFile(HiCacheFile):
         self._read_executor = None
         if executor is not None:
             executor.shutdown(wait=True)
-        w_executor = self._write_executor
-        self._write_executor = None
-        if w_executor is not None:
-            w_executor.shutdown(wait=True)
         self._evictor.close()

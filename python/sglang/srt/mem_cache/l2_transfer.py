@@ -94,12 +94,7 @@ class L2TransferEngine:
         self.device_to_host_stream = device_module.Stream()
         # Device-to-host copies that wait for another stream's queued work.
         self.fenced_device_to_host_stream = device_module.Stream()
-        # High-priority H2D stream prevents 32K prefill GEMMs from CU-starving
-        # KV load-backs until forward_stream stalls on layer_transfer_counter.
-        try:
-            self.host_to_device_stream = device_module.Stream(priority=-1)
-        except TypeError:
-            self.host_to_device_stream = device_module.Stream()
+        self.host_to_device_stream = device_module.Stream()
         # Index preparation runs here, never queued behind earlier copies: the
         # direct backend reads the device indices back on the host.
         self.index_stream = device_module.Stream()
@@ -151,30 +146,12 @@ class L2TransferEngine:
 
     def _prepare_transfers(self, transfers: list[L2Transfer]) -> list[L2Transfer]:
         prepared = []
-        seen_nvfp4: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
         for transfer in transfers:
-            dev_idx = self._resolve_device_indices(transfer)
-            hp = transfer.host_pool
-            is_nvfp4 = hasattr(hp, "_transfer_page_indices")
-            if is_nvfp4:
-                key = (
-                    id(transfer.host_indices),
-                    id(dev_idx),
-                    hp.page_size,
-                    self.io_backend,
-                )
-                cached = seen_nvfp4.get(key)
-                if cached is not None:
-                    host_indices, device_indices = cached
-                else:
-                    host_indices, device_indices = hp.prepare_transfer_indices(
-                        transfer.host_indices, dev_idx, self.io_backend
-                    )
-                    seen_nvfp4[key] = (host_indices, device_indices)
-            else:
-                host_indices, device_indices = hp.prepare_transfer_indices(
-                    transfer.host_indices, dev_idx, self.io_backend
-                )
+            host_indices, device_indices = transfer.host_pool.prepare_transfer_indices(
+                transfer.host_indices,
+                self._resolve_device_indices(transfer),
+                self.io_backend,
+            )
             prepared.append(
                 transfer._replace(
                     host_indices=host_indices,

@@ -127,7 +127,6 @@ from sglang.srt.disaggregation.utils import (
     ReqToMetadataIdxAllocator,
     TransferBackend,
     decode_offloads_kvcache,
-    defers_decode_allocation,
     get_dsa_seed_metadata_dim,
     lacks_decode_peer,
     prepare_abort,
@@ -346,7 +345,6 @@ from sglang.srt.managers.scheduler_components.pool_stats_observer import (
 from sglang.srt.managers.scheduler_components.post_capture_transient import (
     measure_post_capture_transient,
 )
-from sglang.srt.managers.scheduler_components.pp_chunk_pair import PPChunkPair
 from sglang.srt.managers.scheduler_components.pp_prefill_budget import PPPrefillBudget
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
@@ -400,6 +398,7 @@ from sglang.srt.mem_cache.kv.alloc.forward_steps import (
 )
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.mem_cache.static_kv_storage import StaticPoolShape, kv_storage_of
+from sglang.srt.mem_cache.storage.mooncake_store import minimax_draft_state
 from sglang.srt.mem_cache.storage.mooncake_store.mooncake_hbm_segment import (
     MooncakeHbmLender,
     lender_hbm_segment_size,
@@ -578,7 +577,6 @@ class Scheduler(
     # Unlimited-OCR collaborators; None for every other model.
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     pp_prefill_budget: Optional[PPPrefillBudget] = None
-    pp_chunk_pair: Optional[PPChunkPair] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -1637,26 +1635,6 @@ class Scheduler(
             )
             logger.info("Adaptive PP prefill configuration: %s", self.pp_prefill_budget)
 
-        self.pp_chunk_pair = None
-        if (
-            envs.SGLANG_M31_PP_DUAL_CHUNK.get()
-            and get_disagg().disaggregation_mode == "prefill"
-            and defers_decode_allocation(
-                get_disagg().disaggregation_decode_allocation_policy
-            )
-            and get_parallel().pp_size == 4
-            and get_parallel().tp_size == 1
-            and self.schedule_policy == "shortest-prefill-first"
-            and self.enable_unified_cache_external_linker
-            and self.chunked_prefill_size
-            and not self.is_mixed_chunk
-            and not get_schedule().enable_dynamic_chunking
-            and not self.enable_priority_scheduling
-            and is_minimax_sparse(self.model_config.hf_config)
-        ):
-            self.pp_chunk_pair = PPChunkPair()
-            logger.info("PP4 prefill can park one chunked request for a shorter one")
-
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
         self.dynamic_chunk_sizer: Optional[DynamicChunkSizer] = None
@@ -1857,9 +1835,6 @@ class Scheduler(
     def init_disaggregation(self):
         self.mm_receiver = None
         self.disagg_prefill_bootstrap_queue = None
-        # TP-consistent sliding window for disagg-prefill L3 prefetch admission.
-        self._pd_prefetch_reserved: dict[str, int] = {}
-        self._pd_prefetch_pending_rids: set[str] = set()
         self.disagg_prefill_transfer_queue = IndexedReqList(
             ListKind.PD_SENDING, abort=self._abort_prefill_transfer
         )
@@ -3367,9 +3342,6 @@ class Scheduler(
             ),
             get_stats=lambda: self.metrics_reporter.stats,
             get_chunked_req=lambda: self.chunked_req,
-            get_parked_chunk=(
-                self._parked_chunk if self.pp_chunk_pair is not None else None
-            ),
             get_request_lists=self.request_lists,
             get_disagg_decode_prealloc_queue=lambda: self.disagg_decode_prealloc_queue,
             get_spec_total_num_accept_tokens=lambda: (
@@ -4383,47 +4355,21 @@ class Scheduler(
         # PP0 probes the store and publishes the boundary with the request; later
         # stages match within it. True when the request awaits the batched probe.
         cache_linker = self.tree_cache.linker.cache_linker
-        earlier = None
         if getattr(cache_linker, "m31_ring", False):
-            from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
-                PAGE,
-                choose_boundary,
-                rebuild_at,
-            )
-
-            select_earlier = getattr(cache_linker, "m31_select_earlier_draft", False)
             if get_parallel().pp_rank == 0:
-                cap = choose_boundary(
-                    req,
-                    cache_linker._m31_pp_stores.probe_draft,
-                    observe=getattr(cache_linker, "m31_observer", None) is not None,
-                    select_earlier=select_earlier,
+                recv_req.m31_draft_prefix_cap = minimax_draft_state.choose_boundary(
+                    req, cache_linker._m31_pp_stores.probe_draft
                 )
-                recv_req.m31_draft_prefix_cap = cap
-            else:
-                cap = recv_req.m31_draft_prefix_cap
-                if cap is None:
-                    raise RuntimeError("Missing PP0 draft checkpoint boundary")
-                safe = rebuild_at(len(req.origin_input_ids))
-                published = recv_req.external_cache_hit_length or 0
-                if cap > safe and published == cap:
-                    req.m31_draft_restore_tokens = cap
-                elif safe < published < cap:
-                    # PP0 publishes a hit above safe only with a matching
-                    # snapshot. The wire cap remains the original lookup cap.
-                    if not select_earlier or published % PAGE:
-                        raise RuntimeError("Inconsistent PP0 draft checkpoint selection")
-                    earlier = published
-            req.m31_draft_prefix_cap = cap
+            elif recv_req.m31_draft_prefix_cap is None:
+                raise RuntimeError("Missing PP0 draft checkpoint boundary")
+            req.m31_draft_prefix_cap = recv_req.m31_draft_prefix_cap
         if get_parallel().pp_rank != 0:
             req.external_cache_hit_length = recv_req.external_cache_hit_length
             req.external_cache_store_start = recv_req.external_cache_store_start
             req.external_cache_store_prefix = recv_req.external_cache_store_prefix
             # Matching mutates the tree, so every stage replays PP0's arrival match.
             req.init_next_round_input(self.tree_cache, cow_mamba=False)
-            if earlier is not None:
-                req.m31_draft_prefix_cap = earlier
-            self._finalize_m31_boundary(req)
+            minimax_draft_state.finalize_boundary(req)
             return False
         if batch_ingress:
             pending = self._linker_ingress_pending
@@ -4441,69 +4387,8 @@ class Scheduler(
         return False
 
     @staticmethod
-    def _finalize_m31_boundary(req: Req) -> None:
-        cap = req.m31_draft_prefix_cap
-        if cap is None:
-            return
-        from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
-            rebuild_at,
-        )
-
-        safe = rebuild_at(len(req.origin_input_ids))
-        if cap > safe and req.external_cache_hit_length == cap:
-            req.m31_draft_restore_tokens = cap
-        else:
-            # The draft image may outlive one of the four target prefixes.
-            # Never restore a checkpoint at a different token position.
-            req.m31_draft_prefix_cap = min(cap, safe)
-            req.m31_draft_restore_tokens = 0
-            req.external_cache_hit_length = min(
-                req.external_cache_hit_length or 0, req.m31_draft_prefix_cap
-            )
-        if (req.external_cache_store_prefix or 0) < req.external_cache_hit_length:
-            # A load that stops short of the boundary has no checkpoint there.
-            # Leave the draft a whole window to rebuild.
-            req.external_cache_store_prefix = min(
-                req.external_cache_store_prefix or 0, safe
-            )
-
-    @staticmethod
-    def _drop_unreachable_draft(req: Req) -> bool:
-        """Give up a draft checkpoint this admission cannot reach, when the prefix
-        it does reach is too long to rebuild the draft window behind it. True when
-        the request has to be matched again below that window."""
-        wanted = req.m31_draft_restore_tokens
-        if not wanted or req.kv.req_pool_idx is not None:
-            return False
-        from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
-            rebuild_at,
-        )
-
-        safe = rebuild_at(len(req.origin_input_ids))
-        if not safe < req.prefix_len + req.host_hit_length < wanted:
-            return False
-        req.m31_draft_restore_tokens = 0
-        req.m31_draft_prefix_cap = safe
-        return True
-
-    @staticmethod
     def _publish_pp_linker_boundary(req: Req, recv_req) -> None:
-        sample = getattr(req, "_m31_boundary_sample", None)
-        if sample is not None:
-            # The finalizer may discard a target hit between two draft images.
-            sample.target = req.external_cache_hit_length or 0
-        images = getattr(req, "_m31_earlier_images", None)
-        if images is not None:
-            req._m31_earlier_images = None
-            # PP0 leased these images in the same probe as the newest one.
-            # Only the contiguous all-stage target prefix can back an image.
-            target = req.external_cache_hit_length or 0
-            if target < req.m31_draft_prefix_cap:
-                for end in reversed(images):
-                    if end <= target:
-                        req.m31_draft_prefix_cap = req.external_cache_hit_length = end
-                        break
-        Scheduler._finalize_m31_boundary(req)
+        minimax_draft_state.finalize_boundary(req)
         recv_req.external_cache_hit_length = req.external_cache_hit_length
         recv_req.external_cache_store_start = req.external_cache_store_start
         recv_req.external_cache_store_prefix = req.external_cache_store_prefix
@@ -4576,101 +4461,6 @@ class Scheduler(
         # Process each request in the batch
         for tokenized_req in recv_req:
             self.handle_generate_request(tokenized_req)
-
-    def _pd_prefetch_window_budget(self) -> tuple[int, int]:
-        """Return (total_window_tokens, bootstrap_subcap_tokens) for disagg-prefill
-        bounded L3 prefetch admission, or (0, 0) when inactive."""
-        if (
-            self.disaggregation_mode != DisaggregationMode.PREFILL
-            or not self.enable_hicache_storage
-            or self.enable_unified_cache_external_linker
-            or get_parallel().pp_size > 1
-            or self.disagg_prefill_bootstrap_queue is None
-        ):
-            return 0, 0
-        cc = getattr(self.tree_cache, "cache_controller", None)
-        host_pool = getattr(cc, "mem_pool_host", None)
-        host_size = int(getattr(host_pool, "size", 0) or 0)
-        if host_size <= 0:
-            return 0, 0
-        window_tokens = int(host_size * 0.75)
-        bootstrap_subcap = int(window_tokens * 0.35)
-        return window_tokens, bootstrap_subcap
-
-    def _pd_prefetch_page_round(self, n_tokens: int) -> int:
-        page_size = max(1, int(getattr(self.tree_cache, "page_size", 1) or 1))
-        return (max(0, int(n_tokens)) // page_size) * page_size
-
-    def _pd_prefetch_actual_need(self, req: Req) -> int:
-        fill_ids = getattr(req, "full_untruncated_fill_ids", None)
-        total_len = len(fill_ids) if fill_ids is not None else len(req.origin_input_ids)
-        return self._pd_prefetch_page_round(total_len - int(getattr(req, "prefix_len", 0) or 0))
-
-    def _release_pd_prefetch_reservation(self, rid: str) -> None:
-        self._pd_prefetch_reserved.pop(rid, None)
-        self._pd_prefetch_pending_rids.discard(rid)
-
-    def _drain_pd_prefetch_window(self) -> None:
-        """Issue deferred disagg-prefill L3 prefetches in queue order while
-        keeping reserved host-residency tokens within the L2 sliding window."""
-        window_tokens, bootstrap_subcap = self._pd_prefetch_window_budget()
-        if window_tokens <= 0:
-            return
-
-        waiting_rids = {r.rid for r in self.waiting_queue}
-        boot_queue = self.disagg_prefill_bootstrap_queue.queue
-        live_rids = waiting_rids | {r.rid for r in boot_queue}
-        # Guaranteed release on every exit path (admission, abort, timeout, retraction).
-        if self._pd_prefetch_reserved:
-            stale = [rid for rid in self._pd_prefetch_reserved if rid not in live_rids]
-            for rid in stale:
-                self._pd_prefetch_reserved.pop(rid, None)
-        if self._pd_prefetch_pending_rids:
-            self._pd_prefetch_pending_rids.intersection_update(live_rids)
-        if not self._pd_prefetch_pending_rids:
-            return
-
-        used = sum(self._pd_prefetch_reserved.values())
-        waiting_used = sum(
-            self._pd_prefetch_reserved.get(r.rid, 0) for r in self.waiting_queue
-        )
-        waiting_blocked = False
-        for req in self.waiting_queue:
-            if req.rid not in self._pd_prefetch_pending_rids:
-                continue
-            est = self._pd_prefetch_page_round(len(req.origin_input_ids))
-            if waiting_used == 0 or used + est <= window_tokens:
-                self._pd_prefetch_pending_rids.discard(req.rid)
-                self._prefetch_kvcache(req)
-                actual = self._pd_prefetch_actual_need(req)
-                if actual > 0:
-                    self._pd_prefetch_reserved[req.rid] = actual
-                    used += actual
-                    waiting_used += actual
-            else:
-                waiting_blocked = True
-                break
-
-        if waiting_blocked or bootstrap_subcap <= 0:
-            return
-
-        boot_used = sum(
-            self._pd_prefetch_reserved.get(r.rid, 0) for r in boot_queue
-        )
-        for req in boot_queue:
-            if req.rid not in self._pd_prefetch_pending_rids:
-                continue
-            est = self._pd_prefetch_page_round(len(req.origin_input_ids))
-            if used + est <= window_tokens and boot_used + est <= bootstrap_subcap:
-                self._pd_prefetch_pending_rids.discard(req.rid)
-                self._prefetch_kvcache(req)
-                actual = self._pd_prefetch_actual_need(req)
-                if actual > 0:
-                    self._pd_prefetch_reserved[req.rid] = actual
-                    used += actual
-                    boot_used += actual
-            else:
-                break
 
     def _prefetch_kvcache(self, req: Req, storage_hit_end: Optional[int] = None):
         if (
@@ -4765,12 +4555,6 @@ class Scheduler(
                 req.storage_prefetch_retry_attempts,
             )
         self._prefetch_kvcache(req, storage_hit_end)
-        if self._pd_prefetch_window_budget()[0] > 0:
-            actual = self._pd_prefetch_actual_need(req)
-            if actual > 0:
-                self._pd_prefetch_reserved[req.rid] = actual
-            else:
-                self._pd_prefetch_reserved.pop(req.rid, None)
 
     def _prefetch_after_device_hit_loss(self, req: Req) -> bool:
         """Re-query an L3 range newly exposed by queue-time device eviction."""
@@ -4822,7 +4606,6 @@ class Scheduler(
             req.storage_prefetch_retry_attempts = 0
             req.storage_prefetch_last_match_len = None
             req.staged_prefetch_plan = None
-            self._release_pd_prefetch_reservation(req.rid)
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
                 return
@@ -4836,15 +4619,11 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
-            if self._pd_prefetch_window_budget()[0] > 0:
-                self._pd_prefetch_pending_rids.add(req.rid)
-                self._drain_pd_prefetch_window()
-            else:
-                self._prefetch_kvcache(req)
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
             if not is_retracted:
@@ -5127,9 +4906,6 @@ class Scheduler(
         """The request between two chunks of its prefill, or None."""
         return next(iter(self.chunked_reqs), None)
 
-    def _parked_chunk(self) -> Optional[Req]:
-        return self.chunked_reqs[1] if len(self.chunked_reqs) == 2 else None
-
     def stash_chunked_request(self, req: Req):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
@@ -5151,11 +4927,6 @@ class Scheduler(
         its logprob offset is still accounted).
         Mirrors ``handle_bootstrap_failure``.
         """
-        if self.pp_chunk_pair is not None and self.pp_chunk_pair.pending_abort:
-            parked, reason = self.pp_chunk_pair.pending_abort
-            self.pp_chunk_pair.pending_abort = None
-            if parked in self.chunked_reqs:
-                self._abort_chunked_now(parked, reason)
         req = self._pending_chunked_abort_req
         if req is None or req.pp_linker_verdict_pending:
             # A held chunk still owns the forward rows its verdict reports on.
@@ -5180,10 +4951,6 @@ class Scheduler(
             )
             return
 
-        self._abort_chunked_now(req, abort_reason)
-        self._pending_chunked_abort_req = None
-
-    def _abort_chunked_now(self, req: Req, abort_reason: Optional[FINISH_ABORT]):
         sent_reason = req.discard_output_reason or abort_reason
         reason = sent_reason or FINISH_ABORT("Aborted")
         prepare_abort(req, reason.message, reason.status_code)
@@ -5196,6 +4963,7 @@ class Scheduler(
             req, finished_reason=sent_reason and reason.to_json()
         )
 
+        self._pending_chunked_abort_req = None
         logger.debug(f"Abort chunked prefill request. {req.rid=}")
 
     def _build_hisparse_decode_batch(self, reqs):
@@ -5261,10 +5029,8 @@ class Scheduler(
             or self.enable_lmcache
         ):
             self.tree_cache.check_hicache_events()
-            if self.enable_hicache_storage:
-                self._drain_pd_prefetch_window()
-                if should_retry_storage_prefetch:
-                    self._process_storage_prefetch_retries()
+            if self.enable_hicache_storage and should_retry_storage_prefetch:
+                self._process_storage_prefetch_retries()
 
     @scheduler_stage_method(SCHEDULER_STAGE_GET_NEXT_BATCH)
     def get_next_batch_to_run(
@@ -5584,13 +5350,10 @@ class Scheduler(
         if self.chunked_req is not None:
             req = self.chunked_req
             pending = len(req.full_untruncated_fill_ids) - req.prefix_len
-        lb_cap = int(os.getenv("SGLANG_PREFILL_MAX_LOAD_BACK_TOKENS", "0"))
         for req in self.waiting_queue:
             if pending >= budget:
                 break
             pending += prefill_work(self.tree_cache, req)
-            if lb_cap > 0 and getattr(req, "host_hit_length", 0) > 0:
-                pending += req.host_hit_length // 8
         return min(pending, budget)
 
     def _get_new_batch_prefill_raw(
@@ -5735,19 +5498,12 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
         )
 
-        # Reserve a parked continuation's remaining KV before admitting any
-        # other rows. A zero-token continuation neither runs nor spends compute.
-        interrupt = None
+        # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
-        if self.pp_chunk_pair is not None and resumed_req is not None:
-            interrupt = self.pp_chunk_pair.prepare(self, adder, num_allocatable_reqs)
-            adder.pp_interrupt_req = interrupt
         if resumed_req is not None:
             resumed_req.init_next_round_input()
             chunk_tokens = adder.chunk_budget(resumed_req)
-            if interrupt is not None:
-                chunk_tokens = 0
-            elif adder.has_chunk_budget:
+            if adder.has_chunk_budget:
                 chunk_tokens = self.schedule_planner.next_chunk_tokens(
                     resumed_req,
                     self.waiting_queue,
@@ -5870,10 +5626,6 @@ class Scheduler(
                 or self.enable_lmcache
                 or self.enable_unified_cache_external_linker
             ):
-                if req.rid in self._pd_prefetch_pending_rids:
-                    if bounded_active:
-                        self.schedule_planner.mark_admission_skipped(req)
-                    continue
                 prefetch_done = self.tree_cache.check_prefetch_progress(
                     req.cache_request_handle
                 )
@@ -5902,7 +5654,7 @@ class Scheduler(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
-            if self._drop_unreachable_draft(req):
+            if minimax_draft_state.drop_unreachable(req):
                 req.init_next_round_input(
                     self.tree_cache, defer_cow_slot=defer_cow_slot
                 )
@@ -5936,22 +5688,10 @@ class Scheduler(
             else:
                 res = adder.add_one_req(
                     req,
-                    has_chunked_req=(
-                        self.chunked_req is not None
-                        and not (
-                            interrupt is req
-                            and PPChunkPair.may_interrupt(req, chunked_prefill_size)
-                        )
-                    ),
+                    has_chunked_req=(self.chunked_req is not None),
                     truncation_align_size=self.truncation_align_size,
                 )
             if len(adder.can_run_list) > prev_can_run_len:
-                if self._uses_pp_linker_boundary() and get_parallel().pp_rank == 0:
-                    observer = getattr(
-                        self.tree_cache.linker.cache_linker, "m31_observer", None
-                    )
-                    if observer is not None and not req.retracted_stain:
-                        observer.admission(req)
                 if req.bidir_prefix_len >= 0:
                     batch_has_bidir = True
                 if req.input_embeds is not None:
@@ -6021,25 +5761,12 @@ class Scheduler(
         new_chunked_req = adder.new_chunked_req
         if new_chunked_req is not None:
             # Update chunked prefill
-            assert self.chunked_req is None or (
-                interrupt is new_chunked_req
-                and len(self.chunked_reqs) == 1
-                and resumed_req not in can_run_set
-            )
-            if interrupt is new_chunked_req:
-                self.pp_chunk_pair.interruptions += 1
-                count = self.pp_chunk_pair.interruptions
-                if count % 64 == 1 and get_parallel().pp_rank == 0:
-                    logger.info("M31_PP_DUAL_CHUNK interruptions=%d", count)
-            move([new_chunked_req], self.chunked_reqs, at=0)
+            assert self.chunked_req is None
+            move([new_chunked_req], self.chunked_reqs)
         move(
             [req for req in admitted if req is not new_chunked_req],
             self.prefill_launched_reqs,
         )
-        if self._pd_prefetch_reserved or self._pd_prefetch_pending_rids:
-            for req in can_run_list:
-                self._release_pd_prefetch_reservation(req.rid)
-            self._drain_pd_prefetch_window()
         if adder.preempt_list:
             for req in adder.preempt_list:
                 self._add_request_to_queue(req)
@@ -7771,21 +7498,6 @@ class Scheduler(
     def _abort_chunked(self, recv_req: AbortReq) -> None:
         """Mark the chunked request; `process_pending_chunked_abort` aborts it at
         the next schedule."""
-        if self.pp_chunk_pair is not None and (parked := self._parked_chunk()):
-            if recv_req.matches(parked.rid) and (
-                recv_req.rid == parked.rid or self.pp_chunk_pair.pending_abort is None
-            ):
-                reason = (
-                    recv_req.finished_reason if recv_req.rid == parked.rid else None
-                )
-                self.pp_chunk_pair.pending_abort = (
-                    parked,
-                    reason
-                    and FINISH_ABORT(
-                        message=reason.get("message"),
-                        status_code=reason.get("status_code"),
-                    ),
-                )
         if (chunked_req := self.chunked_req) is not None:
             if recv_req.matches(chunked_req.rid):
                 self._pending_chunked_abort_req = chunked_req

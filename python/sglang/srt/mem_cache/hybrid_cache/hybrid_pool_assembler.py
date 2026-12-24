@@ -3066,19 +3066,6 @@ def build_minimax_sparse_hicache_stack(
     memory = get_memory()
     main_pool = sparse_pool.main_pool
     index_k_pool = sparse_pool.index_k_pool
-    index_pool_cls = MiniMaxM3Nvfp4IndexKPoolHost
-    shard_group = None
-    index_shards = (storage_backend_extra_config or {}).get("m31_index_layer_shards", 1)
-    if index_shards != 1:
-        if index_shards != 4:
-            raise ValueError("m31_index_layer_shards must be 1 or 4")
-        from sglang.srt.mem_cache.pool_host.minimax_m3_index_shards import (
-            TP4IndexHost,
-            make_index_group,
-        )
-
-        shard_group = make_index_group(params, index_k_pool, storage_backend)
-        index_pool_cls = TP4IndexHost
     (main_info,) = main_pool.get_device_pool_infos()
     start_layer = main_pool.start_layer
     # Stage-local transfer ids; values index the host pool's local layer buffer.
@@ -3120,7 +3107,7 @@ def build_minimax_sparse_hicache_stack(
     if index_k_pool is not None:
         (index_info,) = index_k_pool.get_device_pool_infos()
         if isinstance(index_info.buffer_info, PageRowBufferInfo):
-            index_host_pool = index_pool_cls(
+            index_host_pool = MiniMaxM3Nvfp4IndexKPoolHost(
                 index_info.buffer_info,
                 kv_host_pool,
                 memory.hicache_mem_layout,
@@ -3128,8 +3115,6 @@ def build_minimax_sparse_hicache_stack(
                 start_layer=index_k_pool.start_layer,
                 end_layer=index_k_pool.end_layer,
             )
-            if shard_group is not None:
-                index_host_pool.enable_sharding(shard_group)
         else:
             index_host_pool = MHATokenToKOnlyPoolHost(
                 buffer_info=index_info.buffer_info,

@@ -1168,21 +1168,16 @@ class SchedulerDisaggregationPrefillMixin:
             self.last_batch = batch
             self.invariant_checker.run(CheckPhase.BUSY, batch)
 
-    def _supports_result_wait_polling(
-        self: Scheduler, *, allow_dflash: bool = False
-    ) -> bool:
+    def _supports_result_wait_polling(self: Scheduler) -> bool:
         """Whether the overlap loop can wait for a result without blocking.
 
         The wait runs only collectives within one attention-DP shard, so shards may
         leave it on different passes; attention CP peers sit outside the shard.
         """
         parallel = get_parallel()
-        spec_ok = self.spec_algorithm.is_none() or (
-            allow_dflash and self.spec_algorithm.is_dflash_family()
-        )
         return (
             parallel.attn_cp_size == 1
-            and spec_ok
+            and self.spec_algorithm.is_none()
             and self.is_generation
             and self.dllm_config is None
         )
@@ -1205,11 +1200,11 @@ class SchedulerDisaggregationPrefillMixin:
         """Check support once on entry to the prefill overlap loop."""
         if not envs.SGLANG_DISAGG_PREFILL_POLL_TRANSFERS_WHILE_WAITING.get():
             return False
-        enabled = self._supports_result_wait_polling(allow_dflash=True)
+        enabled = self._supports_result_wait_polling()
         if not enabled:
             logger.warning(
                 "Polling KV transfers while a forward result is pending requires "
-                "attention CP=1 and non-speculative (or dflash-family) autoregressive generation; "
+                "attention CP=1 and non-speculative autoregressive generation; "
                 "finished transfers retire between forwards."
             )
         return enabled
@@ -1218,11 +1213,11 @@ class SchedulerDisaggregationPrefillMixin:
         """Check support once on entry to the prefill overlap loop."""
         if not envs.SGLANG_DISAGG_PREFILL_POLL_HICACHE_WHILE_WAITING.get():
             return False
-        enabled = self._supports_result_wait_polling(allow_dflash=True)
+        enabled = self._supports_result_wait_polling()
         if not enabled:
             logger.warning(
                 "Polling HiCache while a forward result is pending requires "
-                "attention CP=1 and non-speculative (or dflash-family) autoregressive generation; "
+                "attention CP=1 and non-speculative autoregressive generation; "
                 "HiCache events drain between forwards."
             )
         return enabled
@@ -1235,14 +1230,10 @@ class SchedulerDisaggregationPrefillMixin:
         return ev is None or envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get()
 
     def _yield_gil_if_needed(self: Scheduler) -> None:
-        # Yield briefly between wait polls so bootstrap, RDMA transfer, and
-        # Mooncake HiCache threads win the GIL and TP>1 does not spin tight
-        # gloo all_reduces across a multi-hundred-millisecond prefill forward.
-        time.sleep(
-            PREFILL_INPUT_POLL_INTERVAL_S
-            if self.dp_tp_group.world_size == 1
-            else 0.0005
-        )
+        if self.dp_tp_group.world_size == 1:
+            # No collective parks this thread at shard size 1. A bounded sleep lets
+            # bootstrap, transfer and cache workers reacquire the GIL.
+            time.sleep(PREFILL_INPUT_POLL_INTERVAL_S)
 
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
@@ -1645,14 +1636,7 @@ class SchedulerDisaggregationPrefillMixin:
                 # being chunked reqs' prefill is not finished
                 # Still chunking while it holds the chunked slot or has another
                 # step in flight; otherwise it yielded, and this was its last step.
-                still_chunking = (
-                    self.chunked_req is req
-                    or req.inflight_steps > 1
-                    or (
-                        getattr(self, "pp_chunk_pair", None) is not None
-                        and req in self.chunked_reqs
-                    )
-                )
+                still_chunking = self.chunked_req is req or req.inflight_steps > 1
                 # Abort is terminal. Do not requeue an aborted optimistic
                 # request merely because bootstrap is still pending.
                 if is_aborted(req):
@@ -2454,30 +2438,14 @@ class SchedulerDisaggregationPrefillMixin:
                 return state_page_indices(kv_indices_full)
 
             def _block_scale_suffix_payload():
-                # Block scales follow the KV pages they describe: send only the
-                # pages past the decode's cached prefix (decode_prefix_len,
-                # page-aligned), positionally matching decode's
-                # _block_scale_suffix_payload, as _dsa_pages_payload does. Prefix 0
-                # sends the same pages as _full_kv_pages_payload.
+                # Block scales and MiniMax index keys follow the KV pages they
+                # describe: send only the pages past the decode's cached prefix
+                # (decode_prefix_len, page-aligned), positionally matching
+                # decode's payloads, as _dsa_pages_payload does. Prefix 0 sends
+                # the same pages as _full_kv_pages_payload.
                 return state_page_indices(
                     self.req_to_token_pool.req_to_token[
                         req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
-                    ]
-                )
-
-            def _minimax_payload():
-                prefix_len = req.disagg_decode_prefix_len
-                if (
-                    page_size <= 0
-                    or not 0 <= prefix_len <= seq_len
-                    or prefix_len % page_size
-                ):
-                    raise ValueError(
-                        "MiniMax transfer prefix must be in range and page-aligned"
-                    )
-                return state_page_indices(
-                    self.req_to_token_pool.req_to_token[
-                        req.kv.req_pool_idx, prefix_len:seq_len
                     ]
                 )
 
@@ -2550,7 +2518,7 @@ class SchedulerDisaggregationPrefillMixin:
                 StateType.SWA: _swa_payload,
                 StateType.DSA: _dsa_pages_payload,
                 StateType.DSA_TAIL: _dsa_tail_payload,
-                StateType.MINIMAX_INDEX_K: _minimax_payload,
+                StateType.MINIMAX_INDEX_K: _block_scale_suffix_payload,
                 StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
                 StateType.SWA_RING: _swa_ring_payload,
                 StateType.DRAFT_RING: _draft_ring_payload,

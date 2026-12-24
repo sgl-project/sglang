@@ -6,12 +6,11 @@ only, keyed by their *causal* prefix. The spare page is never persisted.
 See ROCm/ATOM fce1aa5f, spec_decode/draft_window.py and the rebuild
 boundary in model_engine/block_manager.py.
 """
+
 import hashlib
 import logging
-import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 PAGE, WINDOW, ROWS = 128, 4096, 4224
@@ -44,17 +43,8 @@ def state_keys(req, ends):
     return keys
 
 
-@dataclass(slots=True)
-class DraftBoundarySample:
-    """PP0 only. No content, cache keys or extra probes."""
-
-    ceiling: int
-    safe: int
-    images: tuple[int, ...]
-    target: int | None = None
-
-
-def choose_boundary(req, probe, *, observe=False, select_earlier=False):
+def choose_boundary(req, probe):
+    """The longest prefix whose draft window is saved, or can be rebuilt."""
     n = len(req.origin_input_ids)
     safe = rebuild_at(n)
     if req.positional_embed_overrides is not None or req.multimodal_inputs is not None:
@@ -68,21 +58,49 @@ def choose_boundary(req, probe, *, observe=False, select_earlier=False):
         found = probe(state_keys(req, ends))
         if len(found) != len(ends):
             return safe
-        best = max((end for end, ok in zip(ends, found) if ok == 1), default=safe)
+        return max((end for end, ok in zip(ends, found) if ok == 1), default=safe)
     except Exception:
         logger.exception("M3.1 draft state probe failed, rebuilding tail")
         return safe
-    if (observe or select_earlier) and all(ok in (0, 1) for ok in found):
-        # Before the scheduler installs the draft cap. Keep only the at-most
-        # 33 page boundaries that were already probed, never the token IDs.
-        images = tuple(end for end, ok in zip(ends, found) if ok == 1)
-        if select_earlier and len(images) > 1:
-            req._m31_earlier_images = images[:-1]
-        if observe:
-            req._m31_boundary_sample = DraftBoundarySample(
-                req._compute_max_prefix_len(n) // PAGE * PAGE, safe, images
-            )
-    return best
+
+
+def finalize_boundary(req):
+    """Settle the target prefix PP0 matched with the draft window it can have."""
+    cap = req.m31_draft_prefix_cap
+    if cap is None:
+        return
+    safe = rebuild_at(len(req.origin_input_ids))
+    if cap > safe and req.external_cache_hit_length == cap:
+        req.m31_draft_restore_tokens = cap
+    else:
+        # The draft image may outlive one of the four target prefixes.
+        # Never restore a checkpoint at a different token position.
+        req.m31_draft_prefix_cap = min(cap, safe)
+        req.m31_draft_restore_tokens = 0
+        req.external_cache_hit_length = min(
+            req.external_cache_hit_length or 0, req.m31_draft_prefix_cap
+        )
+    if (req.external_cache_store_prefix or 0) < req.external_cache_hit_length:
+        # A load that stops short of the boundary has no checkpoint there.
+        # Leave the draft a whole window to rebuild.
+        req.external_cache_store_prefix = min(
+            req.external_cache_store_prefix or 0, safe
+        )
+
+
+def drop_unreachable(req):
+    """Give up a draft checkpoint this admission cannot reach, when the prefix
+    it does reach is too long to rebuild the draft window behind it. True when
+    the request has to be matched again below that window."""
+    wanted = req.m31_draft_restore_tokens
+    if not wanted or req.kv.req_pool_idx is not None:
+        return False
+    safe = rebuild_at(len(req.origin_input_ids))
+    if not safe < req.prefix_len + req.host_hit_length < wanted:
+        return False
+    req.m31_draft_restore_tokens = 0
+    req.m31_draft_prefix_cap = safe
+    return True
 
 
 def slices(end):
@@ -98,8 +116,6 @@ def slices(end):
 
 class DraftSnapshots:
     """PP3-only GPU staging. A writer retains its lane through RDMA completion."""
-
-    observer = None
 
     def __init__(self, linker, ring):
         import torch
@@ -120,17 +136,13 @@ class DraftSnapshots:
         )
         linker._register_buffer(self.lanes.data_ptr(), self.lanes.numel())
         self.read_done = None
-        self.waits = getattr(linker, "m31_waits", None)
-        self.observer = getattr(linker, "m31_observer", None)
         self.pending_read = None
-        self.reader = None
-        if getattr(linker, "m31_prefetch_draft", False):
-            self.reader = ThreadPoolExecutor(
-                max_workers=1,
-                thread_name_prefix="m31-draft-get",
-                initializer=torch.cuda.set_device,
-                initargs=(self.device,),
-            )
+        self.reader = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="m31-draft-get",
+            initializer=torch.cuda.set_device,
+            initargs=(self.device,),
+        )
         self.jobs = [None] * 4
         self.writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="m31-ring")
 
@@ -156,7 +168,10 @@ class DraftSnapshots:
             logger.exception("M3.1 draft state write failed")
 
     def save(self, req):
-        if req.multimodal_inputs is not None or req.positional_embed_overrides is not None:
+        if (
+            req.multimodal_inputs is not None
+            or req.positional_embed_overrides is not None
+        ):
             return
         end = len(req.origin_input_ids) // PAGE * PAGE
         if not end or req.extend_end != len(req.origin_input_ids):
@@ -164,8 +179,6 @@ class DraftSnapshots:
         # Never publish stale rows from the previous owner of a recycled slot.
         initialized = req.m31_draft_initialized_from
         if initialized is None or initialized > max(0, end - WINDOW):
-            if self.observer is not None:
-                self.observer.record("save", incomplete=1)
             return
         for i, job in enumerate(self.jobs):
             if job is not None and not job.done():
@@ -176,13 +189,9 @@ class DraftSnapshots:
             ready = self.torch.cuda.Event()
             ready.record()
             self.jobs[i] = self.writer.submit(self._put, ready, lane, key, size)
-            if self.observer is not None:
-                self.observer.record("save", submitted=1)
             return
         # Skip rather than block when the write queue is full. No corresponding
         # hit is published, so the next request will rebuild its tail.
-        if self.observer is not None:
-            self.observer.record("save", busy=1)
 
     def _read(self, key, prefix, previous):
         # The previous consumer enqueued device copies out of the same lane.
@@ -207,17 +216,13 @@ class DraftSnapshots:
         The worker never touches a request, the radix tree or a live ring slot.
         The data stays private until restore() validates the exact checkpoint.
         """
-        if self.reader is None or self.pending_read is not None:
+        if self.pending_read is not None:
             return
         for req, prefix in zip(reqs, prefixes, strict=True):
             if prefix and req.m31_draft_restore_tokens == prefix:
-                if self.waits is not None:
-                    start = time.perf_counter()
                 (key,) = self.storage._tag_keys(state_keys(req, [prefix]))
                 future = self.reader.submit(self._read, key, prefix, self.read_done)
                 self.pending_read = (key, prefix, future)
-                if self.waits is not None:
-                    self.waits.record("draft_prepare", time.perf_counter() - start)
                 return
 
     def discard_read(self):
@@ -248,26 +253,13 @@ class DraftSnapshots:
                     )
                     return False
             return True
-        if self.waits is not None:
-            start = time.perf_counter()
         (key,) = self.storage._tag_keys(state_keys(req, [prefix]))
         if self.pending_read is not None and self.pending_read[:2] == (key, prefix):
             ok = self.pending_read[2].result()
             self.pending_read = None
-            phase = "draft_prefetched"
         else:
             self.discard_read()
             ok = self._read(key, prefix, self.read_done)
-            phase = "draft_sync"
-        if self.waits is not None:
-            self.waits.record(phase, time.perf_counter() - start)
-        if self.observer is not None:
-            self.observer.record(
-                "restore",
-                hit=int(ok),
-                miss=int(not ok),
-                prefetched=int(phase == "draft_prefetched"),
-            )
         if not ok:
             return False
         self._copy(self.lanes[-1], req.kv.req_pool_idx, prefix, restore=True)
@@ -279,8 +271,7 @@ class DraftSnapshots:
 
     def close(self):
         self.discard_read()
-        if self.reader is not None:
-            self.reader.shutdown(wait=True)
+        self.reader.shutdown(wait=True)
         self.writer.shutdown(wait=True)
         if self.read_done is not None:
             self.read_done.synchronize()

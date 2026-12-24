@@ -77,12 +77,6 @@ class TestSchedulerLoadInquirer(unittest.TestCase):
             get_waiting_storage_span=Mock(return_value=storage_span),
         )
 
-    def test_parked_partial_keeps_unfinished_tokens(self):
-        parked = SimpleNamespace(seqlen=500, prefix_len=100)
-        inquiry = replace(self.make_inquirer(), get_parked_chunk=lambda: parked)
-        self.assertEqual(inquiry._get_num_pending_tokens(chunk_deduct=8), 532)
-        self.assertEqual(inquiry.get_num_waiting_uncached_tokens(), 520)
-
     def test_waiting_tokens_are_estimated_when_prefix_matching_is_skipped(self):
         inquirer = self.make_inquirer(waiting_queue_prefix_matched=False)
 

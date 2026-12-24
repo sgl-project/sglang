@@ -106,6 +106,7 @@ def make_linker(store, *, num_layers, layer_group, threads, pools):
     linker.storage = FakeStorage(store)
     linker.layer_done_counter = RecordingCounter(num_layers)
     linker.staging = None
+    linker.plan_groups_late = False
     return linker
 
 
@@ -298,12 +299,12 @@ class TestGroupedLoad(CustomTestCase):
 
 
 class TestLoadFence(CustomTestCase):
-    def test_pipeline_overlaps_tail_preparation_and_drains_on_failure(self):
+    def test_late_planning_overlaps_the_first_read_and_drains_on_failure(self):
         for fail in (False, True):
             with self.subTest(fail=fail):
-                self._check_pipeline(fail)
+                self._check_late_planning(fail)
 
-    def _check_pipeline(self, fail):
+    def _check_late_planning(self, fail):
         started = threading.Event()
         prepared = threading.Event()
         release = threading.Event()
@@ -336,8 +337,7 @@ class TestLoadFence(CustomTestCase):
             store, num_layers=2, layer_group=1, threads=1, pools={PoolName.KV: Pool()}
         )
         self.addCleanup(linker.load_io_executor.shutdown)
-        linker.m31_pipeline_get = True
-        linker.m31_waits = MagicMock()
+        linker.plan_groups_late = True
         index = linker.layer_done_counter.update_producer()
         fence = MagicMock()
         fence.synchronize.side_effect = lambda: order.append("forward")
@@ -359,10 +359,6 @@ class TestLoadFence(CustomTestCase):
         self.assertEqual(linker.layer_done_counter.order, [] if fail else [0, 1])
         self.assertEqual(len(store.calls), 1 if fail else 2)
         self.assertEqual(store.events[-1][0], "end")
-        self.assertEqual(
-            [call.args[0] for call in linker.m31_waits.record.call_args_list],
-            ["target_finish", "target_forward"],
-        )
 
     def test_locations_resolve_before_the_forward_and_reads_follow_it(self):
         order = []

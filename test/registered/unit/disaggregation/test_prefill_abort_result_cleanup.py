@@ -291,24 +291,6 @@ class TestPrefillCompleteResult(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def test_outstanding_result_does_not_release_parked_chunk(self):
-        scheduler = _Scheduler()
-        scheduler.pp_chunk_pair = object()
-        scheduler.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
-        scheduler.optimistic_release_and_requeue = Mock()
-        current, parked = _Req(), _Req()
-        parked.to_finish = None
-        parked.inflight_steps = 1
-        move([current, parked], scheduler.chunked_reqs)
-        scheduler.chunked_req = current
-        batch = _batch(parked)
-        batch.chunked_req = parked
-        scheduler.process_batch_result_disagg_prefill(batch, _result())
-        scheduler.optimistic_release_and_requeue.assert_not_called()
-        scheduler.send_kv.assert_not_called()
-        self.assertEqual(parked.output_ids, [])
-        self.assertIs(parked.owner_list, scheduler.chunked_reqs)
-
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_ready_observes_accepted_token_and_speculative_sidecars(self, cache):
         scheduler = _Scheduler()

@@ -194,7 +194,6 @@ COMPONENT_REGISTRY: dict[str, type[TreeComponent]] = {
 
 
 logger = logging.getLogger(__name__)
-
 device_module = get_device_module()
 
 # A drain is an object gather over the attention groups whatever its size,
@@ -398,45 +397,9 @@ class UnifiedRadixCache(BasePrefixCache):
             params.enable_mamba_extra_buffer if self.is_mamba_enabled else False
         )
         self.decoder_swa_bounded_replay = params.decoder_swa_bounded_replay
-        self.tp_group = params.tp_cache_group
-        self.attn_cp_group = params.attn_cp_cache_group
-        self.attn_tp_group = params.attn_tp_cache_group
-        self.pp_group = params.pp_cache_group
-        self.tp_world_size = (
-            1
-            if self.tp_group is None
-            else torch.distributed.get_world_size(group=self.tp_group)
-        )
-        self.pp_rank = params.pp_rank
-        self.pp_size = params.pp_size
-        # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
-        # since a gloo send only completes once the next rank posts its recv.
-        self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
-        self.work_rounds: deque[list[torch.distributed.Work]] = deque([[]])
         # The TreeCore owns the tree member-var state (structure, LRUs, sizes,
         # evictable leaves) and drives the components' tree-level hooks.
         self._tree_core_backend = select_tree_core_backend(params)
-        if self._tree_core_backend in ("rust", "python"):
-            use_rust = torch.tensor(
-                [1 if self._tree_core_backend == "rust" else 0],
-                dtype=torch.int64,
-                device="cpu",
-            )
-            self._all_reduce_attn_groups(use_rust, torch.distributed.ReduceOp.MIN)
-            if self.pp_group is not None and self.pp_size > 1:
-                torch.distributed.all_reduce(
-                    use_rust, op=torch.distributed.ReduceOp.MIN, group=self.pp_group
-                )
-            consensus_backend = "rust" if int(use_rust.item()) == 1 else "python"
-            if consensus_backend != self._tree_core_backend:
-                logger.warning(
-                    "TreeCore backend diverged across ranks (local=%s, consensus=%s); "
-                    "forcing %s on all ranks to prevent TP divergence.",
-                    self._tree_core_backend,
-                    consensus_backend,
-                    consensus_backend,
-                )
-                self._tree_core_backend = consensus_backend
         # A disabled tree holds nothing, so it reports no KV events and never
         # evicts; its eviction policy config is not built or validated.
         tree_params = (
@@ -494,6 +457,22 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Always on; the try_* entries short-circuit on non-streaming reqs.
         self.session = StreamingSession(self)
+
+        self.tp_group = params.tp_cache_group
+        self.attn_cp_group = params.attn_cp_cache_group
+        self.attn_tp_group = params.attn_tp_cache_group
+        self.pp_group = params.pp_cache_group
+        self.tp_world_size = (
+            1
+            if self.tp_group is None
+            else torch.distributed.get_world_size(group=self.tp_group)
+        )
+        self.pp_rank = params.pp_rank
+        self.pp_size = params.pp_size
+        # Rounds of PP-sync sends to keep un-waited: the PP loop's own run-ahead,
+        # since a gloo send only completes once the next rank posts its recv.
+        self.pp_sync_window = max(1, params.pp_size + params.pp_async_batch_depth)
+        self.work_rounds: deque[list[torch.distributed.Work]] = deque([[]])
 
         # HiCache D↔H defaults (overridden by init_hicache)
         self.cache_controller: Optional[HybridCacheController] = None
@@ -2960,7 +2939,7 @@ class UnifiedRadixCache(BasePrefixCache):
             updated_node_ids,
         )
 
-    def _finish_write_through_ack(self, ack_id: int, d2h_event=None) -> None:
+    def _finish_write_through_ack(self, ack_id: int) -> None:
         if self.buffer_pipeline is not None:
             self.buffer_pipeline.finish_backup_ack(ack_id)
             return
@@ -2974,12 +2953,8 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.enable_storage:
             # Back up each fragment: after a split, lock_node only holds the
             # suffix; the prefix fragment must be persisted as well.
-            self._pending_storage_d2h_event = d2h_event
-            try:
-                for node_id in publish_node_ids:
-                    self.write_backup_storage(node_id)
-            finally:
-                self._pending_storage_d2h_event = None
+            for node_id in publish_node_ids:
+                self.write_backup_storage(node_id)
 
     def load_back(
         self,
@@ -3211,9 +3186,6 @@ class UnifiedRadixCache(BasePrefixCache):
         event_kwargs = {}
         if self.builds_storage_kv_event_metadata:
             event_kwargs["kv_event_metadata"] = self.storage_kv_event_metadata(node_id)
-        d2h_ev = getattr(self, "_pending_storage_d2h_event", None)
-        if d2h_ev is not None:
-            event_kwargs["d2h_event"] = d2h_ev
         operation_id = self.cache_controller.write_storage(
             spec.host_value,
             spec.token_ids,
@@ -3649,17 +3621,6 @@ class UnifiedRadixCache(BasePrefixCache):
         the same tick on every rank, instead of hanging in a vote of a
         different length. Fits int64: 42-bit digest * 1000003 + crc32."""
         digest = self.tree_core.write_back_duplicate_reclaim_digest
-        evictable = self.tree_core.evictable_size()
-        protected = self.tree_core.protected_size()
-        host_avail = (
-            self.cache_controller.mem_pool_host.available_size()
-            if self.pp_size == 1 and self.cache_controller is not None
-            else 0
-        )
-        digest = (
-            digest * 1000003
-            + ((evictable & 0xFFFFFFFF) ^ ((protected & 0xFFFFFFFF) << 17) ^ ((host_avail & 0xFFFFFFFF) << 7))
-        ) & ((1 << 61) - 1)
         if (
             self.enable_storage
             and self.prefetch_stop_policy == "timeout"
@@ -3668,7 +3629,7 @@ class UnifiedRadixCache(BasePrefixCache):
             live = "\0".join(
                 f"{handle.rid}\0{handle.attempt_id}" for handle in self.ongoing_prefetch
             )
-            digest = (digest * 1000003 + zlib.crc32(live.encode()) + 1) & ((1 << 61) - 1)
+            digest = digest * 1000003 + zlib.crc32(live.encode()) + 1
         return digest
 
     def has_ongoing_prefetch(self, handle: CacheRequestHandle) -> bool:
@@ -5308,6 +5269,7 @@ class UnifiedRadixCache(BasePrefixCache):
             cc is not None
             and cc.write_fence_stream is not None
             and cc.load_fence_stream is cc.write_fence_stream
+            and not self.enable_storage
             and self.buffer_pipeline is None
             and self.linker is None
             and not get_memory().enable_unified_memory
@@ -5333,10 +5295,7 @@ class UnifiedRadixCache(BasePrefixCache):
             cc.write_fence_stream.wait_event(ack.finish_event)
             for ack_id in ack.node_ids:
                 if ack_id in self.ongoing_write_through:
-                    self._finish_write_through_ack(
-                        ack_id,
-                        d2h_event=ack.finish_event,
-                    )
+                    self._finish_write_through_ack(ack_id)
             self._fenced_write_acks.append(ack)
         cc.ack_write_queue.clear()
         assert len(self.ongoing_write_through) == 0
