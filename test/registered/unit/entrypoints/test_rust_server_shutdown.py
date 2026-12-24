@@ -9,6 +9,7 @@ import os
 import signal
 import socket
 import time
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -378,18 +379,24 @@ def test_rpc_drain_kills_a_wedged_scheduler_and_reports_failure(monkeypatch):
 @pytest.mark.parametrize("enabled", [False, True])
 def test_listener_configures_only_owning_pd_kv_manager(mode, enabled, pd_fake_server):
     from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
 
-    prefill, decode = Mock(), Mock()
+    def pd_queue():
+        manager = SimpleNamespace(_track_partial_room_quiescence=False)
+        manager.enable_shutdown_drain = partial(
+            MooncakeKVManager.enable_shutdown_drain, manager
+        )
+        return SimpleNamespace(kv_manager=manager)
+
+    prefill, decode = pd_queue(), pd_queue()
     drain = PDShutdownDrain(lambda: True, Mock(return_value=True)) if enabled else None
     server = RustServer(pd_fake_server, http_port=0)
     server.install_sigterm_drain(pd_shutdown=drain)
     server.bind_pd_queues(DisaggregationMode(mode), prefill, decode)
 
     for role, queue in (("prefill", prefill), ("decode", decode)):
-        if enabled and role == mode:
-            queue.kv_manager.enable_shutdown_drain.assert_called_once_with()
-        else:
-            queue.kv_manager.enable_shutdown_drain.assert_not_called()
+        tracking = queue.kv_manager._track_partial_room_quiescence
+        assert tracking is (enabled and role == mode), role
 
 
 @pytest.fixture
