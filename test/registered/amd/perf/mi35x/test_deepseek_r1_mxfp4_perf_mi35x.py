@@ -7,9 +7,8 @@ Registry: nightly-perf-test-8-gpu-amd-mi35x-deepseek-r1-mxfp4 suite
 
 import unittest
 
+from sglang.test.amd.server_batch import check_server_batch_variants, setup_server_batch
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.nightly_bench_utils import generate_simple_markdown_report
-from sglang.test.nightly_utils import NightlyBenchmarkRunner
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 
 # Register for AMD CI - DeepSeek-R1-MXFP4 benchmark on MI35x (~300 min)
@@ -57,49 +56,11 @@ class TestDeepseekR1MXFP4PerfMI35x(unittest.TestCase):
             },
         ]
 
-        cls.runner = NightlyBenchmarkRunner(RESULT_DIR, cls.__name__, cls.base_url)
-        cls.runner.setup_result_directory()
-        # Set the report header for this test
-        cls.runner.full_report = f"## {cls.__name__}\n"
+        setup_server_batch(cls, RESULT_DIR)
 
     def test_server_batch(self):
         """Run benchmark across all configured variants."""
-        failed_variants = []
-
-        try:
-            for variant_config in self.variants:
-                with self.subTest(variant=variant_config["name"]):
-                    result_tuple = self.runner.run_benchmark_for_model(
-                        model_path=self.model,
-                        batch_sizes=self.batch_sizes,
-                        input_lens=self.input_lens,
-                        output_lens=self.output_lens,
-                        other_args=variant_config["other_args"],
-                        variant=variant_config["name"],
-                        extra_bench_args=["--trust-remote-code"],
-                    )
-                    results = result_tuple[0]
-                    success = result_tuple[1]
-
-                    if not success:
-                        failed_variants.append(variant_config["name"])
-
-                    # Use the simplified report format
-                    if results:
-                        self.runner.full_report += (
-                            generate_simple_markdown_report(
-                                results, default_gpu_config="MI35x", guard_itl=False
-                            )
-                            + "\n"
-                        )
-        finally:
-            self.runner.write_final_report()
-
-        if failed_variants:
-            raise AssertionError(
-                f"Benchmark failed for {self.model} with the following variants: "
-                f"{', '.join(failed_variants)}"
-            )
+        check_server_batch_variants(self, default_gpu_config="MI35x")
 
 
 if __name__ == "__main__":
