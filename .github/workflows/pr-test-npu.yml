@@ -411,7 +411,7 @@ jobs:
       test_suite: extra-b-test-4-npu-a5
       collect_nightly_tests: true
       partitions: '{"size":1,"arr":[0]}'
-      test_timeout_minutes: '60'
+      test_timeout_minutes: '10'
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_4_npu_a5 }}
 
   multimodal-gen-test-1-npu-a3:

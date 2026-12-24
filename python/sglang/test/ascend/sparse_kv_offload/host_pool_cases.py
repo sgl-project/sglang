@@ -86,6 +86,9 @@ def test_host_kv_pool_bf16_copy_graph_and_alignment():
 
 
 def test_host_kv_pool_fp8_packed_copy_and_alignment():
+    import faulthandler
+    import sys
+
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
     if not is_npu_arch35():
@@ -94,10 +97,17 @@ def test_host_kv_pool_fp8_packed_copy_and_alignment():
         copy_fp8_kv_rows,
     )
 
+    def stage(name):
+        sys.__stderr__.write(f"[fp8-host-pool] {name}\n")
+        sys.__stderr__.flush()
+
+    faulthandler.dump_traceback_later(60, exit=True)
     torch.manual_seed(1704)
     packed_width = 656
+    stage("create pool")
     pool = _make_pool((packed_width,), torch.int8)
     try:
+        stage("pool ready")
         _check_alignment(pool)
         payload = torch.randint(
             -60,
@@ -132,13 +142,18 @@ def test_host_kv_pool_fp8_packed_copy_and_alignment():
                 )
             ]
 
+        stage("eager transport")
         exact_close(transport(), transport_reference())
+        stage("graph replay")
         graph, outputs = replay(transport, transport_reference)
         payload.add_(1)
         graph.replay()
         torch.npu.synchronize()
         exact_close(outputs, transport_reference())
+        stage("done")
     finally:
+        faulthandler.cancel_dump_traceback_later()
+        stage("cleanup")
         cleanup_host_pool(pool)
 
 
