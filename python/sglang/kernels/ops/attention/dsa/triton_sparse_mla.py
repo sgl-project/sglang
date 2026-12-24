@@ -1013,8 +1013,10 @@ def _gluon_sparse_mla_prefill(q_nope, q_rope, kv, indices):
     """The Gluon prefill kernel when it is enabled, usable and takes these shapes."""
     from sglang.srt.environ import envs
 
+    # the JIT specializes on TILES = topk // 64, so a build failure only rules out
+    # the top-k it was compiled for
     if (
-        _GLUON_PREFILL_STATE["disabled"]
+        indices.shape[-1] in _GLUON_PREFILL_STATE["errors"]
         or not envs.SGLANG_USE_GLUON_SPARSE_MLA_PREFILL.get()
         or not _gluon_prefill_importable()
     ):
@@ -1047,33 +1049,35 @@ def _gluon_prefill_importable() -> bool:
 
 
 # The JIT only reaches mfma_scaled, the cdna4 async copies and the schedule_hint launch
-# argument when it compiles, which a probe cannot see, so the first launch is guarded
-# and one failure sends every later call to the Triton h64 kernel.
-_GLUON_PREFILL_STATE = {"launched": False, "disabled": False, "error": None}
+# argument when it compiles, which a probe cannot see, so the first launch of each
+# specialization is guarded. Both entries are keyed on top-k: "launched" holds the
+# top-k values that have compiled, "errors" maps a top-k to why its build failed.
+_GLUON_PREFILL_STATE = {"launched": set(), "errors": {}}
 
 
 def _run_gluon_sparse_mla_prefill(
     gluon_prefill, q_nope, q_rope, kv, indices, sm_scale, return_lse
 ):
-    """Run the Gluon prefill, or return None if it never compiled."""
+    """Run the Gluon prefill, or return None if this top-k never compiled."""
+    topk = indices.shape[-1]
     try:
         res = gluon_prefill(
             q_nope, q_rope, kv, indices, sm_scale, return_lse=return_lse
         )
     except Exception as e:
-        # Only the first launch can fail over a missing Gluon API; once the kernel has
-        # run, a failure is a real runtime error and belongs to the caller.
-        if _GLUON_PREFILL_STATE["launched"]:
+        # Only the first launch of a specialization can fail over a missing Gluon API;
+        # once it has run, a failure is a real runtime error and belongs to the caller.
+        if topk in _GLUON_PREFILL_STATE["launched"]:
             raise
-        _GLUON_PREFILL_STATE["disabled"] = True
-        _GLUON_PREFILL_STATE["error"] = f"{type(e).__name__}: {e}"
+        _GLUON_PREFILL_STATE["errors"][topk] = f"{type(e).__name__}: {e}"
         # a default-on kernel that turns itself off is worth more than a log line
         # nobody reads, and the reason is the only clue the next reader gets
         print_warning_once(
-            f"Gluon sparse MLA prefill did not compile, using Triton: {e}"
+            f"Gluon sparse MLA prefill did not compile at top-k {topk}, "
+            f"using Triton: {e}"
         )
         return None
-    _GLUON_PREFILL_STATE["launched"] = True
+    _GLUON_PREFILL_STATE["launched"].add(topk)
     return res
 
 

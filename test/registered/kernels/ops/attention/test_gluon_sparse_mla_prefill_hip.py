@@ -34,11 +34,11 @@ def _gluon_module():
     """The Gluon kernel's module, or a skip on a Triton that cannot build it."""
     if not tsm._gluon_prefill_importable():
         pytest.skip("this Triton cannot build the Gluon sparse MLA prefill kernel")
-    if tsm._GLUON_PREFILL_STATE["disabled"]:
+    if tsm._GLUON_PREFILL_STATE["errors"]:
         # without this every later case only reports "took triton", which says
         # nothing about why the kernel turned itself off
         pytest.fail(
-            f"the Gluon prefill turned itself off: {tsm._GLUON_PREFILL_STATE['error']}"
+            f"the Gluon prefill turned itself off: {tsm._GLUON_PREFILL_STATE['errors']}"
         )
     return pytest.importorskip(
         "sglang.kernels.ops.attention.dsa.gluon_sparse_mla_prefill"
@@ -111,7 +111,10 @@ def _snr_db(ref, out):
 def gluon_state():
     """The launch guard is module state; put it back so one test cannot disable the
     Gluon kernel for the rest of the file."""
-    saved = dict(tsm._GLUON_PREFILL_STATE)
+    saved = {
+        "launched": set(tsm._GLUON_PREFILL_STATE["launched"]),
+        "errors": dict(tsm._GLUON_PREFILL_STATE["errors"]),
+    }
     yield tsm._GLUON_PREFILL_STATE
     tsm._GLUON_PREFILL_STATE.update(saved)
 
@@ -160,7 +163,7 @@ def test_prefill_fp8_h64_matches_reference(topk, q_dtype, gluon, monkeypatch):
 def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
     """A Triton whose Gluon cannot build this kernel only finds out when it compiles,
     so the first failure has to land on the Triton h64 kernel and stay there."""
-    gluon_state.update(launched=False, disabled=False, error=None)
+    gluon_state.update(launched=set(), errors={})
     gluon_mod = _gluon_module()
     q_nope, q_rope, kv, idx = _inputs(1024, torch.bfloat16, seed=1)
     calls = []
@@ -176,8 +179,11 @@ def test_gluon_failure_falls_back_to_triton(gluon_state, monkeypatch):
         second = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), _SM_SCALE)
 
     assert calls == ["compile"]  # the second call does not try Gluon again
-    assert gluon_state["disabled"] and not gluon_state["launched"]
-    assert "mfma_scaled" in gluon_state["error"]  # the reason survives the fallback
+    assert 1024 not in gluon_state["launched"]
+    assert "mfma_scaled" in gluon_state["errors"][1024]  # the reason survives
+    # a build failure at one top-k leaves the other specializations alone
+    other = _inputs(2048, torch.bfloat16, seed=2)
+    assert tsm._gluon_sparse_mla_prefill(*other[:3], other[3].unsqueeze(1)) is not None
     ref, _ = _reference(q_nope, q_rope, kv, idx)
     keep = torch.arange(_ROWS, device=first.device) != 0
     assert _snr_db(ref[keep], first[0][keep]) > _MIN_SNR_DB
