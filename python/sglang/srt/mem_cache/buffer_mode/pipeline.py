@@ -1336,11 +1336,10 @@ class BufferModePipeline:
     ) -> None:
         """Storage ack (rank-synced drain): free the staging and feed each
         carried pool's beliefs with the written prefix. ``written_pages`` is
-        the rank-agreed written prefix of the operation's KV chain (None: a
-        write with no KV evidence, every key counts); feeding the same prefix
-        on every rank keeps admission TP-deterministic under per-rank backend
-        failures. The in-flight marks are dropped for the whole span, so an
-        un-backed tail reads as absent until a later write-through covers it."""
+        the rank-agreed prefix of this intent's keys (None: all keys).
+        Feeding the same prefix on every rank keeps admission deterministic
+        across TP ranks even when just one rank fails. Drop in-flight marks
+        for the whole span so a later write-through can cover the tail."""
         entry = self.ongoing_backup.pop(operation_id, None)
         if entry is None:
             return

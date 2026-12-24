@@ -80,6 +80,7 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
     PPPrefetchDecision,
     PrefetchOperation,
+    StorageOperation,
 )
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
@@ -4805,23 +4806,20 @@ class UnifiedRadixCache(BasePrefixCache):
             if not acked:
                 return 0
             page_size = self.page_size
-            # The requested KV span comes from the scheduler-side record, not
-            # the operation: a native controller's operation exposes only its
-            # id and completed_tokens. None is a write no longer tracked
-            # (dropped by reset or detach) or a buffer-mode write of another
-            # pool, which carries no KV pages and settles whole.
+            # Each position is one write on every rank. An auxiliary-only
+            # buffer write has no KV tokens, so its slot can carry the number
+            # of consecutive pages written by all its required pools.
             requested = [self._backup_requested_tokens_of(op.id) for op in acked]
-            if cc.backup_skip:
-                # Not the KV writer (replicated MLA KV): this rank's
-                # completed_tokens carries no KV evidence, so it vouches for
-                # the whole span; its own rank-sharded sidecars are written
-                # whole or logged by the controller.
-                written = [req or 0 for req in requested]
-            else:
-                written = [
-                    self._backup_written_tokens(op, req)
-                    for op, req in zip(acked, requested)
-                ]
+            skip_kv = cc.backup_skip
+            written = []
+            for op, req in zip(acked, requested):
+                if req is None and self.buffer_pipeline is not None:
+                    written.append(self._buffer_aux_written_pages(op))
+                elif skip_kv:
+                    # Replicated KV: only the writer limits the prefix.
+                    written.append(req or 0)
+                else:
+                    written.append(self._backup_written_tokens(op, req))
             if n_backup is not None:
                 # n_backup is the rank-agreed count, so this tensor has the
                 # same shape on every rank. One MIN gives every rank the same
@@ -4841,7 +4839,8 @@ class UnifiedRadixCache(BasePrefixCache):
                 self._finish_backup_ack(
                     operation,
                     requested_tokens=req,
-                    agreed_tokens=done,
+                    agreed_tokens=done if req is not None else 0,
+                    aux_pages=done if req is None else None,
                     log_metrics=log_metrics,
                 )
             return len(acked)
@@ -4895,10 +4894,27 @@ class UnifiedRadixCache(BasePrefixCache):
     def _backup_written_tokens(self, operation, requested: Optional[int]) -> int:
         return min(operation.completed_tokens, requested or 0)
 
+    def _buffer_aux_written_pages(self, operation) -> int:
+        entry = self.buffer_pipeline.ongoing_backup.get(operation.id)
+        if entry is None:
+            return 0
+        pages = len(entry.keys_by_pool[entry.intent.pool])
+        if not isinstance(operation, StorageOperation):
+            # Native controllers expose only id and completed_tokens. Keep
+            # their existing whole-write settlement for auxiliary pools.
+            return pages
+        hits = operation.pool_storage_result.extra_pool_hit_pages
+        # All pools in this intent share its keys. A rank that skips
+        # replicated KV can still write its own Mamba or draft shard.
+        for transfer in entry.aux_xfers:
+            if self.cache_controller.should_backup(transfer):
+                pages = min(pages, hits.get(transfer.name, 0))
+        return pages
+
     def _backup_requested_tokens_of(self, operation_id: int) -> Optional[int]:
         """Requested KV tokens of an acked storage write; None for a write no
         longer tracked (dropped by reset or detach) and for a buffer-mode
-        write of another pool, which carries no KV pages and settles whole."""
+        write of another pool, which carries no KV pages."""
         if self.buffer_pipeline is None:
             return self._backup_requested_tokens.get(operation_id)
         entry = self.buffer_pipeline.ongoing_backup.get(operation_id)
@@ -4913,6 +4929,7 @@ class UnifiedRadixCache(BasePrefixCache):
         requested_tokens: Optional[int],
         agreed_tokens: int,
         log_metrics: bool,
+        aux_pages: Optional[int] = None,
     ) -> None:
         """Settle one acked storage write at its agreed written prefix.
 
@@ -4921,7 +4938,7 @@ class UnifiedRadixCache(BasePrefixCache):
         covers it writes it. Cache mode releases the host lock as before:
         the span is sent again when the node's host copy is evicted and the
         node is hit again, the existing write-through cycle. Nothing is
-        retried here; a shortfall is logged and counted.
+        retried here. Only KV shortfalls count towards token metrics.
         """
         page_size = self.page_size
         short = requested_tokens is not None and agreed_tokens < requested_tokens
@@ -4929,7 +4946,9 @@ class UnifiedRadixCache(BasePrefixCache):
             self.buffer_pipeline.finish_storage_write_ack(
                 operation.id,
                 written_pages=(
-                    None if requested_tokens is None else agreed_tokens // page_size
+                    aux_pages
+                    if requested_tokens is None
+                    else agreed_tokens // page_size
                 ),
             )
         else:

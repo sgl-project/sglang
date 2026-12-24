@@ -24,7 +24,9 @@ from sglang.srt.mem_cache.hicache_storage import (
     STORAGE_BATCH_SIZE,
     HiCacheStorageConfig,
     HiCacheStorageFailureInjector,
+    PoolHitPolicy,
     PoolName,
+    PoolTransfer,
 )
 from sglang.srt.mem_cache.l2_transfer import TransferCompletion
 from sglang.srt.mem_cache.radix_cache import RadixKey
@@ -439,7 +441,68 @@ def _two_rank_settlement(rank, rendezvous_dir, skip_rank):
         torch.distributed.destroy_process_group()
 
 
+def _two_rank_swa_backup(rank, rendezvous_dir):
+    torch.distributed.init_process_group(
+        "gloo",
+        init_method=f"file://{rendezvous_dir}/gloo",
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=120),
+    )
+    with contextlib.ExitStack() as cleanup:
+        cleanup.callback(torch.distributed.destroy_process_group)
+        cfg = CacheConfig(
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=4,
+        )
+        cache, allocator, _ = _build_cache(
+            cleanup,
+            host_memory_mode="buffer_only",
+            storage_dir=os.path.join(rendezvous_dir, f"rank{rank}"),
+            cfg=cfg,
+        )
+        cache.tp_group = torch.distributed.group.WORLD
+        cache.tp_world_size = 2
+        backend = cache.cache_controller.storage_backend
+        leaf = _insert_span(cache, allocator, 8)
+        tree = cache.tree_core
+        keys = tree.get_prefix_hash_values(leaf) + tree.get_hash_values(leaf)
+        window = PoolTransfer(
+            name=PoolName.SWA, keys=keys[-4:], hit_policy=PoolHitPolicy.TRAILING_PAGES
+        )
+        write = backend._write_page
+
+        def fail_last(pool, key, host, offset):
+            if rank == 1 and pool == PoolName.SWA and key == keys[-1]:
+                return False
+            return write(pool, key, host, offset)
+
+        cache.write_through_threshold = 1
+        with mock.patch.object(backend, "_write_page", side_effect=fail_last):
+            _insert_span(cache, allocator, 8)
+            _tick_until(cache, cache.buffer_pipeline.is_idle)
+
+        expected = 7 if rank == 1 else 8
+        assert backend.batch_exists_v2(keys, [window]).kv_hit_pages == expected
+        assert cache.storage_existence_cache.pool(PoolName.KV).covered(keys)
+        swa = cache.storage_existence_cache.pool(PoolName.SWA)
+        assert swa.covered(keys[:-1])
+        assert not swa.covered(keys[-1:])
+        assert cache.buffer_pipeline.write_staged_tokens_ == 0
+
+        _insert_span(cache, allocator, 8)
+        _tick_until(cache, cache.buffer_pipeline.is_idle)
+        assert backend.batch_exists_v2(keys, [window]).kv_hit_pages == 8
+        assert swa.covered(keys)
+        cache.sanity_check()
+
+
 class TestTwoRankSettlement(unittest.TestCase):
+    def test_failed_swa_page_is_rewritten_on_the_next_insert(self):
+        """Every rank must keep a failed SWA tail eligible while preserving stored KV."""
+        with tempfile.TemporaryDirectory(prefix="hicache-backup-swa-") as directory:
+            fork_ranks(_two_rank_swa_backup, args=(directory,), nprocs=2)
+
     def _spawn(self, skip_rank):
         with tempfile.TemporaryDirectory(prefix="hicache-backup-settle-") as directory:
             fork_ranks(_two_rank_settlement, args=(directory, skip_rank), nprocs=2)
