@@ -1199,6 +1199,16 @@ def validate_sampling_mask_max_tokens(server_args: Any):
         )
 
 
+def validate_context_length(server_args: Any):
+    cfg = resolving_view(server_args)
+    if cfg.context_length is not None and cfg.context_length < 2:
+        raise ValueError(
+            f"--context-length must be at least 2 (got {cfg.context_length}): "
+            "the KV cache memory pool is sized with context_length - 1, "
+            "which must be positive."
+        )
+
+
 _AUX_HIDDEN_STATE_CAPTURE_METHODS = ("EAGLE3", "DFLASH", "DSPARK")
 
 
