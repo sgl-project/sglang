@@ -98,6 +98,13 @@ TensorMetadata = namedtuple("TensorMetadata", ["device", "dtype", "size"])
 # descriptor unchanged without consuming a CPU tensor or reserving a user key.
 _SdmaTensor = namedtuple("_SdmaTensor", ["metadata", "ticket", "offset"])
 
+
+class _SdmaProxy(dict):
+    """Local receive fence carried outside the tensor keys and wire format."""
+
+    sdma_aux_ready: torch.cuda.Event
+
+
 # use int value instead of ReduceOp.SUM to support torch compile
 REDUCE_OP_SUM = int(torch.distributed.ReduceOp.SUM)
 
@@ -2135,7 +2142,21 @@ class GroupCoordinator:
         )
         sdma = None
         if self.pp_sdma is not None and async_send and all_gather_size == 1:
-            sdma = self.pp_sdma.send(dst, tensor_list)
+            # Metadata contains non-tensors too, so its index is not a wire
+            # ordinal. Never put relay events or synthetic keys on the wire.
+            aux = tensor_dict.get("dspark_hidden_states")
+            if isinstance(aux, torch.Tensor):
+                tensor_keys = (
+                    k for k, meta in metadata_list if isinstance(meta, TensorMetadata)
+                )
+                ordinal = next(
+                    i
+                    for i, name in enumerate(tensor_keys)
+                    if name == "dspark_hidden_states"
+                )
+                sdma = self.pp_sdma.send(dst, tensor_list, aux_ordinal=ordinal)
+            else:
+                sdma = self.pp_sdma.send(dst, tensor_list)
             if sdma is not None:
                 offsets, ticket, done = sdma
                 ordinal = 0
@@ -2203,6 +2224,8 @@ class GroupCoordinator:
         src: Optional[int] = None,
         all_gather_group: Optional["GroupCoordinator"] = None,
         host_part: Optional[HostTensorDictPart] = None,
+        *,
+        defer_sdma_aux: bool = False,
     ) -> Optional[Dict[str, Union[torch.Tensor, Any]]]:
         """Recv the input tensor dictionary.
         NOTE: `src` is the local rank of the source rank.
@@ -2224,11 +2247,14 @@ class GroupCoordinator:
         )
         tensor_dict: Dict[str, Any] = {}
         sdma_entries = []
+        aux_index = None
         for key, value in recv_metadata_list:
             if isinstance(value, _SdmaTensor):
                 if self.pp_sdma is None:
                     raise RuntimeError("PP SDMA message received without a channel")
                 tensor = _recv_buffer(value.metadata, None)
+                if key == "dspark_hidden_states":
+                    aux_index = len(sdma_entries)
                 sdma_entries.append((tensor, value.ticket, value.offset))
                 tensor_dict[key] = tensor
                 continue
@@ -2258,7 +2284,16 @@ class GroupCoordinator:
             else:
                 tensor_dict[key] = value
         if sdma_entries:
-            self.pp_sdma.receive(src, sdma_entries)
+            if aux_index is None:
+                self.pp_sdma.receive(src, sdma_entries)
+            else:
+                ready = self.pp_sdma.receive(src, sdma_entries, aux_index=aux_index)
+                if ready is not None:
+                    if defer_sdma_aux and tensor_dict.get("__msg_type__") == "proxy":
+                        proxy = _SdmaProxy(tensor_dict)
+                        proxy.sdma_aux_ready = ready
+                        return proxy
+                    ready.wait()
         return tensor_dict
 
     def send_recv_tensor_dict(

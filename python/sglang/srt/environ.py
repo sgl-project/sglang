@@ -836,6 +836,11 @@ class Envs:
     SGLANG_PP_SDMA = EnvBool(False)
     SGLANG_PP_SDMA_BUF_MB = EnvInt(800)
     SGLANG_PP_SDMA_MIN_MB = EnvInt(16)
+    # One or three full-sized receive slots per stage. Publish the main
+    # payload before the optional draft features only with split readiness.
+    SGLANG_PP_SDMA_SLOTS = EnvInt(1)
+    SGLANG_PP_SDMA_SPLIT_READY = EnvBool(False)
+    SGLANG_PP_SDMA_TIMING = EnvBool(False)
     # PP rank 0 posts its output recv only after its own forward. Enable it if PP
     # hangs or stalls on kernels that need every SM (e.g. flashinfer MLA).
     SGLANG_ENABLE_PP_OUTPUT_RECV_AFTER_FORWARD = EnvBool(False)

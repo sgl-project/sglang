@@ -34,7 +34,10 @@ class _Layer:
         from_pp=lambda proxy, forward_batch: proxy["hidden_states"]
     )
 
-    def __call__(self, *, hidden_states, captured_last_layer_outputs, **_):
+    def __call__(
+        self, *, hidden_states, forward_batch, captured_last_layer_outputs, **_
+    ):
+        forward_batch.trace.append("layer")
         if captured_last_layer_outputs is not None:
             captured_last_layer_outputs.capture(hidden_states)
         return hidden_states + 1
@@ -43,7 +46,23 @@ class _Layer:
 def _final_norm(hidden_states, forward_batch, norm, *, capture, **_):
     if capture is not None:
         capture(hidden_states)
+    forward_batch.trace.append("norm")
     return hidden_states
+
+
+class _DeferredProxy(dict):
+    """Model an unfinished SDMA copy without a GPU or a stream."""
+
+    def __init__(self, tensors, trace):
+        super().__init__(tensors)
+        self._source = self["dspark_hidden_states"]
+        self["dspark_hidden_states"] = torch.full_like(self._source, float("nan"))
+        self._trace = trace
+        self.sdma_aux_ready = SimpleNamespace(wait=self._publish)
+
+    def _publish(self):
+        self._trace.append("wait")
+        self["dspark_hidden_states"].copy_(self._source)
 
 
 class TestMiniMaxM3DSparkPipeline(CustomTestCase):
@@ -57,7 +76,15 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
             with self.subTest(boundaries=boundaries):
                 self._check_relay(boundaries)
 
-    def _check_relay(self, boundaries):
+    def test_deferred_sdma_relay_waits_after_local_work(self):
+        """All three receiving ranks must wait once, just before reading the relay."""
+        for boundaries in ((0, 15, 30, 45, 60), (0, 16, 32, 48, 60)):
+            with self.subTest(boundaries=boundaries):
+                expected = self._check_relay(boundaries)
+                actual = self._check_relay(boundaries, deferred=True)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def _check_relay(self, boundaries, *, deferred=False):
         hidden = 2
         residual = SimpleNamespace(
             start=lambda forward_batch: None,
@@ -66,13 +93,14 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
             ),
             final_norm=_final_norm,
         )
-        forward_batch = SimpleNamespace(can_run_tbo=False)
         proxy = None
         with (
             patch.object(minimax_m3, "residual_batch", residual),
             patch.object(minimax_m3, "check_cuda_graph_backend", return_value=True),
+            envs.SGLANG_PP_SDMA_TIMING.override(False),
         ):
             for pp_rank, start in enumerate(boundaries[:-1]):
+                forward_batch = SimpleNamespace(can_run_tbo=False, trace=[])
                 pp_group = SimpleNamespace(
                     is_first_rank=pp_rank == 0, is_last_rank=pp_rank == 3
                 )
@@ -107,6 +135,10 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
                     ),
                     0 if relayed is None else relayed.shape[-1],
                 )
+                if deferred and pp_rank:
+                    proxy = PPProxyTensors(
+                        _DeferredProxy(proxy.tensors, forward_batch.trace)
+                    )
                 proxy = minimax_m3.MiniMaxM3Model.forward(
                     stage.model,
                     input_ids=None,
@@ -115,12 +147,19 @@ class TestMiniMaxM3DSparkPipeline(CustomTestCase):
                     input_embeds=torch.zeros(3, hidden) if pp_rank == 0 else None,
                     pp_proxy_tensors=proxy,
                 )
+                expected = ["layer"] * (stage.model.end_layer - start)
+                if pp_group.is_last_rank:
+                    expected.append("norm")
+                if deferred and pp_rank:
+                    expected.append("wait")
+                self.assertEqual(forward_batch.trace, expected)
         _, aux_hidden_states = proxy
         self.assertEqual(len(aux_hidden_states), len(DSPARK_TARGET_LAYERS))
         self.assertEqual(
             torch.cat(aux_hidden_states, dim=-1)[0].tolist(),
             [layer + 1.0 for layer in DSPARK_TARGET_LAYERS for _ in range(hidden)],
         )
+        return torch.cat(aux_hidden_states, dim=-1)
 
     def test_nvfp4_dspark_allows_pp_only_on_a_pd_prefill(self):
         """Bug regression: the M3.1 NVFP4 override refused DSPARK at PP > 1 even

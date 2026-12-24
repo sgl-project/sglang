@@ -2633,6 +2633,11 @@ class PPProxyTensors:
         if isinstance(key, str):
             return self.tensors[key]
         elif isinstance(key, slice):
+            # Slicing drops the optional local fence on the mapping. Join
+            # before returning ordinary views, including the DSpark relay.
+            ready = getattr(self.tensors, "sdma_aux_ready", None)
+            if ready is not None:
+                ready.wait()
             return self.__class__({k: v[key] for k, v in self.tensors.items()})
 
     def __setitem__(self, key: str, value: torch.Tensor):

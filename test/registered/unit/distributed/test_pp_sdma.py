@@ -7,7 +7,6 @@ from contextlib import nullcontext
 from unittest.mock import Mock, call, patch
 
 import torch
-
 from sglang.srt.distributed.device_communicators.pp_sdma import PipelineSDMA
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -20,6 +19,10 @@ def _channel(rank):
     channel.rank = rank
     channel.capacity = 512
     channel.minimum = 16
+    channel.slots = 1
+    channel.split_ready = channel.timing = False
+    channel.aux_stream = None
+    channel._pending = deque()
     channel.device = torch.device("cuda", rank)
     channel.peers = {1 - rank: 4096 * (2 - rank)}
     channel.buffer = Mock()
@@ -67,8 +70,8 @@ class TestPPDMASlot(unittest.TestCase):
                 source.hip.mock_calls,
                 [
                     call.hipStreamWaitValue32(42, 4096 + 128, previous, 1, mask),
-                    call.copy(42, 8192 + 256, 100, 16),
-                    call.copy(42, 8192 + 512, 300, 256),
+                    call.copy(42, 8192 + 512, 100, 16),
+                    call.copy(42, 8192 + 768, 300, 256),
                     call.hipStreamWriteValue32(42, 8192, seq, 0),
                 ],
             )
@@ -76,12 +79,13 @@ class TestPPDMASlot(unittest.TestCase):
                 target.hip.mock_calls,
                 [
                     call.hipStreamWaitValue32(55, 8192, seq, 1, mask),
-                    call.copy(55, 400, 8192 + 256, 16),
-                    call.copy(55, 500, 8192 + 512, 256),
+                    call.copy(55, 400, 8192 + 512, 16),
+                    call.copy(55, 500, 8192 + 768, 256),
                     call.hipStreamWriteValue32(55, 4096 + 128, seq, 0),
                 ],
             )
-            self.assertEqual(target.received, seq)
+            self.assertEqual(target.received, previous + 1)
+            self.assertEqual(source.sent, previous + 1)
 
     def test_fallback_does_not_touch_stream_or_advance_ticket(self):
         source = _channel(0)
@@ -114,10 +118,21 @@ class TestPPDMASlot(unittest.TestCase):
         def setup(channel, group, device):
             channel.handle = b"local"
             channel.capacity = 512
+            channel.minimum = 16
+            channel.slots = 1
+            channel.split_ready = channel.timing = False
             channel.rank = 0
 
-        for other in (None, (b"peer", 256)):
-            def exchange(peers, handle, group):
+        for other in (
+            None,
+            (b"peer", 256, 16, 1, False, False),
+            (b"peer", 512, 32, 1, False, False),
+            (b"peer", 512, 16, 3, False, False),
+            (b"peer", 512, 16, 1, True, False),
+            (b"peer", 512, 16, 1, False, True),
+        ):
+
+            def exchange(peers, handle, group, other=other):
                 peers[:] = [handle, other]
 
             with (
@@ -137,7 +152,13 @@ class TestPPDMAWire(unittest.TestCase):
             with self.subTest(split=split):
                 self._round_trip(split)
 
-    def _round_trip(self, split):
+    def test_dspark_aux_tensor_ordinal_vs_filtered_entry_index(self):
+        for split in (False, True):
+            for defer in (False, True):
+                with self.subTest(split_host=split, defer_aux=defer):
+                    self._round_trip(split, with_aux=True, defer=defer)
+
+    def _round_trip(self, split, with_aux=False, defer=False):
         wire = deque()
         for_rank = []
         for rank in (0, 1):
@@ -146,7 +167,7 @@ class TestPPDMAWire(unittest.TestCase):
             stage.ranks = [0, 1]
             stage.world_size = 2
             stage.cpu_group, stage.device_group = "cpu", "device"
-            stage.pp_sdma = Mock()
+            stage.pp_sdma = Mock(split_ready=with_aux)
             for_rank.append(stage)
         sender, receiver = for_rank
         msg = {
@@ -157,14 +178,26 @@ class TestPPDMAWire(unittest.TestCase):
             "other": "literal",
             "residual": torch.arange(4.0) + 9,
         }
-        done = Mock()
-        sender.pp_sdma.send.return_value = ({1: 0, 3: 256}, 7, done)
+        done, aux_ready = Mock(), Mock()
+        offsets = {1: 0, 3: 256}
+        keys = ["states", "residual"]
+        if with_aux:
+            # Raw dict key 6, tensor ordinal 4, filtered SDMA entry 2.
+            msg["dspark_hidden_states"] = torch.arange(16.0) + 99
+            offsets[4] = 512
+            keys.append("dspark_hidden_states")
+        sender.pp_sdma.send.return_value = (offsets, 7, done)
 
-        def pull(src, entries):
+        def pull(src, entries, *, aux_index=None):
             self.assertEqual(src, 0)
-            self.assertEqual([(n, off) for _, n, off in entries], [(7, 0), (7, 256)])
-            for (tensor, _, _), key in zip(entries, ("states", "residual")):
+            self.assertEqual(aux_index, 2 if with_aux else None)
+            self.assertEqual(
+                [(n, off) for _, n, off in entries],
+                [(7, off) for off in offsets.values()],
+            )
+            for (tensor, _, _), key in zip(entries, keys):
                 tensor.copy_(msg[key])
+            return aux_ready if with_aux else None
 
         receiver.pp_sdma.receive.side_effect = pull
 
@@ -180,6 +213,8 @@ class TestPPDMAWire(unittest.TestCase):
             torch.distributed, is_initialized=lambda: True, isend=send, irecv=recv
         ):
             work = sender.send_tensor_dict(msg, async_send=True)
+            if with_aux:
+                self.assertEqual(sender.pp_sdma.send.call_args.kwargs["aux_ordinal"], 4)
             for item in work:
                 item.wait()
             done.wait.assert_called_once_with()
@@ -190,7 +225,15 @@ class TestPPDMAWire(unittest.TestCase):
             if split:
                 self.assertEqual(list(host.cpu_tensors), ["input_ids"])
                 self.assertFalse(wire)
-            result = receiver.recv_tensor_dict(host_part=host)
+            if defer:
+                result = receiver.recv_tensor_dict(host_part=host, defer_sdma_aux=True)
+                self.assertIs(result.sdma_aux_ready, aux_ready)
+                aux_ready.wait.assert_not_called()
+            else:
+                result = receiver.recv_tensor_dict(host_part=host)
+                self.assertIs(type(result), dict)
+                if with_aux:
+                    aux_ready.wait.assert_called_once_with()
         self.assertFalse(wire)
         receiver.pp_sdma.receive.assert_called_once()
         self.assertEqual(list(msg), list(result))

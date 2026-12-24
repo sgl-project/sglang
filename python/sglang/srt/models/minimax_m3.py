@@ -211,6 +211,38 @@ if use_aiter():
 logger = logging.getLogger(__name__)
 
 
+def _prepend_dspark_relay(owner, snapshots, prior, ready, feature_width=None):
+    """Join the private auxiliary copy immediately before its first read."""
+    timed = envs.SGLANG_PP_SDMA_TIMING.get()
+    if timed:
+        # Bound outstanding event pairs and never synchronize the host.
+        pending = getattr(owner, "_sdma_aux_timings", None)
+        if pending is None:
+            from collections import deque
+
+            owner._sdma_aux_timings = pending = deque()
+            owner._sdma_aux_samples = 0
+        while pending and pending[0][1].query():
+            start, end = pending.popleft()
+            logger.info("PP_SDMA_EXPOSED aux_ms=%.4f", start.elapsed_time(end))
+        owner._sdma_aux_samples += 1
+        sample = len(pending) < 4 and owner._sdma_aux_samples % 32 == 1
+        if sample:
+            start = torch.cuda.Event(enable_timing=True)
+            start.record()
+    ready.wait()
+    if timed and sample:
+        end = torch.cuda.Event(enable_timing=True)
+        end.record()
+        pending.append((start, end))
+    # The caller retains local captures in layer order. The original relay
+    # also clones every borrowed capture, so keep the same ownership here.
+    received = AuxHiddenStateList()
+    for feature in prior.split(feature_width, dim=-1) if feature_width else (prior,):
+        received.capture(feature)
+    snapshots[:0] = received
+
+
 class MultiHeadRMSNorm(nn.Module):
     def __init__(
         self,
@@ -2592,6 +2624,7 @@ class MiniMaxM3Model(nn.Module):
             )
 
         aux_hidden_states = AuxHiddenStateList()
+        aux_ready = None
         # DSpark relay from SGLang #58426. Keep one tensor in transit. Our
         # last-stage projector expects one entry per capture in layer order.
         if (
@@ -2599,11 +2632,13 @@ class MiniMaxM3Model(nn.Module):
             and "dspark_hidden_states" in pp_proxy_tensors.tensors
         ):
             prior = pp_proxy_tensors["dspark_hidden_states"]
-            if self.pp_group.is_last_rank:
-                for feature in prior.split(hidden_states.shape[-1], dim=-1):
-                    aux_hidden_states.capture(feature)
-            else:
-                aux_hidden_states.capture(prior)
+            aux_ready = getattr(pp_proxy_tensors.tensors, "sdma_aux_ready", None)
+            if aux_ready is None:
+                if self.pp_group.is_last_rank:
+                    for feature in prior.split(hidden_states.shape[-1], dim=-1):
+                        aux_hidden_states.capture(feature)
+                else:
+                    aux_hidden_states.capture(prior)
         if forward_batch.can_run_tbo:
             hidden_states = model_forward_stages(
                 layers=self.layers,
@@ -2660,6 +2695,8 @@ class MiniMaxM3Model(nn.Module):
 
         if not self.pp_group.is_last_rank:
             proxy = residual_batch.to_pp(hidden_states, forward_batch)
+            if aux_ready is not None:
+                _prepend_dspark_relay(self, aux_hidden_states, prior, aux_ready)
             if aux_hidden_states:
                 proxy.tensors["dspark_hidden_states"] = torch.cat(
                     aux_hidden_states, dim=-1
@@ -2683,6 +2720,10 @@ class MiniMaxM3Model(nn.Module):
                 skip_empty=True,
             )
 
+        if aux_ready is not None:
+            _prepend_dspark_relay(
+                self, aux_hidden_states, prior, aux_ready, hidden_states.shape[-1]
+            )
         if len(aux_hidden_states) == 0:
             return hidden_states
         return hidden_states, aux_hidden_states

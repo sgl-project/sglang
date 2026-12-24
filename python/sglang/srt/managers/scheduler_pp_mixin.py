@@ -994,6 +994,24 @@ class SchedulerPPMixin:
         self.launch_event = None
         self.pp_proxy_recv_event = None
         self.pp_send_done_event = None
+        self.pp_defer_sdma_aux = False
+        if envs.SGLANG_PP_SDMA_SPLIT_READY.get() and self.pp_group.pp_sdma is not None:
+            from sglang.srt.configs.model_config import is_minimax_sparse
+            from sglang.srt.model_executor.cuda_graph_config import (
+                cuda_graph_fully_disabled,
+            )
+
+            # Graph replay copies all proxy keys before model.forward. Only
+            # the eager M3.1 producer knows how to defer its DSpark snapshot.
+            self.pp_defer_sdma_aux = (
+                get_disagg().disaggregation_mode == "prefill"
+                and get_parallel().tp_size == 1
+                and cuda_graph_fully_disabled()
+                and is_minimax_sparse(self.model_config.hf_config)
+            )
+            logger.info(
+                "PP SDMA deferred DSpark receive enabled=%s", self.pp_defer_sdma_aux
+            )
         # With SGLANG_PP_COMM_OVERLAP, PP tensor sends/recvs run on a dedicated
         # stream so async sends do not fence the next forward through the
         # scheduler stream. Otherwise they stay on the current stream.
@@ -1421,9 +1439,14 @@ class SchedulerPPMixin:
 
         while True:
             with self.pp_comm_stream_ctx:
-                tensor_dict = self.pp_group.recv_tensor_dict(
-                    all_gather_group=all_gather_group
-                )
+                if getattr(self, "pp_defer_sdma_aux", False):
+                    tensor_dict = self.pp_group.recv_tensor_dict(
+                        all_gather_group=all_gather_group, defer_sdma_aux=True
+                    )
+                else:
+                    tensor_dict = self.pp_group.recv_tensor_dict(
+                        all_gather_group=all_gather_group
+                    )
                 recv_event = self._pp_record_comm_event()
             received_kind = tensor_dict.get("__msg_type__", "default")
             if received_kind == expected_kind:
