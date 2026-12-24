@@ -515,12 +515,12 @@ class DSparkWorkerV2(BaseSpecWorker):
         )
         target_is_dsv41 = target_model_type(self.target_worker) == "deepseek_v41"
         self._target_is_ergo = target_model_type(self.target_worker) == "ergo"
-        parallel = get_parallel()
-        static_pp1 = (
-            self._verify_planner.mode_value == "static" and parallel.pp_size == 1
+        static_mode = (
+            self._verify_planner.mode_value == "static"
+            and (not get_parallel().attn_dp_enabled or _is_npu)
+            and get_parallel().pp_size == 1
         )
-        self._npu_static_accept = _is_npu and static_pp1
-        static_mode = static_pp1 and not parallel.attn_dp_enabled
+        self._npu_static_accept = _is_npu and static_mode
         dsv41_static = static_mode and target_is_dsv41 and self._draft_is_moe
         from sglang.srt.models.dspark_mla import MLADSparkModel
 
@@ -574,9 +574,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                         or self._enable_ring_static_epilogue
                     )
                 ),
-                commit_ctx=None
-                if self._npu_static_accept and parallel.attn_dp_enabled
-                else CommitInjectCtx(
+                commit_ctx=CommitInjectCtx(
                     draft_model=self.draft_model,
                     block_pos_offsets=self._block_pos_offsets,
                     resolve_pool=lambda: self.draft_model_runner.token_to_kv_pool,
@@ -1370,7 +1368,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             else:
                 if (
                     self._verify_epilogue is not None
-                    and self._verify_epilogue.commit_ctx is not None
                     and self._verify_planner.mode_value == "static"
                 ):
                     self._verify_epilogue.begin_static_step(bs, fold_eligible)
