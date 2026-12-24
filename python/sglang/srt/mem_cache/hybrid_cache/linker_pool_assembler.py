@@ -165,20 +165,13 @@ class DevicePoolEntry:
         return rows.tolist()
 
     def get_page_buffer_meta(self, indices: torch.Tensor):
-        rows = self._rows(indices)
-        ptrs = [
-            base_ptr + row * row_stride
-            for row in rows
-            for component in self.buffer_meta
-            for base_ptr, row_stride, _ in component
-        ]
-        sizes = [
-            size
-            for _ in rows
-            for component in self.buffer_meta
-            for _, _, size in component
-        ]
-        return ptrs, sizes
+        rows = np.asarray(self._rows(indices), dtype=np.int64)
+        items = np.array(
+            [item for component in self.buffer_meta for item in component],
+            dtype=np.int64,
+        )
+        ptrs = rows[:, None] * items[:, 1] + items[:, 0]
+        return ptrs.reshape(-1).tolist(), items[:, 2].tolist() * len(rows)
 
     def prepare_locations(self, indices: torch.Tensor) -> list[int]:
         return self._rows(indices)

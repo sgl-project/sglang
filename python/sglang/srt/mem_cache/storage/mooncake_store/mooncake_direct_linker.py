@@ -328,12 +328,21 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 name=f"mooncake-lookup-tp{tp_rank}",
             )
             self.lookup_thread.start()
-        self.load_thread = threading.Thread(
-            target=self.load_thread_func,
-            daemon=True,
-            name=f"mooncake-load-tp{tp_rank}",
-        )
-        self.load_thread.start()
+        # Prefetched requests are independent, so several can read at once. A
+        # layer-wise load splits its own reads over the I/O executor instead.
+        self.prefetch_stats_lock = threading.Lock()
+        self.load_workers = [
+            threading.Thread(
+                target=self.load_thread_func,
+                daemon=True,
+                name=f"mooncake-load-tp{tp_rank}-{worker}",
+            )
+            for worker in range(
+                self.load_threads if self.load_mode == "prefetch" else 1
+            )
+        ]
+        for worker in self.load_workers:
+            worker.start()
         self.offload_thread = threading.Thread(
             target=self.offload_thread_func,
             daemon=True,
@@ -542,7 +551,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         return True
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
-        if self.load_mode != "prefetch" or not self.load_thread.is_alive():
+        if self.load_mode != "prefetch" or not all(
+            worker.is_alive() for worker in self.load_workers
+        ):
             return None
         expanded = self.pool_group.resolve_transfers(
             transfers, allow_partial=True, allow_missing_kv=True
@@ -581,23 +592,32 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.storage.store.batch_get_session_end(keys)
             return True
+        # One read for every pool: the Store plans it in one round trip, and the
+        # pools' transfers overlap.
+        keys, ptrs, sizes = [], [], []
         for transfer in transfers:
-            keys, multiplier = self.storage._get_hybrid_page_component_keys(
+            pool_keys, multiplier = self.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
             )
-            keys = self.storage._tag_keys(keys)
-            ptrs, sizes = self.storage._build_pool_buffer_meta(
+            pool_keys = self.storage._tag_keys(pool_keys)
+            pool_ptrs, pool_sizes = self.storage._build_pool_buffer_meta(
                 self.pools[transfer.name],
                 transfer.host_indices,
-                keys,
+                pool_keys,
                 multiplier,
                 None,
             )
-            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            # Require every byte of every layer, including short reads.
-            if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
-                return False
-        return True
+            keys.extend(pool_keys)
+            ptrs.extend(pool_ptrs)
+            sizes.extend(pool_sizes)
+        if any(isinstance(ptr, list) for ptr in ptrs):
+            ptrs = [ptr if isinstance(ptr, list) else [ptr] for ptr in ptrs]
+            sizes = [size if isinstance(size, list) else [size] for size in sizes]
+        received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
+        # Require every byte of every layer, including short reads.
+        return list(received) == [
+            sum(size) if isinstance(size, list) else size for size in sizes
+        ]
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
@@ -695,11 +715,11 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                         ok = self.load_all_layers(pending)
                         kv_tokens = task[3]
                         if ok and kv_tokens > 0:
-                            self.total_prefetch_tokens += kv_tokens
-                            self.total_prefetch_busy_us += max(
-                                1, int((time.perf_counter() - t0) * 1e6)
-                            )
-                            self.total_prefetch_reqs += 1
+                            busy_us = max(1, int((time.perf_counter() - t0) * 1e6))
+                            with self.prefetch_stats_lock:
+                                self.total_prefetch_tokens += kv_tokens
+                                self.total_prefetch_busy_us += busy_us
+                                self.total_prefetch_reqs += 1
                         completion.set_result(ok)
                     else:
                         self.load_layer_wise(completion, list(pending.values()), ready)
@@ -1079,11 +1099,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.reset()
         if self.lookup_thread is not None:
             self.lookup_queue.put(None)
-        self.load_queue.put(None)
+        for _ in self.load_workers:
+            self.load_queue.put(None)
         self.offload_queue.put(None)
         if self.lookup_thread is not None:
             self.lookup_thread.join()
-        self.load_thread.join()
+        for worker in self.load_workers:
+            worker.join()
         self.offload_thread.join()
         self.load_io_executor.shutdown()
         logger.info("Mooncake direct linker stats: %s", self.stats)
