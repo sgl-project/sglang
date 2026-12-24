@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import torch
+import zmq
 
 from sglang.srt.arg_groups.pd_disaggregation_hook import (
     _validate_deferred_decode_allocation,
@@ -18,6 +19,8 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
+    CONTROL_REPEAT_S,
+    CONTROL_UNACKED_MS,
     CommonKVReceiver,
     KVTransferError,
     PrefillServerInfo,
@@ -143,6 +146,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.enable_trace = False
         mgr.enable_staging = False
         mgr.is_dummy_cp_rank = False
+        mgr.is_mla_backend = False
         mgr._staging_outstanding = {}
         mgr._staging_lock = threading.Lock()
         mgr._prefill_unique_rank = Mock(return_value=0)
@@ -281,12 +285,18 @@ class TestAllocationIntegration(CustomTestCase):
                 sender.mark_prefill_complete()
                 self.flush()
                 self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
-                # Duplicate control registration must not enqueue another ready
-                # message that could outlive the transfer's completion.
+                # Decode repeats a registration that got no answer. The repeated
+                # readiness precedes Success on the same connection, so it cannot
+                # outlive the transfer.
                 self.prefill._handle_bootstrap_message(
                     [b"BOOTSTRAP", b"1", b"decode", b"2"]
                 )
-                self.assertEqual(list(self.wire), [])
+                self.assertEqual(
+                    [msg[1] for _, msg in self.wire],
+                    [str(int(KVPoll.WaitingForInput)).encode()],
+                )
+                self.flush()
+                self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
                 self.prefill.conclude_transfer(
                     bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
                 )
@@ -300,6 +310,171 @@ class TestAllocationIntegration(CustomTestCase):
                 self.assertNotIn(1, self.prefill.request_status)
                 self.assertEqual(list(self.wire), [])
                 retired.append((sender, receiver))
+
+    def repeating_receiver(self, stages=None):
+        """A receiver on a fake clock, whose sends the test can lose."""
+        clock = SimpleNamespace(now=1000.0)
+        self.enterContext(
+            patch("sglang.srt.disaggregation.common.conn.time.time", lambda: clock.now)
+        )
+        self.decode.waiting_timeout = 1800
+        receiver = self.receiver(stages=stages)
+
+        def connect(info):
+            endpoint = f"tcp://{info['rank_ip']}:{info['rank_port']}"
+            sock = SimpleNamespace(
+                send_multipart=lambda msg, flags=0: self.wire.append((endpoint, msg))
+            )
+            return sock, threading.Lock()
+
+        receiver._connect_to_bootstrap_server = Mock(side_effect=connect)
+        return receiver, clock
+
+    def deliver(self):
+        """Like flush(), with destinations going to the transfer handler."""
+        while self.wire:
+            endpoint, msg = self.wire.popleft()
+            ip, port = endpoint.removeprefix("tcp://").split(":")
+            mgr = self.endpoints[(ip, int(port))]
+            if mgr.deferred_bootstrap is None:
+                mgr.apply_kv_status(mgr.parse_legacy_kv_status(msg))
+            elif not mgr._handle_bootstrap_message(msg):
+                mgr._on_transfer(mgr._parse_prefill_inbound(msg))
+
+    def send_destinations(self, receiver):
+        with patch.object(
+            self.decode,
+            "build_transfer_frames",
+            return_value=TRANSFER_INFO,
+        ):
+            for info in receiver.bootstrap_infos:
+                info["is_dummy"] = False
+            receiver.send_metadata(None)
+
+    def test_lost_registration_and_readiness_are_repeated(self):
+        sender = self.sender()
+        receiver, clock = self.repeating_receiver()
+        self.wire.clear()  # the registration is lost
+        sender.mark_prefill_complete()
+        clock.now += CONTROL_REPEAT_S - 1
+        receiver.poll()
+        self.assertEqual(list(self.wire), [])
+        clock.now += 1
+        receiver.poll()
+        self.assertEqual(len(self.wire), 1)
+        self.prefill._handle_bootstrap_message(self.wire.popleft()[1])
+        self.assertEqual(len(self.wire), 1)
+        self.wire.clear()  # and then its answer
+        self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+        # Each repeat waits longer than the one before it.
+        clock.now += 2 * CONTROL_REPEAT_S - 1
+        receiver.poll()
+        self.assertEqual(list(self.wire), [])
+        clock.now += 1
+        receiver.poll()
+        self.deliver()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+    def test_lost_destinations_are_repeated_and_recorded_once(self):
+        stages = self.pp_stages(2)
+        senders = [MooncakeKVSender(mgr, "prefill:8998", 1) for mgr in stages]
+        receiver, clock = self.repeating_receiver(stages)
+        self.deliver()
+        for sender in senders:
+            sender.mark_prefill_complete()
+        self.deliver()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        self.send_destinations(receiver)
+        self.wire.popleft()  # stage 0 never gets them
+        self.deliver()
+        self.assertEqual([len(mgr.transfer_infos) for mgr in stages], [0, 1])
+        first = stages[1].transfer_infos[1]["decode:5"]
+        clock.now += CONTROL_REPEAT_S
+        receiver.poll()
+        self.deliver()
+        self.assertEqual([len(mgr.transfer_infos) for mgr in stages], [1, 1])
+        self.assertIs(stages[1].transfer_infos[1]["decode:5"], first)
+
+    def _finish(self, sender, receiver, *, lose_success):
+        sender.mark_prefill_complete()
+        self.deliver()
+        self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+        self.send_destinations(receiver)
+        self.deliver()
+        self.prefill.conclude_transfer(
+            bootstrap_room=1, status=KVPoll.Success, targets=[DECODE]
+        )
+        self.prefill.transfer_infos.pop(1)
+        if lose_success:
+            self.wire.clear()
+
+    def test_lost_success_is_answered_before_and_after_release(self):
+        for released in (False, True):
+            with self.subTest(released=released):
+                sender = self.sender()
+                receiver, clock = self.repeating_receiver()
+                self.deliver()
+                self._finish(sender, receiver, lose_success=True)
+                if released:
+                    self.assertEqual(sender.poll(), KVPoll.Success)
+                    sender.clear()
+                clock.now += CONTROL_REPEAT_S
+                self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+                self.deliver()
+                self.assertEqual(receiver.poll(), KVPoll.Success)
+                # The repeat opened nothing on prefill.
+                self.assertEqual(self.prefill.transfer_infos, {})
+                self.assertEqual(1 in self.prefill.request_status, not released)
+                receiver.clear()
+                if not released:
+                    sender.clear()
+
+    def test_second_success_cannot_conclude_the_rooms_next_request(self):
+        sender = self.sender()
+        receiver, clock = self.repeating_receiver()
+        self.deliver()
+        self._finish(sender, receiver, lose_success=False)
+        success = self.wire.popleft()
+        clock.now += CONTROL_REPEAT_S
+        receiver.poll()
+        repeat = self.wire.popleft()
+        self.wire.append(success)
+        self.deliver()
+        self.assertEqual(receiver.poll(), KVPoll.Success)
+        receiver.clear()
+        sender.clear()
+        # Prefill reads the repeat only now, and answers with a second Success.
+        self.wire.append(repeat)
+        self.prefill._on_transfer(
+            self.prefill._parse_prefill_inbound(self.wire.popleft()[1])
+        )
+        second_success = self.wire.popleft()
+        next_receiver, _ = self.repeating_receiver()
+        self.wire.append(second_success)
+        self.deliver()
+        self.assertEqual(next_receiver.poll(), KVPoll.Bootstrapping)
+        next_sender = self.sender()
+        self._finish(next_sender, next_receiver, lose_success=False)
+        self.deliver()
+        self.assertEqual(next_receiver.poll(), KVPoll.Success)
+
+    def test_control_sockets_give_up_on_unacknowledged_data(self):
+        """A connection whose segment never arrives must not hold back later
+        messages for as long as Linux retransmits."""
+        manager = MooncakeKVManager.__new__(MooncakeKVManager)
+        manager._zmq_ctx = zmq.Context()
+        manager._socket_lock = threading.Lock()
+        manager._socket_cache, manager._monitor_cache = {}, {}
+        manager._socket_send_locks = {}
+        endpoint = "tcp://127.0.0.1:9"
+        sockets = [
+            manager._connect(endpoint),
+            MooncakeKVReceiver._connect(endpoint)[0],
+        ]
+        self.addCleanup(MooncakeKVReceiver.disconnect_endpoint, endpoint)
+        self.addCleanup(manager._zmq_ctx.destroy, 0)
+        for sock in sockets:
+            self.assertEqual(sock.getsockopt(zmq.TCP_MAXRT), CONTROL_UNACKED_MS)
 
     def test_sender_abort_fails_decoder_before_metadata(self):
         sender, receiver = self.sender(), self.receiver()
@@ -670,7 +845,6 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.server_socket = SimpleNamespace(recv_multipart=recv_multipart)
         mgr._stopped = False
         mgr._worker_threads = []
-        mgr.is_mla_backend = False
         mgr.start_prefill_thread()
         mgr._worker_threads[0].join(5)
         self.assertFalse(mgr._worker_threads[0].is_alive())
