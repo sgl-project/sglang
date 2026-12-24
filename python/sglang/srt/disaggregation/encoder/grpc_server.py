@@ -96,6 +96,13 @@ class SGLangEncoderServer(SGLangEncoderServicer):
     async def Encode(
         self, request: encoder_pb2.EncodeRequest, context
     ) -> encoder_pb2.EncodeResponse:
+        if get_disagg().encoder_transfer_backend == "mooncake":
+            context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+            context.set_details(
+                "gRPC encoder server does not support encoder_transfer_backend='mooncake'; "
+                "use the HTTP encoder server for Mooncake pull-cache."
+            )
+            return encoder_pb2.EncodeResponse()
         try:
             request_dict = {
                 "mm_items": list(request.mm_items),
@@ -252,6 +259,14 @@ class SGLangEncoderServer(SGLangEncoderServicer):
 
 
 async def serve_grpc_encoder(server_args: ServerArgs):
+    if (
+        server_args.encoder_transfer_backend == "mooncake"
+        or get_disagg().encoder_transfer_backend == "mooncake"
+    ):
+        raise ValueError(
+            "gRPC encoder server does not support encoder_transfer_backend='mooncake'; "
+            "use the HTTP encoder server for Mooncake pull-cache."
+        )
     publish(server_args, role="encoder")
     ctx = mp.get_context("spawn")
     zmq_ctx = zmq.asyncio.Context(10)

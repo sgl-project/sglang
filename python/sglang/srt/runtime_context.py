@@ -556,19 +556,39 @@ def is_pure_pd_decode() -> bool:
         disagg = get_disagg()
     except ValueError:
         return False
-    return disagg.disaggregation_mode == "decode" and not disagg.enable_pd_role_switch
+    return getattr(disagg, "disaggregation_mode", "null") == "decode" and not getattr(
+        disagg, "enable_pd_role_switch", False
+    )
 
 
 def should_skip_vision_tower(config: Any = None) -> bool:
     """Whether a VLM should skip constructing and loading its vision tower.
 
-    True for ``--language-model-only`` checkpoints and pure PD decode workers
-    (which receive prefilled KV cache and never run vision encoding), while
-    keeping ``--encoder-only`` servers intact.
+    True for ``--language-model-only`` checkpoints, ``--language-only`` EPD
+    consumers without adaptive local encoder fallback, and pure PD decode
+    workers (which receive prefilled KV cache and never run vision encoding),
+    while keeping ``--encoder-only`` servers intact.
     """
-    if config is not None and getattr(config, "encoder_only", False):
+    try:
+        disagg = get_disagg()
+    except ValueError:
+        disagg = None
+
+    if bool(getattr(config, "encoder_only", False)) or bool(
+        getattr(disagg, "encoder_only", False)
+    ):
         return False
-    if config is not None and getattr(config, "language_model_only", False):
+    if bool(getattr(config, "language_model_only", False)) or bool(
+        getattr(disagg, "language_model_only", False)
+    ):
+        return True
+    language_only = bool(getattr(config, "language_only", False)) or bool(
+        getattr(disagg, "language_only", False)
+    )
+    adaptive_dispatch = bool(
+        getattr(config, "enable_adaptive_dispatch_to_encoder", False)
+    ) or bool(getattr(disagg, "enable_adaptive_dispatch_to_encoder", False))
+    if language_only and not adaptive_dispatch:
         return True
     # shortcut: positional NCCL remote_instance loading assumes symmetric seed/client roles (Decode->Decode and Prefill->Prefill stay aligned; heterogeneous Prefill->Decode NCCL transfer is deferred to a follow-up PR)
     return is_pure_pd_decode()

@@ -95,7 +95,10 @@ from sglang.srt.entrypoints.openai.serving_base import (
     OpenAIServingBase,
     request_chat_template_error,
 )
-from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
+from sglang.srt.entrypoints.openai.sse_utils import (
+    build_sse_content,
+    maybe_raise_prestream_503,
+)
 from sglang.srt.entrypoints.openai.tool_call_constraint_cache import (
     ToolCallConstraintCache,
     tool_call_constraint_key,
@@ -4300,6 +4303,13 @@ class OpenAIServingChat(OpenAIServingBase):
                     if finish_reason_type == "abort" and isinstance(
                         finish_reason.get("status_code"), HTTPStatus
                     ):
+                        maybe_raise_prestream_503(
+                            content,
+                            stream_started=stream_started,
+                            tokenizer_manager=self.tokenizer_manager,
+                            rid=adapted_request.rid,
+                            abort_siblings=(request.n or 1) > 1,
+                        )
                         wire.check_abort(finish_reason, stream_started=stream_started)
                         if wire.errors_end_choices:
                             finish_reasons[index] = finish_reason

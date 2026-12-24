@@ -1123,6 +1123,15 @@ class Envs:
     MOONCAKE_LOCAL_HOSTNAME = EnvStr("localhost")
     MOONCAKE_TE_META_DATA_SERVER = EnvStr("P2PHANDSHAKE")
     MOONCAKE_GLOBAL_SEGMENT_SIZE = EnvStr("4gb")
+    # Share of free GPU HBM on --encoder-only servers mounted directly into
+    # MooncakeDistributedStore as a native RDMA segment (e.g. "85%", "180gb", or "0").
+    MOONCAKE_GPU_SEGMENT_SIZE = EnvStr("85%")
+    # Minimum GPU HBM headroom (GiB number like "16"/"16.5" or byte size string like
+    # "16gb"; "0" disables) reserved for ViT activations and PyTorch CachingAllocator.
+    MOONCAKE_GPU_MIN_HEADROOM_GB = EnvStr("16")
+    # Optional chunk size for GPU HBM MountSegment ("0" mounts the full segment as one
+    # Mooncake segment and automatically falls back to 16 GiB chunks on failure).
+    MOONCAKE_GPU_SEGMENT_CHUNK_BYTES = EnvStr("0")
     MOONCAKE_PROTOCOL = EnvStr("rdma")
     MOONCAKE_DEVICE = EnvStr("")
     MOONCAKE_MASTER_METRICS_PORT = EnvInt(9003)
@@ -2417,7 +2426,16 @@ class Envs:
     # Persistent receiver-side GPU embedding pool size for mooncake EPD transport.
     # 0 disables (per-request register/deregister). 4096 = 4GB default per TP
     SGLANG_EMBEDDING_POOL_SIZE_MB = EnvInt(4096)
+    # Host-side pinned L1 embedding pool size (GB) per EncoderServer for --enable-mm-global-cache.
+    SGLANG_MM_GLOBAL_CACHE_POOL_SIZE_GB = EnvFloat(4.0)
+    # Contiguous pre-registered GPU staging ring size (MiB) per TP=1 Mooncake encoder.
+    MOONCAKE_GPU_STAGING_RING_MB = EnvInt(2048)
     SGLANG_ENCODER_DP_WORKER_MAX_INFLIGHT = EnvInt(64)
+    # Host-side pinned CPU embedding pool size (GB) per PP0 rank for EPD pull-cache.
+    SGLANG_EPD_CPU_CACHE_POOL_SIZE_GB = EnvFloat(8.0)
+    SGLANG_EPD_PULL_CACHE = EnvBool(True)
+    SGLANG_EPD_PREENCODE_CHUNK_IMAGES = EnvInt(8)
+    SGLANG_ENCODER_CACHE_ONLY_MAX_INFLIGHT = EnvInt(1024)
 
     # ===================================================================
     # Native gRPC server

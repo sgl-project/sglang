@@ -3530,6 +3530,12 @@ This option does not disable required attention or MoE collectives, including ex
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
     <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--decode-mm-metadata-only`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>On PD decode workers, build image prompts from image size and content digest without pixel preprocessing. Supports MiniMax M3 image-only requests; other processors and requests use full preprocessing. Ignored on other roles. When paired with stateless Mooncake EPD pull-cache (`--encoder-only` and `--language-only --encoder-transfer-backend mooncake`, requiring `dp_attention_size=1` on prefill and router circuit-breaker disabled for retryable pre-stream 503s), single-tier embedding cache sizing is controlled by `MOONCAKE_GPU_SEGMENT_SIZE`, `MOONCAKE_GPU_MIN_HEADROOM_GB`, `MOONCAKE_GPU_STAGING_RING_MB`, `SGLANG_EPD_CPU_CACHE_POOL_SIZE_GB`, and optional Host DRAM segment donors (`python -m sglang.srt.mem_cache.storage.mooncake_store.segment_donor`).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+    <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--optimistic-prefill-attempts`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of optimistic prefill forward passes that skip the bootstrap wait.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>

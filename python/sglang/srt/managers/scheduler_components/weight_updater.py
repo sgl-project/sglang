@@ -557,18 +557,43 @@ class SchedulerWeightUpdaterManager:
             [count for count, _ in outcomes],
         )
 
+    def _get_epd_pull_cache_manager(self):
+        return getattr(
+            getattr(self.scheduler, "mm_receiver", None),
+            "_pull_cache_manager",
+            None,
+        )
+
+    def _drain_epd_pull_cache(self) -> None:
+        # Drain deferred forward H2D unpins and any finishing Mooncake GET before
+        # the cross-rank idle gate so ranks agree before VMM pause or barriers.
+        pull_mgr = self._get_epd_pull_cache_manager()
+        if pull_mgr is not None:
+            pull_mgr.drain(5.0)
+
     def release_memory_occupation(self, recv_req: ReleaseMemoryOccupationReqInput):
+        if getattr(recv_req, "pp_upstream_error", None) is not None:
+            return ReleaseMemoryOccupationReqOutput(
+                success=False,
+                message=recv_req.pp_upstream_error,
+            )
+
         scheduler = self.scheduler
+        self._drain_epd_pull_cache()
         idle = self.is_fully_idle(
             ignore_waiting=scheduler is not None and scheduler.pause_state.paused
         )
         # A rank refusing alone would leave its peers in the barriers below.
         if not all(control_request_all_gather_object(idle)):
+            message = (
+                "Memory was not released because requests are still "
+                "running or queued. Finish them, or pause generation in retract "
+                "mode, then retry."
+            )
+            recv_req.pp_upstream_error = message
             return ReleaseMemoryOccupationReqOutput(
                 success=False,
-                message="Memory was not released because requests are still "
-                "running or queued. Finish them, or pause generation in retract "
-                "mode, then retry.",
+                message=message,
             )
 
         tags = recv_req.tags
@@ -580,6 +605,12 @@ class SchedulerWeightUpdaterManager:
         tags = set(tags) - self.offload_tags
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
+            pull_mgr = self._get_epd_pull_cache_manager()
+            if pull_mgr is not None:
+                if torch.cuda.is_available() and torch.cuda.is_initialized():
+                    torch.get_device_module().synchronize()
+                released_ok = pull_mgr.release_memory_occupation()
+                assert released_ok, "EPD pull-cache release failed past the idle gate"
             if scheduler is not None:
                 # Held requests keep no KV and wait out the release.
                 assert_empty(scheduler.request_lists(), PD_KINDS - {ListKind.PD_HELD})
@@ -643,6 +674,9 @@ class SchedulerWeightUpdaterManager:
             self.offload_tags.discard(GPU_MEMORY_TYPE_WEIGHTS)
 
         if GPU_MEMORY_TYPE_KV_CACHE in tags:
+            pull_mgr = self._get_epd_pull_cache_manager()
+            if pull_mgr is not None:
+                pull_mgr.resume_memory_occupation()
             self.memory_saver_adapter.resume(GPU_MEMORY_TYPE_KV_CACHE)
             if self.memory_saver_adapter.enabled:
                 # CUDA graph padding uses row zero, so restore it to zero

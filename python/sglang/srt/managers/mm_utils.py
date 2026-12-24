@@ -30,8 +30,20 @@ from sglang.srt.managers.io_struct import (
 
 # Preserve the existing initialization import for downstream callers.
 from sglang.srt.managers.mm_schedule import (
+    EPD_SEG_CACHE_KEY,
+    EPD_SEG_CACHE_REF_KEY,
+    EPD_SEG_DTYPE_KEY,
+    EPD_SEG_HIDDEN_KEY,
+    EPD_SEG_MC_CFG_KEY,
+    EPD_SEG_RELEASED_KEY,
     DataEmbeddingFunc,
     get_embedding_and_mask,
+)
+from sglang.srt.managers.mm_schedule import (
+    init_mm_embedding_cache as init_mm_embedding_cache,
+)
+from sglang.srt.managers.mm_schedule import (
+    is_epd_segmented_item,
 )
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
@@ -379,7 +391,9 @@ def _sorted_pad_values_tensor(
     items: List[MultimodalDataItem], device: torch.device
 ) -> torch.Tensor:
     # Sorted for the searchsorted lookup in _get_multimodal_mask.
-    pad_values = sorted(value for item in items for value in item.padding_values())
+    pad_values = sorted(
+        {int(value) for item in items for value in item.padding_values()}
+    )
     if device.type == "cuda":
         # Pinned staging keeps the placeholder copy asynchronous on CUDA.
         pad_values_cpu = torch.tensor(
@@ -616,7 +630,9 @@ def _embed_mm_inputs_with_split(
     ]
     for idx, items in enumerate(active_items_per_req):
         if items and all(
-            getattr(item, "precomputed_embeddings", None) is not None for item in items
+            getattr(item, "precomputed_embeddings", None) is not None
+            or is_epd_segmented_item(item)
+            for item in items
         ):
             precomputed_req_indices.append(idx)
         else:
@@ -773,13 +789,11 @@ def offload_mm_features_to_host(mm_inputs_list, device: torch.device) -> None:
                 feature.record_stream(stream)
                 mm_item.feature = feature.to("cpu", non_blocking=True)
                 offloaded = True
-            if language_only:
+            if language_only and not (
+                mm_item.keep_device_embedding or is_epd_segmented_item(mm_item)
+            ):
                 precomputed = mm_item.precomputed_embeddings
-                if (
-                    isinstance(precomputed, torch.Tensor)
-                    and precomputed.is_cuda
-                    and not mm_item.keep_device_embedding
-                ):
+                if isinstance(precomputed, torch.Tensor) and precomputed.is_cuda:
                     precomputed.record_stream(stream)
                     mm_item.precomputed_embeddings = precomputed.to(
                         "cpu", non_blocking=True
@@ -917,6 +931,13 @@ def prepare_mm_inputs(
                 # Fence even on partial-batch errors where earlier async reads were queued.
                 if pool_leases:
                     _record_embedding_pool_leases(pool_leases)
+
+            if get_disagg().language_only:
+                from sglang.srt.disaggregation.encoder.receiver import (
+                    mark_epd_slots_read,
+                )
+
+                mark_epd_slots_read(mm_inputs_list)
 
             # add for qwen3_vl deepstack
             if use_deepstack:
@@ -1998,6 +2019,7 @@ def strip_mm_features_for_pp_relay(reqs: List) -> List:
     Only the first PP rank embeds multimodal inputs; later ranks need just the pad
     values, which come from the item hash, so hashed items drop their feature tensor.
     """
+    reqs = strip_epd_stage0_metadata_for_next_pp_stage(reqs)
     return [_strip_mm_features(req) for req in reqs]
 
 
@@ -2078,3 +2100,103 @@ def unwrap_shm_mm_inputs(mm_inputs):
         if unwrapped is not None:
             item.model_specific_data = unwrapped
     return mm_inputs
+
+
+_EPD_STAGE0_ONLY_KEYS = frozenset(
+    {
+        EPD_SEG_HIDDEN_KEY,
+        EPD_SEG_DTYPE_KEY,
+        EPD_SEG_CACHE_KEY,
+        EPD_SEG_CACHE_REF_KEY,
+        EPD_SEG_MC_CFG_KEY,
+        EPD_SEG_RELEASED_KEY,
+        "_epd_slot_holder",
+    }
+)
+
+
+def _has_epd_stage0_metadata(item) -> bool:
+    if item is None:
+        return False
+    if is_epd_segmented_item(item) or "_epd_slot_holder" in item.__dict__:
+        return True
+    msd = getattr(item, "model_specific_data", None)
+    return isinstance(msd, dict) and any(k in _EPD_STAGE0_ONLY_KEYS for k in msd)
+
+
+def _mm_item_metadata(item):
+    if item is None:
+        return None
+    if item.pad_value is None:
+        item.set_pad_value()
+    msd = item.model_specific_data
+    if msd:
+        clean_msd = {
+            key: value
+            for key, value in msd.items()
+            if key not in _EPD_STAGE0_ONLY_KEYS
+            and not isinstance(value, CudaIpcTensorTransportProxy)
+        }
+    else:
+        clean_msd = msd
+    if (
+        item.feature is None
+        and item.precomputed_embeddings is None
+        and not item.keep_device_embedding
+        and len(clean_msd) == len(msd)
+        and not any(k.startswith("_shm_") for k in item.__dict__)
+        and "_epd_slot_holder" not in item.__dict__
+        and "_embedding_pool_lease" not in item.__dict__
+    ):
+        return item
+    return msgspec.structs.replace(
+        item,
+        feature=None,
+        precomputed_embeddings=None,
+        keep_device_embedding=False,
+        model_specific_data=clean_msd,
+    )
+
+
+def _tokenized_req_epd_metadata(req):
+    import dataclasses as _dataclasses
+
+    mm_inputs = getattr(req, "mm_inputs", None)
+    if mm_inputs is None or not getattr(mm_inputs, "mm_items", None):
+        return req
+    if not any(_has_epd_stage0_metadata(it) for it in mm_inputs.mm_items):
+        return req
+    orig_items = mm_inputs.mm_items
+    new_items = [_mm_item_metadata(item) for item in orig_items]
+    if all(a is b for a, b in zip(orig_items, new_items)):
+        return req
+    if _dataclasses.is_dataclass(mm_inputs):
+        new_mm_inputs = copy.copy(mm_inputs)
+        new_mm_inputs.mm_items = new_items
+    else:
+        new_mm_inputs = msgspec.structs.replace(mm_inputs, mm_items=new_items)
+    return msgspec.structs.replace(req, mm_inputs=new_mm_inputs)
+
+
+def strip_epd_stage0_metadata_for_next_pp_stage(recv_reqs):
+    """Strip stage-0 EPD cache/Mooncake pull metadata before forwarding PP0->PP1+."""
+    if not recv_reqs:
+        return recv_reqs
+
+    out = []
+    changed = False
+    for req in recv_reqs:
+        if isinstance(req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+            new_req = _tokenized_req_epd_metadata(req)
+            changed |= new_req is not req
+            out.append(new_req)
+        elif isinstance(req, BaseBatchReq):
+            new_batch = [_tokenized_req_epd_metadata(sub) for sub in req.batch]
+            if any(a is not b for a, b in zip(req.batch, new_batch)):
+                changed = True
+                out.append(msgspec.structs.replace(req, batch=new_batch))
+            else:
+                out.append(req)
+        else:
+            out.append(req)
+    return out if changed else recv_reqs
