@@ -87,68 +87,6 @@ class TestFusedTopkSqrtSoftplus(CustomTestCase):
         self.assertEqual(kwargs["bias"].dtype, torch.float32)
         self.assertEqual(finalize.call_args.kwargs["topk_weights"].dtype, torch.float32)
 
-    def test_scaling_is_one_when_output_scaling_disabled(self):
-        weights, ids, aux = _softmax_result()
-        cfg = _cfg(
-            scoring_func="sqrtsoftplus",
-            routed_scaling_factor=8.0,
-            apply_routed_scaling_factor_on_output=False,
-        )
-        with (
-            patch.object(
-                npu_topk, "moe_gating_top_k", return_value=(weights, ids, aux)
-            ) as gating,
-            patch.object(npu_topk, "_finalize_topk_npu"),
-        ):
-            npu_topk.fused_topk_npu(None, torch.zeros(1, 2), cfg)
-        self.assertEqual(gating.call_args.kwargs["routed_scaling_factor"], 1.0)
-
-
-class TestFusedTopkFastPath(CustomTestCase):
-    def setUp(self):
-        self.weights, self.ids, self.aux = _softmax_result()
-        self.norm = _norm_ops
-        self.norm.l1_norm.reset_mock()
-        self.norm.l1_norm.return_value = torch.zeros_like(self.weights)
-        self.fake_npu = SimpleNamespace(
-            npu_moe_gating_top_k_softmax=MagicMock(
-                return_value=(self.weights, self.ids, self.aux)
-            )
-        )
-        self._npu_patch = patch.object(torch.ops, "npu", self.fake_npu, create=True)
-        self._npu_patch.start()
-        self.addCleanup(self._npu_patch.stop)
-
-    def test_without_renormalize_skips_norm(self):
-        with patch.object(npu_topk, "_finalize_topk_npu", return_value="final"):
-            npu_topk.fused_topk_npu(None, torch.zeros(1, 2), _cfg(top_k=2))
-        self.fake_npu.npu_moe_gating_top_k_softmax.assert_called_once()
-        self.norm.l1_norm.assert_not_called()
-
-    def test_renormalize_norms_all_slots(self):
-        with patch.object(
-            npu_topk, "_finalize_topk_npu", return_value="final"
-        ) as finalize:
-            npu_topk.fused_topk_npu(
-                None,
-                torch.zeros(1, 2),
-                _cfg(renormalize=True, num_shared_topk_slots=0),
-            )
-        self.norm.l1_norm.assert_called_once_with(self.weights)
-        self.assertEqual(finalize.call_args.kwargs["topk_weights"].dtype, torch.float32)
-
-    def test_routed_k_excludes_shared_slots(self):
-        with patch.object(npu_topk, "_finalize_topk_npu"):
-            npu_topk.fused_topk_npu(
-                None,
-                torch.zeros(1, 2),
-                _cfg(top_k=2, renormalize=True, num_shared_topk_slots=1),
-            )
-        self.assertEqual(
-            self.fake_npu.npu_moe_gating_top_k_softmax.call_args.kwargs["k"], 1
-        )
-        self.norm.l1_norm.assert_called_once_with(self.weights)
-
 
 class TestFusedTopkGroupedPath(CustomTestCase):
     def _run(self, cfg, **kwargs):

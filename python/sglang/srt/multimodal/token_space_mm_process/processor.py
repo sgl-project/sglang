@@ -36,7 +36,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
         return type(
             f"{cls.__name__}[{strategy_class.__name__}]",
             (cls,),
-            {"strategy_class": strategy_class},
+            {
+                "strategy_class": strategy_class,
+                "smart_rgb_conversion": strategy_class.smart_rgb_conversion,
+            },
         )
 
     def __init__(
@@ -105,9 +108,10 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             gpu_image_decode: Image decode mode; None keeps the class default.
             compute_mrope_positions: Also return M-RoPE positions; off for trainers
                 such as Megatron Bridge that compute them themselves.
-            package_output: Runs on the BatchFeature in the same worker task,
-                concurrently with other requests; it may read only state fixed at
-                construction and the worker's own `processor` clone.
+            package_output: Packages the BatchFeature before adding trainer-only
+                fields. Runs in the same worker task, concurrently with other
+                requests, and may read only state fixed at construction and the
+                worker's own `processor` clone.
 
         Returns:
             The BatchFeature with `mm_modalities` and `mm_spans`, or what
@@ -274,4 +278,11 @@ class TokenSpaceProcessor(MultimodalProcessorMixin):
             if mrope_positions is not None:
                 output["mrope_positions"] = mrope_positions
                 output["mrope_position_delta"] = mrope_position_delta
-        return output if package_output is None else package_output(output)
+        if package_output is not None:
+            return package_output(output)
+        if self.strategy.trainer_mm_token_type_ids:
+            output["mm_token_type_ids"] = torch.tensor(
+                processor.create_mm_token_type_ids([expanded_input_ids]),
+                dtype=torch.long,
+            )
+        return output
