@@ -5323,7 +5323,7 @@ class Scheduler(
             or self.enable_lmcache
         ):
             self.tree_cache.check_hicache_events()
-            if self._uses_pp_linker_boundary():
+            if self.enable_unified_cache_external_linker:
                 self._start_linker_loads_ahead()
             if self.enable_hicache_storage:
                 self._drain_pd_prefetch_window()

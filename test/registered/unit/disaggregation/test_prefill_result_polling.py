@@ -434,6 +434,7 @@ class TestPrefillResultPolling(CustomTestCase):
                 scheduler = CapacityBlockedScheduler(arrivals, {1: _result()}, {1: 13})
                 scheduler.enable_hierarchical_cache = True
                 scheduler.enable_hicache_storage = True
+                scheduler.enable_unified_cache_external_linker = False
                 scheduler.reissues = []
                 retries = StoragePrefetchRetries()
                 radix_cache = RadixCache.create_simulated()
