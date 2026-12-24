@@ -17,7 +17,7 @@ from sglang.srt.mem_cache.buffer_mode.pipeline import (
     BufferModePipeline,
     _StagedPrefetch,
 )
-from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
+from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo, MLABufferInfo
 from sglang.srt.mem_cache.hicache_storage import (
     PoolHitPolicy,
     PoolName,
@@ -36,6 +36,7 @@ from sglang.srt.mem_cache.pool_host.mha import (
     HiSparseMHATokenToKVPoolHost,
     MHATokenToKVPoolHost,
 )
+from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -108,6 +109,19 @@ def _cpu_staged_lf_pf_copy(
     dst_indices = dst_indices.to(dtype=torch.int64, device="cpu")
     for layer_id, src in enumerate(src_layers):
         dst[dst_indices, layer_id] = src[src_indices]
+
+
+def _cpu_jit_one_layer_mla_copy(
+    *,
+    cache_dst,
+    cache_src,
+    indices_dst,
+    indices_src,
+    **_,
+):
+    indices_dst = indices_dst.to(dtype=torch.int64, device="cpu")
+    indices_src = indices_src.to(dtype=torch.int64, device="cpu")
+    cache_dst[indices_dst] = cache_src[indices_src]
 
 
 def _cpu_per_layer_pf_lf_copy(
@@ -744,6 +758,137 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         actual = [tensor[:, 1] for info in infos for tensor in info.transfer_buffers()]
         for before, after in zip(expected, actual, strict=True):
             self.assertTrue(torch.equal(before, after))
+
+    def test_mla_all_layer_load_fallback_restores_target_and_draft_rows(self):
+        """AOT H2D batching regresses latency; fallback must preserve target/draft KV."""
+
+        def build_host(layout, backend, dcp_size, sharded):
+            target_ids = (1, 3) if sharded else (0, 1)
+            device_layer_num = 4 if sharded else 2
+            target_buffers = tuple(
+                torch.empty((16, 1, 4), dtype=torch.float32) for _ in target_ids
+            )
+            draft_buffers = (torch.empty((16, 1, 4), dtype=torch.float32),)
+
+            def buffer_info(buffers, layer_indices, layer_num):
+                return MLABufferInfo(
+                    buffers=buffers,
+                    data_ptrs=torch.tensor(
+                        [buffer.data_ptr() for buffer in buffers], dtype=torch.uint64
+                    ),
+                    layer_indices=layer_indices,
+                    device_layer_num=layer_num,
+                    page_size=1,
+                    kv_lora_rank=4,
+                    qk_rope_head_dim=0,
+                    kv_cache_dim=4,
+                    dtype=torch.float32,
+                    device=torch.device("cpu"),
+                )
+
+            host = MLATokenToKVPoolHost(
+                buffer_info(target_buffers, target_ids, device_layer_num),
+                host_to_device_ratio=1,
+                host_size=0,
+                page_size=dcp_size,
+                layout=layout,
+                pin_memory=False,
+                device="cpu",
+                dcp_size=dcp_size,
+                dcp_rank=dcp_size - 1,
+                device_capacity_tokens=16,
+                start_layer=0,
+                end_layer=device_layer_num,
+                target_layer_num=len(target_ids),
+                layer_shard_enabled=sharded,
+                draft_buffer_infos=(buffer_info(draft_buffers, (0,), 1),),
+                host_token_capacity=16,
+                io_backend=backend,
+            )
+            self.addCleanup(host.destroy)
+            return host
+
+        for layout, backend, use_jit in (
+            ("layer_first", "kernel", False),
+            ("page_first", "kernel", False),
+            ("page_first", "kernel", True),
+            ("page_first_direct", "direct", False),
+        ):
+            for dcp_size in (1, 2):
+                for sharded in (False, True):
+                    with self.subTest(
+                        layout=layout, jit=use_jit, dcp=dcp_size, sharded=sharded
+                    ):
+                        host = build_host(layout, backend, dcp_size, sharded)
+                        host.can_use_jit = use_jit
+                        data = torch.arange(16 * 3 * 4, dtype=torch.float32)
+                        host_data = data.reshape(16, 3, 1, 4)
+                        if layout == "layer_first":
+                            host.kv_buffer.copy_(host_data.transpose(0, 1))
+                        elif layout == "page_first":
+                            host.kv_buffer.copy_(host_data)
+                        else:
+                            host.kv_buffer.copy_(host_data.unsqueeze(2))
+                        for device_layer in host.device_kv_buffers:
+                            device_layer.fill_(-1)
+
+                        def copy_direct_pf_lf(
+                            *,
+                            src_ptrs,
+                            dst_ptrs,
+                            src_indices,
+                            dst_indices,
+                            layer_id,
+                            **_,
+                        ):
+                            dst_ptrs[0][dst_indices] = src_ptrs[0][
+                                src_indices, layer_id, 0
+                            ]
+
+                        def copy_lf_lf(*, src, dst, src_indices, dst_indices, **_):
+                            dst[dst_indices] = src[src_indices]
+
+                        with (
+                            mock.patch(
+                                f"{MLA_POOL_HOST_MODULE}.transfer_kv_per_layer_mla",
+                                side_effect=copy_lf_lf,
+                                create=True,
+                            ),
+                            mock.patch(
+                                f"{MLA_POOL_HOST_MODULE}.transfer_kv_all_layer_mla",
+                                side_effect=AssertionError(
+                                    "AOT H2D must use the per-layer fallback"
+                                ),
+                                create=True,
+                            ),
+                            mock.patch(
+                                f"{MLA_POOL_HOST_MODULE}.jit_transfer_hicache_one_layer_mla",
+                                side_effect=_cpu_jit_one_layer_mla_copy,
+                            ),
+                            mock.patch(
+                                f"{MLA_POOL_HOST_MODULE}.transfer_kv_per_layer_mla_pf_lf",
+                                side_effect=_cpu_per_layer_pf_lf_copy,
+                                create=True,
+                            ),
+                            mock.patch(
+                                f"{MLA_POOL_HOST_MODULE}.transfer_kv_per_layer_direct_pf_lf",
+                                side_effect=copy_direct_pf_lf,
+                                create=True,
+                            ),
+                        ):
+                            host.load_to_device_all_layer(
+                                object(), _indices(0, 8), _indices(8, 16), backend
+                            )
+
+                        # Both ranks own physical host rows 0..8/dcp_size.
+                        # Translating twice shrinks this range and changes dst rows.
+                        count = 8 // dcp_size
+                        for layer_id, device_layer in enumerate(host.device_kv_buffers):
+                            expected = torch.full_like(device_layer, -1)
+                            expected[count : 2 * count] = data.reshape(16, 3, 1, 4)[
+                                :count, layer_id
+                            ]
+                            self.assertTrue(torch.equal(device_layer, expected))
 
     def test_mamba_kernel_npu_backup_then_load_roundtrip(self):
         num_layers = 2
