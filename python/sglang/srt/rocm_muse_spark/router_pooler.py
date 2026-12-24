@@ -2,9 +2,8 @@
 
 At decode / verify widths (up to 64 rows) the router logits, the sigmoid top-8 routing, the pooler projection
 and the pre-expert RMSNorm share one epilogue (``kernels/ops/moe/router_pooler_topk``) instead of separate
-router GEMM, routing, pooler GEMM and norm launches (``SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER``). Verify batches of
-8 / 16 / 24 rows run the router and the pooler as one GEMM over a packed weight prepared after loading
-(``SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER``).
+router GEMM, routing, pooler GEMM and norm launches. The joint GEMM reads a packed weight
+prepared after loading for 8, 16 or 24 rows and the shapes covered by the row-major table.
 """
 
 from __future__ import annotations
@@ -28,18 +27,12 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-SHARED_ROUTER_POOLER = envs.SGLANG_ROCM_MUSE_SHARED_ROUTER_POOLER.get()
-JOINT_ROUTER_POOLER = envs.SGLANG_ROCM_MUSE_JOINT_ROUTER_POOLER.get()
 # The joint form's pooler tiles run on an FP8 copy of the pooler when the boundary kernel hands over the FP8
 # activation (same switch as the FP8 dense GEMMs).
 # The pooler's FP8 copy is gfx950-only (as the dense FP8 copies); gfx1250 runs the BF16 weight.
-JOINT_POOLER_FP8 = (
-    JOINT_ROUTER_POOLER
-    and envs.SGLANG_ROCM_MUSE_DENSE_FP8.get()
-    and not (
-        torch.cuda.is_available()
-        and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
-    )
+JOINT_POOLER_FP8 = envs.SGLANG_ROCM_MUSE_DENSE_FP8.get() and not (
+    torch.cuda.is_available()
+    and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
 )
 _JOINT_ROWS = (8, 16, 24)
 # Rows above 64 go to the joint form wherever it has a row-major tile (BM 128 in bf16_tiled_small_m_gemm.ROW_MAJOR).
@@ -56,12 +49,7 @@ def can_share_router_pooler(moe, x: torch.Tensor) -> bool:
         return True
     # Above 64 rows only the joint form serves: the shared form's completed-pooler epilogue stops at 64.
     packed = getattr(moe, "router_pooler_packed_weight", None)
-    return (
-        JOINT_ROUTER_POOLER
-        and envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
-        and packed is not None
-        and joint_router_pooler_applies(x, packed)
-    )
+    return packed is not None and joint_router_pooler_applies(x, packed)
 
 
 def can_route_fp8_joint(moe, x: torch.Tensor, x_fp8) -> bool:
@@ -136,12 +124,8 @@ def route_with_shared_pooler(moe, x: torch.Tensor, quant_out=None, x_fp8=None):
             float(moe.pre_expert_norm.eps),
             quant_out=quant_out,
         ), quant_out
-    if JOINT_ROUTER_POOLER and (
-        m in _JOINT_ROWS
-        or (
-            envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
-            and joint_router_pooler_applies(x, moe.router_pooler_packed_weight)
-        )
+    if m in _JOINT_ROWS or joint_router_pooler_applies(
+        x, moe.router_pooler_packed_weight
     ):
         packed = moe.router_pooler_packed_weight
         assert moe.pre_expert_proj.weight.data_ptr() == packed.data_ptr()
@@ -183,7 +167,6 @@ def route_with_shared_pooler(moe, x: torch.Tensor, quant_out=None, x_fp8=None):
         float(moe.route_scale),
         float(moe.pre_expert_norm.eps),
         pooler_tiled=getattr(moe.pre_expert_proj, "small_m_tiled_weight", None),
-        pooler_rowmajor=envs.SGLANG_ROCM_MUSE_DENSE_TILED.get(),
         quant_out=quant_out,
     ), quant_out
 

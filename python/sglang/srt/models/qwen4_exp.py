@@ -14,10 +14,14 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from safetensors import safe_open
+from safetensors.torch import load_file
 from torch import nn
+from transformers.utils import cached_file
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
+from sglang.srt.configs.model_config import load_joint_head_config
 from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
     Qwen4ExpConfig,
@@ -53,6 +57,7 @@ from sglang.srt.layers.hyperconnection import (
     GroupedGemmaRMSNorm,
     HyperConnectionConfig,
 )
+from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPooler
 from sglang.srt.layers.layer_boundary import (
     GatedResidualState,
     SumGroup,
@@ -95,6 +100,9 @@ from sglang.srt.model_executor.forward_context import (
     get_token_to_kv_pool,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.model_runner_components.weight_updater import (
+    is_partial_weight_update,
+)
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
@@ -318,7 +326,6 @@ def _prepare_ple_batch(
     if mode.is_idle():
         return None
     is_decode = mode.is_decode()
-    use_decode_fast_path = is_decode and envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
 
     if input_ids.dim() > 1:
         input_ids = input_ids.reshape(-1)
@@ -426,7 +433,7 @@ def _prepare_ple_batch(
     ngram_context = None
     if ngram_size is not None:
         assert ngram_eos_token_id is not None
-        if use_decode_fast_path:
+        if is_decode:
             # One token per decode row:
             # this view is the padded tensor the general path would materialize.
             padded = tokens.unsqueeze(1)
@@ -454,7 +461,7 @@ def _prepare_ple_batch(
 
     return _PLEBatch(
         mode=mode,
-        use_decode_fast_path=use_decode_fast_path,
+        use_decode_fast_path=is_decode,
         physical_tokens=physical_tokens,
         processed_tokens=processed_tokens,
         lengths=lengths,
@@ -620,8 +627,7 @@ def _use_qwen4_varlen_prefill(
     dilation: int,
 ) -> bool:
     if (
-        not envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
-        or not is_cuda()
+        not is_cuda()
         or mode
         not in (
             ForwardMode.EXTEND,
@@ -745,7 +751,6 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         )
         self.head_dim_per_ngram = self.ngram_embed_dim // self.ngram_heads
         self.eos_token_id = int(config.eos_token_id)
-        self.enable_ple_fusion = envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
 
         self.register_buffer(
             "layer_multipliers",
@@ -918,7 +923,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         self, contexts: torch.Tensor, *, decode_sized: bool = False
     ) -> torch.Tensor:
         contexts = contexts.to(torch.long)
-        if self.enable_ple_fusion and decode_sized:
+        if decode_sized:
             from sglang.kernels.ops.embeddings.qwen4_ngram import (
                 can_fuse_qwen4_ngram_hash,
                 fused_qwen4_ngram_hash,
@@ -1664,8 +1669,7 @@ class Qwen4ExpPLELayer(nn.Module):
         )
 
         fused_gate_reduce = (
-            self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
+            batch.mode.is_target_verify()
             and can_fuse_qwen4_gate_reduce(key_normed, query_normed, value)
         )
         if fused_gate_reduce:
@@ -1690,11 +1694,7 @@ class Qwen4ExpPLELayer(nn.Module):
         gated_value_normed = self._apply_ple_norm(self.norm_conv, gated_value)
         gated_value = gated_value.flatten(-2)
         gated_value_normed = gated_value_normed.flatten(-2)
-        if (
-            not _is_npu
-            and self.ple_embedding.enable_ple_fusion
-            and batch.mode.is_target_verify()
-        ):
+        if not _is_npu and batch.mode.is_target_verify():
             from sglang.kernels.ops.mamba.qwen4_short_conv import (
                 can_fuse_qwen4_verify_conv,
                 fused_qwen4_verify_conv,
@@ -2497,11 +2497,6 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
             residual_batch.start(forward_batch)
         else:
             assert pp_proxy_tensors is not None
-            # Only the first stage embeds multimodal inputs; the last stage needs
-            # them for the MTP draft prefill, so relay them with the hidden states.
-            mm_input_embeds = pp_proxy_tensors.tensors.get("mm_input_embeds")
-            if mm_input_embeds is not None:
-                forward_batch.mm_input_embeds = mm_input_embeds
             hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
                 pp_proxy_tensors, forward_batch
             )
@@ -2587,10 +2582,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
         if not self.pp_group.is_last_rank:
             # The streams ride in the widened hidden state: the FFN write-back
             # already wrote them, so to_pp sends no separate residual.
-            proxy_tensors = residual_batch.to_pp(hidden_states, forward_batch)
-            if forward_batch.mm_input_embeds is not None:
-                proxy_tensors["mm_input_embeds"] = forward_batch.mm_input_embeds
-            return proxy_tensors
+            return residual_batch.to_pp(hidden_states, forward_batch)
 
         hc_hidden_states = hidden_states
         hidden_states = residual_batch.final_norm(
@@ -2753,6 +2745,20 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
         )
+        self._is_joint_head_arch = config.architectures == [
+            "Qwen4ExpForConditionalGeneration"
+        ]
+        self._joint_head_config: Optional[dict] = None
+        if self._is_joint_head_arch:
+            model = get_model()
+            joint_head_config = load_joint_head_config(model.model_path, model.revision)
+            if joint_head_config is not None:
+                # A Clef checkpoint, whose joint schema head scores every option
+                # of every question from the final hidden states and LM head rows.
+                self._joint_head_config = dict(joint_head_config)
+                self.pooler = JointSchemaPooler(
+                    JointSchemaHead(**joint_head_config), lambda: self.lm_head.weight
+                )
 
     def get_embed_and_head(self):
         embed = self.model.embed_tokens.weight if self.pp_group.is_first_rank else None
@@ -3001,6 +3007,12 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         skipped_visual_count = 0
 
         for name, loaded_weight in weights:
+            if f"pooler.head.{name}" in params_dict:
+                name = f"pooler.head.{name}"
+            if name.startswith("pooler.head.") and name in params_dict:
+                default_weight_loader(params_dict[name], loaded_weight)
+                loaded_params.add(name)
+                continue
             if self.is_unused_checkpoint_weight(name):
                 continue
             if "visual" in name and self.visual is None:
@@ -3179,7 +3191,79 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             if isinstance(module, Qwen3_5GatedDeltaNet):
                 module.finalize_fused_in_proj()
 
+        if (
+            isinstance(self.pooler, JointSchemaPooler)
+            and not is_partial_weight_update()
+        ):
+            self._load_joint_head()
+            loaded_params.update(
+                f"pooler.head.{name}" for name, _ in self.pooler.head.named_parameters()
+            )
+
         return loaded_params
+
+    def _validate_disk_weight_update_source(
+        self, model_path: str, revision: Optional[str]
+    ) -> Optional[str]:
+        if not self._is_joint_head_arch:
+            return None
+        try:
+            target_head_config = load_joint_head_config.__wrapped__(
+                model_path, revision
+            )
+        except Exception as e:
+            return (
+                f"Failed to read target joint_head_config.json from {model_path!r}: {e}"
+            )
+        if not isinstance(self.pooler, JointSchemaPooler):
+            if target_head_config is not None:
+                return (
+                    "Cannot update a generative Qwen4Exp model from a Clef "
+                    f"joint-schema checkpoint ({model_path!r}). Restart the server."
+                )
+            return None
+        if target_head_config is None:
+            return (
+                f"Target checkpoint {model_path!r} is missing joint_head_config.json "
+                "required by the active Clef joint-schema head."
+            )
+        if target_head_config != self._joint_head_config:
+            return (
+                f"Target checkpoint {model_path!r} joint_head_config.json does not "
+                "match the loaded joint-schema head configuration."
+            )
+        try:
+            head_path = cached_file(
+                model_path, "joint_head.safetensors", revision=revision
+            )
+            with safe_open(head_path, framework="pt") as f:
+                expected = {
+                    name: tuple(tensor.shape)
+                    for name, tensor in self.pooler.head.state_dict().items()
+                }
+                actual = {
+                    name: tuple(f.get_slice(name).get_shape()) for name in f.keys()
+                }
+        except Exception as e:
+            return (
+                f"Target checkpoint {model_path!r} joint_head.safetensors is invalid "
+                f"or unreadable: {e}"
+            )
+        if actual != expected:
+            return (
+                f"Target checkpoint {model_path!r} joint_head.safetensors keys or "
+                "shapes do not match the loaded joint-schema head."
+            )
+        return None
+
+    def _load_joint_head(self) -> None:
+        model = get_model()
+        state_dict = load_file(
+            cached_file(
+                model.model_path, "joint_head.safetensors", revision=model.revision
+            )
+        )
+        self.pooler.head.load_state_dict(state_dict, strict=True)
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics

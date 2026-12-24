@@ -28,6 +28,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     silu_mul_mxfp8,
 )
 from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_SWIGLU,
     MINIMAX_H3_NORM_MODULATE,
     BitExactFusionGate,
     aten_head_rmsnorm,
@@ -35,9 +36,12 @@ from sglang.kernels.ops.diffusion import (
     can_use_aten_head_rmsnorm_rope,
     can_use_fused_inplace_qknorm_rope,
     can_use_indexed_gate_rmsnorm_scale_shift,
+    can_use_linear_swiglu,
     can_use_rmsnorm_indexed_scale_shift,
     fused_inplace_qknorm_rope,
+    fused_linear_swiglu,
     fused_qknorm_rope_out_of_place,
+    fused_qknorm_rope_out_of_place_qkv,
     indexed_gate_bf16,
     indexed_gate_bf16_,
     indexed_gate_fp32,
@@ -87,6 +91,7 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 from sglang.multimodal_gen.runtime.layers.activation import SiluAndMul
 from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend import (
     AttentionRequirements,
+    trailing_padding_used_len,
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
@@ -95,6 +100,16 @@ from sglang.multimodal_gen.runtime.layers.attention.layer import (
     get_pipeline_routing_decision,
     reconcile_transient_verification_mismatch,
     supports_pipelined_attention,
+)
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_attention_varlen,
+    _usp_all_gather,
+    _usp_exchange_prepacked_qkv,
+    _usp_input_all_to_all_packed_qkv,
+    _usp_output_all_to_all,
+    ulysses_head_group_pipelined_attention,
+    ulysses_head_group_pipelined_prepacked_attention,
+    uncached_a2a_staging,
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
@@ -122,22 +137,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _ring_attention_varlen,
-    _usp_all_gather,
-    _usp_exchange_prepacked_qkv,
-    _usp_input_all_to_all_packed_qkv,
-    _usp_output_all_to_all,
-    ulysses_head_group_pipelined_attention,
-    ulysses_head_group_pipelined_prepacked_attention,
-    uncached_a2a_staging,
-)
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
 )
@@ -1532,7 +1537,7 @@ def _minimax_h3_attention_core_impl(
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
     if attention._attention_backend_enum is AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3:
-        from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+        from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
             vsa_h3_fold_gate,
         )
 
@@ -1561,7 +1566,7 @@ def _minimax_h3_attention_core_impl(
         if ulysses_active:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]
         if fold_after_exchange:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+            from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
                 vsa_h3_fold_gate,
             )
 
@@ -1908,7 +1913,6 @@ class MiniMaxH3Attention(nn.Module):
         rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
         cu_seqlens: torch.Tensor,
         cu_seqlens_host: tuple[int, ...] | None,
-        max_seqlen: int,
     ) -> torch.Tensor:
         """Run MPS attention without materializing the full QKV activation.
 
@@ -2150,7 +2154,6 @@ class MiniMaxH3Attention(nn.Module):
                 rope_cache=rope_cache,
                 cu_seqlens=cu_seqlens,
                 cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
             )
 
         total = x.shape[0]
@@ -2253,19 +2256,103 @@ class MiniMaxH3Attention(nn.Module):
                     )
                     if out is not None:
                         return out.reshape(total, self.num_heads * self.head_dim)
-                fused_inplace_qknorm_rope(
-                    q,
-                    k,
-                    self.q_norm.weight,
-                    self.k_norm.weight,
-                    cos_sin_cache,
-                    positions,
-                    is_neox=True,
-                    eps=self.q_norm.eps,
-                    head_dim=self.head_dim,
-                    rope_dim=cos_sin_cache.shape[-1],
-                    round_norm_before_rope=True,
-                )
+                if (
+                    not ulysses_active
+                    and not ring_active
+                    and not q.is_contiguous()
+                    and not torch.compiler.is_compiling()
+                    and not (self.bcg_breakpoint and is_in_breakable_cuda_graph())
+                ):
+                    _minimax_h3_bind_attention_backend(self, q.dtype)
+                    impl = self._attention_impl
+                    if (
+                        self._attention_backend_enum
+                        in (
+                            AttentionBackendEnum.DYNAMIC_CUDNN_SDPA,
+                            AttentionBackendEnum.FLASHINFER_CUTE_DSL,
+                        )
+                        and getattr(impl, "prefers_dense_qkv", None) is not None
+                    ):
+                        bounds = (
+                            tuple(cu_seqlens_host)
+                            if cu_seqlens_host is not None and len(cu_seqlens_host) > 0
+                            else None
+                        )
+                        used = (
+                            trailing_padding_used_len(
+                                total_tokens=total,
+                                max_seqlen=max_seqlen,
+                                bounds=bounds,
+                            )
+                            if bounds is not None
+                            and getattr(impl, "packed_trailing_padding", False)
+                            else None
+                        )
+                        live = used if used is not None else total
+                        q_in = q[:live]
+                        k_in = k[:live]
+                        v_in = v[:live]
+                        if impl.prefers_dense_qkv(q_in, k_in, v_in):
+                            # Single-launch out-of-place QK-norm + RoPE + dense V copy
+                            # over live rows eliminates strided Q/K write-back and the
+                            # 3 separate dense copies required by CuTe-DSL FMHA.
+                            qkv_dense = torch.empty(
+                                (3, live, self.num_heads, self.head_dim),
+                                dtype=q.dtype,
+                                device=q.device,
+                            )
+                            q_dense, k_dense, v_dense = qkv_dense.unbind(0)
+                            fused_qknorm_rope_out_of_place_qkv(
+                                q_in,
+                                k_in,
+                                v_in,
+                                q_dense,
+                                k_dense,
+                                v_dense,
+                                self.q_norm.weight,
+                                self.k_norm.weight,
+                                cos_sin_cache,
+                                positions[:live],
+                                is_neox=True,
+                                eps=self.q_norm.eps,
+                                head_dim=self.head_dim,
+                                rope_dim=cos_sin_cache.shape[-1],
+                                round_norm_before_rope=True,
+                            )
+                            if used is not None:
+                                out = q.new_empty(total, self.num_heads, self.head_dim)
+                                out[used:].zero_()
+                                dst = out[:used].unsqueeze(0)
+                                q_4d = q_dense.unsqueeze(0)
+                                k_4d = k_dense.unsqueeze(0)
+                                v_4d = v_dense.unsqueeze(0)
+                                if not impl.forward_into(q_4d, k_4d, v_4d, dst, None):
+                                    dst.copy_(impl.forward(q_4d, k_4d, v_4d, None))
+                                return out.reshape(
+                                    total, self.num_heads * self.head_dim
+                                )
+                            q, k, v = q_dense, k_dense, v_dense
+                            fused_done = True
+                        else:
+                            fused_done = False
+                    else:
+                        fused_done = False
+                else:
+                    fused_done = False
+                if not fused_done:
+                    fused_inplace_qknorm_rope(
+                        q,
+                        k,
+                        self.q_norm.weight,
+                        self.k_norm.weight,
+                        cos_sin_cache,
+                        positions,
+                        is_neox=True,
+                        eps=self.q_norm.eps,
+                        head_dim=self.head_dim,
+                        rope_dim=cos_sin_cache.shape[-1],
+                        round_norm_before_rope=True,
+                    )
             else:
                 q, k = _apply_qk_norm_rope(
                     q,
@@ -2350,6 +2437,26 @@ class MiniMaxH3MLP(nn.Module):
             quant_config.get_name() == "gguf"
         )
         self._npu_swiglu = SiluAndMul() if current_platform.is_npu() else None
+        FUSED_LINEAR_SWIGLU.mark(self, "fc1")
+
+    def _fused_fc1_swiglu(self, x: torch.Tensor) -> torch.Tensor | None:
+        if (
+            not isinstance(x, tuple)
+            and not _accepts_mxfp8_input(self.fc2)
+            and FUSED_LINEAR_SWIGLU.is_enabled(self)
+            and can_use_linear_swiglu(self.fc1, x)
+        ):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base = (
+                self.fc1.base_layer
+                if isinstance(self.fc1, BaseLayerWithLoRA)
+                else self.fc1
+            )
+            return fused_linear_swiglu(x, base.weight)
+        return None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not isinstance(x, tuple) and x.device.type == "mps":
@@ -2364,6 +2471,9 @@ class MiniMaxH3MLP(nn.Module):
                 torch.mps.synchronize()
                 torch.mps.empty_cache()
             return out
+        if (activated := self._fused_fc1_swiglu(x)) is not None:
+            out, _ = self.fc2(activated)
+            return out
         hidden, _ = self.fc1(x)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
@@ -2373,6 +2483,8 @@ class MiniMaxH3MLP(nn.Module):
 
     def fc2_input(self, x: torch.Tensor) -> torch.Tensor:
         """fc2's input for ``x``: fc1 and SwiGLU, unquantized layers only."""
+        if (activated := self._fused_fc1_swiglu(x)) is not None:
+            return activated
         hidden, _ = self.fc1(x)
         return self._activate(hidden)
 
