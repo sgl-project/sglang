@@ -148,6 +148,7 @@ from sglang.srt.layers.moe.utils import (
     is_tbo_enabled,
     should_add_replicated_moe_output,
     sum_post_experts_output,
+    uses_striped_fused_shared_slots,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
@@ -812,8 +813,13 @@ class DeepseekV2MoE(nn.Module):
         _uses_per_rank_shared_slots = has_per_rank_fused_shared_slots(
             self.num_fused_shared_experts
         )
+        # GLM-5.x on aiter under EP: shared slot id n_routed + (row % ep_size), one
+        # replica per rank, weight 1 (SGLANG_HIP_GLM5_SHARED_EP_FUSION)
+        self._striped_shared_slots = uses_striped_fused_shared_slots(
+            self.num_fused_shared_experts
+        )
 
-        if _uses_per_rank_shared_slots:
+        if _uses_per_rank_shared_slots or self._striped_shared_slots:
             # 256 routed + EP_size shared slots = 272 experts total (for EP=16)
             num_experts_for_moe = config.n_routed_experts + self.moe_ep_size
             top_k_for_moe = config.num_experts_per_tok + 1  # 8 routed + 1 shared
@@ -865,6 +871,7 @@ class DeepseekV2MoE(nn.Module):
             self.moe_ep_size > 1
             and self.num_fused_shared_experts > 0
             and not _uses_per_rank_shared_slots
+            and not self._striped_shared_slots
         ):
             # if enable_ep_moe tp_szie == ep_size, every gpu get shared experts gemm output
             # so we scale with 1 / self.moe_ep_size in ep mode which will make it equalation as in tp mode
@@ -1660,6 +1667,8 @@ class DeepseekV2MoE(nn.Module):
                     input_ids_global,
                     use_vision_topk,
                 )
+                if self._striped_shared_slots:
+                    topk_output = _hip_moe.stripe_shared_slots(self, topk_output)
         else:
             pre_quant_input = None
             shared_output = None

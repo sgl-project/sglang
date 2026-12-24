@@ -942,9 +942,17 @@ def resolve_shared_experts_config(
         if num_fused > 0 and unfused_layers_of is not None
         else frozenset()
     )
+    striped_of = getattr(model_class, "shared_experts_striped_ep_slots", None)
+    striped = bool(
+        num_fused > 0
+        and get_parallel().moe_ep_size > 1
+        and striped_of is not None
+        and striped_of(hf_config)
+    )
     return SharedExpertsConfig(
         fusion_disabled=disabled,
         num_fused_shared_experts=num_fused,
+        striped_ep_slots=striped,
         use_waterfill=(
             num_fused > 0 and not appended_by_layer and get_exec().moe.enable_waterfill
         ),
@@ -1029,6 +1037,16 @@ def uses_per_rank_fused_shared_slots() -> bool:
     """
     b = get_moe_a2a_backend()
     return is_deepep_class_backend() or b.is_megamoe() or b.is_ascend_ops()
+
+
+def uses_striped_fused_shared_slots(num_shared: int) -> bool:
+    """Whether the fused shared experts are striped over the EP ranks (see
+    SharedExpertsConfig.striped_ep_slots): ids num_routed + ep_rank, one replica per rank."""
+    return (
+        num_shared > 0
+        and current_shared_experts().striped_ep_slots
+        and get_parallel().moe_ep_size > 1
+    )
 
 
 def has_per_rank_fused_shared_slots(num_shared: int) -> bool:

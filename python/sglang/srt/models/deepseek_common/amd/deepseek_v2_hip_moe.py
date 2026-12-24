@@ -239,8 +239,8 @@ def _glm_front_supported(moe) -> bool:
     gw, bias = moe.gate.weight, cfg.correction_bias
     if not (
         n_shared in (0, 1)
-        # under EP a fused shared expert is replicated with 1 / ep_size weights
-        and (n_shared == 0 or ep_size == 1)
+        # EP replicates a fused shared expert only as striped slots
+        and (n_shared == 0 or ep_size == 1 or moe._striped_shared_slots)
         and moe.experts.num_experts == _GLM_E + ep_size * n_shared
         and cfg.top_k == _GLM_TOPK + n_shared
         and cfg.num_shared_topk_slots == n_shared
@@ -349,3 +349,36 @@ def glm_moe_front_disarm() -> None:
     from sglang.kernels.ops.moe import glm_moe_front_gfx950 as front
 
     front.disarm()
+
+
+_stripe_offsets: dict = {}
+
+
+def stripe_shared_slots(moe, topk_output):
+    """Striped shared slots (SGLANG_HIP_GLM5_SHARED_EP_FUSION) for routes the stock top-k wrote:
+    its fused shared column (n_routed for every row) becomes n_routed + m % ep_size for row m."""
+    from sglang.srt.layers.moe.topk import TopKOutputChecker
+    from sglang.srt.runtime_context import get_parallel
+
+    if not TopKOutputChecker.format_is_standard(topk_output):
+        raise NotImplementedError(
+            "Striped shared-expert slots need the standard top-k output format."
+        )
+    ids = topk_output.topk_ids
+    m = ids.shape[0]
+    if m == 0:
+        return topk_output
+    ep_size = get_parallel().moe_ep_size
+    num_routed = moe.experts.num_experts - ep_size
+    key = (ids.device, ids.dtype, num_routed, ep_size)
+    slots = _stripe_offsets.get(key)
+    if slots is None or slots.shape[0] < m:
+        n = max(1 << 15, 1 << (m - 1).bit_length())
+        slots = (
+            num_routed + torch.arange(n, device=ids.device, dtype=ids.dtype) % ep_size
+        )
+        if not torch.cuda.is_current_stream_capturing():
+            _stripe_offsets[key] = slots
+    # padded rows keep a zero weight, so their slot only has to be in range
+    ids[:, -1].copy_(slots[:m])
+    return topk_output

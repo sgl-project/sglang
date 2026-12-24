@@ -145,6 +145,9 @@ class StandardDispatcher(BaseDispatcher):
         self.num_experts = moe_runner_config.num_experts
         self.num_local_experts = moe_runner_config.num_local_experts
         self.num_local_shared_experts = moe_runner_config.num_fused_shared_experts
+        self.striped_shared_slots = bool(
+            getattr(moe_runner_config, "striped_shared_slots", False)
+        )
         self.num_local_routed_experts = (
             self.num_local_experts - self.num_local_shared_experts
         )
@@ -176,7 +179,16 @@ class StandardDispatcher(BaseDispatcher):
         mapping[self.moe_ep_rank * routed : (self.moe_ep_rank + 1) * routed] = (
             torch.arange(0, routed, dtype=torch.int32, device=device)
         )
-        if self.num_local_shared_experts > 0:
+        if getattr(self, "striped_shared_slots", False):
+            # rank r's replica of the shared expert(s): ids num_routed + r * shared + i
+            shared = self.num_local_shared_experts
+            first = (
+                self.num_experts - self.moe_ep_size * shared + self.moe_ep_rank * shared
+            )
+            mapping[first : first + shared] = torch.arange(
+                routed, routed + shared, dtype=torch.int32, device=device
+            )
+        elif self.num_local_shared_experts > 0:
             mapping[-self.num_local_shared_experts :] = torch.arange(
                 routed,
                 routed + self.num_local_shared_experts,
