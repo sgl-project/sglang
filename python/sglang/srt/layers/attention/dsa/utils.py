@@ -27,7 +27,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     process_model_config,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_mlu, is_musa, is_npu
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import ceil_div
 
@@ -282,12 +282,13 @@ def is_dsa_prefill_cp_interleave():
 # inside a piecewise/breakable CUDA graph. Both fusions are now on by default on
 # this surface (no feature flag); each adds its own extra carve-outs at its call
 # site (e.g. the indexer also excludes DSA prefill context parallelism).
+# MLU uses this surface for BCG Indexer dispatch only.
 def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
     return (
         (is_cuda() or is_hip())
         and (is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph())
-        and forward_batch.forward_mode.is_extend_without_speculative()
-    )
+        or (is_mlu() and is_in_breakable_cuda_graph())
+    ) and forward_batch.forward_mode.is_extend_without_speculative()
 
 
 def can_dsa_prefill_cp_interleave(forward_batch: "ForwardBatch"):
