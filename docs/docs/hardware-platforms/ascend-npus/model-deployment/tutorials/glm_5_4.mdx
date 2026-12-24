@@ -19,11 +19,7 @@ The examples use a GLM-5.4 MXFP8 checkpoint and a CANN 9.2.0 runtime.
 | Feature                       | Example usage |
 |-------------------------------|---------------|
 | Tensor Parallelism            | `--tp-size 8` per node |
-| Data Parallelism              | `--dp-size 1` |
-| Sparse Attention              | `--attention-backend ascend` |
-| MoE Communication             | `--moe-a2a-backend ascend_ops` with `allgather` for prefill and `low_latency` for decode |
 | Quantization                  | `--quantization mxfp8` (single-node), checkpoint configuration (PD) |
-| KV Cache                      | `--kv-cache-dtype fp8_e4m3` (single-node) or `bfloat16` (PD) |
 | Sliding Window Attention      | `--swa-full-tokens-ratio 0.1` |
 | PD Disaggregation             | `--disaggregation-mode prefill` / `decode` with `--disaggregation-transfer-backend ascend` |
 | Chunked Prefill               | `--chunked-prefill-size 4096` |
@@ -48,8 +44,9 @@ Before following this tutorial, complete the environment setup described in the 
 - [SGLang Installation with NPU Support](/docs/hardware-platforms/ascend-npus/getting-started/installation) covers
   component versions, installation from source or a Dockerfile, and recommended system settings.
 
-Each Linux node requires eight 950PR NPUs. PD disaggregation also requires inter-node HCCL/Gloo connectivity,
-MemFabric-Hybrid with device URMA support, and `sgl-router`.
+The examples assume eight 950PR NPUs per node, CANN **9.2.0**, and compatible `sgl-kernel-npu` custom operators.
+PD disaggregation also requires inter-node HCCL/Gloo connectivity, MemFabric-Hybrid with device URMA support,
+and `sgl-router`.
 
 ### Model weights
 
@@ -104,7 +101,6 @@ docker run -itd --name "$NAME" --privileged --network=host --ipc=host \
 docker exec -it "$NAME" bash
 ```
 
-Inside the container, initialize CANN and install `sgl-kernel-npu` with GLM LoopLM and MXFP8 support.
 Run the following commands in each worker shell before starting the server.
 
 ```shell
@@ -119,7 +115,7 @@ export LD_LIBRARY_PATH="$SITE/op_api/lib:${LD_LIBRARY_PATH:-}"
 
 ### Single-node deployment
 
-The following example deploys GLM-5.4 on a single 950PR node with **TP=8** and FP8 KV cache for text generation.
+The following example deploys GLM-5.4 on a single 950PR node with **TP=8** for text generation.
 
 ```shell
 # ============================================================
@@ -130,7 +126,6 @@ MODEL_PATH='/model'
 
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
-export HCCL_CONNECT_TIMEOUT=300 HCCL_EXEC_TIMEOUT=600 ACL_DEVICE_SYNC_TIMEOUT=900
 export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_SOCKET_IFNAME=lo
@@ -139,27 +134,25 @@ export HCCL_OP_EXPANSION_MODE=AIV
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" --served-model-name glm54 \
     --host 0.0.0.0 --port 30000 \
-    --dist-init-addr 127.0.0.1:5000 \
-    --nnodes 1 --node-rank 0 --tp-size 8 --dp-size 1 \
+    --tp-size 8 \
     --page-size 128 --trust-remote-code \
     --attention-backend ascend --device npu \
     --moe-a2a-backend ascend_ops \
     --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
-    --watchdog-timeout 9000 --max-running-requests 8 \
+    --max-running-requests 8 \
     --chunked-prefill-size 4096 \
     --disable-prefill-cuda-graph \
     --quantization mxfp8 --language-model-only \
-    --kv-cache-dtype fp8_e4m3 --swa-full-tokens-ratio 0.1 \
-    --mem-fraction-static 0.92 --max-prefill-tokens 16384 \
-    --enable-metrics
+    --swa-full-tokens-ratio 0.1 \
+    --mem-fraction-static 0.92 --max-prefill-tokens 16384
 ```
 
 ### Prefill-decode disaggregation deployment
 
 The two-node example uses **one prefill node and one decode node (1P1D)**. Each node loads a complete model
-instance across its eight NPUs. Set `--nnodes 1` and `--node-rank 0` on both nodes.
+instance across its eight NPUs.
 
-Both workers use **TP=8**, BF16 KV cache, and the Ascend transfer backend. Omit `--language-model-only` on both workers.
+Both workers use **TP=8** and the Ascend transfer backend. Omit `--language-model-only` on both workers.
 Ensure that the decode node can reach the prefill node on ports `8995` (bootstrap) and `24670` (MemFabric store).
 
 Save the following script as `run_pd_node.sh` on both nodes. Update the IP addresses, network interface, and
@@ -188,7 +181,6 @@ esac
 
 unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
 unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
-export HCCL_CONNECT_TIMEOUT=300 HCCL_EXEC_TIMEOUT=600 ACL_DEVICE_SYNC_TIMEOUT=900
 export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
 export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC"
@@ -202,22 +194,21 @@ export ASCEND_MF_TRANSFER_PROTOCOL=device_urma
 python3 -m sglang.launch_server \
     --model-path "$MODEL_PATH" --served-model-name glm54 \
     --host "$HOST_IP" --port "$PORT" \
-    --nnodes 1 --node-rank 0 --tp-size 8 --dp-size 1 \
+    --tp-size 8 \
     --page-size 128 --trust-remote-code \
     --attention-backend ascend --device npu \
     --moe-a2a-backend ascend_ops \
     --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
-    --watchdog-timeout 9000 --max-running-requests 8 \
+    --max-running-requests 8 \
     --chunked-prefill-size 4096 \
     --disable-prefill-cuda-graph \
     --disaggregation-mode "$ROLE" \
     --disaggregation-transfer-backend ascend \
     --disaggregation-bootstrap-port 8995 \
-    --kv-cache-dtype bfloat16 --swa-full-tokens-ratio 0.1 \
+    --swa-full-tokens-ratio 0.1 \
     --mem-fraction-static 0.87 --max-prefill-tokens 4096 \
     --context-length 32768 --max-total-tokens 65536 \
-    --disable-decode-cuda-graph \
-    --enable-metrics
+    --disable-decode-cuda-graph
 ```
 
 Launch the router after both workers are ready. Set `--model-id` to the same value as `--served-model-name`
