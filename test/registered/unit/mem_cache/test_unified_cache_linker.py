@@ -261,7 +261,7 @@ class TestMooncakePrefetch(CustomTestCase):
         assert future.result(timeout=5) == [1, 3]
         linker.lookup.assert_called_once()
 
-    def _linker(self, read):
+    def _linker(self, read, workers=1, pools=(PoolName.KV,)):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.load_mode = "prefetch"
         linker.staging = None
@@ -277,17 +277,20 @@ class TestMooncakePrefetch(CustomTestCase):
             linker.offload_results,
         ) = (Queue() for _ in range(4))
         buffers = [torch.zeros((8, 2), dtype=torch.uint8) for _ in range(2)]
-        pool = DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=None,
-            components=[buffers],
-            layer_mapping={0: 0, 1: 1},
-            page_size=2,
-            rows_are_pages=False,
-        )
-        linker.pools = {PoolName.KV: pool}
-        linker.pool_group = DevicePoolGroup([pool], 2, page_size=2)
+        entries = [
+            DevicePoolEntry(
+                name=name,
+                indices_from_pool=PoolName.KV,
+                device_pool=None,
+                components=[buffers],
+                layer_mapping={0: 0, 1: 1},
+                page_size=2,
+                rows_are_pages=False,
+            )
+            for name in pools
+        ]
+        linker.pools = {entry.name: entry for entry in entries}
+        linker.pool_group = DevicePoolGroup(entries, 2, page_size=2)
         # Keep real pointer packing and byte-count validation; fake only transport.
         linker.storage = MooncakeStore.__new__(MooncakeStore)
         linker.storage.registered_pools = linker.pools
@@ -295,13 +298,21 @@ class TestMooncakePrefetch(CustomTestCase):
         linker.storage.unified_suffixes = None
         linker.storage.mla_suffix = "cp0_pp0"
         linker.storage.store = SimpleNamespace(batch_get_into_multi_buffers=read)
-        linker.load_thread = threading.Thread(target=linker.load_thread_func)
-        linker.load_thread.start()
+        linker.prefetch_stats_lock = threading.Lock()
+        linker.total_prefetch_tokens = 0
+        linker.total_prefetch_busy_us = linker.total_prefetch_reqs = 0
+        linker.load_workers = [
+            threading.Thread(target=linker.load_thread_func) for _ in range(workers)
+        ]
+        for worker in linker.load_workers:
+            worker.start()
 
         def stop():
-            linker.load_queue.put(None)
-            linker.load_thread.join(5)
-            assert not linker.load_thread.is_alive()
+            for _ in linker.load_workers:
+                linker.load_queue.put(None)
+            for worker in linker.load_workers:
+                worker.join(5)
+                assert not worker.is_alive()
 
         self.addCleanup(stop)
         return linker, buffers
@@ -323,7 +334,7 @@ class TestMooncakePrefetch(CustomTestCase):
             assert ready.wait(5)
 
         def read(keys, pointers, sizes):
-            assert threading.current_thread() is linker.load_thread
+            assert threading.current_thread() in linker.load_workers
             for layer, (pointer, size) in enumerate(zip(pointers[0], sizes[0])):
                 if layer == 1:
                     last_layer.set()
@@ -370,6 +381,28 @@ class TestMooncakePrefetch(CustomTestCase):
         for layer, buffer in enumerate(buffers):
             assert buffer[4:].tolist() == [[layer + 1] * 2] * 4
             assert not torch.any(buffer[:4])
+
+    def test_requests_read_at_once_and_a_request_reads_its_pools_together(self):
+        together = threading.Barrier(2)
+        reads = []
+
+        def read(keys, pointers, sizes):
+            reads.append((len(keys), [len(item) for item in pointers]))
+            together.wait(5)
+            return [sum(item) for item in sizes]
+
+        pools = (PoolName.KV, PoolName.DRAFT)
+        linker, _ = self._linker(read, workers=2, pools=pools)
+        linker.storage._get_hybrid_page_component_keys = lambda keys, transfer: (
+            [f"{key}_{transfer.name}" for key in keys],
+            1,
+        )
+        first = self._prefetch(linker, indices=(2, 3))
+        second = self._prefetch(linker, indices=(4, 5))
+        assert first.result(timeout=5) and second.result(timeout=5)
+        assert reads == [(2, [2, 2])] * 2
+        assert linker.total_prefetch_reqs == 2
+        assert linker.total_prefetch_tokens == 4
 
     def test_short_read_or_exception_returns_failure(self):
         for failure in ("short", "exception"):
