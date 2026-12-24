@@ -19,7 +19,11 @@ from sglang.srt.configs.hybrid_arch import mambaish_config, tracks_exact_state_d
 from sglang.srt.configs.inkling2 import INKLING2_ARCHS
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv_cache_dtype import (
+    _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE,
     KV_CACHE_DTYPE_SKIP_SLIDING_WINDOW,
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
     mxfp8_kv_via_bf16,
 )
 from sglang.srt.mem_cache.platform_kv_cache_dtype import (
@@ -460,11 +464,12 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
 
 def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
-    """Check the DSA lightning-indexer INT8 cache recipe.
+    """Check the DSA lightning-indexer quantization recipes (INT8 / v2).
 
-    npu_quant_lightning_indexer is a CANN op, so an explicitly requested
-    indexer recipe only makes sense on Ascend NPU and on a model that
-    actually has a DSA lightning indexer. The recipe itself is resolved
+    Both the INT8 recipe (v1 npu_quant_lightning_indexer) and the
+    quant_lightning_indexer (v2) recipes are CANN ops, so an explicitly
+    requested indexer recipe only makes sense on Ascend NPU and on a model
+    that actually has a DSA lightning indexer. The recipe itself is resolved
     against the resolved KV cache dtype later, at pool-build time.
     """
     cfg = resolving_view(server_args)
@@ -475,8 +480,26 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
     if not get_platform().is_npu:
         raise RuntimeError(
             "--indexer-kv-cache-dtype is only supported on Ascend NPU "
-            "(npu_quant_lightning_indexer is a CANN op)."
+            "(the quantized lightning indexer is a CANN op)."
         )
+
+    # The v2 quant_lightning_indexer recipes exist only in the arch35 CANN
+    # ops-transformer bundle; refuse them on other NPUs, where the pool
+    # would build v2 buffers no kernel can read.
+    if _INDEXER_KV_CACHE_DTYPE_TO_QUANT_MODE.get(cfg.indexer_kv_cache_dtype) in (
+        QUANT_MODE_TOKEN_FP8,
+        QUANT_MODE_MXFP8,
+        QUANT_MODE_MXFP4,
+    ):
+        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+        if not is_npu_arch35():
+            raise ValueError(
+                f"--indexer-kv-cache-dtype={cfg.indexer_kv_cache_dtype} "
+                "(quant_lightning_indexer v2) requires an Ascend arch35 NPU "
+                "(950/A5); the CANN ops-transformer kernels are unavailable "
+                "on this device."
+            )
 
     if getattr(model_config_of(server_args), "index_head_dim", None) is None:
         raise ValueError(
@@ -835,12 +858,6 @@ def handle_unified_memory_pool(server_args: Any) -> None:
     cfg = resolving_view(server_args)
     if not cfg.enable_unified_memory:
         return
-    # The pool's ends compact lazily, behind the forwards and transfers that
-    # may still touch the pages they move; there is no eager compaction.
-    assert not envs.SGLANG_DISABLE_LAZY_COMPACTION.get(), (
-        "--enable-unified-memory requires lazy compaction; unset "
-        "SGLANG_DISABLE_LAZY_COMPACTION."
-    )
     if cfg.disaggregation_mode != "null":
         # Constraints of the whole-envelope transfer; see the unified MHA and
         # MLA pool get_contiguous_buf_infos implementations.

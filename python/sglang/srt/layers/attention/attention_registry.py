@@ -302,6 +302,15 @@ def create_qsa_backend(runner):
     return QwenSparseAttnBackend(runner)
 
 
+@register_attention_backend("sparse_mqa")
+def create_sparse_mqa_backend(runner):
+    from sglang.srt.layers.attention.sparse_mqa_backend import (
+        create_sparse_mqa_backend,
+    )
+
+    return create_sparse_mqa_backend(runner)
+
+
 @register_attention_backend("dsv4")
 def create_dsv4_backend(runner):
     if (_is_hip or _is_npu) and get_exec().kernel.dsv4_prefill_backend == "cutedsl_h16":
@@ -749,6 +758,14 @@ def create_intel_xpu_backend(runner):
 @register_attention_backend("mlu")
 def create_mlu_backend(runner):
     if runner.use_mla_backend:
+        from sglang.srt.configs.model_config import is_deepseek_dsa
+
+        if is_deepseek_dsa(runner.model_config.hf_config):
+            from sglang.srt.hardware_backend.mlu.attention.dsa_backend import (
+                MLUDSABackend,
+            )
+
+            return MLUDSABackend(runner)
         from sglang.srt.hardware_backend.mlu.attention.mla_backend import (
             MLUMLABackend,
         )

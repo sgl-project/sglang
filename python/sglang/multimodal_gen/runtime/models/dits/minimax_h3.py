@@ -28,6 +28,7 @@ from sglang.kernels.ops.activation.swiglu_mxfp8_swizzled import (
     silu_mul_mxfp8,
 )
 from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_SWIGLU,
     MINIMAX_H3_NORM_MODULATE,
     BitExactFusionGate,
     aten_head_rmsnorm,
@@ -35,8 +36,10 @@ from sglang.kernels.ops.diffusion import (
     can_use_aten_head_rmsnorm_rope,
     can_use_fused_inplace_qknorm_rope,
     can_use_indexed_gate_rmsnorm_scale_shift,
+    can_use_linear_swiglu,
     can_use_rmsnorm_indexed_scale_shift,
     fused_inplace_qknorm_rope,
+    fused_linear_swiglu,
     fused_qknorm_rope_out_of_place,
     fused_qknorm_rope_out_of_place_qkv,
     indexed_gate_bf16,
@@ -98,6 +101,16 @@ from sglang.multimodal_gen.runtime.layers.attention.layer import (
     reconcile_transient_verification_mismatch,
     supports_pipelined_attention,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _ring_attention_varlen,
+    _usp_all_gather,
+    _usp_exchange_prepacked_qkv,
+    _usp_input_all_to_all_packed_qkv,
+    _usp_output_all_to_all,
+    ulysses_head_group_pipelined_attention,
+    ulysses_head_group_pipelined_prepacked_attention,
+    uncached_a2a_staging,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     ComponentAttentionBackendNotAppliedError,
     claim_deferred_component_attn_backend,
@@ -124,22 +137,12 @@ from sglang.multimodal_gen.runtime.layers.quantization.mixed_precision import (
 from sglang.multimodal_gen.runtime.layers.rotary_embedding import (
     RotaryEmbedding,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
-    _ring_attention_varlen,
-    _usp_all_gather,
-    _usp_exchange_prepacked_qkv,
-    _usp_input_all_to_all_packed_qkv,
-    _usp_output_all_to_all,
-    ulysses_head_group_pipelined_attention,
-    ulysses_head_group_pipelined_prepacked_attention,
-    uncached_a2a_staging,
-)
 from sglang.multimodal_gen.runtime.loader.utils import get_param_names_mapping
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     get_forward_context_or_none,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
 )
@@ -1534,7 +1537,7 @@ def _minimax_h3_attention_core_impl(
         q, k, v = _usp_input_all_to_all_packed_qkv(q, k, v)
 
     if attention._attention_backend_enum is AttentionBackendEnum.VIDEO_SPARSE_ATTN_H3:
-        from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+        from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
             vsa_h3_fold_gate,
         )
 
@@ -1563,7 +1566,7 @@ def _minimax_h3_attention_core_impl(
         if ulysses_active:
             out = _usp_output_all_to_all(out[None], head_dim=2)[0]
         if fold_after_exchange:
-            from sglang.multimodal_gen.runtime.layers.attention.backends.video_sparse_attn_h3 import (
+            from sglang.multimodal_gen.runtime.layers.attention.backends.h3.video_sparse import (
                 vsa_h3_fold_gate,
             )
 
@@ -1910,7 +1913,6 @@ class MiniMaxH3Attention(nn.Module):
         rope_cache: tuple[torch.Tensor, torch.Tensor] | None,
         cu_seqlens: torch.Tensor,
         cu_seqlens_host: tuple[int, ...] | None,
-        max_seqlen: int,
     ) -> torch.Tensor:
         """Run MPS attention without materializing the full QKV activation.
 
@@ -2152,7 +2154,6 @@ class MiniMaxH3Attention(nn.Module):
                 rope_cache=rope_cache,
                 cu_seqlens=cu_seqlens,
                 cu_seqlens_host=cu_seqlens_host,
-                max_seqlen=max_seqlen,
             )
 
         total = x.shape[0]
@@ -2436,6 +2437,26 @@ class MiniMaxH3MLP(nn.Module):
             quant_config.get_name() == "gguf"
         )
         self._npu_swiglu = SiluAndMul() if current_platform.is_npu() else None
+        FUSED_LINEAR_SWIGLU.mark(self, "fc1")
+
+    def _fused_fc1_swiglu(self, x: torch.Tensor) -> torch.Tensor | None:
+        if (
+            not isinstance(x, tuple)
+            and not _accepts_mxfp8_input(self.fc2)
+            and FUSED_LINEAR_SWIGLU.is_enabled(self)
+            and can_use_linear_swiglu(self.fc1, x)
+        ):
+            from sglang.multimodal_gen.runtime.layers.lora.linear import (
+                BaseLayerWithLoRA,
+            )
+
+            base = (
+                self.fc1.base_layer
+                if isinstance(self.fc1, BaseLayerWithLoRA)
+                else self.fc1
+            )
+            return fused_linear_swiglu(x, base.weight)
+        return None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not isinstance(x, tuple) and x.device.type == "mps":
@@ -2450,6 +2471,9 @@ class MiniMaxH3MLP(nn.Module):
                 torch.mps.synchronize()
                 torch.mps.empty_cache()
             return out
+        if (activated := self._fused_fc1_swiglu(x)) is not None:
+            out, _ = self.fc2(activated)
+            return out
         hidden, _ = self.fc1(x)
         if _accepts_mxfp8_input(self.fc2) and can_use_silu_mul_mxfp8(hidden):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
@@ -2459,6 +2483,8 @@ class MiniMaxH3MLP(nn.Module):
 
     def fc2_input(self, x: torch.Tensor) -> torch.Tensor:
         """fc2's input for ``x``: fc1 and SwiGLU, unquantized layers only."""
+        if (activated := self._fused_fc1_swiglu(x)) is not None:
+            return activated
         hidden, _ = self.fc1(x)
         return self._activate(hidden)
 

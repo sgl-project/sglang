@@ -1,8 +1,11 @@
+from typing import Optional
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.srt.utils import is_cpu
+from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cpu = is_cpu()
 
@@ -88,6 +91,22 @@ def _saturate_to_fp8_range(val, FP8_MAX: tl.constexpr, DTYPE: tl.constexpr):
 
 
 @triton.jit
+def _div_kv_scale(val, scale, SCALE_IS_TENSOR: tl.constexpr, DTYPE: tl.constexpr):
+    """``val`` (of dtype ``DTYPE``) divided as eager ``val.div_(scale)`` does.
+
+    A 0-dim device tensor is rounded to ``DTYPE`` first and the division is
+    correctly rounded; a host scalar multiplies by its rounded FP32 reciprocal,
+    which is exact at 1.0 (no scale).
+    """
+    val = val.to(tl.float32)
+    if SCALE_IS_TENSOR:
+        val = tl.div_rn(val, scale.to(DTYPE).to(tl.float32))
+    else:
+        val = val * tl.div_rn(1.0, scale)
+    return val.to(DTYPE)
+
+
+@triton.jit
 def set_kv_buffer_prefix_valid_tiled_fp8(
     src_k_ptr,
     src_v_ptr,
@@ -138,30 +157,155 @@ def set_kv_buffer_prefix_valid_tiled_fp8(
     dst_k_row_ptr = dst_k_ptr + loc * dst_k_row_stride + dst_off
     dst_v_row_ptr = dst_v_ptr + loc * dst_v_row_stride + dst_off
 
-    # Tensor division rounds the divisor first and uses correctly rounded division.
-    k_val = tl.load(src_k_row_ptr, mask=mask_elem, other=0).to(tl.float32)
-    if K_SCALE_IS_TENSOR:
-        k_scale = k_scale.to(src_k_ptr.dtype.element_ty).to(tl.float32)
-        k_val = tl.div_rn(k_val, k_scale)
-    else:
-        # Eager host-scalar division multiplies by a rounded FP32 reciprocal.
-        k_val = k_val * tl.div_rn(1.0, k_scale)
-    k_val = k_val.to(src_k_ptr.dtype.element_ty)
+    k_val = tl.load(src_k_row_ptr, mask=mask_elem, other=0)
+    k_val = _div_kv_scale(k_val, k_scale, K_SCALE_IS_TENSOR, src_k_ptr.dtype.element_ty)
     k_val = _saturate_to_fp8_range(k_val, FP8_MAX, src_k_ptr.dtype.element_ty)
     k_val = k_val.to(dst_k_ptr.dtype.element_ty)
-
-    v_val = tl.load(src_v_row_ptr, mask=mask_elem, other=0).to(tl.float32)
-    if V_SCALE_IS_TENSOR:
-        v_scale = v_scale.to(src_v_ptr.dtype.element_ty).to(tl.float32)
-        v_val = tl.div_rn(v_val, v_scale)
-    else:
-        v_val = v_val * tl.div_rn(1.0, v_scale)
-    v_val = v_val.to(src_v_ptr.dtype.element_ty)
+    v_val = tl.load(src_v_row_ptr, mask=mask_elem, other=0)
+    v_val = _div_kv_scale(v_val, v_scale, V_SCALE_IS_TENSOR, src_v_ptr.dtype.element_ty)
     v_val = _saturate_to_fp8_range(v_val, FP8_MAX, src_v_ptr.dtype.element_ty)
     v_val = v_val.to(dst_v_ptr.dtype.element_ty)
 
     tl.store(dst_k_row_ptr, k_val, mask=mask_elem)
     tl.store(dst_v_row_ptr, v_val, mask=mask_elem)
+
+
+# debug=True keeps the slot bound check in normal builds, as in store_cache.
+@triton.jit(debug=True)
+def _store_cache_fp8_kernel(
+    k_ptr,
+    v_ptr,
+    k_cache_ptr,
+    v_cache_ptr,
+    loc_ptr,
+    k_scale,
+    v_scale,
+    k_stride_t,
+    k_stride_h,
+    v_stride_t,
+    v_stride_h,
+    k_cache_stride,
+    v_cache_stride,
+    size_limit,
+    HEADS: tl.constexpr,
+    DK: tl.constexpr,
+    DV: tl.constexpr,
+    K_IS_SCALED: tl.constexpr,
+    V_IS_SCALED: tl.constexpr,
+    K_SCALE_IS_TENSOR: tl.constexpr,
+    V_SCALE_IS_TENSOR: tl.constexpr,
+):
+    """``HEADS`` heads of one token per program (see store_cache_fp8)."""
+    # int64 row offsets: in int32, a long prompt's K/V rows (views into a wide qkv
+    # row) and slots past 2 GiB of the per-layer pool overflow.
+    t = tl.program_id(0).to(tl.int64)
+    loc = tl.load(loc_ptr + t).to(tl.int64)
+    tl.device_assert(
+        loc >= 0 and loc < size_limit, "store_cache_fp8: slot out of range"
+    )
+    if loc == 0:
+        return
+    if K_SCALE_IS_TENSOR:
+        k_scale = tl.load(k_scale)
+    if V_SCALE_IS_TENSOR:
+        v_scale = tl.load(v_scale)
+
+    # No clamp before the casts: Triton's e4m3 cast saturates on CUDA, as eager's.
+    h = (tl.program_id(1) * HEADS + tl.arange(0, HEADS))[:, None]
+    dk = tl.arange(0, DK)[None, :]
+    k = tl.load(k_ptr + t * k_stride_t + h * k_stride_h + dk)
+    if K_IS_SCALED:
+        k = _div_kv_scale(k, k_scale, K_SCALE_IS_TENSOR, k_ptr.dtype.element_ty)
+    tl.store(
+        k_cache_ptr + loc * k_cache_stride + h * DK + dk,
+        k.to(k_cache_ptr.dtype.element_ty),
+    )
+    dv = tl.arange(0, DV)[None, :]
+    v = tl.load(v_ptr + t * v_stride_t + h * v_stride_h + dv)
+    if V_IS_SCALED:
+        v = _div_kv_scale(v, v_scale, V_SCALE_IS_TENSOR, v_ptr.dtype.element_ty)
+    tl.store(
+        v_cache_ptr + loc * v_cache_stride + h * DV + dv,
+        v.to(v_cache_ptr.dtype.element_ty),
+    )
+
+
+# A custom op, so torch.compile sees K/V cache writes: traced as a raw Triton
+# launch, functionalization clones both caches on every call.
+@register_custom_op(mutates_args=["k_cache", "v_cache"])
+def store_cache_fp8(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    indices: torch.Tensor,
+    k_scale: Optional[torch.Tensor] = None,
+    v_scale: Optional[torch.Tensor] = None,
+    *,
+    k_scale_host: float = 1.0,
+    v_scale_host: float = 1.0,
+    size_limit: int = 0,
+) -> None:
+    """``store_cache`` for an e4m3 cache fed BF16/FP16 K/V: divide by the scale,
+    cast and scatter in one launch, byte-identical to the eager
+    ``x.div_(scale).to(float8_e4m3fn)`` followed by ``store_cache``.
+
+    Coverage: CUDA SM89+ (Triton has no FP8 conversion below), e4m3 only (an
+    eager e5m2 cast overflows to inf, this one saturates), token-major slot rows,
+    power-of-two head dims. ``set_kv_buffer_prefix_valid_tiled_fp8`` is the
+    variant for a padded [batch, block] slot table; it has no padding slot,
+    bounds check, strided source or asymmetric K/V width.
+
+    Args:
+        k (torch.Tensor): Keys [tokens, heads, DK], contiguous in the last dim.
+        v (torch.Tensor): Values [tokens, heads, DV], contiguous in the last dim.
+        k_cache (torch.Tensor): Key cache rows [slots, ...], one byte an element.
+        v_cache (torch.Tensor): Value cache rows [slots, ...].
+        indices (torch.Tensor): Slot of each token, contiguous. Slot 0 is the
+            reserved padding slot: writes to it are skipped.
+        k_scale (torch.Tensor): 0-dim CUDA key scale; ``k_scale_host`` when None.
+        v_scale (torch.Tensor): 0-dim CUDA value scale; ``v_scale_host`` when None.
+        k_scale_host (float): Host key scale, 1.0 for no scale.
+        v_scale_host (float): Host value scale, 1.0 for no scale.
+        size_limit (int): Valid slot bound, the cache row count when 0. A slot
+            outside [0, size_limit) fails a device assert.
+    """
+    n, h, dk = k.shape
+    dv = v.shape[-1]
+    if n == 0:
+        return
+    # The largest power of two that divides the head count, in blocks of at most
+    # 1024 elements: larger ones slow down small decode batches (few programs, each
+    # with more to do), smaller ones long prefills (launch overhead).
+    heads = min(h & -h, max(1, 1024 // max(dk, dv)))
+    # Typed here, not by the caller: given a dtype view as the mutated argument,
+    # torch.compile clones the cache again.
+    k_cache = k_cache.view(torch.float8_e4m3fn)
+    v_cache = v_cache.view(torch.float8_e4m3fn)
+    _store_cache_fp8_kernel[(n, h // heads)](
+        k,
+        v,
+        k_cache,
+        v_cache,
+        indices,
+        k_scale_host if k_scale is None else k_scale,
+        v_scale_host if v_scale is None else v_scale,
+        k.stride(0),
+        k.stride(1),
+        v.stride(0),
+        v.stride(1),
+        k_cache.stride(0),
+        v_cache.stride(0),
+        size_limit or k_cache.shape[0],
+        HEADS=heads,
+        DK=dk,
+        DV=dv,
+        K_IS_SCALED=k_scale is not None or k_scale_host != 1.0,
+        V_IS_SCALED=v_scale is not None or v_scale_host != 1.0,
+        K_SCALE_IS_TENSOR=k_scale is not None,
+        V_SCALE_IS_TENSOR=v_scale is not None,
+        num_warps=4,
+    )
 
 
 @triton.jit
