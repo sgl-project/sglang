@@ -349,10 +349,16 @@ class Envs:
     SGLANG_ENABLE_TORCH_INFERENCE_MODE = EnvBool(False)
     # Explicit child values override this default for megakernel runtime optimizations.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION = EnvBool(False)
+    _nv_mega_default = SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
     # Kimi K3.1 GB300 runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION = EnvBool(False)
     # Kimi K3.1 MI35x runtime optimizations; explicitly set children win.
     SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
+
+    # ===================================================================
+    # Diffusion Cache-DiT
+    # ===================================================================
+    SGLANG_CACHE_DIT_ADAPTIVE_RDT = EnvBool(False)
 
     # ===================================================================
     # Model configuration, discovery, and weight loading
@@ -580,6 +586,7 @@ class Envs:
     SGLANG_MEM_PROFILE_MAX_ENTRIES = EnvInt(100000)
     SGLANG_OTLP_EXPORTER_SCHEDULE_DELAY_MILLIS = EnvInt(500)
     SGLANG_OTLP_EXPORTER_MAX_EXPORT_BATCH_SIZE = EnvInt(64)
+    SGLANG_TRACE_DECODE_MAX_STEPS = EnvInt(-1)
     SGLANG_TRACE_ASYNC = EnvBool(False)
     SGLANG_TRACE_ASYNC_FLUSH_THRESHOLD = EnvInt(100)
     SGLANG_ENABLE_REQUEST_TRACE_LEVEL = EnvBool(False)
@@ -674,6 +681,12 @@ class Envs:
     SGLANG_DSPARK_EMBED_IN_GRAPH = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_BF16 = EnvBool(True)
     SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD = EnvBool(True)
+    # Run the Mistral Large 4 DSpark draft's BF16 projections as block-FP8 copies
+    # built at load (SM100 DeepGEMM UE8M0).
+    SGLANG_DSPARK_DRAFT_FP8 = EnvBool(True)
+    # Mistral Large 4 DSpark with the draft KV ring: static verify epilogue, fused
+    # accept tail and sampling accept graph.
+    SGLANG_ML4_DSPARK_STATIC_RUNTIME = EnvBool(True)
     # Walk a vanilla rank-256 markov head with the fused int8 kernel in the folded
     # draft graph (sm_90, graph buckets bs <= 64); near-tie draft tokens can differ
     # from the bf16 walk.
@@ -694,19 +707,16 @@ class Envs:
     SGLANG_DSPARK_CONFIDENCE_RELAY_LAG_STEPS = EnvInt(2)
     # DSpark static verify: the verify graph scatters new seq lens and the bonus into
     # the FutureMap's slots; the host skips those scatters for folded accepts.
-    SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    # DSpark target verify: a pre-planned replay skips re-copying input_ids / positions
-    # the plan-time load already copied from the same tensors.
-    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_DSV41_DSPARK_POST_FOLD = EnvBool(_nv_mega_default)
+    # Only idle DP ranks pre-plan DSpark target verify. On replay, skip copying
+    # input_ids and positions again when the plan loaded the same tensors.
+    SGLANG_OPT_DSV41_DSPARK_SKIP_PREFILLED_INPUTS = EnvBool(_nv_mega_default)
+    # DSpark: reuse host scratch buffers for match-expected simulated acceptance draws
+    # instead of allocating per-step CPU tensors.
+    SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN = EnvBool(_nv_mega_default)
     # Sampled DSpark verify accepts draw with block-wise rejection (blockwise_rejection.py:
     # exact in law, counter-based draws agree across TP ranks) instead of the classic kernel.
-    SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_DSV41_BLOCKWISE_REJECTION = EnvBool(_nv_mega_default)
 
     # ===================================================================
     # Memory pools and KV-cache sizing
@@ -1081,7 +1091,10 @@ class Envs:
     # TODO(yangminl): remove SGLANG_STAGING_USE_TORCH and the torch fallback in
     # staging_buffer.py once Triton kernels are fully validated in production.
     SGLANG_STAGING_USE_TORCH = EnvBool(False)
-    SGLANG_MOONCAKE_CUSTOM_MEM_POOL = EnvStr(None)
+    # KV-cache allocator for PD transfer; shared by the Mooncake and NIXL backends.
+    SGLANG_CUSTOM_MEM_POOL = EnvStrWithAlias(
+        None, deprecated_name="SGLANG_MOONCAKE_CUSTOM_MEM_POOL"
+    )
     # Opt-in limit for the number of KV cache indices represented by one
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
@@ -1175,14 +1188,16 @@ class Envs:
     SGLANG_MORI_RECV_BOUND = EnvBool(False)
     # MXFP4 trtllm-gen MoE: deferred-finalize calls above 32 rows pass the finalized
     # output shape, so they hit FlashInfer's tuned tactics (off: only 97-384 rows do).
-    SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_MXFP4_DEFERRED_FINALIZED_SHAPE = EnvBool(_nv_mega_default)
     # MXFP4 trtllm-gen MoE on SM100 / SM103: calls with <= 256 tokens run the JIT
     # routing + persistent FC1 / FC2 kernels (kernels/ops/moe/mxfp4_decode_moe.py) on
     # every layer whose shape, activation (SiTU, or SwiGLU with a limit) and MXFP8
     # activations they cover; anything else runs flashinfer.
     SGLANG_USE_CUDA_MXFP4_DECODE_MOE = EnvBool(False)
+    # Kimi K3.1 full-expert (TP=1/EP=1 or DWDP) MXFP4 MoE on SM100 / SM103:
+    # self-contained CUDA JIT path with no FlashInfer dependency (<= 256 tokens ->
+    # mxfp4_decode_moe, 257..65536 tokens -> mxfp4_prefill_moe).
+    SGLANG_USE_CUDA_MXFP4_PREFILL_MOE = EnvBool(False)
     # Manual MoE input row limit (EPv1 and EPv2); 0 leaves it to SGLANG_MORI_RECV_BOUND.
     SGLANG_MORI_MOE_MAX_INPUT_TOKENS = EnvInt(0)
 
@@ -1197,9 +1212,56 @@ class Envs:
     # vendored tlx.ops.norm_residual_norm (sglang.kernels.ops.layernorm.tlx) instead of the fused Triton kernel,
     # and the fused unpooler + FFN boundary (2-16 rows) runs the TLX mm before it. Needs TLX (uTLX or fbtriton).
     SGLANG_USE_TLX_BOUNDARY_NORM = EnvBool(False)
+    # gfx950 ROCm Muse Spark: the decode / target-verify QK norm, RoPE and FP8 KV-cache store run the vendored
+    # tlx.ops.qk_norm_rope_kv_cache (plain Triton) at any row count instead of the Triton qk_norm_rope_cache.
+    SGLANG_USE_TLX_QK_NORM_ROPE = EnvBool(False)
+    # gfx950 ROCm Muse Spark: from 512 rows (prefill), the attention output's weightless per-head RMSNorm x sigmoid
+    # gate runs the vendored tlx.ops.rmsnorm_gate (plain Triton) instead of the fused Triton kernel.
+    SGLANG_USE_TLX_RMSNORM_GATE = EnvBool(False)
+    # gfx950 ROCm Muse Spark: sliding-window decode attention from 4 rows runs the vendored TLX
+    # tlx.ops.paged_attention_decode with the output norm-gate folded in. Needs TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_PAGED_DECODE = EnvBool(False)
+    # gfx950 ROCm Muse Spark A4W4 MoE: up to 64 rows, the stage-1 prologue runs as one launch of the vendored
+    # tlx.ops.moe_mxfp4_sort_quant (plain Triton), bit-exact with the AITER sequence on every byte the GEMMs read.
+    SGLANG_USE_TLX_MOE_SORT_QUANT = EnvBool(False)
     # gfx950 ROCm Muse Spark: FP32 MoE router logits outside the shared router + pooler front run the vendored
     # tlx.ops.router_gemm (plain Triton) on an [E, K] copy of each router weight, 8 MiB per MoE layer.
     SGLANG_USE_TLX_ROUTER_GEMM = EnvBool(False)
+    # gfx950 ROCm Muse Spark fused split-K projections (SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK): the GEMM main loop on
+    # TLX direct-to-LDS loads; =0 runs the Triton tl.dot loop. Same bits either way, so this is a pure A/B switch.
+    # Falls back to Triton without TLX (uTLX or fbtriton).
+    SGLANG_USE_TLX_SPLITK_LOOP = EnvBool(True)
+    # gfx950 ROCm, 2/4/8-rank groups: bf16 out-of-place all-reduces up to SGLANG_TLX_ALLREDUCE_MAX_BYTES run the
+    # vendored tlx.ops one-stage all-reduce (srt/distributed/device_communicators/tlx_all_reduce.py) instead of
+    # aiter's custom all-reduce (ar_ll_gfx9 / cross_device_reduce_1stage / 2stage). Larger messages stay on aiter.
+    # Needs TLX that keeps volatile spin loops (uTLX 3.9.0.post8 or later, or fbtriton); otherwise aiter stays on.
+    SGLANG_USE_TLX_ALLREDUCE = EnvBool(False)
+    SGLANG_TLX_ALLREDUCE_MAX_BYTES = EnvInt(128 * 1024)
+    # gfx950 ROCm sequence-parallel prefill (rocm_muse_spark/sequence_parallel.py): the Ulysses all-to-alls, the expert
+    # output reduce-scatters and the token-shard all-gathers up to SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES per rank run the
+    # vendored tlx.ops collectives (kernels/ops/communication/tlx_{all_to_all,reduce_scatter,all_gather}.py) instead of
+    # RCCL / aiter. Their symmetric workspace holds SGLANG_TLX_SP_WORKSPACE_MB of input per rank (twice that
+    # allocated): 160 fits the reduce-scatter of a 16K-token chunk. Larger transfers stay on RCCL / aiter. Pulled
+    # reads are link-bound from about 8 MB per rank, where RCCL's all-gather is faster.
+    SGLANG_USE_TLX_SP_COLLECTIVES = EnvBool(False)
+    SGLANG_TLX_SP_WORKSPACE_MB = EnvInt(160)
+    SGLANG_TLX_SP_ALL_GATHER_MAX_BYTES = EnvInt(4 << 20)
+    # gfx950 ROCm Muse Spark: the same router logits feed the vendored tlx.ops.moe_routing (sigmoid top-k with the
+    # correction bias), which sums router_gemm's split-K partials itself, in place of the fused routing op. Implies
+    # the TLX router GEMM. Plain Triton plus TLX layouts: needs TLX (uTLX 3.9.0.post6+ or fbtriton).
+    SGLANG_USE_TLX_MOE_ROUTING = EnvBool(False)
+    # gfx950 ROCm Muse Spark at TP8 = EP8: each rank also keeps 1/8 of every MXFP4 expert, and decode steps of 1-64
+    # rows run the experts, the unpooler, its all-reduce and the FFN boundary in one tlx.ops.tpmoe_mxfp4 launch
+    # (sglang.srt.rocm_muse_spark.tlx_decode_moe). Needs fbtriton's TLX.
+    SGLANG_USE_TLX_TP_MOE = EnvBool(False)
+    # gfx950 ROCm Muse Spark at TP8 = EP8: decode steps of 1-64 rows run the output projection, its all-reduce, the
+    # attention boundary and the MoE routing front end in one tlx.ops.mm_all_reduce_norm_residual_norm launch.
+    # Needs TLX: fbtriton, or uTLX 3.9.0.post8+ for boundaries without a residual gate.
+    SGLANG_USE_TLX_ATTN_BOUNDARY_ROUTE = EnvBool(False)
+    # gfx950 ROCm Muse Spark: other decode steps of up to 8 rows sum the output projection's partials and run the
+    # attention boundary in one tlx.ops.all_reduce_norm_residual_norm launch. Needs TLX (uTLX 3.9.0.post8+ or
+    # fbtriton).
+    SGLANG_USE_TLX_ALL_REDUCE_BOUNDARY = EnvBool(False)
     # Set by someone bisecting a numerical or performance regression to an
     # online-FP8 linear on gfx1250, to take the Triton tile out of the picture
     # without rebuilding. The tile is on by default because hipBLASLt ships no
@@ -1217,6 +1279,11 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
+    # User policy: off keeps the in-tree HC mix (BLAS + Triton, or the FlyDSL fused site).
+    # Set 1 when serving a Qwen4-Exp model (Qwen3.8-Flash-Next, HC = 4) on gfx950 and you
+    # accept mix outputs that differ from that path by bf16 rounding, for the gfx950 Gluon
+    # mix kernels on decode rows past the fused site and on prefill rows. The default stays off.
+    SGLANG_ROCM_GFX950_HC = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
@@ -1266,6 +1333,10 @@ class Envs:
     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
     SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
+    # gfx950 DeepSeek-V4 TP MoE (no EP, no a2a), 1-16384 rows: the router gate (or the fused
+    # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
+    # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
+    SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1380,6 +1451,11 @@ class Envs:
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
     # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
+    # User policy: off keeps the FLA Triton GDN chunk prefill. Set 1 when serving a GDN model
+    # with 128-dim heads (Qwen3.8-Flash-Next) on gfx950 and you accept outputs and prefix-cache
+    # states that differ from FLA by bf16 rounding, for the gfx950 Gluon chunk prefill;
+    # prefix-cache tracking then uses packed state checkpoints. The default stays off.
+    SGLANG_ROCM_GFX950_GDN_PREFILL = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
@@ -1412,11 +1488,29 @@ class Envs:
     # --decode-attention-backend triton; gfx1250 with bf16 activations, no DCP
     # and qk_rope_head_dim > 0, else startup raises). "auto" is "triton" there,
     # else "asm". Explicit values are honored as-is.
+    # On gfx1250, "asm" runs fp8 MLA decode on aiter's non-persistent page-64
+    # asm kernel. That kernel reads seg-packed KV pages, so "asm" also switches
+    # the MLA pool to that layout; every pool reader and writer must go through
+    # the pool. Under DCP each rank keeps its token-interleaved shard in that
+    # layout and returns the LSE for the cross-rank merge; there "auto" also
+    # resolves to "asm" but keeps the DCP asm decode on token-major pages, so
+    # only an explicit "asm" selects this kernel. Startup raises unless:
+    # --attention-backend aiter for prefill and decode, fp8_e4m3 KV, page size
+    # 64, a 512 + 64 latent, 8/16/32/64/128 heads per rank (gathered over the
+    # DCP group), no speculative decoding, sliding window or sinks, no host KV
+    # pool (HiCache, decode KV offload, host_pool retraction), and no PD
+    # disaggregation.
     SGLANG_AITER_MLA_DECODE_BACKEND = EnvStr("auto")
     # Select the AITER MLA kernel for target verify, "asm" or "gluon".
     SGLANG_AITER_MLA_VERIFY_BACKEND = EnvStr("asm")
     # Let aiter plan the KV splits for the asm persistent MLA decode.
     SGLANG_AITER_MLA_AUTO_KV_SPLITS = EnvBool(False)
+    # KV splits per sequence for the gfx1250 page-64 asm MLA decode; 0 sizes it
+    # from the batch size.
+    SGLANG_AITER_MLA_GFX1250_ASM_SPLITS = EnvInt(0)
+    # Its fp8 Q scale: 1 casts Q unscaled (as the gfx950 asm path does),
+    # 0 takes a dynamic per-tensor scale at the cost of a reduction per layer.
+    SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q = EnvBool(True)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
@@ -1515,6 +1609,9 @@ class Envs:
     # ===================================================================
     SGLANG_INT4_WEIGHT = EnvBool(False)
     SGLANG_CPU_QUANTIZATION = EnvBool(False)
+    # Enable CPU MXFP4 W4A8 optimization (VNNI4 per-channel folded INT8 via
+    # AMX-INT8 / AVX-512 VNNI). Set to 0 to fall back to MXFP4 W4A16 (VNNI2 BF16).
+    SGLANG_ENABLE_CPU_MXFP4_W4A8 = EnvBool(True)
     SGLANG_FORCE_FP8_MARLIN = EnvBool(False)
     # Cache BF16 expansions of Hopper group32 FP8 weights for larger GEMMs.
     # Disable to save the additional weight memory or allow online updates.
@@ -1695,6 +1792,9 @@ class Envs:
     SGLANG_TORCH_DYNAMIC_SHAPE = EnvBool(False)
     # torch.compile backend for CPU graphs (defaults to "inductor"; "eager" or "aot_eager" for debugging)
     SGLANG_CPU_GRAPH_COMPILE_BACKEND = EnvStr("inductor")
+    # Skip Dynamo guard re-evaluation when replaying static captured CPU decode graphs.
+    # UNSAFE: requires replay inputs (shape, dtype, stride, control flow) to match capture exactly.
+    SGLANG_CPU_GRAPH_SKIP_GUARD_EVAL_UNSAFE = EnvBool(False)
     SGLANG_TRITON_DECODE_SPLIT_TILE_SIZE = EnvInt(256)
 
     # ===================================================================
@@ -1841,6 +1941,11 @@ class Envs:
     # all-vm, ppu_10, ppu_15, vm_10, vm_15. "native" builds for the local
     # device only, matching how the nvcc path pins -gencode to this GPU.
     SGLANG_SAIL_GPU_ARCH = EnvStr("native")
+    # Shared SAIL PLA switch for GDN/KDA prefill and existing decode/MTP
+    # paths. handle_sail_backends enables it when PLA imports; an explicit 0
+    # keeps the community kernels. State/Graph compatibility guards and
+    # explicitly selected non-Triton GDN prefill backends still apply.
+    SGLANG_SAIL_PLA = EnvBool(False)
 
     # Per-file overrides for packaged MoE LoRA plans, tiles, and base GEMM configs.
     SGLANG_LORA_MOE_CONFIG_DIR = EnvStr(None)
@@ -1864,6 +1969,13 @@ class Envs:
     SGLANG_DEEPEP_LL_COMBINE_SEND_NUM_SMS = EnvInt(32)
     SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO = EnvBool(False)
     SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP = EnvBool(True)
+
+    # MSCCL++ EP
+    # Use direct-send combine instead of the default rank-local reduction.
+    SGLANG_MSCCLPP_ENABLE_DIRECT_SEND = EnvBool(False)
+    # Retain SM capacity for shared-expert work by reducing the rank-major
+    # combine grid while keeping the full dispatch grid.
+    SGLANG_MSCCLPP_ENABLE_SHARED_EXPERTS_OVERLAP = EnvBool(False)
     # Force dynamic Waterfill with runtime EP all-reduce instead of the default
     # static local-batch path.
     SGLANG_DISABLE_STATIC_WATERFILL = EnvBool(False)
@@ -1884,9 +1996,7 @@ class Envs:
     SGLANG_MOE_DEFERRED_FINALIZE_MAX_TOKENS = EnvInt(192)
     # Let the CuTe DSL fused MoE finalize consume expert-parallel handoffs.
     # Unset follows the NVIDIA runtime master; an explicit value wins.
-    SGLANG_OPT_CUTEDSL_EP_DEFERRED_FINALIZE = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_CUTEDSL_EP_DEFERRED_FINALIZE = EnvBool(_nv_mega_default)
     # DeepSeek/GLM MoE (deepseek_v2.py): quantize the (dp-gathered) MoE input
     # to per-token-group-128 fp8 ONCE and feed both the fused shared-expert
     # GEMM (cutlass w8a8 linear) and the routed experts' triton fused runner,
@@ -1915,6 +2025,7 @@ class Envs:
     # the tuned production path); the Triton path is bit-exact on DeepSeek-V3.2 e2e
     # and benchmarks at parity, so this is a consolidation escape hatch, not a perf flip.
     SGLANG_OPT_USE_JIT_KERNEL_GROUPED_TOPK = EnvBool(False)
+    # ROCm and XPU only: CUDA always runs the top-k v2 kernel for sparse-attention top-k.
     SGLANG_OPT_USE_TOPK_V2 = EnvBool(True)
     # Exactness of the top-k v2 kernel, compiled in once per process: 0 fast (an
     # overflowing threshold bin keeps an arbitrary subset; opt-in), 1 exact (values
@@ -1988,13 +2099,14 @@ class Envs:
     # on links that can drive more channels.
     SGLANG_DETERMINISTIC_NCCL_NCHANNELS = EnvInt(8)
     # FlashInfer's batch-invariant kernels under the deterministic and
-    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the MXFP8
-    # activation quantizer and the dense MXFP8 GEMM. False returns to the
-    # previous kernels (DeepGEMM/Triton for BF16; the previous quantizer and the
-    # pinned GEMM tactic for MXFP8).
+    # batch-invariant modes on SM100/SM103/SM107: the BF16 GEMM, the BF16 MoE,
+    # the MXFP8 activation quantizer and the dense MXFP8 GEMM. False returns to
+    # the previous kernels (DeepGEMM/Triton for BF16 GEMM, Triton for BF16 MoE;
+    # the previous quantizer and the pinned GEMM tactic for MXFP8).
     SGLANG_ENABLE_DETERMINISTIC_FLASHINFER_BI_KERNELS = EnvBool(True)
     # ROCm: only an explicit value is read; unset means on only for single-node
-    # gfx1250 SPX TP2/TP4 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
+    # gfx1250 SPX TP2/TP4 and partition-pair TP4/TP6/TP8, and multi-node
+    # partition-pair TP12/TP16 (_use_custom_all_reduce_v2 in custom_all_reduce.py).
     SGLANG_OPT_USE_CUSTOM_ALL_REDUCE_V2 = EnvBool(True)
     # ROCm CustomAllReduceV2 workspace sharing: auto, fabric or posix_fd
     SGLANG_HIP_VMM_HANDLE_TYPE = EnvStr("auto")
@@ -2035,26 +2147,18 @@ class Envs:
     SGLANG_ENABLE_METADATA_GLUE_GRAPH = EnvBool(False)
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
-    SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(_nv_mega_default)
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
-    SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(_nv_mega_default)
     # Once the scheduler's event loop starts, serve EnvField reads from a memo
     # (freeze_env_reads). Opt-in: torch.compile traces EnvField.get, so a function
     # compiled before the freeze and called outside graph replay recompiles once at
     # the freeze and again whenever a new variable enters the memo.
-    SGLANG_OPT_FREEZE_ENV_READS = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_FREEZE_ENV_READS = EnvBool(_nv_mega_default)
     # Runtime optimizations that follow SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.
     # The fused small-field copy gives each field its own blocks and moves aligned fields in 16 B units.
-    SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SMALL_FIELD_COPY_VECTORIZED = EnvBool(_nv_mega_default)
     # Verify input staging, bit-identical: reuse last round's mamba track indices while their
     # inputs are unchanged, and skip the replay-time input_ids / positions copies that the
     # same-stream pre-planned load_batch already made.
@@ -2064,40 +2168,26 @@ class Envs:
     # The post-verify graphs' per-round input load as one small_field_copy launch that also
     # reads the injected acceptance length from its pinned host slot (bit-identical); needs
     # SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH.
-    SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD = EnvBool(_nv_mega_default)
     # A topk-1 chain against TRT-LLM MHA, which masks the draft window itself, is built
     # with build_chain_tree instead of a full-context tree mask.
-    SGLANG_OPT_TRTLLM_MHA_CHAIN_VERIFY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_TRTLLM_MHA_CHAIN_VERIFY = EnvBool(_nv_mega_default)
     # A verify whose requests all sample with a finite top-k within the compact limit
     # samples on that support (eagle_sample's compact branch), graphed or eager.
-    SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING = EnvBool(_nv_mega_default)
     # The compact verify support's full-distribution top-p bound in two split-row
     # launches (the bound differs from the compiled one by fp32 summation order).
     SGLANG_OPT_SPEC_FUSED_TOP_P_MASS = EnvBool(False)
     # A sampled verify result (predict, accept_index, num_correct_drafts) is one int32
     # buffer, broadcast to the TP group once.
-    SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST = EnvBool(_nv_mega_default)
     # The scheduler's per-pass TP syncs (request broadcast size, HiCache ready counts)
     # through a shared-memory table when the group shares a host (shm_tag_exchange.py).
-    SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SCHEDULER_SHM_SYNC = EnvBool(_nv_mega_default)
     # With SGLANG_OPT_SCHEDULER_SHM_SYNC, a group across hosts exchanges per host and only
     # the host leaders meet (HierTagExchange); with two hosts, optionally over one TCP link.
-    SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
-    SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST = EnvBool(_nv_mega_default)
+    SGLANG_OPT_SCHEDULER_SHM_SYNC_LEADER_TCP = EnvBool(_nv_mega_default)
     # PD decode optimizations follow the shared switch unless explicitly disabled.
     SGLANG_ENABLE_NV_MEGA_PDDEC_RUNTIME_OPTIMIZATION = EnvBool(True)
     # Reuse the resolved CPU sequence lengths for FlashInfer draft planning,
@@ -2111,14 +2201,16 @@ class Envs:
     # on by default wherever it is supported.
     SGLANG_DISABLE_DFLASH2_FUSED_SELECT = EnvBool(False)
     # The DFLASH draft KV ring (speculative/dflash_draft_ring.py); resolved at
-    # startup to off where it does not fit, unless set explicitly.
+    # startup to off where it does not fit, unless set explicitly (also on for
+    # Mistral Large 4 DSpark on SM100 trtllm_mha outside PD).
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
+    # The same ring for a GQA DSpark draft on ROCm's Triton draft backend
+    # (dspark_components/dspark_draft_ring_hip.py); startup fails where it does not fit.
+    SGLANG_ENABLE_DSPARK_DRAFT_KV_RING = EnvBool(False)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
-    SGLANG_OPT_DFLASH_SPARSE_VERIFY = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_DFLASH_SPARSE_VERIFY = EnvBool(_nv_mega_default)
     # Disable the compact-slot SWA window lookup for compact MLA drafts.
     SGLANG_DISABLE_DFLASH_COMPACT_SWA_WINDOW = EnvBool(False)
     # Gather DFLASH candidate top-k in one multicast all-gather.
@@ -2267,9 +2359,7 @@ class Envs:
     SGLANG_MEMORY_SAVER_CUDA_GRAPH = EnvBool(False)
     # Graph-input fill fast paths: skip the padding reset of an unpadded replay and copy
     # one dense integer dtype pair with a single foreach launch.
-    SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_CUDA_GRAPH_FILL_FAST_PATH = EnvBool(_nv_mega_default)
     # Reuse wholly-free graph-pool segments for step-local eager allocations.
     SGLANG_ENABLE_GRAPH_POOL_BORROW = EnvBool(False)
     # Mint capture's measured footprint as one span so the graph pool is carved
@@ -2288,9 +2378,7 @@ class Envs:
     # Experimental: breakable prefill CUDA graphs capture the Triton GDN extend
     # instead of breaking at every GDN layer (layers/attention/linear/
     # gdn_prefill_graph.py).
-    SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND = EnvBool(_nv_mega_default)
     # Sequences a captured GDN extend bucket accepts (at most the request pool); a
     # larger prefill batch runs the step eagerly. Bounds the padded grids and scratch.
     SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS = EnvInt(128)
@@ -2457,7 +2545,8 @@ class Envs:
     # attention-TP group and all-gather the selections, instead of every rank
     # scoring every row. Identical to the replicated path under fp32 logits;
     # bf16 logits vary with the tile's row count, so picks near the selection
-    # floor can differ there.
+    # floor can differ there. Also shard SM120 ratio-1 verify candidates
+    # with static verification, deterministic top-k v2 and overlap disabled.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
@@ -2566,28 +2655,20 @@ class Envs:
     SGLANG_OPT_FUSE_WQA_WKV = EnvBool(True)
     # DSpark decode: build the verify window and the draft anchor column in one
     # launch instead of two adds, assign_extend_cache_locs and a copy.
-    SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE = EnvBool(_nv_mega_default)
     # DSpark folded draft: the draft graph's tail writes [anchor | draft tokens]
     # into the sampler's own buffer, so the step skips its eager concat.
-    SGLANG_OPT_DSV41_DSPARK_MID_FOLD = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_DSV41_DSPARK_MID_FOLD = EnvBool(_nv_mega_default)
     # Decode / verify graph replays whose metadata glue graph is captured skip the
     # replay ForwardBatch view (the graph reads slots and buffers by address).
-    SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_SKIP_GLUED_REPLAY_VIEW = EnvBool(_nv_mega_default)
     # Spec decode prep (DFlash family only so far): when a step must allocate KV pages,
     # give every request this many pages of headroom in the same allocation (capped
     # at 8; 0 = off). Skipped when free pages are low and under HiSparse.
     SGLANG_OPT_SPEC_DECODE_HEADROOM_PAGES = EnvInt(2)
     # DSpark static verify: record the post-verify engram history commit in the
     # target-verify CUDA graph (epilogue) instead of launching it after the replay.
-    SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(
-        SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.get
-    )
+    SGLANG_OPT_DSV41_POST_FORWARD_CUDA_GRAPH = EnvBool(_nv_mega_default)
     SGLANG_OPT_USE_MULTI_STREAM_OVERLAP = EnvBool(True)
 
     # ===================================================================
@@ -2758,8 +2839,15 @@ class Envs:
     # Target verify full layers on the FlyDSL kernel (exact BF16, 4.75 TB/s at TP4 n8) when flydsl is importable;
     # =0 keeps the Triton pair kernel (SGLANG_ROCM_MUSE_VERIFY_FULL_V2 / _FP8).
     SGLANG_ROCM_MUSE_VERIFY_FLYDSL = EnvBool(True)
+    # Target verify full layers on the vendored tlx.ops paged decode (kernels/ops/attention/muse_verify_tlx.py) ahead of
+    # the FlyDSL kernel; FP8 K / V dequantized to the MFMA type, so close to but not bitwise equal to exact BF16.
+    SGLANG_ROCM_MUSE_VERIFY_TLX = EnvBool(False)
+    # Full-layer extend (prefill) on kernels/ops/attention/muse_extend_tlx.py (TLX port of the Gluon kernel, FP8 Q / P)
+    # instead of the FlyDSL kernel; MI355X, per 16K chunk: 1.05-1.10x the FlyDSL time with a uTLX that has a wave-local
+    # warp_any (1.10-1.22x on older uTLX), same numerics to ~2e-5.
+    SGLANG_ROCM_MUSE_EXTEND_TLX = EnvBool(False)
     # That FlyDSL full-layer verify with a length-balanced split-KV work list (equal KV chunks per program instead of
-    # equal splits per request), from 4 requests at 4 KV heads per rank and 8 at 2.
+    # equal splits per request), from 3 requests.
     SGLANG_ROCM_MUSE_VERIFY_BALANCED = EnvBool(True)
     # Sliding-layer verify on the FlyDSL kernel (fixed splits over the window), from 16 requests at 4 KV heads per
     # rank and 48 at 2; Triton below.
@@ -2785,6 +2873,10 @@ class Envs:
     # of the packed captures and the group gathers [N, hidden] rows instead of [N, captures x hidden] (not bitwise
     # the projection of the gathered captures; draft context only).
     SGLANG_ROCM_MUSE_DFLASH_FC_TOKEN_SHARD = EnvBool(True)
+    # gfx950: the attention QKV + gate projection (1-32 rows) and the joint router / pooler front (8 and 16 rows) as
+    # one launch each, the split-K GEMM fused with its epilogue (sglang.kernels.ops.gemm.splitk_tile); bitwise equal
+    # to the two-launch path. Main loop: SGLANG_USE_TLX_SPLITK_LOOP.
+    SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK = EnvBool(True)
     # Split-K 17..128-row GEMMs (tiled copy or row-major) for the weight shapes the
     # ROCm Muse Spark model registers (O projection, MoE pooler / unpooler, DFlash draft MLP).
     SGLANG_ROCM_MUSE_DENSE_TILED = EnvBool(True)
@@ -3063,6 +3155,8 @@ class Envs:
         "/tmp/sglang_weight_cache_{device_uuid}.ready"
     )
 
+    del _nv_mega_default
+
 
 envs = Envs()
 EnvField._allow_set_name = False
@@ -3133,8 +3227,8 @@ class _DeprecatedEnv:
 # The single registry for deprecated environment variables, processed once at
 # import by _handle_deprecated_envs(). Add new deprecations here instead of
 # ad-hoc warnings. For a rename where the old name must keep working through a
-# descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
-# deprecation period ends, move the entry to REMOVED_ENVS.
+# descriptor, use EnvBoolWithAlias / EnvIntWithAlias / EnvStrWithAlias instead.
+# Once the deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     name: _DeprecatedEnv(
         note="Only the NVIDIA megakernel plugin runs this path now; the "

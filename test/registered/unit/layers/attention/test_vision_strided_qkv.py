@@ -236,6 +236,51 @@ def test_eager_rotary_keeps_transformers_arithmetic(monkeypatch, single_rank):
     )
 
 
+def test_eager_rotary_bypasses_fused_triton_while_cuda_graph_fuses(
+    monkeypatch, single_rank
+):
+    calls: list[str] = []
+    monkeypatch.setattr(vision, "_is_cuda", True)
+    monkeypatch.setattr(
+        vision,
+        "can_use_fused_qk_neox_rope",
+        lambda q, k, cos, sin: True,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        vision,
+        "apply_fused_qk_neox_rope",
+        lambda q, k, cos, sin: (calls.append("fused"), (q, k))[1],
+        raising=False,
+    )
+    orig_rotate = vision._rotate_in_float
+    monkeypatch.setattr(
+        vision,
+        "_rotate_in_float",
+        lambda x_in, c, s: (calls.append("eager"), orig_rotate(x_in, c, s))[1],
+    )
+
+    head_dim = EMBED_DIM // NUM_HEADS
+    x = torch.randn(1, TOKENS, EMBED_DIM, dtype=torch.bfloat16)
+    cos = torch.ones(TOKENS, head_dim // 2, dtype=torch.float32)
+    sin = torch.zeros(TOKENS, head_dim // 2, dtype=torch.float32)
+
+    # diffusion encoders pass eager_rotary=True and must bypass fused Triton RoPE
+    layer_eager = _build(_RecordingBackend(), eager_rotary=True).bfloat16()
+    with torch.no_grad():
+        layer_eager(x, cu_seqlens=CU_SEQLENS, position_embeddings=(cos, sin))
+    assert calls == ["eager", "eager"]
+
+    # CUDA-graph serving sets SGLANG_VIT_ENABLE_CUDA_GRAPH=1 with eager_rotary=False
+    calls.clear()
+    monkeypatch.setenv("SGLANG_VIT_ENABLE_CUDA_GRAPH", "1")
+    layer_cg = _build(_RecordingBackend(), eager_rotary=False).bfloat16()
+    assert layer_cg._rotary_eager is True
+    with torch.no_grad():
+        layer_cg(x, cu_seqlens=CU_SEQLENS, position_embeddings=(cos, sin))
+    assert calls == ["fused"]
+
+
 @pytest.mark.parametrize("cos_dtype", [torch.float32, torch.bfloat16])
 def test_eager_rotary_matches_the_shared_eager_rotary(cos_dtype):
     torch.manual_seed(0)

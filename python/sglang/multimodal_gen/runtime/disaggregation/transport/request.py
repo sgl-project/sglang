@@ -22,7 +22,6 @@ from sglang.multimodal_gen.configs.sample.wan import (
     _wan_1_3b_coefficients,
     _wan_14b_coefficients,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.entrypoints.control_requests import (
     GetDisaggStatsReq,
     ListLorasReq,
@@ -42,10 +41,11 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-from sglang.multimodal_gen.runtime.ipc_array import (
+from sglang.multimodal_gen.runtime.ipc.array import (
     NumpyArrayFileRef,
     TorchTensorFileRef,
 )
+from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     RequestMetrics,

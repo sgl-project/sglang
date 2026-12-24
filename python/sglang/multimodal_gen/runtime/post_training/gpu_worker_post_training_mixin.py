@@ -15,7 +15,7 @@ from sglang.multimodal_gen.runtime.distributed.rank_wire import (
     gather_to_rank,
 )
 from sglang.multimodal_gen.runtime.loader.weight_utils import compute_weights_checksum
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
 )
 from sglang.multimodal_gen.runtime.post_training.tensor_update_checker import (

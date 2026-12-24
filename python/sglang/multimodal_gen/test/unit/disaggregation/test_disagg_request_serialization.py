@@ -26,7 +26,7 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     local_types,
     request_types,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
 from sglang.multimodal_gen.runtime.observability.perf_logger import RequestMetrics
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.srt.observability.trace import TraceReqContext
@@ -196,7 +196,7 @@ def test_invalid_media_fields(field):
 
 
 def test_reject_file_references_inside_diffusion_package():
-    from sglang.multimodal_gen.runtime.ipc_array import NumpyArrayFileRef
+    from sglang.multimodal_gen.runtime.ipc.array import NumpyArrayFileRef
 
     with pytest.raises(ValueError, match="Unexpected media record"):
         decode_message(encode_message(NumpyArrayFileRef("test")), request_types())

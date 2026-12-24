@@ -18,7 +18,7 @@ from setproctitle import setproctitle
 
 from sglang.multimodal_gen.runtime.warmup.request_builder import lighten_warmup_req
 
-from sglang.multimodal_gen.runtime.utils.logging_utils import (  # isort: skip
+from sglang.multimodal_gen.runtime.observability.logging import (  # isort: skip
     globally_suppress_loggers,
 )
 
@@ -60,27 +60,34 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
     save_outputs,
     warm_image_writer,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.auto_residency import (
-    WarmupMemoryRecord,
-    estimate_default_workload_peak_bytes,
-)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     WarmupPhasePeak,
     get_global_component_residency_manager,
     peek_global_component_residency_manager,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseUsageTracker,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup import (
     configure_layerwise_offload_modules,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.types import (
+    WarmupMemoryRecord,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.workload import (
+    estimate_default_workload_peak_bytes,
+)
 from sglang.multimodal_gen.runtime.managers.request_cancel import raise_if_cancelled
 from sglang.multimodal_gen.runtime.managers.request_cancel_error import (
     RequestCancelledError,
 )
-from sglang.multimodal_gen.runtime.managers.request_gc import request_gc
+from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+    request_gc,
+)
+from sglang.multimodal_gen.runtime.observability.logging import configure_logger
 from sglang.multimodal_gen.runtime.observability.metrics import (
     DiffusionMetrics,
     init_metrics,
@@ -125,10 +132,7 @@ from sglang.multimodal_gen.runtime.utils.device_errors import (
     is_out_of_memory_error,
     is_unrecoverable_device_error,
 )
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    configure_logger,
-    init_logger,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.numerics_policy import apply_numerics_policy
 from sglang.multimodal_gen.runtime.utils.process import kill_itself_when_parent_died
 from sglang.srt.environ import third_party_cache_defaults
@@ -361,6 +365,13 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         # settle the import/model-loading GC debt before serving requests, rather
         # than letting the first denoise step trigger a full-heap collection
         gc.collect()
+        if (
+            current_platform.is_cuda()
+            and _device_initialized()
+            and torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+            >= 2 * 1024**3
+        ):
+            torch.cuda.empty_cache()
 
     def release_realtime_session(self, session_id: str) -> OutputBatch:
         """release the session of a realtime connection"""
@@ -1465,7 +1476,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         self._release_warmup_pool_before_serving = False
         if current_platform.is_cpu() or current_platform.is_mps():
             return
-        from sglang.multimodal_gen.runtime.layers.usp import drop_a2a_staging_buffers
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+            drop_a2a_staging_buffers,
+        )
 
         IPC_A2A.drop_staging()
         IPC_A2A_MULTI.drop_staging()

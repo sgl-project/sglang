@@ -12,7 +12,7 @@ from sglang.multimodal_gen.runtime.distributed.rank_wire import (
     broadcast_values,
     gather_to_rank,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     iter_materialized_weights,
 )
 
