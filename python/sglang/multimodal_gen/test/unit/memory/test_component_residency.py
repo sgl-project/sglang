@@ -22,12 +22,11 @@ from sglang.multimodal_gen.runtime.loader.utils import component_residency_bytes
 from sglang.multimodal_gen.runtime.managers.memory_managers import (
     component_manager as component_manager_module,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    component_residency_strategies as residency_strategies,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    breakdown as host_memory_breakdown,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers import (
-    host_memory_breakdown,
-    host_memory_budget,
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
@@ -36,18 +35,21 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     WarmupPhasePeak,
     build_component_residency_strategy,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
+    MemoryOccupationController,
+    _release_device_state,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency import (
+    strategies as residency_strategies,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     ComponentResidencyError,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentOffloadStrategy,
     ComponentResidencyStrategy,
     ResidentStrategy,
     SnapshotOffloadStrategy,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
-    MemoryOccupationController,
-    _release_device_state,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.use_dtype_copies import (
     enter_use_dtype,
