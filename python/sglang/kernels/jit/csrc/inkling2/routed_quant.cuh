@@ -356,7 +356,60 @@ __device__ __forceinline__ void mxfp8_half_block(float const (&x)[16], uint4& va
   exponent_out = uint8_t(exponent);
 }
 
-template <int N>
+template <int K>
+__global__ void __launch_bounds__(threads(K)) mxfp8_quantize_routed(
+    __nv_bfloat16 const* __restrict__ x,
+    int const* __restrict__ dst2src,
+    uint8_t* values,
+    uint8_t* exponents,
+    int const* __restrict__ offsets,
+    int top_k,
+    int experts) {
+  static_assert(K % 128 == 0 && K / 16 <= 1024);
+  __shared__ int s_offsets[kMaxExperts + 1];
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;");
+  load_offsets(offsets, experts, s_offsets);
+  int const lo = s_offsets[0], hi = s_offsets[experts];
+  if (lo + int(blockIdx.x) >= hi) return;
+  int const block = threadIdx.x;
+  bool const active = block < K / 16;
+  for (int row = lo + int(blockIdx.x); row < hi; row += gridDim.x) {
+    float v[16];
+    if (active) {
+      int64_t source = dst2src[row] / top_k;
+      uint4 const* src = reinterpret_cast<uint4 const*>(x + source * K + block * 16);
+      uint4 raw[2] = {src[0], src[1]};
+      __nv_bfloat16 const* h = reinterpret_cast<__nv_bfloat16 const*>(raw);
+#pragma unroll
+      for (int i = 0; i < 16; ++i)
+        v[i] = __bfloat162float(h[i]);
+    } else {
+#pragma unroll
+      for (int i = 0; i < 16; ++i)
+        v[i] = 0.0f;
+    }
+    uint4 packed;
+    uint8_t exponent;
+    mxfp8_half_block(v, packed, exponent);
+    uint32_t e0 = static_cast<uint32_t>(exponent);
+    uint32_t e1 = __shfl_down_sync(0xFFFFFFFFu, e0, 2);
+    uint32_t e2 = __shfl_down_sync(0xFFFFFFFFu, e0, 4);
+    uint32_t e3 = __shfl_down_sync(0xFFFFFFFFu, e0, 6);
+    uint32_t exp4 = e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+    if (active) {
+      *reinterpret_cast<uint4*>(values + int64_t(row) * K + block * 16) = packed;
+      if ((block & 7) == 0) {
+        int expert = row_expert(s_offsets, experts, row);
+        int local = row - s_offsets[expert];
+        *reinterpret_cast<uint32_t*>(
+            exponents + scale_base(s_offsets, expert, K / 32) + scale_offset(local, block >> 1, K / 32)) = exp4;
+      }
+    }
+  }
+}
+
+template <int N, bool kSwizzleScales = false>
 __global__ void __launch_bounds__(threads(N)) mxfp8_swiglu_quantize_routed(
     __nv_bfloat16 const* __restrict__ x,
     float const* __restrict__ gammas,
@@ -367,12 +420,17 @@ __global__ void __launch_bounds__(threads(N)) mxfp8_swiglu_quantize_routed(
     float gate_cap,
     float up_cap) {
   static_assert(N % 32 == 0 && N / 16 <= 1024);
+  static_assert(!kSwizzleScales || N % 128 == 0);
+  __shared__ int s_offsets[kSwizzleScales ? kMaxExperts + 1 : 1];
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;");
+  if constexpr (kSwizzleScales) load_offsets(offsets, experts, s_offsets);
+  int const lo = kSwizzleScales ? s_offsets[0] : offsets[0];
+  int const hi = kSwizzleScales ? s_offsets[experts] : offsets[experts];
+  if (lo + int(blockIdx.x) >= hi) return;
   int const block = threadIdx.x;
   bool const active = block < N / 16;
-  int const lo = offsets[0], hi = offsets[experts];
-  for (int row = lo + blockIdx.x; row < hi; row += gridDim.x) {
+  for (int row = lo + int(blockIdx.x); row < hi; row += gridDim.x) {
     float v[16];
     if (active) {
       uint4 const* src = reinterpret_cast<uint4 const*>(x + int64_t(row) * 2 * N + block * 32);
@@ -391,7 +449,22 @@ __global__ void __launch_bounds__(threads(N)) mxfp8_swiglu_quantize_routed(
     uint4 packed;
     uint8_t exponent;
     mxfp8_half_block(v, packed, exponent);
-    if (active) {
+    if constexpr (kSwizzleScales) {
+      uint32_t e0 = static_cast<uint32_t>(exponent);
+      uint32_t e1 = __shfl_down_sync(0xFFFFFFFFu, e0, 2);
+      uint32_t e2 = __shfl_down_sync(0xFFFFFFFFu, e0, 4);
+      uint32_t e3 = __shfl_down_sync(0xFFFFFFFFu, e0, 6);
+      uint32_t exp4 = e0 | (e1 << 8) | (e2 << 16) | (e3 << 24);
+      if (active) {
+        *reinterpret_cast<uint4*>(values + int64_t(row) * N + block * 16) = packed;
+        if ((block & 7) == 0) {
+          int expert = row_expert(s_offsets, experts, row);
+          int local = row - s_offsets[expert];
+          *reinterpret_cast<uint32_t*>(
+              exponents + scale_base(s_offsets, expert, N / 32) + scale_offset(local, block >> 1, N / 32)) = exp4;
+        }
+      }
+    } else if (active) {
       *reinterpret_cast<uint4*>(values + int64_t(row) * N + block * 16) = packed;
       if (block % 2 == 0) exponents[int64_t(row) * (N / 32) + block / 2] = exponent;
     }
@@ -488,6 +561,62 @@ void swiglu_quantize(
           float(up_cap));
 }
 
+template <int K>
+void mxfp8_quantize_routed_launch(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView dst2src,
+    tvm::ffi::TensorView values,
+    tvm::ffi::TensorView exponents,
+    tvm::ffi::TensorView offsets,
+    int64_t top_k,
+    int64_t sm_count) {
+  if constexpr (K % 128 == 0 && K / 16 <= 1024) {
+    int experts = offsets.size(0) - 1;
+    host::RuntimeCheck(x.size(1) == K && experts <= kMaxExperts, "Unsupported routed MXFP8 quantize shape");
+    host::LaunchKernel(grid_size(dst2src.size(0), sm_count), threads(K), x.device())
+        .enable_pdl(true)(
+            mxfp8_quantize_routed<K>,
+            static_cast<__nv_bfloat16 const*>(x.data_ptr()),
+            static_cast<int const*>(dst2src.data_ptr()),
+            static_cast<uint8_t*>(values.data_ptr()),
+            static_cast<uint8_t*>(exponents.data_ptr()),
+            static_cast<int const*>(offsets.data_ptr()),
+            int(top_k),
+            experts);
+  } else {
+    host::RuntimeCheck(false, "Routed MXFP8 quantize requires width % 128 == 0 and width <= 16384");
+  }
+}
+
+template <int N>
+void mxfp8_swiglu_quantize_swizzled(
+    tvm::ffi::TensorView x,
+    tvm::ffi::TensorView gammas,
+    tvm::ffi::TensorView values,
+    tvm::ffi::TensorView exponents,
+    tvm::ffi::TensorView offsets,
+    double gate_cap,
+    double up_cap,
+    int64_t sm_count) {
+  if constexpr (N % 128 == 0 && N / 16 <= 1024) {
+    int experts = offsets.size(0) - 1;
+    host::RuntimeCheck(x.size(1) == 2 * N && experts <= kMaxExperts, "Unsupported swizzled MXFP8 swiglu shape");
+    host::LaunchKernel(grid_size(x.size(0), sm_count), threads(N), x.device())
+        .enable_pdl(true)(
+            mxfp8_swiglu_quantize_routed<N, true>,
+            static_cast<__nv_bfloat16 const*>(x.data_ptr()),
+            static_cast<float const*>(gammas.data_ptr()),
+            static_cast<uint8_t*>(values.data_ptr()),
+            static_cast<uint8_t*>(exponents.data_ptr()),
+            static_cast<int const*>(offsets.data_ptr()),
+            experts,
+            float(gate_cap),
+            float(up_cap));
+  } else {
+    host::RuntimeCheck(false, "Swizzled MXFP8 swiglu requires width % 128 == 0 and width <= 16384");
+  }
+}
+
 template <int N>
 void mxfp8_swiglu_quantize(
     tvm::ffi::TensorView x,
@@ -501,7 +630,7 @@ void mxfp8_swiglu_quantize(
   host::RuntimeCheck(x.size(1) == 2 * N, "Unsupported MXFP8 swiglu shape");
   host::LaunchKernel(grid_size(x.size(0), sm_count), threads(N), x.device())
       .enable_pdl(true)(
-          mxfp8_swiglu_quantize_routed<N>,
+          mxfp8_swiglu_quantize_routed<N, false>,
           static_cast<__nv_bfloat16 const*>(x.data_ptr()),
           static_cast<float const*>(gammas.data_ptr()),
           static_cast<uint8_t*>(values.data_ptr()),
