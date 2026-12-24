@@ -340,6 +340,15 @@ class SchedulerBatchResultProcessor:
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
+    @staticmethod
+    def _keep_recomputed_routes(req: Req, prefix: int, rows: torch.Tensor) -> None:
+        # Checkpoint can replace freshly computed KV slots with a prior
+        # request's slots. Keep only the affected rows from this CPU result.
+        start = max(prefix, req.routed_experts_start_len)
+        end = min(req.kv.rebound_end, len(req.origin_input_ids))
+        if start < end:
+            req.recomputed_routes = (start, rows[start - prefix : end - prefix].clone())
+
     def _maybe_collect_routed_experts(self, req: Req):
         """Collect routed experts for a finished request.
 
@@ -372,6 +381,11 @@ class SchedulerBatchResultProcessor:
             req_to_token_pool=self.req_to_token_pool,
             start_len=start_len,
         )
+        if req.recomputed_routes is not None:
+            start, rows = req.recomputed_routes
+            offset = start - start_len
+            req.routed_experts[offset : offset + len(rows)] = rows
+            req.recomputed_routes = None
 
         expected_rows = max(0, seqlen - 1 - start_len)
         if (
@@ -536,8 +550,13 @@ class SchedulerBatchResultProcessor:
                 batch, result
             )
             auxiliary_output = result.auxiliary_host_output
+            routes = None
+            route_end = 0
             if result.routed_experts_output is not None:
                 result.routed_experts_output.finalize()
+                # Folded replay can include rows outside the scheduled extends.
+                if len(result.routed_experts_output.topk) == batch.extend_num_tokens:
+                    routes = result.routed_experts_output.topk
                 result.routed_experts_output = None
             if result.indexer_topk_output is not None:
                 result.indexer_topk_output.finalize()
@@ -582,6 +601,9 @@ class SchedulerBatchResultProcessor:
             logprob_pt = 0
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
+                if routes is not None:
+                    route_start = route_end
+                    route_end += batch.extend_lens[i]
                 is_middle_chunk = req is batch.chunked_req
                 should_commit_output = still_in_batch_rows[i] and not is_middle_chunk
                 # A reason here finishes the request without committing this
@@ -685,6 +707,15 @@ class SchedulerBatchResultProcessor:
                         kv_ops.append(
                             partial(checkpoint_kv_cache, req, self.tree_cache)
                         )
+                        if routes is not None and req.return_routed_experts:
+                            kv_ops.append(
+                                partial(
+                                    self._keep_recomputed_routes,
+                                    req,
+                                    batch.prefix_lens[i],
+                                    routes[route_start:route_end],
+                                )
+                            )
                         checkpoint_reqs.append(req)
                         if get_memory().enable_hisparse:
                             kv_ops.append(
