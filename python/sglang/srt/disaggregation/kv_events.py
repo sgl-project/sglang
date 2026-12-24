@@ -939,7 +939,8 @@ class ZmqEventPublisher(EventPublisher):
         that sends cursor instead gets the header alone, without an
         export: the sequence number and id of the stream right now.
     buffer_steps:
-        Number of past batches to keep for replay.
+        Number of past batches to keep for replay;
+        nothing is kept without ``replay_endpoint``.
     hwm:
         ZeroMQ high-water-mark for PUB socket.
     max_queue_size:
@@ -1307,7 +1308,8 @@ class ZmqEventPublisher(EventPublisher):
                 seq_bytes = seq.to_bytes(8, "big")
                 self._pub.send_multipart((self._topic_bytes, seq_bytes, payload))
 
-                self._buffer.append((seq, payload))
+                if self._replay is not None:
+                    self._buffer.append((seq, payload))
                 self._last_seq = seq
                 self._release_export()
                 self._event_queue.task_done()
