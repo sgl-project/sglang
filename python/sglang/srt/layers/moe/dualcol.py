@@ -37,6 +37,7 @@ class HummingProjection(torch.nn.Module):
             raise ValueError("DualCol scale must have shape [experts, N, K / 32]")
         if not weight.is_cuda or scale.device != weight.device:
             raise ValueError("DualCol weights and scales must share a CUDA device")
+        self.output_size = weight.shape[1]
         with torch.cuda.device(weight.device), torch.device(weight.device):
             self.layer = HummingLayer(
                 shape_n=weight.shape[1],
@@ -187,7 +188,7 @@ def dualcol_moe(x, ids, weights, projections, group, world, limit):
     Tokens and routing must be replicated across this TP group. No tail
     All-to-all is needed: each rank writes its own columns and zeros the rest.
     """
-    output = x.new_empty((x.shape[0], projections[1].layer.shape_n * world))
+    output = x.new_empty((x.shape[0], projections[1].output_size * world))
     if not x.shape[0]:
         return output
     ids, weights = ids.contiguous(), weights.contiguous()
