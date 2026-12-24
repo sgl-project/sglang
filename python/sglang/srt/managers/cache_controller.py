@@ -50,6 +50,7 @@ from sglang.srt.layers.dp_attention import (
 from sglang.srt.mem_cache.cpp_utils.native_hash import ensure_native_hash
 from sglang.srt.mem_cache.hicache_key_scheme import (
     UnifiedKVPlan,
+    checkpoint_model_name,
     namespace_digest,
     normalize_dtype,
     plan_unified_kv,
@@ -58,7 +59,13 @@ from sglang.srt.mem_cache.kv.memory.views import KVLayoutView, MLAKVView
 from sglang.srt.mem_cache.l2_transfer import L2Transfer, L2TransferEngine
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.utils import get_storage_hash_str
-from sglang.srt.runtime_context import get_memory, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_memory,
+    get_model,
+    get_parallel,
+    get_serving,
+)
 from sglang.srt.utils import get_device_module
 from sglang.srt.utils.device import async_h2d_tensor
 
@@ -72,11 +79,15 @@ def storage_model_name(
     host_pool: HostKVCache | LogicalHostPool | PageInterleaveHostPool,
     kv_cache_dtype: torch.dtype,
 ) -> str:
-    """Namespace storage keys by page format and the server's logical KV dtype."""
+    """Namespace storage keys by checkpoint, page format and logical KV dtype."""
     if not isinstance(kv_cache_dtype, torch.dtype):
         raise ValueError(
             "HiCache storage keys require a resolved logical KV cache dtype, "
             f"got {kv_cache_dtype!r}."
+        )
+    if get_context().is_config_namespace_published("model"):
+        model_name = checkpoint_model_name(
+            model_name, get_model().model_path, get_serving().weight_version
         )
     parts = [
         model_name,
