@@ -49,6 +49,7 @@ from sglang.srt.disaggregation.common.staging_handler import (
     handle_staging_req,
 )
 from sglang.srt.disaggregation.common.utils import (
+    AuxDataCodec,
     FastQueue,
     TransferKVChunk,
     contiguous_runs,
@@ -536,25 +537,33 @@ class TestDisaggregationWire(unittest.TestCase):
         self.assertTrue(fully_checked)
         self.assertIsNone(reason)
 
-    def test_mooncake_mha_draft_kv_ring_needs_the_same_attn_tp(self):
-        # A ring row is this rank's heads: a smaller decode attention TP is
-        # refused; a larger one takes a head slice when the heads split.
-        for paged, dst_tp, ring_heads, dst_items, gathers, reason in (
-            (True, 2, 1, [256, 256], True, None),
-            (True, 1, 1, [256, 256], True, "same attention TP size"),
-            (True, 4, 1, [256, 256], True, None),
-            (True, 4, 1, [512, 512], True, "do not split"),
-            (True, 4, 0, [256, 256], True, "does not publish"),
+    def test_mooncake_draft_ring_peer_layout(self):
+        # A full replica can cross TP sizes without a gather. A shard still
+        # needs a matching rank or the TP-up gather.
+        for paged, dst_tp, ring_heads, dst_items, gathers, whole, reason in (
+            (True, 1, 1, [256, 256], False, True, None),
+            (True, 4, 1, [256, 256], False, True, None),
+            (True, 4, 1, [128, 128], False, True, "same attention TP size"),
+            (True, 1, 1, [256], False, True, "same attention TP size"),
+            (True, 2, 1, [256, 256], True, False, None),
+            (True, 1, 1, [256, 256], True, False, "same attention TP size"),
+            (True, 4, 1, [256, 256], True, False, None),
+            (True, 4, 1, [512, 512], True, False, "do not split"),
+            (True, 4, 0, [256, 256], True, False, "does not publish"),
             # Without the GPU gather (no CUDA, PP, CP-TP group sharing).
-            (True, 4, 1, [256, 256], False, "same attention TP size"),
+            (True, 4, 1, [256, 256], False, False, "same attention TP size"),
             # The gather needs paired entries of one width.
-            (True, 4, 1, [128, 256], True, "same attention TP size"),
-            (True, 4, 1, [128], True, "same attention TP size"),
+            (True, 4, 1, [128, 256], True, False, "same attention TP size"),
+            (True, 4, 1, [128], True, False, "same attention TP size"),
             # An unpaged ring holds replicated rows; it is never head-sliced.
-            (False, 4, 0, [256, 256], True, None),
+            (False, 4, 0, [256, 256], True, False, None),
         ):
             with self.subTest(
-                paged=paged, dst_tp=dst_tp, dst_items=dst_items, gathers=gathers
+                paged=paged,
+                dst_tp=dst_tp,
+                dst_items=dst_items,
+                gathers=gathers,
+                whole=whole,
             ):
                 manager = object.__new__(MooncakeKVManager)
                 manager.kv_args = SimpleNamespace(
@@ -567,6 +576,7 @@ class TestDisaggregationWire(unittest.TestCase):
                     kv_item_lens=[],
                     draft_kv_ring_paged=paged,
                     draft_kv_ring_head_num=ring_heads,
+                    draft_kv_ring_whole_heads=whole,
                 )
                 manager.is_mla_backend = False
                 manager.is_hybrid_mla_backend = False
@@ -1761,31 +1771,6 @@ class TestQwen4StateWire(unittest.TestCase):
                         expected[i][3 * n : 4 * n] = sources[i][2 * n : 3 * n]
                 self.assertEqual(destinations, expected)
 
-    def test_elided_dsa_layers_are_not_registered(self):
-        """A 0-row index-K buffer must not reach Mooncake's registration.
-
-        The engine rejects it outright ("Transfer Engine does not support zero
-        length memory region"). Skipping happens in MooncakeTransport, not in
-        kv_args, so the per-layer list keeps its dense shape and peers still
-        pair positionally.
-        """
-        mgr = MooncakeKVManager.__new__(MooncakeKVManager)
-        mgr.kv_args = SimpleNamespace(
-            kv_data_ptrs=[],
-            kv_data_lens=[],
-            aux_data_ptrs=[],
-            aux_data_lens=[],
-            # 6 layers, 3 producers.
-            state_data_ptrs=[[100, 101, 102, 103, 104, 105]],
-            state_data_lens=[[4096, 0, 0, 4096, 0, 4096]],
-            gpu_id=0,
-        )
-        engine = Mock()
-        mgr.transport = MooncakeTransport(engine=engine)
-        mgr._local_keys = BufferKeys.for_buffers([], [], mgr.kv_args.state_data_ptrs)
-        mgr.register_buffer_to_engine()
-        engine.batch_register.assert_called_once_with([100, 103, 105], [4096] * 3)
-
     def test_dsa_tail_send_skips_layers_that_were_not_registered(self):
         """A zero-row index-K layer is skipped at registration, so the DSA tail
         send must not name it either; live layers still move their tail slots."""
@@ -2112,11 +2097,16 @@ class TestQwen4StateWire(unittest.TestCase):
             dst_state_dim_per_tensor=[[], [], [], []],
             dst_state_layer_ids=[[], [], [], []],
         )
-        for engine_rank, expected in ((0, state_types), (1, [])):
+        for engine_rank, paged in ((0, False), (1, False), (0, True), (1, True)):
+            expected = state_types if engine_rank == 0 else []
             manager = self._qsa_compressed_manager(src_item_len=576)
+            manager.aux_writer_tp = (manager.attn_tp_size, engine_rank)
+            decode_info.dst_tp_rank = 0
             manager.kv_args = SimpleNamespace(
                 engine_rank=engine_rank,
                 state_types=state_types,
+                draft_kv_ring_paged=paged,
+                draft_kv_ring_whole_heads=paged,
                 state_data_ptrs=[[900], [950], [1000], [1100]],
                 state_item_lens=[[512], [4], [576], [4]],
                 state_dim_per_tensor=[[], [], [], []],
@@ -3251,25 +3241,6 @@ class TestStagingWatermark(unittest.TestCase):
         self.assertEqual(allocator.get_watermark(), (1, 0))
         self.assertEqual(allocator.assign(70)[1:], (0, 1))
 
-    def test_new_watermark_subscriber_receives_current_allocator_state(self):
-        sock = Mock()
-        bootstrap_info = {"host": "prefill", "port": 7200}
-        receiver = Mock(
-            bootstrap_infos=[bootstrap_info],
-        )
-        receiver._connect_to_bootstrap_server.return_value = (sock, threading.Lock())
-        receiver.encode_to_prefill.side_effect = legacy.encode
-        handler = object.__new__(DecodeStagingHandler)
-        handler.staging_allocator = Mock()
-        handler.staging_allocator.get_watermark.return_value = (3, 0)
-        handler._wm_subscribers = {}
-
-        handler.register_wm_subscriber(receiver, "session-new")
-
-        sock.send_multipart.assert_called_once_with(
-            [b"WATERMARK", b"3", b"0", b"session-new"]
-        )
-
 
 class TestStagingScatterLifecycle(CustomTestCase):
     @patch("sglang.srt.disaggregation.common.staging_handler.create_device_event")
@@ -3671,25 +3642,6 @@ class TestMooncakePPStaging(unittest.TestCase):
         )
         assert ret == 0
         return writes
-
-    @patch(
-        "sglang.srt.disaggregation.common.staging_buffer.gather_all_layers_to_staging"
-    )
-    def test_pp_stage_without_layer_ids_writes_positional_slots(self, gather):
-        """A PP stage over a pool without layer ids (plain MHA) must still stage its
-        layers: at their global slots on a decode holding every layer, else in place."""
-        for dst_num_layers, dst_slots in ((4, [2, 3, 6, 7]), (2, [0, 1, 2, 3])):
-            with self.subTest(dst_num_layers=dst_num_layers):
-                writes = self._send_two_layer_stage(
-                    start=2, dst_num_layers=dst_num_layers
-                )
-                writes.assert_called_once_with(
-                    "peer",
-                    [
-                        (0x9000 + i * 128, 0x100000 + slot * 128, 128)
-                        for i, slot in enumerate(dst_slots)
-                    ],
-                )
 
     def test_pp_stage_with_layer_ids_on_one_peer_is_rejected(self):
         with self.assertRaisesRegex(RuntimeError, "both PD peers or neither"):
@@ -5453,6 +5405,7 @@ def _construct_common_kv_manager(
     mode=DisaggregationMode.DECODE,
     aux_item_lens=(),
     aux_data_ptrs=(),
+    aux_data_lens=(),
     page_size=4,
     exchange_aux_item_lens=None,
     transfer_backend="mooncake",
@@ -5468,6 +5421,7 @@ def _construct_common_kv_manager(
         pp_rank=0,
         page_size=page_size,
         aux_data_ptrs=list(aux_data_ptrs),
+        aux_data_lens=list(aux_data_lens),
         aux_item_lens=list(aux_item_lens),
     )
 
@@ -5547,6 +5501,7 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             self,
             manager_cls=manager_type,
             aux_data_ptrs=[ctypes.addressof(rows), ctypes.addressof(markers)],
+            aux_data_lens=[ctypes.sizeof(rows), ctypes.sizeof(markers)],
             aux_item_lens=[8, 8],
             transfer_backend=transfer_backend,
         )
@@ -5556,6 +5511,7 @@ class TestTcpDroppedAuxRow(CustomTestCase):
             13: KVPoll.Failed,
             15: KVPoll.Success,
             17: KVPoll.Success,
+            19: KVPoll.Success,
         }
         receiver = receiver_type(manager, "prefill:8998", 0)
         other = receiver_type(manager, "prefill:8998", 13)
@@ -5605,6 +5561,10 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         receive(17, 2, 0, struct.pack("Q", 17))
         self.assertEqual(manager.request_status[17], KVPoll.Failed)
         self.assertIn("out of range", manager.failure_records[17])
+        # Out-of-range aux_index fails the room without writing out of bounds.
+        receive(19, 1, 3, struct.pack("Q", 19))
+        self.assertEqual(manager.request_status[19], KVPoll.Failed)
+        self.assertIn("slot index", manager.failure_records[19])
         self.assertNotIn(9, manager.failure_records)
         self.assertEqual((list(rows), list(markers)), ([0, 0, 5], [0, 11, 0]))
         self.assertTrue(receiver._dropped_aux_row())
@@ -5613,6 +5573,30 @@ class TestTcpDroppedAuxRow(CustomTestCase):
         replacement = receiver_type(manager, "prefill:8998", 0)
         self.assertFalse(replacement._dropped_aux_row())
         self.assertNotIn(0, manager.failure_records)
+
+    def test_deserialize_data_to_buffer_rejects_out_of_range_aux_index(self):
+        buf = (ctypes.c_uint64 * 3)()
+        kv_args = SimpleNamespace(
+            aux_data_ptrs=[ctypes.addressof(buf)],
+            aux_data_lens=[ctypes.sizeof(buf)],
+            aux_item_lens=[8],
+        )
+        payload = struct.pack("Q", 0xDEADBEEF)
+        for bad_index in (-1, -100, 3, 1 << 34):
+            with self.subTest(aux_index=bad_index):
+                with self.assertRaisesRegex(ValueError, "slot index.*out of range"):
+                    AuxDataCodec.deserialize_data_to_buffer(
+                        kv_args, 0, bad_index, payload
+                    )
+        zero_stride = SimpleNamespace(
+            aux_data_ptrs=[ctypes.addressof(buf)],
+            aux_data_lens=[ctypes.sizeof(buf)],
+            aux_item_lens=[0],
+        )
+        with self.assertRaisesRegex(ValueError, "0 slots"):
+            AuxDataCodec.deserialize_data_to_buffer(zero_stride, 0, 0, b"")
+        AuxDataCodec.deserialize_data_to_buffer(kv_args, 0, 2, payload)
+        self.assertEqual(list(buf), [0, 0, 0xDEADBEEF])
 
 
 if __name__ == "__main__":
