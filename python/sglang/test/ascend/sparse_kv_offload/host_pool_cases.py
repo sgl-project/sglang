@@ -90,9 +90,10 @@ def test_host_kv_pool_fp8_packed_copy_and_alignment():
     import os
     import time
 
-    debug_path = os.path.join(
-        os.environ.get("TEST_LOG_DIR", "/tmp"), "fp8_host_pool_debug.log"
-    )
+    log_dir = "/tmp/test-logs"
+    if not os.path.isdir(log_dir):
+        log_dir = "/tmp"
+    debug_path = os.path.join(log_dir, "fp8_host_pool_debug.log")
     debug = open(debug_path, "a", buffering=1)
 
     def stage(name):
@@ -132,13 +133,12 @@ def test_host_kv_pool_fp8_packed_copy_and_alignment():
             for component in host:
                 component.zero_()
             output = torch.full_like(payload, -17)
+            output_dst = torch.arange(64, device="npu")
 
             def transport():
                 copy_fp8_kv_rows(payload, host[0], src, dst, valid)
                 pool.publish()
-                copy_fp8_kv_rows(
-                    host[0], output, dst, torch.arange(64, device="npu"), valid
-                )
+                copy_fp8_kv_rows(host[0], output, dst, output_dst, valid)
                 return [output]
 
             def transport_reference():
