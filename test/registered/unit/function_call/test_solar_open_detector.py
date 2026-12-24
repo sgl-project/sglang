@@ -235,6 +235,27 @@ class TestSolarOpenParsers(CustomTestCase):
         self.assertEqual(parser.parse_stream_end(), ("", []))
         self.assertEqual(parser.detector.parse_error.error_type, "incomplete_tool_call")
 
+    def test_finish_ignores_call_end_inside_json_strings(self):
+        close = "<|tool_call:end|>"
+        call = _call("a1b2c3d4e5", {"city": f'escaped "quote" {close} tail'})
+        truncated = call[: call.index(close) + len(close)]
+        malformed = call.removesuffix("}" + close) + ",}" + close
+        no_args = "<|tool_call:begin|>f6g7h8i9j0<|tool_call:name|>get_weather"
+        for wire, error_type in (
+            (truncated, "incomplete_tool_call"),
+            (malformed, "malformed_tool_call"),
+            (no_args + close + truncated, "malformed_tool_call"),
+        ):
+            with self.subTest(error_type=error_type):
+                parser = FunctionCallParser([TOOL], "solar_open")
+                self.assertEqual(parser.parse_non_stream(wire), ("", []))
+                self.assertEqual(parser.detector.parse_error.error_type, error_type)
+                parser = FunctionCallParser([TOOL], "solar_open")
+                for chunk in wire:
+                    self.assertEqual(parser.parse_stream_chunk(chunk), ("", []))
+                self.assertEqual(parser.parse_stream_end(), ("", []))
+                self.assertEqual(parser.detector.parse_error.error_type, error_type)
+
 
 if __name__ == "__main__":
     unittest.main()
