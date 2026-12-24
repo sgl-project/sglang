@@ -89,7 +89,7 @@ class TestCpBoundedReplayOutput(CustomTestCase):
                     body._can_run_tbo = mock.Mock(return_value=False)
                     body.norm = torch.nn.Identity()
 
-                    def layers(*args):
+                    def layers(*args, lora_scope=None):
                         packer = args[-1]
                         if packer is not None:
                             packer.slot(markers).copy_(markers + 5000)

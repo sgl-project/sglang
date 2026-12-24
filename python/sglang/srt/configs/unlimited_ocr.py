@@ -15,12 +15,14 @@ from transformers import (
     ProcessorMixin,
 )
 
-from sglang.srt.configs import deepseek_ocr
 from sglang.srt.configs.deepseek_ocr import (
     ImageTransform,
     MlpProjectorConfig,
     VisionEncoderConfig,
     VLChatProcessorOutput,
+)
+from sglang.srt.configs.deepseek_ocr import dynamic_preprocess as _dynamic_preprocess
+from sglang.srt.configs.deepseek_ocr import (
     get_image_size,
     pad_image,
     resize_image,
@@ -50,10 +52,8 @@ _V2_MAX_CROPS = 16
 def dynamic_preprocess(
     image, min_num=2, max_num=32, image_size=640, use_thumbnail=False
 ):
-    """Use DeepSeek's tile order with Unlimited-OCR's larger crop limit."""
-    return deepseek_ocr.dynamic_preprocess(
-        image, min_num, max_num, image_size, use_thumbnail
-    )
+    """Split a PIL image or CHW tensor into checkpoint-compatible tiles."""
+    return _dynamic_preprocess(image, min_num, max_num, image_size, use_thumbnail)
 
 
 # Per tokenizer-worker memo of preprocessed pages (see _preprocess_page). Every

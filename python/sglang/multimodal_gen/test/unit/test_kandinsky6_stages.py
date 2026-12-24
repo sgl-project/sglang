@@ -19,7 +19,6 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
 from sglang.multimodal_gen.runtime.entrypoints.openai.video_api import (
     _build_video_sampling_params,
 )
-from sglang.multimodal_gen.runtime.entrypoints.utils import select_output_audio
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky6 import (
     decoding,
@@ -37,6 +36,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.k
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.kandinsky6.latent_preparation import (
     Kandinsky6LatentPreparationStage,
 )
+from sglang.multimodal_gen.runtime.postprocess.video.encoder import select_output_audio
 
 
 @pytest.fixture
