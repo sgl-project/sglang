@@ -261,10 +261,12 @@ class AscendRunnerCore(MoeRunnerCore):
                 kernel, (NPUW4A8Int8MoEMethod, NPUW8A8Int8MoEMethod)
             )
             if config.activation == "situ":
+                from sgl_kernel_npu.operators import activation
+
                 beta = config.gemm1_alpha if config.gemm1_alpha is not None else 4.0
-                if (
-                    isinstance(kernel, NPUW4A8MXFP4MoEMethod)
-                    and envs.SGLANG_NPU_MOE_SITU_MXFP8_FUSED.get()
+                # Older wheels leave MXFP8 quantization to the down projection.
+                if isinstance(kernel, NPUW4A8MXFP4MoEMethod) and hasattr(
+                    activation, "situ_mxfp8_quant"
                 ):
                     if config.gemm1_clamp_limit is None:
                         raise ValueError(

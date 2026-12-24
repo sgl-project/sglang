@@ -946,9 +946,6 @@ class TestTriFactorySizing(_PoolTestCase):
                                 ),
                             ),
                             patch.object(
-                                cfg, "_should_enable_lazy_compaction", return_value=True
-                            ),
-                            patch.object(
                                 cfg, "mamba_cache_chunk_size", return_value=64
                             ),
                             patch.object(
@@ -988,6 +985,10 @@ class TestTriFactorySizing(_PoolTestCase):
                                 ),
                             )
                             pool = storage.requests
+                        self.assertTrue(
+                            storage.allocator.full_attn_allocator.lazy_compaction
+                        )
+                        self.assertIsNotNone(storage.allocator.forward_steps)
                         self.assertEqual(pool.enable_mamba_extra_buffer_lazy, lazy)
                         state = storage.allocator.state
                         allocator = state.slots

@@ -428,13 +428,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             config is not None
             and getattr(config, "index_k_norm_type", "layer") == "rms"
         )
-        aiter_fused_fp8_requested = (
+        self.use_aiter_fused_fp8_writer = (
             _is_hip
             and _use_aiter
-            and not envs.SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER.get()
-        )
-        self.use_aiter_fused_fp8_writer = (
-            aiter_fused_fp8_requested
             and not self.skip_rope
             and not index_k_uses_rmsnorm
             and fused_fp8_writer_geometry_supported(
@@ -527,16 +523,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         ):
             self.use_aiter_fused_fp8_writer = False
             self.k_norm = LayerNorm(self.head_dim, dtype=torch.bfloat16)
-        if (
-            aiter_fused_fp8_requested
-            and not self.use_aiter_fused_fp8_writer
-            and envs.SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER.is_set()
-        ):
-            logger.warning(
-                "SGLANG_DISABLE_AITER_FUSED_FP8_DSA_INDEXER=0 but unsupported; "
-                "using the legacy ROCm indexer writer"
-            )
-        elif self.use_aiter_fused_fp8_writer:
+        if self.use_aiter_fused_fp8_writer:
             self._fused_fp8_rope_cache_key = None
             self._fused_fp8_cos_cache = None
             self._fused_fp8_sin_cache = None
