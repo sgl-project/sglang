@@ -182,7 +182,11 @@ each request.
   this layer's compute; the next layer waits for it before it decides, so a right prediction takes
   a copy off the critical path. On for layers that route by plain softmax top-k (e.g. Qwen3-Next,
   Qwen3 MoE); others are skipped, logged at startup. It changes which experts are resident, not
-  what is computed.
+  what is computed. Where this layer and the next one both read their MoE input through their own
+  gated mix of the residual streams (hyper-connection layers, e.g. Qwen4), the router is applied
+  to the next layer's own mix of the streams this layer's FFN read took, since this layer's MoE
+  input is a poor stand-in for it. Those links run for single-row batches only (ordinary decode
+  at batch size 1); a batch of two or more rows, as in NEXTN verification, skips pre-copy there.
 
 With the fused host copy, there is no second kernel: the decision gives each
 entry whose expert is paged in the id K + expert, and the MoE kernel's thread blocks for those
