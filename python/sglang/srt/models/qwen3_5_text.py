@@ -140,6 +140,9 @@ class Qwen3_5ForCausalLM(nn.Module):
         """Forward model-owned warmup to the text backbone."""
         self.model.prepare_before_cuda_graph_capture(model_runner)
 
+    def get_aux_hidden_states_width(self) -> int:
+        return self.model.get_aux_hidden_states_width()
+
     def set_dflash_layers_to_capture(self, layer_ids: list[int]) -> None:
         if self.pp_group.world_size > 1:
             raise NotImplementedError("DFLASH/DSPARK aux hidden capture requires PP=1.")

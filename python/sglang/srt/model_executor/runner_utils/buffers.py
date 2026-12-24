@@ -295,6 +295,8 @@ class PrefillInputBuffers(ForwardInputBuffers):
     mrope_positions: Optional[torch.Tensor]
     input_deepstack_embeds: Optional[torch.Tensor]
     pp_proxy_tensors: Optional[Dict[str, torch.Tensor]]
+    # Packed aux hidden-state output shared by every captured prefill graph size.
+    aux_hidden_states: Optional[torch.Tensor] = None
 
     @classmethod
     def create(
@@ -316,6 +318,7 @@ class PrefillInputBuffers(ForwardInputBuffers):
         pp_proxy_topk_size: Optional[int] = None,
         pp_proxy_residual_num_blocks: Optional[int] = None,
         pp_proxy_dspark_hidden_size: int = 0,
+        aux_hidden_states_width: int = 0,
         input_embeds_dtype: Optional[torch.dtype] = None,
         max_proxy_tokens: Optional[int] = None,
         pp_proxy_include_hidden_states: bool = True,
@@ -364,6 +367,11 @@ class PrefillInputBuffers(ForwardInputBuffers):
             proxy_tokens = (
                 max_num_tokens if max_proxy_tokens is None else max_proxy_tokens
             )
+            aux_hidden_states = (
+                torch.zeros((max_num_tokens, aux_hidden_states_width), dtype=dtype)
+                if aux_hidden_states_width
+                else None
+            )
             pp_proxy_tensors = (
                 allocate_pp_proxy_tensors(
                     max_num_tokens=proxy_tokens,
@@ -392,4 +400,5 @@ class PrefillInputBuffers(ForwardInputBuffers):
             mrope_positions=mrope_positions,
             input_deepstack_embeds=input_deepstack_embeds,
             pp_proxy_tensors=pp_proxy_tensors,
+            aux_hidden_states=aux_hidden_states,
         )
