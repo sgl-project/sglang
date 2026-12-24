@@ -1323,7 +1323,10 @@ def _dsa_index_k_shard_layout(config: PretrainedConfig) -> bool:
 
 def _maybe_shard_dsa_index_k(config: PretrainedConfig) -> None:
     # Before the KV pool is sized: a sharded index-K holds 1/DCP of the keys per rank
-    # instead of every rank holding all of them.
+    # instead of every rank holding all of them. What it frees is handed to KV tokens,
+    # so the decode then runs closer to the edge: at AgentX c96 it also wants
+    # SGLANG_ROCM_RUNTIME_RESERVE_GB=6 and
+    # PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.95, or HSA scratch starves.
     if _dsa_index_k_shard_layout(config):
         set_dsa_shards_index_k(local_draft_extend=True)
 
