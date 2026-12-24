@@ -390,8 +390,11 @@ def select_fleet_batch(
                 margin_ms = rem - pred_gpu_ms if policy == "buffer_aware" else rem
                 tightest_hold_ms = min(tightest_hold_ms, margin_ms)
             remaining_delay_ms = (batch_delay_s - oldest_wait_s) * 1000.0
-            safe_hold_ms = min(remaining_delay_ms, tightest_hold_ms)
-            if safe_hold_ms > _MIN_HOLD_MARGIN_MS:
+            # Keep a _MIN_HOLD_MARGIN_MS cushion so OS wakeup jitter cannot expire a held robot.
+            safe_hold_ms = min(
+                remaining_delay_ms, tightest_hold_ms - _MIN_HOLD_MARGIN_MS
+            )
+            if safe_hold_ms > 0.0:
                 hold_for_batch = True
                 hold_wait_s = safe_hold_ms / 1000.0
 

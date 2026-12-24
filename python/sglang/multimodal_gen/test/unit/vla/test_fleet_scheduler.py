@@ -467,7 +467,7 @@ def test_batch_delay_never_holds_past_robot_buffer_slack() -> None:
         can_batch=lambda i, j: True,
     )
     assert dec_tight.hold_for_batch is True
-    assert dec_tight.hold_wait_s == pytest.approx(0.01)
+    assert dec_tight.hold_wait_s == pytest.approx(0.009)
     assert dec_tight.selected_indices == ()
 
     # Relaxed robot (200ms buffer -> 120ms slack > 30ms delay) holds up to full 30ms delay.

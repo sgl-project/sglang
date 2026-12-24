@@ -242,13 +242,17 @@ def action_metadata(server_args: ServerArgs) -> dict[str, Any]:
         else False
     )
     if metadata is not None:
-        metadata.setdefault("runtime", {})["fleet_scheduling"] = {
-            "policy": fleet_policy,
-            "drop_expired": fleet_drop_expired,
-        }
-        metadata.setdefault("capabilities", {})["buffer_aware_scheduling"] = (
-            fleet_policy != "fifo"
-        )
+        if fleet_policy != "fifo":
+            metadata = dict(metadata)
+            runtime_meta = dict(metadata.get("runtime") or {})
+            runtime_meta["fleet_scheduling"] = {
+                "policy": fleet_policy,
+                "drop_expired": fleet_drop_expired,
+            }
+            metadata["runtime"] = runtime_meta
+            caps_meta = dict(metadata.get("capabilities") or {})
+            caps_meta["buffer_aware_scheduling"] = fleet_policy == "buffer_aware"
+            metadata["capabilities"] = caps_meta
         return metadata
 
     policy_family = getattr(
@@ -317,7 +321,7 @@ def action_metadata(server_args: ServerArgs) -> dict[str, Any]:
             "openpi_websocket": True,
             "batch_inputs": False,
             "multiple_candidates": False,
-            "buffer_aware_scheduling": fleet_policy != "fifo",
+            "buffer_aware_scheduling": fleet_policy == "buffer_aware",
         },
     }
 
