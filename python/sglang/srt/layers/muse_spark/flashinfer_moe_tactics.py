@@ -7,16 +7,15 @@ experts re-read their weights once per tile. The files in ``flashinfer_moe_tacti
 tactics chosen on real decode routing for Muse Spark EP4 and EP8 shapes per ``(arch, backend)``.
 
 A file uses the FlashInfer autotune cache format (``AutoTuner.load_configs``), with the same keys
-and records. It is loaded ahead of auto-saved user caches (both the managed store and per-rank
-JSON caches) so existing environments pick up the shipped winners without wiping their cache.
-Set ``SGLANG_FLASHINFER_AUTOTUNE_CACHE=0`` to bypass shipped tactics and re-tune from scratch.
-Shapes not covered by the file, or dropped on metadata/tactic validation mismatch, fall back to
-autotune.
+and records. Under the managed autotune store, FlashInfer checks ``_file_configs`` before the
+store, so preloaded shipped tactics take precedence over auto-saved store entries without wiping
+the user's cache. Set ``SGLANG_FLASHINFER_AUTOTUNE_CACHE=0`` to bypass shipped tactics and
+re-tune from scratch. Shapes not covered by the file, or dropped on metadata/tactic validation
+mismatch, fall back to autotune.
 """
 
 from __future__ import annotations
 
-import copy
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -56,15 +55,11 @@ def shipped_tactics_file(model_runner: ModelRunner) -> Optional[Path]:
 
 
 def preload_shipped_moe_tactics(model_runner: ModelRunner, tuner) -> bool:
-    """Load shipped tactics into ``tuner`` once per process, taking precedence over cached entries."""
+    """Load shipped tactics into ``tuner`` once per process, taking precedence over store entries."""
     path = shipped_tactics_file(model_runner)
     if path is None or path in _tried:
         return False
     _tried.add(path)
-    # load_configs replaces _namespaced_records; preserve any loaded from a prior user JSON cache.
-    with tuner._lock:
-        saved_namespaced = copy.deepcopy(getattr(tuner, "_namespaced_records", {}))
-        saved_dirty = set(getattr(tuner, "_dirty_namespaces", ()))
     try:
         loaded = tuner.load_configs(str(path))
     except (OSError, ValueError) as exc:
@@ -72,10 +67,6 @@ def preload_shipped_moe_tactics(model_runner: ModelRunner, tuner) -> bool:
         reason = f"{type(exc).__name__}: {exc}"
     else:
         reason = "environment mismatch"
-    if saved_namespaced:
-        with tuner._lock:
-            tuner._namespaced_records = saved_namespaced
-            tuner._dirty_namespaces = saved_dirty
     if loaded:
         logger.info("Preloaded shipped FlashInfer MoE tactics from %s.", path)
     else:

@@ -693,10 +693,6 @@ def _json_cache_autotune(model_runner: ModelRunner):
     from flashinfer import autotune_v2
     from flashinfer.autotuner import AutoTuner, autotune
 
-    from sglang.srt.layers.muse_spark.flashinfer_moe_tactics import (
-        preload_shipped_moe_tactics,
-    )
-
     mr = model_runner
     cache_path = flashinfer_autotune_cache_path(mr)
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
@@ -728,12 +724,8 @@ def _json_cache_autotune(model_runner: ModelRunner):
             tuner._file_configs.clear()
             tuner._file_config_policies.clear()
             tuner._file_config_selections.clear()
-    else:
-        if autotune_cache.is_file():
-            tuner.load_configs(str(autotune_cache))
-        # Shipped tactics load after the auto-saved user cache so existing
-        # environments pick up shipped winners without wiping their cache.
-        preload_shipped_moe_tactics(mr, tuner)
+    elif autotune_cache.is_file():
+        tuner.load_configs(str(autotune_cache))
     with (
         _autotune_process_group(sync_group),
         autotune(
