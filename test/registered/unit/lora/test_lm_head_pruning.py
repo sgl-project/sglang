@@ -105,6 +105,10 @@ class TestLMHeadPruning(CustomTestCase):
         torch.nn.Module.__init__(processor)
         processor.expected_aux_hidden_states = None
         processor.sharded_verify = False
+        processor.input_logprob_processor = SimpleNamespace(
+            enable_logprobs_chunk=False,
+            enable_fast_input_logprobs=False,
+        )
 
         setwise = [torch.tensor([1, 3]), torch.tensor([2])]
         delimiters = [torch.tensor([2]), torch.tensor([1, 3])]
@@ -133,7 +137,9 @@ class TestLMHeadPruning(CustomTestCase):
                     multi_item_delimiter_indices=boundaries,
                 )
                 with patch.object(
-                    processor, "_get_logits", side_effect=lambda rows, *_: rows
+                    processor,
+                    "_get_logits",
+                    side_effect=lambda rows, *_, **kwargs: rows,
                 ) as project:
                     processor(input_ids, hidden_states, None, batch)
                 project.assert_called_once()

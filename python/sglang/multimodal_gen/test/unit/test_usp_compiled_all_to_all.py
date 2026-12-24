@@ -12,10 +12,10 @@ from sglang.multimodal_gen.runtime.distributed import group_coordinator
 from sglang.multimodal_gen.runtime.distributed.group_coordinator import (
     SequenceParallelGroupCoordinator,
 )
-from sglang.multimodal_gen.runtime.layers import usp as usp_mod
+from sglang.multimodal_gen.runtime.layers.attention.parallel import usp as usp_mod
 from sglang.test.test_utils import CustomTestCase
 
-_USP = "sglang.multimodal_gen.runtime.layers.usp"
+_USP = "sglang.multimodal_gen.runtime.layers.attention.parallel.usp"
 
 
 class _SPGroup(SimpleNamespace):

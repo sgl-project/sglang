@@ -48,7 +48,7 @@ jobs:
 
           echo "checkout_ref=${BRANCH}" >> "$GITHUB_OUTPUT"
           echo "extra_build_args=--build-arg BRANCH_TYPE=local --build-arg CMAKE_BUILD_PARALLEL_LEVEL=\$(nproc)" >> "$GITHUB_OUTPUT"
-          echo "tag_config=$(jq -cn --arg t "${TAG}" '[{cuda:"cu130",tags:[$t]}]')" >> "$GITHUB_OUTPUT"
+          echo "tag_config=$(jq -cn --arg t "${TAG}" '[{cuda:"cu134",tags:[$t]}]')" >> "$GITHUB_OUTPUT"
 
   build-and-publish:
     needs: prepare
