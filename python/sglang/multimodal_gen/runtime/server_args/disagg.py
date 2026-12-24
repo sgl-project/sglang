@@ -22,7 +22,6 @@ class DisaggServerArgsMixin:
         RoleType.DECODER: 3,
         RoleType.PROMPT_ENCODER: 4,
         RoleType.IMAGE_ENCODER: 5,
-        RoleType.POSTPROCESSOR: 6,
     }
 
     def for_stage_role(self, role: str, **overrides):

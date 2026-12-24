@@ -2,9 +2,9 @@
 """Model tensor postprocessing, independent of media encoding and HTTP I/O.
 
 Stage boundary:
-    PostprocessStage (RoleType.DECODER, GPU/SYNC model tensor transforms)
+    PostprocessStage (GPU/SYNC model tensor transforms)
         -> [optional neural frame enhancement]
-        -> MediaEncodeStage (RoleType.POSTPROCESSOR, MEDIA_CODEC, async/streaming)
+        -> MediaEncodeStage (MEDIA_CODEC, async-tail / streaming serialization)
 """
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType

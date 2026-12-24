@@ -8,8 +8,6 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
-from concurrent.futures import wait as wait_futures
 from contextlib import nullcontext
 from typing import Any, Generic, TypeVar
 
@@ -27,18 +25,22 @@ class StageChannelCancelledError(RuntimeError):
     """Raised when a producer or consumer accesses a cancelled StageChunkChannel."""
 
 
-def _clone_error(exc: BaseException) -> BaseException:
-    """Clone an exception so raising it in another thread does not attach that
-    thread's stack frame (and its live tensor locals) to ``self._error``.
+def detach_error(exc: BaseException) -> BaseException:
+    """Return a traceback-free copy of ``exc``.
+
+    Prevents stored exceptions from retaining stack frames, sessions, or GPU
+    tensor locals (which otherwise form reference cycles that stay live while
+    ``request_gc.defer()`` disables cyclic garbage collection).
     """
     try:
-        cloned = copy.copy(exc)
-        cloned.__traceback__ = exc.__traceback__
-        cloned.__cause__ = exc.__cause__
-        cloned.__context__ = exc.__context__
-        return cloned
+        detached = copy.copy(exc)
     except Exception:
-        return exc
+        detached = RuntimeError(f"{type(exc).__name__}: {exc}")
+    detached.__traceback__ = None
+    detached.__cause__ = None
+    detached.__context__ = None
+    detached.__suppress_context__ = True
+    return detached
 
 
 class StageChunkChannel(Generic[T]):
@@ -54,9 +56,9 @@ class StageChunkChannel(Generic[T]):
     - When ``max_chunks`` is provided, queued item count also stays
       ``<= max_chunks``.
     - ``fail(exc)`` and ``cancel()`` drop every queued payload reference
-      immediately (allowing GPU/host buffers to return to the allocator), wake
-      all waiting producers and consumers, and propagate the termination reason
-      to the opposite side.
+      immediately, store only a traceback-free error, wake all waiting
+      producers and consumers, and propagate the termination reason to the
+      opposite side.
     """
 
     def __init__(
@@ -126,13 +128,16 @@ class StageChunkChannel(Generic[T]):
         with self._cond:
             return self._error
 
-    def _raise_if_unwritable_locked(self) -> None:
+    def _raise_if_terminated_locked(self) -> None:
         if self._error is not None:
-            raise _clone_error(self._error)
+            raise detach_error(self._error)
         if self._cancelled:
             raise StageChannelCancelledError(
                 self._cancel_reason or "StageChunkChannel was cancelled"
             )
+
+    def _raise_if_unwritable_locked(self) -> None:
+        self._raise_if_terminated_locked()
         if self._closed:
             raise RuntimeError("Cannot put into a closed StageChunkChannel")
 
@@ -189,8 +194,6 @@ class StageChunkChannel(Generic[T]):
                 )
                 self._cond.notify_all()
         except BaseException:
-            # Release payload reference before the exception traceback frame
-            # can pin it (e.g., via self._error.__traceback__).
             chunk = None  # type: ignore[assignment]
             raise
 
@@ -198,12 +201,7 @@ class StageChunkChannel(Generic[T]):
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cond:
             while True:
-                if self._error is not None:
-                    raise _clone_error(self._error)
-                if self._cancelled:
-                    raise StageChannelCancelledError(
-                        self._cancel_reason or "StageChunkChannel was cancelled"
-                    )
+                self._raise_if_terminated_locked()
                 if self._queue:
                     chunk, nbytes = self._queue.popleft()
                     self._queued_bytes -= nbytes
@@ -236,10 +234,11 @@ class StageChunkChannel(Generic[T]):
                 self._cond.notify_all()
 
     def fail(self, exc: BaseException) -> None:
-        """Abort the channel with ``exc``, releasing queued references immediately."""
+        """Abort the channel with a traceback-free copy of ``exc``."""
+        detached = detach_error(exc)
         with self._cond:
             if self._error is None:
-                self._error = exc
+                self._error = detached
             self._queue.clear()
             self._queued_bytes = 0
             self._cond.notify_all()
@@ -281,248 +280,44 @@ def record_async_stage_metrics(
         metrics.record_stage(stage_name, duration_s)
 
 
-class AsyncStageRunner:
-    """Bounded background runner for ``ASYNC_TAIL`` pipeline stages.
+def execute_ordered_on_stream(
+    fn: Callable[[], R],
+    *,
+    device_index: int | None = None,
+    done_event: Any = None,
+    stage_name: str | None = None,
+    metrics: Any = None,
+    stream_getter: Callable[[Any], Any] | None = None,
+) -> R:
+    """Run ``fn`` ordered after ``done_event`` on a dedicated stream and record metrics.
 
-    Enforces a hard ``max_inflight`` limit via a semaphore so detached tail
-    stages cannot accumulate unbounded pending tensors. When ``done_event`` is
-    supplied, GPU work executes on a dedicated device stream ordered after
-    ``done_event`` so D2H copies and pixel conversions never contend with the
-    next request's compute stream.
+    Keeps D2H copies and pixel conversions off the next request's compute stream
+    while reusing the caller's finalize thread and cached stream.
     """
-
-    def __init__(
-        self,
-        *,
-        max_inflight: int = 2,
-        max_workers: int = 1,
-        thread_name_prefix: str = "sgl-async-stage",
-        device_index: int | None = None,
-    ) -> None:
-        if max_inflight <= 0:
-            raise ValueError(f"max_inflight must be positive, got {max_inflight}")
-        if max_workers <= 0:
-            raise ValueError(f"max_workers must be positive, got {max_workers}")
-        self._max_inflight = int(max_inflight)
-        self._max_workers = int(max_workers)
-        self._device_index = device_index
-        self._slots = threading.BoundedSemaphore(self._max_inflight)
-        self._lock = threading.Lock()
-        self._active_count = 0
-        self._inflight: deque[Future[Any]] = deque()
-        self._closed = False
-        self._stream_local = threading.local()
-        self._executor = ThreadPoolExecutor(
-            max_workers=self._max_workers,
-            thread_name_prefix=thread_name_prefix,
+    if done_event is not None:
+        device_module = torch.get_device_module()
+        dev_ctx = (
+            device_module.device(device_index)
+            if device_index is not None
+            else nullcontext()
         )
-
-    @property
-    def max_inflight(self) -> int:
-        return self._max_inflight
-
-    @property
-    def inflight_count(self) -> int:
-        with self._lock:
-            return self._active_count
-
-    @property
-    def closed(self) -> bool:
-        with self._lock:
-            return self._closed
-
-    @staticmethod
-    def execute_ordered_on_stream(
-        fn: Callable[[], R],
-        *,
-        device_index: int | None = None,
-        done_event: Any = None,
-        stage_name: str | None = None,
-        metrics: Any = None,
-        stream_getter: Callable[[Any], Any] | None = None,
-    ) -> R:
-        """Run ``fn`` ordered after ``done_event`` on a dedicated stream and record metrics.
-
-        Usable both from ``AsyncStageRunner`` worker threads and from callers
-        that already own a dedicated finalize thread (avoiding extra thread pools).
-        """
-        if done_event is not None:
-            device_module = torch.get_device_module()
-            dev_ctx = (
-                device_module.device(device_index)
-                if device_index is not None
-                else nullcontext()
+        with dev_ctx:
+            stream = (
+                stream_getter(device_module)
+                if stream_getter is not None
+                else device_module.Stream()
             )
-            with dev_ctx:
-                stream = (
-                    stream_getter(device_module)
-                    if stream_getter is not None
-                    else device_module.Stream()
-                )
-                stream.wait_event(done_event)
-                start = time.perf_counter()
-                with device_module.stream(stream):
-                    result = fn()
-                stream.synchronize()
-                duration_s = time.perf_counter() - start
-            record_async_stage_metrics(stage_name, metrics, duration_s)
-            return result
-
-        start = time.perf_counter()
-        result = fn()
-        duration_s = time.perf_counter() - start
+            stream.wait_event(done_event)
+            start = time.perf_counter()
+            with device_module.stream(stream):
+                result = fn()
+            stream.synchronize()
+            duration_s = time.perf_counter() - start
         record_async_stage_metrics(stage_name, metrics, duration_s)
         return result
 
-    def _get_thread_stream(self, device_module: Any, device_index: int | None) -> Any:
-        streams: dict[int | None, Any] | None = getattr(
-            self._stream_local, "streams", None
-        )
-        if streams is None:
-            streams = {}
-            self._stream_local.streams = streams
-        stream = streams.get(device_index)
-        if stream is None:
-            stream = device_module.Stream()
-            streams[device_index] = stream
-        return stream
-
-    def execute_ordered(
-        self,
-        fn: Callable[[], R],
-        *,
-        device_index: int | None = None,
-        done_event: Any = None,
-        stage_name: str | None = None,
-        metrics: Any = None,
-    ) -> R:
-        """Execute ``fn`` synchronously using this runner's per-thread stream cache."""
-        resolved_device = self._device_index if device_index is None else device_index
-        return self.execute_ordered_on_stream(
-            fn,
-            device_index=resolved_device,
-            done_event=done_event,
-            stage_name=stage_name,
-            metrics=metrics,
-            stream_getter=lambda mod: self._get_thread_stream(mod, resolved_device),
-        )
-
-    def submit(
-        self,
-        fn: Callable[[], R],
-        *,
-        stage_name: str | None = None,
-        metrics: Any = None,
-        done_event: Any = None,
-        device_index: int | None = None,
-        timeout: float | None = None,
-    ) -> Future[R]:
-        """Submit ``fn`` to run asynchronously, blocking if ``max_inflight`` are active."""
-        with self._lock:
-            if self._closed:
-                raise RuntimeError("AsyncStageRunner is closed")
-
-        acquired = (
-            self._slots.acquire()
-            if timeout is None
-            else self._slots.acquire(timeout=timeout)
-        )
-        if not acquired:
-            raise TimeoutError(
-                f"Timed out waiting for AsyncStageRunner slot "
-                f"(max_inflight={self._max_inflight})"
-            )
-
-        resolved_device = self._device_index if device_index is None else device_index
-
-        def _run() -> R:
-            try:
-                return self.execute_ordered(
-                    fn,
-                    device_index=resolved_device,
-                    done_event=done_event,
-                    stage_name=stage_name,
-                    metrics=metrics,
-                )
-            finally:
-                with self._lock:
-                    self._active_count -= 1
-                    self._prune_completed_locked()
-                self._slots.release()
-
-        with self._lock:
-            if self._closed:
-                self._slots.release()
-                raise RuntimeError("AsyncStageRunner is closed")
-            self._prune_completed_locked()
-            self._active_count += 1
-            try:
-                future = self._executor.submit(_run)
-            except BaseException:
-                self._active_count -= 1
-                self._slots.release()
-                raise
-            self._inflight.append(future)
-            return future
-
-    def _prune_completed_locked(self) -> None:
-        while self._inflight and self._inflight[0].done():
-            self._inflight.popleft()
-
-    def drain(
-        self,
-        *,
-        timeout: float | None = None,
-        raise_on_error: bool = True,
-    ) -> None:
-        """Wait for all currently submitted tasks to finish."""
-        with self._lock:
-            pending = list(self._inflight)
-        if not pending:
-            return
-        done, not_done = wait_futures(pending, timeout=timeout)
-        if not_done:
-            raise TimeoutError(
-                f"AsyncStageRunner.drain timed out with {len(not_done)} task(s) still running"
-            )
-        with self._lock:
-            self._prune_completed_locked()
-        if raise_on_error:
-            for future in pending:
-                future.result()
-
-    def close(
-        self,
-        *,
-        wait: bool = True,
-        timeout: float | None = None,
-        cancel_pending: bool = False,
-    ) -> None:
-        """Stop accepting tasks and cleanly join background worker threads."""
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            pending = list(self._inflight)
-
-        timed_out = False
-        if wait and pending and timeout is not None:
-            _, not_done = wait_futures(pending, timeout=timeout)
-            timed_out = bool(not_done)
-
-        self._executor.shutdown(
-            wait=wait and not timed_out,
-            cancel_futures=cancel_pending or timed_out,
-        )
-        with self._lock:
-            self._inflight.clear()
-            if wait and not timed_out:
-                self._active_count = 0
-            else:
-                self._active_count = sum(1 for future in pending if not future.done())
-
-    def __enter__(self) -> AsyncStageRunner:
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        self.close(wait=True)
+    start = time.perf_counter()
+    result = fn()
+    duration_s = time.perf_counter() - start
+    record_async_stage_metrics(stage_name, metrics, duration_s)
+    return result

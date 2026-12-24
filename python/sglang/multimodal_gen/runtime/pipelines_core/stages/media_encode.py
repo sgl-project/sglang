@@ -2,9 +2,9 @@
 """First-class media encoding stage supporting async-tail and streaming execution.
 
 Boundary with tensor postprocessing:
-    PostprocessStage (RoleType.DECODER, GPU/SYNC model tensor transforms)
+    PostprocessStage (GPU/SYNC model tensor transforms)
         -> [optional neural frame enhancement]
-        -> MediaEncodeStage (RoleType.POSTPROCESSOR, MEDIA_CODEC, async/streaming)
+        -> MediaEncodeStage (MEDIA_CODEC, async-tail / streaming serialization)
 """
 
 from __future__ import annotations
@@ -13,7 +13,6 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future
 from typing import Any
 
 import torch
@@ -28,9 +27,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
     StageParallelismType,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.execution import (
-    AsyncStageRunner,
     StageChannelCancelledError,
     StageChunkChannel,
+    detach_error,
+    execute_ordered_on_stream,
     record_async_stage_metrics,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
@@ -75,37 +75,39 @@ def _mux_audio_into_mp4(**kwargs) -> None:
     _maybe_mux_audio_into_mp4(**kwargs)
 
 
-def _save_outputs(**kwargs):
-    from sglang.multimodal_gen.runtime.entrypoints.utils import save_outputs
+def _compact_chunk_for_queue(chunk: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Ensure a queued frame chunk does not pin a larger backing allocation.
 
-    return save_outputs(**kwargs)
-
-
-def _req_to_output_batch(req: Req) -> OutputBatch:
-    return OutputBatch(
-        output=req.output,
-        output_file_paths=req.extra.get("decoded_output_paths"),
-        audio=getattr(req, "audio", None),
-        audio_sample_rate=getattr(req, "audio_sample_rate", None),
-        fps=getattr(req, "fps", None),
-        metrics=req.metrics,
-        usage=getattr(req, "usage", None),
-        trajectory_timesteps=getattr(req, "trajectory_timesteps", None),
-        trajectory_latents=getattr(req, "trajectory_latents", None),
-        rollout_trajectory_data=getattr(req, "rollout_trajectory_data", None),
-        noise_pred=getattr(req, "noise_pred", None),
-        trajectory_decoded=req.extra.get("trajectory_decoded"),
-    )
+    Sliced views from multi-frame decode windows (e.g. a trailing 2-frame slice
+    from a 12-frame window) would otherwise keep the entire window alive in GPU
+    memory while only charging visible bytes. Compact-copying when backing
+    storage exceeds visible bytes enforces a true hard memory ceiling with zero
+    copy overhead when ``chunk`` already owns compact storage.
+    """
+    visible_bytes = int(chunk.numel() * chunk.element_size())
+    try:
+        storage_bytes = int(chunk.untyped_storage().nbytes())
+    except Exception:
+        storage_bytes = visible_bytes
+    if storage_bytes > visible_bytes:
+        chunk = chunk.clone(memory_format=torch.contiguous_format)
+        try:
+            storage_bytes = int(chunk.untyped_storage().nbytes())
+        except Exception:
+            storage_bytes = visible_bytes
+    return chunk, max(visible_bytes, storage_bytes)
 
 
 class MediaEncodeStreamSession:
     """Consumer session for streaming frame chunks over a bounded StageChunkChannel.
 
-    Producer calls ``push(frames)`` (or calls the session directly as a callable)
-    with decoded chunks while a lazily spawned consumer thread drains the channel
-    and feeds the media encoder on a dedicated CUDA stream.
+    Producer calls ``push(frames)`` (or calls the session directly) with decoded
+    chunks while a lazily spawned consumer thread drains the channel and feeds
+    the media encoder on a dedicated CUDA stream.
 
     Memory bound:
+    - Each queued chunk is detached from larger backing storages before
+      enqueueing so retained GPU memory matches charged channel bytes.
     - When using the built-in ``CudaVideoEncoder`` / ``NvencVideoEncoder``, the
       total ``max_bytes`` budget (default 256 MiB) is split between the
       ``StageChunkChannel`` and the encoder's internal queue so combined live
@@ -210,6 +212,7 @@ class MediaEncodeStreamSession:
                 return
             self._encoder_aborted = True
             encoder = self._encoder
+            self._encoder = None
         try:
             encoder.abort()
         except Exception:
@@ -232,11 +235,20 @@ class MediaEncodeStreamSession:
         else:
             logger.debug("Streamed video encode failure", exc_info=True)
 
+    def _record_failure(self, exc: BaseException) -> None:
+        # Log with the full traceback now, then retain only a traceback-free
+        # copy so neither stack locals nor GPU chunks stay pinned.
+        self._log_failure_once(exc)
+        detached = detach_error(exc)
+        self._mark_failed(detached)
+        self._channel.fail(detached)
+
     def _mark_failed(self, exc: BaseException | None = None) -> None:
+        detached = detach_error(exc) if exc is not None else None
         with self._state_lock:
             self._failed = True
-            if exc is not None and self._error is None:
-                self._error = exc
+            if detached is not None and self._error is None:
+                self._error = detached
 
     def open_encoder(self, frames: torch.Tensor):
         """Open the underlying media encoder for ``[3, T, H, W]`` frames."""
@@ -298,22 +310,21 @@ class MediaEncodeStreamSession:
                     chunk = self._finish_frames(chunk)
                 if chunk.ndim == 5:
                     chunk = chunk[0]
+                chunk, nbytes = _compact_chunk_for_queue(chunk)
                 ready_event = None
                 if chunk.is_cuda and torch.cuda.is_available():
                     ready_event = torch.cuda.Event()
                     ready_event.record(torch.cuda.current_stream(chunk.device))
-                nbytes = int(chunk.numel() * chunk.element_size())
                 self._ensure_consumer_started()
                 self._channel.put((chunk, ready_event), nbytes)
+                del chunk, ready_event
         except _StreamEncoderUnavailableError:
             self._mark_failed()
         except StageChannelCancelledError:
             self._mark_failed()
         except Exception as exc:
-            self._mark_failed(exc)
-            self._channel.fail(exc)
+            self._record_failure(exc)
             self.abort()
-            self._log_failure_once(exc)
 
     __call__ = push
 
@@ -378,11 +389,10 @@ class MediaEncodeStreamSession:
             self._abort_encoder_once()
         except _StreamEncoderUnavailableError as exc:
             self._mark_failed()
-            self._channel.fail(exc)
+            self._channel.fail(detach_error(exc))
             self._abort_encoder_once()
         except BaseException as exc:
-            self._mark_failed(exc)
-            self._channel.fail(exc)
+            self._record_failure(exc)
             self._abort_encoder_once()
 
     def finish(self) -> list[str] | None:
@@ -390,8 +400,6 @@ class MediaEncodeStreamSession:
         self._channel.close()
         self._join_consumer()
         if self._failed or self._aborted or self._encoder is None:
-            if self._error is not None:
-                self._log_failure_once(self._error)
             return None
         if self._record_metrics and self._encode_duration_s > 0.0:
             record_async_stage_metrics(
@@ -412,14 +420,14 @@ class MediaEncodeStreamSession:
 
 
 class MediaEncodeStage(PipelineStage):
-    """First-class media encoding and output serialization stage.
+    """Media encoding and deferred output finalization stage.
 
-    Supports two unified execution paths under one stage contract:
-    1. Async-tail batch mode (``forward`` / ``execute_tail`` / ``run_async``):
-       runs output materialization and media encoding off the main GPU compute
-       stream via ``AsyncStageRunner`` ordered after ``done_event``.
-    2. Streaming chunk mode (``open_stream_session``): consumes bounded frame
-       chunks from a ``StageChunkChannel`` concurrently while decoding runs.
+    Supports two runtime entry points under one stage contract:
+    1. ``execute_tail``: runs deferred output finalization on a dedicated device
+       stream ordered after ``done_event`` (invoked by ``GPUWorker._finalize_deferred``
+       on ``Scheduler``'s bounded finalize thread).
+    2. ``open_stream_session``: consumes bounded frame chunks over a
+       ``StageChunkChannel`` while decoding runs (invoked by ``EncodeWhileDecoding``).
     """
 
     execution_domain: StageExecutionDomain = StageExecutionDomain.MEDIA_CODEC
@@ -429,18 +437,17 @@ class MediaEncodeStage(PipelineStage):
     def parallelism_type(self) -> StageParallelismType:
         return StageParallelismType.MAIN_RANK_ONLY
 
+    # Runs on the decoder worker until a dedicated postprocessor coordinator
+    # route is wired end-to-end.
     @property
     def role_affinity(self) -> RoleType:
-        return RoleType.POSTPROCESSOR
+        return RoleType.DECODER
 
     def __init__(
         self,
         *,
-        max_inflight: int = 2,
-        max_workers: int = 1,
         device_index: int | None = None,
         stream_queue_bytes: int = STREAMED_VIDEO_QUEUE_BYTES,
-        materialize_fn: Callable[[OutputBatch, Req], None] | None = None,
     ) -> None:
         try:
             super().__init__()
@@ -451,136 +458,52 @@ class MediaEncodeStage(PipelineStage):
             self._component_residency_manager = None
             self._registered_stage_name = None
             self._profile_stage_name = None
-        self._max_inflight = max_inflight
-        self._max_workers = max_workers
         self._device_index = device_index
         self._stream_queue_bytes = stream_queue_bytes
-        self._materialize_fn = materialize_fn
-        self._runner_lock = threading.Lock()
-        self._runner: AsyncStageRunner | None = None
-
-    @property
-    def runner(self) -> AsyncStageRunner:
-        """Lazily create the bounded background AsyncStageRunner on first async use."""
-        with self._runner_lock:
-            if self._runner is None:
-                self._runner = AsyncStageRunner(
-                    max_inflight=self._max_inflight,
-                    max_workers=self._max_workers,
-                    thread_name_prefix="sgl-media-encode",
-                    device_index=self._device_index,
-                )
-            return self._runner
-
-    def encode_output_batch(
-        self,
-        output_batch: OutputBatch,
-        req: Req,
-    ) -> OutputBatch:
-        """Materialize and save an OutputBatch synchronously on the current thread."""
-        if self._materialize_fn is not None:
-            self._materialize_fn(output_batch, req)
-            return output_batch
-
-        if output_batch.output is None or output_batch.output_file_paths is not None:
-            return output_batch
-        if not (req.save_output or req.return_image_bytes):
-            return output_batch
-
-        num_outputs = len(output_batch.output)
-        image_bytes = [] if req.return_image_bytes else None
-        output_batch.output_file_paths = _save_outputs(
-            outputs=output_batch.output,
-            data_type=req.data_type,
-            fps=req.fps,
-            save_output=req.save_output,
-            build_output_path=lambda idx: req.output_file_path(num_outputs, idx),
-            audio=output_batch.audio,
-            audio_sample_rate=output_batch.audio_sample_rate,
-            image_bytes_out=image_bytes,
-            output_compression=req.output_compression,
-            x264_preset=req.x264_preset,
-            enable_frame_interpolation=req.enable_frame_interpolation,
-            frame_interpolation_exp=req.frame_interpolation_exp,
-            frame_interpolation_scale=req.frame_interpolation_scale,
-            frame_interpolation_model_path=req.frame_interpolation_model_path,
-            enable_upscaling=req.enable_upscaling,
-            upscaling_model_path=req.upscaling_model_path,
-            upscaling_scale=req.upscaling_scale,
-        )
-        output_batch.output_image_bytes = image_bytes
-        if req.return_file_paths_only:
-            output_batch.output = None
-            output_batch.audio = None
-            output_batch.audio_sample_rate = None
-        return output_batch
 
     def forward(
         self,
         batch: Req,
         server_args: ServerArgs,
     ) -> OutputBatch:
-        del server_args
-        output_batch = _req_to_output_batch(batch)
-        return self.encode_output_batch(output_batch, batch)
-
-    def _make_batch_work(
-        self,
-        output_batch: OutputBatch,
-        req: Req,
-        finalize_fn: Callable[[OutputBatch, Req], None] | None,
-    ) -> Callable[[], OutputBatch]:
-        def _work() -> OutputBatch:
-            if finalize_fn is not None:
-                finalize_fn(output_batch, req)
-                return output_batch
-            return self.encode_output_batch(output_batch, req)
-
-        return _work
+        del batch, server_args
+        raise NotImplementedError(
+            "MediaEncodeStage executes via execute_tail() or open_stream_session()."
+        )
 
     def execute_tail(
         self,
         output_batch: OutputBatch,
         req: Req,
         *,
-        finalize_fn: Callable[[OutputBatch, Req], None] | None = None,
+        finalize_fn: Callable[[OutputBatch, Req], None],
         done_event: Any = None,
         device_index: int | None = None,
         output_metrics: Any = None,
         stream_getter: Callable[[Any], Any] | None = None,
     ) -> OutputBatch:
-        """Run batch encoding ordered after ``done_event`` on the caller's finalize thread."""
+        """Run deferred finalization ordered after ``done_event`` on the finalize thread."""
         resolved_device = self._device_index if device_index is None else device_index
         metrics = output_batch.metrics if output_metrics is None else output_metrics
-        return AsyncStageRunner.execute_ordered_on_stream(
-            self._make_batch_work(output_batch, req, finalize_fn),
+        # Skip encoding attribution when media was already encoded and saved
+        # while decoding (EncodeWhileDecoding), so finalizing the empty output
+        # does not overwrite the actual streamed encode duration.
+        already_encoded = output_batch.output is None and bool(
+            output_batch.output_file_paths
+        )
+        stage_name = None if already_encoded else self._active_profile_stage_name()
+
+        def _work() -> OutputBatch:
+            finalize_fn(output_batch, req)
+            return output_batch
+
+        return execute_ordered_on_stream(
+            _work,
             device_index=resolved_device,
             done_event=done_event,
-            stage_name=self._active_profile_stage_name(),
+            stage_name=stage_name,
             metrics=metrics,
             stream_getter=stream_getter,
-        )
-
-    def run_async(
-        self,
-        output_batch: OutputBatch,
-        req: Req,
-        *,
-        finalize_fn: Callable[[OutputBatch, Req], None] | None = None,
-        done_event: Any = None,
-        device_index: int | None = None,
-        output_metrics: Any = None,
-        timeout: float | None = None,
-    ) -> Future[OutputBatch]:
-        """Submit batch media encoding to this stage's bounded AsyncStageRunner."""
-        metrics = output_batch.metrics if output_metrics is None else output_metrics
-        return self.runner.submit(
-            self._make_batch_work(output_batch, req, finalize_fn),
-            stage_name=self._active_profile_stage_name(),
-            metrics=metrics,
-            done_event=done_event,
-            device_index=device_index,
-            timeout=timeout,
         )
 
     def open_stream_session(
@@ -612,17 +535,3 @@ class MediaEncodeStage(PipelineStage):
             stage_name=self._active_profile_stage_name(),
             record_metrics=record_metrics,
         )
-
-    def close(
-        self,
-        *,
-        wait: bool = True,
-        timeout: float | None = None,
-        cancel_pending: bool = False,
-    ) -> None:
-        """Shut down the lazy AsyncStageRunner if it was created."""
-        with self._runner_lock:
-            runner = self._runner
-            self._runner = None
-        if runner is not None:
-            runner.close(wait=wait, timeout=timeout, cancel_pending=cancel_pending)

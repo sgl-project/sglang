@@ -30,9 +30,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.denoising_dmd import (
     DmdDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.execution import (
-    AsyncStageRunner,
     StageChannelCancelledError,
     StageChunkChannel,
+    execute_ordered_on_stream,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.image_encoding import (
     ImageEncodingStage,
@@ -67,9 +67,9 @@ __all__ = [
     "StageExecutionDomain",
     "StageExecutionMode",
     "StageParallelismType",
-    "AsyncStageRunner",
     "StageChunkChannel",
     "StageChannelCancelledError",
+    "execute_ordered_on_stream",
     "MediaEncodeStage",
     "MediaEncodeStreamSession",
     "InputValidationStage",

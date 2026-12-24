@@ -21,7 +21,6 @@ class RoleType(str, Enum):
     IMAGE_ENCODER = "image_encoder"
     DENOISER = "denoiser"
     DECODER = "decoder"
-    POSTPROCESSOR = "postprocessor"
     SERVER = "server"  # Head node (no GPU, routes requests)
 
     @property
@@ -30,30 +29,15 @@ class RoleType(str, Enum):
 
     @property
     def is_transfer_receiver(self) -> bool:
-        return self in (
-            RoleType.IMAGE_ENCODER,
-            RoleType.DENOISER,
-            RoleType.DECODER,
-            RoleType.POSTPROCESSOR,
-        )
+        return self in (RoleType.IMAGE_ENCODER, RoleType.DENOISER, RoleType.DECODER)
 
-    def includes_stage(
-        self,
-        affinity: "RoleType",
-        *,
-        has_dedicated_postprocessor: bool = False,
-    ) -> bool:
+    def includes_stage(self, affinity: "RoleType") -> bool:
         return (
             self == RoleType.MONOLITHIC
             or self == affinity
             or (
                 self == RoleType.ENCODER
                 and affinity in (RoleType.PROMPT_ENCODER, RoleType.IMAGE_ENCODER)
-            )
-            or (
-                self == RoleType.DECODER
-                and affinity == RoleType.POSTPROCESSOR
-                and not has_dedicated_postprocessor
             )
         )
 
