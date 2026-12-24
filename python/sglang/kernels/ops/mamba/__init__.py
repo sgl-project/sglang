@@ -138,3 +138,16 @@ for _fn in ("triton_quant_pack_int8", "triton_dequant_unpack_int8"):
         module="mamba_int8_hicache",
     )
 del _fn
+
+register_op(
+    "mamba.clover_local_memory_conv",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    module="clover_conv_triton",
+)
+register_op(
+    "mamba.clover_parallel_causal_conv",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    module="clover_verify_conv",
+)

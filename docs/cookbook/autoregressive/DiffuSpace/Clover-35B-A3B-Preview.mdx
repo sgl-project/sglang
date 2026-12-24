@@ -1,0 +1,310 @@
+---
+title: Clover-35B-A3B-Preview
+description: "Deploy DiffuSpace Clover-35B-A3B-Preview with SGLang using shared-model self-speculative decoding on NVIDIA H200 GPUs."
+tag: NEW
+modalities: [text]
+capabilities: [dllm, moe, reasoning, tool-calling]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=dllm">dLLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=reasoning">Reasoning</a><a href="/cookbook/browse/by-modality?tag=tool-calling">Tool Calling</a></div>
+
+## Deployment
+
+<a id="install" />
+
+<Accordion title="Install SGLang">
+
+Install SGLang in a Python environment on CUDA Hopper or Blackwell GPUs following the [SGLang installation guide](/docs/get-started/install):
+
+```bash Command
+pip install --upgrade pip
+pip install uv
+uv pip install --prerelease=allow sglang
+```
+
+Then run the Python command emitted by the panel below.
+
+</Accordion>
+
+Pick your serving strategy on NVIDIA H200 to generate the verified launch command:
+
+- Low-Latency: fastest single-user reply across 2x H200 (`--tp 2 --ep 2`), suited for interactive chat.
+- Balanced: single-GPU deployment on 1x H200 with strong per-GPU efficiency for typical multi-user serving.
+- High-Throughput: 4-way data-parallel serving across 4x H200 (`--dp 4`) for aggregate batch throughput.
+
+import { Deployment } from "/src/snippets/_deployment.jsx"
+import { config }     from "/src/snippets/configs/diffuspace/clover-35b-a3b-preview.jsx"
+import { benchmarks } from "/src/snippets/configs/diffuspace/clover-35b-a3b-preview-benchmarks.jsx"
+
+<Deployment config={config} benchmarks={benchmarks} />
+
+## Playground
+
+Use the Playground to test SGLang knobs beyond the verified H200 matrix, including `qwen3` reasoning parsing, `qwen3_coder` tool-call parsing, `--speculative-clover-accept-rule`, `--speculative-num-draft-tokens`, and `--linear-attn-backend`.
+
+import { Playground } from "/src/snippets/_playground.jsx"
+
+<Playground config={config} />
+
+## 1. Model Introduction
+
+**Clover-35B-A3B-Preview** ([`Diffuspace/Clover-35B-A3B-Preview`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview)) is a text-only 35B-total / 3B-active Mixture-of-Experts language model derived from Qwen3.6-35B-A3B with bidirectional block preview weights. In SGLang, `--speculative-algorithm CLOVER` runs one checkpoint for both noncausal block drafting and causal autoregressive verification, committing the accepted prefix plus one bonus token per step with no separate draft checkpoint.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "34%"}} />
+    <col style={{width: "66%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Specification</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Parameters and weights</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>35B total, ~3B active per token (~69 GB BF16 on disk, 26 shards)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Architecture</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>40 layers (30 Gated DeltaNet linear attention, 10 full attention), 256 routed experts (top-8) + 1 shared expert, <code>block_size: 32</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Context length and vocabulary</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>131,072 tokens (128K), 248,320 vocabulary size, text-only</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>License</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Apache-2.0</td>
+    </tr>
+  </tbody>
+</table>
+
+Recommended generation defaults are configured on the server from the Clover specification (`presence_penalty=0.9`, `repetition_penalty=1.05`, `dllm_length_penalty=10.0`, `dllm_think_end_bias=10.0`). Native `/generate` requests inherit all four defaults automatically, while OpenAI `/v1/chat/completions` requests default an omitted `presence_penalty` to `0.0` (pass `presence_penalty=0.9` explicitly on chat requests when matching the reference defaults).
+
+Resources: [HuggingFace](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview), [Technical Report](https://arxiv.org/abs/2611.24636), [Launch Blog](https://diffuspace.ai/blog/clover-35b/), [Official Repository](https://github.com/DiffuSpace/Clover-35B-A3B-Preview), and [Clover Speculative Decoding Reference](/docs/advanced_features/speculative_decoding#clover-autoregressive-verification).
+
+## 2. Configuration Tips
+
+### Topology tradeoffs on NVIDIA H200
+
+On 141 GB H200 GPUs, the ~69 GB BF16 weights fit on a single card with headroom for KV cache and CUDA graphs. Measured on `server_traffic --flush-cache` (`ISL=1024, OSL=256`, P50), splitting across 2x H200 (`--tp 2 --ep 2`) lowers single-request TPOT from `0.92 ms` to `0.71 ms`, while lowering per-GPU throughput from `7,213.1` to `3,771.8` total tok/s/GPU at concurrency 16. Keep 1x H200 for per-GPU efficiency or scale replicas with `--dp 4` (`20,274.9` aggregate total tok/s at concurrency 32). On 80 GB H100 GPUs, use `--tp 2` (unverified end-to-end here).
+
+### Acceptance rules and soft ending biases
+
+By default Clover uses Medusa typical acceptance (`--speculative-clover-accept-rule threshold`, `--speculative-clover-accept-ratio 1.0`, `--speculative-clover-accept-delta 0.6`), accepting a draft when its verified probability is at least `min(ratio, delta * exp(-entropy))` and positive. Switch to `--speculative-clover-accept-rule exact` to require exact penalty-adjusted verify argmax matches. Neither rule is distribution-preserving stochastic sampling, and draft generation always uses argmax.
+
+Clover also applies soft ending biases through `custom_params` during speculative rounds: `dllm_think_end_bias=10.0` ramps from token `4096` over `4096` tokens on `</think>` (`dllm_think_end_token_id=248069`), and `dllm_length_penalty=10.0` ramps from token `8192` over `8192` tokens (skipped when `ignore_eos=True`). To disable the server-applied Clover defaults on a request, pass `presence_penalty=0`, `repetition_penalty=1.0`, and `custom_params={"dllm_length_penalty": 0, "dllm_think_end_bias": 0}`.
+
+### Feature compatibility and validation boundaries
+
+The 1x, 2x, and 4x H200 base serving recipes were verified on 1x, 2x, and 4x NVIDIA H200 GPUs, and the `--reasoning-parser qwen3` plus `--tool-call-parser qwen3_coder` launch was verified on 1x NVIDIA H200. Blackwell SM100 GPUs are permitted by startup checks and remain pending hardware validation.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "34%"}} />
+    <col style={{width: "66%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.02)"}}>Feature</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, backgroundColor: "rgba(255,255,255,0.05)"}}>Support or constraint</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Hardware and precision</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA compute capability 9.x or 10.x (Hopper or Blackwell) and unquantized BF16 only</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Attention and MoE backends</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>FlashInfer full attention, Triton or FlashInfer linear attention on Hopper SM90 (Triton required for linear decode and verify on Blackwell SM100 because Clover uses float32 recurrent state), Triton MoE auto-selected for <code>{"--ep > 1"}</code> (all-to-all backends, Waterfill, and EPLB rejected)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Parallelism and scheduler</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Requires <code>pp_size == 1</code> and <code>attn_dp_size == attn_cp_size == dcp_size == 1</code>. Disables overlap scheduling and mixed chunked prefill, resets unset <code>--max-running-requests</code> to <code>48</code>, and sets <code>mamba_radix_cache_strategy</code> automatically</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Unsupported server modes</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization, LoRA, <code>torch.compile</code>, two-batch overlap, adaptive speculation, ReplaySSM, MIS, PD disaggregation, HiCache, watermarking, and <code>--dllm-algorithm</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>Unsupported request options</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"min_new_tokens > 0"}</code>, <code>min_p</code>, structured outputs, <code>logit_bias</code>, logprobs, <code>return_sampling_mask</code>, returned hidden states or routed experts, custom logit processors, and embedding overrides</td>
+    </tr>
+  </tbody>
+</table>
+
+## 3. Advanced Usage
+
+### 3.1 Reasoning
+
+Enable the `qwen3` reasoning parser (toggle **Reasoning Parser** in the [Playground above](#playground) to add `--reasoning-parser qwen3`) so thinking traces land in `message.reasoning_content` and the final answer lands in `message.content`. Thinking is enabled by default. Pass `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` to disable thinking per request.
+
+<Accordion title="Reasoning enabled (Python)">
+
+```python Example
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+response = client.chat.completions.create(
+    model="Diffuspace/Clover-35B-A3B-Preview",
+    messages=[
+        {
+            "role": "user",
+            "content": "How many r's are in the word strawberry? Answer in one short sentence.",
+        }
+    ],
+    max_tokens=1024,
+)
+
+message = response.choices[0].message
+print("Reasoning:\n", message.reasoning_content)
+print("\nAnswer:\n", message.content)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+Reasoning:
+ We need answer. Need count r's in strawberry. Word: s t r a w b e r r y. Letters: s(1) t2 r3 a4 w5 b6 e7 r8 r9 y10. So 3 r's. Answer one short sentence. "There are three r's in strawberry." Ensure no extra.
+
+Answer:
+ There are three r's in strawberry.
+```
+
+</Accordion>
+
+<Accordion title="Thinking disabled per request (Python)">
+
+```python Example
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+response = client.chat.completions.create(
+    model="Diffuspace/Clover-35B-A3B-Preview",
+    messages=[
+        {
+            "role": "user",
+            "content": "Explain what a Mixture-of-Experts layer does in two sentences.",
+        }
+    ],
+    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
+    max_tokens=256,
+)
+
+message = response.choices[0].message
+print("Reasoning:", message.reasoning_content)
+print("Answer:", message.content)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+Reasoning: None
+Answer: A Mixture-of-Experts layer routes each input to a subset of specialized subnetworks via a gating network. It combines their outputs, so the model activates only relevant experts per token rather than all parameters.
+```
+
+</Accordion>
+
+### 3.2 Tool Calling
+
+Enable the `qwen3_coder` tool-call parser alongside `qwen3` reasoning (toggle both parsers in the [Playground above](#playground) to add `--reasoning-parser qwen3 --tool-call-parser qwen3_coder`).
+
+<Accordion title="Tool calling and follow-up turn (Python)">
+
+```python Example
+import json
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:30000/v1", api_key="EMPTY")
+
+tools = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the current weather for a city.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "city": {"type": "string", "description": "City name"},
+                    "unit": {"type": "string", "enum": ["celsius", "fahrenheit"]},
+                },
+                "required": ["city"],
+            },
+        },
+    }
+]
+
+messages = [
+    {"role": "user", "content": "What is the current weather in Tokyo in celsius?"}
+]
+
+first = client.chat.completions.create(
+    model="Diffuspace/Clover-35B-A3B-Preview",
+    messages=messages,
+    tools=tools,
+    max_tokens=1024,
+)
+call = first.choices[0].message.tool_calls[0]
+print("Tool call:", call.function.name, call.function.arguments)
+
+messages.append(
+    {
+        "role": "assistant",
+        "content": first.choices[0].message.content or "",
+        "tool_calls": [
+            {
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.function.name,
+                    "arguments": call.function.arguments,
+                },
+            }
+        ],
+    }
+)
+messages.append(
+    {
+        "role": "tool",
+        "tool_call_id": call.id,
+        "content": json.dumps(
+            {"city": "Tokyo", "temperature_c": 14, "condition": "Clear"}
+        ),
+    }
+)
+
+followup = client.chat.completions.create(
+    model="Diffuspace/Clover-35B-A3B-Preview",
+    messages=messages,
+    tools=tools,
+    max_tokens=512,
+)
+final_msg = followup.choices[0].message
+print("Reasoning:\n", final_msg.reasoning_content)
+print("\nAnswer:\n", final_msg.content)
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+```text Output
+Tool call: get_weather {"city": "Tokyo", "unit": "celsius"}
+Reasoning:
+ The user asked for the current weather in Tokyo in Celsius. I have the result: temperature is 14°C and condition is "Clear". Let me present this clearly.
+
+Answer:
+ The current weather in Tokyo is **14°C** with clear skies.
+```
+
+</Accordion>

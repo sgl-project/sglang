@@ -891,11 +891,8 @@ class DeepseekV2MoE(nn.Module):
             serves_fused_mxfp4=serves_fused_mxfp4,
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
-            # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
-            enable_qwen35_fp8_deferred_finalize=(
-                envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-                and self.is_mistral_large_4
-            ),
+            # Mistral Large 4 can use the Qwen3.5 block-FP8 finalize path.
+            enable_qwen35_fp8_deferred_finalize=self.is_mistral_large_4,
         )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
@@ -1037,6 +1034,10 @@ class DeepseekV2MoE(nn.Module):
                 prefix=add_prefix("shared_experts", prefix),
                 parallel_group="replicated" if _shared_expert_use_tp1 else "tp",
             )
+            if _is_cpu:
+                # shared_expert_cpu needs 2D W8A16 weights
+                self.shared_experts.gate_up_proj.cpu_w8a16_only = True
+                self.shared_experts.down_proj.cpu_w8a16_only = True
             # Flags must be set before weight load so
             # process_weights_after_loading sees them and builds the
             # [Up, Gate]-interleaved weight + scale.
@@ -1858,6 +1859,7 @@ class DeepseekV2MoE(nn.Module):
                 else None
             ),  # block_size
             True,  # is_vnni
+            self.shared_experts.swiglu_limit,  # limit
         )
         if self.reduce_results:
             final_hidden_states = post_experts_all_reduce(final_hidden_states)
@@ -2518,6 +2520,10 @@ class DeepseekV2AttentionMLA(
                 prefix=add_prefix("q_b_proj", prefix),
                 parallel_group="attn_tp",
             )
+            if _is_cpu:
+                # qkv_proj_with_rope needs 2D W8A16 weights
+                self.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
+                self.q_b_proj.cpu_w8a16_only = True
         else:
             self.q_proj = ColumnParallelLinear(
                 self.hidden_size,
@@ -4002,8 +4008,10 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        from sglang.srt.platforms import current_platform
+
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
