@@ -242,9 +242,7 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             ({}, paged_a),
             (paged_a, {}),
         ):
-            with self.assertRaisesRegex(
-                ValueError, "Speculative ring layout mismatch"
-            ):
+            with self.assertRaisesRegex(ValueError, "Speculative ring layout mismatch"):
                 check_spec_ring_layout(prefill, decode)
 
         _, corr_32 = self._ring_kv_args(
@@ -255,9 +253,7 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         )
         check_spec_ring_layout(corr_32, corr_32)
         for prefill, decode in ((corr_32, corr_16), (corr_16, corr_32)):
-            with self.assertRaisesRegex(
-                ValueError, "Speculative ring layout mismatch"
-            ):
+            with self.assertRaisesRegex(ValueError, "Speculative ring layout mismatch"):
                 check_spec_ring_layout(prefill, decode)
 
     def test_try_ensure_parallel_info_isolates_bad_prefill_and_dense_one_sided_ring(
@@ -331,8 +327,16 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
         # not cached), while healthy prefill in the same pool succeeds.
         mgr = _make_decode_mgr(spec_ring_layout=paged_2176, wire=ring_wire)
         responses = {
-            "bad:8998": {**base, "state_wire": ring_wire, "spec_ring_layout": paged_2240},
-            "good:8998": {**base, "state_wire": ring_wire, "spec_ring_layout": paged_2176},
+            "bad:8998": {
+                **base,
+                "state_wire": ring_wire,
+                "spec_ring_layout": paged_2240,
+            },
+            "good:8998": {
+                **base,
+                "state_wire": ring_wire,
+                "spec_ring_layout": paged_2176,
+            },
         }
         with patch.object(
             common_conn.requests,

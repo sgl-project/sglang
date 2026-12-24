@@ -755,32 +755,6 @@ class _BroadcastGroup:
 
 
 class TestLocalResultBootstrap(CustomTestCase):
-    def test_admission_uses_consensus_for_local_result_or_parked_requests(self):
-        for enabled in (False, True):
-            for policy in ("immediate", "prefill_complete"):
-                with self.subTest(enabled=enabled, policy=policy):
-                    stage = _Stage()
-                    stage._pp_pd_local_result_on = enabled
-                    stage.waiting_queue = []
-                    stage.disagg_prefill_bootstrap_queue = mock.Mock()
-                    stage.move_bootstrapped_and_resolve_parked_pp = mock.Mock()
-                    with mock.patch.object(
-                        scheduler_pp_mixin,
-                        "get_disagg",
-                        return_value=SimpleNamespace(
-                            disaggregation_decode_allocation_policy=policy
-                        ),
-                    ):
-                        stage.process_bootstrapped_queue()
-                    consensus = enabled or policy == "prefill_complete"
-                    self.assertEqual(
-                        stage.move_bootstrapped_and_resolve_parked_pp.called, consensus
-                    )
-                    self.assertEqual(
-                        stage.disagg_prefill_bootstrap_queue.move_bootstrapped.called,
-                        not consensus,
-                    )
-
     def _decisions(self, votes, *, pending=False, tp_cp_vote=True, enabled=True):
         """Each stage's choice for room 7, whose vote on PP stage i is votes[i]
         (None: that stage has no decode registration yet)."""

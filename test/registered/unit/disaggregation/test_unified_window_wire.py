@@ -398,7 +398,11 @@ class TestStateEntryAgreement(CustomTestCase):
             server = CommonKVBootstrapServer("127.0.0.1", 0)
             self.assertEqual(
                 _register(
-                    server, pp_rank=0, pp_size=2, wire=ring_wire, spec_ring_layout=active
+                    server,
+                    pp_rank=0,
+                    pp_size=2,
+                    wire=ring_wire,
+                    spec_ring_layout=active,
                 ).status,
                 200,
             )
