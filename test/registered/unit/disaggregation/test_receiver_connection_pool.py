@@ -35,6 +35,7 @@ from sglang.srt.disaggregation.nixl.conn import (
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.runtime_context import get_context
+from sglang.test.mooncake_utils import attach_mooncake_transport
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
@@ -233,6 +234,18 @@ class TestReceiverControlMessages(CustomTestCase):
             engine_desc_blob=b"engine-desc",
             mem_desc_blobs=lambda keys: [mori_descs[key.kind] for key in keys],
         )
+        if backend == "mooncake":
+            attach_mooncake_transport(
+                manager,
+                SimpleNamespace(
+                    batch_register=lambda ptrs, lengths: 0,
+                    get_session_id=lambda: "mooncake-peer",
+                ),
+                kv=manager.kv_args.kv_data_ptrs,
+                aux=manager.kv_args.aux_data_ptrs,
+                state=manager.kv_args.state_data_ptrs,
+                sessions=(),
+            )
         receiver = CommonKVReceiver(manager, "prefill:8998", 17)
         receiver.required_dst_info_num = 3
         receiver.bootstrap_infos = [
@@ -486,22 +499,33 @@ class TestReceiverControlMessages(CustomTestCase):
                     self.assertEqual(info.dst_kv_layer_ids, [7])
                     continue
                 if backend == "nixl":
-                    frames = frames[1:]
-                    parse_register = nixl_legacy.parse_register
+                    info = nixl_legacy.parse_register(frames[1:])
+                    reported = (
+                        info.dst_aux_item_lens,
+                        info.dst_kv_item_lens,
+                        info.dst_state_item_lens,
+                        info.dst_draft_rows_dcp_collapsed,
+                    )
                 else:
-                    parse_register = mooncake_legacy.parse_register
-                info = parse_register(frames)
-                self.assertEqual(info.dst_aux_item_lens, [64] if exchange else None)
-                self.assertEqual(info.dst_kv_item_lens, [16])
-                self.assertEqual(info.dst_state_item_lens, [[32]])
-                self.assertTrue(info.dst_draft_rows_dcp_collapsed)
+                    info = mooncake_legacy.parse_register(frames).layout
+                    reported = (
+                        info.aux_item_lens,
+                        info.kv_item_lens,
+                        info.state_item_lens,
+                        info.draft_rows_dcp_collapsed,
+                    )
+                self.assertEqual(
+                    reported, ([64] if exchange else None, [16], [[32]], True)
+                )
                 if backend == "mooncake":
                     self.assertEqual(info.num_draft_entries, 0)
                     # A peer that predates the draft-count field parses None.
-                    legacy_info = parse_register(frames[:-2])
+                    legacy_info = mooncake_legacy.parse_register(frames[:-2]).layout
                     self.assertIsNone(legacy_info.num_draft_entries)
-                    self.assertEqual(legacy_info.dst_kv_item_lens, [16])
-                    with_draft = parse_register(frames[:-2] + [b"1"])
+                    self.assertEqual(legacy_info.kv_item_lens, [16])
+                    with_draft = mooncake_legacy.parse_register(
+                        frames[:-2] + [b"1"]
+                    ).layout
                     self.assertEqual(with_draft.num_draft_entries, 1)
                 if backend == "nixl":
                     self.assertEqual(info.dst_state_data_lens, [[512]])
