@@ -29,9 +29,11 @@ import logging
 import math
 import os
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import KW_ONLY, dataclass, fields
 from functools import cached_property, lru_cache
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple, Union
 
 import msgspec
@@ -6411,6 +6413,9 @@ class DSATokenToKVPool(MLATokenToKVPool):
     # The fp8 index-K layout; __init__ sets the instance value.
     use_fp4_indexer = False
     index_k_fp4 = False
+    # Subclasses that skip the DSA constructor have no IndexPool ring.
+    _indexpool_raw_keys: Mapping[int, torch.Tensor] = MappingProxyType({})
+    _indexpool_mrope_xyz: Optional[torch.Tensor] = None
 
     @staticmethod
     def index_bytes_per_token_for(
@@ -6870,8 +6875,8 @@ class DSATokenToKVPool(MLATokenToKVPool):
         max_running_requests: Optional[int],
     ) -> None:
         if not indexpool_layer_ids:
-            self._indexpool_raw_keys: dict[int, torch.Tensor] = {}
-            self._indexpool_mrope_xyz: Optional[torch.Tensor] = None
+            self._indexpool_raw_keys = {}
+            self._indexpool_mrope_xyz = None
             return
         if max_running_requests is None:
             raise ValueError(
