@@ -1404,6 +1404,9 @@ class Envs:
     SGLANG_AITER_MLA_GLUON = EnvBool(True)
     # GLM-5.x DSA under DCP: shard the indexer keys over the DCP ranks (as Kimi-K3.1 does)
     # rather than replicating them on every rank, which frees ~11 KB of KV pool per token.
+    # A ROCm decode also needs SGLANG_ROCM_RUNTIME_RESERVE_GB=6 and
+    # PYTORCH_HIP_ALLOC_CONF=garbage_collection_threshold:0.95: the freed pool goes to KV
+    # tokens, and without those HSA scratch starves at high concurrency.
     SGLANG_DSA_SHARD_INDEX_K = EnvBool(False)
     # Select the AITER MLA kernel for decode: "asm" (aiter.mla.mla_decode_fwd),
     # "gluon" (aiter mla_gluon where prefer_mla_gluon_decode holds, else ASM) or
