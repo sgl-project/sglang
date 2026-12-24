@@ -44,7 +44,7 @@ impl PumpItem for proto::GenerateStreamItem {
 fn response_status(reply: &proto::GenerateStreamItem) -> Option<StatusCode> {
     use generate_stream_item::Item;
     let code = match reply.item.as_ref()? {
-        Item::Attached(_) => return None,
+        Item::Attached(_) | Item::PrefillStarted(_) => return None,
         Item::Error(error) => error.error.as_ref().map(|error| error.code),
         Item::Frame(frame) => {
             let reason = frame.meta_info.as_ref()?.finish_reason.as_ref()?;
@@ -472,6 +472,21 @@ impl Proxy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_and_attachment_are_not_errors() {
+        use generate_stream_item::Item;
+        for item in [
+            Item::PrefillStarted(proto::PrefillStarted {}),
+            Item::Attached(proto::GenerationAttached::default()),
+        ] {
+            let signal = proto::GenerateStreamItem {
+                item: Some(item),
+                sequence: 0,
+            };
+            assert_eq!(response_status(&signal), None);
+        }
+    }
 
     #[test]
     fn generate_view_counts_media_fields() {
