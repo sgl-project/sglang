@@ -438,7 +438,7 @@ def _chunk_pair_sum_of_squares(
 @triton.jit
 def _gemma_norm(x, rstd, weight, norm_dtype: tl.constexpr):
     normed = x.to(tl.float32) * rstd * (1.0 + weight.to(tl.float32))
-    # Match the unfused path: GemmaRMSNorm writes bf16/fp16 that RoPE then reads.
+    # Use FP32 until the rotation for the fused TP4 NVFP4 path.
     return normed.to(norm_dtype).to(tl.float32)
 
 
@@ -457,6 +457,7 @@ def _norm_rope_heads(
     HEADS: tl.constexpr,
     HEADS_P2: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    FP32_NORM_ROPE: tl.constexpr = False,
 ):
     heads = tl.arange(0, HEADS_P2)[None, :, None, None, None]
     mask = row_mask[:, None, None, None, None] & (heads < HEADS)
@@ -484,12 +485,18 @@ def _norm_rope_heads(
         + _chunk_pair_sum_of_squares(d, d_other, BLOCK_T, HEADS_P2)
     )
     rstd = tl.rsqrt(tl.max(sum_sq, axis=2) / 128 + eps)[:, :, None, None, None]
-    a = _gemma_norm(a, rstd, w_a, norm_dtype)
-    b = _gemma_norm(b, rstd, w_b, norm_dtype)
-    c = _gemma_norm(c, rstd, w_c, norm_dtype)
-    d = _gemma_norm(d, rstd, w_d, norm_dtype)
-    # Returns fp32 normed and neox-rotated quarters of [BLOCK_T, HEADS_P2] heads.
-    a, b = a * cos - b * sin, b * cos + a * sin
+    pre_dtype: tl.constexpr = tl.float32 if FP32_NORM_ROPE else norm_dtype
+    a = _gemma_norm(a, rstd, w_a, pre_dtype)
+    b = _gemma_norm(b, rstd, w_b, pre_dtype)
+    c = _gemma_norm(c, rstd, w_c, pre_dtype)
+    d = _gemma_norm(d, rstd, w_d, pre_dtype)
+    if FP32_NORM_ROPE:
+        # Round the shared trig table to BF16 in registers before rotation.
+        cos = cos.to(tl.bfloat16).to(tl.float32)
+        sin = sin.to(tl.bfloat16).to(tl.float32)
+        a, b = tl.fma(a, cos, -(b * sin)), tl.fma(b, cos, a * sin)
+    else:
+        a, b = a * cos - b * sin, b * cos + a * sin
     return a, b, c, d, mask
 
 
@@ -589,6 +596,7 @@ def _q_block(
     HEADS: tl.constexpr,
     HEADS_P2: tl.constexpr,
     BLOCK_T: tl.constexpr,
+    FP32_NORM_ROPE: tl.constexpr = False,
 ):
     rows, row_mask = _token_block(block, num_tokens, BLOCK_T)
     positions = tl.load(positions_ptr + rows, mask=row_mask, other=0)
@@ -606,6 +614,7 @@ def _q_block(
         HEADS,
         HEADS_P2,
         BLOCK_T,
+        FP32_NORM_ROPE=FP32_NORM_ROPE,
     )
     heads = tl.arange(0, HEADS_P2)[None, :, None, None, None]
     out_row = out_ptr + rows[:, None, None, None, None] * (HEADS * 128) + heads * 128
@@ -662,6 +671,7 @@ def _kv_block(
     V_SCALED: tl.constexpr,
     NVFP4: tl.constexpr,
     NV_PAGE: tl.constexpr,
+    FP32_NORM_ROPE: tl.constexpr = False,
 ):
     rows, row_mask = _token_block(block, num_tokens, BLOCK_T)
     positions = tl.load(positions_ptr + rows, mask=row_mask, other=0)
@@ -689,6 +699,7 @@ def _kv_block(
         HEADS,
         HEADS_P2,
         BLOCK_T,
+        FP32_NORM_ROPE=FP32_NORM_ROPE,
     )
     a = a.to(norm_dtype)
     b = b.to(norm_dtype)
@@ -789,6 +800,7 @@ def _idx_k_block(
     BLOCK_T: tl.constexpr,
     NVFP4: tl.constexpr,
     NV_PAGE: tl.constexpr,
+    FP32_NORM_ROPE: tl.constexpr = False,
 ):
     rows, row_mask = _token_block(block, num_tokens, BLOCK_T)
     positions = tl.load(positions_ptr + rows, mask=row_mask, other=0)
@@ -807,6 +819,7 @@ def _idx_k_block(
         1,
         1,
         BLOCK_T,
+        FP32_NORM_ROPE=FP32_NORM_ROPE,
     )
     out_row = out_ptr + rows[:, None, None, None, None] * 128
     _store_quarters(
@@ -1137,6 +1150,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
     HEAD_ROWS: tl.constexpr,
     NVFP4: tl.constexpr = False,
     NV_PAGE: tl.constexpr = 1,
+    FP32_NORM_ROPE: tl.constexpr = False,
 ):
     # Per HEAD_ROWS-token block: Q_HEADS_P2 Q, K_HEADS_P2 K+V, IDX_Q_HEADS_P2 index-Q
     # and one index-K program, each over HEAD_ROWS (token, head) rows.
@@ -1160,6 +1174,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             q_heads,
             Q_HEADS_P2,
             HEAD_ROWS // Q_HEADS_P2,
+            FP32_NORM_ROPE=FP32_NORM_ROPE,
         )
     elif part < Q_HEADS_P2 + K_HEADS_P2:
         _kv_block(
@@ -1203,6 +1218,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             V_SCALED,
             NVFP4,
             NV_PAGE,
+            FP32_NORM_ROPE=FP32_NORM_ROPE,
         )
     elif part < Q_HEADS_P2 + K_HEADS_P2 + IDX_Q_HEADS_P2:
         _q_block(
@@ -1220,6 +1236,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             idx_q_heads,
             IDX_Q_HEADS_P2,
             HEAD_ROWS // IDX_Q_HEADS_P2,
+            FP32_NORM_ROPE=FP32_NORM_ROPE,
         )
     else:
         _idx_k_block(
@@ -1246,6 +1263,7 @@ def _sparse_qk_index_gemma_rmsnorm_rope_cache_tiled_kernel(
             HEAD_ROWS,
             NVFP4,
             NV_PAGE,
+            FP32_NORM_ROPE=FP32_NORM_ROPE,
         )
 
 
@@ -1271,14 +1289,21 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
     is_neox_style: bool,
     k_scale: Optional[float] = None,
     v_scale: Optional[float] = None,
+    idx_q_fp8: bool = False,
+    fp32_norm_rope: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fuse sparse Q/K/index norm+RoPE with main KV and index-K cache stores.
 
     The caches may be fp8; K/V are then divided by their per-tensor scales
     (``None`` is unit) before the cast, as the unfused pool store does. They may
     also be ``Nvfp4Cache`` (all three), quantized from the rounded K/V/index K.
+    On that path, ``fp32_norm_rope`` keeps the normalized activations in FP32
+    through RoPE with BF16 trig values. ``idx_q_fp8`` stores the rounded index
+    query as E4M3 for the TP4 page scorer.
     """
     nvfp4 = isinstance(k_cache, Nvfp4Cache)
+    if idx_q_fp8:
+        assert nvfp4, "Direct E4M3 index query output requires the tiled NVFP4 path"
     if nvfp4:
         assert isinstance(v_cache, Nvfp4Cache) and isinstance(idx_k_cache, Nvfp4Cache)
         unit_kv_scales = k_scale in (None, 1.0) and v_scale in (None, 1.0)
@@ -1336,7 +1361,13 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
 
     q_out = torch.empty(q.shape, dtype=q.dtype, device=q.device)
     k_out = torch.empty(k.shape, dtype=k.dtype, device=k.device)
-    idx_q_out = torch.empty(idx_q.shape, dtype=idx_q.dtype, device=idx_q.device)
+    # _q_block rounds through norm_dtype before storing to the output
+    # pointer. Preserve that BF16 rounding even for the E4M3 scorer.
+    idx_q_out = torch.empty(
+        idx_q.shape,
+        dtype=torch.float8_e4m3fn if idx_q_fp8 else idx_q.dtype,
+        device=idx_q.device,
+    )
     idx_k_out = torch.empty(idx_k.shape, dtype=idx_k.dtype, device=idx_k.device)
     k_inv_scale = None if nvfp4 else _cache_inv_scale(k_scale, k, k_cache)
     v_inv_scale = None if nvfp4 else _cache_inv_scale(v_scale, v, v_cache)
@@ -1462,6 +1493,7 @@ def sparse_qk_index_gemma_rmsnorm_rope_cache(
         HEAD_ROWS=head_rows,
         NVFP4=nvfp4,
         NV_PAGE=nv_page,
+        FP32_NORM_ROPE=fp32_norm_rope and nvfp4 and q.dtype == torch.bfloat16,
         num_warps=num_warps,
         # Contraction would change the roundings; the fma calls above are explicit.
         enable_fp_fusion=False,

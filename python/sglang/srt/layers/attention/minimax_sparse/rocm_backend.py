@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -16,6 +16,9 @@ from sglang.srt.layers.moe.utils import is_tbo_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_gfx95_supported
+
+if TYPE_CHECKING:
+    from sglang.srt.model_executor.model_runner import ModelRunner
 
 
 def init_sparse_backend(backend, spec) -> None:
@@ -73,6 +76,46 @@ def dense_metadata_unused(sparse_backend) -> bool:
 class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     """ROCm sparse attention backend extending the Triton pipeline with gfx950 optimizations."""
 
+    _amd_index_pool = None
+
+    def __init__(self, runner: ModelRunner):
+        super().__init__(runner)
+        from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
+
+        if not (
+            self.kv_is_nvfp4
+            and self.indexer_cp is not None
+            and self._linear_verify
+            and self._use_grouped_verify_indexer
+            and self.speculative_num_draft_tokens in (4, 8)
+            and not self.index_cache_enabled
+            and not self.fp8_attn_gemm
+            and not self._use_msa_decode
+            and self.kv_pool.main_pool.head_num == 1
+            and self.page_size == self.block_size_k == 128
+            and self.topk_blocks == 16
+            and self.hisparse_coordinator is None
+            and not self.use_dense_sparse_decode
+            and not is_tbo_enabled()
+            and tp4_enabled(runner.server_args)
+        ):
+            return
+
+        from sglang.srt.layers.attention.minimax_sparse_ops.amd_index_cp import (
+            IndexPool,
+        )
+
+        group = self.indexer_cp.group
+        self._tp4_batches = {}
+        self._amd_index_pool = IndexPool(
+            group.cpu_group,
+            group.device,
+            self.max_kv_len,
+            self.speculative_num_draft_tokens,
+        )
+        group.on_destroy(self._amd_index_pool.cp.close)
+        self._amd_index_pool.warmup()
+
     def _init_platform_extensions(self, spec) -> None:
         init_sparse_backend(self, spec)
         if spec.speculative_algorithm is not None and spec.speculative_eagle_topk != 1:
@@ -121,6 +164,11 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
     def init_forward_metadata_out_graph(
         self, forward_batch: ForwardBatch, in_capture: bool = False
     ):
+        if self._amd_index_pool is not None:
+            self._tp4_batches.clear()
+            self._tp4_workspace = None
+            self._prefill_indexer = None
+            self._verify_indexer = None
         # New forward -> drop the per-forward index-cache top-k (prefill only).
         if self.index_cache_enabled:
             self._topk_cache = {}
@@ -142,6 +190,101 @@ class MiniMaxROCmSparseAttnBackend(MiniMaxBF16SparseAttnBackend):
                     dtype=torch.int32,
                     device=forward_batch.seq_lens.device,
                 )
+
+    def _init_linear_verify_metadata(self, forward_batch: ForwardBatch):
+        super()._init_linear_verify_metadata(forward_batch)
+        if self._amd_index_pool is None or not forward_batch.seq_lens.numel():
+            return
+
+        from sglang.srt.layers.attention.minimax_sparse_ops.amd_index_cp import (
+            IndexStep,
+        )
+
+        self._verify_indexer = IndexStep(
+            self._amd_index_pool,
+            self.req_to_token,
+            forward_batch.req_pool_indices,
+            self._linear_verify_meta.seq_lens,
+            self._max_seqlen_k,
+        )
+
+    def uses_fp8_index_query(self, forward_batch: ForwardBatch) -> bool:
+        """Whether the sparse indexer consumes an E4M3 projection on this step."""
+        if self._amd_index_pool is None:
+            return False
+
+        mode = forward_batch.forward_mode
+        if mode.is_target_verify():
+            return self._verify_indexer is not None
+        if not mode.is_extend():
+            return False
+
+        # The first projection precedes attention. Use only host metadata
+        # there, then reuse the indexer's decision for all remaining layers.
+        cached = self._tp4_batches.get(id(forward_batch))
+        if cached is not None:
+            return cached[1] is not None
+        ext = forward_batch.extend_seq_lens_cpu
+        if ext is None or not 0 < sum(ext) <= 32768:
+            return False
+        return 4096 < self._prefill_bound(forward_batch) <= 1048576
+
+    def _prefill_bound(self, forward_batch: ForwardBatch) -> int:
+        seq = forward_batch.seq_lens_cpu
+        return (
+            int(seq.max().item())
+            if seq is not None and seq.numel()
+            else self._max_seqlen_k
+        )
+
+    def _get_prefill_meta(self, forward_batch: ForwardBatch) -> tuple:
+        if self._amd_index_pool is None:
+            return super()._get_prefill_meta(forward_batch)
+
+        # Sequence parallelism can interleave two microbatches of different
+        # lengths. Each must keep its own page table, scores and launch bounds.
+        key = id(forward_batch)
+        if key not in self._tp4_batches:
+            from sglang.kernels.ops.attention.minimax_sparse.prefill.m31_batch_packed import (
+                PrefillWorkspace,
+            )
+            from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
+                AmdFp8PrefillIndexer,
+            )
+
+            ext = forward_batch.extend_seq_lens_cpu
+            if ext:
+                self._max_seqlen_q = int(max(ext))
+            self._max_seqlen_k = self._prefill_bound(forward_batch)
+            meta = self._build_prefill_meta(forward_batch)
+            _, cu_seqlens, lengths, prefix_lens, rows, _, _ = meta
+            indexer = None
+            if self.uses_fp8_index_query(forward_batch):
+                indexer = AmdFp8PrefillIndexer(
+                    self.req_to_token,
+                    forward_batch.req_pool_indices,
+                    cu_seqlens,
+                    lengths,
+                    prefix_lens,
+                    rows,
+                    self._max_seqlen_q,
+                    self._max_seqlen_k,
+                )
+            self._tp4_batches[key] = (
+                meta,
+                indexer,
+                PrefillWorkspace(),
+                self._max_seqlen_q,
+                self._max_seqlen_k,
+            )
+        (
+            meta,
+            self._prefill_indexer,
+            self._tp4_workspace,
+            self._max_seqlen_q,
+            self._max_seqlen_k,
+        ) = self._tp4_batches[key]
+        return meta
 
     def _should_skip_extend_kv_store(
         self, forward_batch: ForwardBatch, layer_id: int, save_kv_cache: bool
