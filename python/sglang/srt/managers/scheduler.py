@@ -5931,6 +5931,17 @@ class Scheduler(
                 if outcome.scan_verdict != AddReqResult.CONTINUE:
                     break
 
+        if (
+            self.prefill_admission_no_token
+            and self.enable_unified_cache_external_linker
+            and self.tree_cache.linker is not None
+            and not adder.counted_reqs
+            and not adder.kv_awaiting_transfer
+            and not self.prefill_launched_reqs
+        ):
+            # No prefill or transfer on its way out will make the room.
+            self.tree_cache.linker.unlock_kept_prefixes()
+
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # As a queued abort: the sender goes before the KV it reads.
