@@ -284,6 +284,50 @@ class TestKDAFusedVerifyBackend(CustomTestCase):
                     torch.testing.assert_close(actual, expected, **_OUTPUT_TOL)
                 self.assertEqual(fused._fused_chain_verify_fn.call_count, 4)
 
+    def test_unfused_verify_is_batch_invariant(self):
+        """Batch-invariant mode verifies every batch on the unfused path (the fused
+        chain rounds differently and takes only some batch sizes). There, a request's
+        verify output and its committed state must not depend on its batchmates."""
+        steps, accept = 4, 2
+        layers, initial, slots, batch, rounds = self._make_case(batch_size=4)
+        first = slots[:1].long()
+        results = []
+        for batch_size in (1, 2, 4):
+            rows = batch_size * steps
+            sub_batch = SimpleNamespace(
+                forward_mode=batch.forward_mode,
+                ragged_verify_layout=None,
+                req_pool_indices=batch.req_pool_indices[:batch_size],
+                spec_info=batch.spec_info,
+            )
+            backend, hybrid, state = self._make_backend(
+                initial, slots[:batch_size], steps, fused=False
+            )
+            outs = []
+            for inputs in rounds:
+                sliced = [(m[:rows], a[:, :rows], b[:, :rows]) for m, a, b in inputs]
+                outs += [
+                    out.reshape(rows, -1)[:steps].clone()
+                    for out in self._verify(backend, layers, sub_batch, sliced)
+                ]
+                hybrid.update_mamba_state_after_mtp_verify(
+                    last_correct_step_indices=torch.full_like(
+                        slots[:batch_size], accept - 1
+                    ),
+                    mamba_track_indices=None,
+                    mamba_steps_to_track=None,
+                    model=None,
+                )
+            results.append(
+                (outs, state.temporal[:, first].clone(), state.conv[0][:, first])
+            )
+        for batch_size, (outs, temporal, conv) in zip((2, 4), results[1:]):
+            with self.subTest(batch_size=batch_size):
+                for actual, expected in zip(outs, results[0][0]):
+                    self.assertTrue(torch.equal(actual, expected))
+                self.assertTrue(torch.equal(temporal, results[0][1]))
+                self.assertTrue(torch.equal(conv, results[0][2]))
+
     def test_ring_dispatch_falls_back(self):
         # B=2 and the measured regression sizes on the enabled architectures,
         # plus B=1 on an architecture without ring measurements.
