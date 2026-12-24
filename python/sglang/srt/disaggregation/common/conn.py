@@ -266,12 +266,19 @@ class SendRecord:
     page move can tell when the engine is done with one send's rows; and the
     sends held until decode's transfer info is complete."""
 
-    __slots__ = ("queued", "finished", "held", "dropped_for_decode_prefix")
+    __slots__ = (
+        "queued",
+        "finished",
+        "held",
+        "filtered_kv_pages",
+        "dropped_for_decode_prefix",
+    )
 
     def __init__(self) -> None:
         self.queued = 0
         self.finished = 0
         self.held: Optional[list] = None
+        self.filtered_kv_pages = 0
         self.dropped_for_decode_prefix = False
 
 
@@ -1387,6 +1394,14 @@ class CommonKVManager(BaseKVManager):
         """The room's sends queued and finished so far, in queue order."""
         record = (self._send_records or {}).get(bootstrap_room)
         return (0, 0) if record is None else (record.queued, record.finished)
+
+    def take_filtered_kv_pages(self, bootstrap_room: int) -> int:
+        """Collect the worker's count once after the transfer completes."""
+        record = (self._send_records or {}).get(bootstrap_room)
+        if record is None:
+            return 0
+        pages, record.filtered_kv_pages = record.filtered_kv_pages, 0
+        return pages
 
     def _forget_sends(self, bootstrap_room: int) -> None:
         if self._send_records is not None:
@@ -3031,6 +3046,9 @@ class CommonKVManager(BaseKVManager):
 
 
 class CommonKVSender(BaseKVSender):
+    # Set by backends whose transfer worker keeps only this shard's pages once
+    # the host index copy lands, so the scheduler need not wait for that copy.
+    filters_shard_indices_after_copy = False
     _speculative_zero_prefix: bool = False
 
     def __init__(
@@ -3182,6 +3200,10 @@ class CommonKVSender(BaseKVSender):
         self._transfer_start_time = None
 
     def get_transfer_metric(self) -> KVTransferMetric:
+        if self._worker_filters_shards:
+            self._transfer_num_kv_indices += self.kv_mgr.take_filtered_kv_pages(
+                self.bootstrap_room
+            )
         total_bytes = self._transfer_num_kv_indices * self.kv_mgr.kv_item_lens_sum
         total_bytes += self._transfer_state_bytes
         # Pinned to 1 for MHA (disjoint slices); only MLA replication makes it > 1.
@@ -3193,8 +3215,10 @@ class CommonKVSender(BaseKVSender):
         self,
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List],
+        filter_after_copy: bool = False,
     ):
-        self._transfer_num_kv_indices += len(kv_indices)
+        if not filter_after_copy:
+            self._transfer_num_kv_indices += len(kv_indices)
         if state_indices:
             args = self.kv_mgr.kv_args
             for i, indices in enumerate(state_indices):
@@ -3217,10 +3241,15 @@ class CommonKVSender(BaseKVSender):
                     num_indices = len(indices)
                 self._transfer_state_bytes += int(num_indices) * item_bytes
 
+    @property
+    def _worker_filters_shards(self) -> bool:
+        return self.filters_shard_indices_after_copy and self.kv_mgr.kv_shard_size > 1
+
     def _prepare_send_indices(
         self,
         kv_indices: npt.NDArray[np.int32],
         state_indices: Optional[List] = None,
+        filter_after_copy: bool = False,
     ) -> Tuple[npt.NDArray[np.int32], slice, bool, bool]:
         """Common pre-processing for send(): index tracking and CP-rank handling.
 
@@ -3232,6 +3261,8 @@ class CommonKVSender(BaseKVSender):
         self.curr_idx += len(kv_indices)
         is_last_chunk = self.curr_idx == self.num_kv_indices
 
+        if filter_after_copy:
+            return kv_indices, index_slice, is_last_chunk, False
         if self.kv_mgr.kv_shard_size > 1:
             kv_indices, index_slice = filter_kv_indices_for_shard_rank(
                 kv_indices=kv_indices,
@@ -3272,8 +3303,9 @@ class CommonKVSender(BaseKVSender):
         if self.conclude_state in (KVPoll.Success, KVPoll.Failed):
             return
 
+        filter_after_copy = indices_event is not None and self._worker_filters_shards
         kv_indices, index_slice, is_last_chunk, should_skip = (
-            self._prepare_send_indices(kv_indices, state_indices)
+            self._prepare_send_indices(kv_indices, state_indices, filter_after_copy)
         )
         if should_skip:
             return
@@ -3308,7 +3340,7 @@ class CommonKVSender(BaseKVSender):
             trace_ctx=self.trace_ctx.copy_for_thread(),
             **extra_kwargs,
         )
-        self._record_transfer_indices(kv_indices, state_indices)
+        self._record_transfer_indices(kv_indices, state_indices, filter_after_copy)
 
     def poll(self) -> KVPoll:
         return self._poll_with_status(self.kv_mgr.check_status)
