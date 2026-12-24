@@ -882,7 +882,10 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   const auto tx = threadIdx.x;
 
   if (static_cluster_threshold >= 0) {
-    if (tx == 0) s_threshold = static_cluster_threshold;
+    if (tx == 0) {
+      s_threshold = static_cluster_threshold;
+      s_count = UINT32_MAX;
+    }
   } else {
     const bool use_b200 = kB200Policy && batch_size >= kB200MinBatch && batch_size <= kB200MaxBatch;
     const uint32_t first = use_b200 ? 0 : kFirstDefault;
@@ -929,11 +932,18 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
         chosen = min(chosen, b200_chosen);
       }
       s_threshold = chosen;
+      // accum counts the rows past the lowest threshold walked, and no choice is lower: 0 pools nothing.
+      s_count = accum == 0 ? 0 : UINT32_MAX;
     }
   }
   __syncthreads();
 
   const auto cluster_threshold = max(s_threshold, kPoolMinSeqLen);
+  auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
+  if (s_count == 0) {
+    if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = 0};
+    return;
+  }
 
   // Compact items with seq_len > threshold into metadata[1..N] in batch order: their batch ids
   // are the work list the persistent cluster pool fetches. The order decides which cluster runs
@@ -956,10 +966,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   }
   __syncthreads();
   if (pooled) metadata[1 + s_warp_offset[warp] + __popc(ballot & ((1u << lane) - 1))] = {tx, seq_len};
-  if (tx == 0) {
-    auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
-    *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
-  }
+  if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};
 }
 
 /**

@@ -116,6 +116,9 @@ ROUTING_CASES = {
     ),
     "b128_56x131072": (_mix(128, (56, 131072)), (90112, 56)),
     "b128_65x131072": (_mix(128, (65, 131072)), (163840, 0)),
+    # No row past the walk's lowest threshold: the plan writes an empty pool.
+    "b64_all_8192": (_mix(64, rest=8192), (32768, 0)),
+    "b256_all_8192": (_mix(256, rest=8192), (122880, 0)),
 }
 
 
