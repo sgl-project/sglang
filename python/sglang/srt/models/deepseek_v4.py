@@ -1446,6 +1446,15 @@ class MqaAttentionBase(nn.Module):
 
     def _project_q_b(self, x):
         if _is_npu:
+            # A shared (qx, scale) amortizes the MN-major transpose over both
+            # projections. For standalone Flash WQ-B it costs more than the
+            # GEMM saves, except at M=1 where packing is a view.
+            if (
+                self.q_lora_rank == 1280
+                and isinstance(x, torch.Tensor)
+                and x.shape[0] > 1
+            ):
+                return self.wq_b(x)
             return apply_fp8_projection(self.wq_b, x)
         return self.wq_b(x)
 

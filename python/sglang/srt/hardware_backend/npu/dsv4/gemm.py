@@ -513,7 +513,7 @@ def _collect_bf16_precompile_shapes(model) -> set[tuple[int, int, torch.dtype]]:
 
 
 def precompile_dsv41_projections(model, *, barrier: bool = True) -> int:
-    """Dry-run compile DSV4.1 DeepGEMM kernels across local ranks at load time.
+    """Dry-run compile DSV4.1 DeepGEMM kernels across TP ranks at load time.
 
     Uses ``device="meta"`` operands under ``deep_gemm._C.set_dry_run(True)``
     so bisheng/ld.lld caches are populated in parallel before serving starts.

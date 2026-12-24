@@ -104,18 +104,18 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_DSV41_FP8_WQ_B</code></td>
-      <td>Routes DeepSeek-V4.1-Flash MXFP8 attention and indexer <code>wq_b</code> projections on Ascend 950 through <code>deep_gemm.fp8_gemm_nt</code>.</td>
+      <td>Uses <code>deep_gemm.fp8_gemm_nt</code> for DeepSeek-V4.1-Flash attention and indexer <code>wq_b</code> on Ascend 950. Standalone attention with multiple rows keeps CANN to avoid a scale transpose. Attention and the indexer can reuse one packed activation.</td>
       <td><code>true</code></td>
     </tr>
     <tr>
       <td><code>SGLANG_NPU_DSV41_FP8_ENGRAM</code></td>
-      <td>Routes DeepSeek-V4.1-Flash Engram <code>wkv</code> projections on Ascend 950 through <code>deep_gemm.fp8_gemm_nt</code>.</td>
+      <td>Uses <code>deep_gemm.fp8_gemm_nt</code> for DeepSeek-V4.1-Flash Engram <code>wkv</code> on Ascend 950 for up to 128 rows. Larger inputs use CANN.</td>
       <td><code>true</code></td>
     </tr>
     <tr>
       <td><code>SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ</code></td>
-      <td>Routes DeepSeek-V4.1-Flash DSpark stage-0 <code>main_proj</code> on Ascend 950 through <code>deep_gemm.fp8_gemm_nt</code>.</td>
-      <td><code>true</code></td>
+      <td>Opts DeepSeek-V4.1-Flash DSpark stage-0 <code>main_proj</code> into <code>deep_gemm.fp8_gemm_nt</code>. CANN avoids a scale transpose on Ascend 950.</td>
+      <td><code>false</code></td>
     </tr>
     <tr>
       <td><code>SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE</code></td>
@@ -124,8 +124,8 @@ This document provides a list of commonly used environment variables and aims to
     </tr>
     <tr>
       <td><code>SGLANG_NPU_V41F_WV_O_PROJ</code></td>
-      <td>Enables fused DeepGEMM <code>experimental.v41f_wv_o_proj</code> decode (and prefill <code>fp8_einsum</code>) for DeepSeek-V4.1-Flash on 32-core Ascend 950 when attention is unsharded.</td>
-      <td><code>true</code></td>
+      <td>Enables fused DeepGEMM <code>experimental.v41f_wv_o_proj</code> decode and prefill <code>fp8_einsum</code> for DeepSeek-V4.1-Flash on 32-core Ascend 950 with unsharded attention. The fused MXFP8 intermediate can differ from CANN. Validate accuracy before enabling.</td>
+      <td><code>false</code></td>
     </tr>
     <tr>
       <td><code>SGLANG_NPU_V41F_FP8_EINSUM</code></td>

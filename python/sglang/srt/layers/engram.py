@@ -2191,6 +2191,10 @@ class Engram(nn.Module):
                 )
 
     def project_wkv(self, rows: torch.Tensor) -> torch.Tensor:
+        # Flash WKV benefits from DeepGEMM at small M. At larger M both
+        # the scale transpose and the GEMM cost more than native MXFP8.
+        if self._npu_fp8_wkv and rows.shape[0] > 128:
+            return self.wkv(rows)[0]
         return apply_fp8_projection(self.wkv, rows)[0]
 
     def forward(

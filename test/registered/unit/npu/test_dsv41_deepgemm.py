@@ -556,7 +556,10 @@ class TestDSV41DeepGemm(CustomTestCase):
         from sglang.srt.environ import envs
         from sglang.srt.models import deepseek_v4
 
-        with patch.object(deepseek_v4, "_is_npu", True):
+        with (
+            patch.object(deepseek_v4, "_is_npu", True),
+            envs.SGLANG_NPU_V41F_WV_O_PROJ.override(True),
+        ):
             layer = self._make_v41f_layer(raw=True)
             layer.setup_v41f_wv_o_proj()
             self.assertTrue(layer.use_v41f_wv_o_proj)
@@ -976,6 +979,36 @@ class TestDSV41DeepGemm(CustomTestCase):
                 torch.testing.assert_close(
                     y_idx, (x.float() @ w_idx.float().T).bfloat16()
                 )
+
+    def test_flash_projection_routing(self):
+        from sglang.srt.layers import engram
+        from sglang.srt.models import deepseek_v4
+
+        def native(x):
+            return "native", None
+
+        attn = SimpleNamespace(q_lora_rank=1280, wq_b=native)
+        project = deepseek_v4.MqaAttentionBase._project_q_b
+        with (
+            patch.object(deepseek_v4, "_is_npu", True),
+            patch.object(
+                deepseek_v4, "apply_fp8_projection", return_value=("dg", None)
+            ) as dg,
+        ):
+            x = torch.zeros(6, 1280, dtype=torch.bfloat16)
+            self.assertEqual(project(attn, x)[0], "native")
+            dg.assert_not_called()
+            self.assertEqual(project(attn, x[:1])[0], "dg")
+            shared = (x.to(torch.float8_e4m3fn), torch.empty(6, 20))
+            self.assertEqual(project(attn, shared)[0], "dg")
+            self.assertIs(dg.call_args.args[1], shared)
+
+        layer = SimpleNamespace(wkv=native, _npu_fp8_wkv=True)
+        with patch.object(engram, "apply_fp8_projection", return_value=("dg", None)):
+            for m, path in ((1, "dg"), (128, "dg"), (129, "native"), (512, "native")):
+                with self.subTest(m=m):
+                    rows = torch.empty(m, 6144, device="meta")
+                    self.assertEqual(engram.Engram.project_wkv(layer, rows), path)
 
     def test_v41f_activation_scale_pack_t1_and_batched(self):
         from sglang.srt.models.deepseek_v4 import _pack_v41f_activation_scale
