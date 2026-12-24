@@ -14,7 +14,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.attention.minimax_sparse.prefill import m31_batch_packed
-from sglang.kernels.plugin_kernels.amd.ops import require_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.distributed.parallel_state import get_attn_tp_group, get_tp_group
 from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -31,8 +31,6 @@ from sglang.srt.runtime_context import get_disagg, get_parallel
 from .minimax_m3_sp_pair import MAX_BATCH, Pair, can_split, partitions, split_batches
 
 _OVERLAP = ContextVar("minimax_sp_overlap", default=False)
-_GEMM = "gemm.minimax_m31.mxfp8"
-_MOE = "moe.minimax_m31.mxfp4.h6144_i768_e128_top4"
 
 
 def _require(ok, msg):
@@ -134,7 +132,8 @@ def pack_before_quant(model):
         model.start_layer == 0 and model.end_layer == 60, "the full 60-layer model"
     )
     _require(model.use_gemma_norm and model.finalize_norm is None, "Gemma norms")
-    gemm, moe = require_op(_GEMM), require_op(_MOE)
+    ops = tp4_ops()
+    gemm, moe = ops.gemm, ops.moe
     local_shared = get_disagg().disaggregation_mode != "decode"
     for layer in model.layers:
         attn = layer.self_attn
@@ -168,8 +167,9 @@ def pack_before_quant(model):
 
 def _verify_ipc_runtime(tp, device, paired):
     """Check every rank before allocating shared buffers or waiting on peers."""
-    host = require_op("comm.minimax_m31.int8.pull_collectives_ranks4_host")
-    runtime = require_op("common.minimax_m31.hip_runtime")
+    ops = tp4_ops()
+    host = ops.collectives
+    runtime = ops.hip_runtime
 
     def address(symbol):
         return ctypes.cast(symbol, ctypes.c_void_p).value
@@ -179,7 +179,7 @@ def _verify_ipc_runtime(tp, device, paired):
         torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
         handles = [runtime.load_hip_runtime()]
         if paired:
-            sdma = require_op("comm.minimax_m31.bf16.sdma_push_ranks4_hsa")
+            sdma = ops.sdma
             handles.append(sdma.hip())
             if address(sdma.hsa().hsa_init) != address(torch_lib.hsa_init):
                 raise RuntimeError("SDMA and PyTorch selected different HSA runtimes")
@@ -255,11 +255,10 @@ class Prefill:
             return
         tp = _tp()
         self.rank = tp.rank_in_group
-        self.lib = require_op(
-            "comm.minimax_m31.int8.seq_parallel_handoffs_h6144_q2048_ranks4"
-        )
-        self.gemm = require_op(_GEMM)
-        moe = require_op(_MOE)
+        ops = tp4_ops()
+        self.lib = ops.handoffs
+        self.gemm = ops.gemm
+        moe = ops.moe
         moe.set_dbo_query(_OVERLAP.get)
         weights = None
         for layer in model.layers:
@@ -292,7 +291,7 @@ class Prefill:
         self.single = self.lib.SeqParallelHandoffs(*args, MAX_BATCH)
         tp.on_destroy(self.single.close)
         self.single.warm_up(*first._m31_sp_o, weights)
-        slab = require_op("gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144")
+        slab = ops.qkv_peer
         slab.warmup_qkv_peer_slab(device)
         moe.warm_up_shared_dense_full(device)
         self.pair = None

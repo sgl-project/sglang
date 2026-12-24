@@ -7,12 +7,7 @@ import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.attention.minimax_sparse.common.utils import unit_scale
-
-
-def _decode_op(name: str):
-    from sglang.kernels.plugin_kernels.amd.ops import require_op
-
-    return require_op(f"attention.minimax_m31.nvfp4.sparse_decode_{name}")
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
 
 class SparseDecode:
@@ -22,11 +17,7 @@ class SparseDecode:
         self.req_to_token = req_to_token
         self.lengths = lengths.int().contiguous()
         self.slot_ids = slot_ids.int().contiguous()
-        self.fused = _decode_op("fused")
-        self.single = _decode_op("frozen")
-        self.chunks = self.fused.stock_chunks_for(lengths.numel())
-        self.fp8 = None
-        self.scratch = None
+        self.plan = tp4_ops().SparseDecodePlan(lengths.numel())
 
     def try_launch(
         self,
@@ -54,8 +45,8 @@ class SparseDecode:
             == top.device
             == self.lengths.device
             == self.slot_ids.device
-            and self.single.is_contiguous_slab(k_cache, v_cache)
-            and self.single.can_use_sparse_decode(
+            and self.plan.is_contiguous_slab(k_cache, v_cache)
+            and self.plan.can_use_sparse_decode(
                 q, k_cache, v_cache, top, 128, out_quant
             )
         ):
@@ -74,32 +65,14 @@ class SparseDecode:
             unit_scale(v_scale),
             out_quant,
         )
-        if self.chunks == 1:
-            # The FP8 path is tuned for the second half of a 256-row tile.
-            if rows >= 257:
-                if self.fp8 is None:
-                    fp8 = _decode_op("fp8")
-                    self.scratch = fp8.maybe_alloc_fp8_scratch(rows, q.device)
-                    self.fp8 = fp8
-                return self.fp8.flash_decode_nvfp4_fp8(*args, scratch_bufs=self.scratch)
-            return self.single.flash_decode_nvfp4(*args)
-
-        splits = min(8, self.chunks)
-        if self.scratch is None:
-            self.scratch = self.fused.alloc_fused_scratch(rows, splits, q.device)
-        return self.fused.flash_decode_nvfp4_fused(
-            *args,
-            scratch_bufs=self.scratch,
-            splits=splits,
-            index_score=index_score,
-            final_seq_lens=final_lengths,
-            index_max_seq_len=bound,
+        return self.plan(
+            *args, index_score=index_score, final_lengths=final_lengths, bound=bound
         )
 
 
 def warmup(device: torch.device) -> None:
     """Compile both local top-16 prologues before the first capture."""
-    fused = _decode_op("fused")
+    plan = tp4_ops().SparseDecodePlan
     raw = torch.zeros((2, 18432), dtype=torch.uint8, device=device)
 
     def cache(offset):
@@ -115,22 +88,4 @@ def warmup(device: torch.device) -> None:
     slots = torch.zeros_like(lengths)
     ids = torch.zeros((1, 8, 16), dtype=torch.int32, device=device)
     scores = torch.zeros((1, 8, 64), dtype=torch.float32, device=device)
-    for splits in (4, 8):
-        for out_quant in ("", "mxfp8_o"):
-            fused.flash_decode_nvfp4_fused(
-                q,
-                k,
-                v,
-                table,
-                lengths,
-                slots,
-                128,
-                ids,
-                128**-0.5,
-                1.0,
-                out_quant,
-                splits=splits,
-                index_score=scores,
-                final_seq_lens=lengths[-1:],
-                index_max_seq_len=128,
-            )
+    plan.warmup(q, k, v, table, lengths, slots, ids, scores)

@@ -13,7 +13,7 @@ import logging
 
 import torch
 
-from sglang.kernels.plugin_kernels.amd.ops import require_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.layers.quantization.base_config import LinearMethodBase
 from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
@@ -84,6 +84,7 @@ class AkrProjection(LinearMethodBase):
     """For checkpoint-loaded TP4 projections. No FP8 block fallback after packing."""
 
     def __init__(self, shape):
+        self.gemm = tp4_ops().gemm
         self.shape = shape
         self._packed = False
 
@@ -95,7 +96,7 @@ class AkrProjection(LinearMethodBase):
         if self._packed:
             raise RuntimeError("M3.1 MXFP8 projection already shuffled")
         _check(layer, self.shape)
-        gemm = require_op("gemm.minimax_m31.mxfp8")
+        gemm = self.gemm
 
         w, s = layer.weight.data, layer.weight_scale_inv.data
         if not gemm.preshuffle_mxfp8_weight_(w, s):
@@ -122,7 +123,7 @@ class AkrProjection(LinearMethodBase):
                 or (self.shape == O and getattr(layer, "_m31_mxfp8_decode", False))
             )
         ):
-            gemm = require_op("gemm.minimax_m31.mxfp8")
+            gemm = self.gemm
 
             codes, scales, m = x
             if (
@@ -162,7 +163,7 @@ class AkrProjection(LinearMethodBase):
             raise ValueError(f"M3.1 MXFP8 expected BF16 [M,{self.shape[1]}]")
         if output_tensor is not None and self.shape != O:
             raise ValueError("Only M3.1 O projection supports an output arena")
-        gemm = require_op("gemm.minimax_m31.mxfp8")
+        gemm = self.gemm
 
         return gemm.mxfp8_linear(
             x, layer.weight, layer.weight_scale_inv, torch.bfloat16, out=output_tensor

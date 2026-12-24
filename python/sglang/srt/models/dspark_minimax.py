@@ -199,9 +199,9 @@ class MiniMaxDraftBackbone(DFlashDraftModel):
         return self.hidden_norm(projected)
 
     def _project_packed_taps(self, taps, packed):
-        from sglang.kernels.plugin_kernels.amd.ops import require_op
+        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
-        op = require_op("gemm.minimax_m31.bf16.concat_n1536_k30720.host")
+        op = tp4_ops().concat
         rows = taps[0].shape[0]
         comm = getattr(self, "_m31_fc_comm", None)
         # Captured batches use the graph-safe gather already owned by the model.
@@ -247,7 +247,7 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
     supports_vocab_parallel_draft_logits = True
 
     def _precompile_tp4(self) -> None:
-        from sglang.kernels.plugin_kernels.amd.ops import require_op
+        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
         from sglang.srt.distributed.communication_op import (
             tensor_model_parallel_all_gather,
         )
@@ -266,7 +266,8 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
             or weight.shape != (1536, 30720)
         ):
             return
-        op = require_op("gemm.minimax_m31.bf16.concat_n1536_k30720.host")
+        ops = tp4_ops()
+        op = ops.concat
         weight = weight.detach().contiguous()
         packed = op.pack_weight(weight)
         full = tensor_model_parallel_all_gather(weight, dim=0).contiguous()
@@ -284,7 +285,7 @@ class DSparkMiniMaxDraftModel(DSparkDraftMixin, MiniMaxDraftBackbone):
         parallel = get_parallel()
         if m31_akr_post_norm._supported(parallel):
             tp = parallel.tp_group
-            comm = require_op("gemm.minimax_m31.bf16.concat_n1536_k30720.comm")
+            comm = ops.concat_comm
             self._m31_fc_comm = comm.ConcatLinearComm(
                 self._m31_fc_packed,
                 tp.rank_in_group,

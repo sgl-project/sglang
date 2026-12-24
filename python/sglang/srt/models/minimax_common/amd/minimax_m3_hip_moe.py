@@ -13,7 +13,7 @@ from sglang.kernels.ops.moe.aiter_moe_addend import (
     apply_aiter_moe_addend_patch,
     moe_output_addend,
 )
-from sglang.kernels.plugin_kernels.amd.ops import require_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.layers.layer_boundary.fusions.moe_finalize import MoeDeferredFinalize
 from sglang.srt.models.minimax_m3 import MiniMaxM3MoE, _input_rows
 from sglang.srt.runtime_context import get_forward, get_parallel
@@ -33,7 +33,7 @@ class MiniMaxM3MoEGfx950(MiniMaxM3MoE):
     @torch.no_grad()
     def prepare_mxfp4_moe(self):
         """Pack MX weights before AITER transforms the checkpoint tensors."""
-        kernels = require_op("moe.minimax_m31.mxfp4.h6144_i768_e128_top4")
+        kernels = tp4_ops().moe
         from sglang.srt.layers.quantization.quark.schemes.quark_w4a4_mxfp4_moe import (
             QuarkW4A4MXFp4MoE,
         )

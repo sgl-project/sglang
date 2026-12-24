@@ -8,7 +8,7 @@ import logging
 import msgspec
 import torch
 
-from sglang.kernels.plugin_kernels.amd.ops import find_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
@@ -19,9 +19,9 @@ logger = logging.getLogger(__name__)
 def prepare_op(model):
     if not envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
         return
-    op, reason = find_op("attention.minimax_m31.fp8.draft_prefix_commit_d128")
+    op = tp4_ops().draft_commit
     if op is None:
-        logger.info("Using per-layer MiniMax draft commits: %s", reason)
+        logger.info("Using per-layer MiniMax draft commits")
         return
     norm = model.layers[0].self_attn.k_norm
     op.warmup_commit_fp8_prefix(

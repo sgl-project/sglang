@@ -6,7 +6,7 @@ from functools import lru_cache
 import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.prefill.m31_batch_packed import _slab
-from sglang.kernels.plugin_kernels.amd.ops import require_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
 from sglang.srt.layers.attention.minimax_sparse.rocm_backend import (
     MiniMaxROCmSparseAttnBackend,
@@ -46,10 +46,9 @@ def constants(cs):
     """Warm up once per rotary cache before graph capture."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("MiniMax verification requires rotary warmup before capture")
-    writer = require_op("attention.minimax_m31.nvfp4.wr3_qkv_insert")
-    fused = require_op(
-        "attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128"
-    ).host
+    ops = tp4_ops()
+    writer = ops.qkv_writer
+    fused = ops.qkv.host
     fused.warmup_sglang(cs.device)
     writer.compile_writer(q_hpw=2, nw=2, vec_kv_store=True, kv_first=True)
     unit = torch.ones(1, device=cs.device, dtype=torch.float32)

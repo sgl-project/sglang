@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import torch
 
-from sglang.kernels.plugin_kernels.amd.ops import require_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.layers.layer_boundary.residual.add_norm import NormQuantReadout
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -51,7 +51,7 @@ def prepare(proj) -> bool:
         or not s.is_contiguous()
     ):
         return False
-    gemm = require_op("gemm.minimax_m31.mxfp8")
+    gemm = tp4_ops().gemm
 
     if not gemm.preshuffle_mxfp8_weight_(w, s):
         raise ValueError("The MiniMax kernel rejected M3.1 MXFP8 QKV+index weights")
@@ -63,7 +63,7 @@ def prepare(proj) -> bool:
 
 
 def project(proj, x):
-    gemm = require_op("gemm.minimax_m31.mxfp8")
+    gemm = tp4_ops().gemm
 
     w, s = proj.weight, proj.weight_scale_inv
     if isinstance(x, AkrQkvInput):
@@ -100,9 +100,7 @@ class AkrQkvReadout(NormQuantReadout):
             and isinstance(norm, GemmaRMSNorm)
             and hidden_states.shape[0] > 0
         ):
-            add_rmsnorm = require_op(
-                "norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144"
-            ).add_rmsnorm
+            add_rmsnorm = tp4_ops().residual_norm.add_rmsnorm
 
             if add_rmsnorm.add_rmsnorm_ok(hidden_states, residual, norm.weight):
                 q, scales, res = add_rmsnorm.gemma_add_rmsnorm_mxfp8_for(
@@ -139,8 +137,9 @@ def gather_input(model, input_ids, batch):
         )
     ):
         return None
-    op = require_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144")
-    gemm = require_op("gemm.minimax_m31.mxfp8")
+    ops = tp4_ops()
+    op = ops.vocab_norm
+    gemm = ops.gemm
     norm = model.layers[0].input_layernorm
     tile = gemm.prequant_code_tile_rows(rows, 2560, 6144, torch.bfloat16)
     codes, scales, residual = op.vocab_gather_gemma_mxfp8(

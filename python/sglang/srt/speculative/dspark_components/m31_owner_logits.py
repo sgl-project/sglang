@@ -121,7 +121,7 @@ class Tp4OwnerLogits:
     """Each rank gathers just its requests, verifies them, then shares the decisions."""
 
     def __init__(self, group, device):
-        from sglang.kernels.plugin_kernels.amd.ops import require_op
+        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
         self.device = device
         self.group = group
@@ -134,15 +134,14 @@ class Tp4OwnerLogits:
             for cyclic in ((False, True) if bs < CYCLIC_MIN_BATCH else (True,))
         }
         max_rows = MAX_BATCH * STRIDE
-        self.target = require_op(
-            "comm.minimax_m31.bf16.all_to_all_n50016_ranks4"
-        ).RowAllToAll(self.rank, group.cpu_group, device, max_rows=max_rows)
+        ops = tp4_ops()
+        self.target = ops.vocab_exchange.RowAllToAll(
+            self.rank, group.cpu_group, device, max_rows=max_rows
+        )
         group.on_destroy(self.target.close)
         self.target.warmup()
-        self.project = require_op(
-            "gemm.minimax_m31.bf16.n50016_k6144"
-        ).bf16_gemm_n50016_k6144
-        gemm = require_op("gemm.minimax_m31.bf16.n50016_k6144.host")
+        self.project = ops.lm_head.bf16_gemm_n50016_k6144
+        gemm = ops.lm_head_host
         gemm.warmup_bf16_gemm_n50016_k6144(device, shuffled=True, mode="publish")
         # The GEMM selects a rotating IPC slot with a device counter. This view
         # identifies a publication without synchronizing to read the counter.
@@ -151,9 +150,9 @@ class Tp4OwnerLogits:
             .view(torch.bfloat16)
             .view(max_rows, WIDTH)
         )
-        self.decisions = require_op(
-            "comm.minimax_m31.i64.all_gather_sampler_c8_ranks4"
-        ).SamplerAllGather(self.rank, group.cpu_group, device)
+        self.decisions = ops.gather_sampler.SamplerAllGather(
+            self.rank, group.cpu_group, device
+        )
         group.on_destroy(self.decisions.close)
         self.decisions.warmup()
         self.zeros = torch.zeros(MAX_BATCH + 1, dtype=torch.int32, device=device)
@@ -431,30 +430,25 @@ class _DraftWalk:
         )
 
     def __init__(self, group, cache, sampler):
-        from sglang.kernels.plugin_kernels.amd.ops import require_op
+        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
         rank, device = group.rank_in_group, cache.device
         self.cache = cache
-        self.exchange = require_op(
-            "comm.minimax_m31.bf16.all_to_all_n50016_ranks4"
-        ).RowAllToAll(rank, group.cpu_group, device, max_rows=MAX_BATCH * GAMMA)
+        ops = tp4_ops()
+        self.exchange = ops.vocab_exchange.RowAllToAll(
+            rank, group.cpu_group, device, max_rows=MAX_BATCH * GAMMA
+        )
         group.on_destroy(self.exchange.close)
-        self.gather = require_op(
-            "comm.minimax_m31.i64.all_gather_c7_ranks4"
-        ).I64C7AllGather(rank, group.cpu_group, device)
+        self.gather = ops.gather_tokens.I64C7AllGather(rank, group.cpu_group, device)
         group.on_destroy(self.gather.close)
         self.exchange.warmup()
         self.gather.warmup()
-        self.packed = require_op("gemm.minimax_m31.bf16.n200064_k256.host")
+        self.packed = ops.vocab_project
         self.packed.warmup_bf16_gemm_packed_rows(device)
-        partials = require_op(
-            "sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_host"
-        )
+        partials = ops.sample_partials
         partials.warmup_gumbel_partials_bias(device)
         self.partials = partials.gumbel_partials_bias
-        combine = require_op(
-            "sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256_host"
-        )
+        combine = ops.sample_combine
         combine.warmup_gumbel_combine_markov_embed(device)
         self.combine = combine.gumbel_combine_markov_embed_packed
         head = sampler.model.lm_head
@@ -463,14 +457,14 @@ class _DraftWalk:
         scales = getattr(head, "_minimax_gfx950_mxfp8_s", None)
         if q is not None and scales is not None:
             self.mx_weight = (q, scales)
-            projection = require_op("gemm.minimax_m31.mxfp8.n50016_k6144")
+            projection = ops.draft_head
             projection.warmup_mxfp8_gemm_n50016_k6144(device, publish=True)
             projection.warmup_mxfp8_gemm_n50016_k6144(device, publish=False)
             self.project = projection.mxfp8_gemm_n50016_k6144
         self.w1 = sampler.markov_head.markov_w1.weight
         self.w2 = sampler.markov_head.markov_w2.weight
         self.w2_shard = self.w2[rank * WIDTH : (rank + 1) * WIDTH].contiguous()
-        walker = require_op("sampling.minimax_m31.bf16.markov_w2_gumbel_argmax")
+        walker = ops.sample_walk
         self.small = walker.MarkovTP4Walker(rank, group.cpu_group, device)
         group.on_destroy(self.small.close)
         self.small.warmup(self.w1, self.w2_shard, gamma=GAMMA)

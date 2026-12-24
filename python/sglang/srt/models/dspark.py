@@ -199,9 +199,9 @@ def project_through_lm_head(hidden: torch.Tensor, lm_head: nn.Module) -> torch.T
         and hidden.shape[0] > 0
         and hidden.shape[1] == 6144
     ):
-        from sglang.kernels.plugin_kernels.amd.ops import require_op
+        from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
-        op = require_op("gemm.minimax_m31.mxfp8.n50016_k6144")
+        op = tp4_ops().draft_head
         return op.mxfp8_gemm_n50016_k6144(
             hidden.to(torch.bfloat16).contiguous(),
             (lm_head._minimax_gfx950_mxfp8_q, lm_head._minimax_gfx950_mxfp8_s),

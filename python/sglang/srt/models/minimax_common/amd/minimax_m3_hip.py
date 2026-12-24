@@ -11,7 +11,7 @@ import torch
 
 from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
 from sglang.kernels.ops.quantization.aiter_fp8_quant_triton import swiglu_oai_fp8
-from sglang.kernels.plugin_kernels.amd.ops import require_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.kernel_plugins.amd.minimax_m31 import tp4_enabled
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
@@ -55,7 +55,8 @@ def prepare_lm_head(lm_head) -> None:
         or getattr(lm_head, "bias", None) is not None
     ):
         return
-    shuffle_weight = require_op("gemm.minimax_m31.bf16.n50016_k6144").shuffle_weight
+    ops = tp4_ops()
+    shuffle_weight = ops.lm_head.shuffle_weight
 
     packed = shuffle_weight(weight.detach())
     prev = getattr(lm_head, "_minimax_gfx950_weight", None)
@@ -64,7 +65,7 @@ def prepare_lm_head(lm_head) -> None:
     else:
         prev.copy_(packed)
 
-    projection = require_op("gemm.minimax_m31.mxfp8.n50016_k6144")
+    projection = ops.draft_head
     wq, ws = projection.pack_mxfp8_weight(weight.detach())
     prev_q = getattr(lm_head, "_minimax_gfx950_mxfp8_q", None)
     if prev_q is None:

@@ -10,8 +10,8 @@ import torch
 import torch.distributed as dist
 
 from sglang.kernels.ops.attention.minimax_sparse.decode import m31_sparse_adapter
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
-    _index_op,
     _index_pages,
     _page_table,
 )
@@ -38,9 +38,8 @@ def _score_width(bound: int) -> int:
 def _check_hip_runtime() -> None:
     # Multiple HIP runtimes can be loaded in one process. An IPC allocation
     # through the wrong library would silently place every rank on device 0.
-    from sglang.kernels.plugin_kernels.amd.ops import require_op
 
-    hip = require_op("common.minimax_m31.hip_runtime").load_hip_runtime()
+    hip = tp4_ops().hip_runtime.load_hip_runtime()
     torch_lib = ctypes.CDLL(torch._C.__file__, mode=os.RTLD_NOLOAD)
     ordinal = ctypes.c_int(-1)
     if (
@@ -63,10 +62,11 @@ class IndexPool:
         _check_hip_runtime()
         self.bound = bound
         self.draft_rows = draft_rows
-        self.local = _index_op("score_decode")
-        self.wide = _index_op("wide_top16")
+        ops = tp4_ops()
+        self.local = ops.decode_index
+        self.wide = ops.index_topk
         self.wide_kernel = None
-        self.cp = _index_op("split4_host").IndexSplit4RankOwned(
+        self.cp = ops.index_split.IndexSplit4RankOwned(
             dist.get_rank(group),
             group,
             device,

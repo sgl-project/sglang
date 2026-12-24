@@ -193,7 +193,7 @@ def _ffn_and_read(decoder, layer, x, batch, owned_residual=False):
 
 def _install_vocab_gather(model, tp, host, device):
     """The target owns the IPC mapping. The draft borrows the same embedding."""
-    from sglang.kernels.plugin_kernels.amd.ops import require_op
+    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
     from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
     embed = model.embed_tokens
@@ -210,8 +210,9 @@ def _install_vocab_gather(model, tp, host, device):
     )
     if not all(host.exchange(eligible, tp.rank_in_group, tp.cpu_group)):
         return
-    gather = require_op("embedding.minimax_m31.bf16.vocab_gather_h6144")
-    norm = require_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144")
+    ops = tp4_ops()
+    gather = ops.vocab_gather
+    norm = ops.vocab_norm
     vg = gather.VocabGather(embed.weight.detach(), tp.rank_in_group, tp.cpu_group)
     tp.on_destroy(vg.close)
     vg.warm_up()
@@ -228,10 +229,11 @@ def install(target):
 
     if not tp4_enabled() or target.model is None or not _supported(get_parallel()):
         return
-    from sglang.kernels.plugin_kernels.amd.ops import require_op
+    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
-    ar = require_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce")
-    host = require_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce_host")
+    ops = tp4_ops()
+    ar = ops.reduce_residual
+    host = ops.reduce_residual_host
     tp = get_parallel().tp_group
     rank = tp.rank_in_group
     device = torch.device("cuda", torch.cuda.current_device())

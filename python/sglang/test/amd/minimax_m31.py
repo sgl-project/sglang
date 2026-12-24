@@ -7,7 +7,7 @@ from importlib.util import find_spec
 def has_minimax_tp4_ops() -> bool:
     # Earlier wheels contain only the whole-layer kernel. Keep failures in
     # a declared operator visible, including missing transitive dependencies.
-    package = "sgl_amd_mono.minimax_m31.ops.routes"
+    package = "sgl_amd_mono.minimax_m31.ops.tp4"
     try:
         return find_spec(package) is not None
     except ModuleNotFoundError as exc:

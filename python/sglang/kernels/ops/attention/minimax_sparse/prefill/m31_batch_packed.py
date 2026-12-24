@@ -55,7 +55,7 @@ def _slab(k: Nvfp4Cache, v: Nvfp4Cache):
 
 
 def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, scale):
-    from sglang.kernels.plugin_kernels.amd.ops import find_op
+    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
     ids, positions, start, req, pos, span = workspace.meta
     source = _slab(k, v)
@@ -81,11 +81,9 @@ def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, sc
     ):
         return None
 
-    pack, _ = find_op("attention.minimax_m31.nvfp4.pack_nvfp4_prefill")
-    select, _ = find_op(
-        "attention.minimax_m31.nvfp4.sparse_prefill_gqa16_d128_p128_top16"
-    )
-    if pack is None or select is None:
+    ops = tp4_ops()
+    pack = ops.pack_prefill
+    if pack is None:
         return None
 
     # The Gluon layout has two 64-token tiles per NVFP4 page.
@@ -107,7 +105,7 @@ def try_prefill(q, k, v, top, slots, which, seq, workspace: PrefillWorkspace, sc
     else:
         dst = None
     out = torch.empty_like(q) if dst is None else q
-    select.nvfp4_sparse_prefill(
+    ops.sparse_prefill.nvfp4_sparse_prefill(
         q,
         packed,
         top,

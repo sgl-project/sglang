@@ -247,9 +247,9 @@ class FP8DraftWindowedVerifyMLA(WindowedVerifyMLA):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        from sglang.kernels.plugin_kernels.amd.ops import find_op
+        from sglang.kernels.plugin_kernels.amd.minimax_m31 import draft_prefix
 
-        self.op, _ = find_op("attention.minimax_m31.fp8.draft_prefix_gqa16_d128")
+        self.op = draft_prefix()
 
     def __call__(
         self,
@@ -268,65 +268,41 @@ class FP8DraftWindowedVerifyMLA(WindowedVerifyMLA):
         is_causal=True,
         sliding_window_size=-1,
     ):
-        bs = qo_indptr.numel() - 1
-        op = self.op
-        prefix = dict(
-            bs=bs,
-            q_extend=q_extend,
-            k_buffer=k_buffer,
-            v_buffer=v_buffer,
-            qo_indptr=qo_indptr,
-            kv_indptr=kv_indptr,
-            kv_indices=kv_indices,
-            sliding_window_size=sliding_window_size,
-            k_scale=k_scale,
-            v_scale=v_scale,
-        )
-        if (
-            op is None
-            or is_causal
-            or o_out is None
-            or not op.can_serve(**prefix, l_ext=self.l_ext, l_pad=self.l_pad)[0]
-        ):
-            return super().__call__(
-                q_extend,
-                k_extend,
-                v_extend,
-                k_buffer,
-                v_buffer,
-                qo_indptr,
-                kv_indptr,
-                kv_indices,
-                sm_scale,
+        if self.op is not None and not is_causal and o_out is not None:
+            if self.op(
+                q_extend=q_extend,
+                k_extend=k_extend,
+                v_extend=v_extend,
+                k_buffer=k_buffer,
+                v_buffer=v_buffer,
+                qo_indptr=qo_indptr,
+                kv_indptr=kv_indptr,
+                kv_indices=kv_indices,
+                sm_scale=sm_scale,
                 o_out=o_out,
                 k_scale=k_scale,
                 v_scale=v_scale,
-                is_causal=is_causal,
                 sliding_window_size=sliding_window_size,
-            )
-
-        # Both stages must use the same split boundaries. Never consume
-        # balanced partials in the unbalanced Triton combine, or vice versa.
-        launch = dict(
-            att_out=self.att_out,
-            att_lse=self.att_lse,
-            num_splits=min(MAX_N_SPLITS, op.choose_splits(bs)),
-            sm_scale=sm_scale,
-            balanced=True,
-        )
-        variant = op.VARIANTS["prefix16"]
-        op.draft_prefix_stage1(**prefix, **launch, waves_per_eu=variant["s1_wpe"])
-        op.draft_prefix_stage2(
-            **launch,
-            bs=bs,
-            q_extend=q_extend,
-            k_extend=k_extend,
-            v_extend=v_extend,
+                l_ext=self.l_ext,
+                l_pad=self.l_pad,
+                att_out=self.att_out,
+                att_lse=self.att_lse,
+                max_splits=MAX_N_SPLITS,
+            ):
+                return o_out
+        return super().__call__(
+            q_extend,
+            k_extend,
+            v_extend,
+            k_buffer,
+            v_buffer,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            sm_scale,
             o_out=o_out,
-            qo_indptr=qo_indptr,
-            kv_indptr=kv_indptr,
-            l_pad=self.l_pad,
-            live_fp8=True,
-            waves_per_eu=variant["s2_wpe"],
+            k_scale=k_scale,
+            v_scale=v_scale,
+            is_causal=is_causal,
+            sliding_window_size=sliding_window_size,
         )
-        return o_out

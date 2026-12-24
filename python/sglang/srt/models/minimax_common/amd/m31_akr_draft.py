@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import torch
 
-from sglang.kernels.plugin_kernels.amd.ops import require_op
+from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 from sglang.srt.environ import envs
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
@@ -61,7 +61,7 @@ def prepare(model):
         return
     if envs.SGLANG_DSPARK_STACKED_CTX_KV.get():
         model._mxfp8_ctx_kv_cache = _stacked_kv(projections)
-    qknr = require_op("attention.minimax_m31.fp8.norm_rope_insert_d128_rot64.qkv_host")
+    qknr = tp4_ops().draft_qkv
     qknr.warmup_qkv_norm_rope_inplace(
         16, 1, model.layers[0].self_attn.q_norm.weight.device
     )
@@ -89,8 +89,9 @@ def prepare(model):
 
 def _can_fuse(model, tp, device):
     """All ranks must agree before opening peer handles or recording graphs."""
-    host = require_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce_host")
-    ar = require_op("norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce")
+    ops = tp4_ops()
+    host = ops.reduce_residual_host
+    ar = ops.reduce_residual
     peers = host.exchange(device.index, tp.rank_in_group, tp.cpu_group)
     layers = [layer.decoder_layer for layer in model.layers]
     norms = [model.norm]
@@ -153,12 +154,13 @@ def warmup_vocab_gather_norm(model):
 
 class _DraftRuntime:
     def __init__(self, tp, device, first):
-        norm = require_op("norm.minimax_m31.mxfp8.gemma_rmsnorm_bf16_h6144")
-        comm = require_op("norm.minimax_m31.mxfp8.allreduce_gemma_bf16_h6144")
-        activation = require_op("activation.minimax_m31.mxfp8.swiglu_oai_i3072")
-        gate = require_op("gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072")
-        self.vocab = require_op("embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144")
-        self.gemm = require_op("gemm.minimax_m31.mxfp8")
+        ops = tp4_ops()
+        norm = ops.rmsnorm
+        comm = ops.reduce_norm
+        activation = ops.swiglu
+        gate = ops.gate_up
+        self.vocab = ops.vocab_norm
+        self.gemm = ops.gemm
         self.norm = norm.gemma_rmsnorm_mxfp8
         self.swiglu = activation.swiglu_oai_mxfp8
         self.gate_swiglu = gate.mxfp8_gateup_swiglu_bf16

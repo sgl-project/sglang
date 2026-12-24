@@ -11,54 +11,6 @@ from sglang.srt.environ import envs
 
 logger = logging.getLogger(__name__)
 
-# Packed projections and KV pages cannot be read by the generic implementation.
-# Resolve the whole set before converting weights. The draft prefix commit and
-# prefill page packer have layout-compatible fallbacks and are optional.
-_REQUIRED_OPS = (
-    "common.minimax_m31.hip_runtime",
-    "gemm.minimax_m31.mxfp8",
-    "gemm.minimax_m31.bf16.n50016_k6144",
-    "gemm.minimax_m31.bf16.n50016_k6144.host",
-    "gemm.minimax_m31.bf16.n200064_k256.host",
-    "gemm.minimax_m31.bf16.concat_n1536_k30720.host",
-    "gemm.minimax_m31.bf16.concat_n1536_k30720.comm",
-    "gemm.minimax_m31.mxfp8.gateup_swiglu_n6144_k6144_i3072",
-    "gemm.minimax_m31.mxfp8.n50016_k6144",
-    "gemm.minimax_m31.mxfp8.qkv_peer_slab_n10240_k6144",
-    "activation.minimax_m31.mxfp8.swiglu_oai_i3072",
-    "attention.minimax_m31.nvfp4.sparse_decode_frozen",
-    "attention.minimax_m31.nvfp4.sparse_decode_fused",
-    "attention.minimax_m31.nvfp4.sparse_decode_fp8",
-    "attention.minimax_m31.nvfp4.sparse_prefill_gqa16_d128_p128_top16",
-    "attention.minimax_m31.nvfp4.mxfp8_qkv_norm_rope_insert_n2560_k6144_rot64_p128",
-    "attention.minimax_m31.nvfp4.wr3_qkv_insert",
-    "attention.minimax_m31.fp8.draft_prefix_gqa16_d128",
-    "attention.minimax_m31.fp8.norm_rope_insert_d128_rot64.qkv_host",
-    "indexer.minimax_m31.nvfp4.d128_p128_top16.prefill_top16",
-    "indexer.minimax_m31.nvfp4.d128_p128_top16.score_decode",
-    "indexer.minimax_m31.nvfp4.d128_p128_top16.split4_host",
-    "indexer.minimax_m31.nvfp4.d128_p128_top16.wide_top16",
-    "moe.minimax_m31.mxfp4.h6144_i768_e128_top4",
-    "norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144",
-    "norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce",
-    "norm.minimax_m31.mxfp8.gemma_add_rmsnorm_h6144.allreduce_host",
-    "norm.minimax_m31.mxfp8.gemma_rmsnorm_bf16_h6144",
-    "norm.minimax_m31.mxfp8.allreduce_gemma_bf16_h6144",
-    "comm.minimax_m31.int8.pull_collectives_ranks4_host",
-    "comm.minimax_m31.int8.seq_parallel_handoffs_h6144_q2048_ranks4",
-    "comm.minimax_m31.bf16.sdma_push_ranks4_hsa",
-    "comm.minimax_m31.bf16.all_to_all_n50016_ranks4",
-    "comm.minimax_m31.i64.all_gather_c7_ranks4",
-    "comm.minimax_m31.i64.all_gather_sampler_c8_ranks4",
-    "embedding.minimax_m31.mxfp8.vocab_gather_gemma_h6144",
-    "embedding.minimax_m31.bf16.vocab_gather_h6144",
-    "sampling.minimax_m31.f32.top_p_mask_v200064",
-    "sampling.minimax_m31.bf16.gumbel_partials_bias_v200064_host",
-    "sampling.minimax_m31.bf16.gumbel_combine_markov_embed_v200064_r256_host",
-    "sampling.minimax_m31.bf16.markov_w2_gumbel_argmax",
-)
-
-
 # Local (N, K) for the TP4 attention, expert-shared, dense and draft projections.
 # A missing mode or physical M anywhere makes the original layout the only safe
 # choice for the entire load. After repacking we cannot call a row-major fallback.
@@ -194,31 +146,16 @@ def _environment_compatible() -> bool:
 
 
 def _kernels_ready() -> bool:
-    from sglang.kernels.arch import current_arch
-    from sglang.srt.plugins import load_plugins
-
-    hip = current_arch().hip
-    if hip is None or hip.gcn_arch != "gfx950":
-        return False
+    from sglang.kernels.plugin_kernels.amd.minimax_m31 import tp4_ops
 
     try:
-        from sglang.kernels.plugin_kernels.amd.ops import find_op
-    except ModuleNotFoundError as exc:
-        if exc.name != "sglang.kernels.plugin_kernels.amd.ops":
-            raise
+        ops = tp4_ops()
+    except (ImportError, OSError) as exc:
+        logger.warning("MiniMax-M3.1 TP4 disabled: %s", exc)
         return False
-
-    # Idempotent for regular launches. Embedded engines may resolve arguments
-    # before the usual worker entry point has loaded the general plugins.
-    load_plugins()
-    for name in _REQUIRED_OPS:
-        op, reason = find_op(name)
-        if op is None:
-            logger.warning("MiniMax-M3.1 TP4 disabled: %s", reason)
-            return False
-        if name == "gemm.minimax_m31.mxfp8" and not _has_complete_table(op):
-            logger.warning("MiniMax-M3.1 TP4 disabled: incomplete MXFP8 shape coverage")
-            return False
+    if not _has_complete_table(ops.gemm):
+        logger.warning("MiniMax-M3.1 TP4 disabled: incomplete MXFP8 shape coverage")
+        return False
     return True
 
 
