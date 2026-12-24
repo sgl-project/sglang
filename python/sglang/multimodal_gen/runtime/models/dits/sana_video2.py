@@ -29,7 +29,7 @@ from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import (
     shard_like,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
-from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.layers import (
     CaptionEmbedder,
     PatchEmbedMS3D,
     T2IFinalLayer,

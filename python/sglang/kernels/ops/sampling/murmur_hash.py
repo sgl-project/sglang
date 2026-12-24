@@ -115,6 +115,12 @@ def murmur_hash32(seed, positions, col_indices):
         return torch.ops.sgl_kernel.murmur_hash32_cpu.default(
             seed, positions, col_indices
         )
+    if device.type == "mlu":
+        from sglang.srt.hardware_backend.mlu.sampling.murmur_hash import (
+            murmur_hash32 as murmur_hash32_mlu,
+        )
+
+        return murmur_hash32_mlu(seed, positions, col_indices)
 
     n = seed.shape[0]
     m = col_indices.shape[0]
