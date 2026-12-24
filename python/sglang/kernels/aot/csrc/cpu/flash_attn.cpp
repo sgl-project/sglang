@@ -237,7 +237,9 @@ void flash_attn_kernel_impl(
         seq_k_start_loc = static_cast<int64_t>(bs) * fixed_seqlen_k;
         seqlen_q = fixed_seqlen_q;
         seqlen_k = fixed_seqlen_k;
-        m = mb * BLOCK_M;
+        // Pair shortest and longest Q blocks on adjacent indices for causal load balance.
+        const int mb_idx = causal ? ((mb & 1) ? (mb_per_seq - 1 - (mb >> 1)) : (mb >> 1)) : mb;
+        m = mb_idx * BLOCK_M;
         kv_seq_off = USE_PREPACK ? static_cast<int64_t>(bs) * fixed_kv_padded_seqlen : 0;
       }
 
@@ -980,8 +982,9 @@ at::Tensor flash_attn_varlen_func(
         const int32_t sq = cu_q_ptr[bs + 1] - cu_q_ptr[bs];                                                          \
         const int32_t q_blocks = div_up(sq, BLOCK_M);                                                                \
         for (int32_t off = 0; off < q_blocks; ++off) {                                                               \
+          const int32_t mb_off = causal ? ((off & 1) ? (q_blocks - 1 - (off >> 1)) : (off >> 1)) : off;              \
           q_indices_ptr[q_idx * 2 + 0] = bs;                                                                         \
-          q_indices_ptr[q_idx * 2 + 1] = off;                                                                        \
+          q_indices_ptr[q_idx * 2 + 1] = mb_off;                                                                     \
           ++q_idx;                                                                                                   \
         }                                                                                                            \
         if (use_prepack) {                                                                                           \
