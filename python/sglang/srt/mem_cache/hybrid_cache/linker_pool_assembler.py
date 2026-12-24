@@ -179,15 +179,9 @@ class DevicePoolEntry:
     def get_prepared_layer_range_meta(self, locations: Sequence[int], layer: int):
         return self.get_prepared_layers_range_meta(locations, (layer,))
 
-    def get_prepared_layers_range_meta(
-        self, locations: Sequence[int], layers: Iterable[int]
-    ) -> tuple[list, list, list] | None:
-        """Ranges that read every mapped layer of ``layers`` for each location.
-
-        Packed entries return one range list per location (layer-major); other
-        entries return one per location and component item, holding that item's
-        slice of every layer. None when no layer is mapped.
-        """
+    def _layer_range_items(self, layers: Iterable[int]) -> np.ndarray | None:
+        """``(pointer, row stride, bytes, object offset)`` per object of a page and
+        mapped buffer, layer-major. None when no layer is mapped."""
         per_layer = []
         for layer in layers:
             mapped = self.layer_mapping.get(layer)
@@ -205,27 +199,47 @@ class DevicePoolEntry:
             )
         if not per_layer:
             return None
-
-        # Per-row Python loops dominated large loads; build the grid in numpy.
-        rows = np.asarray(locations, dtype=np.int64)
         if self.packed:
-            items = np.array(
-                [item for items in per_layer for item in items], dtype=np.int64
+            return np.array(
+                [[item for items in per_layer for item in items]], dtype=np.int64
             )
-            ptrs = rows[:, None] * items[:, 1] + items[:, 0]
-            # Every row shares one read-only size and offset list.
-            sizes, offsets = items[:, 2].tolist(), items[:, 3].tolist()
-            return ptrs.tolist(), [sizes] * len(rows), [offsets] * len(rows)
-
         if len({len(items) for items in per_layer}) != 1:
             raise ValueError(
                 f"Pool {self.name} maps a different number of buffers per layer."
             )
-        # (item, layer, field): one range list per item gathers all layers.
-        items = np.array(per_layer, dtype=np.int64).transpose(1, 0, 2)
-        ptrs = rows[:, None, None] * items[None, :, :, 1] + items[None, :, :, 0]
+        return np.array(per_layer, dtype=np.int64).transpose(1, 0, 2)
+
+    def get_prepared_layers_ranges(
+        self, locations: Sequence[int], layers: Iterable[int]
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+        """Pointers, sizes and object offsets of the ranges that read every mapped
+        layer of ``layers`` for each location, one row per object.
+
+        Packed entries have one object per location; other entries have one per
+        location and component item. None when no layer is mapped.
+        """
+        items = self._layer_range_items(layers)
+        if items is None:
+            return None
+        rows = np.asarray(locations, dtype=np.int64)[:, None, None]
+        ptrs = rows * items[:, :, 1] + items[:, :, 0]
+        return tuple(
+            np.broadcast_to(field, ptrs.shape).reshape(-1, ptrs.shape[-1])
+            for field in (ptrs, items[:, :, 2], items[:, :, 3])
+        )
+
+    def get_prepared_layers_range_meta(
+        self, locations: Sequence[int], layers: Iterable[int]
+    ) -> tuple[list, list, list] | None:
+        """``get_prepared_layers_ranges`` as the nested lists Mooncake takes."""
+        items = self._layer_range_items(layers)
+        if items is None:
+            return None
+        rows = np.asarray(locations, dtype=np.int64)[:, None, None]
+        ptrs = rows * items[:, :, 1] + items[:, :, 0]
+        # Every row shares one read-only size and offset list.
         return (
-            ptrs.reshape(-1, items.shape[1]).tolist(),
+            ptrs.reshape(-1, ptrs.shape[-1]).tolist(),
             items[:, :, 2].tolist() * len(rows),
             items[:, :, 3].tolist() * len(rows),
         )

@@ -10,6 +10,7 @@ from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 import torch
 
@@ -419,14 +420,15 @@ class _StagedLayerPool:
     def prepare_locations(self, host_indices):
         return list(host_indices)
 
-    def get_prepared_layers_range_meta(self, locations, layers):
+    def get_prepared_layers_ranges(self, locations, layers):
         layers = [layer for layer in layers if layer in self.mapped]
         ptrs = [
             [self.layers[layer].data_ptr() + row * self.row for layer in layers]
             for row in locations
         ]
         offsets = [[i * self.row for i in range(len(layers))] for _ in locations]
-        return ptrs, [[self.row] * len(layers) for _ in locations], offsets
+        sizes = [[self.row] * len(layers) for _ in locations]
+        return np.array(ptrs), np.array(sizes), np.array(offsets)
 
 
 class _StagedObjectStore:

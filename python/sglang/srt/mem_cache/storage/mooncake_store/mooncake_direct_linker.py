@@ -208,15 +208,15 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         else:
             self.storage = storage
         self.device = device_module.current_device()
-        # Whole-object reads into this device buffer, then one scatter launch:
-        # NVLink range reads cost a fixed few us each, which dominates for
-        # peer-HBM segments that otherwise deliver hundreds of GB/s.
+        # Whole-object reads into this device buffer, then one scatter launch: a
+        # range read costs a fixed time each, which keeps loads of many small rows
+        # below the bandwidth of NVLink and RDMA.
         staging_mb = int(extra_config.get("linker_load_staging_mb", 0))
         self.staging = None
         if staging_mb > 0:
-            if self.storage.config.protocol != "nvlink":
+            if self.storage.config.protocol not in ("nvlink", "rdma"):
                 raise ValueError(
-                    "linker_load_staging_mb requires protocol 'nvlink', "
+                    "linker_load_staging_mb requires protocol 'nvlink' or 'rdma', "
                     f"got {self.storage.config.protocol!r}."
                 )
             self.staging = torch.empty(
@@ -871,12 +871,12 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             [] for _ in range(6)
         )
         for name, (pool_keys, locations) in batches.items():
-            meta = self.pools[name].get_prepared_layers_range_meta(
+            ranges = self.pools[name].get_prepared_layers_ranges(
                 locations, range(self.num_layers)
             )
-            if meta is None or not pool_keys:
+            if ranges is None or not pool_keys:
                 continue
-            ptrs, sizes, offsets = (np.asarray(m, dtype=np.int64) for m in meta)
+            ptrs, sizes, offsets = ranges
             first = len(keys)
             keys.extend(pool_keys)
             object_sizes.append((offsets + sizes).max(axis=1))
