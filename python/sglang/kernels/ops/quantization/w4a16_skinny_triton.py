@@ -15,7 +15,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.quantization._w4a16_config import skinny_gemm_config
-from sglang.srt.utils import use_gfx115_kernels
+from sglang.srt.utils import is_gfx115_supported
 
 # Rows of an int4 weight read together alias onto the same L2/MALL channels on gfx11. A
 # 128 B pad per row speeds up the W4A16 GEMMs on gfx1151 on the Qwen3.8 shapes: prefill by
@@ -223,7 +223,7 @@ def w4a16_skinny_gemm(
         )
 
     block_m, block_n, block_k, num_warps, num_stages = skinny_gemm_config(
-        m, k, n, use_tuned=effective_group_size == 128 and use_gfx115_kernels()
+        m, k, n, use_tuned=effective_group_size == 128 and is_gfx115_supported()
     )
     block_k = min(block_k, effective_group_size)
 
