@@ -35,6 +35,176 @@ def _chunk_count_bucket(num_chunks: int) -> int:
     return 2
 
 
+@triton.jit(do_not_specialize=["T"])
+def chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled(
+    k,
+    v,
+    w,
+    v_new,
+    g,
+    h,
+    initial_state,
+    initial_state_indices,
+    stride_init_state,
+    cu_seqlens,
+    chunk_offsets,
+    T,
+    H: tl.constexpr,
+    Hg: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BT: tl.constexpr,
+    BV: tl.constexpr,
+    USE_G: tl.constexpr,
+):
+    i_nh, i_v = tl.program_id(0), tl.program_id(1)
+    i_n, i_h = i_nh // H, i_nh % H
+    bos = tl.load(cu_seqlens + i_n).to(tl.int32)
+    eos = tl.load(cu_seqlens + i_n + 1).to(tl.int32)
+    seq_len = eos - bos
+    NT = tl.cdiv(seq_len, BT)
+    boh = tl.load(chunk_offsets + i_n).to(tl.int32)
+
+    b_h1 = tl.zeros([BV, 64], dtype=tl.float32)
+    if K > 64:
+        b_h2 = tl.zeros([BV, 64], dtype=tl.float32)
+
+    bos64, boh64 = bos.to(tl.int64), boh.to(tl.int64)
+    h += (boh64 * H + i_h) * V * K
+    v += (bos64 * H + i_h) * V
+    k += (bos64 * Hg + i_h // (H // Hg)) * K
+    w += (bos64 * H + i_h) * K
+    v_new += (bos64 * H + i_h) * V
+    stride_v = H * V
+    stride_h = H * V * K
+    stride_k = Hg * K
+    stride_w = H * K
+
+    index = tl.load(initial_state_indices + i_n).to(tl.int64)
+    valid_state = index >= 0
+    h0 = initial_state + index * stride_init_state + i_h * V * K
+
+    o_v = i_v * BV + tl.arange(0, BV)
+    m_v = o_v < V
+    o_k1 = tl.arange(0, 64)
+    m_k1 = o_k1 < K
+    o_k2 = 64 + o_k1
+    m_k2 = o_k2 < K
+    m_h1 = m_v[:, None] & m_k1[None, :]
+    m_h2 = m_v[:, None] & m_k2[None, :]
+
+    if valid_state:
+        b_h1 += tl.load(
+            h0 + o_v[:, None] * K + o_k1[None, :], mask=m_h1, other=0.0
+        ).to(tl.float32)
+        if K > 64:
+            b_h2 += tl.load(
+                h0 + o_v[:, None] * K + o_k2[None, :], mask=m_h2, other=0.0
+            ).to(tl.float32)
+
+    # Branchless recurrence for chunks 0 .. NT - 2; chunk 0's state is read
+    # directly from initial_state in chunk_fwd_o so h[0] is not stored.
+    for i_t in range(NT - 1):
+        o_t = (i_t * BT + tl.arange(0, BT)).to(tl.int64)
+        m_t = o_t < seq_len
+        if i_t > 0:
+            tl.store(
+                h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :],
+                b_h1.to(h.dtype.element_ty),
+                mask=m_h1,
+            )
+            if K > 64:
+                tl.store(
+                    h + i_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :],
+                    b_h2.to(h.dtype.element_ty),
+                    mask=m_h2,
+                )
+
+        b_w = tl.load(
+            w + o_t[:, None] * stride_w + o_k1[None, :],
+            mask=m_t[:, None] & m_k1[None, :],
+            other=0.0,
+        )
+        b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
+        if K > 64:
+            b_w = tl.load(
+                w + o_t[:, None] * stride_w + o_k2[None, :],
+                mask=m_t[:, None] & m_k2[None, :],
+                other=0.0,
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
+        m_tv = m_t[:, None] & m_v[None, :]
+        b_v = tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0) - b_v
+        tl.store(
+            v_new + o_t[:, None] * stride_v + o_v[None, :],
+            b_v.to(v_new.dtype.element_ty),
+            mask=m_tv,
+        )
+
+        last_idx = (i_t + 1) * BT - 1
+        if USE_G:
+            b_g_last = tl.load(g + bos64 * H + last_idx * H + i_h)
+            b_g = tl.load(g + bos64 * H + i_h + o_t * H, mask=m_t, other=0.0)
+            b_v = b_v * safe_exp(b_g_last - b_g)[:, None]
+            b_g_last = exp(b_g_last)
+            b_h1 = b_h1 * b_g_last
+            if K > 64:
+                b_h2 = b_h2 * b_g_last
+        b_v = b_v.to(k.dtype.element_ty)
+        b_k = tl.load(
+            k + o_k1[:, None] + o_t[None, :] * stride_k,
+            mask=m_k1[:, None] & m_t[None, :],
+            other=0.0,
+        )
+        b_h1 += tl.trans(tl.dot(b_k, b_v))
+        if K > 64:
+            b_k = tl.load(
+                k + o_k2[:, None] + o_t[None, :] * stride_k,
+                mask=m_k2[:, None] & m_t[None, :],
+                other=0.0,
+            )
+            b_h2 += tl.trans(tl.dot(b_k, b_v))
+
+    # Peeled final chunk (i_t = NT - 1): compute v_new only and skip the
+    # unused final state update when inplace_update is False.
+    if NT > 0:
+        last_t = NT - 1
+        o_t = (last_t * BT + tl.arange(0, BT)).to(tl.int64)
+        m_t = o_t < seq_len
+        if last_t > 0:
+            tl.store(
+                h + last_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k1[None, :],
+                b_h1.to(h.dtype.element_ty),
+                mask=m_h1,
+            )
+            if K > 64:
+                tl.store(
+                    h + last_t.to(tl.int64) * stride_h + o_v[:, None] * K + o_k2[None, :],
+                    b_h2.to(h.dtype.element_ty),
+                    mask=m_h2,
+                )
+        b_w = tl.load(
+            w + o_t[:, None] * stride_w + o_k1[None, :],
+            mask=m_t[:, None] & m_k1[None, :],
+            other=0.0,
+        )
+        b_v = tl.dot(b_w, tl.trans(b_h1).to(b_w.dtype))
+        if K > 64:
+            b_w = tl.load(
+                w + o_t[:, None] * stride_w + o_k2[None, :],
+                mask=m_t[:, None] & m_k2[None, :],
+                other=0.0,
+            )
+            b_v += tl.dot(b_w, tl.trans(b_h2).to(b_w.dtype))
+        m_tv = m_t[:, None] & m_v[None, :]
+        b_v = tl.load(v + o_t[:, None] * stride_v + o_v[None, :], mask=m_tv, other=0.0) - b_v
+        tl.store(
+            v_new + o_t[:, None] * stride_v + o_v[None, :],
+            b_v.to(v_new.dtype.element_ty),
+            mask=m_tv,
+        )
+
+
 @triton.autotune(
     # Single hardcoded config. The kernel writes ht (final state) back into
     # initial_state in-place; with multiple configs, triton's autotune benchmark
@@ -350,6 +520,7 @@ def chunk_gated_delta_rule_fwd_h(
     track_chunk_idx: Optional[torch.Tensor] = None,
     chunk_offsets: Optional[torch.Tensor] = None,
     inplace_v_new: bool = False,
+    store_h0: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert not (use_exp2 and g is not None), (
         "use_exp2 covers only the per-channel gk path; scalar g stays natural-exp"
@@ -390,6 +561,45 @@ def chunk_gated_delta_rule_fwd_h(
             v_new = torch.empty_like(u)
     else:
         v_new = None
+
+    if (
+        not store_h0
+        and not inplace_update
+        and save_new_value
+        and track_state is None
+        and gk is None
+        and cu_seqlens is not None
+        and initial_state is not None
+        and initial_state_indices is not None
+        and K <= 128
+    ):
+        BV = 64
+        chunk_gated_delta_rule_fwd_kernel_h_readonly_peeled[
+            (N * H, triton.cdiv(V, BV))
+        ](
+            k=k,
+            v=u,
+            w=w,
+            v_new=v_new,
+            g=g,
+            h=h,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            stride_init_state=initial_state.stride(0),
+            cu_seqlens=cu_seqlens,
+            chunk_offsets=chunk_offsets,
+            T=T,
+            H=H,
+            Hg=Hg,
+            K=K,
+            V=V,
+            BT=BT,
+            BV=BV,
+            USE_G=g is not None,
+            num_warps=GDN_CHUNK_H_NUM_WARPS,
+            num_stages=GDN_CHUNK_H_NUM_STAGES,
+        )
+        return h, v_new
 
     def grid(meta):
         return (N * H, triton.cdiv(V, meta["BV"]))

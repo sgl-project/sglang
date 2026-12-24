@@ -53,6 +53,7 @@ def chunk_gated_delta_rule_fwd(
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
     release_intermediates: bool = False,
+    single_chunk_only: bool = False,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -71,39 +72,94 @@ def chunk_gated_delta_rule_fwd(
         del A
         A = None
 
-    h, v_new = chunk_gated_delta_rule_fwd_h(
-        k=k,
-        w=w,
-        u=u,
-        g=g,
-        initial_state=initial_state,
-        initial_state_indices=initial_state_indices,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=chunk_indices,
-        inplace_update=inplace_update,
-        chunk_offsets=chunk_offsets,
-        track_state=track_state,
-        track_chunk_idx=track_chunk_idx,
-        **({"inplace_v_new": True} if (release_intermediates and not is_intel) else {}),
+    use_init_h0 = (
+        not is_intel
+        and not torch.is_grad_enabled()
+        and output_indices is not None
+        and single_chunk_only
+        and not inplace_update
+        and track_state is None
+        and initial_state is not None
+        and initial_state_indices is not None
+        and cu_seqlens is not None
+        and q.shape[1] >= CHUNK_SIZE
     )
-    if release_intermediates:
-        del w, u
-        w = None
-    o = chunk_fwd_o(
-        q=q,
-        k=k,
-        v=v_new,
-        h=h,
-        g=g,
-        scale=scale,
-        cu_seqlens=cu_seqlens,
-        chunk_indices=o_chunk_indices,
-        out=out,
-        output_indices=output_indices,
-    )
-    if release_intermediates:
-        del v_new
+    if use_init_h0:
+        h = None
         v_new = None
+        o = chunk_fwd_o(
+            q=q,
+            k=k,
+            v=u,
+            h=k.new_empty(1),
+            g=g,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=o_chunk_indices,
+            out=out,
+            output_indices=output_indices,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            w=w,
+        )
+        if release_intermediates:
+            del w, u
+            w = None
+    else:
+        use_peeled_ro = (
+            not is_intel
+            and not torch.is_grad_enabled()
+            and output_indices is not None
+            and not inplace_update
+            and track_state is None
+            and initial_state is not None
+            and initial_state_indices is not None
+            and cu_seqlens is not None
+            and q.shape[1] >= CHUNK_SIZE
+            and k.shape[-1] <= 128
+        )
+        h, v_new = chunk_gated_delta_rule_fwd_h(
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            inplace_update=inplace_update,
+            chunk_offsets=chunk_offsets,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+            **(
+                {"inplace_v_new": True}
+                if (release_intermediates and not is_intel)
+                else {}
+            ),
+            **({"store_h0": False} if use_peeled_ro else {}),
+        )
+        if release_intermediates:
+            del w, u
+            w = None
+        o = chunk_fwd_o(
+            q=q,
+            k=k,
+            v=v_new,
+            h=h,
+            g=g,
+            scale=scale,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=o_chunk_indices,
+            out=out,
+            output_indices=output_indices,
+            initial_state=initial_state if use_peeled_ro else None,
+            initial_state_indices=initial_state_indices if use_peeled_ro else None,
+        )
+        if use_peeled_ro:
+            h = None
+        if release_intermediates:
+            del v_new
+            v_new = None
     if SUPPRESS_LEVEL < 3:
         return g, o, A, None, h, None
     elif SUPPRESS_LEVEL >= 3:
@@ -191,6 +247,7 @@ def chunk_gated_delta_rule(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    single_chunk_only: bool = False,
 ):
     r"""
     Args:
@@ -330,25 +387,86 @@ def chunk_gated_delta_rule(
         scale = k.shape[-1] ** -0.5
     if initial_state is not None and not has_packed_slots(initial_state):
         initial_state = initial_state.contiguous()
-    o, h = ChunkGatedDeltaRuleFunction.apply(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale,
-        initial_state,
-        initial_state_indices,
-        cu_seqlens,
-        use_qk_l2norm_in_kernel,
-        inplace_update,
-        chunk_indices,
-        chunk_offsets,
-        out,
-        output_indices,
-        track_state,
-        track_chunk_idx,
-    )
+    if not torch.is_grad_enabled():
+        from contextlib import nullcontext
+
+        from sglang.kernels.ops.attention.fla.utils import custom_device_ctx
+
+        if not q.is_contiguous():
+            q = q.contiguous()
+        if not k.is_contiguous():
+            k = k.contiguous()
+        if not v.is_contiguous():
+            v = v.contiguous()
+        if not g.is_contiguous():
+            g = g.contiguous()
+        if not beta.is_contiguous():
+            beta = beta.contiguous()
+        if initial_state_indices is not None and not initial_state_indices.is_contiguous():
+            initial_state_indices = initial_state_indices.contiguous()
+        if cu_seqlens is not None and not cu_seqlens.is_contiguous():
+            cu_seqlens = cu_seqlens.contiguous()
+        if chunk_indices is not None and not chunk_indices.is_contiguous():
+            chunk_indices = chunk_indices.contiguous()
+        if chunk_offsets is not None and not chunk_offsets.is_contiguous():
+            chunk_offsets = chunk_offsets.contiguous()
+        if track_state is not None and not track_state.is_contiguous():
+            track_state = track_state.contiguous()
+        if track_chunk_idx is not None and not track_chunk_idx.is_contiguous():
+            track_chunk_idx = track_chunk_idx.contiguous()
+        on_current_cuda = (
+            q.device.type == "cuda" and q.device.index == torch.cuda.current_device()
+        )
+        ctx = nullcontext() if on_current_cuda else custom_device_ctx(q.device.index)
+        with ctx:
+            if use_qk_l2norm_in_kernel:
+                q = l2norm_fwd(q)
+                k = l2norm_fwd(k)
+            o_chunk_indices = chunk_indices
+            if chunk_indices is None and cu_seqlens is not None:
+                chunk_indices = prepare_chunk_indices(cu_seqlens, CHUNK_SIZE)
+            _, o, _, _, h, _ = chunk_gated_delta_rule_fwd(
+                q=q,
+                k=k,
+                v=v,
+                g=g,
+                beta=beta,
+                scale=scale,
+                initial_state=initial_state,
+                initial_state_indices=initial_state_indices,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                inplace_update=inplace_update,
+                chunk_offsets=chunk_offsets,
+                o_chunk_indices=o_chunk_indices,
+                out=out,
+                output_indices=output_indices,
+                track_state=track_state,
+                track_chunk_idx=track_chunk_idx,
+                release_intermediates=True,
+                single_chunk_only=single_chunk_only,
+            )
+            o = o.to(q.dtype) if o.dtype != q.dtype else o
+    else:
+        o, h = ChunkGatedDeltaRuleFunction.apply(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            initial_state,
+            initial_state_indices,
+            cu_seqlens,
+            use_qk_l2norm_in_kernel,
+            inplace_update,
+            chunk_indices,
+            chunk_offsets,
+            out,
+            output_indices,
+            track_state,
+            track_chunk_idx,
+        )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")
     return o, None, h

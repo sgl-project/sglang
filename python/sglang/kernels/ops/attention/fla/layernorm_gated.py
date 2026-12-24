@@ -32,6 +32,16 @@ from sglang.srt.utils import (
 )
 
 _is_npu = is_npu()
+_PDL_KWARGS: dict | None = None
+
+
+def _get_pdl_kwargs() -> dict:
+    global _PDL_KWARGS
+    if _PDL_KWARGS is None:
+        _PDL_KWARGS = (
+            {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+        )
+    return _PDL_KWARGS
 
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
@@ -345,7 +355,10 @@ def _layer_norm_fwd(
         quant = {"Q": q, "S": s, "QUANT": True}
     # Update grid to use rows_per_block
     grid = (cdiv(M, rows_per_block), ngroups)
-    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    pdl_kwargs = _get_pdl_kwargs()
+    on_current_cuda = (
+        x.device.type == "cuda" and x.device.index == torch.cuda.current_device()
+    )
     # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
     # in that release — it creates a DynamoConfigPatchProxy that
     # SourcelessBuilder cannot wrap, causing a hard error under
@@ -357,7 +370,8 @@ def _layer_norm_fwd(
     # TODO: remove this branch once we upgrade from PyTorch 2.12.
     device_ctx = (
         nullcontext()
-        if x.device.type == "xpu" and torch.compiler.is_compiling()
+        if on_current_cuda
+        or (x.device.type == "xpu" and torch.compiler.is_compiling())
         else device_context(x.device)
     )
     with device_ctx:

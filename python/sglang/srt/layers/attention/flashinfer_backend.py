@@ -72,7 +72,11 @@ from sglang.srt.speculative.spec_utils import (
     fill_draft_window_rail,
     resolve_draft_decode_window,
 )
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import (
+    is_flashinfer_available,
+    is_pin_memory_available,
+    next_power_of_2,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -864,9 +868,13 @@ class FlashInferAttnBackend(AttentionBackend):
             token_pos_in_items_ptr.append(pos_within_item.to(torch.uint16))
 
             token_slice = slice(seq_start + first_delim, seq_end)
-            forward_batch.positions[token_slice] = (
-                prefix_len + pos_within_item - 1
-            ).to(device, non_blocking=True)
+            pos_cpu = prefix_len + pos_within_item - 1
+            use_pin = is_pin_memory_available(device)
+            if use_pin:
+                pos_cpu = pos_cpu.pin_memory()
+            forward_batch.positions[token_slice] = pos_cpu.to(
+                device, non_blocking=use_pin
+            )
             if forward_batch.mrope_positions is not None and (
                 forward_batch.mm_inputs is None or forward_batch.mm_inputs[i] is None
             ):
@@ -901,15 +909,19 @@ class FlashInferAttnBackend(AttentionBackend):
             [t.to(torch.int32).max().to(torch.uint16) for t in token_pos_in_items_ptr],
             dim=0,
         )
+        use_pin = is_pin_memory_available(device)
+        prefix_cpu = torch.tensor(
+            prefix_len_ptr, dtype=torch.uint32, pin_memory=use_pin
+        )
+        tok_pos_cpu = torch.cat(token_pos_in_items_ptr, dim=0)
+        if use_pin:
+            tok_pos_cpu = tok_pos_cpu.pin_memory()
+            max_item_len_ptr = max_item_len_ptr.pin_memory()
         return MultiItemScoringParams(
-            prefix_len_ptr=torch.tensor(prefix_len_ptr, dtype=torch.uint32).to(
-                device, non_blocking=True
-            ),
-            token_pos_in_items_ptr=torch.cat(token_pos_in_items_ptr, dim=0).to(
-                device, non_blocking=True
-            ),
+            prefix_len_ptr=prefix_cpu.to(device, non_blocking=use_pin),
+            token_pos_in_items_ptr=tok_pos_cpu.to(device, non_blocking=use_pin),
             token_pos_in_items_len=token_pos_in_items_len & 0xFFFFFFFF,
-            max_item_len_ptr=max_item_len_ptr.to(device, non_blocking=True),
+            max_item_len_ptr=max_item_len_ptr.to(device, non_blocking=use_pin),
         )
 
     def init_forward_metadata_out_graph(
