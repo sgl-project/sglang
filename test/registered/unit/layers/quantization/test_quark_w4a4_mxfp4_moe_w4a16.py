@@ -292,7 +292,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             self.kernel_module, "w4a16_experts_gfx942", wraps=entry
         )
 
-    def _assert_matches_triton_kernels(self, *, scheme, layer, batch, from_kernel):
+    def assert_matches_triton_kernels(self, *, scheme, layer, batch, from_kernel):
         kernel, scheme._w4a16_experts = scheme._w4a16_experts, None
         try:
             stock = _run(scheme, layer, **batch)
@@ -326,7 +326,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             past_limit = _run(scheme, layer, **large)
             self.assertEqual(kernel.call_count, 1)
 
-        self._assert_matches_triton_kernels(
+        self.assert_matches_triton_kernels(
             scheme=scheme, layer=layer, batch=small, from_kernel=from_kernel
         )
         scheme._w4a16_experts = None
@@ -342,7 +342,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
                 with self._kernel_calls() as kernel:
                     from_kernel = _run(scheme, layer, **batch)
                     self.assertEqual(kernel.call_count, 1)
-                self._assert_matches_triton_kernels(
+                self.assert_matches_triton_kernels(
                     scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
                 )
 
@@ -356,7 +356,7 @@ class TestQuarkMxfp4MoeW4A16SmallBatchKernel(CustomTestCase):
             from_kernel = _run(scheme, layer, **batch)
             self.assertEqual(kernel.call_count, 1)
 
-        self._assert_matches_triton_kernels(
+        self.assert_matches_triton_kernels(
             scheme=scheme, layer=layer, batch=batch, from_kernel=from_kernel
         )
 
