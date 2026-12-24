@@ -14,6 +14,7 @@ import torch
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.utils import (
     TransferKVChunk,
+    contiguous_runs,
     contiguous_units,
     group_concurrent_contiguous,
 )
@@ -24,6 +25,9 @@ from sglang.srt.disaggregation.mooncake.transport import MooncakeTransport
 from sglang.srt.disaggregation.transport.base import Copy, Result, Status
 from sglang.srt.distributed.device_communicators.kv_transfer_engine import (
     TransferIntent,
+)
+from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
+    MooncakeTransferEngine,
 )
 from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -226,6 +230,194 @@ class TestMooncakeTransferBatching(unittest.TestCase):
                 src_keys=manager._local_keys.kv,
                 dst_keys=manager._peers["session"].keys.kv,
             )
+
+    def test_shared_ranges_keep_layer_bases_and_batch_offsets(self):
+        manager = self._make_manager(max_batch_indices=3)
+        high = 1 << 63
+        attach_mooncake_transport(
+            manager, manager.engine, kv=[high, high + 1000], peer_kv=[5000, 6000]
+        )
+        with patch.object(
+            manager.transport, "write_all", wraps=manager.transport.write_all
+        ) as write:
+            ret = manager._send_kvcache_generic(
+                manager._peers["session"],
+                [10, 10],
+                np.array([2, 3, 9, 11], dtype=np.int32),
+                np.array([7, 8, 10, 12], dtype=np.int32),
+                executor=None,
+                src_keys=manager._local_keys.kv,
+                dst_keys=manager._peers["session"].keys.kv,
+            )
+        self.assertEqual(ret, 0)
+        self.assertEqual(write.call_count, 2)
+        for call in write.call_args_list:
+            first, second = call.args[1]
+            self.assertIs(first.ranges, second.ranges)
+        self.assertEqual(
+            [
+                call.args[1:4]
+                for call in manager.engine.batch_transfer_sync.call_args_list
+            ],
+            [
+                (
+                    [high + 20, high + 90, high + 1020, high + 1090],
+                    [5070, 5100, 6070, 6100],
+                    [20, 10, 20, 10],
+                ),
+                ([high + 110, high + 1110], [5120, 6120], [10, 10]),
+            ],
+        )
+
+    def test_equal_width_different_page_spaces(self):
+        manager = self._make_manager()
+        ret = manager._send_kvcache_generic(
+            manager._peers["session"],
+            [10, 10],
+            np.array([2, 3], dtype=np.int32),
+            np.array([7, 8], dtype=np.int32),
+            executor=None,
+            dst_device_data_indices=np.array([0, 3], dtype=np.int32),
+            dst_device_entries={1},
+            src_keys=manager._local_keys.kv,
+            dst_keys=manager._peers["session"].keys.kv,
+        )
+        self.assertEqual(ret, 0)
+        manager.engine.batch_transfer_sync.assert_called_once_with(
+            "session", [1020, 2020, 2030], [5070, 6000, 6030], [20, 10, 10], FOREGROUND
+        )
+
+    def test_bounded_transfer_validates_before_first_write(self):
+        manager = self._make_manager(max_batch_indices=2)
+        for indices, error in (([1, 2, -1], OverflowError), ([1, 2, 3, 4], ValueError)):
+            with self.assertRaises(error):
+                manager._send_kvcache_generic(
+                    manager._peers["session"],
+                    [10, 10],
+                    np.array([1, 2, 3], dtype=np.int32),
+                    np.array(indices, dtype=np.int32),
+                    executor=None,
+                    src_keys=manager._local_keys.kv,
+                    dst_keys=manager._peers["session"].keys.kv,
+                )
+        manager.engine.batch_transfer_sync.assert_not_called()
+
+    def test_bounded_transfer_stops_planning_after_failure(self):
+        manager = self._make_manager(side_effect=[-1], max_batch_indices=2)
+        with patch(
+            "sglang.srt.disaggregation.mooncake.conn.contiguous_runs",
+            wraps=contiguous_runs,
+        ) as runs:
+            self.assertEqual(self._send(manager), -1)
+        runs.assert_called_once()
+        self.assertEqual(runs.call_args.args[0].size, 2)
+        manager.engine.batch_transfer_sync.assert_called_once()
+
+    def test_mixed_width_contiguous_ranges(self):
+        manager = self._make_manager()
+        self.assertEqual(self._send(manager), 0)
+        manager.engine.batch_transfer_sync.assert_called_once_with(
+            "session", [1000, 2000], [5100, 6200], [50, 100], FOREGROUND
+        )
+
+    def test_array_writes_preserve_order_and_never_retry(self):
+        manager = self._make_manager()
+        high = 1 << 63
+        attach_mooncake_transport(
+            manager, manager.engine, kv=[high, high + 4096], peer_kv=[5000, 10000]
+        )
+        engine = MooncakeTransferEngine.__new__(MooncakeTransferEngine)
+        engine.engine = MagicMock()
+        engine.supports_array_writes = True
+        manager.transport._engine = engine
+        submit = engine.engine.batch_transfer_sync_write_arrays
+        submit.return_value = 0
+        offsets = np.arange(128, dtype=np.uint64) * 24
+        ranges = np.column_stack((offsets, offsets + 16, offsets % 5 + 1))
+        shared = ranges[:64]
+        for groups in ((ranges,), (shared, shared), (ranges[:60], ranges[60:])):
+            copies = [
+                Copy(
+                    src=manager._local_keys.kv[i],
+                    dst=manager._peers["session"].keys.kv[i],
+                    ranges=rows,
+                )
+                for i, rows in enumerate(groups)
+            ]
+            self.assertEqual(
+                manager._transfer_copies(manager._peers["session"], copies), 0
+            )
+            session, *columns = submit.call_args.args
+            self.assertEqual(session, "session")
+            expected = [
+                (high + i * 4096 + src, (i + 1) * 5000 + dst, length)
+                for i, rows in enumerate(groups)
+                for src, dst, length in rows.tolist()
+            ]
+            for column, values in zip(columns, zip(*expected), strict=True):
+                self.assertEqual(column.dtype, np.uint64)
+                self.assertEqual(column.strides, (8,))
+                self.assertEqual(column.tolist(), list(values))
+
+        submit.side_effect = [-1, RuntimeError("post failed")]
+        self.assertEqual(
+            manager._transfer_copies(manager._peers["session"], copies), -1
+        )
+        self.assertEqual(
+            manager._transfer_copies(manager._peers["session"], copies), -1
+        )
+        self.assertEqual(submit.call_count, 5)
+        engine.engine.batch_transfer_sync_write.assert_not_called()
+
+    def test_array_batch_followed_by_list_tail(self):
+        manager = self._make_manager(max_batch_indices=32)
+        engine = manager.engine
+        engine.supports_array_writes = True
+        engine.write_array_batch.return_value = 0
+        pages = np.arange(33, dtype=np.int32) * 2
+        ret = manager._send_kvcache_generic(
+            manager._peers["session"],
+            [10, 10],
+            pages,
+            pages + 1,
+            executor=None,
+            src_keys=manager._local_keys.kv,
+            dst_keys=manager._peers["session"].keys.kv,
+        )
+        self.assertEqual(ret, 0)
+        engine.write_array_batch.assert_called_once()
+        session, src, dst, lengths = engine.write_array_batch.call_args.args
+        self.assertEqual(session, "session")
+        offsets = np.arange(32) * 20
+        np.testing.assert_array_equal(src, np.r_[1000 + offsets, 2000 + offsets])
+        np.testing.assert_array_equal(dst, np.r_[5010 + offsets, 6010 + offsets])
+        self.assertEqual(lengths.tolist(), [10] * 64)
+        engine.batch_transfer_sync.assert_called_once_with(
+            "session", [1640, 2640], [5650, 6650], [10, 10], FOREGROUND
+        )
+
+    def test_list_submission_for_small_batches_and_older_engines(self):
+        manager = self._make_manager()
+        for enabled, count in ((True, 1), (True, 63), (False, 128)):
+            manager.engine.supports_array_writes = enabled
+            offsets = np.arange(count, dtype=np.uint64) * 20
+            ranges = np.column_stack((offsets, offsets + 70, np.full_like(offsets, 10)))
+            copy = Copy(
+                src=manager._local_keys.kv[0],
+                dst=manager._peers["session"].keys.kv[0],
+                ranges=ranges,
+            )
+            self.assertEqual(
+                manager._transfer_copies(manager._peers["session"], [copy]), 0
+            )
+            manager.engine.batch_transfer_sync.assert_called_with(
+                "session",
+                (offsets + 1000).tolist(),
+                (offsets + 5070).tolist(),
+                [10] * count,
+                FOREGROUND,
+            )
+        manager.engine.write_array_batch.assert_not_called()
 
     def test_pending_transport_result_is_not_success(self):
         manager = self._make_manager()
