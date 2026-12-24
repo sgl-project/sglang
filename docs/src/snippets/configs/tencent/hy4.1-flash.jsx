@@ -15,6 +15,8 @@
 //     group_size=128 (TP8 with ep_size=1 gives 1536 / 8 = 192, which violates
 //     128-element group alignment). NVFP4 is Blackwell-only.
 //
+// Both strategies enable DFly2.1. Balanced pins 64 running requests,
+// while Low-Latency uses the SGLang default of 48.
 // With --speculative-algorithm DFLY, SGLang reads dfly_block_size=8 from
 // config.json (V=8 verify tokens, Q=7 draft positions) and automatically
 // disables prefill CUDA graphs. HiCache and PD both support DFly2.1.
@@ -140,7 +142,7 @@ sgl-eval run gsm8k \\
       },
     ],
 
-    // ----- PD Disaggregation (compatible with both Balanced and DFly v2) -----
+    // ----- PD Disaggregation (compatible with both strategies) -----
     pdDisagg: {
       ports: { prefill: 30001, decode: 30101 },
       modes: [
@@ -198,10 +200,9 @@ sgl-eval run gsm8k \\
   cells: [
     // The first cell is the default for visits without a URL hash.
     {
-      match: { hw: "gb300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "low-latency" },
+      match: { hw: "gb300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "balanced" },
       nnodes: 1,
       verified: true,
-      warn: "On 4×GB300 (aarch64 SM103a), `--max-running-requests 64` raised output throughput by 42.4% at c=64 (2048/1024). For single-node 1P1D TP2+TP2, use `MC_FORCE_TCP=1 MOONCAKE_PROTOCOL=tcp SGLANG_MOONCAKE_CUSTOM_MEM_POOL=NVLINK` on both workers with `MC_TCP_ENABLE_CONNECTION_POOL=true`.",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -210,6 +211,7 @@ sgl-eval run gsm8k \\
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -228,6 +230,8 @@ sgl-eval run gsm8k \\
         "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -257,6 +261,8 @@ sgl-eval run gsm8k \\
         "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -287,6 +293,8 @@ sgl-eval run gsm8k \\
         "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -295,7 +303,6 @@ sgl-eval run gsm8k \\
       match: { hw: "b300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "low-latency" },
       nnodes: 1,
       verified: true,
-      warn: "To reproduce the TP4 speed results, add `--max-running-requests 64`. On 4×B300, this reached 6,112.90 output tok/s at concurrency 64 (2048/1024).",
       env: [],
       flags: [
         "--model-path {{MODEL_NAME}}",
@@ -322,6 +329,8 @@ sgl-eval run gsm8k \\
         "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -351,6 +360,8 @@ sgl-eval run gsm8k \\
         "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -371,7 +382,7 @@ sgl-eval run gsm8k \\
       ],
     },
     {
-      match: { hw: "gb300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "balanced" },
+      match: { hw: "gb300", variant: "hy4.1-flash", quant: "nvfp4", strategy: "low-latency" },
       nnodes: 1,
       verified: true,
       env: [],
@@ -381,6 +392,7 @@ sgl-eval run gsm8k \\
         "--tp 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -399,6 +411,8 @@ sgl-eval run gsm8k \\
         "--tp 8",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
@@ -429,6 +443,8 @@ sgl-eval run gsm8k \\
         "--ep-size 2",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
+        "--speculative-algorithm DFLY",
+        "--max-running-requests 64",
         "--host {{HOST_IP}}",
         "--port {{PORT}}",
       ],
