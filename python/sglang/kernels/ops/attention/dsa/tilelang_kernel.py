@@ -783,7 +783,7 @@ def sparse_mla_fwd_decode_partial(
     dtype = T.bfloat16
     accum_dtype = T.float32
 
-    _q_in_shared = inner_iter == 1
+    _q_in_shared = (not _is_hip) or (inner_iter == 1)
 
     @T.prim_func
     def main(
@@ -1271,14 +1271,25 @@ def sparse_mla_fwd_decode_partial_fp8(
 # Measured on H200 over 8-128 heads, cold L2: split wins at <= 1024 on every shape;
 # it first loses at 1536-2048. Re-tune when either kernel changes.
 _CUDA_BF16_SPLIT_MAX_TOKEN_HEADS = 1024
+# Measured on B300 (SM103) over 8-64 heads, cold L2, with Q in shared memory and
+# divisor-selected inner_iter: split beats single-pass up to 96 token*head-blocks
+# (1.37x-14.4x) and crosses over at 128.
+_CUDA_SM10_BF16_SPLIT_MAX_TOKEN_HEAD_BLOCKS = 96
+# 2-stage KV pipelining in sparse_mla_fwd_decode_partial must stay within the
+# 228 KiB dynamic shared-memory budget on SM90/SM10x.
+_CUDA_BF16_SPLIT_2STAGE_SMEM_LIMIT = 216 * 1024
 
 
 def _use_cuda_bf16_split(*, num_tokens: int, num_heads: int) -> bool:
-    # Only swept on SM90; Blackwell keeps the single-pass kernel until measured.
-    if num_heads % 4 != 0 or not _is_sm90:
+    if num_heads % 4 != 0 or (num_heads > 64 and num_heads % 64 != 0):
         return False
-    padded_heads = max(1 << (num_heads - 1).bit_length(), 16)
-    return num_tokens * padded_heads <= _CUDA_BF16_SPLIT_MAX_TOKEN_HEADS
+    if _is_sm90:
+        padded_heads = max(1 << (num_heads - 1).bit_length(), 16)
+        return num_tokens * padded_heads <= _CUDA_BF16_SPLIT_MAX_TOKEN_HEADS
+    if current_arch().is_sm(10):
+        replicate_h = (num_heads // 64) if num_heads > 64 else 1
+        return num_tokens * replicate_h <= _CUDA_SM10_BF16_SPLIT_MAX_TOKEN_HEAD_BLOCKS
+    return False
 
 
 def tilelang_sparse_fwd(
@@ -1332,11 +1343,27 @@ def tilelang_sparse_fwd(
                 threads=threads,
             )
         else:
+            num_stages = 1
             if use_cuda_bf16_split:
-                # One KV tile per CTA: the batch is too small to fill the GPU.
                 block_I, threads = 64, 256
                 ni = topk // block_I
-                inner_iter = 1
+                cu = current_arch().num_sms
+                replicate_h = (num_heads // 64) if num_heads > 64 else 1
+                inner_iter = _sparse_fwd_inner_iter(
+                    q.shape[0],
+                    ni,
+                    cu,
+                    block_per_cu=1,
+                    any_divisor=True,
+                    head_blocks=replicate_h,
+                )
+                padded_h = max(1 << (num_heads - 1).bit_length(), 16)
+                h_per_block = padded_h if replicate_h == 1 else 64
+                smem_2stage = (h_per_block + 2 * block_I) * (
+                    d_v + tail_dim
+                ) * 2 + h_per_block * block_I * 2
+                if inner_iter > 1 and smem_2stage <= _CUDA_BF16_SPLIT_2STAGE_SMEM_LIMIT:
+                    num_stages = 2
             else:
                 if _is_gfx95_supported:
                     block_I, threads, block_per_cu, cu = 64, 256, 2, 256
@@ -1352,6 +1379,7 @@ def tilelang_sparse_fwd(
                 sm_scale=sm_scale,
                 block_I=block_I,
                 inner_iter=inner_iter,
+                num_stages=num_stages,
                 threads=threads,
             )
         partial_o_batched, partial_lse_batched = kernel_partial(
