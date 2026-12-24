@@ -509,20 +509,13 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
 
-    def _uses_gpu_mm_preprocessing(self) -> bool:
-        return is_cuda_alike() and (
-            self._decodes_media_on_gpu()
-            or self._preprocessing_competes_with_the_scheduler()
-            or self.keep_mm_features_on_device
-        )
-
     def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
         if "_gpu_mm_request_gate" in self.__dict__:
             return self.__dict__["_gpu_mm_request_gate"]
         if (
-            "_processor" not in self.__dict__
+            not is_cuda_alike()
+            or "_processor" not in self.__dict__
             or "_feature_transport" not in self.__dict__
-            or not self._uses_gpu_mm_preprocessing()
         ):
             self.__dict__["_gpu_mm_request_gate"] = None
             return None

@@ -605,8 +605,16 @@ def _image_vit_max_patches_per_rank() -> Optional[int]:
     return configured
 
 
-def _image_vit_dp_shards() -> int:
-    return max(1, get_parallel().attn_tp_size) if get_mm().mm_enable_dp_encoder else 1
+def _image_vit_dp_shards(data_embedding_func: DataEmbeddingFunc) -> int:
+    """Return active DP encoder shard count for encoders that shard image items."""
+    owner = getattr(data_embedding_func, "__self__", None)
+    if (
+        owner is None
+        or getattr(data_embedding_func, "__name__", None) != "get_image_feature"
+        or not bool(getattr(owner, "use_data_parallel", False))
+    ):
+        return 1
+    return max(1, get_parallel().attn_tp_size)
 
 
 def _grid_patch_count(grid: Any) -> Optional[int]:
@@ -668,7 +676,63 @@ def _dp_chunk_peak_rank_load(
     _, _, loads_per_gpu = get_dp_encoder_lb_assignment(
         costs, dp_shards, pinned_ranks=pinned_ranks
     )
-    return max(loads_per_gpu) if loads_per_gpu else 0
+    return max(loads_per_gpu)
+
+
+def _partition_dp_image_miss_chunks(
+    patches: List[int],
+    pinned: Optional[List[Optional[int]]],
+    total_patches: int,
+    max_patches_per_rank: int,
+    dp_shards: int,
+) -> List[Tuple[int, int]]:
+    """Partition image patches across DP encoder shards with per-rank load checks."""
+    n = len(patches)
+    max_aggregate = max_patches_per_rank * dp_shards
+    chunks: List[Tuple[int, int]] = []
+    start = 0
+    remaining_patches = total_patches
+    while start < n:
+        if start == n - 1 or remaining_patches <= max_patches_per_rank:
+            chunks.append((start, n))
+            break
+        full_pinned = pinned[start:n] if pinned is not None else None
+        if (
+            remaining_patches <= max_aggregate
+            and _dp_chunk_peak_rank_load(patches[start:n], full_pinned, dp_shards)
+            <= max_patches_per_rank
+        ):
+            chunks.append((start, n))
+            break
+
+        # Full remaining suffix exceeds the per-rank cap: advance to the longest
+        # prefix [start:end] (end < n) whose peak rank load stays within cap.
+        end = start + 1
+        prefix_sum = patches[start]
+        while end < n - 1:
+            next_end = end + 1
+            next_sum = prefix_sum + patches[end]
+            if next_sum <= max_patches_per_rank:
+                end = next_end
+                prefix_sum = next_sum
+                continue
+            if next_sum > max_aggregate:
+                break
+            cand_pinned = pinned[start:next_end] if pinned is not None else None
+            if (
+                _dp_chunk_peak_rank_load(
+                    patches[start:next_end], cand_pinned, dp_shards
+                )
+                <= max_patches_per_rank
+            ):
+                end = next_end
+                prefix_sum = next_sum
+            else:
+                break
+        chunks.append((start, end))
+        remaining_patches -= prefix_sum
+        start = end
+    return chunks
 
 
 def _partition_image_miss_chunks(
@@ -680,55 +744,39 @@ def _partition_image_miss_chunks(
 ) -> List[Tuple[int, int]]:
     """Return contiguous (start, end) slices whose per-rank image patches stay within cap."""
     n = len(miss_items)
-    if (
-        n <= 1
-        or max_patches_per_rank is None
-        or not any(item.is_image() for item in miss_items)
-    ):
+    if n <= 1 or max_patches_per_rank is None:
         return [(0, n)] if n > 0 else []
 
     patches = [
         _item_vision_patches(item, tok_count) or 0
         for item, tok_count in zip(miss_items, token_counts)
     ]
+    total_patches = sum(patches)
+    if total_patches <= max_patches_per_rank:
+        return [(0, n)]
 
-    if dp_shards <= 1:
-        chunks: List[Tuple[int, int]] = []
-        start = 0
-        acc = 0
-        for idx, cost in enumerate(patches):
-            if idx > start and acc + cost > max_patches_per_rank:
-                chunks.append((start, idx))
-                start = idx
-                acc = cost
-            else:
-                acc += cost
-        chunks.append((start, n))
-        return chunks
+    if dp_shards > 1:
+        pinned = [
+            item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in miss_items
+        ]
+        return _partition_dp_image_miss_chunks(
+            patches,
+            pinned if any(rank is not None for rank in pinned) else None,
+            total_patches,
+            max_patches_per_rank,
+            dp_shards,
+        )
 
-    pinned = [item.model_specific_data.get(DP_ENCODER_RANK_KEY) for item in miss_items]
-    has_pinned = any(rank is not None for rank in pinned)
-
-    chunks = []
+    chunks: List[Tuple[int, int]] = []
     start = 0
-    chunk_costs: List[int] = []
-    chunk_pinned: List[Optional[int]] = []
+    acc = 0
     for idx, cost in enumerate(patches):
-        if chunk_costs:
-            candidate_costs = [*chunk_costs, cost]
-            candidate_pinned = [*chunk_pinned, pinned[idx]] if has_pinned else None
-            if (
-                _dp_chunk_peak_rank_load(candidate_costs, candidate_pinned, dp_shards)
-                > max_patches_per_rank
-            ):
-                chunks.append((start, idx))
-                start = idx
-                chunk_costs = [cost]
-                chunk_pinned = [pinned[idx]] if has_pinned else []
-                continue
-        chunk_costs.append(cost)
-        if has_pinned:
-            chunk_pinned.append(pinned[idx])
+        if idx > start and acc + cost > max_patches_per_rank:
+            chunks.append((start, idx))
+            start = idx
+            acc = cost
+        else:
+            acc += cost
     chunks.append((start, n))
     return chunks
 
@@ -765,14 +813,15 @@ def _encode_image_misses_in_chunks(
 ) -> List[torch.Tensor]:
     """Encode image misses in patch-bounded ViT chunks, preserving item order."""
     # Skip the planner up front for single misses and non-image modalities.
-    if len(miss_items) <= 1 or not any(item.is_image() for item in miss_items):
+    # Callers group misses by modality, so inspecting miss_items[0] suffices.
+    if len(miss_items) <= 1 or not miss_items[0].is_image():
         return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)
 
     chunks = _partition_image_miss_chunks(
         miss_items,
         token_counts,
         _image_vit_max_patches_per_rank(),
-        dp_shards=_image_vit_dp_shards(),
+        dp_shards=_image_vit_dp_shards(data_embedding_func),
     )
     if len(chunks) == 1:
         return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)

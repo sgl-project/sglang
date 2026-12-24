@@ -371,29 +371,13 @@ class TokenSpaceSGLangProcessor:
     def clear_preprocess_cache(self) -> None:
         """No preprocess cache to clear; token-space output is never cached."""
 
-    def _uses_gpu_mm_preprocessing(self) -> bool:
-        if not is_cuda_alike():
-            return False
-        image_on_gpu = self._image_device is not None and str(
-            self._image_device
-        ).startswith("cuda")
-        video_on_gpu = self._video_preprocessing_device is not None and str(
-            self._video_preprocessing_device
-        ).startswith("cuda")
-        return (
-            self._feature_transport.keep_mm_features_on_device
-            or self._gpu_image_decode is not False
-            or image_on_gpu
-            or video_on_gpu
-        )
-
     def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
         if "_gpu_mm_request_gate" in self.__dict__:
             return self.__dict__["_gpu_mm_request_gate"]
         if (
-            "_core" not in self.__dict__
+            not is_cuda_alike()
+            or "_core" not in self.__dict__
             or "_feature_transport" not in self.__dict__
-            or not self._uses_gpu_mm_preprocessing()
         ):
             self.__dict__["_gpu_mm_request_gate"] = None
             return None

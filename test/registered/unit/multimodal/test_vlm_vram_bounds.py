@@ -23,7 +23,11 @@ import torch
 from sglang.srt.arg_groups.serving_hook import handle_multimodal_feature_transport
 from sglang.srt.environ import envs
 from sglang.srt.managers import scheduler as scheduler_module
-from sglang.srt.managers.io_struct import TokenizedGenerateReqInput
+from sglang.srt.managers.io_struct import (
+    BatchTokenizedGenerateReqInput,
+    MMInputsProcessError,
+    TokenizedGenerateReqInput,
+)
 from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.req_types import (
     MultimodalDataItem,
@@ -302,26 +306,20 @@ class TestBaseMultimodalProcessorGpuGate(CustomTestCase):
             ipc_proc = _ConcreteProcessor(keep_on_device=True, worker_num=1)
             gate = ipc_proc._get_gpu_mm_request_gate()
             self.assertIsNotNone(gate)
-            self.assertEqual(gate.slots, 8)
+            self.assertEqual(gate.slots, 16)
             gate.shutdown()
 
             ipc_scaled = _ConcreteProcessor(keep_on_device=True, worker_num=3)
             scaled_gate = ipc_scaled._get_gpu_mm_request_gate()
             self.assertIsNotNone(scaled_gate)
-            self.assertEqual(scaled_gate.slots, 12)
+            self.assertEqual(scaled_gate.slots, 24)
             scaled_gate.shutdown()
 
             decode_proc = _ConcreteProcessor(decodes_on_gpu=True)
-            decode_gate = decode_proc._get_gpu_mm_request_gate()
-            self.assertIsNotNone(decode_gate)
-            self.assertEqual(decode_gate.slots, 16)
-            decode_gate.shutdown()
+            self.assertIsNone(decode_proc._get_gpu_mm_request_gate())
 
             preproc_proc = _ConcreteProcessor(competes=True)
-            preproc_gate = preproc_proc._get_gpu_mm_request_gate()
-            self.assertIsNotNone(preproc_gate)
-            self.assertEqual(preproc_gate.slots, 16)
-            preproc_gate.shutdown()
+            self.assertIsNone(preproc_proc._get_gpu_mm_request_gate())
 
         # Non-CUDA platforms never allocate a GPU gate.
         with patch(
@@ -371,22 +369,20 @@ class TestBaseMultimodalProcessorGpuGate(CustomTestCase):
             ipc_proc = _TokenSpaceHarness(keep_on_device=True, worker_num=2)
             ipc_gate = ipc_proc._get_gpu_mm_request_gate()
             self.assertIsNotNone(ipc_gate)
-            self.assertEqual(ipc_gate.slots, 8)
-            ipc_gate.shutdown()
-
-            gpu_decode_proc = _TokenSpaceHarness(
-                gpu_image_decode=None, image_device="cuda:0"
-            )
-            decode_gate = gpu_decode_proc._get_gpu_mm_request_gate()
-            self.assertIsNotNone(decode_gate)
-            self.assertEqual(decode_gate.slots, 16)
+            self.assertEqual(ipc_gate.slots, 16)
 
             async def use_slot():
-                async with gpu_mm_request_slot(gpu_decode_proc, enable_idle_trim=False):
+                async with gpu_mm_request_slot(ipc_proc, enable_idle_trim=False):
                     return "ok"
 
             self.assertEqual(asyncio.run(use_slot()), "ok")
-            decode_gate.shutdown()
+            ipc_gate.shutdown()
+
+            # CPU transport keeps the ungated fast path (isolated via _FastProcessorCudaPools).
+            gpu_decode_proc = _TokenSpaceHarness(
+                gpu_image_decode=None, image_device="cuda:0"
+            )
+            self.assertIsNone(gpu_decode_proc._get_gpu_mm_request_gate())
 
 
 class _DecodedPayload:
@@ -525,24 +521,58 @@ class _FakeCudaIpcProxy(CudaIpcTensorTransportProxy):
 class _StubScheduler(scheduler_module.Scheduler):
     """Minimal Scheduler subclass initialized via __init__ (no __new__ bypass)."""
 
-    def __init__(self, *, dp_tp_cpu_group=None, attn_cp_cpu_group=None):
+    def __init__(
+        self, *, dp_tp_cpu_group=None, attn_cp_cpu_group=None, on_dispatch=None
+    ):
         self.dp_tp_cpu_group = dp_tp_cpu_group
         self.attn_cp_cpu_group = attn_cp_cpu_group
         self.tp_cpu_group = None
         self.mm_feature_receive_budget = None
         self.model_config = SimpleNamespace(requires_mm_token_modalities=False)
         self.dispatched = []
-        self._request_dispatcher = lambda req: self.dispatched.append(req)
+        self.dispatched_mm = []
+        self.handled_generate = []
+
+        def _dispatch(req):
+            self.dispatched.append(req)
+            if isinstance(req, BatchTokenizedGenerateReqInput):
+                self.dispatched_mm.append([sub.mm_inputs for sub in req.batch])
+            else:
+                self.dispatched_mm.append(getattr(req, "mm_inputs", None))
+            if on_dispatch is not None:
+                on_dispatch(req)
+
+        self._request_dispatcher = _dispatch
         self._flush_linker_ingress_batch = MagicMock()
         self.return_health_check_ipcs = []
         self.is_fully_idle = lambda **_kwargs: True
         self._rust_control_ack = lambda _req: None
 
+    def handle_generate_request(self, recv_req, *, mm_input_error=None):
+        self.handled_generate.append((recv_req, recv_req.mm_inputs, mm_input_error))
+
+
+def _make_tokenized_req(rid: str, mm_inputs) -> TokenizedGenerateReqInput:
+    return TokenizedGenerateReqInput(
+        rid=rid,
+        input_text="",
+        input_ids=[0, 1, 2],
+        input_embeds=None,
+        mm_inputs=mm_inputs,
+        token_type_ids=None,
+        sampling_params=SamplingParams(),
+        return_logprob=False,
+        logprob_start_len=0,
+        top_logprobs_num=0,
+        token_ids_logprob=None,
+        stream=False,
+    )
+
 
 class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
     def test_scheduler_enables_budget_for_cuda_ipc_and_cuda_vmm(self):
         for transport, cache_mb, expected_budget in [
-            ("cuda_ipc", 2048, 256 << 20),
+            ("cuda_ipc", 2048, 1024 << 20),
             ("cuda_ipc", 128, 128 << 20),
             ("cuda_vmm", 2048, 2048 << 20),
             ("cpu", 2048, None),
@@ -576,9 +606,18 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
                 )
                 self.assertEqual(get_exchange.call_count, 2)
 
-    def test_pp_relay_stays_wire_compatible_after_cuda_ipc_materialization(self):
-        """With PP > 1, local dispatch gets MultimodalInputs while recv_req keeps
-        a stripped MultimodalProcessorOutput that supports map_object_fields."""
+    def test_pp_relay_preserves_envelope_handoff_fields_and_pool_lease(self):
+        """With PP > 1, local dispatch runs on the original recv_req envelope (so
+        PP handoff fields survive on recv_req), preserves _embedding_pool_lease
+        on materialized items until dropped, and leaves recv_req wire-compatible."""
+
+        class _PoolLease:
+            pass
+
+        lease_released = []
+        lease = _PoolLease()
+        weakref.finalize(lease, lease_released.append, True)
+
         proxy = _FakeCudaIpcProxy(nbytes=40, value=5.0)
         item = MultimodalDataItem(
             modality=Modality.IMAGE,
@@ -588,21 +627,43 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
             offsets=[(1, 2)],
             model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 4]])},
         )
-        req = TokenizedGenerateReqInput(
-            rid="pp-req",
-            input_text="",
-            input_ids=[0, 1, 2],
-            input_embeds=None,
-            mm_inputs=MultimodalProcessorOutput(input_ids=[0, 1, 2], mm_items=[item]),
-            token_type_ids=None,
-            sampling_params=SamplingParams(),
-            return_logprob=False,
-            logprob_start_len=0,
-            top_logprobs_num=0,
-            token_ids_logprob=None,
-            stream=False,
+        item.set_embedding_pool_lease(lease)
+        mm_out = MultimodalProcessorOutput(input_ids=[0, 1, 2], mm_items=[item])
+        mm_out.__dict__["_embedding_pool_lease"] = lease
+        req = _make_tokenized_req("pp-req", mm_out)
+
+        # Also cover batch handoff fields across every member of a batch.
+        batch_proxy = _FakeCudaIpcProxy(nbytes=40, value=7.0)
+        batch_item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=88,
+            pad_value=88,
+            feature=batch_proxy,
+            offsets=[(1, 2)],
+            model_specific_data={"image_grid_thw": torch.tensor([[1, 2, 4]])},
         )
-        sched = _StubScheduler()
+        sub_mm = _make_tokenized_req(
+            "pp-batch-mm",
+            MultimodalProcessorOutput(input_ids=[0, 1, 2], mm_items=[batch_item]),
+        )
+        sub_text = _make_tokenized_req("pp-batch-text", None)
+        batch_req = BatchTokenizedGenerateReqInput(batch=[sub_mm, sub_text])
+
+        # Drop test-local references so only the request/dispatched items hold lease.
+        del item, mm_out, lease
+
+        def _mark_pp_handoff(dispatched_req):
+            targets = (
+                dispatched_req.batch
+                if isinstance(dispatched_req, BatchTokenizedGenerateReqInput)
+                else [dispatched_req]
+            )
+            for idx, target in enumerate(targets):
+                target.pp_prefetch_ticketed = True
+                target.external_cache_hit_length = 16 + idx
+                target.external_cache_store_start = 32 + idx
+
+        sched = _StubScheduler(on_dispatch=_mark_pp_handoff)
         sched.mm_feature_receive_budget = ReceiveFeatureBudget(
             device_index=0, gpu_budget_bytes=1024
         )
@@ -615,21 +676,114 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
             ),
         ):
             sched._process_input_request(req)
+            sched._process_input_request(batch_req)
 
-        # Local dispatch received the materialized MultimodalInputs.
-        self.assertEqual(len(sched.dispatched), 1)
-        self.assertIsInstance(sched.dispatched[0].mm_inputs, MultimodalInputs)
-        self.assertIsInstance(
-            sched.dispatched[0].mm_inputs.mm_items[0].feature, torch.Tensor
-        )
+        # Original request envelopes were dispatched directly, so PP handoff fields persist.
+        self.assertIs(sched.dispatched[0], req)
+        self.assertTrue(req.pp_prefetch_ticketed)
+        self.assertEqual(req.external_cache_hit_length, 16)
+        self.assertEqual(req.external_cache_store_start, 32)
+        self.assertIs(sched.dispatched[1], batch_req)
+        self.assertTrue(sub_mm.pp_prefetch_ticketed)
+        self.assertEqual(sub_mm.external_cache_hit_length, 16)
+        self.assertTrue(sub_text.pp_prefetch_ticketed)
+        self.assertEqual(sub_text.external_cache_hit_length, 17)
 
-        # Relayed request still carries wire-compatible MultimodalProcessorOutput.
+        # Local dispatch received materialized MultimodalInputs with lease still alive.
+        local_mm = sched.dispatched_mm[0]
+        self.assertIsInstance(local_mm, MultimodalInputs)
+        self.assertIsInstance(local_mm.mm_items[0].feature, torch.Tensor)
+        self.assertIsNotNone(local_mm.mm_items[0].get_embedding_pool_lease())
+
+        # Relayed request carries wire-compatible MultimodalProcessorOutput without lease.
         self.assertIsInstance(req.mm_inputs, MultimodalProcessorOutput)
         self.assertIsNone(req.mm_inputs.mm_items[0].feature)
         self.assertEqual(req.mm_inputs.mm_items[0].hash, 77)
-        relayed = strip_mm_features_for_pp_relay([req])
+        self.assertIsNone(req.mm_inputs.mm_items[0].get_embedding_pool_lease())
+        self.assertIsInstance(sub_mm.mm_inputs, MultimodalProcessorOutput)
+        self.assertIsNone(sub_mm.mm_inputs.mm_items[0].feature)
+        relayed = strip_mm_features_for_pp_relay([req, batch_req])
         mapped = relayed[0].mm_inputs.map_object_fields(lambda values: values)
         self.assertIsInstance(mapped, MultimodalProcessorOutput)
+
+        # Lease stays alive while local_mm holds it, and releases once local_mm is dropped.
+        gc.collect()
+        self.assertEqual(lease_released, [])
+        sched.dispatched_mm.clear()
+        del local_mm
+        gc.collect()
+        self.assertEqual(lease_released, [True])
+
+    def test_pp_materialization_failure_propagates_mm_inputs_process_error(self):
+        """A PP0 materialization failure (e.g. _check_host_room) relays
+        MMInputsProcessError so PP1 takes the identical abort path without
+        re-running materialize or scheduling a plain text prompt."""
+        failing_proxy = _FakeCudaIpcProxy(nbytes=40, value=1.0)
+        bad_item = MultimodalDataItem(
+            modality=Modality.IMAGE, hash=91, pad_value=91, feature=failing_proxy
+        )
+        ok_proxy = _FakeCudaIpcProxy(nbytes=16, value=2.0)
+        ok_item = MultimodalDataItem(
+            modality=Modality.IMAGE, hash=92, pad_value=92, feature=ok_proxy
+        )
+        bad_req = _make_tokenized_req(
+            "pp-fail", MultimodalProcessorOutput(input_ids=[0, 1], mm_items=[bad_item])
+        )
+        ok_req = _make_tokenized_req(
+            "pp-ok", MultimodalProcessorOutput(input_ids=[0, 2], mm_items=[ok_item])
+        )
+        batch_req = BatchTokenizedGenerateReqInput(batch=[ok_req, bad_req])
+
+        pp0 = _StubScheduler()
+        pp0_budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=20)
+        pp0.mm_feature_receive_budget = pp0_budget
+
+        with (
+            get_parallel().override(pp_size=2, pp_rank=0, attn_tp_size=1, tp_size=1),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                pp0_budget, "_check_host_room", side_effect=RuntimeError("no host room")
+            ),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            pp0._process_input_request(batch_req)
+
+        self.assertTrue(failing_proxy.released)
+        self.assertEqual(len(pp0.handled_generate), 2)
+        self.assertIsNone(pp0.handled_generate[0][2])
+        self.assertIn("no host room", pp0.handled_generate[1][2])
+
+        # Relayed batch carries wire-compatible MMInputsProcessError for bad_req.
+        self.assertIsInstance(ok_req.mm_inputs, MultimodalProcessorOutput)
+        self.assertIsInstance(bad_req.mm_inputs, MMInputsProcessError)
+        self.assertIn("no host room", bad_req.mm_inputs.message)
+        relayed = strip_mm_features_for_pp_relay([batch_req])[0]
+        self.assertIsInstance(relayed.batch[1].mm_inputs, MMInputsProcessError)
+
+        # PP1 recognizes MMInputsProcessError before materialize() and aborts bad_req.
+        pp1 = _StubScheduler()
+        pp1_budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=1024)
+        pp1.mm_feature_receive_budget = pp1_budget
+        with (
+            get_parallel().override(pp_size=2, pp_rank=1, attn_tp_size=1, tp_size=1),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                pp1_budget, "materialize", wraps=pp1_budget.materialize
+            ) as mat_spy,
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            pp1._process_input_request(relayed)
+
+        # Only ok_req was materialized on PP1; bad_req bypassed materialize() and aborted.
+        self.assertEqual(mat_spy.call_count, 1)
+        self.assertEqual(len(pp1.handled_generate), 2)
+        self.assertIsNone(pp1.handled_generate[0][2])
+        self.assertEqual(pp1.handled_generate[1][2], bad_req.mm_inputs.message)
+        self.assertIsInstance(relayed.batch[1].mm_inputs, MMInputsProcessError)
 
     def test_broadcast_mm_inputs_process_rejects_gpu_feature_transports(self):
         from sglang.srt.server_args import ServerArgs

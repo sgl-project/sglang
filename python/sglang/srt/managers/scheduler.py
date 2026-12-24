@@ -12,6 +12,7 @@
 # limitations under the License.
 # ======================================================================="""A scheduler that manages a tensor parallel GPU worker."""
 
+import copy
 import dataclasses
 import faulthandler
 import logging
@@ -2820,49 +2821,57 @@ class Scheduler(
                     get_device().gpu_id
                 )
 
-        dispatch_req = recv_req
+        pp_relay_mm_by_req = None
         vmm_errors = None
         if self.mm_feature_receive_budget is not None:
             if get_parallel().pp_size > 1:
-                dispatch_req = self._clone_tokenized_mm_for_local_dispatch(recv_req)
-            vmm_errors = self._materialize_cuda_vmm_inputs(dispatch_req)
-            if dispatch_req is not recv_req:
-                self._sync_pp_relay_mm_inputs(recv_req, dispatch_req)
+                pp_relay_mm_by_req = self._snapshot_mm_inputs_for_pp_relay(recv_req)
+            vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
+            if pp_relay_mm_by_req:
+                pp_relay_mm_by_req = self._build_pp_relay_mm_inputs(
+                    pp_relay_mm_by_req, vmm_errors
+                )
 
-        if (
-            not isinstance(
-                recv_req, (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput)
-            )
-            or is_health_check_generate_req(recv_req)
-            or (vmm_errors is not None and any(vmm_errors))
-        ):
-            # Anything but a plain generate request is an ordering barrier.
-            self._flush_linker_ingress_batch()
-
-        # Skip health check when server is busy — ongoing requests already carry health info.
-        if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
-            for_health_check=True
-        ):
-            self.return_health_check_ipcs.append(
-                getattr(recv_req, "http_worker_ipc", None)
-            )
-            return
-
-        if vmm_errors is not None and any(vmm_errors):
-            self._dispatch_tokenized_mm_requests(dispatch_req, vmm_errors)
-            return
-
-        output = self._request_dispatcher(dispatch_req)
-        if output is None:
-            output = self._rust_control_ack(recv_req)
-        if output is not None:
-            if get_parallel().pp_size > 1 and isinstance(
-                output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+        try:
+            if (
+                not isinstance(
+                    recv_req,
+                    (TokenizedGenerateReqInput, BatchTokenizedGenerateReqInput),
+                )
+                or is_health_check_generate_req(recv_req)
+                or (vmm_errors is not None and any(vmm_errors))
             ):
-                # Answered by the first stage once every stage has run it.
-                self._pp_pass_verdict(output, recv_req)
-            else:
-                self.send_control_output(output, recv_req)
+                # Anything but a plain generate request is an ordering barrier.
+                self._flush_linker_ingress_batch()
+
+            # Skip health check when server is busy — ongoing requests already carry health info.
+            if is_health_check_generate_req(recv_req) and not self.is_fully_idle(
+                for_health_check=True
+            ):
+                self.return_health_check_ipcs.append(
+                    getattr(recv_req, "http_worker_ipc", None)
+                )
+                return
+
+            if vmm_errors is not None and any(vmm_errors):
+                self._dispatch_tokenized_mm_requests(recv_req, vmm_errors)
+                return
+
+            output = self._request_dispatcher(recv_req)
+            if output is None:
+                output = self._rust_control_ack(recv_req)
+            if output is not None:
+                if get_parallel().pp_size > 1 and isinstance(
+                    output, (ReleaseMemoryOccupationReqOutput, RpcReqOutput)
+                ):
+                    # Answered by the first stage once every stage has run it.
+                    self._pp_pass_verdict(output, recv_req)
+                else:
+                    self.send_control_output(output, recv_req)
+        finally:
+            if pp_relay_mm_by_req:
+                for tokenized_req, relay_mm in pp_relay_mm_by_req:
+                    tokenized_req.mm_inputs = relay_mm
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
     def process_input_requests(self, recv_reqs: List):
@@ -2984,56 +2993,43 @@ class Scheduler(
             return tuple(recv_req)
         return ()
 
+    def _snapshot_mm_inputs_for_pp_relay(self, recv_req):
+        """Isolate ``mm_inputs`` on ``recv_req`` so PP stage-0 materialization
+        keeps ``recv_req`` as the live dispatch envelope (preserving PP handoff
+        fields such as ``pp_prefetch_ticketed`` and external-cache boundaries)
+        while leaving a wire-compatible relay payload after dispatch."""
+        snapshots = []
+        for idx, tokenized_req in enumerate(self._tokenized_requests(recv_req)):
+            mm_inputs = tokenized_req.mm_inputs
+            if not isinstance(mm_inputs, MultimodalProcessorOutput):
+                continue
+            cloned_items = []
+            for item in mm_inputs.mm_items:
+                # copy.copy preserves _embedding_pool_lease outside struct fields.
+                copied_item = copy.copy(item)
+                copied_item.model_specific_data = dict(item.model_specific_data)
+                cloned_items.append(copied_item)
+            cloned_mm = msgspec.structs.replace(mm_inputs, mm_items=cloned_items)
+            wrapper_lease = mm_inputs.__dict__.get("_embedding_pool_lease")
+            if wrapper_lease is not None:
+                cloned_mm.__dict__["_embedding_pool_lease"] = wrapper_lease
+            tokenized_req.mm_inputs = cloned_mm
+            # Hold only the wire-compatible envelope without raw items or leases.
+            relay_template = msgspec.structs.replace(mm_inputs, mm_items=[])
+            snapshots.append((idx, tokenized_req, relay_template))
+        return snapshots
+
     @staticmethod
-    def _clone_single_tokenized_mm(tokenized_req):
-        mm_inputs = tokenized_req.mm_inputs
-        if not isinstance(mm_inputs, MultimodalProcessorOutput):
-            return tokenized_req
-        cloned_items = [
-            msgspec.structs.replace(
-                item, model_specific_data=dict(item.model_specific_data)
-            )
-            for item in mm_inputs.mm_items
-        ]
-        cloned_mm = msgspec.structs.replace(mm_inputs, mm_items=cloned_items)
-        return msgspec.structs.replace(tokenized_req, mm_inputs=cloned_mm)
-
-    def _clone_tokenized_mm_for_local_dispatch(self, recv_req):
-        """Return a shallow request copy so PP stage-0 materialization keeps
-        ``recv_req.mm_inputs`` as a wire-compatible ``MultimodalProcessorOutput``."""
-        if isinstance(
-            recv_req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
-        ):
-            return self._clone_single_tokenized_mm(recv_req)
-        if isinstance(
-            recv_req,
-            (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
-        ):
-            cloned_batch = [
-                self._clone_single_tokenized_mm(sub_req) for sub_req in recv_req.batch
-            ]
-            if all(
-                cloned is orig
-                for cloned, orig in zip(cloned_batch, recv_req.batch, strict=True)
-            ):
-                return recv_req
-            return msgspec.structs.replace(recv_req, batch=cloned_batch)
-        return recv_req
-
-    def _sync_pp_relay_mm_inputs(self, recv_req, dispatch_req) -> None:
-        """Keep ``recv_req.mm_inputs`` wire-compatible with stripped metadata for PP relay."""
-        orig_reqs = self._tokenized_requests(recv_req)
-        local_reqs = self._tokenized_requests(dispatch_req)
-        for orig_req, local_req in zip(orig_reqs, local_reqs, strict=True):
-            if orig_req is local_req:
+    def _build_pp_relay_mm_inputs(snapshots, vmm_errors: Optional[List[Optional[str]]]):
+        """Build wire-compatible PP relay payloads from materialized ``mm_inputs``."""
+        relay_pairs = []
+        for idx, tokenized_req, relay_template in snapshots:
+            err = vmm_errors[idx] if vmm_errors is not None else None
+            if err is not None:
+                relay_pairs.append((tokenized_req, MMInputsProcessError(err)))
                 continue
-            local_mm = local_req.mm_inputs
-            if local_mm is None:
-                orig_req.mm_inputs = None
-                continue
-            if isinstance(orig_req.mm_inputs, MultimodalProcessorOutput) and isinstance(
-                local_mm, MultimodalInputs
-            ):
+            local_mm = tokenized_req.mm_inputs
+            if isinstance(local_mm, MultimodalInputs):
                 relay_items = [
                     msgspec.structs.replace(
                         item,
@@ -3047,9 +3043,15 @@ class Scheduler(
                     )
                     for item in local_mm.mm_items
                 ]
-                orig_req.mm_inputs = msgspec.structs.replace(
-                    orig_req.mm_inputs, mm_items=relay_items
+                relay_pairs.append(
+                    (
+                        tokenized_req,
+                        msgspec.structs.replace(relay_template, mm_items=relay_items),
+                    )
                 )
+            else:
+                relay_pairs.append((tokenized_req, local_mm))
+        return relay_pairs
 
     def _vmm_error_consensus_groups(self) -> List:
         """CPU groups whose ranks share a request queue and must reject together."""
@@ -3133,6 +3135,9 @@ class Scheduler(
             # The request broadcast makes this skip consistent across ranks.
             if tokenized_req.mm_inputs is None:
                 request_errors.append(None)
+                continue
+            if isinstance(tokenized_req.mm_inputs, MMInputsProcessError):
+                request_errors.append(tokenized_req.mm_inputs.message)
                 continue
 
             local_error = None

@@ -1567,11 +1567,28 @@ def test_numpy_image_grid_hws_chunks_without_error():
     ]
 
 
-def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_image():
+def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_image(
+    monkeypatch,
+):
     grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
     grid_18k = torch.tensor([[1, 144, 128]], dtype=torch.long)  # 18,432 patches
     grid_24k = torch.tensor([[1, 192, 128]], dtype=torch.long)
     items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(5)]
+
+    class _DpShardedEncoder:
+        use_data_parallel = True
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    class _FullBatchEncoder:
+        """Model like LocateAnything that runs the full batch on every rank."""
+
+        def get_image_feature(self, chunk):
+            return [item.feature for item in chunk]
+
+    dp_model = _DpShardedEncoder()
+    full_batch_model = _FullBatchEncoder()
 
     with (
         mm_schedule.envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.override(16384),
@@ -1579,13 +1596,48 @@ def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_imag
         _ranks(2),
     ):
         assert mm_schedule._image_vit_max_patches_per_rank() == 16384
-        assert mm_schedule._image_vit_dp_shards() == 2
+        assert mm_schedule._image_vit_dp_shards(dp_model.get_image_feature) == 2
+        # Non-DP encoders stay on the single-rank cap even with mm_enable_dp_encoder.
+        assert mm_schedule._image_vit_dp_shards(full_batch_model.get_image_feature) == 1
         assert mm_schedule._partition_image_miss_chunks(
             items,
             [3] * 5,
             mm_schedule._image_vit_max_patches_per_rank(),
-            dp_shards=mm_schedule._image_vit_dp_shards(),
+            dp_shards=mm_schedule._image_vit_dp_shards(dp_model.get_image_feature),
         ) == [(0, 4), (4, 5)]
+        assert mm_schedule._partition_image_miss_chunks(
+            items,
+            [3] * 5,
+            mm_schedule._image_vit_max_patches_per_rank(),
+            dp_shards=mm_schedule._image_vit_dp_shards(
+                full_batch_model.get_image_feature
+            ),
+        ) == [(0, 2), (2, 4), (4, 5)]
+
+    # Fast path & full-candidate check avoid running DP LB on every prefix.
+    lb_calls = 0
+    real_lb = mm_schedule.get_dp_encoder_lb_assignment
+
+    def counting_lb(*args, **kwargs):
+        nonlocal lb_calls
+        lb_calls += 1
+        return real_lb(*args, **kwargs)
+
+    monkeypatch.setattr(mm_schedule, "get_dp_encoder_lb_assignment", counting_lb)
+
+    # Total patches <= single-rank cap: zero DP LB calls.
+    small_batch = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    assert mm_schedule._partition_image_miss_chunks(
+        small_batch, [3] * 4, 32768, dp_shards=2
+    ) == [(0, 4)]
+    assert lb_calls == 0
+
+    # Fits across 2 ranks in one call: exactly one DP LB call on the full batch.
+    fit_two_ranks = [_sized_image(10 + i, i * 4, 3, grid=grid_8k) for i in range(6)]
+    assert mm_schedule._partition_image_miss_chunks(
+        fit_two_ranks, [3] * 6, 32768, dp_shards=2
+    ) == [(0, 6)]
+    assert lb_calls == 1
 
     # Uneven split: three 18,432-patch images fit 2 * 32,768 aggregate, but
     # greedy DP LB assigns two (36,864 > 32,768) to one rank, so split [2, 1].
@@ -1603,17 +1655,29 @@ def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_imag
         (1, 2),
     ]
 
+    # Empty DP loads expose an unexpected assignment instead of silently returning 0.
+    monkeypatch.setattr(
+        mm_schedule, "get_dp_encoder_lb_assignment", lambda *_a, **_kw: ([], [], [])
+    )
+    with pytest.raises(ValueError):
+        mm_schedule._dp_chunk_peak_rank_load([8192], None, 2)
+
 
 def test_non_image_and_single_miss_skip_image_patch_planner(monkeypatch):
-    """Audio/single-miss batches take the direct path without invoking the planner."""
+    """Audio/single-miss batches take the direct path using an O(1) modality check."""
     planner = Mock(side_effect=AssertionError("planner should not run"))
     monkeypatch.setattr(mm_schedule, "_partition_image_miss_chunks", planner)
 
+    class _NoTouchItem(MultimodalDataItem):
+        def is_image(self):
+            raise AssertionError("trailing non-image items should not be scanned")
+
     audio_items = [
         MultimodalDataItem(
-            modality=Modality.AUDIO, hash=800 + i, feature=torch.ones(2, HIDDEN)
-        )
-        for i in range(3)
+            modality=Modality.AUDIO, hash=800, feature=torch.ones(2, HIDDEN)
+        ),
+        _NoTouchItem(modality=Modality.AUDIO, hash=801, feature=torch.ones(2, HIDDEN)),
+        _NoTouchItem(modality=Modality.AUDIO, hash=802, feature=torch.ones(2, HIDDEN)),
     ]
     out_audio = mm_schedule._encode_image_misses_in_chunks(
         lambda items: [item.feature for item in items],

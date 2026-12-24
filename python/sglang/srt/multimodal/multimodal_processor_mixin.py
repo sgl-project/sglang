@@ -160,7 +160,7 @@ _fast_processor_cuda_pools = _FastProcessorCudaPools(idle_release_s=1.0)
 # Trim unused PyTorch caching-allocator segments in the tokenizer process only
 # once all in-flight GPU multimodal requests have drained for this long, and
 # only when reserved exceeds allocated by at least this threshold.
-_TOKENIZER_IDLE_CACHE_TRIM_DELAY_S = 1.0
+_TOKENIZER_IDLE_CACHE_TRIM_DELAY_S = 5.0
 _TOKENIZER_IDLE_CACHE_TRIM_THRESHOLD_BYTES = 128 << 20
 
 
@@ -335,22 +335,20 @@ def build_gpu_mm_request_gate(
     keep_mm_features_on_device: bool,
     worker_num: int,
     device_id: int,
-) -> _TokenizerGpuRequestGate:
-    """Size a tokenizer GPU request gate according to feature residency.
+) -> Optional[_TokenizerGpuRequestGate]:
+    """Build a tokenizer GPU request gate when GPU feature transport is active.
 
-    GPU transports (cuda_ipc / cuda_vmm) keep full preprocessed feature tensors
-    resident on GPU until wrapped, so cap tighter (8 base, scaling by 4 per
-    worker). CPU transport only holds small transient GPU decodes/temporaries
-    while running cache hits, tokenization, and SHM transfer on CPU, so allow
-    wider concurrency (16 base, scaling by 8 per worker) to avoid throttling
-    the CPU pipeline at high request rates.
+    GPU transports (``cuda_ipc`` / ``cuda_vmm``) bypass ``_FastProcessorCudaPools``
+    and keep full preprocessed feature tensors resident in the tokenizer's CUDA
+    allocator until wrapped, so cap concurrent requests (16 base, scaling by 8
+    per worker). CPU transport already isolates GPU temporaries in
+    ``_FastProcessorCudaPools`` and budgets in-flight ``/dev/shm`` features, so
+    keep its ungated fast path.
     """
+    if not keep_mm_features_on_device:
+        return None
     workers = max(1, int(worker_num))
-    if keep_mm_features_on_device:
-        slots = max(8, workers * 4)
-    else:
-        slots = max(16, workers * 8)
-    return _TokenizerGpuRequestGate(slots=slots, device_id=device_id)
+    return _TokenizerGpuRequestGate(slots=max(16, workers * 8), device_id=device_id)
 
 
 @asynccontextmanager

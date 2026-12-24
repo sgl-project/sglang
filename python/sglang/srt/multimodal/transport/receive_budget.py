@@ -39,11 +39,10 @@ logger = logging.getLogger(__name__)
 
 # A headroom read parses system files; between reads, pinned growth is checked locally.
 _HOST_READ_INTERVAL_S = 1.0
-# Hot-queue GPU budget for CUDA IPC receive-time copies. The tokenizer's
-# MmItemMemoryPool already consumes the KV reservation on base_gpu_id; keeping
-# a small GPU budget keeps active prefill batches zero-copy while staging
-# deeper waiting queues to pinned host memory.
-_CUDA_IPC_RECEIVE_GPU_BUDGET_BYTES = 256 << 20
+# Hot-queue GPU budget for CUDA IPC receive-time copies (matching cuda_vmm's
+# default 1 GiB pool reservation). Keeps active prefill batches zero-copy on GPU
+# while staging deeper waiting queues to pinned host memory.
+_CUDA_IPC_RECEIVE_GPU_BUDGET_BYTES = 1024 << 20
 _GPU_TRANSPORT_PROXIES = (
     CudaVmmTensorTransportProxy,
     CudaIpcTensorTransportProxy,
