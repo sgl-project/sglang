@@ -412,6 +412,7 @@ class TestNpuMlaTpDedup(unittest.TestCase):
                     self.assertIsNone(peer._npu_layer_bindings[draft_layer])
 
     def test_runtime_storage_attachment_rejected_for_dedup_host_pool(self):
+        from sglang.srt.mem_cache.pool_host.group import PoolEntry
         from sglang.srt.mem_cache.unified_cache.storage_attachment import (
             StorageAttachment,
         )
@@ -421,10 +422,17 @@ class TestNpuMlaTpDedup(unittest.TestCase):
         self.addCleanup(peer.destroy)
         self.assertTrue(peer._mla_tp_dedup)
 
+        entry = PoolEntry(
+            name="main",
+            host_pool=peer,
+            device_pool=None,
+            layer_mapper=lambda layer: layer,
+            is_primary_index_anchor=True,
+        )
         controller = SimpleNamespace(
             storage_backend=None,
             write_policy="write_through",
-            mem_pool_host=SimpleNamespace(entries=(peer,)),
+            mem_pool_host=SimpleNamespace(entries=[entry]),
             attach_storage_backend=mock.MagicMock(),
         )
         cache = SimpleNamespace(

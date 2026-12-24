@@ -165,8 +165,8 @@ class StorageAttachment:
                     storage_prefetch_threshold=prefetch_threshold,
                 )
             if any(
-                getattr(pool, "_mla_tp_dedup", False)
-                for pool in controller.mem_pool_host.entries
+                getattr(getattr(entry, "host_pool", entry), "_mla_tp_dedup", False)
+                for entry in controller.mem_pool_host.entries
             ):
                 raise ValueError(
                     "Cannot attach L3 storage backend at runtime when "
