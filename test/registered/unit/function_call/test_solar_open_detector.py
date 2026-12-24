@@ -173,6 +173,23 @@ class TestSolarOpenParsers(CustomTestCase):
         ret = detector.parse_streaming_increment("thinking<|end|><|content|>answer")
         self.assertEqual((ret.reasoning_text, ret.normal_text), ("thinking", "answer"))
 
+    def test_bare_call_preserves_trailing_text(self):
+        call = _call("a1b2c3d4e5", {"city": "Seoul"})
+        for close in ("", "\n<|calls|>"):
+            suffix = "\n  Ordinary text after the tool call."
+            wire = call + close + suffix
+            parser = FunctionCallParser([TOOL], "solar_open")
+            text, calls = parser.parse_non_stream(wire)
+            self.assertIsNone(parser.detector.parse_error)
+            self.assertEqual(text, suffix)
+            self.assertEqual([call.tool_call_id for call in calls], ["a1b2c3d4e5"])
+            for index in range(len(wire) + 1):
+                with self.subTest(close=close, index=index):
+                    self.assertEqual(
+                        self._parse([wire[:index], wire[index:]]), ("", suffix, calls)
+                    )
+            self.assertEqual(self._parse(list(wire)), ("", suffix, calls))
+
     def test_malformed_and_undefined_calls(self):
         parser = FunctionCallParser([TOOL], "solar_open")
         normal, calls = parser.parse_non_stream(

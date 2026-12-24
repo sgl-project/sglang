@@ -29,6 +29,7 @@ class SolarOpenDetector(BaseFormatDetector):
         self.bot_token = _GROUP_START
         self.eot_token = _GROUP_END
         self._inside_group = False
+        self._after_bare_call = False
         self._seen_ids: set[str] = set()
         self._group_has_call = False
         self.parse_error: Optional[ToolCallParseError] = None
@@ -63,6 +64,17 @@ class SolarOpenDetector(BaseFormatDetector):
         self, new_text: str, tools: list[Tool]
     ) -> StreamingParseResult:
         self._buffer += new_text
+        if self._after_bare_call:
+            tail = self._buffer.lstrip()
+            # Bare calls may end at the same EOS marker as a group. Only
+            # consume it if it directly follows the call, allowing whitespace.
+            if tail.startswith(_GROUP_END):
+                self._after_bare_call = False
+                self._buffer = tail[len(_GROUP_END) :]
+                return StreamingParseResult()
+            if _GROUP_END.startswith(tail):
+                return StreamingParseResult()
+            self._after_bare_call = False
         if not self._inside_group:
             openers = (_GROUP_START, _CALL_START)
             starts = [self._buffer.find(marker) for marker in openers]
@@ -86,22 +98,23 @@ class SolarOpenDetector(BaseFormatDetector):
                 result = StreamingParseResult(normal_text=self._buffer[:start])
                 self._buffer = self._buffer[start:]
                 return result
-            self._inside_group = True
-            self._group_has_call = False
             if self._buffer.startswith(_GROUP_START):
+                self._inside_group = True
+                self._group_has_call = False
                 self._buffer = self._buffer[len(_GROUP_START) :]
                 return StreamingParseResult()
             # The checkpoint's tool instructions also describe bare call
             # blocks; its reference parser accepts them without a group opener.
 
-        # Formatting whitespace inside the group is not assistant content.
-        self._buffer = self._buffer.lstrip()
-        if self._buffer.startswith(_GROUP_END):
-            self._buffer = self._buffer[len(_GROUP_END) :]
-            self._inside_group = False
-            if not self._group_has_call:
-                self._set_error("Empty Solar Open tool call group")
-            return StreamingParseResult()
+        if self._inside_group:
+            # Formatting whitespace inside the group is not assistant content.
+            self._buffer = self._buffer.lstrip()
+            if self._buffer.startswith(_GROUP_END):
+                self._buffer = self._buffer[len(_GROUP_END) :]
+                self._inside_group = False
+                if not self._group_has_call:
+                    self._set_error("Empty Solar Open tool call group")
+                return StreamingParseResult()
         if not self._buffer.startswith(_CALL_START):
             return StreamingParseResult()
         call_id, name_marker, rest = self._buffer[len(_CALL_START) :].partition(
@@ -123,7 +136,10 @@ class SolarOpenDetector(BaseFormatDetector):
         if not tail.startswith(_CALL_END):
             return StreamingParseResult()
         self._buffer = tail[len(_CALL_END) :]
-        self._group_has_call = True
+        if self._inside_group:
+            self._group_has_call = True
+        else:
+            self._after_bare_call = True
 
         if (
             not isinstance(arguments, dict)
@@ -154,8 +170,11 @@ class SolarOpenDetector(BaseFormatDetector):
         )
 
     def finish(self, tools: list[Tool]) -> StreamingParseResult:
-        if not self._inside_group:
+        if not self._inside_group and not self._buffer.startswith(_CALL_START):
+            tail = self._buffer.lstrip()
             normal_text = self._buffer
+            if self._after_bare_call and tail and _GROUP_END.startswith(tail):
+                normal_text = ""
             self._buffer = ""
             return StreamingParseResult(normal_text=normal_text)
         # The public generation_config uses <|calls|> as an EOS token. It may
