@@ -76,4 +76,5 @@ def memcpy_triton(dst, src, dim, offset, sz, offset_src, zero_rest=False):
         ZERO_REST=zero_rest,
         dst_numel=dst.numel(),
         src_numel=src.numel(),
+        num_warps=8,
     )
