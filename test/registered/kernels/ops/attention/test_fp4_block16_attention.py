@@ -106,11 +106,21 @@ def test_gather_dequant_fp4_block16_matches_reference(head_dim):
     assert ek.shape == (0, kv_heads, head_dim)
     assert ev.shape == (0, kv_heads, head_dim)
 
-    # Non-contiguous / strided 1D kv_indices and kv_indptr views must read logical entries.
-    strided_slots = active_slots[::2]
+    # Non-contiguous / strided 1D kv_indices and kv_indptr views must read logical entries
+    # and stop at logical kv_indptr[-1] (ignoring interleaved gap values).
+    live = active_slots[::2].numel() - 3
+    padded_strided = torch.full(
+        (active_slots.numel(),), 1 << 30, dtype=torch.int32, device="cuda"
+    )
+    padded_strided[0 : 2 * live : 2] = active_slots[0 : 2 * live : 2]
+    strided_slots = padded_strided[::2]
     assert strided_slots.stride(0) == 2
+    # Place strided_slots.numel() in the interleaved gap so ignoring stride_indptr
+    # would read past `live` into the 1<<30 poisoned tail.
     strided_indptr = torch.tensor(
-        [0, 999, strided_slots.numel() - 3, 999], dtype=torch.int32, device="cuda"
+        [0, strided_slots.numel(), live, strided_slots.numel()],
+        dtype=torch.int32,
+        device="cuda",
     )[::2]
     assert strided_indptr.stride(0) == 2
     sk_got, sv_got = gather_dequant_fp4_block16_kv(
@@ -122,7 +132,6 @@ def test_gather_dequant_fp4_block16_matches_reference(head_dim):
         kv_indptr=strided_indptr,
         out_dtype=torch.bfloat16,
     )
-    live = int(strided_indptr[-1].item())
     torch.testing.assert_close(
         sk_got[:live], ref_k[strided_slots[:live]], rtol=0, atol=0
     )
@@ -673,6 +682,213 @@ def test_decode_attention_fp4_block16_fp16_range_and_bf16_rounding_parity():
         )
         assert torch.isfinite(o_got).all(), f"{name} produced non-finite output"
         torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2, msg=name)
+
+
+def test_decode_attention_fp4_block16_gqa_single_split_tile_parity():
+    """Single-split GQA must match decode_attention_fwd's BLOCK=32 online-softmax
+    tile boundaries (avoiding cross-tile BF16 rounding drift and FP16 overflow)."""
+    # 1. Exact 33-token single-split BF16 & FP16 counterexamples sensitive to BLOCK_N=32 vs 64.
+    kv_indptr_33 = torch.tensor([0, 33], device="cuda", dtype=torch.int32)
+    kv_indices_33 = torch.arange(33, device="cuda", dtype=torch.int32)
+    num_kv_splits_1 = torch.ones(1, device="cuda", dtype=torch.int32)
+    for dtype in (torch.bfloat16, torch.float16):
+        q = torch.zeros((1, 2, 64), dtype=dtype, device="cuda")
+        q[..., 0] = 3.453125
+        k = torch.ones((33, 1, 64), dtype=dtype, device="cuda")
+        k[..., 0] = 0
+        k[-1, 0, 0] = 8
+        if dtype == torch.float16:
+            k[0, 0, 0] = -8
+            v = torch.full_like(k, 60000)
+            v[0] = -32768
+        else:
+            v = torch.full_like(k, 16)
+            v[-1] = -16
+        kp, ks = FP4MXBlock16KVQuantizeUtil.batched_quantize(k)
+        vp, vs = FP4MXBlock16KVQuantizeUtil.batched_quantize(v)
+        kb = FP4MXBlock16KVQuantizeUtil.batched_dequantize(kp, ks, dtype=torch.bfloat16)
+        vb = FP4MXBlock16KVQuantizeUtil.batched_dequantize(vp, vs, dtype=torch.bfloat16)
+        o_ref = torch.empty_like(q)
+        o_got = torch.empty_like(q)
+        decode_attention_fwd(
+            q,
+            kb,
+            vb,
+            o_ref,
+            kv_indptr_33,
+            kv_indices_33,
+            torch.empty((1, 2, 1, 64), device="cuda", dtype=torch.float32),
+            torch.empty((1, 2, 1), device="cuda", dtype=torch.float32),
+            num_kv_splits_1,
+            1,
+            0.125,
+            1.0,
+            1.0,
+            use_pdl=False,
+        )
+        decode_attention_fp4_block16_fwd(
+            q,
+            kp,
+            ks,
+            vp,
+            vs,
+            o_got,
+            kv_indptr_33,
+            kv_indices_33,
+            torch.empty((1, 2, 1, 64), device="cuda", dtype=torch.float32),
+            torch.empty((1, 2, 1), device="cuda", dtype=torch.float32),
+            num_kv_splits_1,
+            1,
+            0.125,
+            kv_dtype=torch.bfloat16,
+            use_pdl=False,
+        )
+        assert torch.isfinite(o_got).all(), f"33-token single-split {dtype} non-finite"
+        torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2, msg=str(dtype))
+
+    # 2. Boundary sequence lengths around BLOCK_N=32 and 64 with a single split.
+    torch.manual_seed(11)
+    for seq_len in (32, 33, 63, 64, 65):
+        for dtype in (torch.bfloat16, torch.float16):
+            q = torch.randn((1, 16, 128), dtype=dtype, device="cuda")
+            k = torch.randn((seq_len, 4, 128), dtype=dtype, device="cuda")
+            v = torch.randn((seq_len, 4, 128), dtype=dtype, device="cuda")
+            kp, ks = FP4MXBlock16KVQuantizeUtil.batched_quantize(k)
+            vp, vs = FP4MXBlock16KVQuantizeUtil.batched_quantize(v)
+            kb = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                kp, ks, dtype=torch.bfloat16
+            )
+            vb = FP4MXBlock16KVQuantizeUtil.batched_dequantize(
+                vp, vs, dtype=torch.bfloat16
+            )
+            ptr = torch.tensor([0, seq_len], device="cuda", dtype=torch.int32)
+            ids = torch.arange(seq_len, device="cuda", dtype=torch.int32)
+            o_ref = torch.empty_like(q)
+            o_got = torch.empty_like(q)
+            sm_scale = 128**-0.5
+            decode_attention_fwd(
+                q,
+                kb,
+                vb,
+                o_ref,
+                ptr,
+                ids,
+                torch.empty((1, 16, 1, 128), device="cuda", dtype=torch.float32),
+                torch.empty((1, 16, 1), device="cuda", dtype=torch.float32),
+                num_kv_splits_1,
+                1,
+                sm_scale,
+                1.0,
+                1.0,
+                use_pdl=False,
+            )
+            decode_attention_fp4_block16_fwd(
+                q,
+                kp,
+                ks,
+                vp,
+                vs,
+                o_got,
+                ptr,
+                ids,
+                torch.empty((1, 16, 1, 128), device="cuda", dtype=torch.float32),
+                torch.empty((1, 16, 1), device="cuda", dtype=torch.float32),
+                num_kv_splits_1,
+                1,
+                sm_scale,
+                kv_dtype=torch.bfloat16,
+                use_pdl=False,
+            )
+            torch.testing.assert_close(
+                o_got, o_ref, rtol=1e-2, atol=1e-2, msg=f"seq={seq_len} {dtype}"
+            )
+
+
+def test_decode_attention_fp4_block16_gqa_large_split_stride_parity():
+    """Exercise multi-pass SPLIT_STRIDE > 0 looping on real CUDA hardware and
+    verify both output and lse_out parity against decode_attention_fwd."""
+    from sglang.kernels.ops.attention.decode_attention import (
+        _device_core_count,
+        _grouped_head_tiles,
+        _split_programs,
+    )
+
+    torch.manual_seed(19)
+    q_heads, kv_heads, head_dim = 16, 8, 64
+    seq_lens = [4096, 2048]
+    batch = len(seq_lens)
+    max_kv_splits = 64
+    head_tiles = _grouped_head_tiles(q_heads, q_heads // kv_heads)
+    assert (
+        _split_programs(batch, head_tiles, max_kv_splits, _device_core_count(0)) > 0
+    ), "expected SPLIT_STRIDE > 0 for multi-pass GQA split loop"
+
+    total_kv = sum(seq_lens)
+    pool_size = total_kv + 256
+    active_slots = torch.randperm(pool_size, device="cuda", dtype=torch.int32)[
+        :total_kv
+    ]
+    k_fp4, k_scale, v_fp4, v_scale, ref_k, ref_v = _make_fp4_mx_pools(
+        pool_size, kv_heads, head_dim, active_slots
+    )
+    kv_indptr = torch.tensor(
+        [0, seq_lens[0], total_kv], dtype=torch.int32, device="cuda"
+    )
+    num_kv_splits = torch.tensor([64, 48], dtype=torch.int32, device="cuda")
+    q = torch.randn((batch, q_heads, head_dim), dtype=torch.bfloat16, device="cuda")
+    sm_scale = head_dim**-0.5
+
+    o_ref = torch.empty_like(q)
+    lse_ref = torch.empty((batch, q_heads), dtype=torch.float32, device="cuda")
+    decode_attention_fwd(
+        q,
+        ref_k,
+        ref_v,
+        o_ref,
+        kv_indptr,
+        active_slots,
+        torch.empty(
+            (batch, q_heads, max_kv_splits, head_dim),
+            dtype=torch.float32,
+            device="cuda",
+        ),
+        torch.empty(
+            (batch, q_heads, max_kv_splits), dtype=torch.float32, device="cuda"
+        ),
+        num_kv_splits,
+        max_kv_splits,
+        sm_scale,
+        1.0,
+        1.0,
+        lse_out=lse_ref,
+    )
+
+    o_got = torch.empty_like(q)
+    lse_got = torch.empty((batch, q_heads), dtype=torch.float32, device="cuda")
+    decode_attention_fp4_block16_fwd(
+        q,
+        k_fp4,
+        k_scale,
+        v_fp4,
+        v_scale,
+        o_got,
+        kv_indptr,
+        active_slots,
+        torch.empty(
+            (batch, q_heads, max_kv_splits, head_dim),
+            dtype=torch.float32,
+            device="cuda",
+        ),
+        torch.empty(
+            (batch, q_heads, max_kv_splits), dtype=torch.float32, device="cuda"
+        ),
+        num_kv_splits,
+        max_kv_splits,
+        sm_scale,
+        lse_out=lse_got,
+    )
+    torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(lse_got, lse_ref, rtol=1e-3, atol=1e-3)
 
 
 if __name__ == "__main__":

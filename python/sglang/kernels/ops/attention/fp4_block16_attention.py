@@ -743,7 +743,9 @@ def decode_attention_fp4_block16_fwd(
     assert k_fp4.stride(2) == 1 and v_fp4.stride(2) == 1
     assert k_scale_3d.stride(2) == 1 and v_scale_3d.stride(2) == 1
 
-    BLOCK_N = 64
+    # Match decode_attention.py (BLOCK=32 for GQA, BLOCK=64 for MHA) so online-softmax
+    # tile boundaries and BF16 P*V rounding match across all split sizes.
+    BLOCK_N = 32 if kv_group_num > 1 else 64
     BLOCK_DMODEL = triton.next_power_of_2(Lk)
     BLOCK_DV = triton.next_power_of_2(Lv)
     aux0, aux0_stride_t, aux0_stride_h, aux0_len = unpack_aux_tensors(
