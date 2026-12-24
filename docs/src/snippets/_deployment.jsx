@@ -338,7 +338,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     commandFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 12px",
-      padding: "6px 12px",
+      padding: "6px 10px",
       borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       background: isDark ? "#242424" : "#fafafa",
       fontSize: "12px",
@@ -387,11 +387,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       color: isDark ? "#ededed" : "#262626",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
     },
+    // Hanging indent: wrapped rows start at the flag column.
+    commandLine: { display: "block", paddingInlineStart: "2ch", textIndent: "-2ch" },
     // Amber callout under the command when speculative decoding (MTP, DSpark, ...)
     // is on but --max-running-requests isn't set (SGLang then caps it at 48).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "0 12px 10px", padding: "8px 12px", borderRadius: "8px",
+      margin: "0 10px 10px", padding: "8px 12px", borderRadius: "8px",
       fontSize: "12px", lineHeight: "1.65",
       background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
@@ -4409,7 +4411,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               id={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-panel` : undefined}
               aria-labelledby={runModes.length > 1 ? `${DEPLOYMENT_COMPONENT_ID}-run-tab-${activeRunMode}` : undefined}
               style={s.commandPre}
-            >{command}</pre>
+            >
+              {command.split("\n").map((line, i, lines) => (
+                <span key={i} style={s.commandLine}>{line}{i < lines.length - 1 ? "\n" : ""}</span>
+              ))}
+            </pre>
             {cell && cell.warn && (
               <div className="sg-cmd-warn" style={s.mtpWarn}>
                 <span style={s.mtpWarnIcon} aria-hidden="true">{renderUiIcon("warning")}</span>

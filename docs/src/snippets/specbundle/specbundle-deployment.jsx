@@ -284,7 +284,7 @@ export const SpecBundleDeployment = () => {
             <label
               htmlFor={inputId}
               className="sg-checkbox-row"
-              style={{ fontSize: '13px', lineHeight: 1.45, color: isDark ? '#ededed' : '#171717', padding: '4.5px 0' }}
+              style={{ fontSize: '13px', lineHeight: 1.45, color: isDark ? '#ededed' : '#171717', padding: '4.5px 0 0' }}
             >
               <input
                 id={inputId}

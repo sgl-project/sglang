@@ -2582,7 +2582,7 @@ export const Playground = ({ config }) => {
     commandFooter: {
       display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center",
       gap: "6px 12px",
-      padding: "6px 12px",
+      padding: "6px 8px",
       borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
       background: isDark ? "#242424" : "#fafafa",
       fontSize: "12px",
@@ -2611,7 +2611,7 @@ export const Playground = ({ config }) => {
     // --max-running-requests (SGLang then caps it at 48).
     mtpWarn: {
       display: "flex", alignItems: "flex-start", gap: "8px",
-      margin: "0 12px 10px", padding: "8px 12px", borderRadius: "8px",
+      margin: "0 8px 8px", padding: "8px 12px", borderRadius: "8px",
       fontSize: "12px", lineHeight: "1.65",
       background: isDark ? "rgba(245, 158, 11, 0.14)" : "#fef3c7",
       color: isDark ? "#fde68a" : "#92400e",
@@ -2620,20 +2620,21 @@ export const Playground = ({ config }) => {
     mtpWarnIcon: {
       display: "inline-flex", flexShrink: 0, marginTop: "2px",
     },
-    diffLineUnchanged: { display: "block" },
+    // Hanging indent: wrapped rows start at the flag column and stay clear of the 2ch diff gutter.
+    diffLineUnchanged: { display: "block", paddingInlineStart: "4ch", textIndent: "-4ch" },
     diffLineAdded: {
       display: "block",
       background: isDark ? "rgba(16,185,129,0.15)" : "rgba(16,185,129,0.18)",
       color: isDark ? "#6ee7b7" : "#065f46",
       boxShadow: "inset 3px 0 0 #10b981",
-      paddingInline: "8px", marginInline: "-8px",
+      paddingInline: "calc(8px + 4ch) 8px", marginInline: "-8px", textIndent: "-4ch",
     },
     diffLineRemoved: {
       display: "block",
       background: isDark ? "rgba(239,68,68,0.12)" : "rgba(239,68,68,0.10)",
       color: isDark ? "#fca5a5" : "#991b1b",
       boxShadow: "inset 3px 0 0 #ef4444",
-      paddingInline: "8px", marginInline: "-8px",
+      paddingInline: "calc(8px + 4ch) 8px", marginInline: "-8px", textIndent: "-4ch",
     },
     // Three-state badge — matches _deployment.jsx's verified / in-progress / unverified badge.
     badge: (status) => ({
