@@ -127,10 +127,10 @@ STALLED_ROOM_REPORT_S = 30.0
 # How long a PD control connection may hold unacknowledged data. A NIC that
 # fails to read one segment fails every retransmission of it, and Linux keeps
 # such a connection for about 15 minutes with all later messages behind it.
-CONTROL_UNACKED_MS = 5000
+CONTROL_UNACKED_MS = 2000
 # A reset connection loses the messages it held. Decode repeats a room's last
 # message while prefill is silent, at these first and longest intervals.
-CONTROL_REPEAT_S = 5.0
+CONTROL_REPEAT_S = 3.0
 CONTROL_REPEAT_MAX_S = 30.0
 
 
@@ -2547,6 +2547,7 @@ class CommonKVManager(BaseKVManager):
                         disconnected = True
                 if not disconnected:
                     return sock
+                logger.warning("PD control connection to %s was lost", endpoint)
                 sock.close(linger=0)
                 if monitor is not None:
                     monitor.close()
