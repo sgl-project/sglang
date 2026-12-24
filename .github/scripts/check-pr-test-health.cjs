@@ -64,9 +64,9 @@ async function checkPrTestHealth({ github, context, core }) {
     }
 
     // The lint check above is never bypassed; only sibling failures are.
-    const { resolveCiLabels } = require(
-      `${process.env.GITHUB_WORKSPACE}/.github/scripts/ci-labels.cjs`
-    );
+    // Load relative to __dirname so a trusted .ci-prefetch checkout never
+    // imports PR code from GITHUB_WORKSPACE.
+    const { resolveCiLabels } = require('./ci-labels.cjs');
     const axes = await resolveCiLabels(github, context);
     core.info(`[health-check] PR labels: [${axes.labels.join(', ')}]`);
     if (axes.bypassFailFast) {
@@ -92,79 +92,10 @@ async function checkPrTestHealth({ github, context, core }) {
     const failedJobs = jobs.filter(j => j.status === 'completed' && j.conclusion === 'failure');
     core.info(`[health-check] Failed jobs (before filtering): ${failedJobs.map(j => `${j.name}(${j.conclusion})`).join(', ') || 'none'}`);
 
-    const independentTestJobPrefix = process.env.INDEPENDENT_TEST_JOB_PREFIX || '';
-    const nvidiaPilotName = 'NVIDIA base-c-test-4-gpu-gb300';
-
-    // Find jobs that failed from a real error, not from fail-fast cascade
-    const rootCauseFailures = jobs.filter(j => {
-      if (j.status !== 'completed' || j.conclusion !== 'failure') return false;
-      // The optional pilot reports its own failures without stopping ordinary
-      // CI, including admission/install failures. Its own shards still fail fast.
-      if (process.env.NVIDIA_GB300_PILOT !== 'true' &&
-          (j.name === nvidiaPilotName || j.name.startsWith(`${nvidiaPilotName} / `))) {
-        core.info(`[health-check] Non-blocking NVIDIA pilot failure: ${j.name}`);
-        return false;
-      }
-      // h20 runners are flaky (dirty GPU state from prior runs); their failures
-      // should not cascade fail-fast to other stages. j.name shape from
-      // listJobsForWorkflowRun: "<job-key>" + optional " / <reusable-job>"
-      // + optional " (<matrix>)". Split off the base job key before exact
-      // match so we cover both inline + reusable forms without confusing
-      // 'h20' with the 'h200' prefix.
-      const baseName = j.name.split(/[ /]/)[0];
-      if (
-        baseName === 'base-c-test-8-gpu-h20' ||
-        baseName === 'extra-b-test-8-gpu-h20'
-      ) {
-        core.info(`[health-check] Filtered out h20 job: ${j.name}`);
-        return false;
-      }
-      // multimodal-gen NPU tests should not cascade fail-fast to perf/accuracy stages.
-      if (baseName === 'multimodal-gen-test-1-npu-a3' || baseName === 'multimodal-gen-test-2-npu-a3') {
-        core.info(`[health-check] Filtered out multimodal-gen NPU job: ${j.name}`);
-        return false;
-      }
-      // a base-b wait can fail solely because health checks stopped its producers
-      if (baseName === 'wait-for-base-b') {
-        const failedProducers = failedJobs.filter(job => job.name.startsWith('base-b-test-'));
-        if (failedProducers.length > 0 && failedProducers.every(job => {
-          const failedStep = (job.steps || []).find(s => s.conclusion === 'failure');
-          return failedStep && (failedStep.name.includes('check-pr-test-health') || failedStep.name.includes('Check PR test health'));
-        })) {
-          core.info(`[health-check] Filtered out cascade wait summary: ${j.name}`);
-          return false;
-        }
-      }
-      // coverage is a downstream summary; its prior failure must not block producer retries
-      if (j.name.split(' / ').pop() === 'diffusion-coverage-check') {
-        core.info(`[health-check] Filtered out coverage summary: ${j.name}`);
-        return false;
-      }
-      // finish only aggregates producer results; it cannot be a producer prerequisite
-      if (baseName === 'pr-test-finish') {
-        core.info(`[health-check] Filtered out finish summary: ${j.name}`);
-        return false;
-      }
-      const failedStep = (j.steps || []).find(s => s.conclusion === 'failure');
-      const testStepNames = ['Run diffusion suite', 'Run pre-suite commands', 'Run test'];
-      // a disconnected runner leaves its active test step in_progress on a failed job
-      const interruptedTestStep = !failedStep && (j.steps || []).some(s =>
-        testStepNames.includes(s.name) && s.status === 'in_progress' && s.conclusion === null
-      );
-      if (
-        independentTestJobPrefix && j.name.startsWith(independentTestJobPrefix) &&
-        // pre-suite commands also run architecture-specific numerical tests
-        (testStepNames.includes(failedStep?.name) || interruptedTestStep)
-      ) {
-        core.info(`[health-check] Collecting independent test failure: ${j.name}`);
-        return false;
-      }
-      // If the failing step is the health check, it's a cascade -- skip it
-      if (failedStep && (failedStep.name.includes('check-pr-test-health') || failedStep.name.includes('Check PR test health'))) {
-        core.info(`[health-check] Filtered out cascade failure: ${j.name} (failed step: ${failedStep.name})`);
-        return false;
-      }
-      return true;
+    const rootCauseFailures = findRootCauseFailures(jobs, {
+      core,
+      independentTestJobPrefix: process.env.INDEPENDENT_TEST_JOB_PREFIX || '',
+      nvidiaGb300Pilot: process.env.NVIDIA_GB300_PILOT === 'true',
     });
     core.info(`[health-check] Root cause failures (after filtering): ${rootCauseFailures.map(j => j.name).join(', ') || 'none'}`);
 
@@ -182,4 +113,90 @@ async function checkPrTestHealth({ github, context, core }) {
   }
 }
 
-module.exports = { checkPrTestHealth };
+function findRootCauseFailures(jobs, {
+  core = { info: () => {} },
+  independentTestJobPrefix = '',
+  nvidiaGb300Pilot = false,
+  excludeWaitJobs = false,
+} = {}) {
+  const failedJobs = jobs.filter(j => j.status === 'completed' && j.conclusion === 'failure');
+  const nvidiaPilotName = 'NVIDIA base-c-test-4-gpu-gb300';
+
+  // Find jobs that failed from a real error, not from fail-fast cascade
+  return jobs.filter(j => {
+    if (j.status !== 'completed' || j.conclusion !== 'failure') return false;
+    // The optional pilot reports its own failures without stopping ordinary
+    // CI, including admission/install failures. Its own shards still fail fast.
+    if (!nvidiaGb300Pilot &&
+        (j.name === nvidiaPilotName || j.name.startsWith(`${nvidiaPilotName} / `))) {
+      core.info(`[health-check] Non-blocking NVIDIA pilot failure: ${j.name}`);
+      return false;
+    }
+    // h20 runners are flaky (dirty GPU state from prior runs); their failures
+    // should not cascade fail-fast to other stages. j.name shape from
+    // listJobsForWorkflowRun: "<job-key>" + optional " / <reusable-job>"
+    // + optional " (<matrix>)". Split off the base job key before exact
+    // match so we cover both inline + reusable forms without confusing
+    // 'h20' with the 'h200' prefix.
+    const baseName = j.name.split(/[ /]/)[0];
+    if (
+      baseName === 'base-c-test-8-gpu-h20' ||
+      baseName === 'extra-b-test-8-gpu-h20'
+    ) {
+      core.info(`[health-check] Filtered out h20 job: ${j.name}`);
+      return false;
+    }
+    // multimodal-gen NPU tests should not cascade fail-fast to perf/accuracy stages.
+    if (baseName === 'multimodal-gen-test-1-npu-a3' || baseName === 'multimodal-gen-test-2-npu-a3') {
+      core.info(`[health-check] Filtered out multimodal-gen NPU job: ${j.name}`);
+      return false;
+    }
+    if (excludeWaitJobs && (baseName === 'wait-for-base-a' || baseName === 'wait-for-base-b')) {
+      core.info(`[health-check] Filtered out wait job: ${j.name}`);
+      return false;
+    }
+    // a base-b wait can fail solely because health checks stopped its producers
+    if (baseName === 'wait-for-base-b') {
+      const failedProducers = failedJobs.filter(job => job.name.startsWith('base-b-test-'));
+      if (failedProducers.length > 0 && failedProducers.every(job => {
+        const failedStep = (job.steps || []).find(s => s.conclusion === 'failure');
+        return failedStep && (failedStep.name.includes('check-pr-test-health') || failedStep.name.includes('Check PR test health'));
+      })) {
+        core.info(`[health-check] Filtered out cascade wait summary: ${j.name}`);
+        return false;
+      }
+    }
+    // coverage is a summary job; its prior failure must not block producer retries
+    if (j.name.split(' / ').pop() === 'diffusion-coverage-check') {
+      core.info(`[health-check] Filtered out coverage summary: ${j.name}`);
+      return false;
+    }
+    // finish and early-failure cancel observers only observe producer results; they are never root causes
+    if (baseName === 'pr-test-finish' || /^cancel-on-.+-failure$/.test(baseName)) {
+      core.info(`[health-check] Filtered out summary/control job: ${j.name}`);
+      return false;
+    }
+    const failedStep = (j.steps || []).find(s => s.conclusion === 'failure');
+    const testStepNames = ['Run diffusion suite', 'Run pre-suite commands', 'Run test'];
+    // a disconnected runner leaves its active test step in_progress on a failed job
+    const interruptedTestStep = !failedStep && (j.steps || []).some(s =>
+      testStepNames.includes(s.name) && s.status === 'in_progress' && s.conclusion === null
+    );
+    if (
+      independentTestJobPrefix && j.name.startsWith(independentTestJobPrefix) &&
+      // pre-suite commands also run architecture-specific numerical tests
+      (testStepNames.includes(failedStep?.name) || interruptedTestStep)
+    ) {
+      core.info(`[health-check] Collecting independent test failure: ${j.name}`);
+      return false;
+    }
+    // If the failing step is the health check, it's a cascade -- skip it
+    if (failedStep && (failedStep.name.includes('check-pr-test-health') || failedStep.name.includes('Check PR test health'))) {
+      core.info(`[health-check] Filtered out cascade failure: ${j.name} (failed step: ${failedStep.name})`);
+      return false;
+    }
+    return true;
+  });
+}
+
+module.exports = { checkPrTestHealth, findRootCauseFailures };
