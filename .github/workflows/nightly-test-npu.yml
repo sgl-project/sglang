@@ -1,5 +1,16 @@
 name: Nightly Test (NPU)
 on:
+  # TEMPORARY (PR #61223): let the restricted pipeline run on PRs that touch the
+  # NPU test tree (or this workflow) instead of waiting for the nightly cron.
+  pull_request:
+    branches:
+      - main
+      - 'npu/**'
+      - 'npu-*'
+    paths:
+      - 'test/registered/npu/**'
+      - 'python/sglang/test/ascend/**'
+      - '.github/workflows/nightly-test-npu.yml'
   schedule:
     - cron: '0 16 * * *'  # Execute at 0:00 a.m. Beijing Time every day
   workflow_dispatch:
