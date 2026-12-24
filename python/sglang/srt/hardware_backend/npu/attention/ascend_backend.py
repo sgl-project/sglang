@@ -1977,7 +1977,7 @@ class AscendAttnBackend(AttentionBackend):
                 device=prefix_lens.device,
             )
 
-    def _forward_paged_mtp(self, q, layer, forward_batch, sinks):
+    def _forward_paged_mtp(self, q, layer, forward_batch):
         query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim).contiguous()
         padded_tokens = query.shape[0]
         if not self.graph_mode:
@@ -2054,7 +2054,7 @@ class AscendAttnBackend(AttentionBackend):
             metadata.flash_mla_metadata = torch.empty_like(schedule)
         metadata.flash_mla_metadata.copy_(schedule)
 
-    def _forward_flash_mla(self, q, q_rope, layer, forward_batch):
+    def _forward_flash_mla(self, q, q_rope, layer):
         metadata = self.forward_metadata
         batch_size = metadata.seq_lens.shape[0]
         query_len = self.speculative_num_draft_tokens
@@ -3856,10 +3856,10 @@ class AscendAttnBackend(AttentionBackend):
                 )
 
         if self.use_flash_mla and forward_batch.forward_mode.is_target_verify():
-            return self._forward_flash_mla(q, q_rope, layer, forward_batch)
+            return self._forward_flash_mla(q, q_rope, layer)
 
         if self.use_paged_mtp:
-            return self._forward_paged_mtp(q, layer, forward_batch, sinks)
+            return self._forward_paged_mtp(q, layer, forward_batch)
 
         modelslim_kv_scheme = getattr(layer, "scheme", None)
         dense_mla_dcp_verify = (
