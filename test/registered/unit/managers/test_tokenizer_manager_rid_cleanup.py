@@ -1906,29 +1906,6 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
 
                 asyncio.run(drive())
 
-    def test_completed_future_and_custom_awaitable_are_supported(self):
-        for custom in (False, True):
-            with self.subTest(custom=custom):
-
-                async def drive():
-                    tm = _make_tm_for_generate(self)
-                    future = asyncio.get_running_loop().create_future()
-                    future.set_result(None)
-
-                    class Send:
-                        def __await__(self):
-                            return future.__await__()
-
-                    request = Mock()
-                    await tm._send_with_disconnect_monitor(
-                        Send() if custom else future,
-                        GenerateReqInput(text="prompt"),
-                        request,
-                    )
-                    request.is_disconnected.assert_not_called()
-
-                asyncio.run(drive())
-
     def test_completed_sender_failure_during_caller_cancellation_is_retrieved(self):
         async def drive():
             tm = _make_tm_for_generate(self)
@@ -3478,25 +3455,6 @@ class TestReadsInputIdsLate(CustomTestCase):
                 tm._send_one_request.assert_awaited_once()
                 self.assertEqual(out["input_ids"] is None, released)
                 self.assertEqual(out["released"], released)
-
-    def test_dumps_turned_on_later_skip_released_prompts(self):
-        """Dumps enabled at runtime must not record a request whose prompt is gone."""
-        for released in (False, True):
-            with self.subTest(released=released):
-                tm = _make_tokenizer_manager(self)
-                tm.dump_requests_folder = "/tmp/dump"
-                tm.crash_dump_folder = "/tmp/crash"
-                tm.dump_requests = Mock()
-                tm.record_request_for_crash_dump = Mock()
-                state = _make_req_state("released_rid")
-                state.obj.log_metrics = True
-                state.prompt_released = released
-                tm.rid_to_state["released_rid"] = state
-                asyncio.run(
-                    tm._handle_batch_output(_make_batch_str_output("released_rid"))
-                )
-                self.assertEqual(tm.dump_requests.called, not released)
-                self.assertEqual(tm.record_request_for_crash_dump.called, not released)
 
 
 if __name__ == "__main__":

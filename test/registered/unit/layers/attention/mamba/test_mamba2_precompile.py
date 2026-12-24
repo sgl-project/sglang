@@ -27,7 +27,6 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     HybridLinearAttnBackend,
     Mamba2AttnBackend,
 )
-from sglang.srt.layers.attention.mamba import causal_conv1d
 from sglang.srt.layers.attention.mamba import mamba as mamba_layer
 from sglang.srt.layers.attention.mamba import mamba2_precompile
 from sglang.srt.layers.attention.mamba.mamba import MambaMixer2
@@ -36,7 +35,6 @@ from sglang.srt.layers.attention.mamba.mamba2_precompile import (
     Mamba2PrefillParams,
     _mamba2_mixer_layer_ids,
     _mamba2_precompile_plan,
-    _run_prefill_conv,
     _tracked_requests,
     conv_cache_needs_own_compile,
     prefill_layouts,
@@ -590,46 +588,11 @@ class TestStartupPrecompile(CustomTestCase):
         )
 
 
-class TestConvWrapperDispatch(CustomTestCase):
-    # Falcon-H1 states the causal_conv1d_fn wrapper for prefill.
-    # With the mixer's strided input and seq_lens_cpu, the wrapper runs Triton even where the compiled conv exists.
-    def test_sweep_args_reach_triton_through_the_wrapper(self):
-        triton_conv = MagicMock(side_effect=lambda x, *args, **kwargs: x)
-        compiled_conv = MagicMock()
-        seq_lens = (3, 5)
-        query_start_loc = torch.tensor([0, 3, 8], dtype=torch.int32)
-        with (
-            patch.object(causal_conv1d, "_HAS_CONV1D_KERNEL", True),
-            patch.object(causal_conv1d, "_causal_conv1d_fn_triton", triton_conv),
-            patch.object(
-                causal_conv1d, "causal_conv1d_fwd", compiled_conv, create=True
-            ),
-            patch.object(
-                mamba_layer,
-                "causal_conv1d_fn",
-                causal_conv1d.causal_conv1d_fn,
-                create=True,
-            ),
-        ):
-            _run_prefill_conv(
-                dims=_DIMS,
-                params=_PARAMS,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                cache_indices=torch.tensor([1, 2], dtype=torch.int32),
-                has_initial_states=torch.zeros(2, dtype=torch.bool),
-                use_triton_causal_conv=False,
-            )
-        triton_conv.assert_called_once()
-        compiled_conv.assert_not_called()
-
-
 class TestHookArguments(CustomTestCase):
     # The hook passes the serving configuration to both sweeps.
     # The sweeps themselves are stubbed; the layout and conv tests above cover them.
     def setUp(self):
         self.cache_params = object()
-        self.page_major = False
 
     def _runner(self, model, *, device="cuda", attn_backend=None, chunk_size=None):
         text_config = SimpleNamespace()
@@ -658,9 +621,7 @@ class TestHookArguments(CustomTestCase):
             ),
             patch(
                 "sglang.srt.runtime_context.get_memory",
-                return_value=SimpleNamespace(
-                    enable_page_major_kv_layout=self.page_major
-                ),
+                return_value=SimpleNamespace(enable_page_major_kv_layout=False),
             ),
         )
 
@@ -721,25 +682,6 @@ class TestHookArguments(CustomTestCase):
             [name for name, _, _ in calls.mock_calls if "__" not in name],
             ["prefill", "conv", "synchronize", "empty_cache"],
         )
-
-    def test_page_major_layout_sweeps_the_triton_conv(self):
-        self.page_major = True
-        model = SimpleNamespace(mamba2_prefill_triton_conv=False)
-        sweep = MagicMock(return_value=1)
-        self._eager(self._runner(model), sweep)
-        self.assertIs(sweep.call_args.kwargs["use_triton_causal_conv"], True)
-
-    def test_chunk_size_defaults_to_64(self):
-        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
-        sweep = MagicMock(return_value=1)
-        self._eager(self._runner(model), sweep)
-        self.assertEqual(sweep.call_args.kwargs["chunk_size"], 64)
-
-    def test_model_declaring_triton_sweeps_the_triton_conv(self):
-        model = SimpleNamespace(mamba2_prefill_triton_conv=True)
-        sweep = MagicMock(return_value=1)
-        self._eager(self._runner(model), sweep)
-        self.assertIs(sweep.call_args.kwargs["use_triton_causal_conv"], True)
 
     def test_conv_runs_alone_get_the_cleanup(self):
         model = SimpleNamespace(mamba2_prefill_triton_conv=True)

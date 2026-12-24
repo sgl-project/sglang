@@ -59,11 +59,11 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
     RequestUnpickler,
     request_pickle_globals,
 )
-from sglang.multimodal_gen.runtime.distributed.ipc_cuda import (
+from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
+from sglang.multimodal_gen.runtime.ipc.cuda import (
     attach_cuda_tensors,
     detach_cuda_tensors,
 )
-from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
 from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
     DiffStage,
     trace_slice,

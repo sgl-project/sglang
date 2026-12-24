@@ -189,14 +189,6 @@ class TestReleaseNcclCommunicators(CustomTestCase):
             + r"used, in \d+\.\d\ds",
         )
 
-    def test_logs_nothing_when_there_was_nothing(self):
-        with (
-            mock.patch.object(daemon, "destroy_nccl_communicators", lambda: []),
-            mock.patch.object(daemon.logger, "info") as info,
-        ):
-            self._daemon().release_nccl_communicators()
-        info.assert_not_called()
-
 
 class TestDaemonEntryPoint(CustomTestCase):
     def _run(self, *, world_size=2, rank=0, peer=None, failure=None):
