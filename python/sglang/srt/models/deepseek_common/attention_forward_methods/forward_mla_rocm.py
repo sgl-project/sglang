@@ -20,11 +20,13 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
+    dcp_a2a_lse_reduce_or_fallback_hip,
+)
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
-    dcp_a2a_lse_reduce,
 )
 from sglang.srt.layers.dcp.layout import (
     dcp_projects_before_merge,
@@ -72,9 +74,6 @@ from sglang.srt.models.deepseek_common.utils import (
     _is_block_scale_fp8,
     _is_gfx95_supported,
     _is_gfx1250_supported,
-    _use_aiter,
-    _use_aiter_bpreshuffle_gfx95,
-    _use_aiter_gfx95,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.state_capturer.indexer_topk import (
@@ -87,7 +86,15 @@ from sglang.srt.utils import (
     get_device_core_count,
     print_warning_once,
 )
+from sglang.srt.utils.aiter import (
+    use_aiter,
+    use_aiter_bpreshuffle_gfx95,
+    use_aiter_gfx95,
+)
 
+_use_aiter = use_aiter()
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
+_use_aiter_gfx95 = use_aiter_gfx95()
 logger = logging.getLogger(__name__)
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 # One per owned attention kernel (asm or Triton), whose costs differ.
@@ -173,6 +180,7 @@ if _use_gfx1250_fused_mla_rope:
     )
 
 _GFX1250_FUSED_ROPE_BACKENDS = ("aiter", "triton")
+_GFX1250_ASM_MLA_Q_PAD = 768
 
 
 _ABSORB_BMM_DECODE_MAX_M = 256
@@ -498,6 +506,19 @@ def _fused_rope_cat_and_cache(
         out_cache_loc = kv_pool.translate_loc_to_hisparse_device(out_cache_loc)
     # AITER reads slot_mapping with stride 1, including on the resident path.
     out_cache_loc = out_cache_loc.contiguous()
+    seg_kwargs = {}
+    if getattr(kv_pool, "mla_seg_page_layout", False):
+        # gfx1250 asm MLA decode: seg-packed KV pages and fp8 Q rows padded to
+        # 768, written here so the backend consumes them without a copy.
+        b, qh, d_nope = q_nope_out.shape
+        q_pad = torch.empty(
+            (b, qh, _GFX1250_ASM_MLA_Q_PAD), dtype=fp8_dtype, device=q_nope_out.device
+        )
+        seg_kwargs = dict(
+            q_out=q_pad[..., : d_nope + q_pe.shape[-1]],
+            seg_page_size=kv_pool.page_size,
+        )
+        q_out_dtype = fp8_dtype
     return fused_qk_rope_cat_and_cache_mla(
         q_nope_out,
         q_pe,
@@ -511,6 +532,7 @@ def _fused_rope_cat_and_cache(
         attn.attn_mqa.k_scale,
         attn.rotary_emb.is_neox_style,
         q_out_dtype=q_out_dtype,
+        **seg_kwargs,
     )
 
 
@@ -645,6 +667,8 @@ class DeepseekMLARocmForwardMixin:
     does dispatch ``run_mla_indexer``.
     """
 
+    save_kv_cache: bool = True
+
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
             ASM_KV_LORA_RANK,
@@ -661,6 +685,7 @@ class DeepseekMLARocmForwardMixin:
             eligible = (
                 _use_aiter_gfx95
                 and self.dcp_size > 1
+                and self.save_kv_cache
                 and self.rotary_emb is not None
                 and _dcp_fused_kv_write_matches_pool()
                 and self._dcp_q_gather_dtype() == torch.float8_e4m3fn
@@ -1070,7 +1095,7 @@ class DeepseekMLARocmForwardMixin:
         q_nope_unabsorbed=None,
         asm_q8: bool = False,
     ):
-        save_kv_cache = True
+        save_kv_cache = self.save_kv_cache
 
         if self.current_attention_backend in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
             if self._skip_rope_for_dsa_tilelang_fused() and self.rotary_emb is not None:
@@ -1163,7 +1188,7 @@ class DeepseekMLARocmForwardMixin:
                         q_rope=q_pe,
                         k_rope=k_pe,
                         # Prepare wrote the KV with the asm query.
-                        save_kv_cache=not asm_q8,
+                        save_kv_cache=save_kv_cache and not asm_q8,
                         asm_q8=asm_q8,
                         **extra_args,
                         **(
@@ -1180,6 +1205,7 @@ class DeepseekMLARocmForwardMixin:
                         forward_batch,
                         q_rope=q_pe,
                         k_rope=k_pe,
+                        save_kv_cache=save_kv_cache,
                         **extra_args,
                         **(
                             dict(topk_indices=topk_indices)
@@ -1271,7 +1297,7 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
-                    attn_bmm_output = dcp_a2a_lse_reduce(
+                    attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
                         self._dcp_project_partials(attn_output),
                         lse.contiguous(),
                         get_parallel().dcp_group,
@@ -1286,7 +1312,7 @@ class DeepseekMLARocmForwardMixin:
                     return output, topk_indices
                 if dcp_comm_backend in ("a2a", "fi_a2a"):
                     # A2A exchange of head partials + LSE, then local Triton combine.
-                    attn_output = dcp_a2a_lse_reduce(
+                    attn_output = dcp_a2a_lse_reduce_or_fallback_hip(
                         attn_output.contiguous(),
                         lse.contiguous(),
                         get_parallel().dcp_group,
@@ -1447,6 +1473,9 @@ class DeepseekMLARocmForwardMixin:
         # The platform term goes first: other platforms never look up the KV pool.
         return (
             _use_gfx1250_fused_mla_rope
+            # The asm decode takes the fused kernel's fp8 Q unscaled, so a
+            # dynamic Q scale keeps rope and the KV write on the pool path.
+            and not getattr(get_token_to_kv_pool(), "mla_asm_dynamic_q", False)
             and forward_batch.forward_mode.is_decode()
             and self.current_attention_backend in _GFX1250_FUSED_ROPE_BACKENDS
             and not self.use_dsa

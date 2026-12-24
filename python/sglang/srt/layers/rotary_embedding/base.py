@@ -37,7 +37,6 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -170,6 +169,11 @@ class RotaryEmbedding(BaseFusedOp):
                 disable=_is_npu,
             )(apply_rotary_emb)
         self.position_cos, self.position_sin = None, None
+
+    def can_fuse_kv_store(self, head_dim: int) -> bool:
+        """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
+        # The fused store covers only the rotated part of each head.
+        return self.rotary_dim == head_dim
 
     def try_bf16_rope_store(
         self,
@@ -629,7 +633,11 @@ class RotaryEmbedding(BaseFusedOp):
         if self.cos_sin_cache.dtype != query.dtype or (
             self.cos_sin_cache.dtype != key.dtype
         ):
-            return self.forward_native(positions, query, key, offsets)
+            # Native DeepSeek YaRN broadcasts over heads, even for single-head DSA keys.
+            q = query.unflatten(-1, (-1, self.head_size)) if query.ndim == 2 else query
+            k = key.unflatten(-1, (-1, self.head_size)) if key.ndim == 2 else key
+            q, k = self.forward_native(positions, q, k, offsets)
+            return q.reshape_as(query), k.reshape_as(key)
 
         if offsets is not None:
             positions = positions + offsets

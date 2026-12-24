@@ -34,6 +34,10 @@ class TestFusedSharedExpertScaling(CustomTestCase):
     ROUTING = {"use_grouped_topk": True, "correction_bias": torch.zeros(256)}
     UNBIASED_ROUTING = {"use_grouped_topk": True, "correction_bias": None}
 
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(torch._dynamo.config, "disable", True))
+
     def _run_remap(self, *, use_aiter, folded_in_topk=False):
         # The remap appends the fused shared column after the routed ones.
         topk_ids = torch.tensor([[5, 40, 100]], dtype=torch.int32)

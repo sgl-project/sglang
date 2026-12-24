@@ -23,7 +23,6 @@ MUSE_SPARK_ENV_DEFAULTS = (
     (envs.SGLANG_ENABLE_CUDA_GRAPH_DEDUP, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, True),
     (envs.SGLANG_ENABLE_GRAPH_POOL_PRECARVE, True),
-    (envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING, True),
     (envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS, False),
 )
 
@@ -145,6 +144,7 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
             trust_remote_code=cfg.trust_remote_code,
             revision=cfg.speculative_draft_model_revision,
             model_override_args=json.loads(cfg.json_model_override_args),
+            allow_legacy_dspine=cfg._allow_legacy_dspine,
         )
         if "DFlash2DraftModel" in (getattr(draft_config, "architectures", None) or []):
             if cfg.speculative_draft_attention_backend is None and (

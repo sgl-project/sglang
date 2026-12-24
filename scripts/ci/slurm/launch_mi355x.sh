@@ -6,7 +6,7 @@
 # salloc's (prefill_workers + decode_workers) nodes -- one server per node --
 # and runs the Docker harness: prefill server(s) on the first nodes, decode
 # server(s) on the rest, a standalone load balancer on the prefill node, then an
-# sglang.benchmark.serving concurrency sweep over MORI. Default recipe is 1P1D (2
+# sglang.benchmark.server_traffic concurrency sweep over MORI. Default recipe is 1P1D (2
 # nodes); see the drive.sh note on reserving 2P2D / 1P3D / 3P1D.
 #
 # Required environment variables (set by the GitHub Actions workflow):
@@ -1112,7 +1112,7 @@ $PREFILL_WAIT_ROUTER
       echo "=== concurrency=\$C ==="
       OUT=/host_home/.mi355x_ci/${MATRIX_CONFIG_NAME}/raw_conc\${C}.json
       rm -f \$OUT
-      python3 -m sglang.benchmark.serving --backend sglang \
+      python3 -m sglang.benchmark.server_traffic --backend sglang \
         --host 127.0.0.1 --port $LBPORT --model \$MODEL_PATH \
         --dataset-name random --random-input-len $ISL --random-output-len $OSL \
         --random-range-ratio $RRR --max-concurrency \$C \
@@ -1848,15 +1848,11 @@ EOF
     # finish; it does not cover a hard SIGKILL or a severed connection.
     spur_cleanup_on_exit() {
         [[ "${SPUR_LEG_JOB_ID:-}" =~ ^[0-9]+$ ]] || return 0
-        local _nodes
-        _nodes=$(scontrol show job "$SPUR_LEG_JOB_ID" 2>/dev/null \
-            | tr ' ' '\n' | sed -n 's/^NodeList=//p' | tr ',' '\n' | grep -vx '(null)' || true)
-        for _n in $_nodes; do
-            echo "[launch] reaping containers on $_n for spur job $SPUR_LEG_JOB_ID" >&2
-            ssh -o BatchMode=yes -o ConnectTimeout=10 -n "$_n" \
-                'docker rm -f mi355x_prefill mi355x_decode mi355x_bench' \
-                >/dev/null 2>&1 || true
-        done
+        # This usually runs after the job has ended, and Spur keeps reporting
+        # its NodeList, so a node may already be running the next leg's
+        # mi355x_* containers; spur_reap.sh removes only this job's, by the
+        # spur_job_id label, and bounds each node so scancel is not held up.
+        bash "$SCRIPT_DIR/spur_reap.sh" "$SPUR_LEG_JOB_ID" || true
         scancel "$SPUR_LEG_JOB_ID" 2>/dev/null || true
     }
 
@@ -2037,14 +2033,14 @@ if [[ "$ACC_ENABLED" == "1" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Normalize raw bench_serving output -> process_result.py schema.
+# Normalize raw server_traffic output -> process_result.py schema.
 #
-# bench_serving and process_result.py disagree on field names, so we remap the
-# last JSON line of each raw file. If bench_serving ever renames an output
+# server_traffic and process_result.py disagree on field names, so we remap the
+# last JSON line of each raw file. If server_traffic ever renames an output
 # field, the KeyError raised here (rather than a silently wrong table) is the
 # signal to update this mapping. Field-by-field:
 #
-#   bench_serving key          ->  process_result.py key       (purpose)
+#   server_traffic key         ->  process_result.py key       (purpose)
 #   --------------------------     ------------------------     -------------------------
 #   max_concurrency            ->  max_concurrency             (sweep point; falls back to $C)
 #   total_throughput           ->  total_token_throughput      (in+out tok/s, tput_per_gpu)
