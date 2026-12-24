@@ -3945,6 +3945,7 @@ class KVCacheConfigurator:
             self.mambaish_config is not None
             and self.post_capture_kv_active
             and not self.post_capture_mamba_active
+            and not get_memory().enable_unified_memory
             and not capped_full_prefill_role
         ):
             # Mamba state is a fixed pre-capture allocation, so it can't ride the ~0 post-capture slack.
@@ -4368,6 +4369,9 @@ class KVCacheConfigurator:
             max_running_requests=None
             if requested is None
             else max(1, requested // self.attn_dp_size),
+            running_cap=(
+                self._post_capture_decode_graph_max_bs() if requested is None else None
+            ),
             max_total_tokens=schedule.max_total_tokens,
             state_slots=None
             if schedule.max_mamba_cache_size is None

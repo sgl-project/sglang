@@ -2,7 +2,7 @@
 page per layer (the page's keys, then their scales), addressed by physical page,
 read and written by the paged index kernels."""
 
-from typing import Tuple
+from typing import Optional, Tuple
 
 import torch
 
@@ -29,7 +29,9 @@ class IndexKeyView:
         page_size: int,
         model_layer_ids: Tuple[int, ...],
     ):
+        self._arena = arena
         self._sub_pool_name = spec.name
+        self._backed_view_rows: Optional[int] = None
         self.buffers = spec.part_views(arena, INDEX_K_PART)
         assert len(self.buffers) == len(model_layer_ids)
         self.model_layer_ids = tuple(model_layer_ids)
@@ -41,8 +43,21 @@ class IndexKeyView:
         self.index_bytes_per_token = geometry.bytes_per_token
         self.index_key_bytes_per_token = geometry.key_bytes_per_token
 
+    def _backed_row_count(self) -> int:
+        return self._arena.backed_entries(self._sub_pool_name) // self.page_size
+
+    def narrow_to_backed(self) -> None:
+        pages = self._backed_row_count()
+        self.buffers = [
+            buf[:pages] if buf.shape[0] > pages else buf for buf in self.buffers
+        ]
+        self._backed_view_rows = None
+
     def get_index_k_with_scale_buffer(self, layer_id: int) -> torch.Tensor:
-        return self.buffers[layer_id]
+        buf = self.buffers[layer_id]
+        if self._backed_view_rows is not None:
+            buf = buf[: self._backed_view_rows]
+        return buf
 
     def get_index_k_scale_buffer(
         self,

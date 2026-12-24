@@ -1295,6 +1295,92 @@ class ChainAllocator(BaseTokenToKVPoolAllocator):
     reclaim_for_prealloc = _asks_the_cache
     reclaim_for_load_back = _asks_the_cache
 
+    def probe_bytes_for(
+        self,
+        *,
+        num_reqs: int,
+        prompt_len: int,
+        decode_ahead_tokens: int,
+    ) -> int:
+        """Minimum arena byte prefix covering a pre-finalize transient probe of
+        ``num_reqs`` requests across every band (grow-up, float, and grow-down)."""
+        num_reqs = max(1, int(num_reqs))
+        page = self.page_size
+        prompt_pages = max(1, (int(prompt_len) + page - 1) // page)
+        decode_pages = max(1, (int(decode_ahead_tokens) + page - 1) // page)
+        pages_per_req = prompt_pages + decode_pages + 1
+        need = self.arena.sink_bytes
+        requests = set(self.request_allocators.values())
+        for band in self.members:
+            if band is self.mamba_allocator:
+                slots_per_req = max(
+                    1, int(getattr(self, "fresh_request_state_slots", 1))
+                )
+                need += (num_reqs * (slots_per_req + 1) + 2) * band.entry_bytes
+            elif band in requests:
+                need += (num_reqs + 2) * band.entry_bytes
+            else:
+                need += (num_reqs * pages_per_req + 2) * band.entry_bytes_per_page
+        # Ensure every band has at least one allocatable unit past the sink.
+        for b in self.arena.bands:
+            first_unit = -(-self.arena.first_entry(b.name) // b.unit_entries)
+            need = max(need, (first_unit + 1) * b.unit_bytes)
+        gran = self.arena.granularity
+        need = (need + gran - 1) // gran * gran
+        return min(need, self.arena.total_bytes)
+
+    @contextmanager
+    def probe_capacity_ctx(self, probe_bytes: int):
+        """Temporarily back ``[0, probe_bytes)`` and shrink every band's active
+        window into that prefix so grow-up, float, and grow-down allocations all
+        land on mapped memory without moving captured v2p/p2v tables."""
+        from sglang.srt.mem_cache.kv.memory.arena import _whole_units
+
+        if not self.arena.backed_after_capture:
+            yield
+            return
+        for band in self.members:
+            if (
+                band.allocated_count()
+                or band.usage.has_pending()
+                or band._pending_until_retire
+            ):
+                raise RuntimeError(
+                    f"cannot enter probe_capacity_ctx with non-empty band "
+                    f"{band.sub_pool_name!r}"
+                )
+        probe_bytes = min(int(probe_bytes), self.arena.total_bytes)
+        self.arena.ensure_prefix_bytes(probe_bytes)
+        prev_num_entries = dict(self.arena._num_entries)
+        prev_caps = [
+            (band, band.max_slots, band.ids.num_virtual_ids) for band in self.members
+        ]
+        requests = set(self.request_allocators.values())
+        owner = self.full_attn_allocator
+        self.arena._num_entries = {
+            b.name: _whole_units(b, probe_bytes) for b in self.arena.bands
+        }
+        for band in self.members:
+            band._set_capacity(
+                self.arena.num_entries(band.sub_pool_name),
+                virtual_num_pages=(
+                    None
+                    if band.is_id_owner
+                    else band.ids.num_virtual_ids
+                    if band in requests
+                    else owner.ids.num_virtual_ids
+                ),
+            )
+        self._reset_geometry_memo()
+        try:
+            yield
+        finally:
+            self.clear()
+            self.arena._num_entries = prev_num_entries
+            for band, max_slots, num_virtual_ids in prev_caps:
+                band._set_capacity(max_slots, virtual_num_pages=num_virtual_ids)
+            self._reset_geometry_memo()
+
     def resize(self, config) -> None:
         self._reset_geometry_memo()
         if (

@@ -344,6 +344,14 @@ def compute_post_capture_kv_resize(
         # target row (KVCacheConfigurator._derive_pool_sizes).
         draft_pool.finalize_backing(scale_pool_config(config, loc_scale))
     model_runner.token_to_kv_pool_allocator.resize(config)
+    for runner in draft_runners:
+        draft_pool = runner.token_to_kv_pool
+        if (
+            draft_pool.post_capture_active
+            and draft_pool.backing_owner is pool.backing_owner
+            and hasattr(draft_pool, "refresh_after_backing_finalize")
+        ):
+            draft_pool.refresh_after_backing_finalize()
     model_runner.req_to_token_pool.reset_aux_cache_allocator()
     # Local import: the binding imports model_runner, which imports this module.
     from sglang.srt.kernel_plugins.nvidia.binding import refresh_megakernel_pool_view

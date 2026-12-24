@@ -68,6 +68,7 @@ def _bundle(
     chain="swa",
     fused_draft=None,
     head_dim=8,
+    max_num_reqs=1,
 ):
     has_state = chain in ("state", "tri")
     has_window = chain in ("swa", "tri")
@@ -102,6 +103,7 @@ def _bundle(
         need_sort=False,
         model_context_len=256,
         req_to_token_row_width=256,
+        max_num_reqs=max_num_reqs,
         sliding_window_size=64,
     )
 
@@ -1769,6 +1771,101 @@ class TestUnifiedPostCaptureSizing(CustomTestCase):
                 eager.token_to_kv_pool_allocator.resize(
                     SimpleNamespace(unified_memory_pool_bytes=_FINAL_BYTES)
                 )
+
+    def test_backed_prefix_view_and_finalize_narrow_views(self):
+        """Whole-buffer reads (e.g. .to(bf16)) stay within backed VMM pages
+        before and after finalize_backing for target and fused draft views."""
+        from sglang.srt.mem_cache.unified_draft_pool import routed_draft_pool
+
+        bundle = _mla_draft_bundle(
+            1, total_bytes=_RESERVED_BYTES, post_capture_active=True
+        )
+        kvcache = bundle.token_to_kv_pool
+        draft_pool = routed_draft_pool(
+            arena=bundle.arena,
+            plan=bundle.storage.plan,
+            owner="full",
+            page_size=64,
+            lanes_by_host={"full": {0: 0}},
+        )
+        target_ptr_before = kvcache.get_key_buffer(0).data_ptr()
+        target_stride_before = kvcache.get_key_buffer(0).stride()
+        draft_ptr_before = draft_pool.get_key_buffer(0).data_ptr()
+        draft_stride_before = draft_pool.get_key_buffer(0).stride()
+        self.assertTrue(draft_pool.post_capture_active)
+
+        with kvcache.backed_prefix_view(64), draft_pool.backed_prefix_view(64):
+            t_buf = kvcache.get_key_buffer(0)
+            d_buf = draft_pool.get_key_buffer(0)
+            self.assertEqual(t_buf.shape[0], bundle.arena.backed_entries("full"))
+            self.assertEqual(d_buf.shape[0], bundle.arena.backed_entries("full"))
+            # Whole-buffer cast must not fault on the unmapped tail.
+            _ = t_buf.to(torch.bfloat16)
+            _ = d_buf.to(torch.bfloat16)
+            torch.cuda.synchronize()
+
+        config = _final_config(bundle)
+        kvcache.finalize_backing(config)
+        bundle.token_to_kv_pool_allocator.resize(config)
+        draft_pool.refresh_after_backing_finalize()
+
+        t_final = kvcache.get_key_buffer(0)
+        d_final = draft_pool.get_key_buffer(0)
+        expected_rows = bundle.arena.num_entries("full")
+        self.assertEqual(t_final.shape[0], expected_rows)
+        self.assertEqual(d_final.shape[0], expected_rows)
+        self.assertEqual(t_final.data_ptr(), target_ptr_before)
+        self.assertEqual(t_final.stride(), target_stride_before)
+        self.assertEqual(d_final.data_ptr(), draft_ptr_before)
+        self.assertEqual(d_final.stride(), draft_stride_before)
+        _ = t_final.to(torch.bfloat16)
+        _ = d_final.to(torch.bfloat16)
+        torch.cuda.synchronize()
+
+    def test_probe_capacity_ctx_backs_all_bands_before_finalize(self):
+        """probe_capacity_ctx lets grow-up, float (request), and grow-down bands
+        allocate and zero inside a small prefix before finalize_backing."""
+        for chain in ("swa", "state", "tri"):
+            with self.subTest(chain=chain):
+                bundle = _bundle(
+                    total_bytes=_RESERVED_BYTES,
+                    post_capture_active=True,
+                    chain=chain,
+                    max_num_reqs=4,
+                )
+                alloc = bundle.token_to_kv_pool_allocator
+                kvcache = bundle.token_to_kv_pool
+                probe_bytes = alloc.probe_bytes_for(
+                    num_reqs=2, prompt_len=_PAGE_SIZE, decode_ahead_tokens=_PAGE_SIZE
+                )
+                self.assertLess(probe_bytes, _FINAL_BYTES)
+                with alloc.probe_capacity_ctx(probe_bytes):
+                    with kvcache.backed_prefix_view(_PAGE_SIZE):
+                        taken = alloc.alloc(2 * _PAGE_SIZE)
+                        self.assertIsNotNone(taken)
+                        rows = bundle.storage.take_rows(2)
+                        self.assertIsNotNone(rows)
+                        if alloc.state_slots is not None:
+                            state_slots = alloc.state_slots.alloc(2)
+                            self.assertIsNotNone(state_slots)
+                            alloc.state_slots.free(state_slots)
+                        _ = kvcache.get_key_buffer(0).to(torch.bfloat16)
+                        torch.cuda.synchronize()
+                        bundle.storage.release_rows(rows)
+                        alloc.free(taken)
+                config = _final_config(bundle)
+                kvcache.finalize_backing(config)
+                alloc.resize(config)
+                eager = _bundle(
+                    total_bytes=_FINAL_BYTES,
+                    post_capture_active=False,
+                    chain=chain,
+                )
+                self.assertEqual(
+                    alloc.available_size(),
+                    eager.token_to_kv_pool_allocator.available_size(),
+                )
+                self.assertEqual(alloc.verify_byte_accounting(), [])
 
 
 if __name__ == "__main__":
