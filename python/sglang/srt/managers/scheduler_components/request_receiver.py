@@ -40,6 +40,7 @@ from sglang.srt.managers.io_struct import (
 from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.mm_utils import (
     discard_shm_features,
+    has_oneshot_shm_features,
     has_shm_features,
     unwrap_shm_features,
 )
@@ -362,9 +363,11 @@ class SchedulerRequestReceiver:
         # verdict; only SHM opening can diverge and needs the rank consensus.
         groups = _shm_consensus_groups(get_parallel()) if shm else []
 
-        # 1. wait until every rank has opened the shared feature segments
-        for group in groups:
-            barrier(group=group)
+        # 1. wait until every rank has opened one-shot SHM segments before unlink;
+        # cached SHM segments are sender-pinned and never unlinked by receivers
+        if groups and has_oneshot_shm_features(tokenized_reqs):
+            for group in groups:
+                barrier(group=group)
 
         # 2. materialize independently so one bad VLM request does not stop the loop
         failed = torch.zeros(len(tokenized_reqs), dtype=torch.int32)

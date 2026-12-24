@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import ctypes
+import dataclasses
 import sys
 import threading
 from collections import OrderedDict
@@ -26,6 +27,7 @@ from typing import (
     runtime_checkable,
 )
 
+import msgspec
 import numpy as np
 import torch
 from PIL import Image
@@ -112,6 +114,29 @@ class CacheSizeProvider(Protocol):
     def cache_size_items(self) -> Sequence[Any]: ...
 
 
+@runtime_checkable
+class _FeatureArtifact(Protocol):
+    feature: Any
+
+
+def _extract_feature_tensor(value: Any) -> Optional[torch.Tensor]:
+    if isinstance(value, torch.Tensor):
+        return value
+    if isinstance(value, _FeatureArtifact) and isinstance(value.feature, torch.Tensor):
+        return value.feature
+    return None
+
+
+def _replace_feature_tensor_value(value: Any, new_tensor: torch.Tensor) -> Any:
+    if isinstance(value, torch.Tensor):
+        return new_tensor
+    if isinstance(value, msgspec.Struct):
+        return msgspec.structs.replace(value, feature=new_tensor)
+    if dataclasses.is_dataclass(value):
+        return dataclasses.replace(value, feature=new_tensor)
+    return value
+
+
 def estimate_cache_size_bytes(value: Any) -> Optional[int]:
     """Estimate owned CPU bytes, returning None for GPU-backed artifacts."""
     seen: set[int] = set()
@@ -194,6 +219,8 @@ class MultimodalPreprocessCache(Generic[K, V]):
         self._seen: OrderedDict[K, None] = OrderedDict()
         self._inflight: dict[K, tuple[concurrent.futures.Future[V], int]] = {}
         self._background_tasks: set[asyncio.Task] = set()
+        self._tensor_keys: dict[int, set[K]] = {}
+        self._clear_hooks: list[Callable[[], None]] = []
         self._lock = threading.Lock()
         self._generation = 0
         self._bytes_since_trim = 0
@@ -228,6 +255,82 @@ class MultimodalPreprocessCache(Generic[K, V]):
             self.hits += 1
             return entry.value
 
+    def _index_feature_tensor_locked(self, key: K, value: V) -> None:
+        tensor = _extract_feature_tensor(value)
+        if tensor is None:
+            return
+        keys = self._tensor_keys.get(id(tensor))
+        if keys is None:
+            self._tensor_keys[id(tensor)] = {key}
+        else:
+            keys.add(key)
+
+    def _unindex_feature_tensor_locked(self, key: K, value: V) -> None:
+        tensor = _extract_feature_tensor(value)
+        if tensor is None:
+            return
+        tensor_id = id(tensor)
+        keys = self._tensor_keys.get(tensor_id)
+        if keys is None:
+            return
+        keys.discard(key)
+        if not keys:
+            del self._tensor_keys[tensor_id]
+
+    def register_clear_hook(self, hook: Callable[[], None]) -> None:
+        """run hook outside the cache lock whenever clear() resets the cache"""
+        with self._lock:
+            self._clear_hooks.append(hook)
+
+    def has_feature_tensor(self, tensor: torch.Tensor) -> bool:
+        """whether any retained entry currently references this exact tensor"""
+        with self._lock:
+            return id(tensor) in self._tensor_keys
+
+    def replace_feature_tensor(
+        self, old_tensor: torch.Tensor, new_tensor: torch.Tensor
+    ) -> bool:
+        """swap a retained CPU feature tensor in place without duplicating storage"""
+        if old_tensor is new_tensor:
+            return False
+        should_trim = False
+        with self._lock:
+            old_id = id(old_tensor)
+            keys = self._tensor_keys.pop(old_id, None)
+            if not keys:
+                return False
+            swapped = False
+            reclaimed_bytes = 0
+            for key in keys:
+                entry = self._entries.get(key)
+                if (
+                    entry is None
+                    or _extract_feature_tensor(entry.value) is not old_tensor
+                ):
+                    continue
+                updated = _replace_feature_tensor_value(entry.value, new_tensor)
+                if updated is entry.value:
+                    continue
+                entry.value = updated
+                self._index_feature_tensor_locked(key, updated)
+                reclaimed_bytes += old_tensor.untyped_storage().nbytes()
+                swapped = True
+            if swapped and reclaimed_bytes > 0:
+                self._bytes_since_trim += reclaimed_bytes
+                if self._bytes_since_trim >= _TRIM_THRESHOLD_BYTES:
+                    self._bytes_since_trim = 0
+                    should_trim = True
+        if should_trim:
+            _trim_host_heap(blocking=False)
+        return swapped
+
+    def demote_feature_tensor(self, shm_tensor: torch.Tensor) -> bool:
+        """move a shared-memory feature back to host heap before unlinking its file"""
+        if not self.has_feature_tensor(shm_tensor):
+            return False
+        heap_copy = shm_tensor.clone()
+        return self.replace_feature_tensor(shm_tensor, heap_copy)
+
     def get_if_present(
         self,
         key: K,
@@ -247,6 +350,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
             if not predicate(entry.value):
                 if evict_on_reject:
                     self._entries.pop(key)
+                    self._unindex_feature_tensor_locked(key, entry.value)
                     self.current_size_bytes -= entry.size_bytes
                 return None
             self._entries.move_to_end(key)
@@ -270,17 +374,20 @@ class MultimodalPreprocessCache(Generic[K, V]):
             reclaimed_bytes = 0
             old = self._entries.pop(key, None)
             if old is not None:
+                self._unindex_feature_tensor_locked(key, old.value)
                 self.current_size_bytes -= old.size_bytes
                 reclaimed_bytes += old.size_bytes
             while self._entries and (
                 self.current_size_bytes + size_bytes > self.max_size_bytes
                 or len(self._entries) >= self.max_entries
             ):
-                _, evicted = self._entries.popitem(last=False)
+                evicted_key, evicted = self._entries.popitem(last=False)
+                self._unindex_feature_tensor_locked(evicted_key, evicted.value)
                 self.current_size_bytes -= evicted.size_bytes
                 reclaimed_bytes += evicted.size_bytes
                 self.evictions += 1
             self._entries[key] = _Entry(value=value, size_bytes=size_bytes)
+            self._index_feature_tensor_locked(key, value)
             self.current_size_bytes += size_bytes
             self._bytes_since_trim += reclaimed_bytes + size_bytes
             if self._bytes_since_trim >= _TRIM_THRESHOLD_BYTES:
@@ -362,6 +469,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
             entry = self._entries.pop(key, None)
             if entry is None:
                 return None
+            self._unindex_feature_tensor_locked(key, entry.value)
             self.current_size_bytes -= entry.size_bytes
             return entry.value
 
@@ -371,11 +479,15 @@ class MultimodalPreprocessCache(Generic[K, V]):
             cleared_bytes = self.current_size_bytes
             self._entries.clear()
             self._seen.clear()
+            self._tensor_keys.clear()
             self.current_size_bytes = 0
             self._bytes_since_trim = 0
             # Let active requests finish, but prevent work started before this
             # flush from repopulating the cache afterwards.
             self._generation += 1
+            clear_hooks = list(self._clear_hooks)
+        for hook in clear_hooks:
+            hook()
         if cleared_bytes > 0:
             _trim_host_heap(blocking=True)
 
@@ -519,6 +631,7 @@ class MultimodalPreprocessCache(Generic[K, V]):
                     continue
                 if entry is not None:
                     self._entries.pop(key)
+                    self._unindex_feature_tensor_locked(key, entry.value)
                     self.current_size_bytes -= entry.size_bytes
                     rejected = entry.value
 

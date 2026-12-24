@@ -181,9 +181,14 @@ class Mm(msgspec.Struct):
                 "artifacts. Unset selects a model-specific default (256 MiB for "
                 "Kimi-K3 and Muse Spark; off for others); 0 disables the cache. The "
                 "budget is divided across tokenizer workers, counts the bytes of "
-                "the stored tensors, and does not reserve GPU memory. Only "
-                "processors that support the cache use it (Qwen-VL family, "
-                "Kimi-K3, Muse Spark, DeepSeek-V4.1)."
+                "the stored tensors, and does not reserve GPU memory. On single-node "
+                "colocated Linux deployments using CPU shared-memory transport, "
+                "admitted CPU features are also promoted once into read-only "
+                "/dev/shm segments (capped at 25% of /dev/shm and shared 1x across "
+                "all TP scheduler ranks) so subsequent hits transfer only a tiny "
+                "key reference with zero per-request copy. Only processors that "
+                "support the cache use it (Qwen-VL family, Kimi-K3, Muse Spark, "
+                "DeepSeek-V4.1)."
             ),
             resolvable=True,
         ),
