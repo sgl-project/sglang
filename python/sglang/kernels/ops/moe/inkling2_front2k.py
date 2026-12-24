@@ -36,7 +36,9 @@ _BM = tl.constexpr(BLOCK_M)
 
 
 @triton.jit
-def _quantize_chunk_scales(X, Q, MoeBuf, RowScales, q, H: tl.constexpr, CHUNK: tl.constexpr, FP8: tl.constexpr):
+def _quantize_chunk_scales(
+    X, Q, MoeBuf, RowScales, q, H: tl.constexpr, CHUNK: tl.constexpr, FP8: tl.constexpr
+):
     """inkling2_aiter_front._quantize_chunk, plus the chunk's e8m0 exponents (one byte per 32 values) in RowScales."""
     chunks: tl.constexpr = H // CHUNK
     row = (q // chunks).to(tl.int64)
@@ -45,7 +47,10 @@ def _quantize_chunk_scales(X, Q, MoeBuf, RowScales, q, H: tl.constexpr, CHUNK: t
     x = tl.load(X + row * H + cols).to(tl.float32)
     blocks = tl.reshape(x, (CHUNK // 32, 32))
     e, inv = _e8m0(tl.max(tl.abs(blocks), 1), FP8)
-    tl.store(RowScales + row * (H // 32) + c0 // 32 + tl.arange(0, CHUNK // 32), e.to(tl.uint8))
+    tl.store(
+        RowScales + row * (H // 32) + c0 // 32 + tl.arange(0, CHUNK // 32),
+        e.to(tl.uint8),
+    )
     if FP8:
         v = tl.minimum(tl.maximum(blocks * inv[:, None], -448.0), 448.0)
         f8 = tl.reshape(v, (CHUNK,)).to(tl.float8e4nv, fp_downcast_rounding="rtne")
@@ -90,7 +95,9 @@ def _front2k_sort(
     w_all = tl.load(Weights + offs, mask=(t < T)[:, None], other=0.0)
     loc = ids - start
     # bin NUM_LOCAL: other ranks' experts and the masked tail; a token's top-8 ids are distinct
-    loc = tl.reshape(tl.where((loc >= 0) & (loc < NUM_LOCAL), loc, NUM_LOCAL), (TP * TOPK,))
+    loc = tl.reshape(
+        tl.where((loc >= 0) & (loc < NUM_LOCAL), loc, NUM_LOCAL), (TP * TOPK,)
+    )
     experts = tl.arange(0, BINS)
     counts = tl.where(experts < NUM_LOCAL, tl.histogram(loc, BINS), 0)
     nblk = (counts + _BM - 1) // _BM
@@ -116,11 +123,22 @@ def _front2k_sort(
         for j in range(0, my_nblk):
             ck = tl.minimum(tl.maximum(c - j * _BM, 0), 2 * _BM - 1)
             below = tl.cumsum(tl.histogram(ck, 2 * _BM), 0)
-            tok, _ = tl.split(tl.permute(tl.reshape(below, (2, _BM)), (1, 0)))  # below[0:32]
+            tok, _ = tl.split(
+                tl.permute(tl.reshape(below, (2, _BM)), (1, 0))
+            )  # below[0:32]
             k = j * _BM + r
             sm = (k < my_count)[:, None] & cmask[None, :]
-            sc = tl.load(RowScales + tok[:, None].to(tl.int64) * SCALE_COLS + scols[None, :], mask=sm, other=0)
-            tl.store(SortedScales + _shuffle_idx(NPAD, (my_block * _BM + k)[:, None], scols[None, :]), sc, mask=sm)
+            sc = tl.load(
+                RowScales + tok[:, None].to(tl.int64) * SCALE_COLS + scols[None, :],
+                mask=sm,
+                other=0,
+            )
+            tl.store(
+                SortedScales
+                + _shuffle_idx(NPAD, (my_block * _BM + k)[:, None], scols[None, :]),
+                sc,
+                mask=sm,
+            )
         prow = my_block * _BM + my_count + r
         pm = r < my_nblk * _BM - my_count
         tl.store(SortedIds + prow, (T | (TOPK << 24)) + r * 0, mask=pm)
@@ -130,7 +148,16 @@ def _front2k_sort(
 
 
 def fused_front_2k(
-    partials, bias, global_scale, route_scale, x, start, num_experts, num_local, topk=8, fp8=False
+    partials,
+    bias,
+    global_scale,
+    route_scale,
+    x,
+    start,
+    num_experts,
+    num_local,
+    topk=8,
+    fp8=False,
 ):
     """inkling2_aiter_front.fused_front's contract at 1-512 tokens: router partials (GROUPS, T, E) + bf16 x (T, H) ->
     (weights, ids, sorted_ids, sorted_weights, sorted_expert_ids, num_valid_ids, q, sorted_scales, moe_buf) in AITER's
