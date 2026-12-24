@@ -407,12 +407,9 @@ class TestCooperativeAutoSelection(CustomTestCase):
                 loader_mod, "get_parallel", return_value=SimpleNamespace(nnodes=1)
             ),
             patch.object(
-                loader_mod, "cooperative_load_unsupported_reason", return_value=None
-            ),
-            patch.object(
                 loader_mod,
-                "cooperative_shard_manifest_digest",
-                return_value="digest-ok",
+                "cooperative_inspect_shards",
+                return_value=(None, "digest-ok"),
             ),
         ):
             with self.assertRaises(ValueError):
@@ -476,12 +473,9 @@ class TestCooperativeAutoSelection(CustomTestCase):
             ),
             patch.object(loader_mod, "get_tp_group", return_value=group),
             patch.object(
-                loader_mod, "cooperative_load_unsupported_reason", return_value=None
-            ),
-            patch.object(
                 loader_mod,
-                "cooperative_shard_manifest_digest",
-                return_value="digest-a",
+                "cooperative_inspect_shards",
+                return_value=(None, "digest-a"),
             ),
             patch.object(
                 loader_mod, "_local_cooperative_vram_headroom", return_value=1 << 30

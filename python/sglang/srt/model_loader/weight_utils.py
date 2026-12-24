@@ -1710,37 +1710,50 @@ def _read_safetensors_header_dict(path: str) -> Tuple[dict, int, int]:
     return header, 8 + len(header_bytes), file_size
 
 
-def cooperative_shard_manifest_digest(hf_weights_files: List[str]) -> str:
-    """Digest of sorted shard basenames, sizes, and raw safetensors headers so
-    all TP ranks can verify they see an identical shard manifest before
-    entering collective broadcasts."""
+def cooperative_inspect_shards(
+    hf_weights_files: List[str],
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate safetensors headers and compute a manifest digest in a single
+    pass, returning ``(unsupported_reason, manifest_digest)``."""
     hasher = hashlib.sha256()
     for path in sorted(hf_weights_files):
-        header_bytes, file_size = _read_safetensors_header_bytes(path)
+        try:
+            header_bytes, file_size = _read_safetensors_header_bytes(path)
+            header = json.loads(header_bytes)
+            if not isinstance(header, dict):
+                raise ValueError("safetensors header must be a JSON object")
+        except (OSError, ValueError) as exc:
+            return f"{path}: invalid safetensors header ({exc})", None
+        for name, info in header.items():
+            if name == "__metadata__":
+                continue
+            if not isinstance(info, dict) or "dtype" not in info:
+                return f"{path}: malformed tensor metadata for {name}", None
+            if info["dtype"] not in _SAFETENSORS_DTYPES:
+                return f"{path}: {name} has dtype {info['dtype']}", None
         name_bytes = os.path.basename(path).encode("utf-8")
         hasher.update(
             struct.pack("<QQQ", len(name_bytes), file_size, len(header_bytes))
         )
         hasher.update(name_bytes)
         hasher.update(hashlib.sha256(header_bytes).digest())
-    return hasher.hexdigest()
+    return None, hasher.hexdigest()
+
+
+def cooperative_shard_manifest_digest(hf_weights_files: List[str]) -> str:
+    """Digest of sorted shard basenames, sizes, and raw safetensors headers so
+    all TP ranks can verify they see an identical shard manifest before
+    entering collective broadcasts."""
+    reason, digest = cooperative_inspect_shards(hf_weights_files)
+    if digest is None:
+        raise ValueError(reason or "invalid safetensors shard manifest")
+    return digest
 
 
 def cooperative_load_unsupported_reason(hf_weights_files: List[str]) -> Optional[str]:
     """Why the cooperative loader cannot parse these shards, or None if it can."""
-    for path in hf_weights_files:
-        try:
-            header, _, _ = _read_safetensors_header_dict(path)
-        except (OSError, ValueError) as exc:
-            return f"{path}: invalid safetensors header ({exc})"
-        for name, info in header.items():
-            if name == "__metadata__":
-                continue
-            if not isinstance(info, dict) or "dtype" not in info:
-                return f"{path}: malformed tensor metadata for {name}"
-            if info["dtype"] not in _SAFETENSORS_DTYPES:
-                return f"{path}: {name} has dtype {info['dtype']}"
-    return None
+    reason, _ = cooperative_inspect_shards(hf_weights_files)
+    return reason
 
 
 # Minimum contiguous range per reader thread when splitting a shard across
@@ -2256,19 +2269,27 @@ def cooperative_safetensors_weights_iterator(
                         local_exc = exc
 
                 if cpu_group is not None:
-                    local_err = (
-                        f"rank {rank}: {type(local_exc).__name__}: {local_exc}"
-                        if local_exc is not None
-                        else None
+                    err_flag = torch.tensor(
+                        [1 if local_exc is not None else 0], dtype=torch.int32
                     )
-                    errors: List[Optional[str]] = [None] * world_size
-                    torch.distributed.all_gather_object(
-                        errors, local_err, group=cpu_group
+                    torch.distributed.all_reduce(
+                        err_flag, op=torch.distributed.ReduceOp.MAX, group=cpu_group
                     )
-                    if local_exc is not None:
-                        raise local_exc
-                    first_remote_err = next((e for e in errors if e is not None), None)
-                    if first_remote_err is not None:
+                    if err_flag.item() != 0:
+                        local_err = (
+                            f"rank {rank}: {type(local_exc).__name__}: {local_exc}"
+                            if local_exc is not None
+                            else None
+                        )
+                        errors: List[Optional[str]] = [None] * world_size
+                        torch.distributed.all_gather_object(
+                            errors, local_err, group=cpu_group
+                        )
+                        if local_exc is not None:
+                            raise local_exc
+                        first_remote_err = next(
+                            (e for e in errors if e is not None), None
+                        )
                         raise RuntimeError(
                             f"Cooperative weight load aborted for {path}: "
                             f"{first_remote_err}"

@@ -137,9 +137,8 @@ from sglang.srt.model_loader.weight_utils import (
     _drop_file_cache_after_load,
     _prefetch_all_checkpoints,
     buffered_multi_thread_safetensors_weights_iterator,
-    cooperative_load_unsupported_reason,
+    cooperative_inspect_shards,
     cooperative_safetensors_weights_iterator,
-    cooperative_shard_manifest_digest,
     download_safetensors_index_file_from_hf,
     download_weights_from_hf,
     fastsafetensors_weights_iterator,
@@ -2034,19 +2033,18 @@ def _cooperative_load_group(
         return None
 
     local_reason: Optional[str]
+    manifest_digest: Optional[str] = None
+    vram_headroom: Optional[int] = None
     if not (
         source.streams_checkpoint_weights is not None
         and source.streams_checkpoint_weights()
     ):
         local_reason = "the model's load_weights does not stream its weights"
     else:
-        local_reason = cooperative_load_unsupported_reason(hf_weights_files)
+        local_reason, manifest_digest = cooperative_inspect_shards(hf_weights_files)
 
-    manifest_digest: Optional[str] = None
-    vram_headroom: Optional[int] = None
     if local_reason is None:
         try:
-            manifest_digest = cooperative_shard_manifest_digest(hf_weights_files)
             vram_headroom = _local_cooperative_vram_headroom(hf_weights_files)
         except (OSError, ValueError) as exc:
             local_reason = f"failed to inspect checkpoint shards ({exc})"
