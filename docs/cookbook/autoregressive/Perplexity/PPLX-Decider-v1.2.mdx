@@ -1,0 +1,198 @@
+---
+title: PPLX-Decider-v1.2
+description: "Deploy PPLX-Decider-v1.2 (27B) and PPLX-Decider-Flash-v1.2 (4B) with SGLang. Perplexity's protocol-v3 decision models answer all questions of a request from one joint prefill with noncausal full attention on /v1/systemone."
+modalities: [text]
+use_cases: [decision-making]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=decision-making">Decision Scoring</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx"
+import { Playground } from "/src/snippets/_playground.jsx"
+import { config } from "/src/snippets/configs/perplexity-ai/pplx-decider-v1.2.jsx"
+import { benchmarks } from "/src/snippets/configs/perplexity-ai/pplx-decider-v1.2-benchmarks.jsx"
+
+## Deployment
+
+Install SGLang from a [nightly build](/docs/get-started/install#nightly-builds) or from source, then pick your GPU and checkpoint. Model details and Apache-2.0 licenses live on the [PPLX-Decider-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-v1.2) and [PPLX-Decider-Flash-v1.2](https://huggingface.co/perplexity-ai/pplx-decider-flash-v1.2) model cards.
+
+<Deployment config={config} benchmarks={benchmarks} />
+
+<Note>
+  Both H200 recipes were verified on one NVIDIA H200 in BF16. GB300 recipes use the same flags and remain unverified.
+</Note>
+
+## Playground
+
+<Playground config={config} />
+
+## Benchmarks
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "26%"}} />
+    <col style={{width: "24%"}} />
+    <col style={{width: "10%"}} />
+    <col style={{width: "13%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "15%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Variant</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700}}>Workload</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Conc.</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>P50 latency</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Req/s</th>
+      <th style={{textAlign: "right", padding: "10px 12px", fontWeight: 700}}>Prompt tok/s</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>PPLX-Decider-v1.2 (27B)</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Short 3Q (187 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>82.3 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>12.1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>2,266</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Short 3Q (188 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>64</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>1,062.2 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>60.0</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>11,250</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Long 5Q (9,063 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>797.6 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1.25</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>11,368</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Long 5Q (9,064 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>12,651.8 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>1.26</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>11,449</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Image 2Q (445 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>93.8 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>10.5</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>4,685</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Image 2Q (446 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>673.8 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>23.6</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>10,541</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>PPLX-Decider-Flash-v1.2 (4B)</td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Short 3Q (187 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>42.3 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>23.6</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>4,401</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Short 3Q (188 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>64</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>274.7 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>217.4</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>40,784</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Long 5Q (9,063 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>153.2 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>6.49</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>58,786</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Long 5Q (9,064 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>2,309.4 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>6.92</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>62,745</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.02)"}}>Image 2Q (445 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>1</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>54.5 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>18.0</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.02)"}}>7,994</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}></td>
+      <td style={{padding: "9px 12px", textAlign: "left", backgroundColor: "rgba(255,255,255,0.05)"}}>Image 2Q (446 tok)</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>16</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>190.5 ms</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>77.4</td>
+      <td style={{padding: "9px 12px", textAlign: "right", backgroundColor: "rgba(255,255,255,0.05)"}}>34,501</td>
+    </tr>
+  </tbody>
+</table>
+
+Measured on one NVIDIA H200 in BF16 with the default Python recipe (`perplexity-ai/pplx-decider-v1.2` revision `9ae201ab9bf1`, `perplexity-ai/pplx-decider-flash-v1.2` revision `281b36bf3a11`). Each multi-question request runs in one joint prefill, so end-to-end P50 latency equals TTFT.
+
+On 2x H200, `PPLX-Decider-v1.2` matches Perplexity's PyTorch reference under `--dp-size 2` and `--tp 2` (max probability diff `0.0162` and `0.0155`), and `PPLX-Decider-Flash-v1.2` passes under `--tp 2 --attn-dp-size 2 --enable-dp-lm-head` (max diff `0.0045` on text and 1-image, `0.0095` on 2-image).
+
+## Request examples
+
+<Accordion title="System One API (Python)">
+
+```python Example
+import json
+import requests
+
+response = requests.post(
+    "http://localhost:30000/v1/systemone",
+    json={
+        "model": "perplexity-ai/pplx-decider-v1.2",
+        "state": "My integration keeps failing with a 401 since we rotated our API key. Please help.",
+        "questions": {
+            "team": {
+                "type": "choice",
+                "instructions": "Which team should handle this request?",
+                "criteria": {
+                    "billing": "Charges and refunds",
+                    "support": "Technical integration errors",
+                    "sales": "Questions about buying a product",
+                },
+            },
+            "urgent": {"type": "noul", "instructions": "Is the customer blocked right now?"},
+            "frustration": {
+                "type": "score",
+                "criteria": ["calm", "mildly annoyed", "frustrated", "angry"],
+            },
+        },
+    },
+    timeout=120,
+)
+response.raise_for_status()
+print(json.dumps(response.json(), indent=2))
+```
+
+</Accordion>
+
+## Limitations
+
+- Send requests to `/v1/systemone` (`/v1/decisions` returns HTTP 400). Full request schemas and error details live in the [decision models guide](/docs/supported-models/decision_models).
+- SGLang turns off the radix cache and chunked prefill automatically so noncausal full-attention layers read the complete prompt, and unties `pplx-decider-flash-v1.2` embeddings before loading `readout.safetensors`.
+- Over-length prompts return HTTP 400 even with `--allow-auto-truncate`, alongside HTTP 400 checks for custom chat templates, `chat_template_kwargs`, 1-level scores, speculative decoding, `--enable-mis`, `--dllm-algorithm`, and LoRA.
+- On ROCm, startup rejects `aiter` for noncausal decision checkpoints in favor of `--attention-backend triton`.
+- When running attention DP (`--attn-dp-size N`), pass `--enable-dp-lm-head` so each attention replica owns an independent LM head.

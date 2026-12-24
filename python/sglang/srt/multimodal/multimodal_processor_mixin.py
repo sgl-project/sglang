@@ -25,6 +25,11 @@ from sglang.srt.multimodal.media_io import (
 )
 from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
+from sglang.srt.multimodal.serving_preprocessing import (
+    get_vision_spatial_merge_size,
+    uses_default_hf_image_token_counts,
+    validate_image_merge_size,
+)
 from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
 from sglang.srt.utils import logger
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
@@ -220,6 +225,11 @@ class MultimodalProcessorMixin:
     # `process_and_combine_mm_data` -- resolves that clone instead of
     # `self._processor`, so isolation does not depend on the subclass.
     supports_mm_processor_concurrency = True
+    require_saved_image_merge_size = True
+    validate_saved_image_merge_size_at_init = True
+    _spatial_merge_hf_config = None
+    _spatial_merge_size = None
+    _default_image_token_processor = None
     # Model dtype that image and video pixel values are cast to before transport.
     _pixel_values_dtype: Optional[torch.dtype] = None
     _tokenizer_auto_adds_specials: bool = False
@@ -250,6 +260,19 @@ class MultimodalProcessorMixin:
         self.image_config = mm_process_config.get("image", {})
         self.video_config = mm_process_config.get("video", {})
         self.audio_config = mm_process_config.get("audio", {})
+        self._spatial_merge_hf_config = self.hf_config
+        self._spatial_merge_size = validate_image_merge_size(
+            self._processor,
+            self.image_config,
+            get_vision_spatial_merge_size(self.hf_config),
+            require_saved_merge_size=self.require_saved_image_merge_size,
+            check_saved_merge_size=self.validate_saved_image_merge_size_at_init,
+        )
+        self._default_image_token_processor = (
+            self._processor
+            if uses_default_hf_image_token_counts(self._processor, self.image_config)
+            else None
+        )
 
         # name of the feature filed
         # TODO: pass from processors

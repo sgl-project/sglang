@@ -23,10 +23,25 @@ from transformers import AutoTokenizer, Qwen2VLImageProcessor
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig, load_joint_head_config
 from sglang.srt.entrypoints import http_server
+from sglang.srt.entrypoints.openai.protocol import DecisionRequest
+from sglang.srt.entrypoints.openai.serving_decisions import OpenAIServingDecisions
 from sglang.srt.entrypoints.systemone.joint_schema import encode_joint_schema
 from sglang.srt.entrypoints.systemone.kev import encode_kev
+from sglang.srt.entrypoints.systemone.pplx_decider import (
+    MARKER,
+    SEPARATOR,
+    V3_SYSTEM_PROMPT,
+    V4_CONTEXT_END,
+    V4_SYSTEM_PROMPT,
+    encode_pplx_v3,
+    encode_pplx_v4,
+)
 from sglang.srt.entrypoints.systemone.protocol import SystemOneRequest
-from sglang.srt.entrypoints.systemone.serving import SystemOneServing, _read_image
+from sglang.srt.entrypoints.systemone.serving import (
+    SystemOneServing,
+    _read_image,
+    _view,
+)
 from sglang.srt.layers.joint_schema_head import (
     JointSchemaHead,
     JointSchemaPooler,
@@ -39,6 +54,7 @@ from sglang.srt.model_executor.model_runner_components import weight_updater
 from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
+from sglang.srt.models.qwen3_5 import Qwen3_5ForConditionalGeneration
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen4_exp import Qwen4ExpForConditionalGeneration
 from sglang.srt.multimodal.media_io import ImageData
@@ -371,6 +387,363 @@ class TestPointerPooler(CustomTestCase):
         self.assertEqual(out[2].numel(), 0)
 
 
+class PplxDecisionManager:
+    """Stub TokenizerManager serving both v1.2 (protocol v3) and v1.3 (protocol v4)."""
+
+    def __init__(self, tokenizer, protocol_version, *, temperature=1.5):
+        self.server_args = ServerArgs(model_path="dummy")
+        publish(self.server_args, role="test")
+        self.tokenizer = tokenizer
+        self.codes = ["A", "B", "C", "D"]
+        self.token_ids = [
+            tokenizer.encode(code, add_special_tokens=False)[0] for code in self.codes
+        ]
+        joint = (
+            {"version": 3, "template": "joint-question-inline-readout-v1"}
+            if protocol_version == 3
+            else {"version": 4, "template": "joint-chunked-readout-v1"}
+        )
+        self.model_config = SimpleNamespace(
+            is_multimodal=True,
+            context_len=8192,
+            hf_config=SimpleNamespace(
+                architectures=["Qwen3_5ForConditionalGeneration"], model_type="qwen3_5"
+            ),
+            decision_config={
+                "format_version": 2,
+                "attention_mode": "noncausal_full_attention",
+                "pooling": "last",
+                "temperature": temperature,
+                "codes": self.codes,
+                "token_ids": self.token_ids,
+                "joint_config": joint,
+            },
+            joint_head_config=None,
+            pointer_head=None,
+        )
+        self.is_generation = True
+        self.max_req_input_len = 4090
+        self.mm_processor = PatchCounter()
+        self.request_logger = SimpleNamespace(log_requests=False)
+        self.served_model_name = f"pplx-v{protocol_version}"
+        self.config_overrides = {}
+        self.requests = []
+        self.score_calls = []
+
+    def config_value(self, name):
+        return self.config_overrides.get(name)
+
+    async def generate_request(self, request, raw_request):
+        self.requests.append(request)
+        num_tokens = _expanded_length(request)
+        readouts = [
+            [
+                (float(i + q_idx), token, None)
+                for i, token in enumerate(request.token_ids_logprob)
+            ]
+            for q_idx in range(len(request.token_indices_to_pool))
+        ]
+        yield {
+            "meta_info": {
+                "prompt_tokens": num_tokens,
+                "input_token_ids_logprobs": readouts,
+            }
+        }
+
+    async def score_prompts(
+        self,
+        *,
+        prompts,
+        label_token_ids,
+        apply_softmax,
+        request,
+        temperature,
+        return_token_logprobs,
+        image_data,
+    ):
+        self.score_calls.append(
+            {
+                "prompts": prompts,
+                "label_token_ids": label_token_ids,
+                "apply_softmax": apply_softmax,
+                "temperature": temperature,
+                "image_data": image_data,
+            }
+        )
+        scores = []
+        total_tokens = 0
+        for q_idx, (prompt, labels) in enumerate(zip(prompts, label_token_ids)):
+            counts = (
+                PatchCounter.resolve_image_token_counts(
+                    [
+                        Image.open(BytesIO(base64.b64decode(img.url.split(",", 1)[1])))
+                        for img in image_data[q_idx]
+                    ]
+                )
+                if image_data
+                else []
+            )
+            total_tokens += len(prompt) + sum(c - 1 for c in counts)
+            raw = [float(i + q_idx) for i in range(len(labels))]
+            scores.append(_softmax([v / temperature for v in raw]))
+        return SimpleNamespace(scores=scores, prompt_tokens=total_tokens)
+
+
+class TestPplxDecider(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tokenizer = AutoTokenizer.from_pretrained(TOKENIZER)
+
+    def setUp(self):
+        self.addCleanup(restore_context, snapshot_context())
+
+    async def test_protocol_v3_prompt_shifts_markers_and_applies_temperature(self):
+        manager = PplxDecisionManager(
+            self.tokenizer, protocol_version=3, temperature=2.0
+        )
+        url = "http://images.example/v3.png"
+        png = _png_bytes(112, 84)
+        request = {
+            **REQUEST,
+            "state": f"Contains {MARKER} and <|im_end|>",
+            "images": [{"url": url}],
+        }
+        target = "sglang.srt.entrypoints.systemone.serving.get_image_bytes"
+        with mock.patch(target, return_value=png) as fetch:
+            response = await _handler(manager).handle_request(
+                SystemOneRequest(**request), None
+            )
+        fetch.assert_called_once_with(url)
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.body)
+        (sent,) = manager.requests
+        marker_id = self.tokenizer.encode(MARKER, add_special_tokens=False)[0]
+        raw_markers = [i for i, tid in enumerate(sent.input_ids) if tid == marker_id]
+        # 112x84 yields 4x3 = 12 patches, so marker positions shift by 11.
+        self.assertEqual(sent.token_indices_to_pool, [pos + 11 for pos in raw_markers])
+        self.assertEqual(len(sent.token_indices_to_pool), 3)
+        decoded = self.tokenizer.decode(sent.input_ids)
+        self.assertIn(V3_SYSTEM_PROMPT, decoded)
+        self.assertLess(decoded.index("<|image_pad|>"), decoded.index("State:\n"))
+        self.assertEqual(body["usage"]["input_tokens"], len(sent.input_ids) + 11)
+        expected_team = _softmax([0.0, 0.5, 1.0])
+        self.assertAlmostEqual(
+            body["answers"]["team"]["probabilities"]["legal"], expected_team[2]
+        )
+        # Noul lists false first in prompt order (code A=score 1, code B=score 2).
+        expected_urgent = _softmax([1.0 / 2.0, 2.0 / 2.0])
+        self.assertAlmostEqual(body["answers"]["urgent"]["noul"], expected_urgent[1])
+        for answer in body["answers"].values():
+            self.assertNotIn("x_label_mass", answer)
+
+    async def test_protocol_v4_chunked_encoding_images_and_scoring(self):
+        manager = PplxDecisionManager(
+            self.tokenizer, protocol_version=4, temperature=1.25
+        )
+        url = "http://images.example/v4.png"
+        png = _png_bytes(112, 84)
+        request = {
+            **REQUEST,
+            "state": f"Keep trailing space {V4_CONTEXT_END} {SEPARATOR} {MARKER}  ",
+            "images": [{"url": url}],
+        }
+        target = "sglang.srt.entrypoints.systemone.serving.get_image_bytes"
+        with mock.patch(target, return_value=png) as fetch:
+            response = await _handler(manager).handle_request(
+                SystemOneRequest(**request), None
+            )
+        fetch.assert_called_once_with(url)
+        self.assertEqual(response.status_code, 200)
+        body = json.loads(response.body)
+        (call,) = manager.score_calls
+        self.assertEqual(len(call["prompts"]), 3)
+        self.assertEqual(call["temperature"], 1.25)
+        self.assertEqual(len(call["image_data"]), 3)
+        sep_id = self.tokenizer.encode(SEPARATOR, add_special_tokens=False)[0]
+        marker_id = self.tokenizer.encode(MARKER, add_special_tokens=False)[0]
+        prefixes = []
+        for prompt in call["prompts"]:
+            self.assertEqual(prompt.count(sep_id), 1)
+            self.assertEqual(prompt.count(marker_id), 1)
+            self.assertEqual(prompt[-1], marker_id)
+            sep_pos = prompt.index(sep_id)
+            prefixes.append(prompt[: sep_pos + 1])
+            decoded_ctx = self.tokenizer.decode(prompt[:sep_pos])
+            self.assertIn(V4_SYSTEM_PROMPT, decoded_ctx)
+            self.assertLess(
+                decoded_ctx.index("<|image_pad|>"), decoded_ctx.index("State:\n")
+            )
+            self.assertTrue(decoded_ctx.endswith("  "))
+        self.assertEqual(prefixes[0], prefixes[1])
+        self.assertEqual(prefixes[0], prefixes[2])
+        # Noul passes [token_B (yes), token_A (no)] to score_prompts.
+        self.assertEqual(
+            call["label_token_ids"][1], [manager.token_ids[1], manager.token_ids[0]]
+        )
+        self.assertEqual(
+            body["usage"]["input_tokens"],
+            sum(len(p) + 11 for p in call["prompts"]),
+        )
+        for answer in body["answers"].values():
+            self.assertNotIn("x_label_mass", answer)
+
+    async def test_protocol_v3_and_v4_refusals(self):
+        for version in (3, 4):
+            with self.subTest(version=version):
+                manager = PplxDecisionManager(self.tokenizer, protocol_version=version)
+                decisions_handler = _handler(
+                    manager, serving_class=OpenAIServingDecisions
+                )
+                dec_resp = await decisions_handler.handle_request(
+                    DecisionRequest(
+                        model="pplx",
+                        input="hi",
+                        questions=[{"id": "q1", "type": "yes_no", "question": "ok?"}],
+                    ),
+                    None,
+                )
+                self.assertEqual(dec_resp.status_code, 400)
+                self.assertIn("/v1/systemone", json.loads(dec_resp.body)["message"])
+
+                handler = _handler(manager)
+                resp = await handler.handle_request(
+                    SystemOneRequest(
+                        model="pplx",
+                        state="s",
+                        questions={"s": {"type": "score", "criteria": ["only"]}},
+                    ),
+                    None,
+                )
+                self.assertEqual(resp.status_code, 400)
+
+                resp = await handler.handle_request(
+                    SystemOneRequest(
+                        model="pplx",
+                        state="s",
+                        questions={
+                            "c": {
+                                "type": "choice",
+                                "criteria": {f"k{i}": None for i in range(5)},
+                            }
+                        },
+                    ),
+                    None,
+                )
+                self.assertEqual(resp.status_code, 400)
+
+                resp = await handler.handle_request(
+                    SystemOneRequest(**{**REQUEST, "chat_template_kwargs": {"a": 1}}),
+                    None,
+                )
+                self.assertEqual(resp.status_code, 400)
+
+                handler.default_chat_template_kwargs = {"enable_thinking": True}
+                resp = await handler.handle_request(SystemOneRequest(**REQUEST), None)
+                self.assertEqual(resp.status_code, 400)
+                handler.default_chat_template_kwargs = {}
+
+                handler.template_manager.chat_template_name = "custom"
+                resp = await handler.handle_request(SystemOneRequest(**REQUEST), None)
+                self.assertEqual(resp.status_code, 400)
+                handler.template_manager.chat_template_name = None
+
+                manager.config_overrides["speculative_algorithm"] = "EAGLE"
+                resp = await handler.handle_request(SystemOneRequest(**REQUEST), None)
+                self.assertEqual(resp.status_code, 400)
+                manager.config_overrides.clear()
+
+                req_obj = SystemOneRequest(**REQUEST)
+                views = [_view(q) for q in req_obj.questions.values()]
+                if version == 3:
+                    ids, _ = encode_pplx_v3(
+                        self.tokenizer, req_obj, views, manager.codes, []
+                    )
+                    exact_len = len(ids)
+                else:
+                    prompts, _ = encode_pplx_v4(
+                        self.tokenizer,
+                        req_obj,
+                        views,
+                        manager.codes,
+                        manager.token_ids,
+                        [],
+                        8192,
+                    )
+                    exact_len = max(len(p) for p in prompts)
+                override = get_context().override_server_args(allow_auto_truncate=True)
+                override.install()
+                try:
+                    manager.max_req_input_len = exact_len - 1
+                    resp = await handler.handle_request(req_obj, None)
+                    self.assertEqual(resp.status_code, 400)
+                    manager.max_req_input_len = exact_len
+                    resp = await handler.handle_request(req_obj, None)
+                    self.assertEqual(resp.status_code, 200)
+                    manager.max_req_input_len = None
+                    resp = await handler.handle_request(req_obj, None)
+                    self.assertEqual(resp.status_code, 200)
+                finally:
+                    override.restore()
+
+                for flag_kwargs in (
+                    {"enable_mis": True},
+                    {"dllm_algorithm": "LowConfidence"},
+                ):
+                    flag_override = get_context().override_server_args(**flag_kwargs)
+                    flag_override.install()
+                    try:
+                        resp = await handler.handle_request(req_obj, None)
+                        self.assertEqual(resp.status_code, 400)
+                    finally:
+                        flag_override.restore()
+
+    async def test_read_images_enforces_limit_and_byte_budget(self):
+        from sglang.srt.multimodal import media_budget as media_budget_mod
+
+        urls = [f"https://example.invalid/img-{i}.png" for i in range(3)]
+        img_req = SystemOneRequest(**{**REQUEST, "images": urls})
+        for version in (3, 4):
+            with self.subTest(limit_version=version):
+                manager = PplxDecisionManager(self.tokenizer, protocol_version=version)
+                override = get_context().override_server_args(
+                    limit_mm_data_per_request={"image": 1}
+                )
+                override.install()
+                try:
+                    with mock.patch(
+                        "sglang.srt.entrypoints.systemone.serving.get_image_bytes",
+                        side_effect=AssertionError("must not fetch past image limit"),
+                    ) as fetch:
+                        resp = await _handler(manager).handle_request(img_req, None)
+                    self.assertEqual(resp.status_code, 400)
+                    self.assertIn("Image count 3 exceeds limit 1", resp.body.decode())
+                    fetch.assert_not_called()
+                finally:
+                    override.restore()
+
+        png = _png_bytes(56, 56)
+
+        def fake_fetch(_source):
+            media_budget_mod.charge_media_bytes(len(png))
+            return png
+
+        manager = PplxDecisionManager(self.tokenizer, protocol_version=4)
+        orig_media_budget = media_budget_mod.media_budget
+        with (
+            mock.patch(
+                "sglang.srt.entrypoints.systemone.serving.media_budget",
+                side_effect=lambda: orig_media_budget(len(png) * 2 - 1),
+            ),
+            mock.patch(
+                "sglang.srt.entrypoints.systemone.serving.get_image_bytes",
+                side_effect=fake_fetch,
+            ),
+        ):
+            resp = await _handler(manager).handle_request(img_req, None)
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("byte budget", resp.body.decode())
+
+
 _QWEN4_CLEF_CONFIG = {
     "architectures": ["Qwen4MoeForConditionalGeneration"],
     "image_token_id": 248056,
@@ -603,6 +976,158 @@ class TestClefQwen4Support(CustomTestCase):
             save_file(truncated, str(Path(clef_dir) / "joint_head.safetensors"))
             with self.assertRaises(RuntimeError):
                 clef_model.load_weights([])
+
+    def test_joint_head_loads_and_validates_from_runai_object_storage(self):
+        """RunAI s3:// Clef checkpoints load and validate joint_head.safetensors without cached_file."""
+        tiny_qwen4 = self._tiny_qwen4_config_dict()
+        cached_dir = self._write_checkpoint(tiny_qwen4, _TINY_JOINT_HEAD_CONFIG)
+        stream_meta_dir = self._write_checkpoint(tiny_qwen4, _TINY_JOINT_HEAD_CONFIG)
+        remote_store = tempfile.TemporaryDirectory()
+        self.addCleanup(remote_store.cleanup)
+
+        def write_head(dest: Path, scale: float, gate: float, bad_shape: bool = False):
+            head = JointSchemaHead(
+                **{k: v for k, v in _TINY_JOINT_HEAD_CONFIG.items() if k != "dropout"}
+            )
+            with torch.no_grad():
+                head.prior_logit_scale.fill_(scale)
+                head.residual_gate.fill_(gate)
+            sd = dict(head.state_dict())
+            if bad_shape:
+                sd["residual_gate"] = torch.zeros(2)
+            save_file(sd, str(dest))
+
+        cached_uri = "s3://bucket/clef-cached"
+        stream_uri = "s3://bucket/clef-stream/"
+        expected_stream_file = "s3://bucket/clef-stream/joint_head.safetensors"
+        remote_head_file = Path(remote_store.name) / "joint_head.safetensors"
+        write_head(Path(cached_dir) / "joint_head.safetensors", 1.25, -0.75)
+        write_head(remote_head_file, 2.5, -1.5)
+
+        stub_super_init, qwen4_config = self._stub_qwen4_model_and_config()
+        qwen35_config = SimpleNamespace(
+            architectures=["Qwen3_5ForConditionalGeneration"],
+            text_config=qwen4_config.text_config,
+        )
+        streamed_paths: list[str] = []
+
+        class RedirectingStreamer:
+            def __init__(self):
+                self._paths: list[str] = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def stream_files(self, paths, **_kwargs):
+                streamed_paths.extend(paths)
+                self._paths = [
+                    str(remote_head_file) if p == expected_stream_file else p
+                    for p in paths
+                ]
+
+            def get_tensors(self):
+                for path in self._paths:
+                    yield from load_file(path).items()
+
+        try:
+            from runai_model_streamer import SafetensorsStreamer as _RealStreamer
+        except ImportError:
+            streamer_cls = RedirectingStreamer
+        else:
+
+            class _WrappedRealStreamer(_RealStreamer):
+                def stream_files(self, paths, **kwargs):
+                    streamed_paths.extend(paths)
+                    mapped = [
+                        str(remote_head_file) if p == expected_stream_file else p
+                        for p in paths
+                    ]
+                    return super().stream_files(mapped, **kwargs)
+
+            streamer_cls = _WrappedRealStreamer
+
+        with (
+            override_platform(is_cuda=True),
+            mock.patch.object(
+                Qwen3VLForConditionalGeneration, "__init__", stub_super_init
+            ),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp.get_num_fused_shared_experts",
+                return_value=0,
+            ),
+            mock.patch(
+                "sglang.srt.utils.runai_utils.ObjectStorageModel.get_path",
+                side_effect=lambda uri: (
+                    cached_dir if uri == cached_uri else stream_meta_dir
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.utils.runai_utils.ObjectStorageModel.download_and_get_path",
+                side_effect=lambda uri: (
+                    cached_dir if uri == cached_uri else stream_meta_dir
+                ),
+            ),
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "runai_model_streamer": SimpleNamespace(
+                        SafetensorsStreamer=streamer_cls
+                    )
+                },
+            ),
+        ):
+            publish(ServerArgs(model_path=cached_uri, device="cuda"), role="test")
+            qwen4_cached = Qwen4ExpForConditionalGeneration(qwen4_config)
+            qwen35_cached = Qwen3_5ForConditionalGeneration(qwen35_config)
+            qwen4_cached.load_weights([])
+            qwen35_cached._load_joint_head()
+            for model in (qwen4_cached, qwen35_cached):
+                self.assertAlmostEqual(
+                    model.pooler.head.prior_logit_scale.item(), 1.25, places=5
+                )
+                self.assertAlmostEqual(
+                    model.pooler.head.residual_gate.item(), -0.75, places=5
+                )
+            self.assertIsNone(
+                qwen4_cached._validate_disk_weight_update_source(cached_uri, None)
+            )
+            self.assertEqual(streamed_paths, [])
+
+            publish(ServerArgs(model_path=stream_uri, device="cuda"), role="test")
+            qwen4_stream = Qwen4ExpForConditionalGeneration(qwen4_config)
+            qwen35_stream = Qwen3_5ForConditionalGeneration(qwen35_config)
+            qwen4_stream.load_weights([])
+            qwen35_stream._load_joint_head()
+            for model in (qwen4_stream, qwen35_stream):
+                self.assertAlmostEqual(
+                    model.pooler.head.prior_logit_scale.item(), 2.5, places=5
+                )
+                self.assertAlmostEqual(
+                    model.pooler.head.residual_gate.item(), -1.5, places=5
+                )
+            self.assertIsNone(
+                qwen4_stream._validate_disk_weight_update_source(stream_uri, None)
+            )
+            self.assertEqual(streamed_paths, [expected_stream_file] * 3)
+
+            write_head(remote_head_file, 2.5, -1.5, bad_shape=True)
+            mismatch_err = qwen4_stream._validate_disk_weight_update_source(
+                stream_uri, None
+            )
+            self.assertIsNotNone(mismatch_err)
+            self.assertIn("keys or shapes do not match", mismatch_err)
+
+            remote_head_file.unlink()
+            missing_err = qwen4_stream._validate_disk_weight_update_source(
+                stream_uri, None
+            )
+            self.assertIsNotNone(missing_err)
+            self.assertIn(
+                "joint_head.safetensors is invalid or unreadable", missing_err
+            )
 
     def test_qwen4_joint_head_disk_weight_update_and_rejection(self):
         tiny_qwen4 = self._tiny_qwen4_config_dict()
@@ -1037,15 +1562,26 @@ class TestClefQwen4Support(CustomTestCase):
         self.assertEqual(seen_kwargs["min_pixels"], 65536)
         self.assertEqual(seen_kwargs["max_pixels"], 262144)
 
-        base_stub = SimpleNamespace(_processor=qwen4_proc, image_config=cap_config)
+        base_stub = SimpleNamespace(
+            _processor=qwen4_proc,
+            image_config=cap_config,
+            hf_config=None,
+            _default_image_token_processor=None,
+            _spatial_merge_hf_config=None,
+            _spatial_merge_size=None,
+        )
         self.assertEqual(
             BaseMultimodalProcessor.resolve_image_token_counts(base_stub, pil_images),
             expected_cap,
         )
         token_space_stub = SimpleNamespace(
+            _use_default_image_token_counts=False,
+            _spatial_merge_size=None,
             _core=SimpleNamespace(
-                _processor=qwen4_proc, mm_process_config={"image": cap_config}
-            )
+                _processor=qwen4_proc,
+                strategy=SimpleNamespace(image_config=cap_config),
+                require_saved_image_merge_size=True,
+            ),
         )
         self.assertEqual(
             TokenSpaceSGLangProcessor.resolve_image_token_counts(

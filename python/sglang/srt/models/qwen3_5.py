@@ -57,7 +57,11 @@ from sglang.srt.layers.dp_attention import (
     is_dp_attention_enabled,
 )
 from sglang.srt.layers.flashinfer_comm_fusion import uses_cutedsl_ar_fusion
-from sglang.srt.layers.joint_schema_head import JointSchemaHead, JointSchemaPooler
+from sglang.srt.layers.joint_schema_head import (
+    JointSchemaHead,
+    JointSchemaPooler,
+    load_joint_head_state_dict,
+)
 from sglang.srt.layers.layer_boundary import (
     append_stages,
     declare_attn,
@@ -2619,7 +2623,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     )
                     weight_loader(param_lm_head, loaded_weight)
             loaded_params.add(name)
-        if bare_backbone and self.pp_group.is_last_rank:
+        if bare_backbone and self.pp_group.is_last_rank and self.lm_head is not None:
             self._load_decision_readout()
             loaded_params.add("lm_head.weight")
         if isinstance(self.pooler, JointSchemaPooler):
@@ -2632,11 +2636,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
     def _load_joint_head(self) -> None:
         """Load joint_head.safetensors, which the checkpoint index leaves out."""
         model = get_model()
-        state_dict = load_file(
-            cached_file(
-                model.model_path, "joint_head.safetensors", revision=model.revision
-            )
-        )
+        state_dict = load_joint_head_state_dict(model.model_path, model.revision)
         self.pooler.head.load_state_dict(state_dict, strict=True)
 
     def _load_decision_readout(self) -> None:
@@ -2648,13 +2648,27 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 "This Qwen3_5Model checkpoint has no LM head and no "
                 "decision_config.json readout to serve in its place"
             )
-        readout = load_file(
+        token_ids = config["token_ids"]
+        vocab_size = self.lm_head.org_vocab_size
+        state_dict = load_file(
             cached_file(
                 model.model_path, "readout.safetensors", revision=model.revision
             )
-        )["weight"]
-        head = readout.new_zeros(self.lm_head.org_vocab_size, readout.shape[1])
-        head[config["token_ids"]] = readout
+        )
+        readout = state_dict.get("weight")
+        expected_width = self.lm_head.embedding_dim
+        if (
+            readout is None
+            or readout.ndim != 2
+            or readout.shape != (len(token_ids), expected_width)
+        ):
+            raise ValueError(
+                "readout.safetensors weight shape "
+                f"{None if readout is None else tuple(readout.shape)} does not match "
+                f"expected ({len(token_ids)}, {expected_width})"
+            )
+        head = readout.new_zeros(vocab_size, expected_width)
+        head[token_ids] = readout
         self.lm_head.weight_loader(self.lm_head.weight, head)
 
 

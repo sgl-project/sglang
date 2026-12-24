@@ -40,7 +40,10 @@ from sglang.srt.arg_groups.platform_hook import (
     handle_mlu_graph_backend_compatibility,
     handle_sail_attention_backend_compatibility,
 )
-from sglang.srt.configs.model_config import uses_kda_attention
+from sglang.srt.configs.model_config import (
+    NONCAUSAL_FULL_ATTENTION,
+    uses_kda_attention,
+)
 from sglang.srt.connector import ConnectorType
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.utils import pp_spec_stable_rows_enabled
@@ -264,6 +267,18 @@ def handle_attention_backend_compatibility(server_args: Any):
     run_post_process_pass(server_args, _intel_xpu_page_constraint)
 
     run_post_process_pass(server_args, _deterministic_aiter_prefill_page_size)
+
+    decision_config = model_config.decision_config
+    if (
+        isinstance(decision_config, dict)
+        and decision_config.get("attention_mode") == NONCAUSAL_FULL_ATTENTION
+        and "aiter" in attention_backends_of(resolved_view(server_args))
+    ):
+        raise ValueError(
+            "The aiter attention backend applies a causal mask and does not "
+            "support noncausal full-attention decision checkpoints. "
+            "Pass --attention-backend triton."
+        )
 
 
 def ssm_state_dtype(server_args: Any) -> str:
