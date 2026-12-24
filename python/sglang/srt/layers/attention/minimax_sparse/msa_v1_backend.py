@@ -21,11 +21,23 @@ from sglang.srt.layers.attention.minimax_sparse_ops.msa_plan import (
     msa_v1_qmul4_decode_capability,
     msa_v1_qmul4_prefill_capability,
 )
+from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.models.minimax_common.nvidia.low_batch_attn_out import (
+    layer as low_batch_attn_out,
+)
 from sglang.srt.runtime_context import get_parallel, get_spec
 
 logger = logging.getLogger(__name__)
+
+
+def _low_batch_sparse_attn():
+    """The low-batch sparse attention's host module (imported on first use,
+    like the low-batch o_proj: the models package imports this backend)."""
+    from sglang.srt.models.minimax_common.nvidia.low_batch_sparse_attn import layer
+
+    return layer
 
 
 class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
@@ -106,6 +118,17 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self._msa_v1_cuda_graph_plans = {}
         self._msa_v1_cuda_graph_attention_plans = {}
         self._msa_v1_using_cuda_graph_plan = False
+        # SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ, read once.
+        self._msa_v1_low_batch_attn_out = low_batch_attn_out.enabled()
+        # Whether MXFP8 linears keep the weight layout the low-latency o_proj
+        # reads; resolved on first use.
+        self._msa_v1_o_proj_takes_mxfp8 = None
+        self._msa_v1_announced_mxfp8 = False
+        # SGLANG_MINIMAX_M3_LOW_BATCH_SPARSE_ATTN: built on first use, False
+        # once this rank is found not to fit; step buffers per graph bucket.
+        self._low_batch_sparse = None
+        self._low_batch_sparse_steps = {}
+        self._low_batch_sparse_unlisted = None
         self._max_seqlen_q = self._max_seqlen_k = 1
         self.forward_metadata = None
 
@@ -172,8 +195,19 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         if meta.msa_v1_decode_plan is not None:
             plan = meta.msa_v1_decode_plan
             total_q = plan.batch_size * plan.query_length
-            topk = self._run_msa_v1_decode_indexer(idx_q[:total_q], layer)
-            out = self._run_msa_v1_decode_attention(q[:total_q], topk, layer)
+            out = None
+            if meta.low_batch_sparse_step is not None:
+                out = self._run_low_batch_sparse(q[:total_q], idx_q[:total_q], layer)
+            if out is None:
+                topk = self._run_msa_v1_decode_indexer(idx_q[:total_q], layer)
+                out = self._run_msa_v1_decode_attention(q[:total_q], topk, layer)
+            elif self._low_batch_sparse_compares():
+                topk = self._run_msa_v1_decode_indexer(idx_q[:total_q], layer)
+                _low_batch_sparse_attn().log_compare(
+                    layer.layer_id,
+                    out,
+                    self._run_msa_v1_decode_attention(q[:total_q], topk, layer),
+                )
         else:
             # DP attention pads local Q to a common length; kernel metadata
             # describes only the real tokens on this attention DP rank.
@@ -196,6 +230,15 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 v_scale=self.kv_pool.get_main_v_scale_buffer(layer.layer_id),
                 global_scale=self.kv_pool.main_pool.global_scale,
             )
+        if isinstance(out, tuple):
+            # MXFP8 o_proj input (E4M3 rows, 128x4-swizzled scales): padded rows
+            # are zero data under the scale buffer's zero padding.
+            data, scale = out
+            if total_q < q.shape[0]:
+                data = torch.cat(
+                    (data, data.new_zeros(q.shape[0] - total_q, data.shape[1]))
+                )
+            return None, Mxfp8SwizzledInput(data, scale)
         if total_q < q.shape[0]:
             out = torch.cat((out, out.new_zeros(q.shape[0] - total_q, *out.shape[1:])))
         return None, out.reshape(q.shape[0], -1).contiguous()
@@ -209,6 +252,22 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
     ):
         return self._forward(q, k, v, layer, forward_batch, save_kv_cache, **kwargs)
+
+    def _msa_v1_output_mxfp8(self, rows: int) -> bool:
+        """Whether the decode attention writes o_proj's MXFP8 input itself:
+        with the low-batch o_proj on (SGLANG_MINIMAX_M3_LOW_BATCH_OPROJ), at
+        its 1-32 rows, on the Q8KV4 kernel, at an o_proj input width it takes
+        (TP4 or TP8 attention): any other o_proj would get a dequantized copy."""
+        if not (
+            self._msa_v1_low_batch_attn_out
+            and self._msa_v1_q8kv4_decode_available
+            and low_batch_attn_out.serves(rows)
+            and self._msa_v1_num_q_heads * 128 in low_batch_attn_out.Q_SIZES
+        ):
+            return False
+        if self._msa_v1_o_proj_takes_mxfp8 is None:
+            self._msa_v1_o_proj_takes_mxfp8 = low_batch_attn_out.dense_backend_fits()
+        return self._msa_v1_o_proj_takes_mxfp8
 
     def _prepare_msa_v1_decode_plan(
         self,
@@ -271,6 +330,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                     device=forward_batch.seq_lens.device,
                     sm_scale=self.idx_head_dim**-0.5,
                     prefer_qmul4=self._msa_v1_q8kv4_decode_available,
+                    output_mxfp8=self._msa_v1_output_mxfp8(batch_size * query_length),
                     workspace_buffer=self._msa_v1_attention_workspace,
                     page_table_buffer=plan.page_table,
                     final_seq_lens_buffer=plan.final_seq_lens,
@@ -296,6 +356,7 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
                 device=forward_batch.seq_lens.device,
                 sm_scale=self.idx_head_dim**-0.5,
                 prefer_qmul4=self._msa_v1_q8kv4_decode_available,
+                output_mxfp8=self._msa_v1_output_mxfp8(batch_size * query_length),
                 workspace_buffer=self._msa_v1_attention_workspace,
             )
         if (
@@ -314,7 +375,111 @@ class MiniMaxMSAV1AttnBackend(MiniMaxSparseBaseBackend):
         self.forward_metadata.msa_v1_decode_plan = plan
         self.forward_metadata.msa_v1_attention_plan = attention_plan
         self._msa_v1_using_cuda_graph_plan = use_cuda_graph
+        if attention_plan.output_mxfp8 and not self._msa_v1_announced_mxfp8:
+            self._msa_v1_announced_mxfp8 = True
+            logger.info(
+                "MSA-v1 Q8KV4 decode attention writes o_proj's MXFP8 input "
+                "(first: %d requests x %d queries)",
+                batch_size,
+                query_length,
+            )
+        if attention_plan.output_mxfp8:
+            self._prepare_low_batch_sparse_step(key, plan, attention_plan)
         return plan
+
+    def _low_batch_sparse_attention(self, device: torch.device):
+        """This rank's low-batch sparse attention, built (kernels compiled)
+        on first use; None when the switch is off or the rank does not fit."""
+        if self._low_batch_sparse is None:
+            reason = None
+            if not _low_batch_sparse_attn().enabled():
+                reason = "off"
+            else:
+                reason = _low_batch_sparse_attn().unsupported_reason(
+                    num_q_heads=self._msa_v1_num_q_heads,
+                    num_kv_heads=self._msa_v1_num_kv_heads,
+                    num_index_heads=self._msa_v1_num_index_heads,
+                    device=device,
+                )
+            if reason is None:
+                self._low_batch_sparse = (
+                    _low_batch_sparse_attn().LowBatchSparseAttention(
+                        device,
+                        self.idx_head_dim**-0.5,
+                        self.kv_pool.main_pool.global_scale,
+                        heads=self._msa_v1_num_q_heads,
+                        cluster=_low_batch_sparse_attn().cluster_enabled(),
+                    )
+                )
+            else:
+                if reason != "off":
+                    logger.warning(
+                        "MiniMax-M3 low-batch sparse attention off: %s", reason
+                    )
+                self._low_batch_sparse = False
+        return self._low_batch_sparse or None
+
+    def _prepare_low_batch_sparse_step(
+        self,
+        key,
+        plan: MSAV1DecodeIndexerPlan,
+        attention_plan: MSAV1DecodeAttentionPlan,
+    ) -> None:
+        """Selects the low-batch sparse attention for the step when it fits:
+        1-32 rows whose MSA-v1 attention also writes o_proj's MXFP8 input, so
+        either path feeds the same o_proj. The step's pages are listed by the
+        first layer that runs (``_run_low_batch_sparse``), so under a CUDA
+        graph the listing is part of the graph and costs no launch a step."""
+        if not (
+            attention_plan.output_mxfp8
+            and _low_batch_sparse_attn().accepts(
+                plan.batch_size, plan.query_length, plan.max_pages
+            )
+        ):
+            return
+        attention = self._low_batch_sparse_attention(plan.device)
+        if attention is None:
+            return
+        step = self._low_batch_sparse_steps.get(key)
+        if step is None:
+            step = attention.new_step(plan.batch_size, plan.query_length)
+            self._low_batch_sparse_steps[key] = step
+        self._low_batch_sparse_unlisted = (step, plan.page_table, plan.final_seq_lens)
+        self.forward_metadata.low_batch_sparse_step = step
+
+    def _low_batch_sparse_compares(self) -> bool:
+        from sglang.srt.model_executor.runner import get_is_capture_mode
+
+        return _low_batch_sparse_attn().compare_enabled() and not get_is_capture_mode()
+
+    def _run_low_batch_sparse(self, q: torch.Tensor, idx_q: torch.Tensor, layer):
+        """o_proj's MXFP8 input from the low-batch kernels, or None when the
+        layer's caches are not in the layout they read."""
+        layer_id = layer.layer_id
+        k_cache, v_cache = self.kv_pool.layer_router.read(layer_id).kv()
+        if layer_id == self.sparse_layer_ids[0]:
+            # Every forward lists its pages at its first sparse layer, so the
+            # listing is in every captured graph (a graph is captured after
+            # warm-up forwards of the same metadata). The plan's page table
+            # and lengths are address-stable per graph bucket and refreshed
+            # before every replay.
+            self._low_batch_sparse.prepare(*self._low_batch_sparse_unlisted)
+        return self._low_batch_sparse.run(
+            self.forward_metadata.low_batch_sparse_step,
+            q.contiguous(),
+            idx_q.contiguous(),
+            (
+                k_cache,
+                self.kv_pool.get_main_k_scale_buffer(layer_id),
+                v_cache,
+                self.kv_pool.get_main_v_scale_buffer(layer_id),
+            ),
+            (
+                self.kv_pool.get_index_k_buffer(layer_id),
+                self.kv_pool.get_index_k_scale_buffer(layer_id),
+            ),
+            getattr(layer, "low_batch_o_proj_weights", None),
+        )
 
     def _refresh_msa_v1_decode_plan(
         self,
