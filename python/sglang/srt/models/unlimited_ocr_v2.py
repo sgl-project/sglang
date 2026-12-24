@@ -39,6 +39,7 @@ from sglang.srt.models.unlimited_ocr_v2_support.crop_transfer import (
     UnlimitedOcrCropTransfer,
 )
 from sglang.srt.models.unlimited_ocr_v2_support.document_prefetch import EarlyEmbeddings
+from sglang.srt.models.unlimited_ocr_v2_support.vision_graph import VisionGraphs
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_parallel
 
@@ -337,6 +338,9 @@ class UnlimitedOCRV2LanguageModel(nn.Module):
 class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
     """Use the v1 multimodal stack with the v2 DASH language tower."""
 
+    # Set in __init__; None runs the vision encoder eagerly.
+    _vision_graphs: Optional[VisionGraphs] = None
+
     def __init__(
         self,
         *,
@@ -350,6 +354,10 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         )
         # The image encoder; split-document prefetch fills it ahead of prefill.
         self.early_embeddings = EarlyEmbeddings(encode=self.get_image_feature)
+        # Vision batches of the common view sizes replay from CUDA graphs.
+        self._vision_graphs = VisionGraphs(
+            self._encode_ocr1_features, self._VIT_MAX_BATCH
+        )
 
     def _build_language_model(self, config, quant_config, prefix):
         # construct the DASH tower directly, without allocating a discarded v1 tower
@@ -402,6 +410,12 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
     # vision batches at eight to bound memory.
     _VIT_MAX_BATCH = 8
 
+    def _encode_vision_batch(self, images: torch.Tensor) -> torch.Tensor:
+        """One vision batch, from a CUDA graph when one fits its shape."""
+        if self._vision_graphs is None:
+            return self._encode_ocr1_features(images)
+        return self._vision_graphs(images)
+
     def _encode_ocr1_features_grouped(
         self, tiles: List[torch.Tensor]
     ) -> List[torch.Tensor]:
@@ -417,7 +431,7 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
         for _shape, idxs in groups.items():
             batch = torch.cat([tiles[i] for i in idxs], dim=0)
             feat_chunks = [
-                self._encode_ocr1_features(batch[s : s + self._VIT_MAX_BATCH])
+                self._encode_vision_batch(batch[s : s + self._VIT_MAX_BATCH])
                 for s in range(0, batch.shape[0], self._VIT_MAX_BATCH)
             ]
             feats = (
