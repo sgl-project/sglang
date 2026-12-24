@@ -915,14 +915,15 @@ class TestDSV41DeepGemm(CustomTestCase):
         self.assertEqual(seen_scales[-1], ((1, 1), (1, 1), packed1.data_ptr()))
 
         # Sliced MN-major scales with wider underlying stride(1) must repack.
+        w128 = torch.randn(128, 128).to(torch.float8_e4m3fn)
+        layer128 = SimpleNamespace(_npu_deepgemm_weight=(w128, torch.ones(128, 4)))
         parent_sf = torch.empty_strided((8, 2), (1, 8), dtype=torch.int16)
-        parent_sf.copy_(
-            torch.tensor([125, 128], dtype=torch.uint8).view(torch.int16).expand(8, 2)
-        )
-        qx4 = torch.randn(4, 64).to(torch.float8_e4m3fn)
-        apply_fp8_projection(layer, (qx1, parent_sf[:1]))
+        parent_sf.fill_(123)
+        qx1_128 = torch.randn(1, 128).to(torch.float8_e4m3fn)
+        qx4_128 = torch.randn(4, 128).to(torch.float8_e4m3fn)
+        apply_fp8_projection(layer128, (qx1_128, parent_sf[:1]))
         self.assertEqual(seen_scales[-1][:2], ((1, 2), (1, 1)))
-        apply_fp8_projection(layer, (qx4, parent_sf[:4]))
+        apply_fp8_projection(layer128, (qx4_128, parent_sf[:4]))
         self.assertEqual(seen_scales[-1][:2], ((4, 2), (1, 4)))
 
     def test_quantize_fp8_activation_shared_between_projections(self):
