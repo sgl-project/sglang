@@ -634,13 +634,13 @@ class SchedulerPPMixin:
         ====================================================================
         Stage P
         recv ith req from previous stage
+        send ith req to next stage
         pop bootstrapped reqs (PPConsensusStore + pp_sync polls)
         recv ith proxy from previous stage
         run ith batch
         recv prev (i+1) % mb_size th outputs
         process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
         release transferred reqs (PPConsensusStore + pp_sync polls)
-        send ith req to next stage
         send ith proxy to next stage
         send current stage's outputs to next stage (can be stashed and delayed to send later)
 
@@ -730,6 +730,10 @@ class SchedulerPPMixin:
 
                 if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
+                    # Before the launch, which waits on this thread for the batch's
+                    # Store pages: every stage then admits and loads at once.
+                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
+                    self._pp_send_capacity_digest()
 
                 self.process_bootstrapped_queue()
 
@@ -837,11 +841,8 @@ class SchedulerPPMixin:
                         server_is_idle = False
 
                 self.process_disagg_prefill_transfer_queue()
-                if not self.pp_group.is_last_rank:
-                    self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
-                    self._pp_send_capacity_digest()
-                    if cur_batch:
-                        self._pp_send_proxy_to_next_stage(result)
+                if cur_batch and not self.pp_group.is_last_rank:
+                    self._pp_send_proxy_to_next_stage(result)
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()

@@ -460,6 +460,7 @@ def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1):
     stage.dp_attn_adapter.maybe_prepare_mlp_sync_batch.side_effect = lambda batch: batch
 
     def forward(batch, pp_proxy_tensors):
+        record("launch")
         result = _forward_result()
         result.pp_failed_load_rids = tuple(failed_rids) if is_last_rank else ()
         return result
@@ -482,6 +483,9 @@ def _run_loop_with_load(is_last_rank, failed_rids=(), delay=1):
 
     stage._pp_process_batch_result.side_effect = process_result
     stage._pp_ingest_requests.side_effect = lambda: record("ingest")
+    stage._pp_send_reqs_to_next_stage.side_effect = lambda reqs: record("relay") or []
+    stage._pp_send_capacity_digest.side_effect = lambda: record("digest")
+    stage._pp_send_proxy_to_next_stage.side_effect = lambda result: record("proxy")
     stage.on_idle.side_effect = lambda: record("idle")
     parallel = SimpleNamespace(
         pp_rank=int(is_last_rank), pp_size=2, pp_async_batch_depth=0
@@ -533,12 +537,21 @@ class TestLocalResultWithLoad(CustomTestCase):
         self.assertIn((5, "result"), order)
         self.assertEqual([i for i, name in order if name == "idle"], [7, 9])
 
+    def test_requests_go_on_before_the_launch_waits_for_a_load(self):
+        _, _, order = _run_loop_with_load(is_last_rank=False)
+        self.assertEqual(
+            [name for i, name in order if i == 0],
+            ["ingest", "relay", "digest", "launch", "proxy"],
+        )
+        _, _, order = _run_loop_with_load(is_last_rank=True)
+        self.assertEqual([name for i, name in order if i == 0], ["ingest", "launch"])
+
     def test_a_failed_load_is_applied_before_the_result(self):
         for is_last_rank in (False, True):
             with self.subTest(is_last_rank=is_last_rank):
                 stage, _, order = _run_loop_with_load(is_last_rank, failed_rids=("a",))
                 self.assertEqual(
-                    [entry for entry in order if entry[1] not in ("ingest", "idle")],
+                    [entry for entry in order if entry[1] in ("failed a", "result")],
                     [(2, "failed a"), (2, "result")],
                 )
                 self.assertIs(stage._pending_chunked_abort_req, stage.chunked_req)
