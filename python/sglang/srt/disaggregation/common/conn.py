@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict, defaultdict
 from contextlib import nullcontext
 from typing import (
+    Callable,
     Dict,
     List,
     Literal,
@@ -2453,60 +2454,58 @@ class CommonKVManager(BaseKVManager):
             host = NetworkAddress.parse(self.dist_init_addr).resolved().host
         url = f"{NetworkAddress(host, self.bootstrap_port).to_url()}/route"
         headers = {PREFILL_GENERATION_HEADER: str(self._registered_generation)}
-        # A DELETE that arrives late or twice clears nothing (it names its generation),
-        # so one that fails is sent again, with the backoff of _register_topology_row.
-        max_retries, initial_delay = 3, 1.0
-        for attempt in range(max_retries):
-            try:
-                response = requests.delete(url, headers=headers, timeout=5)
-                if response.status_code == 200:
-                    return
-                raise RuntimeError(
-                    "Prefill could not deregister from its bootstrap server: "
-                    f"status {response.status_code}: {response.text}"
-                )
-            except Exception as e:
-                if attempt == max_retries - 1:
-                    raise
-                logger.warning(
-                    f"Prefill deregister attempt {attempt + 1}/{max_retries} failed: {e}"
-                )
-            time.sleep(
-                initial_delay * (2**attempt) * (0.75 + 0.25 * (time.monotonic() % 1))
-            )
+        # A late or duplicate DELETE clears nothing (generation-scoped): resending is safe.
+        self._bootstrap_request_with_retry(
+            lambda: requests.delete(url, headers=headers, timeout=5),
+            what="deregister from its bootstrap server",
+            max_retries=3,
+        )
 
-    def _register_topology_row(self, url: str, payload: Dict) -> None:
-        max_retries, initial_delay, max_delay = 5, 1.0, 30.0
+    def _bootstrap_request_with_retry(
+        self, send: Callable[[], requests.Response], what: str, max_retries: int
+    ) -> requests.Response:
+        """Send until 200, with jittered exponential backoff between attempts.
+        Raises RuntimeError naming the last failure when every attempt fails."""
+        initial_delay, max_delay = 1.0, 30.0
+        failure = ""
         for attempt in range(max_retries):
             try:
-                response = requests.put(url, json=payload, timeout=5)
+                response = send()
                 if response.status_code == 200:
-                    self._registered_generation = _prefill_generation_of(
-                        response.headers
-                    )
-                    logger.debug("Prefill successfully registered to bootstrap server.")
-                    return
-                logger.warning(
-                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: "
-                    f"status {response.status_code}: {response.text}"
-                )
+                    return response
+                failure = f"status {response.status_code}: {response.text}"
             except Exception as e:
                 # Walk to root cause to skip misleading urllib3 wrapper messages
                 cause = e
                 while cause.__cause__ is not None:
                     cause = cause.__cause__
-                logger.warning(
-                    f"Prefill register attempt {attempt + 1}/{max_retries} failed: {cause}"
-                )
-            if attempt == max_retries - 1:
-                break
-            delay = min(initial_delay * (2**attempt), max_delay) * (
-                0.75 + 0.25 * (time.monotonic() % 1)
+                failure = str(cause)
+            logger.warning(
+                f"Prefill {what} attempt {attempt + 1}/{max_retries} failed: {failure}"
             )
-            time.sleep(delay)
-        logger.error(
-            f"Prefill instance failed to register to bootstrap server after {max_retries} retries"
+            if attempt < max_retries - 1:
+                time.sleep(
+                    min(initial_delay * (2**attempt), max_delay)
+                    * (0.75 + 0.25 * (time.monotonic() % 1))
+                )
+        raise RuntimeError(
+            f"Prefill could not {what} after {max_retries} attempts: {failure}"
         )
+
+    def _register_topology_row(self, url: str, payload: Dict) -> None:
+        try:
+            response = self._bootstrap_request_with_retry(
+                lambda: requests.put(url, json=payload, timeout=5),
+                what="register to its bootstrap server",
+                max_retries=5,
+            )
+        except RuntimeError as e:
+            # Non-fatal: an unregistered rank is merely unroutable, while one that
+            # fails to deregister stays routable with endpoints that are gone.
+            logger.error(str(e))
+            return
+        self._registered_generation = _prefill_generation_of(response.headers)
+        logger.debug("Prefill successfully registered to bootstrap server.")
 
     def _connect(self, endpoint: str, is_ipv6: bool = False):
         with self._socket_lock:
