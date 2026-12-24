@@ -19,8 +19,10 @@ the original module path bit-for-bit.
 - attention V/proj fold: softmax rows sum to 1, so
   ``A @ (V W_v^T + b_v) W_o^T + b_o == A @ (V W_v'^T + b')``.
 
-The FLUX.2 SM103 decoder also tiles full-context attention at 65536 tokens in
-high mode. BF16 probabilities round differently from SDPA.
+On SM100+ GPUs, both decoders also replace PyTorch's SM80 fallback for the
+512-wide single-head bottleneck attention (>= 4096 tokens) with a 2D L2-resident
+tiled Tensor Core GEMM + FP32 online-softmax path under ``quality="lossless"``
+(matching or improving upon SDPA's fp64-oracle error).
 
 Install is all-or-nothing and fail-closed.
 """
@@ -341,10 +343,12 @@ def _attn_fast_forward(
     out = None
     if (
         self._sgl_wide_attention
-        and self._sgl_gate.high
         and not torch.is_grad_enabled()
         and not torch.compiler.is_compiling()
-        and query.shape == (1, 65536, 512)
+        and query.ndim == 3
+        and query.shape[0] >= 1
+        and query.shape[1] >= 4096
+        and query.shape[2] == 512
         and query.is_cuda
         and all(
             t.shape == query.shape
@@ -523,7 +527,7 @@ def maybe_optimize_flux2_vae(vae: nn.Module) -> nn.Module:
         vae,
         "FLUX.2 VAE",
         vectorize_conv_bias=arch.is_sm_at_least(10),
-        wide_attention=arch.is_sm(10, 3),
+        wide_attention=arch.is_sm_at_least(10),
     )
 
 
@@ -541,4 +545,5 @@ def maybe_optimize_autoencoder_kl(vae: nn.Module) -> nn.Module:
         vae,
         "AutoencoderKL VAE",
         vectorize_conv_bias=current_arch().is_sm_at_least(10),
+        wide_attention=current_arch().is_sm_at_least(10),
     )

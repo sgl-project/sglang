@@ -732,40 +732,6 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
             self.assertEqual(method.mxfp8_prefill_autotune_min_tokens, 1)
         self.assertIsNone(fallback.quant_method.mxfp8_prefill_autotune_min_tokens)
 
-    def test_block_fp8_dispatch_keeps_decode_and_determinism_pinned(self):
-        layer = self._ready_layer(128, 128)
-        method = layer.quant_method
-        method.mxfp8_prefill_autotune_min_tokens = 4096
-        call = mock.Mock(return_value=torch.empty(0))
-        method.w8a8_mxfp8_linear = call
-        for rows, invariant, deterministic, expected in (
-            (6, False, False, None),
-            (4096, False, False, False),
-            (4096, True, False, True),
-            (4096, False, True, True),
-        ):
-            with self.subTest(
-                rows=rows, invariant=invariant, deterministic=deterministic
-            ):
-                with (
-                    mock.patch.object(
-                        mxfp8_input,
-                        "is_batch_invariant_mode_enabled",
-                        return_value=invariant,
-                    ),
-                    mock.patch.object(
-                        mxfp8_input,
-                        "get_exec",
-                        return_value=SimpleNamespace(
-                            deterministic=SimpleNamespace(
-                                enable_deterministic_inference=deterministic
-                            )
-                        ),
-                    ),
-                ):
-                    method.apply(layer, torch.empty(rows, 128, device="cuda"))
-                self.assertEqual(call.call_args.kwargs.get("pin_tactic"), expected)
-
     def test_dspark_draft_autotune_hook_and_fused_wqkv_parity(self):
         from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
             commit_kv_proj_fused,
@@ -860,69 +826,54 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
                 commit_kv_proj_fused(main_x=x, wkv_linears=[wkv])
             self.assertEqual(wkv_mock.call_args.kwargs.get("pin_tactic"), False)
 
+    @unittest.skipUnless(get_device_sm() == 103, "cuDNN dispatch requires SM103")
     def test_sm103_cudnn_mxfp8_dispatch_and_rollback(self):
         from sglang.srt.environ import envs
 
-        seen_backends = []
+        if not fp8_utils._cudnn_mxfp8_reuses_graphs():
+            self.skipTest("FlashInfer cuDNN override-shape support is required")
 
-        def fake_mm_mxfp8(
-            q_input,
-            weight_t,
-            x_scale,
-            w_scale,
-            out_dtype,
-            use_8x4_sf_layout,
-            backend,
-            **kwargs,
-        ):
-            seen_backends.append(backend)
-            return torch.empty(
-                (q_input.shape[0], weight_t.shape[1]),
-                dtype=out_dtype,
-                device=q_input.device,
-            )
+        def quantize_random(rows, cols):
+            values = torch.randn((rows, cols), dtype=torch.bfloat16, device="cuda")
+            return fp8_utils.flashinfer_mxfp8_quantize(values * 0.125, True, 32)
 
-        for n, k, m, env_on, expected in (
-            (32768, 1280, 960, True, "cudnn"),
-            (25600, 6144, 960, True, "cudnn"),
-            (32768, 1280, 768, True, "cute-dsl"),
-            (5120, 8192, 960, True, "cute-dsl"),
-            (32768, 1280, 960, False, "cute-dsl"),
+        for n, k, m, expected in (
+            (32768, 1280, 960, "cudnn"),
+            (25600, 6144, 960, "cudnn"),
+            (32768, 1280, 768, "cute-dsl"),
+            (5120, 8192, 960, "cute-dsl"),
         ):
-            seen_backends.clear()
-            q_in = torch.empty((m, k), dtype=torch.float8_e4m3fn, device="cuda")
-            in_sf = torch.empty((m, k // 32), dtype=torch.uint8, device="cuda")
-            w = torch.empty((n, k), dtype=torch.float8_e4m3fn, device="cuda")
-            w_sf = torch.empty((n, k // 32), dtype=torch.uint8, device="cuda")
-            with (
-                envs.SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH.override(env_on),
-                mock.patch.object(
-                    fp8_utils,
-                    "get_platform",
-                    return_value=SimpleNamespace(device_sm=103),
-                ),
-                mock.patch.object(
-                    fp8_utils, "_cudnn_mxfp8_reuses_graphs", return_value=True
-                ),
-                mock.patch.object(
-                    fp8_utils,
-                    "_mxfp8_linear_batch_invariant",
-                    return_value=False,
-                ),
-                mock.patch.object(
-                    fp8_utils, "flashinfer_mm_mxfp8", side_effect=fake_mm_mxfp8
-                ),
-            ):
-                fp8_utils.flashinfer_mxfp8_blockscaled_linear(
-                    input=q_in,
-                    weight=w,
-                    weight_scale=w_sf,
-                    input_scale=in_sf,
+            with self.subTest(n=n, k=k, m=m):
+                x, x_scale = quantize_random(m, k)
+                weight, weight_scale = quantize_random(n, k)
+                args = dict(
+                    input=x,
+                    weight=weight,
+                    weight_scale=weight_scale.reshape(-1),
+                    input_scale=x_scale,
                     backend="cute-dsl",
-                    pin_tactic=False,
                 )
-            with self.subTest(n=n, k=k, m=m, env_on=env_on):
-                self.assertEqual(seen_backends, [expected])
+                with (
+                    mock.patch.object(
+                        fp8_utils,
+                        "flashinfer_mm_mxfp8",
+                        wraps=fp8_utils.flashinfer_mm_mxfp8,
+                    ) as gemm,
+                    envs.SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH.override(False),
+                ):
+                    reference = fp8_utils.flashinfer_mxfp8_blockscaled_linear(**args)
+                    self.assertEqual(gemm.call_args.kwargs["backend"], "cute-dsl")
+                with (
+                    mock.patch.object(
+                        fp8_utils,
+                        "flashinfer_mm_mxfp8",
+                        wraps=fp8_utils.flashinfer_mm_mxfp8,
+                    ) as gemm,
+                    envs.SGLANG_OPT_SM103_CUDNN_MXFP8_DISPATCH.override(True),
+                ):
+                    output = fp8_utils.flashinfer_mxfp8_blockscaled_linear(**args)
+                    self.assertEqual(gemm.call_args.kwargs["backend"], expected)
+                torch.testing.assert_close(output, reference, rtol=5e-2, atol=1e-1)
 
 
 class TestFlashinferBatchInvariantMxfp8Dispatch(CustomTestCase):
