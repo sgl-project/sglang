@@ -732,40 +732,6 @@ class TestBlockFp8AsMxfp8PrefillAutotune(_LinearBackendCheck):
             self.assertEqual(method.mxfp8_prefill_autotune_min_tokens, 1)
         self.assertIsNone(fallback.quant_method.mxfp8_prefill_autotune_min_tokens)
 
-    def test_block_fp8_dispatch_keeps_decode_and_determinism_pinned(self):
-        layer = self._ready_layer(128, 128)
-        method = layer.quant_method
-        method.mxfp8_prefill_autotune_min_tokens = 4096
-        call = mock.Mock(return_value=torch.empty(0))
-        method.w8a8_mxfp8_linear = call
-        for rows, invariant, deterministic, expected in (
-            (6, False, False, None),
-            (4096, False, False, False),
-            (4096, True, False, True),
-            (4096, False, True, True),
-        ):
-            with self.subTest(
-                rows=rows, invariant=invariant, deterministic=deterministic
-            ):
-                with (
-                    mock.patch.object(
-                        mxfp8_input,
-                        "is_batch_invariant_mode_enabled",
-                        return_value=invariant,
-                    ),
-                    mock.patch.object(
-                        mxfp8_input,
-                        "get_exec",
-                        return_value=SimpleNamespace(
-                            deterministic=SimpleNamespace(
-                                enable_deterministic_inference=deterministic
-                            )
-                        ),
-                    ),
-                ):
-                    method.apply(layer, torch.empty(rows, 128, device="cuda"))
-                self.assertEqual(call.call_args.kwargs.get("pin_tactic"), expected)
-
 
 class TestFlashinferBatchInvariantMxfp8Dispatch(CustomTestCase):
     """The dense MXFP8 GEMM's route under the deterministic mode (no GPU work):

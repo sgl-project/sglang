@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Callable, NamedTuple, Optional
 
 import torch
 
@@ -141,6 +141,17 @@ def _forward_splitkv_policy(
     return prefill_num_splits, None
 
 
+class FlashAttentionKernels(NamedTuple):
+    """Kernels ``FlashAttentionBackend`` calls in place of an FA build. Each call
+    gets the arguments of ``flash_attn_varlen_func`` / ``flash_attn_with_kvcache``
+    of the FA version the layer is routed to: ``flash_attention_v3`` for
+    version 3, ``flash_attention_v4`` for version 4 (in
+    ``sglang.kernels.ops.attention``)."""
+
+    varlen_func: Callable
+    with_kvcache_func: Callable
+
+
 @dataclass
 class FlashAttentionMetadata:
     """Metadata to be init once in the model forward pass,
@@ -241,6 +252,7 @@ class FlashAttentionBackend(AttentionBackend):
         topk=0,
         speculative_num_steps=0,
         fa_impl_ver=3,
+        kernels: Optional[FlashAttentionKernels] = None,
     ):
         super().__init__()
 
@@ -399,7 +411,13 @@ class FlashAttentionBackend(AttentionBackend):
                 f"the fa3 backend runs head_dim {model_head_dim} layers on FA4. "
                 "Use a BF16 or fp8_e4m3 KV cache."
             )
-        self._init_flash_attention_functions(device_capability)
+        if kernels is None:
+            self._init_flash_attention_functions(device_capability)
+        else:
+            # The FA3 scheduler metadata and FA4 runtime policy are the FA builds'.
+            self._get_scheduler_metadata = None
+            self._get_fa_runtime_policy = None
+            self._fa_kernels = dict.fromkeys((3, 4), kernels)
 
         # Store head info for precomputing FA3 scheduler metadata
         self.head_dim = model_runner.model_config.head_dim
@@ -1891,9 +1909,15 @@ class FlashAttentionBackend(AttentionBackend):
         if self.kv_cache_dtype_str == "auto" or self.kv_cache_is_mxfp8:
             return q, q_rope, k_rope, k_descale, v_descale
         fa4_casts_kv = ver == 4 and self.fa4_casts_fp8_kv
-        quantize_q = (
-            not fa4_casts_kv and layer.head_dim <= 256 and (not is_prefill or ver != 4)
-        )
+        quantize_q = not fa4_casts_kv and layer.head_dim <= 256
+        if quantize_q and is_prefill and ver == 4:
+            # FA4 takes Q in the K/V dtype and reads the FP8 cache on SM100 only; the
+            # skip-KV-cache and MLA MHA prefills attend the batch's BF16 k/v instead.
+            quantize_q = (
+                self.device_capability[0] == 10
+                and not self.fa_skip_kv_cache
+                and not self.use_mla
+            )
         if (fa4_casts_kv or quantize_q) and layer.k_scale is not None:
             descale_shape = (logical_batch_size, kv_head_num)
             k_descale = layer.k_scale.expand(descale_shape)
@@ -3584,6 +3608,10 @@ class FlashAttentionBackend(AttentionBackend):
                     "cache_seqlens"
                 ][:bs]
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                if self._decode_uses_static_max_seqlen_k:
+                    # A verify takes the decode SplitKV plan on this runtime,
+                    # and the graph bakes it: plan on the replay bound, as decode does.
+                    metadata.max_seq_len_k = self.max_kv_len
                 metadata.cu_seqlens_q = self.target_verify_metadata["cu_seqlens_q"][
                     : bs + 1
                 ]
@@ -3950,8 +3978,7 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k keeps the value bound with the buffers.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
