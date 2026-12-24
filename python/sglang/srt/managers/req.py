@@ -557,6 +557,10 @@ class Req(ReqDllmMixin):
         self.m31_draft_prefix_cap = None
         # Where the part of that prefix PP0 found in the store starts, or None.
         self.external_cache_store_start: Optional[int] = None
+        # How much of the prefix the store holds from token 0 on: what a stage
+        # loads once its device prefix is evicted before admission. None when
+        # PP0 did not probe it.
+        self.external_cache_store_prefix: Optional[int] = None
         # Prefix end whose load verdict the PP ring still owes this request.
         self.pp_linker_verdict_end = 0
         self.pp_linker_verdict_pending = False

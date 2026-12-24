@@ -33,6 +33,7 @@ NUM_ROWS = 4
 class _Req:
     owner_list = None
     pp_linker_verdict_pending = False
+    m31_draft_restore_tokens = 0
 
     def __init__(
         self,

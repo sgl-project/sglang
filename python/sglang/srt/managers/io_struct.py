@@ -1408,6 +1408,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Append fields to preserve positional IPC compatibility with the Rust frontend.
     decision_layout: Optional[List[int]] = None
     m31_draft_prefix_cap: Optional[int] = None
+    # Internal PP handoff: see Req.external_cache_store_prefix.
+    external_cache_store_prefix: Optional[int] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

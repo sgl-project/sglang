@@ -198,6 +198,7 @@ class TestDraftBoundaryObservation(unittest.TestCase):
         start=4096,
         admitted=None,
         select_earlier=False,
+        stored=None,
     ):
         import sglang.srt.managers.scheduler as sched
         from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
@@ -216,6 +217,7 @@ class TestDraftBoundaryObservation(unittest.TestCase):
             _compute_max_prefix_len=Mock(return_value=9500),
             m31_draft_restore_tokens=0,
             external_cache_store_start=start,
+            external_cache_store_prefix=stored,
             host_loaded_length=0,
         )
         keys = set(state_keys(req, images))
@@ -270,6 +272,9 @@ class TestDraftBoundaryObservation(unittest.TestCase):
                 )
                 self.assertEqual(
                     peer.external_cache_hit_length, req.external_cache_hit_length
+                )
+                self.assertEqual(
+                    peer.external_cache_store_prefix, req.external_cache_store_prefix
                 )
                 self.assertEqual(
                     Req.pp_linker_owed_verdict_end(peer),
@@ -349,6 +354,47 @@ class TestDraftBoundaryObservation(unittest.TestCase):
                 self.assertEqual(
                     stats["admit"]["checkpoint"], int(images[-1] == target)
                 )
+
+    def test_partial_store_prefix_leaves_a_draft_window_to_rebuild(self):
+        # (checkpoints, target, stored) -> stored length published to every stage.
+        for images, target, stored, expected in (
+            ([8192], 8192, 8192, 8192),  # Whole: the checkpoint applies.
+            ([8192], 8192, 7680, 5248),  # Short of it: rebuild from safe.
+            ([8192], 8192, 4992, 4992),
+            ([9216], 8192, 6144, 6144),  # Boundary already clipped to safe.
+            ([8192], 8192, None, 0),
+        ):
+            with self.subTest(stored=stored):
+                wire, _ = self._arrival(
+                    images, target, stored=stored, select_earlier=True
+                )
+                self.assertEqual(wire.external_cache_store_prefix, expected)
+
+    def test_unreachable_checkpoint_is_dropped_inside_the_rebuild_window(self):
+        from sglang.srt.managers.scheduler import Scheduler
+
+        # Safe rebuild is 5,248 and the checkpoint is at 8,192.
+        for prefix, loaded, slot, dropped in (
+            (8192, 0, None, False),
+            (0, 8192, None, False),
+            (6144, 0, None, True),
+            (4096, 2048, None, True),
+            (5248, 0, None, False),
+            (0, 0, None, False),
+            (6144, 0, 3, False),  # A running chunk keeps its draft history.
+        ):
+            with self.subTest(prefix=prefix, loaded=loaded, slot=slot):
+                req = SimpleNamespace(
+                    origin_input_ids=range(9501),
+                    m31_draft_restore_tokens=8192,
+                    m31_draft_prefix_cap=8192,
+                    prefix_len=prefix,
+                    host_hit_length=loaded,
+                    kv=SimpleNamespace(req_pool_idx=slot),
+                )
+                self.assertEqual(Scheduler._drop_unreachable_draft(req), dropped)
+                self.assertEqual(req.m31_draft_restore_tokens, 0 if dropped else 8192)
+                self.assertEqual(req.m31_draft_prefix_cap, 5248 if dropped else 8192)
 
     def test_anchor_loss_excludes_prefix_clipped_to_device(self):
         _, stats = self._arrival([9216], 8192, start=6144, admitted=4096)

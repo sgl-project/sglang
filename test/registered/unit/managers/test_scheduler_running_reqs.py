@@ -186,6 +186,7 @@ class TestRunningReqsHooks(CustomTestCase):
             beam_group=None,
             init_next_round_input=Mock(),
             kv=SimpleNamespace(holds_mamba=False),
+            m31_draft_restore_tokens=0,
         )
 
         class _Adder(PrefillAdder):

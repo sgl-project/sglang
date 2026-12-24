@@ -591,44 +591,26 @@ class UnifiedCacheLinkerWrapper:
             self._warn_missing_pp_boundary()
             return result
         if known_hit_len is not None:
-            key = key[:known_hit_len]
-        if device_hit_len >= len(key):
-            return result
-        if known_hit_len is not None:
-            # PP0 probed the store only from where its device prefix ended; a
-            # tail starting before that is recomputed, never loaded unprobed.
-            store_start = req.external_cache_store_start
-            if store_start is None or device_hit_len < store_start:
-                return result
-
-        tail_hashes = self._tail_hashes(key, result, device_hit_len)
-        if not tail_hashes:
-            return result
-
-        lookup_transfers = []
-        for component in self._components:
-            transfer = component.build_external_linker_transfer(
-                LinkerTransferPhase.LOOKUP, None, tail_hashes
-            )
-            if transfer is None:
-                return result
-            lookup_transfers.append(transfer)
-        prepared = _PreparedIngressMatch(
-            req=req,
-            key=key,
-            result=result,
-            device_hit_len=device_hit_len,
-            tail_hashes=list(tail_hashes),
-            transfers=lookup_transfers,
+            return self._match_published(key[:known_hit_len], req, result)
+        resident = self._resident_hashes(result)
+        tail_hashes = (
+            self._tail_hashes(key, result, device_hit_len)
+            if device_hit_len < len(key)
+            else []
         )
-        if known_hit_len is not None:
-            return self._apply_prepared_match(prepared, len(tail_hashes))
+        if not tail_hashes:
+            self._probe_store(req, resident)
+            return result
+
+        prepared = self._prepare_match(key, req, result, tail_hashes)
+        if prepared is None:
+            return result
         if self._ingress_match_capture is not None:
             self._ingress_match_capture.append(prepared)
             return result
 
         # Tail-relative: page 0 of `tail_hashes` is the first uncached page.
-        restorable = self.cache_linker.lookup(rid=req.rid, transfers=lookup_transfers)
+        restorable = self._probe_store(req, resident, prepared.transfers)
         hit_pages, longest_pages = self._sync_restorable_prefix(
             restorable, num_pages=len(tail_hashes), device_hit_pages=0
         )
@@ -638,6 +620,108 @@ class UnifiedCacheLinkerWrapper:
             )
         self._record_lookup(len(tail_hashes) * page, hit_pages * page)
         return self._apply_prepared_match(prepared, hit_pages)
+
+    def _match_published(
+        self, key: RadixKey, req: Req, result: MatchResult
+    ) -> MatchResult:
+        """Match within the boundary PP0 published, without another probe.
+
+        Every stage runs this against a mirrored tree and must reach the same
+        prefix, so it may only use what was published with the request.
+        """
+        device_hit_len = result.device_prefix_len
+        if device_hit_len >= len(key):
+            return result
+        store_start = req.external_cache_store_start
+        evicted = store_start is None or device_hit_len < store_start
+        if evicted:
+            # The device prefix PP0 saw at arrival is gone. Only the part of it
+            # that PP0 also found in the store can be loaded instead.
+            key = key[: req.external_cache_store_prefix or 0]
+            if device_hit_len >= len(key):
+                return result
+        tail_hashes = self._tail_hashes(key, result, device_hit_len)
+        if not tail_hashes:
+            return result
+        prepared = self._prepare_match(key, req, result, tail_hashes)
+        if prepared is None:
+            return result
+        matched = self._apply_prepared_match(prepared, len(tail_hashes))
+        if evicted and self.has_hit(req.rid):
+            # No verdict, or one for a later position, was owed at arrival. The
+            # first forward is the one that consumes this load.
+            req.pp_linker_verdict_end = device_hit_len + matched.host_hit_length
+        return matched
+
+    def _prepare_match(
+        self, key: RadixKey, req: Req, result: MatchResult, tail_hashes: list[str]
+    ) -> Optional[_PreparedIngressMatch]:
+        transfers = self._lookup_transfers(tail_hashes)
+        if transfers is None:
+            return None
+        return _PreparedIngressMatch(
+            req=req,
+            key=key,
+            result=result,
+            device_hit_len=result.device_prefix_len,
+            tail_hashes=list(tail_hashes),
+            transfers=transfers,
+        )
+
+    def _lookup_transfers(self, hashes: list[str]) -> Optional[list[PoolTransfer]]:
+        transfers = [
+            component.build_external_linker_transfer(
+                LinkerTransferPhase.LOOKUP, None, hashes
+            )
+            for component in self._components
+        ]
+        return None if any(transfer is None for transfer in transfers) else transfers
+
+    def _resident_hashes(self, result: MatchResult) -> list[str]:
+        """Storage hashes of the device prefix PP0 matched at arrival, or none
+        when it should not probe them.
+
+        A request can wait longer than its prefix stays on device, and no stage
+        may probe again by then, so PP0 learns at arrival what the store could
+        supply instead. Only the FULL pool restores at any page of a prefix.
+        """
+        cache = self.cache
+        if (
+            cache.pp_size == 1
+            or not result.device_prefix_len
+            or self._ingress_match_capture is not None
+            or set(cache.tree_components) != {ComponentType.FULL}
+        ):
+            return []
+        node = result.last_device_node
+        hashes = [
+            *cache.tree_core.get_prefix_hash_values(node),
+            *cache.tree_core.get_hash_values(node),
+        ]
+        # A node inserted without hashes leaves a gap no lookup could name.
+        return (
+            hashes if len(hashes) * cache.page_size == result.device_prefix_len else []
+        )
+
+    def _probe_store(
+        self,
+        req: Req,
+        resident: list[str],
+        tail: Optional[list[PoolTransfer]] = None,
+    ) -> list[int]:
+        """Look up ``tail``, and in the same round the device prefix before it,
+        recording how much of that prefix the store holds."""
+        if not resident:
+            return self.cache_linker.lookup(rid=req.rid, transfers=tail) if tail else []
+        groups = [(req.rid, self._lookup_transfers(resident))]
+        if tail:
+            groups.append((req.rid, tail))
+        held, *restorable = self.cache_linker.lookup_many(groups)
+        pages, _ = self._sync_restorable_prefix(
+            held, num_pages=len(resident), device_hit_pages=0
+        )
+        req.external_cache_store_prefix = pages * self.cache.page_size
+        return restorable[0] if restorable else []
 
     def _apply_prepared_match(
         self, prepared: _PreparedIngressMatch, hit_pages: int
@@ -655,6 +739,10 @@ class UnifiedCacheLinkerWrapper:
                 prepared.device_hit_len + hit_pages * page,
             )
             req.external_cache_store_start = prepared.device_hit_len
+            if req.external_cache_store_prefix == prepared.device_hit_len:
+                # The store holds the device prefix whole, so it reaches as far
+                # as the tail found behind it.
+                req.external_cache_store_prefix = req.external_cache_hit_length
         if hit_pages == 0:
             return result
         hit_tokens = hit_pages * page

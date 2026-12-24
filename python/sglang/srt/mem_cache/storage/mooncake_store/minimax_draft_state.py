@@ -236,9 +236,17 @@ class DraftSnapshots:
             # before the verdict may still reach the exact checkpoint. On
             # crossing it, reject unless we can rebuild the entire window.
             if wanted and prefix < wanted <= req.extend_end:
-                return req.m31_draft_initialized_from <= rebuild_at(
-                    len(req.origin_input_ids)
-                )
+                safe = rebuild_at(len(req.origin_input_ids))
+                if req.m31_draft_initialized_from > safe:
+                    logger.warning(
+                        "M3.1 draft window cannot be rebuilt: rid=%s prefix=%d "
+                        "safe=%d checkpoint=%d; the request is aborted",
+                        getattr(req, "rid", None),
+                        req.m31_draft_initialized_from,
+                        safe,
+                        wanted,
+                    )
+                    return False
             return True
         if self.waits is not None:
             start = time.perf_counter()

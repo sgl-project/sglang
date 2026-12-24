@@ -65,8 +65,35 @@ class TestStoreObserver(unittest.TestCase):
                 anchor_losses=1,
                 lost_device=384,
                 checkpoint=1,
+                reloaded=0,
+                reloads=0,
             ),
         )
+
+    def test_admission_counts_store_loads_that_replace_an_evicted_prefix(self):
+        # (start, loaded, admitted) of a request frozen at 512.
+        for start, loaded, admitted, reloaded in (
+            (None, 512, 512, 512),
+            (None, 128, 512, 128),
+            (256, 512, 512, 256),
+            (256, 256, 512, 0),
+            (None, 0, 512, 0),
+        ):
+            with self.subTest(start=start, loaded=loaded):
+                observer = pp.StoreObserver(0, 64)
+                observer.admission(
+                    SimpleNamespace(
+                        external_cache_hit_length=512,
+                        external_cache_store_start=start,
+                        prefix_len=admitted,
+                        host_loaded_length=loaded,
+                        m31_draft_restore_tokens=0,
+                    )
+                )
+                total = observer.totals["admit"]
+                self.assertEqual(total["reloaded"], reloaded)
+                self.assertEqual(total["reloads"], int(reloaded > 0))
+                self.assertEqual(total["lost"], 0)
 
 
 class TestDraftOverlap(unittest.TestCase):

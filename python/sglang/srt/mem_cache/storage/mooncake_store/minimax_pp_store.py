@@ -74,6 +74,9 @@ class StoreObserver:
         has_tail = start is not None and frozen > start
         anchor_lost = has_tail and admitted - loaded < start and lost > 0
         tail_lost = min(lost, frozen - start) if anchor_lost else 0
+        # Loaded in place of a device prefix that was evicted since arrival.
+        resident = min(frozen if start is None else start, admitted)
+        reloaded = max(0, resident - (admitted - loaded))
         self.record(
             "admit",
             frozen=frozen,
@@ -84,6 +87,8 @@ class StoreObserver:
             lost_anchor=lost if anchor_lost else 0,
             lost_anchor_tail=tail_lost,
             anchor_losses=int(anchor_lost),
+            reloaded=reloaded,
+            reloads=int(reloaded > 0),
             checkpoint=int(bool(req.m31_draft_restore_tokens)),
         )
         sample = getattr(req, "_m31_boundary_sample", None)

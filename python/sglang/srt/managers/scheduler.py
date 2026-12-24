@@ -4418,6 +4418,7 @@ class Scheduler(
         if get_parallel().pp_rank != 0:
             req.external_cache_hit_length = recv_req.external_cache_hit_length
             req.external_cache_store_start = recv_req.external_cache_store_start
+            req.external_cache_store_prefix = recv_req.external_cache_store_prefix
             # Matching mutates the tree, so every stage replays PP0's arrival match.
             req.init_next_round_input(self.tree_cache, cow_mamba=False)
             if earlier is not None:
@@ -4459,6 +4460,31 @@ class Scheduler(
             req.external_cache_hit_length = min(
                 req.external_cache_hit_length or 0, req.m31_draft_prefix_cap
             )
+        if (req.external_cache_store_prefix or 0) < req.external_cache_hit_length:
+            # A load that stops short of the boundary has no checkpoint there.
+            # Leave the draft a whole window to rebuild.
+            req.external_cache_store_prefix = min(
+                req.external_cache_store_prefix or 0, safe
+            )
+
+    @staticmethod
+    def _drop_unreachable_draft(req: Req) -> bool:
+        """Give up a draft checkpoint this admission cannot reach, when the prefix
+        it does reach is too long to rebuild the draft window behind it. True when
+        the request has to be matched again below that window."""
+        wanted = req.m31_draft_restore_tokens
+        if not wanted or req.kv.req_pool_idx is not None:
+            return False
+        from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
+            rebuild_at,
+        )
+
+        safe = rebuild_at(len(req.origin_input_ids))
+        if not safe < req.prefix_len + req.host_hit_length < wanted:
+            return False
+        req.m31_draft_restore_tokens = 0
+        req.m31_draft_prefix_cap = safe
+        return True
 
     @staticmethod
     def _publish_pp_linker_boundary(req: Req, recv_req) -> None:
@@ -4480,6 +4506,7 @@ class Scheduler(
         Scheduler._finalize_m31_boundary(req)
         recv_req.external_cache_hit_length = req.external_cache_hit_length
         recv_req.external_cache_store_start = req.external_cache_store_start
+        recv_req.external_cache_store_prefix = req.external_cache_store_prefix
         req.pp_external_boundary_frozen = True
 
     def _can_batch_linker_ingress_request(self, recv_req) -> bool:
@@ -5875,6 +5902,10 @@ class Scheduler(
                 self.token_to_kv_pool_allocator
             )
             req.init_next_round_input(self.tree_cache, defer_cow_slot=defer_cow_slot)
+            if self._drop_unreachable_draft(req):
+                req.init_next_round_input(
+                    self.tree_cache, defer_cow_slot=defer_cow_slot
+                )
             if adder.should_defer(req):
                 if defer_cow_slot:
                     self._drop_unadmitted_match(req)
