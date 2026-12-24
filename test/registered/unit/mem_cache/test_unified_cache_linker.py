@@ -261,7 +261,7 @@ class TestMooncakePrefetch(CustomTestCase):
         assert future.result(timeout=5) == [1, 3]
         linker.lookup.assert_called_once()
 
-    def _linker(self, read):
+    def _linker(self, read, pools=(PoolName.KV,)):
         linker = MooncakeDirectLinker.__new__(MooncakeDirectLinker)
         linker.load_mode = "prefetch"
         linker.staging = None
@@ -277,17 +277,20 @@ class TestMooncakePrefetch(CustomTestCase):
             linker.offload_results,
         ) = (Queue() for _ in range(4))
         buffers = [torch.zeros((8, 2), dtype=torch.uint8) for _ in range(2)]
-        pool = DevicePoolEntry(
-            name=PoolName.KV,
-            indices_from_pool=PoolName.KV,
-            device_pool=None,
-            components=[buffers],
-            layer_mapping={0: 0, 1: 1},
-            page_size=2,
-            rows_are_pages=False,
-        )
-        linker.pools = {PoolName.KV: pool}
-        linker.pool_group = DevicePoolGroup([pool], 2, page_size=2)
+        entries = [
+            DevicePoolEntry(
+                name=name,
+                indices_from_pool=PoolName.KV,
+                device_pool=None,
+                components=[buffers],
+                layer_mapping={0: 0, 1: 1},
+                page_size=2,
+                rows_are_pages=False,
+            )
+            for name in pools
+        ]
+        linker.pools = {entry.name: entry for entry in entries}
+        linker.pool_group = DevicePoolGroup(entries, 2, page_size=2)
         # Keep real pointer packing and byte-count validation; fake only transport.
         linker.storage = MooncakeStore.__new__(MooncakeStore)
         linker.storage.registered_pools = linker.pools
@@ -370,6 +373,21 @@ class TestMooncakePrefetch(CustomTestCase):
         for layer, buffer in enumerate(buffers):
             assert buffer[4:].tolist() == [[layer + 1] * 2] * 4
             assert not torch.any(buffer[:4])
+
+    def test_a_request_reads_all_its_pools_in_one_batch(self):
+        reads = []
+
+        def read(keys, pointers, sizes):
+            reads.append((len(keys), [len(item) for item in pointers]))
+            return [sum(item) for item in sizes]
+
+        linker, _ = self._linker(read, pools=(PoolName.KV, PoolName.DRAFT))
+        linker.storage._get_hybrid_page_component_keys = lambda keys, transfer: (
+            [f"{key}_{transfer.name}" for key in keys],
+            1,
+        )
+        assert self._prefetch(linker, indices=(2, 3)).result(timeout=5)
+        assert reads == [(2, [2, 2])]
 
     def test_short_read_or_exception_returns_failure(self):
         for failure in ("short", "exception"):

@@ -581,23 +581,32 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             finally:
                 self.storage.store.batch_get_session_end(keys)
             return True
+        # One read for every pool: the Store plans it in one round trip, and the
+        # pools' transfers overlap.
+        keys, ptrs, sizes = [], [], []
         for transfer in transfers:
-            keys, multiplier = self.storage._get_hybrid_page_component_keys(
+            pool_keys, multiplier = self.storage._get_hybrid_page_component_keys(
                 list(transfer.keys), transfer
             )
-            keys = self.storage._tag_keys(keys)
-            ptrs, sizes = self.storage._build_pool_buffer_meta(
+            pool_keys = self.storage._tag_keys(pool_keys)
+            pool_ptrs, pool_sizes = self.storage._build_pool_buffer_meta(
                 self.pools[transfer.name],
                 transfer.host_indices,
-                keys,
+                pool_keys,
                 multiplier,
                 None,
             )
-            received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
-            # Require every byte of every layer, including short reads.
-            if list(received) != [sum(s) if isinstance(s, list) else s for s in sizes]:
-                return False
-        return True
+            keys.extend(pool_keys)
+            ptrs.extend(pool_ptrs)
+            sizes.extend(pool_sizes)
+        if any(isinstance(ptr, list) for ptr in ptrs):
+            ptrs = [ptr if isinstance(ptr, list) else [ptr] for ptr in ptrs]
+            sizes = [size if isinstance(size, list) else [size] for size in sizes]
+        received = self.storage._get_batch_zero_copy_impl(keys, ptrs, sizes)
+        # Require every byte of every layer, including short reads.
+        return list(received) == [
+            sum(size) if isinstance(size, list) else size for size in sizes
+        ]
 
     def cancel_queued_load(self, rid: str) -> bool:
         return self.pending_loads.pop(rid, None) is not None
