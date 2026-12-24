@@ -249,18 +249,18 @@ Top-level arguments that tune how safetensors weights are read, independent of `
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>—</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--weight-loader-cooperative</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cooperative load: each safetensors shard is read by one rank of the TP group and shared with the others over the GPU interconnect, instead of every rank reading every shard. See <a href="#cooperative-load">Cooperative load</a>.</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>off</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--weight-loader-cooperative"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CooperativeLoad (<code>auto</code> / <code>on</code> / <code>off</code>): each safetensors shard is read by one rank of the TP group and shared with the others over the GPU interconnect, instead of every rank reading every shard. See <a href="#cooperative-load">Cooperative load</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>auto</code></td>
     </tr>
   </tbody>
 </table>
 
 ### Cooperative load
 
-With `--weight-loader-cooperative`, shard `i` is read only by rank `i % tp_size` of the TP group. That rank reads the shard in parallel chunks across independent file descriptors and streams it to its GPU through reusable pinned bounce buffers, and the group shares it over the GPU interconnect. Every rank then loads its slice from its GPU copy. The TP group spans all ranks under TP, TP x EP and DP attention with EP (DEP), so all of these read each shard once per group; separate `--dp-size` replicas each read the checkpoint.
+With `--weight-loader-cooperative` (`auto` by default, or `on` / `off`), shard `i` is read only by rank `i % tp_size` of the TP group. That rank reads the shard in parallel chunks across independent file descriptors and streams it to its GPU through reusable pinned bounce buffers, and the group shares it over the GPU interconnect. Every rank then loads its slice from its GPU copy. The TP group spans all ranks under TP, TP x EP and DP attention with EP (DEP), so all of these read each shard once per group; separate `--dp-size` replicas each read the checkpoint.
 
-It is used for the startup load of models whose `load_weights` consumes the weights as a stream, keeping no tensor after copying it: a model opts in by decorating `load_weights` with `streams_checkpoint_weights` (`DeepseekV2ForCausalLM` / DeepSeek-V3 / `DeepseekV4ForCausalLM` and their NextN drafts, `GlmMoeDsaForCausalLM` and `GlmMoeDsaForCausalLMNextN`, and `NemotronHForCausalLM`). GLM-5.3 (`Glm5NextForConditionalGeneration` and `Glm5NextForConditionalGenerationNextN`), other unmarked models, runtime weight updates, and checkpoints with a dtype the loader does not parse still use the default loader.
+In `auto` mode (default), CooperativeLoad activates automatically for verified `(model, parallelism, target)` combinations when every TP rank has enough free GPU memory for a broadcast shard (`DeepseekV4ForCausalLM`, `GlmMoeDsaForCausalLM`, and their NextN drafts on multi-node CUDA; `NemotronHForCausalLM` on single- and multi-node CUDA). With `on`, it is used for the startup load of any model whose `load_weights` is decorated with `streams_checkpoint_weights` (`DeepseekV2ForCausalLM` / DeepSeek-V3 / `DeepseekV4ForCausalLM` and their NextN drafts, `GlmMoeDsaForCausalLM` and `GlmMoeDsaForCausalLMNextN`, and `NemotronHForCausalLM`). GLM-5.3 (`Glm5NextForConditionalGeneration` and `Glm5NextForConditionalGenerationNextN`), other unmarked models, runtime weight updates, and checkpoints with a dtype the loader does not parse still use the default loader. Pass `--weight-loader-cooperative off` to force the default loader.
 
 It helps most for large checkpoints on local disks or shared storage: on 8 GPUs over two nodes, the main-model load of DeepSeek-V4-Pro drops from 45-55 s to 14-15 s and each node reads about half as much from disk. Loaded weights are identical to the default loader. When free VRAM cannot hold a read-ahead shard alongside the broadcast buffer, cooperative load falls back to pageable host read-ahead (bounded by `max_inflight_bytes`) plus pinned-bounce H2D.
 

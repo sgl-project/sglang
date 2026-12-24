@@ -629,6 +629,9 @@ class DefaultModelLoader(BaseModelLoader):
         load may use --weight-loader-cooperative (see streams_checkpoint_weights).
         Deferred: it may read model state that only a constructed model has."""
 
+        model_class_name: Optional[str] = None
+        """Model class name used to check the CooperativeLoad auto-enable table."""
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -647,6 +650,7 @@ class DefaultModelLoader(BaseModelLoader):
                 streams_checkpoint_weights=functools.partial(
                     model_streams_checkpoint_weights, model
                 ),
+                model_class_name=type(model).__name__,
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -928,11 +932,14 @@ class DefaultModelLoader(BaseModelLoader):
 
             # Decided before the per-rank prefetch fallback below: the cooperative
             # loader is collective, so the whole TP group must take it together.
+            cooperative_mode = get_model().weight_loader_cooperative
             cooperative_group = (
                 _cooperative_load_group(
-                    source=source, hf_weights_files=hf_weights_files
+                    source=source,
+                    hf_weights_files=hf_weights_files,
+                    mode=cooperative_mode,
                 )
-                if allow_cooperative and get_model().weight_loader_cooperative
+                if allow_cooperative and cooperative_mode != "off"
                 else None
             )
 
@@ -1893,19 +1900,121 @@ class DummyModelLoader(BaseModelLoader):
         return model.eval()
 
 
+@dataclasses.dataclass(frozen=True)
+class _CooperativeLoadAutoRule:
+    """A verified (model, parallelism, target) combination where CooperativeLoad
+    is enabled automatically under ``--weight-loader-cooperative=auto``."""
+
+    model_classes: frozenset[str]
+    targets: frozenset[str]
+    min_tp_size: int = 2
+    min_nnodes: int = 1
+
+
+# Safety margin above the largest shard size required across all TP ranks to
+# avoid OOM when allocating the GPU broadcast receive buffer.
+_COOPERATIVE_BROADCAST_VRAM_MARGIN_BYTES = 1 << 30
+
+# Verified (model x parallelism x target) table where CooperativeLoad is
+# enabled by default under --weight-loader-cooperative=auto.
+# TODO(@yz-wqf): Add more verified model families, parallelism layouts
+# (including TP=1), and hardware targets to this table as they are validated.
+_COOPERATIVE_LOAD_AUTO_RULES: Tuple[_CooperativeLoadAutoRule, ...] = (
+    # Multi-node TP / TPxEP / DEP: cuts per-node disk reads by 1/nnodes.
+    _CooperativeLoadAutoRule(
+        model_classes=frozenset(
+            {
+                "DeepseekV4ForCausalLM",
+                "DeepseekV4ForCausalLMNextN",
+                "GlmMoeDsaForCausalLM",
+                "GlmMoeDsaForCausalLMNextN",
+            }
+        ),
+        targets=frozenset({"cuda"}),
+        min_tp_size=2,
+        min_nnodes=2,
+    ),
+    # Single-node and multi-node TP.
+    _CooperativeLoadAutoRule(
+        model_classes=frozenset({"NemotronHForCausalLM"}),
+        targets=frozenset({"cuda"}),
+        min_tp_size=2,
+        min_nnodes=1,
+    ),
+)
+
+
+def _cooperative_load_target() -> Optional[str]:
+    """Return the hardware target key for CooperativeLoad, or None if unsupported."""
+    if not (torch.cuda.is_available() and current_platform.is_cuda()):
+        return None
+    if getattr(current_platform, "is_integrated_gpu", False):
+        return None
+    return "cuda"
+
+
+def _matches_cooperative_auto_rules(
+    *,
+    model_class_name: Optional[str],
+    tp_size: int,
+    nnodes: int,
+    target: Optional[str],
+) -> bool:
+    if model_class_name is None or target is None:
+        return False
+    return any(
+        model_class_name in rule.model_classes
+        and target in rule.targets
+        and tp_size >= rule.min_tp_size
+        and nnodes >= rule.min_nnodes
+        for rule in _COOPERATIVE_LOAD_AUTO_RULES
+    )
+
+
+def _has_group_vram_for_cooperative(group, hf_weights_files: List[str]) -> bool:
+    """True when every rank in ``group`` has enough free VRAM for the largest
+    shard's GPU broadcast buffer plus safety headroom (collective MIN)."""
+    if not hf_weights_files:
+        return True
+    max_shard_bytes = max(os.path.getsize(path) for path in hf_weights_files)
+    needed = max_shard_bytes + _COOPERATIVE_BROADCAST_VRAM_MARGIN_BYTES
+    device = torch.device("cuda", torch.cuda.current_device())
+    free_vram, _ = torch.cuda.mem_get_info(device)
+    if group.device_group is not None:
+        free_tensor = torch.tensor([free_vram], dtype=torch.int64, device=device)
+        torch.distributed.all_reduce(
+            free_tensor, op=torch.distributed.ReduceOp.MIN, group=group.device_group
+        )
+        free_vram = int(free_tensor.item())
+    return free_vram >= needed
+
+
 def _cooperative_load_group(
-    *, source: DefaultModelLoader.Source, hf_weights_files: List[str]
+    *,
+    source: DefaultModelLoader.Source,
+    hf_weights_files: List[str],
+    mode: str = "on",
 ):
     """The TP group that splits shard reads under --weight-loader-cooperative, or
-    None when the model does not stream its weights, there is nobody to share
-    with, or the shards cannot be parsed."""
-    if not (torch.cuda.is_available() and model_parallel_is_initialized()):
+    None when disabled, not matched in ``auto`` mode, the model does not stream
+    its weights, VRAM is insufficient, or the shards cannot be parsed."""
+    if mode == "off":
+        return None
+    target = _cooperative_load_target()
+    if target is None or not model_parallel_is_initialized():
         return None
     group = get_tp_group()
     # TODO(@yz-wqf): Support TP=1 (single-GPU) in the future so single-rank
     # loads can also use multi-fd chunked reads and streaming pinned-bounce H2D
     # without a collective broadcast.
     if group.world_size <= 1:
+        return None
+    if mode == "auto" and not _matches_cooperative_auto_rules(
+        model_class_name=source.model_class_name,
+        tp_size=group.world_size,
+        nnodes=get_parallel().nnodes,
+        target=target,
+    ):
         return None
     if not (
         source.streams_checkpoint_weights is not None
@@ -1914,10 +2023,18 @@ def _cooperative_load_group(
         reason = "the model's load_weights does not stream its weights"
     else:
         reason = cooperative_load_unsupported_reason(hf_weights_files)
+    if reason is None and not _has_group_vram_for_cooperative(group, hf_weights_files):
+        reason = "insufficient free GPU memory for a full-shard broadcast buffer"
     if reason is not None:
-        logger.info(
-            "--weight-loader-cooperative: using the default loader (%s).", reason
-        )
+        if mode == "on":
+            logger.info(
+                "--weight-loader-cooperative: using the default loader (%s).", reason
+            )
+        else:
+            logger.debug(
+                "--weight-loader-cooperative=auto: using the default loader (%s).",
+                reason,
+            )
         return None
     return group
 

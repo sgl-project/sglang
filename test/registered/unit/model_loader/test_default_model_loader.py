@@ -337,6 +337,113 @@ class TestCooperativeReadAhead(CustomTestCase):
             )
 
 
+class TestCooperativeAutoSelection(CustomTestCase):
+    def test_auto_rules_match_verified_combinations_only(self):
+        self.assertTrue(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="DeepseekV4ForCausalLM",
+                tp_size=8,
+                nnodes=2,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="DeepseekV4ForCausalLM",
+                tp_size=8,
+                nnodes=1,
+                target="cuda",
+            )
+        )
+        self.assertTrue(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="NemotronHForCausalLM",
+                tp_size=8,
+                nnodes=1,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="NemotronHForCausalLM",
+                tp_size=1,
+                nnodes=1,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="LlamaForCausalLM",
+                tp_size=8,
+                nnodes=2,
+                target="cuda",
+            )
+        )
+        self.assertFalse(
+            loader_mod._matches_cooperative_auto_rules(
+                model_class_name="NemotronHForCausalLM",
+                tp_size=8,
+                nnodes=2,
+                target=None,
+            )
+        )
+
+    def test_group_selection_respects_mode_and_vram_guard(self):
+        group = SimpleNamespace(world_size=8, device_group=None)
+        source = loader_mod.DefaultModelLoader.Source(
+            model_or_path="/tmp/fake",
+            revision=None,
+            streams_checkpoint_weights=lambda: True,
+            model_class_name="NemotronHForCausalLM",
+        )
+        with (
+            patch.object(loader_mod, "_cooperative_load_target", return_value="cuda"),
+            patch.object(
+                loader_mod, "model_parallel_is_initialized", return_value=True
+            ),
+            patch.object(loader_mod, "get_tp_group", return_value=group),
+            patch.object(
+                loader_mod, "get_parallel", return_value=SimpleNamespace(nnodes=1)
+            ),
+            patch.object(
+                loader_mod, "cooperative_load_unsupported_reason", return_value=None
+            ),
+        ):
+            with patch.object(
+                loader_mod, "_has_group_vram_for_cooperative", return_value=True
+            ):
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="off"
+                    )
+                )
+                self.assertIs(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="auto"
+                    ),
+                    group,
+                )
+                self.assertIs(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="on"
+                    ),
+                    group,
+                )
+            with patch.object(
+                loader_mod, "_has_group_vram_for_cooperative", return_value=False
+            ):
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="auto"
+                    )
+                )
+                self.assertIsNone(
+                    loader_mod._cooperative_load_group(
+                        source=source, hf_weights_files=[], mode="on"
+                    )
+                )
+
+
 def _shard_loaders():
     return (
         (LoadFormat.SHARDED_STATE, loader_mod.ShardedStateLoader),
