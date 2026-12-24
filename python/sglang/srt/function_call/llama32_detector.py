@@ -20,6 +20,7 @@ _SIMPLE_PARAMETER_SCHEMA_KEYS = {
     "properties",
     "required",
     "additionalProperties",
+    "maxProperties",
     "title",
     "description",
     "default",
@@ -32,14 +33,20 @@ def _is_parameterless_tool(name: str, tools: List[Tool]) -> bool:
     for tool in tools:
         if tool.function.name == name:
             schema = tool.function.parameters
+            if not isinstance(schema, dict):
+                return schema is None
+
+            max_properties = schema.get("maxProperties", 0)
             # Other schema keywords can introduce inputs even with empty properties.
-            return schema is None or (
-                isinstance(schema, dict)
-                and schema.keys() <= _SIMPLE_PARAMETER_SCHEMA_KEYS
+            return (
+                schema.keys() <= _SIMPLE_PARAMETER_SCHEMA_KEYS
                 and schema.get("type", "object") == "object"
                 and schema.get("properties", {}) == {}
                 and schema.get("required", []) == []
                 and schema.get("additionalProperties", False) is False
+                # Distinguish JSON numeric zero (0 or 0.0) from False.
+                and type(max_properties) in (int, float)
+                and max_properties == 0
             )
     return False
 

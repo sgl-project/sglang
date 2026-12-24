@@ -162,6 +162,8 @@ class TestLlama32Detector(CustomTestCase):
             {"type": "object", "title": "GetTime", "description": "No inputs"},
             {"type": "object", "properties": {}},
             {"type": "object", "additionalProperties": False},
+            {"type": "object", "maxProperties": 0},
+            {"type": "object", "maxProperties": 0.0},
         ):
             with self.subTest(parameters=parameters):
                 tool = function_tool(name="get_time", parameters=parameters)
@@ -176,6 +178,11 @@ class TestLlama32Detector(CustomTestCase):
         empty = {"type": "object", "properties": {}}
         for parameters in (
             {"type": "object", "properties": zone},
+            {"type": "object", "maxProperties": 1},
+            {"type": "object", "maxProperties": False},
+            {"type": "object", "maxProperties": "0"},
+            {"type": "object", "maxProperties": None},
+            {"type": "object", "maxProperties": 0, "required": ["zone"]},
             {**empty, "allOf": [{"properties": zone, "required": ["zone"]}]},
             {**empty, "minProperties": 1},
             {**empty, "additionalProperties": {"type": "string"}},
