@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import torch
-from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
 from sglang.srt.layers.attention.flashinfer_backend import (
     FlashInferAttnBackend,
     PrefillMetadata,
 )
+from sglang.srt.runtime_context import get_platform
+
+if get_platform().has_flashinfer:
+    from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
 
 
 def _build_llada_image_custom_mask(

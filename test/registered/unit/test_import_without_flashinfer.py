@@ -34,10 +34,27 @@ class TestFlashInferAvailability(CustomTestCase):
     def test_disabled_flashinfer_rejects_selection_and_preserves_renorm(self) -> None:
         """Explicit selection fails early and shared sampling still works on CUDA."""
         code = """
+import builtins
 from importlib.util import find_spec
 from types import SimpleNamespace
 
 import torch
+
+assert find_spec("flashinfer") is not None
+
+# Catch even optional imports that silently fall back on ImportError.
+attempts = []
+original_import = builtins.__import__
+
+def track_import(name, globals=None, *args, **kwargs):
+    if name.split(".")[0] == "flashinfer" and (globals or {}).get(
+        "__name__", ""
+    ).startswith("sglang."):
+        attempts.append(name)
+        raise ImportError(name)
+    return original_import(name, globals, *args, **kwargs)
+
+builtins.__import__ = track_import
 
 from sglang.kernels.ops.speculative.uno_tree import build_uno_tree_proposal
 from sglang.srt.arg_groups.model_override_base import get_default_attn_backend
@@ -45,12 +62,19 @@ from sglang.srt.layers.sampling_renorm import top_k_renorm_prob, top_p_renorm_pr
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 
-assert find_spec("flashinfer") is not None
+from sglang.srt.layers.attention.vision_auto import _flashinfer_cudnn_available
+from sglang.srt.layers.quantization import mxfp8_dispatch_cache, row_fp8_weights
+from sglang.srt.speculative import dflash_utils
+
+assert not _flashinfer_cudnn_available()
 
 for options in (
     {"sampling_backend": "flashinfer"},
+    {"attention_backend": "flashmla"},
     {"speculative_draft_attention_backend": "trtllm_mha"},
     {"bf16_gemm_backend": "cutedsl"},
+    {"moe_runner_backend": "flashinfer_prims_ts"},
+    {"speculative_moe_runner_backend": "flashinfer_batch_invariant"},
 ):
     try:
         ServerArgs(model_path="dummy", **options).resolve_once()
@@ -89,6 +113,7 @@ probs = torch.tensor([[0.5, 0.3, 0.2]], device="cuda")
 expected = torch.tensor([[0.625, 0.375, 0.0]], device="cuda")
 torch.testing.assert_close(top_k_renorm_prob(probs, 2, deterministic=True), expected)
 torch.testing.assert_close(top_p_renorm_prob(probs, 0.7, deterministic=True), expected)
+assert not attempts, attempts
 """
         proc = subprocess.run(
             [sys.executable, "-c", code],

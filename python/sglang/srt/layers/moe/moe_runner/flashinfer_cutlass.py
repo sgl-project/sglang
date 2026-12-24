@@ -35,10 +35,10 @@ from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.runtime_context import (
     get_disagg,
     get_parallel,
+    get_platform,
     get_schedule,
     max_prefill_buffer_tokens,
 )
-from sglang.srt.utils import is_flashinfer_available
 from sglang.srt.utils.device import is_sm120
 from sglang.srt.utils.triton_utils import next_power_of_2
 
@@ -186,7 +186,7 @@ class FlashInferCutlassRunnerOutput(msgspec.Struct, frozen=True):
 
 
 def _flashinfer_cutlass_fused_moe():
-    if not is_flashinfer_available():
+    if not get_platform().has_flashinfer:
         raise RuntimeError(
             "flashinfer_cutlass MoE runner backend requires flashinfer to be installed."
         )
@@ -320,6 +320,8 @@ def _sm120_mtp_mma_supported() -> bool:
 
 
 def _flashinfer_autotune_active() -> bool:
+    if not get_platform().has_flashinfer:
+        return False
     from flashinfer.autotuner import AutoTuner
 
     return AutoTuner.get().is_tuning_mode

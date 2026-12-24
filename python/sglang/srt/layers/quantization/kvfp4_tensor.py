@@ -168,6 +168,10 @@ class NVFP4KVQuantizeUtil:
                 global_scale: passthrough
         """
 
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                "NVFP4 KV cache quantization requires enabled FlashInfer support."
+            )
         assert (
             get_platform().is_sm100 or get_platform().is_sm120 or get_platform().is_sm90
         ), "NVFP4 KV cache quantize requires SM100/SM120 or SM90 fallback GPU"
@@ -254,6 +258,10 @@ class NVFP4KVQuantizeUtil:
             )
 
         if get_platform().is_sm100 or get_platform().is_sm120:
+            if not get_platform().has_flashinfer:
+                raise ValueError(
+                    "NVFP4 KV cache dequantization requires enabled FlashInfer support."
+                )
             from flashinfer import nvfp4_kv_dequantize
 
             quant_2d = quant_tensor.view(torch.uint8).reshape(b * m, n_half)

@@ -132,6 +132,7 @@ from sglang.srt.runtime_context import (
     get_forward,
     get_memory,
     get_parallel,
+    get_platform,
 )
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils import is_cpu, is_hip, use_intel_amx_backend
@@ -1704,6 +1705,7 @@ class MuseSpark1xModel(nn.Module):
                     moe_layer.set_finalize_ar_workspace(self._finalize_ar_workspace)
         if (
             is_cuda()
+            and get_platform().has_flashinfer
             and get_parallel().moe_tp_size > 1
             and get_parallel().moe_tp_size == get_parallel().tp_size
             and any(layer.is_moe_layer for layer in self.layers)

@@ -234,11 +234,11 @@ class TestBlockFp8AsMxfp8(CustomTestCase):
     def test_serve_gate(self):
         platform = MagicMock()
         platform.is_blackwell = True
+        platform.has_flashinfer = True
         cutedsl = next(b for b in Mxfp8DenseGemmBackend if b.is_flashinfer_cutedsl())
         with (
             patch.object(fp8_utils, "_is_cuda", True),
             patch.object(fp8_utils, "get_platform", return_value=platform),
-            patch.object(fp8_utils, "is_flashinfer_available", return_value=True),
             patch.object(
                 fp8_utils, "resolve_mxfp8_dense_gemm_backend", return_value=cutedsl
             ),

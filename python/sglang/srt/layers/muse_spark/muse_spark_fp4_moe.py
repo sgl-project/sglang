@@ -53,6 +53,7 @@ from sglang.srt.layers.muse_spark.muse_spark_nvfp4_moe import (
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelopt_quant import _worker_device_capability
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import is_cuda
 
 if TYPE_CHECKING:
@@ -225,7 +226,10 @@ class MuseSpark1xFp4Experts(nn.Module):
             )
         self.register_buffer("_expert_map", expert_map, persistent=False)
 
-        if not self.use_marlin and not self.quant_method.enable_flashinfer_trtllm_moe:
+        if not self.use_marlin and not (
+            get_platform().has_flashinfer
+            and self.quant_method.enable_flashinfer_trtllm_moe
+        ):
             raise ValueError(
                 "Packed NVFP4 experts need the FlashInfer TRT-LLM MoE backend, "
                 "which prepares the shuffled FP4 weights this forward reads, or "
@@ -1013,35 +1017,32 @@ def finalize_expert_tp(
     weight_first: bool,
     apply_norm: bool,
 ) -> torch.Tensor:
-    from flashinfer.comm import (
-        supports_tp_moe_finalize_rmsnorm,
-        tp_moe_finalize_rmsnorm,
-    )
-
     num_tokens, top_k = topk_ids.shape
     weights = topk_scores.float().contiguous()
     idx = expanded_idx_to_permuted_idx.view(num_tokens, top_k)
     output = torch.empty(
         num_tokens, hidden_size, dtype=torch.bfloat16, device=gemm2_out.device
     )
-    if (
-        apply_norm
-        and norm_weight is not None
-        and supports_tp_moe_finalize_rmsnorm(
+    if get_platform().has_flashinfer and apply_norm and norm_weight is not None:
+        from flashinfer.comm import (
+            supports_tp_moe_finalize_rmsnorm,
+            tp_moe_finalize_rmsnorm,
+        )
+
+        if supports_tp_moe_finalize_rmsnorm(
             gemm2_out, weights, idx, norm_weight, output
-        )
-    ):
-        tp_moe_finalize_rmsnorm(
-            gemm2_out,
-            weights,
-            idx,
-            norm_weight,
-            output,
-            eps=eps,
-            gain_center=0.0,
-            weight_before_norm=weight_first,
-        )
-        return output
+        ):
+            tp_moe_finalize_rmsnorm(
+                gemm2_out,
+                weights,
+                idx,
+                norm_weight,
+                output,
+                eps=eps,
+                gain_center=0.0,
+                weight_before_norm=weight_first,
+            )
+            return output
     # Reduced in token order: the kernel's permutation may differ across ranks.
     rows = moe_finalize_fuse_shared(
         gemm2_out,

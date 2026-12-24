@@ -344,6 +344,7 @@ class VanillaMarkov(BaseDSparkMarkovHead):
         dtype = self.bias_quant_dtype
         if (
             dtype == "mxfp8"
+            and get_platform().has_flashinfer
             and latent_states.is_cuda
             and weight.is_floating_point()
             and latent_states.ndim == 2

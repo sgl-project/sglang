@@ -133,7 +133,6 @@ from sglang.srt.utils import (
     get_device_capability,
     is_cpu,
     is_cuda,
-    is_flashinfer_available,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
@@ -1279,7 +1278,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 scale_u8 = layer.weight_scale_inv.data
             layer.weight_scale_inv_swizzled = None
             if n % 64 != 0 or k % 128 != 0:
-                if not (get_platform().is_blackwell and is_flashinfer_available()):
+                if not (get_platform().is_blackwell and get_platform().has_flashinfer):
                     raise RuntimeError(
                         f"--fp8-gemm-backend=deep_gemm cannot serve MXFP8 weight shape "
                         f"({n}, {k}) (needs N % 64 == 0 and K % 128 == 0), and this "

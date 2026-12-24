@@ -52,7 +52,7 @@ from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
 )
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.utils import next_power_of_2
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
@@ -64,7 +64,7 @@ if envs.SGLANG_ENABLE_TORCH_COMPILE.get():
     torch._logging.set_logs(dynamo=logging.ERROR)
     torch._dynamo.config.suppress_errors = True
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     from flashinfer import (
         BatchMLAPagedAttentionWrapper,
         BatchPrefillWithRaggedKVCacheWrapper,
@@ -245,6 +245,10 @@ class FlashInferMLAAttnBackend(AttentionBackend):
         q_indptr_decode_buf: Optional[torch.Tensor] = None,
         speculative_step_id: Optional[int] = None,
     ):
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                f"{type(self).__name__} requires enabled FlashInfer support."
+            )
         super().__init__()
 
         # Parse constants

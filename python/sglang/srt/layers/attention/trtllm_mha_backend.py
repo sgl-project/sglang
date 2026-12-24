@@ -83,11 +83,11 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.ragged_verify import build_ragged_target_verify_geometry
-from sglang.srt.utils import is_flashinfer_available, print_info_once
+from sglang.srt.utils import print_info_once
 
 logger = logging.getLogger(__name__)
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     import flashinfer
 
 if TYPE_CHECKING:

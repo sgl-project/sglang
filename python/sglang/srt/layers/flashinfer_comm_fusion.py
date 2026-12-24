@@ -20,7 +20,6 @@ from sglang.srt.utils import (
     ceil_align,
     get_cuda_driver_bindings,
     is_confidential_compute,
-    is_flashinfer_available,
 )
 from sglang.srt.utils.custom_op import register_custom_op
 
@@ -116,7 +115,7 @@ def resolve_flashinfer_allreduce_fusion_backend() -> Optional[str]:
     return _resolve_backend(backend, get_parallel().nnodes > 1)
 
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     try:
         import flashinfer.comm as comm
 
@@ -792,7 +791,7 @@ def ensure_workspace_initialized(
     if _flashinfer_allreduce_unavailable or uses_cutedsl_ar_fusion():
         return False
 
-    if not is_flashinfer_available() or _flashinfer_comm is None:
+    if not get_platform().has_flashinfer or _flashinfer_comm is None:
         return False
 
     world_size, rank, coordinator = resolve_fusion_group(
@@ -899,7 +898,7 @@ def flashinfer_allreduce_residual_rmsnorm(
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: (norm_output, residual_output)
     """
-    if not is_flashinfer_available() or _flashinfer_comm is None:
+    if not get_platform().has_flashinfer or _flashinfer_comm is None:
         logger.debug(
             "FlashInfer not available, falling back to standard implementation"
         )

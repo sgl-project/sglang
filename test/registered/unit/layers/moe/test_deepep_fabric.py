@@ -11,7 +11,7 @@ from sglang.srt.hardware_backend.sail.moe import deepep as sail_deepep
 from sglang.srt.layers.moe import utils as moe_utils
 from sglang.srt.layers.moe.token_dispatcher import deepep
 from sglang.srt.layers.moe.utils import DeepEPMode, DispatcherOutputDtype
-from sglang.srt.runtime_context import get_context, get_resources
+from sglang.srt.runtime_context import get_context, get_resources, override_platform
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -148,7 +148,7 @@ class TestDeepEPFabric(CustomTestCase):
         """SAIL reads its own fabric flag instead of probing NVIDIA FABRIC."""
         with patch.object(
             deepep,
-            "is_flashinfer_available",
+            "_is_mnnvl_fabric_supported",
             side_effect=AssertionError("SAIL must not probe NVIDIA FABRIC"),
         ):
             with envs.SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED.override(False):
@@ -158,7 +158,7 @@ class TestDeepEPFabric(CustomTestCase):
 
     def test_sail_fabric_flag_does_not_leak_into_the_shared_buffer(self):
         with (
-            patch.object(deepep, "is_flashinfer_available", return_value=False),
+            override_platform(has_flashinfer=False),
             envs.SGLANG_SAIL_MNNVL_FABRIC_SUPPORTED.override(True),
         ):
             self.assertFalse(deepep.DeepEPBuffer.mnnvl_fabric_supported())

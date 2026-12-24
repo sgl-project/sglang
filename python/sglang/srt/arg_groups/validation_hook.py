@@ -396,11 +396,25 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
 _FLASHINFER_ATTENTION_BACKENDS = frozenset(
     {
         "flashinfer",
+        "flashmla",  # FlashMLABackend inherits the FlashInfer MLA wrappers.
         "llada2_cfg_flashinfer",
         "minicpm_flashinfer",
         "trtllm_mha",
         "trtllm_mla",
         "cutedsl_mla",
+    }
+)
+_FLASHINFER_MOE_RUNNERS = frozenset(
+    {
+        "experimental_sgl_trtllm",
+        "flashinfer_batch_invariant",
+        "flashinfer_cutedsl",
+        "flashinfer_cutlass",
+        "flashinfer_megamoe",
+        "flashinfer_mxfp4",
+        "flashinfer_prims_ts",
+        "flashinfer_trtllm",
+        "flashinfer_trtllm_routed",
     }
 )
 _FLASHINFER_BACKEND_OPTIONS = (
@@ -440,30 +454,9 @@ _FLASHINFER_BACKEND_OPTIONS = (
             "flashinfer_deepgemm",
         },
     ),
-    (
-        "moe_runner_backend",
-        {
-            "experimental_sgl_trtllm",
-            "flashinfer_trtllm",
-            "flashinfer_trtllm_routed",
-            "flashinfer_cutlass",
-            "flashinfer_cutedsl",
-            "flashinfer_mxfp4",
-            "flashinfer_megamoe",
-        },
-    ),
-    (
-        "speculative_moe_runner_backend",
-        {
-            "experimental_sgl_trtllm",
-            "flashinfer_trtllm",
-            "flashinfer_trtllm_routed",
-            "flashinfer_cutlass",
-            "flashinfer_cutedsl",
-            "flashinfer_mxfp4",
-            "flashinfer_megamoe",
-        },
-    ),
+    ("moe_runner_backend", _FLASHINFER_MOE_RUNNERS),
+    ("speculative_moe_runner_backend", _FLASHINFER_MOE_RUNNERS),
+    ("quantization", {"nvfp4_online"}),
     ("moe_a2a_backend", {"flashinfer_nvlink_one_sided", "flashinfer_megamoe"}),
     (
         "speculative_moe_a2a_backend",

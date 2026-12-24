@@ -1046,12 +1046,11 @@ class BeamModel(nn.Module):
             or not torch.cuda.is_available()
         ):
             return None
-        from sglang.srt.utils import is_flashinfer_available
 
         band = _FLASHINFER_AR_TOKEN_BAND.get(
             (torch.cuda.get_device_capability(), parallel.tp_size)
         )
-        return band if band is not None and is_flashinfer_available() else None
+        return band if band is not None and get_platform().has_flashinfer else None
 
     def _setup_flashinfer_ar(self, hidden_size: int) -> None:
         # Runs on the first eager forward, so meta-built models are materialized

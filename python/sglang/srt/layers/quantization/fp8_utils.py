@@ -51,7 +51,6 @@ from sglang.srt.utils import (
     get_device_name,
     get_device_sm,
     is_cuda,
-    is_flashinfer_available,
     is_gfx95_supported,
     is_gfx942_supported,
     is_gfx1250_supported,
@@ -599,7 +598,7 @@ FP8_GEMM_RUNNER_BACKEND: Fp8GemmRunnerBackend | None = None
 
 @lru_cache(maxsize=1)
 def flashinfer_per_tensor_fp8_supported() -> bool:
-    return is_flashinfer_available() and (
+    return get_platform().has_flashinfer and (
         get_platform().is_sm90 or get_platform().is_sm100 or get_platform().is_sm120
     )
 
@@ -653,7 +652,7 @@ def _fake_flashinfer_mxfp8_quantize(
     return q_input, scale
 
 
-if get_platform().is_blackwell and is_flashinfer_available():
+if get_platform().is_blackwell and get_platform().has_flashinfer:
     from flashinfer import SfLayout
     from flashinfer import mm_mxfp8 as _raw_flashinfer_mm_mxfp8
     from flashinfer import mxfp8_quantize as _raw_flashinfer_mxfp8_quantize
@@ -790,7 +789,7 @@ if get_platform().is_blackwell and is_flashinfer_available():
 
 
 _HAS_FLASHINFER_SM90_SWAPAB = False
-if get_platform().is_sm90 and is_flashinfer_available():
+if get_platform().is_sm90 and get_platform().has_flashinfer:
     # FlashInfer SM90 DeepGEMM with automatic swapAB optimization for small M
     try:
         from flashinfer.gemm import fp8_blockscale_gemm_sm90
@@ -1013,7 +1012,7 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
     backend = get_fp8_gemm_runner_backend()
 
     if backend.is_flashinfer_trtllm():
-        if not (get_platform().is_sm100 and is_flashinfer_available()):
+        if not (get_platform().is_sm100 and get_platform().has_flashinfer):
             raise RuntimeError(
                 "MXFP8 dense GEMM requested via --fp8-gemm-backend=flashinfer_trtllm, "
                 "but that kernel requires SM100/SM103 GPUs and FlashInfer."
@@ -1023,7 +1022,7 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
     if backend.is_flashinfer_cutedsl():
         if not (
             get_platform().is_blackwell
-            and is_flashinfer_available()
+            and get_platform().has_flashinfer
             and _raw_flashinfer_mm_mxfp8.is_backend_supported(
                 "cute-dsl", get_device_sm()
             )
@@ -1035,7 +1034,7 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
         return Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
 
     if backend.is_flashinfer_cutlass():
-        if not (get_platform().is_blackwell and is_flashinfer_available()):
+        if not (get_platform().is_blackwell and get_platform().has_flashinfer):
             raise RuntimeError(
                 "MXFP8 dense GEMM requested via --fp8-gemm-backend=flashinfer_cutlass, "
                 "but that kernel requires Blackwell GPUs and FlashInfer."
@@ -1077,7 +1076,7 @@ def resolve_mxfp8_dense_gemm_backend() -> Mxfp8DenseGemmBackend:
     if _is_xpu:
         return Mxfp8DenseGemmBackend.XPU_SCALED_MM
 
-    if get_platform().is_blackwell and is_flashinfer_available():
+    if get_platform().is_blackwell and get_platform().has_flashinfer:
         if _raw_flashinfer_mm_mxfp8.is_backend_supported("cute-dsl", get_device_sm()):
             return Mxfp8DenseGemmBackend.FLASHINFER_CUTEDSL
         return Mxfp8DenseGemmBackend.FLASHINFER_CUTLASS
@@ -1111,7 +1110,7 @@ def resolve_block_fp8_mxfp8_backend() -> Mxfp8DenseGemmBackend:
     # the swizzled scale separately, so the block layout stays readable by Triton.
     if not (backend.is_flashinfer_cutedsl() or backend.is_flashinfer_cutlass()):
         return Mxfp8DenseGemmBackend.UNSUPPORTED
-    if not (_is_cuda and get_platform().is_blackwell and is_flashinfer_available()):
+    if not (_is_cuda and get_platform().is_blackwell and get_platform().has_flashinfer):
         return Mxfp8DenseGemmBackend.UNSUPPORTED
     resolved = resolve_mxfp8_dense_gemm_backend()
     return resolved if resolved.is_flashinfer() else Mxfp8DenseGemmBackend.UNSUPPORTED
@@ -1388,7 +1387,7 @@ def deepgemm_w8a8_mxfp8_linear_with_fallback(
 def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
     """Dispatch based on explicitly selected backend."""
     if backend.is_flashinfer_trtllm():
-        if not (get_platform().is_sm100 and is_flashinfer_available()):
+        if not (get_platform().is_sm100 and get_platform().has_flashinfer):
             raise RuntimeError(
                 "FlashInfer FP8 GEMM requested via --fp8-gemm-backend=flashinfer_trtllm, "
                 "but FlashInfer is not available or not supported on this hardware. "
@@ -1397,7 +1396,7 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
 
     elif backend.is_flashinfer_cutlass():
-        if not (get_platform().is_blackwell and is_flashinfer_available()):
+        if not (get_platform().is_blackwell and get_platform().has_flashinfer):
             raise RuntimeError(
                 "FlashInfer FP8 GEMM requested via --fp8-gemm-backend=flashinfer_cutlass, "
                 "but FlashInfer is not available or not supported on this hardware. "
@@ -1410,7 +1409,7 @@ def _dispatch_explicit_backend(backend: Fp8GemmRunnerBackend) -> Callable:
         # this callable would raise NameError on the first small-M forward.
         if not (
             get_platform().is_sm90
-            and is_flashinfer_available()
+            and get_platform().has_flashinfer
             and _HAS_FLASHINFER_SM90_SWAPAB
         ):
             raise RuntimeError(
@@ -1536,7 +1535,7 @@ def _dispatch_auto_backend(act_scale_ue8m0: bool = False) -> Callable:
         ):
             return flashinfer_deepgemm_w8a8_block_fp8_linear_with_fallback
         return deepgemm_w8a8_block_fp8_linear_with_fallback
-    elif get_platform().is_blackwell and is_flashinfer_available():
+    elif get_platform().is_blackwell and get_platform().has_flashinfer:
         return flashinfer_gemm_w8a8_block_fp8_linear_with_fallback
     elif get_platform().is_sm120:
         return cutlass_w8a8_block_fp8_linear_with_fallback

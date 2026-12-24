@@ -11,12 +11,15 @@ from functools import cache
 
 import torch
 
+from sglang.srt.runtime_context import get_platform
+
 _FANOUT_MAX_ROWS = 2048
 
 
 def can_use_rmsnorm_fanout(x):
     return (
-        0 < x.shape[0] <= _FANOUT_MAX_ROWS
+        get_platform().has_flashinfer
+        and 0 < x.shape[0] <= _FANOUT_MAX_ROWS
         and _fanout_kernel(x.dtype, x.shape[1]) is not None
     )
 

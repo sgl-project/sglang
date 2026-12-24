@@ -41,7 +41,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     mamba_track_aligned_len,
 )
 from sglang.srt.model_executor.model_runner import ModelRunner
-from sglang.srt.runtime_context import mamba_cache_chunk_size
+from sglang.srt.runtime_context import get_platform, mamba_cache_chunk_size
 
 
 def gdp_split_conv_output(
@@ -304,6 +304,10 @@ class GDPAttnBackend(MambaAttnBackendBase):
     needs_cpu_seq_lens: bool = False
 
     def __init__(self, model_runner: ModelRunner):
+        if not get_platform().has_flashinfer:
+            raise ValueError(
+                "Gated DeltaProduct attention requires enabled FlashInfer support."
+            )
         super().__init__(model_runner)
         text_config = model_runner.model_config.hf_text_config
         self.num_householder = text_config.gdp_num_householder

@@ -20,6 +20,7 @@ from sglang.kernels.ops.communication.muse_spark_all_gather import (
     MAX_TOKENS,
     all_gather,
 )
+from sglang.srt.runtime_context import get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.distributed.device_communicators.symm_workspace import (
@@ -120,6 +121,8 @@ def gemm_ag(
 @cache
 def _norm_quant_available() -> bool:
     """FlashInfer's push-plane gather + norm + quant is importable and CuTe DSL is installed."""
+    if not get_platform().has_flashinfer:
+        return False
     try:
         from flashinfer.comm.mnnvl_cutedsl_ag import PushPlane  # noqa: F401
         from flashinfer.cute_dsl import is_cute_dsl_available

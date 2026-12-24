@@ -14,8 +14,8 @@ import torch
 from torch.nn import Module
 from torch.nn.parameter import Parameter
 
-from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0
+from sglang.srt.runtime_context import get_exec, get_platform
+from sglang.srt.utils import log_info_on_rank0
 
 # Suppress TRT-LLM CUTLASS trace logs without overriding user configuration.
 os.environ.setdefault("TLLM_LOG_LEVEL", "INFO")
@@ -69,7 +69,7 @@ class Mxfp4FlashinferCutlassMoEMethod:
     fuse_routed_scaling_factor_in_topk = True
 
     def __init__(self, fp8_method, prefix: str):
-        if not is_flashinfer_available():
+        if not get_platform().has_flashinfer:
             raise RuntimeError("Mxfp4FlashinferCutlassMoEMethod requires FlashInfer.")
         from sglang.srt.layers.quantization.modelopt_quant import (
             _worker_device_capability,

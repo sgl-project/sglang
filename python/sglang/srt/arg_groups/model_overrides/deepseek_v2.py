@@ -250,6 +250,7 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                     )
         elif (
             hyv4_routed_experts_are_mxfp4(quant_cfg)
+            and get_platform().has_flashinfer
             and cfg.moe_runner_backend == "auto"
             and cfg.device == "cuda"
             and cfg.moe_a2a_backend == "none"

@@ -5272,13 +5272,19 @@ class DeepseekV4ForCausalLM(
 
     @torch.inference_mode()
     def wants_prefill_autotune(self) -> bool:
-        return getattr(self.config, "model_type", None) == "deepseek_v41"
+        return (
+            get_platform().has_flashinfer
+            and getattr(self.config, "model_type", None) == "deepseek_v41"
+        )
 
     def autotune_prefill_kernels(self, num_tokens: int, *, dtype: torch.dtype) -> int:
         """Tune resident MXFP8 linears for every M bucket up to ``num_tokens``.
         The quant method is called directly, so no TP collectives run and no
         request/KV/draft state is touched; the runner owns the autotune context."""
-        if getattr(self.config, "model_type", None) != "deepseek_v41":
+        if (
+            not get_platform().has_flashinfer
+            or getattr(self.config, "model_type", None) != "deepseek_v41"
+        ):
             return 0
         from flashinfer.fused_moe.utils import map_to_hybrid_bucket_uncapped
 

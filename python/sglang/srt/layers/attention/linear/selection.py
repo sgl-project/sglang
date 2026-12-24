@@ -293,7 +293,7 @@ def _gdn_prefill_default(
     ):
         return None
 
-    if not platform.flashinfer_gdn_prefill_available():
+    if not platform.has_flashinfer or not platform.flashinfer_gdn_prefill_available():
         return None
 
     rank0_log(f"Defaulting SM{sm_major}0 GDN prefill backend to FlashInfer.")

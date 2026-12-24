@@ -48,11 +48,11 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
+    get_platform,
     get_resources,
     get_schedule,
     max_prefill_buffer_tokens,
 )
-from sglang.srt.utils.device import is_flashinfer_available
 from sglang.srt.utils.log_utils import print_info_once
 from sglang.srt.utils.triton_utils import next_power_of_2
 
@@ -177,7 +177,7 @@ if TYPE_CHECKING:
         FlashinferDispatchOutput,
     )
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
 else:
     fp4_quantize = None
@@ -345,6 +345,8 @@ def _trtllm_mxfp4_moe_runner(
 def select_trtllm_routed_body(
     layer: Module, x: torch.Tensor, top_k: int, expert_weights_dtype: torch.dtype
 ):
+    if not get_platform().has_flashinfer:
+        return None
     from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
 
     method = layer.quant_method

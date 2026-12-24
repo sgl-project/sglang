@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
-from sglang.srt.runtime_context import get_buffer
+from sglang.srt.runtime_context import get_buffer, get_platform
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.moe_runner.flashinfer_prims_ts import (
@@ -29,6 +29,8 @@ def validate_prims_ts_capabilities(*, is_mxfp4: bool) -> None:
         if is_mxfp4
         else "prims_ts_fp8_block_scale_routed_moe"
     )
+    if not get_platform().has_flashinfer:
+        raise ValueError("Prims-TS MoE requires enabled FlashInfer support.")
     try:
         from flashinfer import fused_moe
         from flashinfer.fused_moe.core import ActivationType

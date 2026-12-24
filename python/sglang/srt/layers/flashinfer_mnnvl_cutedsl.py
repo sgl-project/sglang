@@ -10,7 +10,7 @@ import torch
 import torch.distributed as dist
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import get_parallel, get_platform, get_spec
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -527,6 +527,8 @@ def get_flashinfer_mnnvl_cutedsl_ar_fusion(
             "a second MNNVL CuTe DSL fusion workspace was requested; each one "
             "rendezvouses its own NVLS region, and a process serves one model"
         )
+    if not get_platform().has_flashinfer:
+        raise RuntimeError("MNNVL CuTe DSL fusion requires enabled FlashInfer support.")
     if not torch.cuda.is_available():
         raise RuntimeError("MNNVL CuTe DSL fusion requires CUDA")
 

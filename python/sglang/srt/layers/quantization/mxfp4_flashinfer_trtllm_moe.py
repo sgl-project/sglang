@@ -20,13 +20,13 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_platform,
 )
-from sglang.srt.utils import is_flashinfer_available, log_info_on_rank0
+from sglang.srt.utils import log_info_on_rank0
 from sglang.srt.utils.log_utils import print_warning_once
 from sglang.srt.utils.triton_utils import next_power_of_2
 
 _MXFP8_QUANTIZE_BACKEND = "cute-dsl" if get_platform().is_sm100 else "cuda"
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     from flashinfer import shuffle_matrix_a, shuffle_matrix_sf_a
     from flashinfer.fp4_quantization import block_scale_interleave
     from flashinfer.fused_moe import (

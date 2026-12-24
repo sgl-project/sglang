@@ -25,21 +25,25 @@ from sglang.srt.runtime_context import (
     get_buffer,
     get_exec,
     get_parallel,
+    get_platform,
     get_schedule,
     get_spec,
     max_prefill_buffer_tokens,
 )
 
-try:
-    from flashinfer.mla import trtllm_batch_decode_sparse_mla_dsv4
-    from flashinfer.utils import (
-        get_device_sm_count,
-        get_trtllm_gen_multi_ctas_kv_counter_bytes,
-    )
-except ImportError as exc:
-    _flashinfer_import_error = exc
+if get_platform().has_flashinfer:
+    try:
+        from flashinfer.mla import trtllm_batch_decode_sparse_mla_dsv4
+        from flashinfer.utils import (
+            get_device_sm_count,
+            get_trtllm_gen_multi_ctas_kv_counter_bytes,
+        )
+    except ImportError as exc:
+        _flashinfer_import_error = exc
+    else:
+        _flashinfer_import_error = None
 else:
-    _flashinfer_import_error = None
+    _flashinfer_import_error = ImportError("FlashInfer is unavailable or disabled.")
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.deepseek_v4_backend import DSV4AttnMetadata

@@ -1340,8 +1340,10 @@ class DeepseekSparseAttnBackend(
         # Allocate global workspace buffer for TRT-LLM kernels (ragged attention on SM100/B200, or trtllm decode).
         # These come from flashinfer, which is CUDA-only, so the SM major alone
         # cannot gate them: ROCm gfx1250 also reports compute capability (12, 5).
-        elif _is_cuda and (
-            self.device_sm_major == 10 or self.dsa_decode_impl == "trtllm"
+        elif (
+            _is_cuda
+            and get_platform().has_flashinfer
+            and (self.device_sm_major == 10 or self.dsa_decode_impl == "trtllm")
         ):
             self.workspace_buffer = get_buffer(
                 "dsa_trtllm_workspace",
@@ -4540,7 +4542,7 @@ class DeepseekSparseAttnBackend(
         # Use TRTLLM ragged attention for SM100 (Blackwell/B200) to avoid FA4 accuracy issues.
         # ROCm devices fall through to the aiter flash_attn_varlen_func path below:
         # flashinfer is CUDA-only and gfx1250 also reports a major of 12 here.
-        if _is_cuda and self.device_sm_major >= 10:
+        if _is_cuda and self.device_sm_major >= 10 and get_platform().has_flashinfer:
             import flashinfer
 
             seq_lens = metadata.cache_seqlens_int32

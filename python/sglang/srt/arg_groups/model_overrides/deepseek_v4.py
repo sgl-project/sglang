@@ -12,7 +12,6 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_platform
-from sglang.srt.utils import is_flashinfer_available
 
 logger = logging.getLogger(__name__)
 
@@ -46,7 +45,7 @@ def _deepseek_v4_overrides(server_args: Any, hf_config: Any) -> dict:
         and quant.get("quant_method") == "fp8"
         and quant.get("weight_block_size") == [32, 32]
         and quant.get("scale_fmt") == "ue8m0"
-        and is_flashinfer_available()
+        and get_platform().has_flashinfer
     ):
         overrides["fp8_gemm_runner_backend"] = "flashinfer_cutedsl"
         logger.info("Use flashinfer_cutedsl for DeepSeek-V4.1 MXFP8 dense GEMMs.")

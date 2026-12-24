@@ -308,6 +308,7 @@ class Inkling2Experts(nn.Module):
         # MXFP8, pack four 32-wide scale blocks per word.
         self.native_sm120 = (
             platform.is_sm120
+            and platform.has_flashinfer
             and self.ep_size == 1
             and self._routed_kernels is not None
             and experts_sm120.can_quantize(

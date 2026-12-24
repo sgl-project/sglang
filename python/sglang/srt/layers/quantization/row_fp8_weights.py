@@ -13,10 +13,11 @@ import torch
 from torch import nn
 
 from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
+from sglang.srt.runtime_context import get_platform
 
-try:
+if get_platform().has_flashinfer:
     from flashinfer import mm_fp4 as _flashinfer_mm_fp4
-except ImportError:
+else:
     _flashinfer_mm_fp4 = None
 
 ROW_SCALE_SUFFIX = ".row_scale"

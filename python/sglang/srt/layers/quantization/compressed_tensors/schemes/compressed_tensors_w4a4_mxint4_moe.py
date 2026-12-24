@@ -21,8 +21,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.layers.utils.common import set_weight_attrs
-from sglang.srt.runtime_context import get_parallel
-from sglang.srt.utils import is_flashinfer_available, next_power_of_2
+from sglang.srt.runtime_context import get_parallel, get_platform
+from sglang.srt.utils import next_power_of_2
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
         CompressedTensorsConfig,
     )
 
-if is_flashinfer_available():
+if get_platform().has_flashinfer:
     from flashinfer.fp4_quantization import block_scale_interleave
     from flashinfer.fused_moe import (
         convert_to_block_layout,

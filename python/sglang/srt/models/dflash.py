@@ -71,7 +71,12 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
+from sglang.srt.runtime_context import (
+    get_parallel,
+    get_platform,
+    get_spec,
+    process_model_config,
+)
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
@@ -90,7 +95,6 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import (
     BumpAllocator,
     is_cuda,
-    is_flashinfer_available,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -2235,7 +2239,7 @@ class CandidateSelector(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        if not is_flashinfer_available():
+        if not get_platform().has_flashinfer:
             logger.warning(
                 "flashinfer is unavailable; the DFlash2 selector falls back to "
                 "torch.topk, which roughly halves end-to-end throughput on a large "

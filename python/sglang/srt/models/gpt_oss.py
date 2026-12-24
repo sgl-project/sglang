@@ -86,7 +86,6 @@ from sglang.srt.utils import (
     get_device,
     is_cpu,
     is_cuda,
-    is_flashinfer_available,
     is_gfx1250_supported,
     is_npu,
 )
@@ -98,7 +97,7 @@ _is_npu = is_npu()
 _is_cuda = is_cuda()
 _is_tinygemm_supported = (
     _is_cuda
-    and is_flashinfer_available()
+    and get_platform().has_flashinfer
     and (get_platform().is_sm90 or get_platform().is_blackwell)
 )
 

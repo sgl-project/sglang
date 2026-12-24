@@ -11,14 +11,14 @@ import functools
 
 import torch
 
-from sglang.srt.utils.device import is_flashinfer_available
+from sglang.srt.runtime_context import get_platform
 
 
 @functools.lru_cache(maxsize=1)
 def has_flashinfer_bi_moe_bf16() -> bool:
     """Whether the installed FlashInfer exposes the batch-invariant BF16
     ``MoELayer`` class and the weight/spec helpers its SGLang runner uses."""
-    if not is_flashinfer_available():
+    if not get_platform().has_flashinfer:
         return False
     try:
         from flashinfer.fused_moe import (  # noqa: F401
@@ -57,7 +57,7 @@ def flashinfer_bi_moe_bf16_sm_supported(device_sm: int) -> bool:
 def flashinfer_bi_supported(device_index: int, *kernels: str) -> bool:
     """Whether CUDA device ``device_index`` runs every FlashInfer batch-invariant
     kernel in ``kernels`` ("mm_bf16", "mm_mxfp8", "mxfp8_quantize", "moe_bf16")."""
-    if not is_flashinfer_available():
+    if not get_platform().has_flashinfer:
         return False
     if "moe_bf16" in kernels and not has_flashinfer_bi_moe_bf16():
         return False

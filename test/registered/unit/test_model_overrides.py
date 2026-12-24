@@ -3052,10 +3052,8 @@ class TestNemotronDecisionStartup(CustomTestCase):
             )
             with (
                 self.subTest(device=device, is_cuda=is_cuda, flashinfer=flashinfer),
-                override_platform(is_cuda=is_cuda, is_hip=False),
-                patch(
-                    "sglang.srt.configs.nemotron_decision.is_flashinfer_available",
-                    return_value=flashinfer,
+                override_platform(
+                    is_cuda=is_cuda, is_hip=False, has_flashinfer=flashinfer
                 ),
             ):
                 config.decision_attention_layout = "state_sees_own_question"
