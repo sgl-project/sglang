@@ -668,6 +668,10 @@ def capture_prefill_graph(
         )
         return result(eager_runner)
 
+    if model_runner.attn_backend.requires_eager_prefill:
+        logger.info("Using eager prefill as required by the attention backend.")
+        return result(eager_runner)
+
     # Resolve the decoder once. Some VLM wrappers (for example Kimi-VL)
     # expose it as ``language_model`` rather than ``model``.
     try:

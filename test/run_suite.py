@@ -228,6 +228,7 @@ NIGHTLY_SUITES = {
     ],
     HWBackend.PPU: [
         "nightly-test-1-gpu-ppu",
+        "nightly-test-8-gpu-ppu",
     ],
 }
 

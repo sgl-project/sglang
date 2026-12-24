@@ -56,7 +56,13 @@ def sgl_per_token_quant_fp8(
     output_q: torch.Tensor,
     output_s: torch.Tensor,
 ) -> None:
-    """Per-token FP8 quantization, writing into ``output_q`` / ``output_s``."""
+    """Quantize each token into ``output_q`` and ``output_s`` and return None.
+
+    A zero-row input returns None without launching a kernel or writing to
+    either output buffer, even when the caller supplies nonempty buffers.
+    """
+    if input.shape[0] == 0:
+        return
     return get_kernel("quantization.sgl_per_token_quant_fp8", KernelBackend.JIT)(
         input, output_q, output_s
     )

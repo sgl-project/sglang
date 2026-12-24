@@ -22,7 +22,7 @@ from sglang.srt.mem_cache.memory_pool import MiniMaxSparseKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
-from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils import is_hip, is_npu, is_sail
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -284,6 +284,13 @@ def resolve_minimax_sparse_backend_cls(
         )
 
         return MiniMaxMSAV1AttnBackend
+
+    if is_sail():
+        from sglang.srt.hardware_backend.sail.attention.minimax_sparse_backend import (
+            SailMiniMaxSparseAttnBackend,
+        )
+
+        return SailMiniMaxSparseAttnBackend
 
     from sglang.srt.layers.attention.minimax_sparse.bf16_backend import (
         MiniMaxBF16SparseAttnBackend,

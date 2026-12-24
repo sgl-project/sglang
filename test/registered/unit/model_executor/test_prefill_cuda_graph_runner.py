@@ -324,6 +324,19 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             output.input_logprobs_copy_done, untrimmed.input_logprobs_copy_done
         )
 
+    def test_backend_requires_eager_prefill(self):
+        runner = SimpleNamespace(
+            device="cuda",
+            is_draft_worker=False,
+            lora_manager=None,
+            spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
+            attn_backend=SimpleNamespace(requires_eager_prefill=True),
+        )
+        eager = object()
+        with patch.object(graph_setup, "check_cuda_graph_backend", return_value=False):
+            capture = capture_prefill_graph(model_runner=runner, eager_runner=eager)
+        self.assertIs(capture.runner, eager)
+
     def test_no_fitting_capture_size_falls_back_to_eager(self):
         """When every prefill bucket exceeds what a capture batch can hold, the
         caller must get an eager capture record, not a startup AttributeError."""
@@ -345,6 +358,7 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             spec_algorithm=SimpleNamespace(is_eagle=lambda: False),
             server_args=SimpleNamespace(),
             model=SimpleNamespace(),
+            attn_backend=SimpleNamespace(requires_eager_prefill=False),
             # One request of 512 tokens is the largest capture batch.
             model_config=SimpleNamespace(context_len=512),
             req_to_token_pool=SimpleNamespace(size=1),

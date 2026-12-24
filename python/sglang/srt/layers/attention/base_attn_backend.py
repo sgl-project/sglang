@@ -268,6 +268,9 @@ class AttentionBackend(ABC):
     # bound). Fixed at init: the dp-attention replay vote checks it too.
     prefill_cuda_graph_max_batch_size: Optional[int] = None
 
+    # Opt out of prefill graph capture when the backend needs eager execution.
+    requires_eager_prefill: bool = False
+
     # Backends may keep MIXED prefill eager under DP attention when replaying
     # the EXTEND graph is a known serving-performance regression.
     prefer_eager_mixed_prefill_under_dp_attention: bool = False
