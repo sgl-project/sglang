@@ -1,10 +1,8 @@
 """Paired sender/receiver read-only /dev/shm feature cache for colocated IPC.
 
 Sender writes repeated CPU features once to a flock(LOCK_SH)-guarded /dev/shm
-file and sends compact wire refs; every colocated scheduler rank mmaps that
-same file read-only (1x tmpfs pages across TP ranks) and never unlinks it.
-Dispatched refs pin entries until first scheduler output; mappings backing
-torch.frombuffer views are dropped without explicit close().
+file and sends compact wire refs; colocated scheduler ranks mmap it read-only
+(1x tmpfs pages across TP ranks) and drop mappings without explicit close().
 """
 
 from __future__ import annotations
@@ -195,16 +193,14 @@ def _open_and_alloc_shm_fd(
             fcntl.flock(fd, fcntl.LOCK_SH)
             # recheck pathname -> inode after flock in case startup reclaim swept it
             try:
-                same_ino = os.lstat(tmp_path).st_ino == os.fstat(fd).st_ino
+                if os.lstat(tmp_path).st_ino == os.fstat(fd).st_ino:
+                    _alloc_fd(fd, nbytes)
+                    return fd, tmp_path, tmp_tr
             except FileNotFoundError:
-                same_ino = False
-            if not same_ino:
-                os.close(fd)
-                owned, fd = False, -1
-                _unregister_shm(tmp_tr)
-                continue
-            _alloc_fd(fd, nbytes)
-            return fd, tmp_path, tmp_tr
+                pass
+            os.close(fd)
+            owned, fd = False, -1
+            _unregister_shm(tmp_tr)
         except FileExistsError:
             _unregister_shm(tmp_tr)
         except BaseException:
@@ -265,9 +261,7 @@ def reclaim_stale_cached_shm(shm_dir: str = _SHM_DIR) -> tuple[int, int]:
                 os.close(fd)
     if removed:
         logger.info(
-            "reclaim_stale_cached_shm: removed %d segment(s), freed %.1f MiB",
-            removed,
-            freed / (1 << 20),
+            "reclaim_stale_cached_shm: %d segs, %.1f MiB", removed, freed / (1 << 20)
         )
     return removed, freed
 
@@ -319,10 +313,9 @@ class _ShmRemover:
             if job.shm_path is not None:
                 try:
                     os.unlink(job.shm_path)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    logger.warning("Failed to unlink %s", job.shm_path, exc_info=True)
+                except OSError as exc:
+                    if exc.errno != _E.ENOENT:
+                        logger.warning("Failed to unlink %s: %s", job.shm_path, exc)
             if job.tracker_name is not None:
                 _unregister_shm(job.tracker_name)
         finally:
@@ -498,10 +491,10 @@ class ShmFeatureSenderCache:
         async_remove: bool = True,
         run_startup_reclaim: bool = True,
     ) -> None:
-        if max_budget_bytes < 0:
-            raise ValueError("max_budget_bytes must be non-negative")
-        if admission not in CACHE_ADMISSION_POLICIES:
-            raise ValueError(f"invalid admission {admission!r}")
+        if max_budget_bytes < 0 or admission not in CACHE_ADMISSION_POLICIES:
+            raise ValueError(
+                f"invalid budget/admission: {max_budget_bytes}, {admission!r}"
+            )
         self.sender_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
         self.admission, self.shm_dir = admission, shm_dir
         self.min_tensor_bytes = max(1, int(min_tensor_bytes))
@@ -516,11 +509,10 @@ class ShmFeatureSenderCache:
         self._seen: OrderedDict[bytes, None] = OrderedDict()
         self._deferred_unlink: dict[str, _SenderEntry] = {}
         self._live_names: set[str] = set()
-        self._live_bytes = self._reserved_bytes = self._pending_removal_bytes = 0
-        self._reserved_entries = self._pending_removal_entries = 0
-        self._seq = self._generation = 0
-        self._statvfs = _StatvfsProbe(shm_dir)
-        self._probe_ok: Optional[bool] = None
+        self._live_bytes = self._pinned_bytes = self._reserved_bytes = 0
+        self._pending_removal_bytes = self._reserved_entries = 0
+        self._pending_removal_entries = self._seq = self._generation = 0
+        self._statvfs, self._probe_ok = _StatvfsProbe(shm_dir), None
         self._probe_permanent_fail = self._use_tmpfile = self._closed = False
         self._probe_retry_at = 0.0
         self._remover = _ShmRemover(name="mm-shm-sender-remover")
@@ -549,11 +541,8 @@ class ShmFeatureSenderCache:
         if total_shm <= 0:
             return 0, 0, 0
         cap = (total_shm // _DEV_SHM_BUDGET_DIVISOR) // self._worker_num
-        return (
-            min(self._requested_budget, cap),
-            avail_shm,
-            min(64 << 20, total_shm // 8),
-        )
+        res = min(64 << 20, total_shm // 8)
+        return min(self._requested_budget, cap), avail_shm, res
 
     def _record_os_error_locked(self, exc: OSError) -> None:
         if exc.errno in _PERMANENT_ERRNOS:
@@ -572,7 +561,7 @@ class ShmFeatureSenderCache:
         # prefer O_TMPFILE + /proc/self/fd linkat; fall back to hidden staging file
         can_tmp = (
             sys.platform == "linux"
-            and _O_TMPFILE != 0
+            and bool(_O_TMPFILE)
             and os.path.isdir("/proc/self/fd")
         )
         last_exc: Optional[OSError] = None
@@ -647,21 +636,16 @@ class ShmFeatureSenderCache:
             if eg is not None and eg != self._generation:
                 return sum(nb for _, nb in items)
             cands = [k for k, nb in items if k is not None and nb >= min_b]
-            live = {k for k in cands if k in self._entries}
-            admit = self.admission == ADMIT_ALL or self._any_seen_locked(
-                cands, assumed_promoted or (), assumed_seen or ()
-            )
-            probe_blocked = self._probe_ok is False
-            pinned = self._reserved_bytes + sum(
-                e.nbytes for e in self._entries.values() if e.in_flight_refs > 0
-            )
+            live, uniq = {k for k in cands if k in self._entries}, set(cands)
+            dedup, pinned = False, 0
+            need_dedup = assumed_promoted is not None or len(cands) > len(uniq)
+            if len(live) < len(uniq) and self._probe_ok is not False and need_dedup:
+                if self.admission == ADMIT_ALL or self._any_seen_locked(
+                    cands, assumed_promoted or (), assumed_seen or ()
+                ):
+                    dedup, pinned = True, self._reserved_bytes + self._pinned_bytes
         prom = assumed_promoted if assumed_promoted is not None else {}
-        pb = sum(prom.values())
-        dedup = (
-            admit
-            and not probe_blocked
-            and (assumed_promoted is not None or len(cands) > len(set(cands)))
-        )
+        pb = sum(prom.values()) if dedup else 0
         max_b, avail, res = (
             self._effective_max_bytes_and_avail() if dedup else (0, 0, 0)
         )
@@ -694,12 +678,10 @@ class ShmFeatureSenderCache:
                 return True
             seen_any = self._any_seen_locked(candidate_keys)
             for k in candidate_keys:
-                if k in self._seen:
-                    self._seen.move_to_end(k)
-                else:
-                    self._seen[k] = None
-                    if len(self._seen) > self._max_seen:
-                        self._seen.popitem(last=False)
+                self._seen[k] = None
+                self._seen.move_to_end(k)
+                if len(self._seen) > self._max_seen:
+                    self._seen.popitem(last=False)
             return seen_any
 
     def _rebind_preprocess(
@@ -716,6 +698,8 @@ class ShmFeatureSenderCache:
         self._seq += 1
         e.seq = self._seq
         self._entries.move_to_end(e.cache_key)
+        if e.in_flight_refs == 0:
+            self._pinned_bytes += e.nbytes
         e.in_flight_refs += 1
         ctx.leases.append(ShmCacheLease(self, e))
         if join_budget and ctx.budget_handles is not None and e.budget_lease:
@@ -743,31 +727,26 @@ class ShmFeatureSenderCache:
     ) -> tuple[Optional[CachedShmFeatureRef], Optional[torch.Tensor], Optional[int]]:
         """evict unpinned LRU entries and reserve (nb, 1 slot)"""
         for attempt in (0, 1):
+            evicted, gen = [], None
             with self._lock:
-                if (
-                    ctx.expected_gen is not None
-                    and ctx.expected_gen != self._generation
-                ):
+                eg = ctx.expected_gen
+                if eg is not None and eg != self._generation:
                     return None, None, None
                 if attempt == 0 and (ex := self._entries.get(key)) is not None:
                     self.hits += 1
                     return self._build_ref_locked(ex, ctx), ex.tensor, None
-                evicted = (
-                    self._evict_unpinned_locked(max_b - nb, self.max_entries - 1)
-                    if attempt == 0
-                    else []
-                )
-                if (attempt == 1 or self._async_remove) and self._has_room_locked(
-                    nb, max_b
-                ):
+                if attempt == 0:
+                    evicted = self._evict_unpinned_locked(
+                        max_b - nb, self.max_entries - 1
+                    )
+                can_res = attempt == 1 or self._async_remove
+                if can_res and self._has_room_locked(nb, max_b):
                     self._reserved_bytes += nb
                     self._reserved_entries += 1
                     gen = self._generation
                 elif attempt == 1:
                     self.skips_over_budget += 1
                     return None, None, None
-                else:
-                    gen = None
             for v in evicted:
                 self._enqueue_removal(v)
             if gen is not None:
@@ -788,15 +767,13 @@ class ShmFeatureSenderCache:
         with self._lock:
             self._reserved_bytes -= nb
             self._reserved_entries -= 1
-            if self._closed or gen != self._generation:
-                self._mark_pending_locked(nb, from_live=False)
-            elif (ex := self._entries.get(created.cache_key)) is not None:
-                self._mark_pending_locked(nb, from_live=False)
+            stale = self._closed or gen != self._generation
+            ex = None if stale else self._entries.get(created.cache_key)
+            under = ctx.budget_lease is not None and ctx.budget_lease.nbytes < nb
+            if ex is not None:
                 self.hits, bound_t = self.hits + 1, ex.tensor
                 ref = self._build_ref_locked(ex, ctx)
-            elif ctx.budget_lease is not None and ctx.budget_lease.nbytes < nb:
-                self._mark_pending_locked(nb, from_live=False)
-            else:
+            elif not stale and not under:
                 discard = False
                 if ctx.budget_lease is not None:
                     assert ctx.budget_handles is not None
@@ -815,6 +792,8 @@ class ShmFeatureSenderCache:
                         headroom_evictions = self._evict_unpinned_locked(
                             max_b - hr, max(1, self.max_entries - 2)
                         )
+            if discard:
+                self._mark_pending_locked(nb, from_live=False)
         if discard:
             self._enqueue_removal(created, demote=False)
         else:
@@ -972,8 +951,12 @@ class ShmFeatureSenderCache:
     def _enqueue_removal(
         self, e: _SenderEntry, *, demote: bool = True, inline: bool = False
     ) -> None:
-        pc = self._preprocess_cache if demote else None
-        shm_t, name, nb = e.tensor, e.shm_name, e.nbytes
+        pc, shm_t, name, nb = (
+            self._preprocess_cache if demote else None,
+            e.tensor,
+            e.shm_name,
+            e.nbytes,
+        )
         before = (
             (lambda: pc.demote_feature_tensor(shm_t))
             if (pc and shm_t is not None)
@@ -986,16 +969,19 @@ class ShmFeatureSenderCache:
                 self._pending_removal_bytes -= nb
                 self._pending_removal_entries -= 1
 
-        args = (e.shm_path, e.tracker_name, e.mapping, e.tensor, before, on_done)
-        e.tensor = e.mapping = None
-        self._remover.submit(
-            _RemovalJob(*args), inline=inline or not self._async_remove
+        job = _RemovalJob(
+            e.shm_path, e.tracker_name, e.mapping, e.tensor, before, on_done
         )
+        e.tensor = e.mapping = None
+        self._remover.submit(job, inline=inline or not self._async_remove)
 
     def _release_entry_pin(self, e: _SenderEntry) -> None:
         to_remove: Optional[_SenderEntry] = None
         with self._lock:
-            e.in_flight_refs = max(0, e.in_flight_refs - 1)
+            if e.in_flight_refs > 0:
+                e.in_flight_refs -= 1
+                if e.in_flight_refs == 0:
+                    self._pinned_bytes -= e.nbytes
             if e.in_flight_refs == 0 and e.deferred_unlink:
                 if self._deferred_unlink.pop(e.shm_name, None) is e:
                     self._mark_pending_locked(e.nbytes, from_live=True)
@@ -1004,7 +990,15 @@ class ShmFeatureSenderCache:
             self._enqueue_removal(to_remove, demote=False)
 
     def _reset_entries(self, *, close: bool, inline: bool) -> None:
-        immediate: list[_SenderEntry] = []
+        immediate, deferred_paths = [], []
+
+        def queue_drop(e: _SenderEntry) -> None:
+            if e.in_flight_refs > 0:
+                self._pinned_bytes -= e.nbytes
+                e.in_flight_refs = 0
+            self._mark_pending_locked(e.nbytes, from_live=True)
+            immediate.append(e)
+
         with self._lock:
             if close and self._closed:
                 return
@@ -1017,13 +1011,17 @@ class ShmFeatureSenderCache:
                 if not close and e.in_flight_refs > 0:
                     e.deferred_unlink = True
                     self._deferred_unlink[e.shm_name] = e
+                    deferred_paths.append(e.shm_path)
                 else:
-                    self._mark_pending_locked(e.nbytes, from_live=True)
-                    immediate.append(e)
+                    queue_drop(e)
             while close and self._deferred_unlink:
-                _, e = self._deferred_unlink.popitem()
-                self._mark_pending_locked(e.nbytes, from_live=True)
-                immediate.append(e)
+                queue_drop(self._deferred_unlink.popitem()[1])
+        # drop owner write bit so late receiver opens read without re-caching
+        for path in deferred_paths:
+            try:
+                os.chmod(path, 0o400)
+            except OSError:
+                pass
         for e in immediate:
             self._enqueue_removal(e, demote=False, inline=inline)
         if inline:
@@ -1080,25 +1078,24 @@ class ShmFeatureReceiverCache:
         self._by_sender: dict[str, OrderedDict[bytes, _ReceiverEntry]] = {}
         self._sender_min_live_seq: dict[str, int] = {}
         self._sender_max_seq: dict[str, int] = {}
-        # upper seq bound that may be out of order per sender; cleared once pruned past it
+        # per-sender unordered watermark and clear floor; both clear once pruned past
         self._sender_unordered_until: dict[str, int] = {}
-        self._current_bytes = 0
+        self._cleared_floor: dict[str, int] = {}
+        self._current_bytes = self.hits = self.misses = self.evictions = self.pruned = 0
         self._remover = _ShmRemover(name="mm-shm-receiver-remover")
-        self.hits = self.misses = self.evictions = self.pruned = 0
 
     def _effective_limits(self) -> tuple[int, int]:
         fd_cap, em = _soft_fd_entry_cap(), self._explicit_max_entries
         max_n = min(em, fd_cap) if em is not None else fd_cap
         if self._explicit_max_bytes is not None:
             return max(0, self._explicit_max_bytes), max_n
-        total_shm, _ = self._statvfs.total_and_available_bytes()
+        total_shm = self._statvfs.total_and_available_bytes()[0]
         if total_shm <= 0:
             return 0, max_n
         cap, ctx = total_shm // _DEV_SHM_BUDGET_DIVISOR, get_context()
-        if ctx.is_config_namespace_published("mm") and (
-            mb := get_mm().mm_preprocess_cache_size_mb
-        ):
-            cap = min(cap, int(mb) << 20)
+        if ctx.is_config_namespace_published("mm"):
+            if mb := get_mm().mm_preprocess_cache_size_mb:
+                cap = min(cap, int(mb) << 20)
         if ctx.is_config_namespace_published("parallel"):
             cap //= max(1, int(get_parallel().num_dp_ranks))
         return cap, max_n
@@ -1154,9 +1151,9 @@ class ShmFeatureReceiverCache:
             self._drop_entries(dropped)
             return cached
 
-        # 2. receiver miss: open/mmap once and cache if within rank budget
-        mapping, tensor = self._open_readonly(ref, expected_ino, nb)
-        max_b, max_n = self._effective_limits()
+        # 2. receiver miss: open/mmap once and cache if still live and within rank budget
+        mapping, tensor, cacheable = self._open_readonly(ref, expected_ino, nb)
+        max_b, max_n = self._effective_limits() if cacheable else (0, 0)
         ent = _ReceiverEntry(
             sid, ckey, ref.shm_name, nb, mapping, tensor, ref.entry_seq
         )
@@ -1166,7 +1163,10 @@ class ShmFeatureReceiverCache:
             dropped = self._prune_sender_locked(sid, min_s, prot)
             if (old := self._entries.pop(fkey, None)) is not None:
                 self._remove_entry_locked(old, dropped)
-            if max_b >= nb and max_n > 0:
+            floor = self._cleared_floor.get(sid, 0)
+            if floor and ref.min_live_seq > floor:
+                floor = self._cleared_floor.pop(sid) and 0
+            if cacheable and ref.entry_seq > floor and max_b >= nb and max_n > 0:
                 while self._entries and (
                     self._current_bytes + nb > max_b or len(self._entries) >= max_n
                 ):
@@ -1185,25 +1185,24 @@ class ShmFeatureReceiverCache:
 
     def _open_readonly(
         self, ref: CachedShmFeatureRef, expected_ino: int, nb: int
-    ) -> tuple[mmap.mmap, torch.Tensor]:
+    ) -> tuple[mmap.mmap, torch.Tensor, bool]:
         name = ref.shm_name
         fd = os.open(os.path.join(self.shm_dir, name), os.O_RDONLY | _O_NOFOLLOW)
         mapping: Optional[mmap.mmap] = None
         try:
             st = os.fstat(fd)
-            if (
+            bad = (
                 not stat.S_ISREG(st.st_mode)
                 or st.st_ino != expected_ino
                 or st.st_size < nb
-            ):
-                raise RuntimeError(
-                    f"Invalid cached SHM {name!r} (ino={st.st_ino}, size={st.st_size})"
-                )
+            )
+            if bad:
+                raise RuntimeError(f"Invalid cached SHM {name!r}")
             mapping = mmap.mmap(fd, nb, access=mmap.ACCESS_READ)
             t = _readonly_tensor_from_mmap(mapping, ref.shape, ref.dtype)
             if nb >= MIN_STAGED_H2D_BYTES:
                 track_shm_mapping(tensor=t, mapping=mapping)
-            return mapping, t
+            return mapping, t, bool(st.st_mode & stat.S_IWUSR)
         except BaseException:
             if mapping is not None:
                 mapping.close()
@@ -1256,9 +1255,14 @@ class ShmFeatureReceiverCache:
         """release all cached read-only mappings on /flush_cache"""
         with self._lock:
             dropped = list(self._entries.values())
-            self._entries.clear()
-            self._by_sender.clear()
-            self._sender_min_live_seq.clear()
+            for sid in set(self._sender_max_seq) | set(self._sender_min_live_seq):
+                self._cleared_floor[sid] = max(
+                    self._cleared_floor.get(sid, 0),
+                    self._sender_max_seq.get(sid, 0),
+                    self._sender_min_live_seq.get(sid, 0),
+                )
+            for d in (self._entries, self._by_sender, self._sender_min_live_seq):
+                d.clear()
             self._sender_max_seq.clear()
             self._sender_unordered_until.clear()
             self._current_bytes = 0
@@ -1294,24 +1298,23 @@ def create_mm_shm_sender_cache(
     """create a paired /dev/shm sender cache when colocated SHM and preprocess cache are active"""
     if (
         sys.platform != "linux"
-        or not (preprocess_cache and preprocess_cache.enabled)
+        or preprocess_cache is None
+        or not preprocess_cache.enabled
         or determine_tensor_transport_mode() == "default"
     ):
         return None
     # /flush_cache clears only the handling tokenizer worker's preprocess cache
     srv, dis = get_serving(), get_disagg()
-    if (
-        srv.skip_tokenizer_init
-        or srv.tokenizer_worker_num != 1
-        or dis.encoder_only
-        or dis.language_only
-    ):
+    if srv.skip_tokenizer_init or srv.tokenizer_worker_num != 1:
+        return None
+    if dis.encoder_only or dis.language_only:
         return None
     sender = ShmFeatureSenderCache(
         max_budget_bytes=preprocess_cache.max_size_bytes,
         admission=preprocess_cache.admission,
         tokenizer_worker_num=srv.tokenizer_worker_num,
         preprocess_cache=preprocess_cache,
+        shm_dir=_SHM_DIR,
     )
     if not sender.enabled:
         return None
@@ -1320,12 +1323,8 @@ def create_mm_shm_sender_cache(
     ref = weakref.ref(sender)
     atexit.register(lambda: (live := ref()) is not None and live.shutdown())
     max_b = sender._effective_max_bytes_and_avail()[0]
-    logger.info(
-        "Paired /dev/shm MM cache: %d MiB (max %d entries, admission=%r).",
-        max_b >> 20,
-        sender.max_entries,
-        sender.admission,
-    )
+    msg = "Paired /dev/shm MM cache: %d MiB (max %d entries, admission=%r)."
+    logger.info(msg, max_b >> 20, sender.max_entries, sender.admission)
     return sender
 
 

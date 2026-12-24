@@ -39,9 +39,8 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.mm_utils import (
+    classify_shm_features,
     discard_shm_features,
-    has_oneshot_shm_features,
-    has_shm_features,
     unwrap_shm_features,
 )
 from sglang.srt.managers.req_types import MultimodalInputs, MultimodalProcessorOutput
@@ -355,7 +354,7 @@ class SchedulerRequestReceiver:
                 tokenized_reqs.extend(req.batch)
         if not tokenized_reqs:
             return
-        shm = has_shm_features(tokenized_reqs)
+        shm, has_oneshot = classify_shm_features(tokenized_reqs)
         if not shm and self.mm_input_validator is None:
             return
 
@@ -365,7 +364,7 @@ class SchedulerRequestReceiver:
 
         # 1. wait until every rank has opened one-shot SHM segments before unlink;
         # cached SHM segments are sender-pinned and never unlinked by receivers
-        if groups and has_oneshot_shm_features(tokenized_reqs):
+        if groups and has_oneshot:
             for group in groups:
                 barrier(group=group)
 
@@ -373,7 +372,7 @@ class SchedulerRequestReceiver:
         failed = torch.zeros(len(tokenized_reqs), dtype=torch.int32)
         for index, req in enumerate(tokenized_reqs):
             try:
-                if has_shm_features([req]):
+                if shm:
                     unwrap_shm_features(req)
                 if self.mm_input_validator is not None and isinstance(
                     req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)

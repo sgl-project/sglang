@@ -575,9 +575,7 @@ class ShmFeatureWriter:
         # or eviction invalidated a warm hit while waiting
         can_block = block_on_budget and preacquired_lease is None
         deadline = (
-            time.monotonic() + timeout_s
-            if timeout_s is not None and timeout_s > 0
-            else None
+            time.monotonic() + timeout_s if (timeout_s and timeout_s > 0) else None
         )
         replan_attempts = 0
         while not inline_fallback:

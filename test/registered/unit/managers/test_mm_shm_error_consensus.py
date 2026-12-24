@@ -634,8 +634,8 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features"
@@ -667,8 +667,8 @@ class TestShmRequestFailureConsensus(CustomTestCase):
                 return_value=parallel,
             ),
             patch(
-                "sglang.srt.managers.scheduler_components.request_receiver.has_shm_features",
-                return_value=True,
+                "sglang.srt.managers.scheduler_components.request_receiver.classify_shm_features",
+                return_value=(True, True),
             ),
             patch(
                 "sglang.srt.managers.scheduler_components.request_receiver.unwrap_shm_features",

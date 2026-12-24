@@ -2083,41 +2083,48 @@ def wrap_shm_features(
     return obj
 
 
-def _feature_has_shm(feat, handle_types=_ANY_SHM_HANDLE_TYPES) -> bool:
-    """Check whether a single feature contains a matching SHM handle."""
-    if isinstance(feat, handle_types):
-        return True
-    if isinstance(feat, (list, tuple)):
-        return any(isinstance(t, handle_types) for t in feat)
-    return False
+def _classify_field_shm(feat) -> tuple[bool, bool]:
+    vals = feat if isinstance(feat, (list, tuple)) else (feat,)
+    has_any = False
+    for t in vals:
+        if isinstance(t, ShmPointerMMData):
+            return True, True
+        if isinstance(t, CachedShmFeatureRef):
+            has_any = True
+    return has_any, False
 
 
-def _has_shm_handle_type(recv_reqs, handle_types) -> bool:
+def classify_shm_features(recv_reqs, *, stop_on_any: bool = False) -> tuple[bool, bool]:
+    """Return ``(has_any_shm, has_oneshot_shm)`` in a single pass over ``recv_reqs``."""
+    has_any = False
     for req in recv_reqs:
         if isinstance(req, BaseBatchReq):
-            if _has_shm_handle_type(req.batch, handle_types):
-                return True
+            sub_any, sub_one = classify_shm_features(req.batch, stop_on_any=stop_on_any)
+            if sub_one or (stop_on_any and sub_any):
+                return True, sub_one
+            has_any = has_any or sub_any
         elif isinstance(
             req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
         ) and isinstance(req.mm_inputs, (MultimodalProcessorOutput, MultimodalInputs)):
             for item in req.mm_inputs.mm_items:
-                if (
-                    _feature_has_shm(item.feature, handle_types)
-                    or _feature_has_shm(item.precomputed_embeddings, handle_types)
-                    or next(_model_specific_shm_values(item), None) is not None
-                ):
-                    return True
-    return False
+                if next(_model_specific_shm_values(item), None) is not None:
+                    return True, True
+                for val in (item.feature, item.precomputed_embeddings):
+                    f_any, f_one = _classify_field_shm(val)
+                    if f_one or (stop_on_any and f_any):
+                        return True, f_one
+                    has_any = has_any or f_any
+    return has_any, False
 
 
 def has_shm_features(recv_reqs):
     """Return True if any request in the list contains an SHM feature handle."""
-    return _has_shm_handle_type(recv_reqs, _ANY_SHM_HANDLE_TYPES)
+    return classify_shm_features(recv_reqs, stop_on_any=True)[0]
 
 
 def has_oneshot_shm_features(recv_reqs) -> bool:
     """Return True if any request contains a one-shot ShmPointerMMData that unlinks on materialize."""
-    return _has_shm_handle_type(recv_reqs, ShmPointerMMData)
+    return classify_shm_features(recv_reqs)[1]
 
 
 def _discard_tensor_or_list(value) -> None:
