@@ -99,6 +99,20 @@ if _batched_gemm_a8w8_mxscale is not None:
             err,
         )
 
+# The block32 BMM with wo_b's group-32 mxfp8 quant in its epilogue; older aiter lacks it.
+_batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant = None
+_batched_gemm_fused_quant_supported = None
+if _batched_gemm_a8w8_mxscale_bpreshuffle is not None:
+    try:
+        from aiter.ops.batched_gemm_op_a8w8 import (
+            batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant as _batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant,
+        )
+        from aiter.ops.batched_gemm_op_a8w8 import (
+            batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant_supported as _batched_gemm_fused_quant_supported,
+        )
+    except ImportError:  # pragma: no cover - env-dependent
+        pass
+
 # Fused inverse-RoPE + per-token-group mxfp8 quant in a single aiter kernel.
 # Optional enhancement over the two-kernel path (fused_rope_inplace + the Triton
 # quantizer above): it removes one launch and one HBM round-trip of the [T,H,Dh]
@@ -156,6 +170,33 @@ def _wo_a_bmm(
     return _batched_gemm_a8w8_mxscale(
         o_fp8, weight, o_scale, weight_scale, dtype=torch.bfloat16
     )
+
+
+def wo_a_fused_quant_supported(weight: torch.Tensor, weight_scale: torch.Tensor) -> bool:
+    """Whether the block32 wo_a BMM can emit wo_b's group-32 mxfp8 operand itself."""
+    if _batched_gemm_fused_quant_supported is None:
+        return False
+    if wo_a_fp8_block(weight, weight_scale) != WO_A_MXFP8_BLOCK32:
+        return False
+    return bool(
+        _batched_gemm_fused_quant_supported(
+            tuple(weight_scale.shape), weight.shape[1], weight.shape[2]
+        )
+    )
+
+
+def wo_a_bmm_fused_quant(
+    o_fp8: torch.Tensor,
+    weight: torch.Tensor,
+    o_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """[T, G, D] fp8 x [G, R, D] fp8 -> (fp8 [T, G * R], ue8m0 bytes [T, G * R / 32]),
+    byte-identical to ``_wo_a_bmm`` followed by the group-32 mxfp8 quant wo_b runs."""
+    y8, y_scale = _batched_gemm_a8w8_mxscale_bpreshuffle_fused_quant(
+        o_fp8, weight, o_scale, weight_scale
+    )
+    return y8.view(y8.shape[0], -1), y_scale.view(torch.uint8)
 
 
 @triton.jit
