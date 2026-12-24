@@ -2,7 +2,7 @@ import functools
 import logging
 import math
 import os
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 import msgspec
 import torch
@@ -188,6 +188,7 @@ from sglang.srt.utils import (
     is_hip,
     is_npu,
     is_xpu,
+    use_intel_amx_backend,
 )
 
 _is_npu = is_npu()
@@ -844,6 +845,17 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.corrector = getattr(self.draft_model, "corrector", None)
         self._corrector_sampler: Optional[CorrectorDraftSampler] = None
         self._is_domino = draft_config.is_domino
+        # These heads read lm_head or projection rows, which AMX packing reorders.
+        if self.device == "cpu" and (
+            self.selector is not None
+            or self.lilicorr is not None
+            or self._is_domino
+            or draft_config.is_mla
+        ):
+            raise ValueError(
+                "DFLASH on CPU supports plain DFlash drafts only; selector "
+                "(DFlash2), Domino, LiLiCorr and MLA drafts are not supported."
+            )
         if get_parallel().attn_dp_enabled and not _is_npu:
             if (
                 self._is_domino and self.corrector is None
@@ -1374,8 +1386,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             draft_pp_context(),
             draft_tp_context(self.draft_parallel_layout),
         ):
+            # CPUGraphRunner does not run speculative batches - the draft stays eager
             capture_decode_cuda_graph = (
-                get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
+                self.device != "cpu"
+                and get_exec().graph.cuda_graph_config.decode.backend
+                != Backend.DISABLED
             )
             if (
                 capture_decode_cuda_graph
@@ -2610,11 +2625,25 @@ class DFlashWorkerV2(BaseSpecWorker):
         def _cast_hs(x: torch.Tensor) -> torch.Tensor:
             return x if x.dtype == weight_dtype else x.to(weight_dtype)
 
+        amx_packed = use_intel_amx_backend(lm_head)
+
+        def _row_logits(hs: torch.Tensor) -> Callable[[slice], torch.Tensor]:
+            if not amx_packed:
+                return lambda rows: torch.matmul(hs, weight[rows].T)
+            # Packed rows are interleaved - project once, then slice the logits
+            logits = torch.ops.sgl_kernel.weight_packed_linear(
+                hs,
+                weight,
+                None,  # bias
+                True,  # is_vnni
+            )
+            return lambda rows: logits[:, rows]
+
         if not hasattr(lm_head, "shard_indices"):
             for start in range(0, num_tokens, int(chunk_size)):
                 end = min(num_tokens, start + int(chunk_size))
                 hs = _cast_hs(hidden_states[start:end])
-                logits = torch.matmul(hs, weight.T)
+                logits = _row_logits(hs)(slice(None))
                 out_tokens[start:end] = torch.argmax(logits, dim=-1).to(torch.long)
             return out_tokens
 
@@ -2669,7 +2698,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 end = min(num_tokens, start + fast_chunk_size)
                 hs = _cast_hs(hidden_states[start:end])
                 if num_org > 0:
-                    base_logits = torch.matmul(hs, weight[:num_org].T)
+                    base_logits = _row_logits(hs)(slice(num_org))
                     local_max, local_arg = _ensure_local_reduce_buffers(
                         end - start, base_logits.dtype, hs.device
                     )
@@ -2684,10 +2713,11 @@ class DFlashWorkerV2(BaseSpecWorker):
             end = min(num_tokens, start + int(chunk_size))
             hs = _cast_hs(hidden_states[start:end])
             chunk_len = int(hs.shape[0])
+            row_logits = _row_logits(hs)
 
             # Base vocab logits.
             if num_org > 0:
-                base_logits = torch.matmul(hs, weight[:num_org].T)
+                base_logits = row_logits(slice(num_org))
                 local_max, local_arg = _ensure_local_reduce_buffers(
                     chunk_len, base_logits.dtype, hs.device
                 )
@@ -2707,9 +2737,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             if num_added > 0:
                 added_slice_start = num_org_padded
                 added_slice_end = num_org_padded + num_added
-                added_logits = torch.matmul(
-                    hs, weight[added_slice_start:added_slice_end].T
-                )
+                added_logits = row_logits(slice(added_slice_start, added_slice_end))
                 added_max, added_arg = torch.max(added_logits, dim=-1)
                 use_added = added_max > local_max
                 local_max = torch.where(use_added, added_max, local_max)
@@ -4017,9 +4045,10 @@ class DFlashWorkerV2(BaseSpecWorker):
 
         # `seq_lens` is carried over from the previous overlap iteration and may have been
         # produced on another stream.
-        batch.seq_lens.record_stream(
-            torch.get_device_module(self.device).current_stream()
-        )
+        if self.device != "cpu":
+            batch.seq_lens.record_stream(
+                torch.get_device_module(self.device).current_stream()
+            )
 
         bs = len(batch.seq_lens)
         device = self.device
