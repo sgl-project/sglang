@@ -176,8 +176,7 @@ class TestTrainerExactLogprobsCPU(CustomTestCase):
         # Under BI mode it must still skip row_logsumexp and emit FP32 logprobs
         # matching F.log_softmax(logits.float(), dim=-1) bit-for-bit across chunks.
         vocab = 64
-        with envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.override(True):
-            proc = InputLogprobProcessor(vocab_size=vocab)
+        proc = InputLogprobProcessor(vocab_size=vocab)
         self.assertTrue(proc.enable_fast_input_logprobs)
 
         batch = _make_input_batch([(4, 0), (3, 3), (5, 1)], vocab, torch.bfloat16)
@@ -204,8 +203,7 @@ class TestTrainerExactLogprobsCPU(CustomTestCase):
             ),
         ):
             for chunk_size in (None, 2):
-                proc.enable_logprobs_chunk = chunk_size is not None
-                proc.logprobs_chunk_size = chunk_size or 10**9
+                proc.logprobs_chunk_size = chunk_size or 0
                 res, _ = proc.forward(
                     pruned_states=pruned_states,
                     sample_indices=sample_idx,
@@ -494,10 +492,7 @@ class TestTrainerExactLogprobsCPU(CustomTestCase):
         )
         ref = F.log_softmax(bf16_logits.float(), dim=-1)
         # Built before BI mode turns on, with fast input logprobs enabled.
-        with (
-            envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.override(True),
-            published_topology(),
-        ):
+        with published_topology():
             lp = LogitsProcessor(SimpleNamespace(vocab_size=bf16_logits.shape[-1]))
         self.assertTrue(lp.input_logprob_processor.enable_fast_input_logprobs)
         lp._get_logits = lambda hidden, *a, **kw: hidden
@@ -745,15 +740,30 @@ class TestTrainerExactLogprobsCUDA(CustomTestCase):
             ref_unscaled = bi_log_softmax(bf16_logits.float(), dim=-1)
             ref_scaled = bi_log_softmax(bf16_logits.float() / temps_t, dim=-1)
 
-            # InputLogprobProcessor (fast env var ON, BI forces canonical FP32 log_softmax)
+            # InputLogprobProcessor (fast path ON, BI forces canonical FP32 log_softmax)
             # Also exercise borrow_logprob_memory=True to ensure pinned buffer stays FP32.
-            with envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.override(True):
-                proc = InputLogprobProcessor(vocab_size=vocab)
-                batch = _make_input_batch(
-                    [(3, 0), (2, 2), (4, 1)], vocab, torch.bfloat16, device="cuda"
-                )
-                pruned_states, sample_idx, lp_idx, t2s, meta = batch
-                res_in, _ = proc.forward(
+            proc = InputLogprobProcessor(vocab_size=vocab)
+            batch = _make_input_batch(
+                [(3, 0), (2, 2), (4, 1)], vocab, torch.bfloat16, device="cuda"
+            )
+            pruned_states, sample_idx, lp_idx, t2s, meta = batch
+            res_in, _ = proc.forward(
+                pruned_states=pruned_states,
+                sample_indices=sample_idx,
+                input_logprob_indices=lp_idx,
+                token_to_seq_idx=t2s,
+                lm_head=None,
+                get_logits_fn=lambda states, *a, **kw: states,
+                logits_metadata=meta,
+            )
+            from contextlib import nullcontext
+
+            with patch.object(
+                logprob_processor,
+                "borrow_graph_pool",
+                return_value=nullcontext(),
+            ):
+                res_borrow, _ = proc._forward_by_chunk(
                     pruned_states=pruned_states,
                     sample_indices=sample_idx,
                     input_logprob_indices=lp_idx,
@@ -761,26 +771,10 @@ class TestTrainerExactLogprobsCUDA(CustomTestCase):
                     lm_head=None,
                     get_logits_fn=lambda states, *a, **kw: states,
                     logits_metadata=meta,
+                    chunk_size=2,
+                    borrow_logprob_memory=True,
+                    borrow_logits_memory=False,
                 )
-                from contextlib import nullcontext
-
-                with patch.object(
-                    logprob_processor,
-                    "borrow_graph_pool",
-                    return_value=nullcontext(),
-                ):
-                    res_borrow, _ = proc._forward_by_chunk(
-                        pruned_states=pruned_states,
-                        sample_indices=sample_idx,
-                        input_logprob_indices=lp_idx,
-                        token_to_seq_idx=t2s,
-                        lm_head=None,
-                        get_logits_fn=lambda states, *a, **kw: states,
-                        logits_metadata=meta,
-                        chunk_size=2,
-                        borrow_logprob_memory=True,
-                        borrow_logits_memory=False,
-                    )
             exp_in = bi_log_softmax(pruned_states[lp_idx].float(), dim=-1)[
                 torch.arange(len(lp_idx), device="cuda"),
                 meta.extend_input_logprob_token_ids_gpu,
