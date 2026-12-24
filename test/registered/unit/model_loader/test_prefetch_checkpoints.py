@@ -5,12 +5,12 @@ Verifies that weights loaded with prefetch enabled are bit-identical
 to weights loaded without prefetch.
 """
 
+import argparse
 import os
 import tempfile
 import threading
 import unittest
 from concurrent.futures import Future
-import argparse
 from unittest.mock import patch
 
 import safetensors.torch
