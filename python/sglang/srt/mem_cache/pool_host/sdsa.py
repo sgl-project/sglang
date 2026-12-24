@@ -10,7 +10,12 @@ class SdsaIndexerPoolHost(QSAIndexerPoolHost):
     The rows move as whole KV pages like QSA's compressed keys; this class only
     admits the uncompressed case, so QSA keeps rejecting it."""
 
-    def __init__(self, buffer_info: IndexKeyBufferInfo, **kwargs):
+    def __init__(
+        self,
+        buffer_info: IndexKeyBufferInfo,
+        pool_name: str = "sdsa_indexer",
+        **kwargs,
+    ):
         if (
             buffer_info.key_layout is not IndexKeyLayout.KEY_ROWS
             or buffer_info.compress_ratio != 1
@@ -20,4 +25,4 @@ class SdsaIndexerPoolHost(QSAIndexerPoolHost):
                 f"key_layout={buffer_info.key_layout}, "
                 f"compress_ratio={buffer_info.compress_ratio}"
             )
-        super().__init__(buffer_info, pool_name="sdsa_indexer", **kwargs)
+        super().__init__(buffer_info, pool_name=pool_name, **kwargs)

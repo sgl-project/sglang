@@ -241,6 +241,13 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
         )
 
 
+def _is_sdsa_hybrid(model_config) -> bool:
+    # Its full-attention KV is a plain MHA pool, so the native-scale host pool applies.
+    from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+
+    return sdsa_index_head_dim(model_config.hf_config) is not None
+
+
 def handle_kv4_compatibility(server_args: Any) -> None:
     """Check FP4 KV cache compatibility with the attention backend"""
 
@@ -399,13 +406,31 @@ def handle_kv4_compatibility(server_args: Any) -> None:
                 "disaggregation because its physical block-scale layout is not "
                 "implemented by the KV transfer path."
             )
+        native_scale_hicache = (
+            uses_sm100_trtllm_nvfp4
+            and cfg.enable_hierarchical_cache
+            and cfg.hicache_mem_layout == "page_first"
+            and cfg.hicache_io_backend == "kernel"
+            and cfg.hicache_storage_backend is None
+            and not uses_mixed_nvfp4
+            and speculative_algorithm in (None, "NGRAM")
+            and cfg.pp_size == 1
+            and not model_config_of(server_args).is_hybrid_swa
+            and (
+                mambaish_config(model_config_of(server_args)) is None
+                or _is_sdsa_hybrid(model_config_of(server_args))
+            )
+        )
         if uses_sm100_trtllm_nvfp4 and (
-            cfg.enable_hierarchical_cache or cfg.enable_lmcache
+            cfg.enable_lmcache
+            or (cfg.enable_hierarchical_cache and not native_scale_hicache)
         ):
             raise ValueError(
-                "SM100 native NVFP4 with trtllm_mha does not yet support "
-                "hierarchical KV cache or LMCache because their host pools do "
-                "not preserve the physical block-scale layout."
+                "SM100 native NVFP4 with trtllm_mha supports hierarchical KV cache "
+                "only with --hicache-mem-layout page_first, --hicache-io-backend "
+                "kernel, no storage backend, no draft model, no pipeline "
+                "parallelism and a non-hybrid or SDSA hybrid model, and does not "
+                "support LMCache."
             )
 
         if prefill_backend != decode_backend and prefill_backend != "fa4":

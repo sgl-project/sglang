@@ -162,6 +162,46 @@ class TestHiCacheAutoSize(CustomTestCase):
             pool.get_device_pool_infos.return_value = ()
             self.assertEqual(sizing._estimate_hicache_bytes(params, None), 4096)
 
+    def test_nvfp4_index_scale_sidecar_bytes_are_counted(self):
+        """NVFP4 index keys add a scale sidecar; its bytes count too."""
+        keys = tuple(torch.zeros(192, 1, 64, dtype=torch.uint8) for _ in range(2))
+        scales = tuple(
+            torch.zeros(192, 1, 8, dtype=torch.float8_e4m3fn) for _ in range(2)
+        )
+        infos = tuple(
+            DevicePoolInfo(
+                pool_name=name,
+                indices_from_pool=PoolName.KV,
+                layer_ids=(0, 1),
+                buffer_info=IndexKeyBufferInfo(
+                    page_size=64,
+                    compress_ratio=1,
+                    key_layout=IndexKeyLayout.KEY_ROWS,
+                    buffers=buffers,
+                ),
+            )
+            for name, buffers in (
+                (PoolName.INDEXER, keys),
+                (PoolName.INDEXER_SCALE, scales),
+            )
+        )
+        pool = Mock(
+            spec=HybridLinearKVPool,
+            get_device_pool_infos=Mock(return_value=infos),
+        )
+        params = CacheInitParams(
+            disable=False,
+            req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+            token_to_kv_pool_allocator=Mock(get_kvcache=Mock(return_value=pool)),
+            page_size=64,
+        )
+        with (
+            patch.object(sizing, "_sub_pool_views", return_value=[object()]),
+            patch.object(sizing, "_pool_bytes", return_value=0),
+        ):
+            # 72 B per token and layer, over 192 slots and 2 layers.
+            self.assertEqual(sizing._estimate_hicache_bytes(params, None), 72 * 192 * 2)
+
     def test_unified_views_are_sized_from_host_capacity(self):
         """Unified sub-pools answer get_kv_size_bytes with zero (UnifiedKVPool
         logs the shared buffer once) and publish host_capacity_bytes instead,
