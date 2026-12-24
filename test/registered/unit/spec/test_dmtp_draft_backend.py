@@ -26,6 +26,7 @@ class TestDMTPDraftBackend(CustomTestCase):
         is_causal=False,
         dflash_config=None,
         page_size,
+        has_flashinfer=True,
     ):
         args = ServerArgs(
             model_path="dummy",
@@ -49,7 +50,11 @@ class TestDMTPDraftBackend(CustomTestCase):
             patch(
                 f"{HOOK_MODULE}.get_platform",
                 return_value=SimpleNamespace(
-                    is_xpu=False, is_hip=False, is_gfx95=False, is_sm100=True
+                    is_xpu=False,
+                    is_hip=False,
+                    is_gfx95=False,
+                    is_sm100=True,
+                    has_flashinfer=has_flashinfer,
                 ),
             ),
             patch(f"{HOOK_MODULE}.attention_backends_of", return_value=("fa3", "fa3")),
@@ -73,6 +78,12 @@ class TestDMTPDraftBackend(CustomTestCase):
                     ),
                     expected,
                 )
+
+    def test_dmtp_inherits_target_backend_without_flashinfer(self):
+        self.assertEqual(
+            self._resolve(None, dflash_config=DMTP, page_size=64, has_flashinfer=False),
+            "fa3",
+        )
 
     def test_other_drafts_keep_their_backend(self):
         self.assertEqual(self._resolve("trtllm_mha", page_size=None), "fa4")

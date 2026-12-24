@@ -1278,6 +1278,7 @@ def _resolve_dflash_draft_attention_backend(server_args: ServerArgs) -> None:
         draft_backend is None
         and not current_platform.is_out_of_tree()
         and get_platform().is_sm100
+        and get_platform().has_flashinfer
         and cfg.page_size in (16, 32, 64)
         and not cfg.enable_page_major_kv_layout
         and is_dmtp_draft_config(draft_hf_config())
