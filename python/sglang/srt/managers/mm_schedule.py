@@ -2,6 +2,7 @@
 
 import bisect
 import logging
+import math
 import types
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
@@ -585,6 +586,151 @@ class PerImageRequestInfo:
     ] = field(default_factory=list)
 
 
+# Per-rank vision patch ceiling for per-image ViT batches when
+# SGLANG_MM_VIT_MAX_PATCHES_PER_CALL is unset. Four 1080p Qwen-VL images
+# (~32,640 patches) fully saturate modern ViT GEMMs while preventing multi-GiB
+# caching-allocator fragmentation across larger multi-image batch sizes.
+_DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL = 32768
+
+
+def _configured_vit_max_patches_per_call() -> Optional[int]:
+    """Return an explicit positive patch cap, or None when unset/disabled."""
+    max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
+    if max_patches is not None and max_patches > 0:
+        return max_patches
+    return None
+
+
+def _image_vit_max_patches_per_call() -> Optional[int]:
+    """Per-call patch ceiling for per-image ViT batches, scaled for DP encoder."""
+    configured = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
+    if configured is None:
+        per_rank = _DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL
+    elif configured <= 0:
+        return None
+    else:
+        per_rank = configured
+    shards = max(1, get_parallel().attn_tp_size) if get_mm().mm_enable_dp_encoder else 1
+    return per_rank * shards
+
+
+def _item_vision_patches(
+    item: MultimodalDataItem, expected_token_count: int
+) -> Optional[int]:
+    """Estimate vision patches from replicated host metadata only.
+
+    Never reads ``item.feature`` so every TP/DP-encoder rank computes identical
+    chunk boundaries even when features are deferred on some ranks.
+    """
+    if not item.is_image():
+        return None
+    data = item.model_specific_data
+    if data:
+        for key in ("image_grid_thw", "grid_thws", "image_grid_hws"):
+            grid = data.get(key)
+            if grid is None:
+                continue
+            if isinstance(grid, torch.Tensor):
+                if grid.ndim >= 1 and grid.numel() > 0:
+                    return max(1, int(grid.prod(dim=-1).sum().item()))
+            else:
+                total = 0
+                for row in grid:
+                    if isinstance(row, (list, tuple)):
+                        total += math.prod(int(v) for v in row)
+                    elif isinstance(row, torch.Tensor):
+                        total += int(row.prod().item())
+                    else:
+                        total += int(row)
+                if total > 0:
+                    return total
+    # Non-grid vision models (e.g. InternVL, Gemma, DeepSeek-V4.1, MuseSpark):
+    # assume standard 2x2 spatial merge when only placeholder count is known.
+    return max(1, expected_token_count * 4)
+
+
+def _partition_image_miss_chunks(
+    miss_items: List[MultimodalDataItem],
+    token_counts: List[int],
+    max_patches_per_call: Optional[int],
+) -> List[Tuple[int, int]]:
+    """Return contiguous (start, end) slices whose image patches stay within cap."""
+    n = len(miss_items)
+    if n <= 1 or max_patches_per_call is None:
+        return [(0, n)] if n > 0 else []
+
+    patches = [
+        _item_vision_patches(item, tok_count)
+        for item, tok_count in zip(miss_items, token_counts)
+    ]
+    if not any(p is not None for p in patches):
+        return [(0, n)]
+
+    chunks: List[Tuple[int, int]] = []
+    start = 0
+    acc = 0
+    for idx, patch_count in enumerate(patches):
+        cost = patch_count or 0
+        if idx > start and acc + cost > max_patches_per_call:
+            chunks.append((start, idx))
+            start = idx
+            acc = cost
+        else:
+            acc += cost
+    chunks.append((start, n))
+    return chunks
+
+
+def _encode_miss_chunk(
+    data_embedding_func: DataEmbeddingFunc,
+    chunk_items: List[MultimodalDataItem],
+    chunk_token_counts: List[int],
+    device: torch.device,
+) -> List[torch.Tensor]:
+    """Encode one bounded miss chunk and return one [tokens, hidden] tensor per item."""
+    _move_items_to_device(chunk_items, device, data_embedding_func)
+    chunk_embedding = data_embedding_func(chunk_items)
+
+    if isinstance(chunk_embedding, list):
+        # Per-item embeddings: no split needed, and each cache entry owns
+        # its storage (a torch.split view would pin the whole concatenated
+        # buffer for as long as any single item stays cached).
+        assert len(chunk_embedding) == len(chunk_items), (
+            f"per-item embedding count {len(chunk_embedding)} != "
+            f"cache-miss item count {len(chunk_items)}"
+        )
+        return [emb.reshape(-1, emb.shape[-1]) for emb in chunk_embedding]
+
+    chunk_embedding = chunk_embedding.reshape(-1, chunk_embedding.shape[-1])
+    return list(torch.split(chunk_embedding, chunk_token_counts, dim=0))
+
+
+def _encode_image_misses_in_chunks(
+    data_embedding_func: DataEmbeddingFunc,
+    miss_items: List[MultimodalDataItem],
+    token_counts: List[int],
+    device: torch.device,
+) -> List[torch.Tensor]:
+    """Encode image misses in patch-bounded ViT chunks, preserving item order."""
+    chunks = _partition_image_miss_chunks(
+        miss_items, token_counts, _image_vit_max_patches_per_call()
+    )
+    if len(chunks) == 1:
+        return _encode_miss_chunk(data_embedding_func, miss_items, token_counts, device)
+
+    split_embeddings: List[torch.Tensor] = []
+    for start, end in chunks:
+        split_embeddings.extend(
+            _encode_miss_chunk(
+                data_embedding_func,
+                miss_items[start:end],
+                token_counts[start:end],
+                device,
+            )
+        )
+    return split_embeddings
+
+
 def _batch_encode_per_image_misses(
     data_embedding_func: DataEmbeddingFunc,
     per_image_requests: List[PerImageRequestInfo],
@@ -592,7 +738,7 @@ def _batch_encode_per_image_misses(
 ) -> Dict[Tuple[bytes, int], torch.Tensor]:
     """
     Collect cache misses across ALL per-image requests, deduplicate by hash and
-    expected token count, encode in a single ViT call, and populate the cache.
+    expected token count, encode in patch-bounded ViT calls, and populate the cache.
 
     Returns:
         hash_to_embedding: mapping from (item.cache_key, token_count) to its full
@@ -655,32 +801,15 @@ def _batch_encode_per_image_misses(
                     item.model_specific_data[BORROW_CUDA_IPC_FEATURE_KEY] = True
                 unique_misses[cache_key] = (item, expected_token_count)
 
-    # Phase 1b: single ViT call for all unique cache misses
+    # Phase 1b: encode unique cache misses in patch-bounded ViT call(s)
     if unique_misses:
         ordered_cache_keys = list(unique_misses.keys())
         miss_items = [unique_misses[key][0] for key in ordered_cache_keys]
         token_counts = [unique_misses[key][1] for key in ordered_cache_keys]
 
-        _move_items_to_device(miss_items, device, data_embedding_func)
-        all_miss_embedding = data_embedding_func(miss_items)
-
-        if isinstance(all_miss_embedding, list):
-            # Per-item embeddings: no split needed, and each cache entry owns
-            # its storage (a torch.split view would pin the whole concatenated
-            # buffer for as long as any single item stays cached). Mirrors
-            # _get_chunked_embedding_by_item.
-            assert len(all_miss_embedding) == len(miss_items), (
-                f"per-item embedding count {len(all_miss_embedding)} != "
-                f"cache-miss item count {len(miss_items)}"
-            )
-            split_embeddings = [
-                emb.reshape(-1, emb.shape[-1]) for emb in all_miss_embedding
-            ]
-        else:
-            all_miss_embedding = all_miss_embedding.reshape(
-                -1, all_miss_embedding.shape[-1]
-            )
-            split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
+        split_embeddings = _encode_image_misses_in_chunks(
+            data_embedding_func, miss_items, token_counts, device
+        )
         for cache_key, emb in zip(ordered_cache_keys, split_embeddings):
             if embedding_cache.set(cache_key[0], EmbeddingResult(embedding=emb)):
                 cached = embedding_cache.get_single(cache_key[0])
@@ -759,27 +888,10 @@ def _get_chunked_embedding_by_item(
 
     if miss_items:
         miss_item_list = [item for _, item, _ in miss_items]
-        _move_items_to_device(miss_item_list, device, data_embedding_func)
-        all_miss_embedding = data_embedding_func(miss_item_list)
-
-        if isinstance(all_miss_embedding, list):
-            # Per-item embeddings: no split needed, and each cache entry owns
-            # its storage (a torch.split view would pin the whole concatenated
-            # buffer for as long as any single item stays cached).
-            assert len(all_miss_embedding) == len(miss_items), (
-                f"per-item embedding count {len(all_miss_embedding)} != "
-                f"cache-miss item count {len(miss_items)}"
-            )
-            split_embeddings = [
-                emb.reshape(-1, emb.shape[-1]) for emb in all_miss_embedding
-            ]
-        else:
-            all_miss_embedding = all_miss_embedding.reshape(
-                -1, all_miss_embedding.shape[-1]
-            )
-            # Split output by per-item token count
-            token_counts = [n for _, _, n in miss_items]
-            split_embeddings = torch.split(all_miss_embedding, token_counts, dim=0)
+        token_counts = [n for _, _, n in miss_items]
+        split_embeddings = _encode_image_misses_in_chunks(
+            data_embedding_func, miss_item_list, token_counts, device
+        )
 
         for (idx, item, expected_token_count), emb in zip(miss_items, split_embeddings):
             if cache_fresh_rows and embedding_cache.set(
@@ -1006,7 +1118,7 @@ def _plan_frame_groups(
         if shards is None and eligible and len(items) > 1:
             if (
                 envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-                or envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get() is not None
+                or _configured_vit_max_patches_per_call() is not None
             ):
                 shards = 0
             else:
@@ -1117,7 +1229,7 @@ def _frame_group_packs(
     if not groups:
         return []
     graph = envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
-    max_patches = envs.SGLANG_MM_VIT_MAX_PATCHES_PER_CALL.get()
+    max_patches = _configured_vit_max_patches_per_call()
     if max_patches is not None:
         per_call = max(1, max_patches // group_patches)
     elif graph:

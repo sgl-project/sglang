@@ -2,6 +2,7 @@ import asyncio
 import concurrent.futures
 import threading
 import time
+import weakref
 from contextlib import asynccontextmanager, contextmanager
 from typing import Any, AsyncIterator, List, Optional, Tuple
 
@@ -144,6 +145,119 @@ def _free_pools(pools_by_device: dict) -> None:
 
 # Arbitrary, as for the diffusion worker's idle allocator-cache release.
 _fast_processor_cuda_pools = _FastProcessorCudaPools(idle_release_s=1.0)
+
+# Trim unused PyTorch caching-allocator segments in the tokenizer process only
+# once all in-flight GPU multimodal requests have drained for this long, and
+# only when reserved exceeds allocated by at least this threshold.
+_TOKENIZER_IDLE_CACHE_TRIM_DELAY_S = 1.0
+_TOKENIZER_IDLE_CACHE_TRIM_THRESHOLD_BYTES = 128 << 20
+
+
+class _TokenizerGpuRequestGate:
+    """Bound concurrent GPU-backed multimodal requests in a tokenizer process.
+
+    Caps in-flight GPU image decodes (e.g. nvJPEG) and unwrapped GPU features so
+    high HTTP concurrency (c64/c96+) cannot pile up dozens of decoded tensors on
+    GPU 0 simultaneously, and trims idle caching-allocator slack once traffic
+    drains without synchronizing on the hot path.
+    """
+
+    def __init__(
+        self,
+        *,
+        slots: int,
+        device_id: int,
+        idle_trim_delay_s: float = _TOKENIZER_IDLE_CACHE_TRIM_DELAY_S,
+        idle_trim_threshold_bytes: int = _TOKENIZER_IDLE_CACHE_TRIM_THRESHOLD_BYTES,
+    ) -> None:
+        self._slots = max(1, int(slots))
+        self._device_id = int(device_id)
+        self._idle_trim_delay_s = float(idle_trim_delay_s)
+        self._idle_trim_threshold_bytes = int(idle_trim_threshold_bytes)
+        self._semaphores: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Semaphore
+        ] = weakref.WeakKeyDictionary()
+        self._lock = threading.Lock()
+        self._active = 0
+        self._trim_timer: Optional[threading.Timer] = None
+        self._closed = False
+
+    @property
+    def slots(self) -> int:
+        return self._slots
+
+    def _semaphore_for_running_loop(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        sem = self._semaphores.get(loop)
+        if sem is None:
+            sem = asyncio.Semaphore(self._slots)
+            self._semaphores[loop] = sem
+        return sem
+
+    def _on_enter(self) -> None:
+        with self._lock:
+            self._active += 1
+            if self._trim_timer is not None:
+                self._trim_timer.cancel()
+                self._trim_timer = None
+
+    def _on_exit(self) -> None:
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            if self._active == 0 and not self._closed and self._trim_timer is None:
+                self._start_trim_timer_locked()
+
+    def _start_trim_timer_locked(self) -> None:
+        if self._idle_trim_delay_s < 0:
+            return
+        timer = threading.Timer(self._idle_trim_delay_s, self._trim_if_idle)
+        timer.daemon = True
+        self._trim_timer = timer
+        timer.start()
+
+    def _trim_if_idle(self) -> None:
+        with self._lock:
+            self._trim_timer = None
+            if self._active > 0 or self._closed:
+                return
+        try:
+            if not torch.cuda.is_available() or not torch.cuda.is_initialized():
+                return
+            with torch.cuda.device(self._device_id):
+                reserved = torch.cuda.memory_reserved(self._device_id)
+                allocated = torch.cuda.memory_allocated(self._device_id)
+                if reserved - allocated >= self._idle_trim_threshold_bytes:
+                    torch.cuda.empty_cache()
+        except Exception:
+            logger.debug("Idle tokenizer CUDA cache trim skipped", exc_info=True)
+
+    @asynccontextmanager
+    async def slot(self) -> AsyncIterator[None]:
+        sem = self._semaphore_for_running_loop()
+        async with sem:
+            self._on_enter()
+            try:
+                yield
+            finally:
+                self._on_exit()
+
+    def shutdown(self) -> None:
+        with self._lock:
+            self._closed = True
+            if self._trim_timer is not None:
+                self._trim_timer.cancel()
+                self._trim_timer = None
+
+
+@asynccontextmanager
+async def gpu_mm_request_slot(processor: Any) -> AsyncIterator[None]:
+    """Acquire a processor's GPU multimodal request slot when applicable."""
+    slot_fn = getattr(processor, "gpu_mm_request_slot", None)
+    if slot_fn is None:
+        yield
+        return
+    async with slot_fn():
+        yield
 
 
 class MultimodalProcessorMixin:

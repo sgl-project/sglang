@@ -434,7 +434,10 @@ from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
-from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
+from sglang.srt.multimodal.transport.receive_budget import (
+    ReceiveFeatureBudget,
+    resolve_receive_feature_gpu_budget_bytes,
+)
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
@@ -2813,7 +2816,7 @@ class Scheduler(
                 )
 
         vmm_errors = None
-        if get_mm().mm_feature_transport == "cuda_vmm":
+        if self.mm_feature_receive_budget is not None:
             vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
 
         if (
@@ -3129,11 +3132,13 @@ class Scheduler(
 
     def maybe_init_mm_feature_receive_budget(self) -> None:
         self.mm_feature_receive_budget = None
-        if get_mm().mm_feature_transport == "cuda_vmm":
+        gpu_budget_bytes = resolve_receive_feature_gpu_budget_bytes(
+            get_mm().mm_feature_transport, envs.SGLANG_MM_FEATURE_CACHE_MB.get()
+        )
+        if gpu_budget_bytes is not None:
             self.mm_feature_receive_budget = ReceiveFeatureBudget(
                 device_index=torch.cuda.current_device(),
-                # Reserved per rank out of the KV budget by mm_runtime_reservation_gb.
-                gpu_budget_bytes=envs.SGLANG_MM_FEATURE_CACHE_MB.get() << 20,
+                gpu_budget_bytes=gpu_budget_bytes,
             )
             # The error-consensus exchange is collective on first use: create it
             # here, where every rank is in step, so a failure shows at startup

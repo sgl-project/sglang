@@ -786,14 +786,21 @@ class PythonMmFallback:
         if not self._mm_processor.prefer_tokenized_input:
             # The Python frontend hands these processors the prompt text.
             prompt = self._tokenizer.decode(input_ids)
-        coro = self._mm_processor.process_mm_data_async(
-            image_data=request.image_data,
-            audio_data=request.audio_data,
-            input_text=prompt,
-            request_obj=request,
-            max_req_input_len=self._max_req_input_len,
+        from sglang.srt.multimodal.multimodal_processor_mixin import (
+            gpu_mm_request_slot,
         )
-        output = asyncio.run_coroutine_threadsafe(coro, self._loop).result()
+
+        async def _run():
+            async with gpu_mm_request_slot(self._mm_processor):
+                return await self._mm_processor.process_mm_data_async(
+                    image_data=request.image_data,
+                    audio_data=request.audio_data,
+                    input_text=prompt,
+                    request_obj=request,
+                    max_req_input_len=self._max_req_input_len,
+                )
+
+        output = asyncio.run_coroutine_threadsafe(_run(), self._loop).result()
         # The drain requires a full identity on every item; hash here, off the scheduler loop.
         self._mm_processor.finalize_cache_identities(output)
         for item in output.mm_items:

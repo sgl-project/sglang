@@ -7,9 +7,10 @@ import os
 import re
 import threading
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from typing import (
     Any,
+    AsyncIterator,
     Dict,
     Iterator,
     List,
@@ -51,6 +52,7 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.multimodal_processor_mixin import (
     MultimodalProcessorMixin,
     _tokenizer_of,
+    _TokenizerGpuRequestGate,
 )
 from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
 from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
@@ -498,10 +500,49 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
 
     def shutdown(self) -> None:
         """Drop cached artifacts and stop every processor-side executor."""
+        gate = self.__dict__.get("_gpu_mm_request_gate")
+        if gate is not None:
+            gate.shutdown()
         self.clear_preprocess_cache()
         self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
         super().shutdown()
+
+    def _uses_gpu_mm_preprocessing(self) -> bool:
+        return is_cuda_alike() and (
+            self._decodes_media_on_gpu()
+            or self._preprocessing_competes_with_the_scheduler()
+            or self.keep_mm_features_on_device
+        )
+
+    def _get_gpu_mm_request_gate(self) -> Optional[_TokenizerGpuRequestGate]:
+        if "_gpu_mm_request_gate" in self.__dict__:
+            return self.__dict__["_gpu_mm_request_gate"]
+        if (
+            "_processor" not in self.__dict__
+            or "_feature_transport" not in self.__dict__
+            or not self._uses_gpu_mm_preprocessing()
+        ):
+            self.__dict__["_gpu_mm_request_gate"] = None
+            return None
+        # Default 4 concurrent requests keep the 4-thread io_executor and the
+        # single GPU preprocessor saturated while hard-bounding in-flight GPU
+        # decoded/unwrapped tensors regardless of HTTP concurrency.
+        slots = max(4, int(getattr(self, "mm_processor_worker_num", 1)) * 4)
+        server_args = getattr(self, "server_args", None)
+        base_gpu_id = getattr(server_args, "base_gpu_id", 0) or 0
+        gate = _TokenizerGpuRequestGate(slots=slots, device_id=base_gpu_id)
+        self.__dict__["_gpu_mm_request_gate"] = gate
+        return gate
+
+    @asynccontextmanager
+    async def gpu_mm_request_slot(self) -> AsyncIterator[None]:
+        gate = self._get_gpu_mm_request_gate()
+        if gate is None:
+            yield
+            return
+        async with gate.slot():
+            yield
 
     def _worker_task_setup(self):
         if not is_cuda_alike():
