@@ -297,6 +297,7 @@ class TestMxfp4CutlassTpShard(CustomTestCase):
         import sglang.srt.model_executor.model_runner_components.weight_updater as wu
         from sglang.srt.layers.moe.moe_runner import deep_gemm as dg_mod
         from sglang.srt.layers.quantization import fp8_utils, mxfp4
+        from sglang.srt.model_executor.model_interfaces import ModelForwardPreparation
         from sglang.srt.model_executor.model_runner import ModelRunner
 
         get, ns = getattr, types.SimpleNamespace
@@ -411,7 +412,9 @@ class TestMxfp4CutlassTpShard(CustomTestCase):
         stop = mock.Mock(side_effect=StopIteration)
         fb = ns(apply_deprecated_skip_attn_backend_init=stop)
         ra(StopIteration, bare.forward, fb)
-        bare.model = mock.MagicMock(prepare_for_forward=stop)
+        bare.model = mock.MagicMock(
+            spec=ModelForwardPreparation, prepare_for_forward=stop
+        )
         ra(StopIteration, bare._forward_raw, ns(), None)
         seen, z = [], lambda *s: torch.zeros(*s, dtype=bf)
         gm = lambda a, *_: seen.append(tuple(a.shape))

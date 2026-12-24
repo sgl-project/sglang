@@ -17,10 +17,6 @@ peer rank's rows, which collapsed gsm8k accuracy under DP attention with
 second table locks that MoE input x layout x CP decision.
 """
 
-from sglang.test.ci.ci_register import register_cpu_ci
-
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
-
 import unittest
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
@@ -29,7 +25,13 @@ from unittest.mock import Mock, patch
 import torch
 
 import sglang.srt.models.deepseek_v4_replay_tail as replay_tail
+from sglang.srt.layers.cp import base as cp_base
+from sglang.srt.layers.cp.interleave import (
+    InterleaveContextParallelMetadata,
+    InterleaveCPStrategy,
+)
 from sglang.srt.layers.moe import utils as moe_utils
+from sglang.srt.layers.moe.utils import MoeA2ABackend
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     compute_local_num_token_non_padded,
@@ -44,10 +46,32 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.row_bucket_graph_runner import (
     RowBucketGraphRunner,
+    _Graph,
 )
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.models.deepseek_v4_mhc import HcState
+from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.communicator_patch import patch_communicator
 from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
+
+
+def _parallel_layout(*, tp=1, dp=1, cp=1, rank=0):
+    """Use rank zero for DP and CP, so the global rank is the attention TP rank."""
+    width = tp * dp * cp
+    return get_parallel().override(
+        tp_size=width,
+        tp_rank=rank,
+        attn_tp_size=tp,
+        attn_tp_rank=rank,
+        attn_dp_size=dp,
+        attn_dp_rank=0,
+        attn_cp_size=cp,
+        attn_cp_rank=0,
+        moe_tp_size=width,
+        moe_tp_rank=rank,
+    )
 
 
 @contextmanager
@@ -92,9 +116,7 @@ class TestNumTokenNonPaddedLayoutTable(CustomTestCase):
                     want = expected[dp_idx][rank]
                     with (
                         self.subTest(layout=label, dp=dp_idx, rank=rank),
-                        get_parallel().override(
-                            attn_tp_size=attn_tp, attn_tp_rank=rank
-                        ),
+                        _parallel_layout(tp=attn_tp, rank=rank),
                     ):
                         got_cpu = compute_local_num_token_non_padded_cpu(
                             global_num_token_non_padded=real,
@@ -168,7 +190,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         for label, mode, sharded, attn_dp_size, expected in self._TABLE:
             with (
                 self.subTest(case=label),
-                get_parallel().override(attn_dp_size=attn_dp_size, attn_cp_size=1),
+                _parallel_layout(dp=attn_dp_size),
                 sparse_moe_input(mode),
             ):
                 self.assertEqual(_value(_forward_batch(sharded=sharded)), expected)
@@ -180,7 +202,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
             for dsa_cp, mla_cp in ((True, False), (False, True)):
                 with (
                     self.subTest(sharded=sharded, dsa_cp=dsa_cp),
-                    get_parallel().override(attn_dp_size=1, attn_cp_size=2),
+                    _parallel_layout(cp=2),
                     sparse_moe_input("ffn"),
                     patch(
                         "sglang.srt.layers.attention.dsa.utils.dsa_use_prefill_cp",
@@ -206,7 +228,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         ]:
             with (
                 self.subTest(case=label),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=2),
+                _parallel_layout(cp=2),
                 sparse_moe_input("moe_cp"),
                 patch_communicator("get_moe_cp_size", return_value=2),
                 patch(
@@ -230,7 +252,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         """A captured batch carries the LOCAL buffer alone, so the attn-TP
         sharded case on the FFN rows has no bound to mask with and must not use it."""
         with (
-            get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+            _parallel_layout(),
             sparse_moe_input("ffn"),
         ):
             self.assertIsNone(_value(_forward_batch(sharded=True, glob=None)))
@@ -241,7 +263,7 @@ class TestMoeNumTokenNonPaddedTable(CustomTestCase):
         for mode in ("local", "ffn", "moe_cp"):
             with (
                 self.subTest(mode=mode),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input(mode),
             ):
                 self.assertIsNone(_value(_forward_batch(sharded=False, local=None)))
@@ -253,7 +275,7 @@ class TestRowBucketMoeBound(CustomTestCase):
         for active_context in (False, True):
             with (
                 self.subTest(active_context=active_context),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input("local"),
             ):
                 outer_batch = _forward_batch(sharded=False, local=3, glob=3)
@@ -314,9 +336,7 @@ class TestRowBucketMoeBound(CustomTestCase):
         for rank in range(4):
             with (
                 self.subTest(rank=rank),
-                get_parallel().override(
-                    attn_dp_size=1, attn_cp_size=1, attn_tp_size=4, attn_tp_rank=rank
-                ),
+                _parallel_layout(tp=4, rank=rank),
                 sparse_moe_input("ffn"),
             ):
                 parent = _forward_batch(sharded=True, local=27, glob=97)
@@ -511,7 +531,7 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
         for label, sharded, local, glob, alias, expected in self._CASES:
             with (
                 self.subTest(bound=label),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input("ffn"),
             ):
                 batch, tail = self._batch_and_tail(sharded, local, glob, alias)
@@ -519,6 +539,7 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
                 tail_layers = replay_tail.DecoderReplayTail.__new__(
                     replay_tail.DecoderReplayTail
                 )
+                tail_layers._startup_warming = False
                 tail_layers.runner = SimpleNamespace(
                     ready=Mock(), warm=True, bucket_rows=lambda n: 8
                 )
@@ -550,13 +571,14 @@ class TestDecoderReplayTailMoeBound(CustomTestCase):
         for label, sharded, local, glob, alias, expected in self._CASES:
             with (
                 self.subTest(bound=label),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 sparse_moe_input("ffn"),
             ):
                 batch, tail = self._batch_and_tail(sharded, local, glob, alias)
                 original_global = batch.global_num_token_non_padded
                 output = torch.tensor([11])
                 tail_layers = SimpleNamespace(
+                    _last_run_replayed=True,
                     runner=SimpleNamespace(warm=True, bucket_rows=lambda n: 8),
                     _can_capture_moe_bound=(
                         replay_tail.DecoderReplayTail._can_capture_moe_bound
@@ -593,7 +615,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
             gate = {"every_rank_reaches_rank_barrier": True} if every_rank else {}
             with (
                 self.subTest(every_rank=every_rank),
-                get_parallel().override(attn_dp_size=1, attn_cp_size=1),
+                _parallel_layout(),
                 get_flags().dp.override(capturing_prefill_graph=False, **gate),
             ):
                 batch, tail = TestDecoderReplayTailMoeBound._batch_and_tail(
@@ -619,6 +641,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                         context=lambda batch: nullcontext(),
                         **passed,
                     )
+                    tail_layers._last_run_replayed = outputs is not None
                     return None if outputs is None else (outputs[0], None, [])
 
                 eager_out = (torch.zeros(3, 1), None, [])
@@ -628,6 +651,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                     run=run,
                     _run_layers_eagerly=Mock(return_value=eager_out),
                     _log_uncaptured_break=Mock(),
+                    _last_run_replayed=False,
                     _write_bridge=Mock(),
                 )
                 backend = SimpleNamespace(
@@ -659,6 +683,7 @@ class TestTailBreakCaptureGate(CustomTestCase):
                     capture.assert_not_called()
                     self.assertIs(outputs[0], eager_out[0])
                     tail_layers._log_uncaptured_break.assert_called_once_with(3)
+                    self.assertIs(batch.tail_cuda_graph_replayed, False)
 
 
 class TestDecoderReplayTailBridge(CustomTestCase):
@@ -676,6 +701,170 @@ class TestDecoderReplayTailBridge(CustomTestCase):
         tail._write_bridge(key, 4, small, [torch.full((2, 2), 5.0), None])
         self.assertEqual(small[0][:2].tolist(), [[5.0, 5.0]] * 2)
         self.assertEqual(tail._bridge(key, 8)[0][:2].tolist(), [[1.0, 1.0]] * 2)
+
+
+class TestCPDecoderTailGraph(CustomTestCase):
+    def test_cp_plan_uses_global_warm_size_and_supported_moe_transports(self):
+        """CP tail eligibility must include its externally owned MoE count."""
+        with (
+            _parallel_layout(cp=4),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            patch.object(cp_base, "_STRATEGY", InterleaveCPStrategy(cp_size=4)),
+            patch.object(replay_tail, "get_is_capture_mode", return_value=False),
+            patch.object(
+                replay_tail,
+                "get_global_expert_distribution_recorder",
+                return_value=SimpleNamespace(recording=False),
+            ),
+        ):
+            batch = _forward_batch(sharded=False, forward_mode=ForwardMode.EXTEND)
+            cp = InterleaveContextParallelMetadata(
+                per_rank_actual_token=[32] * 4,
+                per_rank_logical_token=[32] * 4,
+                local_index=torch.arange(32),
+                gather_index=torch.arange(128),
+            )
+            batch.attn_cp_metadata = cp
+            tail = SimpleNamespace(positions=torch.arange(32), cp_metadata=cp)
+            layers = replay_tail.DecoderReplayTail(
+                model=None, layer_ids=range(1), row_step=32, max_rows=64
+            )
+            layers.runner._warm = True
+            with patch.object(layers.runner, "ready") as ready:
+                enabled, dp_rows = layers.plan(
+                    tail, forward_batch=batch, num_tokens=2048, tail_in_graph=False
+                )
+            self.assertTrue(enabled)
+            self.assertIsNone(dp_rows)
+            self.assertEqual(ready.call_args.args, (8192,))
+            self.assertIsNot(cp.moe_local_token_count, batch.num_token_non_padded)
+            for backend, tp, dp in (
+                (MoeA2ABackend.DEEPEP, 1, 1),
+                (MoeA2ABackend.MEGAMOE, 2, 1),
+                (MoeA2ABackend.MEGAMOE, 1, 2),
+            ):
+                with (
+                    self.subTest(backend=backend, tp=tp, dp=dp),
+                    get_flags().moe.override(a2a_backend=backend),
+                    _parallel_layout(tp=tp, dp=dp, cp=4),
+                ):
+                    self.assertFalse(layers._can_capture_cp_tail(tail))
+
+    def test_cp_replay_refreshes_its_count_without_mutating_the_parent(self):
+        """A bucket must retain its own CP count across new metadata objects."""
+        with (
+            _parallel_layout(cp=4),
+            get_flags().moe.override(a2a_backend=MoeA2ABackend.MEGAMOE),
+            patch.object(cp_base, "_STRATEGY", InterleaveCPStrategy(cp_size=4)),
+        ):
+            batch = _forward_batch(sharded=False, forward_mode=ForwardMode.EXTEND)
+            tail = replay_tail.DecoderReplayTail(
+                model=SimpleNamespace(late_layer_vl_routing=False),
+                layer_ids=range(1),
+                row_step=4,
+                max_rows=8,
+            )
+            tail._startup_capture = True
+            captures = []
+            body_inputs = []
+
+            def layers(state, **kwargs):
+                count = get_forward_context().moe_num_token_non_padded()
+                x = state.streams[:, 0]
+                body_inputs.append((x, count))
+                return x + count, None, []
+
+            def record(
+                body, rows, count, capture_batch, start, free_before, *, output_key
+            ):
+                outputs = body()
+                x, bound = body_inputs[-1]
+                # Emulate a recorded kernel's fixed input addresses, not Python
+                # metadata lookup on replay; no CUDA or distributed runtime.
+                graph = SimpleNamespace(replay=lambda: outputs[0].copy_(x + bound))
+                captures.append((rows, bound))
+                return _Graph(graph, count, outputs, (capture_batch,))
+
+            with (
+                forward_context(ForwardContext(attn_backend=None), forward_batch=batch),
+                patch.object(tail, "_layer_stack", side_effect=layers),
+                patch.object(
+                    tail, "_break_context", side_effect=lambda batch: nullcontext()
+                ),
+                patch.object(tail.runner, "_record", side_effect=record),
+                patch.object(torch.cuda, "mem_get_info", return_value=(1, 2)),
+                patch(
+                    "sglang.srt.model_executor.runner.row_bucket_graph_runner.graph_pool_replay_scope",
+                    side_effect=nullcontext,
+                ),
+            ):
+                for step, (physical, logical) in enumerate(
+                    ((6, 5), (3, 0), (3, 2), (6, 6))
+                ):
+                    parent_count = torch.tensor(99, dtype=torch.int32)
+                    metadata = InterleaveContextParallelMetadata(
+                        per_rank_actual_token=[physical] * 4,
+                        per_rank_logical_token=[logical, physical, physical, physical],
+                        local_index=torch.arange(physical),
+                        gather_index=torch.arange(physical * 4),
+                        moe_local_token_count=parent_count,
+                    )
+                    batch.attn_cp_metadata = metadata
+                    x = torch.arange(physical).float() + step * 100
+                    value, _, _ = tail.run(
+                        state=HcState(x[:, None, None]),
+                        positions=torch.arange(physical),
+                        input_ids=torch.arange(physical),
+                        input_ids_global=None,
+                        forward_batch=batch,
+                        capture_dspark=False,
+                    )
+                    torch.testing.assert_close(value, (x + logical)[:, None])
+                    self.assertEqual(value.shape[0], physical)
+                    self.assertIs(batch.attn_cp_metadata, metadata)
+                    self.assertEqual(parent_count.item(), 99)
+                    self.assertEqual(batch.num_token_non_padded.item(), LOCAL)
+                    self.assertEqual(batch.global_num_token_non_padded.item(), GLOBAL)
+                # The same static inputs may serve CP and ordinary prefill,
+                # but their Python branches must have separate recordings.
+                batch.attn_cp_metadata = None
+                x = torch.arange(3).float()
+                value, _, _ = tail.run(
+                    state=HcState(x[:, None, None]),
+                    positions=torch.arange(3),
+                    input_ids=torch.arange(3),
+                    input_ids_global=None,
+                    forward_batch=batch,
+                    capture_dspark=False,
+                )
+                torch.testing.assert_close(value, (x + 3)[:, None])
+                self.assertEqual(len(tail.runner._graphs), 3)
+            self.assertEqual([rows for rows, _ in captures], [8, 4, 4])
+            self.assertEqual(len({count.data_ptr() for _, count in captures}), 3)
+            self.assertTrue(
+                all(
+                    count.data_ptr() != parent_count.data_ptr() for _, count in captures
+                )
+            )
+
+    def test_cp_buckets_preserve_the_global_row_budget(self):
+        """CP4 must capture 32-row windows, not four times their local work."""
+        model = SimpleNamespace(
+            tail_writes_source_kv=True, late_layer_start=20, end_layer=40
+        )
+        with (
+            get_context().override_server_args(
+                tp_size=4, attn_cp_size=4, enable_decoder_tail_cuda_graph=True
+            ),
+            replay_tail.envs.SGLANG_DSV4_DECODER_TAIL_GRAPH_MAX_ROWS.override(2048),
+            replay_tail.envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False),
+            patch.object(replay_tail, "is_cuda", return_value=True),
+        ):
+            runner = replay_tail.DecoderReplayTail.maybe_create(model).runner
+        self.assertEqual(runner.row_step, 32)
+        self.assertEqual(runner.max_rows, 512)
+        for count, bucket in ((1, 32), (32, 32), (33, 64), (512, 512), (513, None)):
+            self.assertEqual(runner.bucket_rows(count), bucket)
 
 
 if __name__ == "__main__":
