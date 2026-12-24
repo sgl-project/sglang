@@ -17,6 +17,7 @@ __all__ = [
     "stage_local_draft_weight_mapper",
     "needs_fp8_byte_gather",
     "engram_signed_root",
+    "is_engram_tilelang_enabled",
     "try_engram_gate_fwd",
     "try_engram_fused_weight",
     "supports_engram_host_uva",
@@ -95,6 +96,11 @@ def _engram_tilelang_op(name):
     return _resolve_engram_tilelang_op(name)
 
 
+def is_engram_tilelang_enabled() -> bool:
+    """Return True when the arch35 Engram TileLang path is enabled and ready."""
+    return _engram_tilelang_op("engram_gate_fwd") is not None
+
+
 def try_engram_gate_fwd(
     x: torch.Tensor,
     kv: torch.Tensor,
@@ -130,7 +136,7 @@ def try_engram_gate_fwd(
         or clamp_value < 0
     ):
         return None
-    if (input_ids is None) != (image_token_id is None):
+    if input_ids is not None and image_token_id is None:
         return None
     if input_ids is not None and (
         input_ids.shape != (tokens,)

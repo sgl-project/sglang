@@ -2134,6 +2134,61 @@ def engram_gate(
     return out
 
 
+def _engram_tilelang_enabled(model_ops) -> bool:
+    if model_ops is None:
+        return False
+    enabled_fn = getattr(model_ops, "is_engram_tilelang_enabled", None)
+    if callable(enabled_fn):
+        return bool(enabled_fn())
+    return getattr(model_ops, "try_engram_gate_fwd", None) is not None
+
+
+class _FusedGateWeightCache:
+    """Cached FP32 ``q_weight * k_weight`` product refreshed in place for graphs."""
+
+    def __init__(self) -> None:
+        self.weight: Optional[torch.Tensor] = None
+
+    @staticmethod
+    def _compute(q_weight: torch.Tensor, k_weight: torch.Tensor) -> torch.Tensor:
+        model_ops = _get_model_ops()
+        op = (
+            None
+            if model_ops is None
+            else getattr(model_ops, "try_engram_fused_weight", None)
+        )
+        if op is not None:
+            weight = op(q_weight, k_weight)
+            if weight is not None:
+                return weight
+        return q_weight.float() * k_weight.float()
+
+    def get(self, q_weight: torch.Tensor, k_weight: torch.Tensor) -> torch.Tensor:
+        if self.weight is not None and (
+            self.weight.shape != q_weight.shape
+            or self.weight.dtype != torch.float32
+            or self.weight.device != q_weight.device
+        ):
+            self.weight = None
+        if self.weight is None:
+            self.weight = self._compute(q_weight, k_weight)
+        return self.weight
+
+    def refresh(self, q_weight: torch.Tensor, k_weight: torch.Tensor) -> None:
+        """Rewrite cached weights in place so captured graphs stay valid."""
+        if self.weight is None:
+            return
+        weight = self._compute(q_weight, k_weight)
+        if (
+            weight.shape != self.weight.shape
+            or weight.dtype != self.weight.dtype
+            or weight.device != self.weight.device
+        ):
+            self.weight = weight
+        else:
+            self.weight.copy_(weight)
+
+
 class Engram(nn.Module):
     def __init__(
         self,
@@ -2174,34 +2229,11 @@ class Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
         self.k_weight = nn.Parameter(torch.ones(hc_mult, dim), requires_grad=False)
-        self._weight_fused: Optional[torch.Tensor] = None
-
-    def _compute_fused_gate_weight(self) -> torch.Tensor:
-        q_weight, k_weight = self.q_weight.data, self.k_weight.data
-        model_ops = _get_model_ops()
-        op = (
-            None
-            if model_ops is None
-            else getattr(model_ops, "try_engram_fused_weight", None)
-        )
-        if op is not None:
-            weight = op(q_weight, k_weight)
-            if weight is not None:
-                return weight
-        return q_weight.float() * k_weight.float()
+        self._weight_fused_cache = _FusedGateWeightCache()
 
     def fused_gate_weight(self) -> torch.Tensor:
         """Return the cached FP32 ``q_weight * k_weight`` product."""
-        q_weight = self.q_weight.data
-        if self._weight_fused is not None and (
-            self._weight_fused.shape != q_weight.shape
-            or self._weight_fused.dtype != torch.float32
-            or self._weight_fused.device != q_weight.device
-        ):
-            self._weight_fused = None
-        if self._weight_fused is None:
-            self._weight_fused = self._compute_fused_gate_weight()
-        return self._weight_fused
+        return self._weight_fused_cache.get(self.q_weight.data, self.k_weight.data)
 
     def refresh_fused_gate_weight(self) -> None:
         """Rewrite the cached FP32 gate-weight product after a weight load.
@@ -2209,17 +2241,7 @@ class Engram(nn.Module):
         Captured graphs retain the cached tensor, so refresh it in place
         instead of replacing it. No-op until the cache has been built.
         """
-        if self._weight_fused is None:
-            return
-        weight = self._compute_fused_gate_weight()
-        if (
-            weight.shape != self._weight_fused.shape
-            or weight.dtype != self._weight_fused.dtype
-            or weight.device != self._weight_fused.device
-        ):
-            self._weight_fused = weight
-        else:
-            self._weight_fused.copy_(weight)
+        self._weight_fused_cache.refresh(self.q_weight.data, self.k_weight.data)
 
     def _refresh_after_direct_weight_update(self) -> None:
         # ``load_format="direct"`` writes param.data without post_load_weights.
@@ -2275,7 +2297,11 @@ class Engram(nn.Module):
         gate_basis: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         image_ids = input_ids if self.image_token_id is not None else None
-        weight_fused = self.fused_gate_weight() if x.device.type == "npu" else None
+        weight_fused = (
+            self.fused_gate_weight()
+            if x.device.type == "npu" and _engram_tilelang_enabled(_get_model_ops())
+            else None
+        )
         return engram_gate(
             x,
             kv,
@@ -2289,19 +2315,17 @@ class Engram(nn.Module):
             weight_fused=weight_fused,
         )
 
-    def prewarm_tilelang_gate(self) -> None:
+    def prewarm_tilelang_gate(self) -> bool:
         """Compile the arch35 Engram gate kernel before graph capture."""
         model_ops = _get_model_ops()
-        prewarm = (
-            None
-            if model_ops is None
-            else getattr(model_ops, "try_engram_gate_fwd", None)
-        )
+        if not _engram_tilelang_enabled(model_ops):
+            return False
+        prewarm = getattr(model_ops, "try_engram_gate_fwd", None)
         if prewarm is None:
-            return
+            return False
         device = self.q_weight.device
         if device.type != "npu":
-            return
+            return False
         dim = self.q_weight.shape[-1]
         hidden = torch.zeros((1, 4, dim), dtype=torch.bfloat16, device=device)
         kv = torch.zeros((1, 5 * dim), dtype=torch.bfloat16, device=device)
@@ -2309,15 +2333,18 @@ class Engram(nn.Module):
             input_ids = torch.zeros(1, dtype=torch.int32, device=device)
         else:
             input_ids = None
-        prewarm(
-            hidden,
-            kv,
-            self.fused_gate_weight(),
-            self.eps,
-            self.clamp_value,
-            input_ids,
-            self.image_token_id,
-            None,
+        return (
+            prewarm(
+                hidden,
+                kv,
+                self.fused_gate_weight(),
+                self.eps,
+                self.clamp_value,
+                input_ids,
+                self.image_token_id,
+                None,
+            )
+            is not None
         )
 
     def embed_rows(

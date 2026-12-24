@@ -5713,12 +5713,34 @@ class DeepseekV4ForCausalLM(
 
         if _is_npu:
             # Resolve the cached gate weights and compile the TileLang gate
-            # kernel before graph capture.
+            # kernel once per unique config before graph capture.
+            seen_engram_keys = set()
+            engram_prewarmed = False
             for module in self.modules():
                 engram = getattr(module, "engram", None)
-                if engram is not None:
+                if engram is None:
+                    continue
+                key = (
+                    int(engram.q_weight.shape[-1]),
+                    engram.image_token_id is not None,
+                    engram.eps,
+                    engram.clamp_value,
+                )
+                if key not in seen_engram_keys:
+                    if engram.prewarm_tilelang_gate():
+                        seen_engram_keys.add(key)
+                        engram_prewarmed = True
+                elif engram_prewarmed:
                     engram.fused_gate_weight()
-                    engram.prewarm_tilelang_gate()
+            if engram_prewarmed:
+                torch.npu.synchronize()
+                torch.npu.empty_cache()
+                if (
+                    torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                    and get_parallel().tp_size > 1
+                ):
+                    get_parallel().tp_group.barrier()
 
     def _prewarm_mhc_kernels(self) -> None:
         """One-shot MHC JIT prewarm at load time, synced across ranks.
