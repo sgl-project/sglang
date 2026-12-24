@@ -8,11 +8,13 @@ slow path (`organize_draft_results`) for num_steps in {1, 2, 3, 4}.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import torch
 
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_context
+from sglang.srt.runtime_context import get_context, get_spec
+from sglang.srt.speculative.adaptive_runtime_state import SpecRuntimeState
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 from sglang.srt.speculative.eagle_utils import organize_draft_results
 from sglang.srt.speculative.eagle_worker_v2 import EagleDraftWorker, EAGLEWorkerV2
@@ -169,6 +171,8 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             cuda_graph_runner=object(),
             cuda_graph_runner_for_draft_extend=object(),
             draft_runner=draft_runner,
+            _topk1_parents_prealloc=None,
+            _topk1_score_indices_prealloc=None,
             # _override_worker_state / apply_runtime_state call this hook; the
             # topk=1 buffers are exercised by the fast-path tests above.
             _rebuild_topk1_chain_buffers=lambda: None,
@@ -203,6 +207,99 @@ class TestEagleWorkerV2BackendFallback(CustomTestCase):
             self.assertIs(dw.draft_runner.attn_backend, candidate_backend)
 
         self.assertIs(dw.draft_runner.attn_backend, initial_backend)
+
+    def _make_runtime_state(
+        self,
+        steps: int,
+        parents=None,
+        score_indices=None,
+    ) -> SpecRuntimeState:
+        return SpecRuntimeState(
+            speculative_num_steps=steps,
+            speculative_num_draft_tokens=steps + 1,
+            draft_attn_backend=object(),
+            cuda_graph_runner=object(),
+            target_attn_backend=object(),
+            target_graph_runner=object(),
+            draft_extend_attn_backend=object(),
+            cuda_graph_runner_for_draft_extend=object(),
+            topk1_parents_prealloc=parents,
+            topk1_score_indices_prealloc=score_indices,
+        )
+
+    def test_apply_runtime_state_reuses_cached_topk1_buffers(self):
+        # Include empty-width buffers (steps=0 and steps=1 have shape (max_bs, 0))
+        # to ensure we check `is not None` rather than tensor truthiness.
+        for steps, parent_width in ((0, 0), (1, 0), (3, 3)):
+            with self.subTest(steps=steps):
+                worker, dw = self._make_adaptive_worker(object())
+                dw._rebuild_topk1_chain_buffers = Mock()
+                parents = torch.arange(
+                    -1, parent_width - 1, dtype=torch.long, device=DEVICE
+                ).repeat(4, 1)
+                score_indices = torch.arange(
+                    steps, dtype=torch.long, device=DEVICE
+                ).repeat(4, 1)
+                state = self._make_runtime_state(
+                    steps=steps, parents=parents, score_indices=score_indices
+                )
+
+                worker.apply_runtime_state(state)
+
+                dw._rebuild_topk1_chain_buffers.assert_not_called()
+                self.assertIs(dw._topk1_parents_prealloc, parents)
+                self.assertIs(dw._topk1_score_indices_prealloc, score_indices)
+
+    def test_apply_runtime_state_falls_back_when_cached_buffers_missing(self):
+        worker, dw = self._make_adaptive_worker(object())
+        dw._rebuild_topk1_chain_buffers = Mock()
+        state = self._make_runtime_state(steps=3, parents=None, score_indices=None)
+
+        worker.apply_runtime_state(state)
+
+        dw._rebuild_topk1_chain_buffers.assert_called_once()
+
+    def test_apply_runtime_state_coalesces_overrides_log(self):
+        worker, dw = self._make_adaptive_worker(object())
+        dw._rebuild_topk1_chain_buffers = Mock()
+        state_1 = self._make_runtime_state(
+            steps=1,
+            parents=torch.empty((4, 0), dtype=torch.long, device=DEVICE),
+            score_indices=torch.zeros((4, 1), dtype=torch.long, device=DEVICE),
+        )
+        state_3 = self._make_runtime_state(
+            steps=3,
+            parents=torch.arange(-1, 2, dtype=torch.long, device=DEVICE).repeat(4, 1),
+            score_indices=torch.arange(3, dtype=torch.long, device=DEVICE).repeat(4, 1),
+        )
+
+        for _ in range(100):
+            worker.apply_runtime_state(state_1)
+            worker.apply_runtime_state(state_3)
+
+        self.assertEqual(len(get_context().overrides_log()), 1)
+        self.assertEqual(get_spec().speculative_num_steps, 3)
+        self.assertEqual(get_spec().speculative_num_draft_tokens, 4)
+
+    def test_override_worker_state_restores_cached_topk1_buffers(self):
+        worker, dw = self._make_adaptive_worker(object())
+        orig_parents = torch.arange(-1, 1, dtype=torch.long, device=DEVICE).repeat(4, 1)
+        orig_score_indices = torch.arange(2, dtype=torch.long, device=DEVICE).repeat(
+            4, 1
+        )
+        dw._topk1_parents_prealloc = orig_parents
+        dw._topk1_score_indices_prealloc = orig_score_indices
+        dw._rebuild_topk1_chain_buffers = Mock()
+
+        with worker._override_worker_state(3, 4):
+            # Inside the scope, override still rebuilds for the temporary step.
+            dw._rebuild_topk1_chain_buffers.assert_called_once()
+            dw._rebuild_topk1_chain_buffers.reset_mock()
+
+        # On exit, original cached buffers are restored directly without rebuilding.
+        dw._rebuild_topk1_chain_buffers.assert_not_called()
+        self.assertIs(dw._topk1_parents_prealloc, orig_parents)
+        self.assertIs(dw._topk1_score_indices_prealloc, orig_score_indices)
 
 
 if __name__ == "__main__":
