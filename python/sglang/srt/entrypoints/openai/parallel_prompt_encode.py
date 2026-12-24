@@ -5,7 +5,8 @@ A HF fast tokenizer first splits the text at added tokens and runs the
 normalizer, pre-tokenizer and model on each piece in between independently.
 Cutting the text right after an added-token match therefore cannot change the
 ids, so the pieces go through the backend's ``encode_batch``, which runs on the
-tokenizers (rayon) thread pool.
+tokenizers (rayon) thread pool. Where that pool is off (TOKENIZERS_PARALLELISM=false,
+which multimodal servers set, or a fork), threads of our own each encode a share.
 
 A single message is often most of the prompt, so long gaps between added
 tokens are also cut at pre-token boundaries, but only for the exact
@@ -42,6 +43,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 
 from sglang.srt.environ import envs
@@ -52,6 +54,8 @@ logger = logging.getLogger(__name__)
 # overhead in encode_batch.
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
+# Threads per process when tokenizers' own pool is off. encode_batch releases the GIL.
+_MAX_THREADS = 8
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
@@ -105,6 +109,7 @@ _segment_encoders = weakref.WeakKeyDictionary()
 # disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
+_threads = None
 
 
 def _pre_tokenizer_safe(cfg):
@@ -296,18 +301,60 @@ def split_prompt(
     return chunks
 
 
-def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
-    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
-    global _parallel_ok, _parallel_pid
+def _encode_batch_ids(backend, chunks):
+    """The ids of each chunk, encoded in parallel."""
+    global _parallel_ok, _parallel_pid, _threads
     pid = os.getpid()
     if pid != _parallel_pid:
-        _parallel_pid = pid
-        _parallel_ok = None
+        # Neither rayon's threads nor ours survive a fork.
+        _parallel_pid, _parallel_ok, _threads = pid, None, None
+    size = sum(map(len, chunks))
+    if _parallel_ok is not False or size < 2 * _MIN_CHUNK_CHARS or len(chunks) < 2:
+        check = _parallel_ok is None
+        if check:
+            w0, c0 = time.perf_counter(), time.process_time()
+        encodings = backend.encode_batch(chunks, add_special_tokens=False)
+        if check:
+            wall, cpu = time.perf_counter() - w0, time.process_time() - c0
+            # Rayon worker CPU adds up well beyond wall time. Serial stays near 1.0;
+            # 1.5 leaves headroom for scheduler and measurement noise.
+            # A shorter call shows nothing; the next one is measured instead.
+            if wall > 0.005:
+                _parallel_ok = cpu >= 1.5 * wall
+            if _parallel_ok is False:
+                logger.info(
+                    "parallel_prompt_encode: tokenizers encode_batch runs serially in "
+                    "this process (TOKENIZERS_PARALLELISM off or process forked after "
+                    "tokenizers used its pool); encoding on up to %d Python threads.",
+                    _MAX_THREADS,
+                )
+        return [e.ids for e in encodings]
+
+    if _threads is None:
+        _threads = ThreadPoolExecutor(_MAX_THREADS, thread_name_prefix="prompt-encode")
+    share = max(_MIN_CHUNK_CHARS, -(-size // _MAX_THREADS))
+    groups, group, chars = [], [], 0
+    for chunk in chunks:
+        group.append(chunk)
+        chars += len(chunk)
+        if chars >= share:
+            groups.append(group)
+            group, chars = [], 0
+    if group:
+        groups.append(group)
+
+    def encode(group):
+        return [e.ids for e in backend.encode_batch(group, add_special_tokens=False)]
+
+    return list(chain.from_iterable(_threads.map(encode, groups)))
+
+
+def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
     encode_kwargs = encode_kwargs or {}
     cache_budget = envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.get()
     if (
-        (_parallel_ok is False and cache_budget <= 0)
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -337,28 +384,10 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
             chunks = split_prompt(text, pattern, None, stable_intra, stable=True)
             if len(chunks) > 1:
                 return encoder.encode_layout(chunks, cache_budget)
-    if _parallel_ok is False:
-        return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
-
-    check = _parallel_ok is None
-    if check:
-        w0, c0 = time.perf_counter(), time.process_time()
-    encodings = backend.encode_batch(chunks, add_special_tokens=False)
-    if check:
-        wall, cpu = time.perf_counter() - w0, time.process_time() - c0
-        # Rayon worker CPU adds up well beyond wall time. Serial stays near 1.0;
-        # 1.5 leaves headroom for scheduler and measurement noise.
-        _parallel_ok = not (wall > 0.005 and cpu < 1.5 * wall)
-        if not _parallel_ok:
-            logger.warning(
-                "parallel_prompt_encode: tokenizers encode_batch runs serially in "
-                "this process (TOKENIZERS_PARALLELISM off or process forked after "
-                "tokenizers used its pool); using the original encode."
-            )
-    return list(chain.from_iterable(e.ids for e in encodings))
+    return list(chain.from_iterable(_encode_batch_ids(backend, chunks)))
 
 
 def _cuts_at(token, added_tokens):
@@ -452,12 +481,10 @@ class _SegmentEncoder:
             )
             chunks.extend(pieces)
             counts.append(len(pieces))
-        encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
+        chunk_ids = _encode_batch_ids(self.backend, chunks)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
-            )
+            encoded[text] = tuple(chain.from_iterable(chunk_ids[start : start + count]))
             start += count
 
         with self.lock:
