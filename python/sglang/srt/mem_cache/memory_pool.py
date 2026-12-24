@@ -106,6 +106,7 @@ from sglang.srt.utils import (
     is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
+    is_mlu,
     is_npu,
     is_xpu,
     next_power_of_2,
@@ -154,6 +155,7 @@ def _fp8_fused_prefix_valid_supported() -> bool:
 
 _cpu_has_amx_support = cpu_has_amx_support()
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_gfx95_supported = is_gfx95_supported()
 # `SGLANG_AITER_KV_CACHE_LAYOUT` is only meaningful on the ROCm AITER backend
 # (HIP + --enable-aiter / SGLANG_USE_AITER=1). On any other platform / backend
@@ -6460,6 +6462,10 @@ class DSATokenToKVPool(MLATokenToKVPool):
                 64,
                 128,
             ), f"XPU DSA requires page_size 64 or 128, got {physical_page_size}"
+        elif _is_mlu:
+            assert physical_page_size in (1, 16, 32, 64, 128), (
+                f"MLU DSA requires page_size 1, 16, 32, 64 or 128, got {physical_page_size}"
+            )
         else:
             assert physical_page_size == 64, (
                 f"DSA requires 64-token physical pages, got page_size={self.page_size} "
