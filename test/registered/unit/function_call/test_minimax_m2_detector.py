@@ -66,6 +66,16 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
                 self.assertEqual([(name, json.loads(args)) for name, args in got], want)
                 self.assertEqual(normal.strip(), reference.normal_text.strip())
 
+    def test_string_keeps_boundary_newlines(self):
+        text = (
+            f'{TOOL_CALL_START}<invoke name="get_weather">'
+            '<parameter name="city">\nParis\n</parameter>'
+            f"</invoke>{TOOL_CALL_END}"
+        )
+        result = MinimaxM2Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(json.loads(result.calls[0].parameters), {"city": "\nParis\n"})
+        self.assert_stream_matches_final(text)
+
     def test_closing_brace_inside_string_argument(self):
         self.assert_stream_matches_final(
             f'{TOOL_CALL_START}<invoke name="get_weather">'
