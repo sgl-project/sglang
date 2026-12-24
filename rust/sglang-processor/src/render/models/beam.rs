@@ -93,6 +93,9 @@ fn template_message(mut message: Value) -> Result<Value, RenderError> {
             Some(kind) if is_media_part_type(kind) => {
                 return Err(RenderError::Declined("Beam media".into()));
             }
+            Some("thinking" | "reasoning") => {
+                return Err(RenderError::Declined("thinking content parts".into()));
+            }
             _ => {}
         }
     }
