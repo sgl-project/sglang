@@ -1,5 +1,5 @@
 # ViT attention with FA4 on SM103: row max from tcgen05.ld.red (the default) vs
-# FMNMX (the forward kernel built with tmem_load_red_max=False). Shapes and call
+# FMNMX (the forward kernel with use_ldred_rowmax turned off). Shapes and call
 # follow VisionFlash4Attention (varlen, non-causal, no LSE). Each round CUDA-graph
 # times both back to back, in alternating order; the per-round ratio is the
 # headline number.
@@ -26,8 +26,10 @@ from sglang.kernels.ops.attention.flash_attn.cute.interface import (
 
 
 class _FmnmxForwardSm100(FlashAttentionForwardSm100):
+    # The kernel has no option for this; it sets use_ldred_rowmax from the arch.
     def __init__(self, *args, **kwargs):
-        super().__init__(*args, **{**kwargs, "tmem_load_red_max": False})
+        super().__init__(*args, **kwargs)
+        self.use_ldred_rowmax = False
 
 
 # The FMNMX kernels share the compile keys of the default ones.
