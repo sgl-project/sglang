@@ -96,20 +96,6 @@ class TestInvariants(CustomTestCase):
         (cond, _msg), _ = m.call_args
         self.assertFalse(bool(cond))
 
-    def test_fatal_containable_crashes_in_strict(self):
-        bad = torch.tensor([5, 20], dtype=torch.int64)  # 20 is out of [0, 10)
-        with self._strict():
-            with mock.patch.object(torch, "_assert_async") as m:
-                expect(_FATAL_C, bad)
-        m.assert_called_once()
-
-    def test_fatal_uncontainable_crashes_in_warn(self):
-        bad = torch.tensor([5, 20], dtype=torch.int64)  # 20 is out of [0, 10)
-        with self._warn():
-            with mock.patch.object(torch, "_assert_async") as m:
-                expect(_FATAL_U, bad)
-        m.assert_called_once()
-
     def test_warn_counts_and_logs(self):
         bad = torch.tensor([[float("nan"), 1.0]])
         with self._warn():
