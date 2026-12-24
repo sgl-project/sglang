@@ -71,6 +71,7 @@ class TestModelConfigShapes(CustomTestCase):
 
         model_config = self._derive_shapes(_make_external_mla_config())
         configurator = KVCacheConfigurator.__new__(KVCacheConfigurator)
+        configurator.model = SimpleNamespace()
         configurator.model_config = model_config
         configurator.use_mla_backend = model_config.attention_arch == AttentionArch.MLA
         configurator.is_draft_worker = False
