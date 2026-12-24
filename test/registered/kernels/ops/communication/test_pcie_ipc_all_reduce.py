@@ -7,12 +7,14 @@ import os
 
 import pytest
 import torch
+from flashinfer.comm import PcieIpcAllReduceWorkspace
 
 from sglang.srt.distributed import parallel_state as ps
 from sglang.srt.distributed.device_communicators import (
     custom_all_reduce,
     custom_all_reduce_utils,
 )
+from sglang.srt.distributed.device_communicators.pcie_ipc_ar import PcieIpcCommunicator
 from sglang.srt.runtime_context import reset_context
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
@@ -101,6 +103,29 @@ def test_v1_that_stopped_in_its_constructor(group, monkeypatch):
     input_ = torch.ones((8, HIDDEN), dtype=torch.bfloat16, device="cuda")
     with group.graph_capture():
         assert group._resolve_outplace_all_reduce_method(input_) == "pcie_ipc"
+
+
+@pytest.mark.parametrize("raises", [True, False])
+def test_autotune_differs_on_one_rank(group, monkeypatch, raises):
+    """All ranks leave the backend, or a capture mixes two of them."""
+    tune = PcieIpcAllReduceWorkspace.tune
+    calls = []
+
+    def differ_on_last_rank(workspace, *args, **kwargs):
+        tuned = tune(workspace, *args, **kwargs)
+        calls.append(tuned)
+        if group.rank_in_group == group.world_size - 1:
+            if raises:
+                raise RuntimeError("injected")
+            return dict(list(tuned.items())[1:])
+        return tuned
+
+    monkeypatch.setattr(PcieIpcAllReduceWorkspace, "tune", differ_on_last_rank)
+    comm = PcieIpcCommunicator(
+        group=group.device_group, device=group.device, cpu_group=group.cpu_group
+    )
+    comm.prepare(hidden=HIDDEN)
+    assert calls[0] and comm.disabled and comm._workspace is None
 
 
 if __name__ == "__main__":

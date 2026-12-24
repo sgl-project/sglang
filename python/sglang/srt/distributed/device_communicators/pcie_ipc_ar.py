@@ -128,11 +128,12 @@ def _warn_untuned_dtype(dtype: torch.dtype) -> None:
 
 
 @functools.lru_cache(maxsize=None)
-def _warn_unresolved_shape(shape: torch.Size) -> None:
+def _warn_unresolved_shape(shape: torch.Size, error: str) -> None:
     logger.warning(
         "FlashInfer PCIe-IPC all-reduce first saw shape %s inside a CUDA graph "
-        "capture; that graph uses another backend for it.",
+        "capture; that graph uses another backend for it: %s",
         tuple(shape),
+        error,
     )
 
 
@@ -315,7 +316,7 @@ class PcieIpcCommunicator:
             hidden,
         )
         self._tune(hidden)
-        return True
+        return not self.disabled
 
     def prepare(self, *, hidden: int, max_rows: Optional[int] = None) -> None:
         """Build and measure ahead of the first reduction.
@@ -339,6 +340,7 @@ class PcieIpcCommunicator:
         Without this the kernels run FlashInfer's seed policy, and ``supports``
         answers from that policy rather than from measurements on this host.
         Results persist to FlashInfer's cache, so only the first server pays.
+        A failure on any rank turns this backend off on all of them.
         """
         if _autotune_disabled():
             logger.info(
@@ -371,15 +373,25 @@ class PcieIpcCommunicator:
                 "every shape that this backend did not reduce eagerly before."
             )
             return
+        tuned = None
         try:
             tuned = self._workspace.tune(
                 [hidden], dtype=torch.bfloat16, tune_group=self._cpu_group
             )
         except Exception as e:
+            logger.warning("FlashInfer PCIe-IPC autotune failed: %s", e)
+        # Inside a capture each rank looks up its own resolved shapes, so all ranks
+        # must hold the same ones: a rank on another backend hangs its peers.
+        shapes = [None] * self._world_size
+        dist.all_gather_object(
+            shapes, None if tuned is None else sorted(tuned), group=self._cpu_group
+        )
+        if None in shapes or any(s != shapes[0] for s in shapes):
             logger.warning(
-                "FlashInfer PCIe-IPC autotune failed (%s); keeping the seed policy.",
-                e,
+                "FlashInfer PCIe-IPC autotune failed or ended differently on some "
+                "rank; reductions use another backend."
             )
+            self.destroy()
             return
         # Report what tune() covered, not that it returned: it declines shapes
         # silently, and a log line that only proves no exception was raised is
@@ -422,8 +434,8 @@ class PcieIpcCommunicator:
             # Raises for a shape that was neither tuned nor reduced before.
             try:
                 self._workspace.tuned_launch_config(inp)
-            except RuntimeError:
-                _warn_unresolved_shape(inp.shape)
+            except RuntimeError as e:
+                _warn_unresolved_shape(inp.shape, str(e))
                 return False
         return True
 
