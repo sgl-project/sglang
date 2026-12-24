@@ -2668,10 +2668,11 @@ def _share_w13_scale(
     return shared
 
 
-def warn_if_up_scale_ratio_unused(quant_info) -> None:
+def warn_if_up_scale_ratio_unused(source) -> None:
     """The LoRA MoE runners call the Marlin kernels with the gate's global scale
-    only, so they do not apply w13_up_scale_ratio."""
-    if getattr(quant_info, "w13_up_scale_ratio", None) is not None:
+    only, so they do not apply the w13_up_scale_ratio of ``source``, a Marlin
+    quant info or a loaded MoE layer."""
+    if getattr(source, "w13_up_scale_ratio", None) is not None:
         logger.warning_once(
             "w1_weight_scale_2 must match w3_weight_scale_2 for NVFP4 MoE LoRA. "
             "Accuracy may be affected."
