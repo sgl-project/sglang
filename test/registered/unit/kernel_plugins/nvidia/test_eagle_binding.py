@@ -874,7 +874,7 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
             envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
             patch.object(
                 runtime,
-                "built_megakernel",
+                "_installed",
                 side_effect=AssertionError("off must not inspect a provider"),
             ),
             patch.object(runtime, "megakernel_agree") as agree,
@@ -892,7 +892,7 @@ class TestSpeculativeRuntimeHooks(CustomTestCase):
         models = (torch.nn.Module(), _model())
         for model in models:
             with (
-                self.subTest(has_built=runtime.built_megakernel(model) is not None),
+                self.subTest(has_built=runtime._installed(model) is not None),
                 envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(True),
                 patch.object(runtime, "_gather_tp", return_value=[False]),
             ):

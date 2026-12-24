@@ -74,11 +74,11 @@ class EagerRunner(BaseRunner):
     def __init__(self, model_runner: ModelRunner, *, run_warmup: bool = True) -> None:
         super().__init__(model_runner)
         from sglang.srt.kernel_plugins.megakernel.lifecycle import (
-            oot_megakernel_dispatch,
+            megakernel_dispatch,
             prepare_megakernel,
         )
 
-        self._megakernel_dispatch = oot_megakernel_dispatch(model_runner.model)
+        self._megakernel_dispatch = megakernel_dispatch(model_runner.model)
         if self._megakernel_dispatch is not None:
             self._eager_registry = None
             prepare_megakernel(model_runner)

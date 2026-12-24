@@ -338,10 +338,16 @@ def installed_megakernel(model) -> InstalledMegakernel | None:
     return None if model is None else model.__dict__.get("_megakernel")
 
 
-def megakernel_state(model) -> SupportsStateSlotReset | None:
+def built_megakernel(model) -> BuiltMegakernel | None:
+    """The object built by the installed provider, regardless of dispatch strategy."""
     installed = installed_megakernel(model)
-    if installed is not None and isinstance(installed.built, SupportsStateSlotReset):
-        return installed.built
+    return None if installed is None else installed.built
+
+
+def megakernel_state(model) -> SupportsStateSlotReset | None:
+    built = built_megakernel(model)
+    if isinstance(built, SupportsStateSlotReset):
+        return built
     return None
 
 
@@ -352,17 +358,13 @@ def prepare_megakernel(model_runner: ModelRunner) -> None:
         installed.prepare_resources(model_runner)
 
 
-def oot_built_megakernel(model) -> BuiltMegakernel | None:
-    installed = installed_megakernel(model)
-    return installed.built if isinstance(installed, _PlatformMegakernel) else None
-
-
-def oot_megakernel_dispatch(model) -> Callable | None:
+def megakernel_dispatch(model) -> Callable | None:
+    """The whole-step delegate, or None when the runner calls model.forward."""
     installed = installed_megakernel(model)
     return None if installed is None else installed.dispatch
 
 
-def oot_megakernel_pool_layout(model) -> Any:
+def megakernel_pool_layout(model) -> Any:
     installed = installed_megakernel(model)
     return None if installed is None else installed.pool_layout
 

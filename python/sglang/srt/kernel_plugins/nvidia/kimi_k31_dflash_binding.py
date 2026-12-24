@@ -33,10 +33,8 @@ import torch
 from sglang.kernels.plugin_kernels.megakernel.spec import SupportsDFlashRuntime
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.megakernel.binding import (
-    built_megakernel,
-    megakernel_agree,
-)
+from sglang.srt.kernel_plugins.megakernel.binding import megakernel_agree
+from sglang.srt.kernel_plugins.megakernel.lifecycle import built_megakernel
 from sglang.srt.kernel_plugins.nvidia.settings import FLAG, megakernel_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.model_executor.cuda_graph_config import Backend
