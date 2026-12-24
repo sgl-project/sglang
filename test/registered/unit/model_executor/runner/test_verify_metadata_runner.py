@@ -92,10 +92,6 @@ def _verify(registry=None, variants=None, checkpoint_ids=None):
         _verify=verify,
         _glue=SimpleNamespace(is_captured=lambda key: key[0] != 4),
         _prepared=None,
-        _refusal_logged=False,
-        runs=0,
-        taken=0,
-        rejected=0,
     )
     return runner
 

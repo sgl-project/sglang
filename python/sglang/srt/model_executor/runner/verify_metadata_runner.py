@@ -22,7 +22,6 @@ Contract:
 
 from __future__ import annotations
 
-import logging
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
 import msgspec
@@ -40,8 +39,6 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.runner.metadata_glue_graph import (
         MetadataGlueGraph,
     )
-
-logger = logging.getLogger(__name__)
 
 
 class VerifyInputs(msgspec.Struct, frozen=True):
@@ -80,18 +77,7 @@ class VerifyMetadataRunner:
         )
         self._done = torch.cuda.Event()
         self._prepared: Optional[_Prepared] = None
-        self._refusal_logged = False
-        self.runs = 0
-        self.taken = 0
-        self.rejected = 0
         verify_runner.attn_backend.use_verify_metadata_prepared_ahead()
-        logger.info(
-            "Target verify metadata prepared beside the draft graph (attention "
-            "variants: %s).",
-            "none"
-            if verify_runner.attention_graph_variants is None
-            else verify_runner.attention_graph_variants.capture_labels,
-        )
 
     def glue_key_suffix(self, attention_variant) -> tuple:
         """The attention variant picks the prep's branch."""
@@ -112,40 +98,26 @@ class VerifyMetadataRunner:
             self._variant_for(bs, inputs.max_seq_len),
         )
 
-    def _refusal(self, inputs: VerifyInputs) -> Optional[str]:
+    def can_run(self, inputs: VerifyInputs) -> bool:
+        """Whether ``run`` can prepare this batch's verify metadata ahead."""
         verify = self._verify
         bs = inputs.seq_lens.shape[0]
         num_tokens = bs * verify.captured_req_width
         if bs not in verify.capture_bs:
-            return "a bs without a captured verify graph"
+            return False
         variant = self._variant_for(bs, inputs.max_seq_len)
         if variant is None and verify._attention_varies_at(bs):
-            return "an attention variant the host length does not decide"
+            return False
         if (
             inputs.positions.shape[0] != num_tokens
             or inputs.out_cache_loc is None
             or inputs.out_cache_loc.shape[0] != num_tokens
         ):
-            return "the verify inputs' shape"
+            return False
         if (
             verify._verify_checkpoint_ids is not None
             and inputs.mamba_track_build is None
         ):
-            return "no state-track ids"
-        return None
-
-    def can_run(self, inputs: VerifyInputs) -> bool:
-        """Whether ``run`` can prepare this batch's verify metadata ahead."""
-        refusal = self._refusal(inputs)
-        if refusal is not None:
-            if not self._refusal_logged:
-                self._refusal_logged = True
-                logger.info(
-                    "Target verify metadata not prepared ahead (bs %d): %s; the "
-                    "replay prepares it on the main stream.",
-                    inputs.seq_lens.shape[0],
-                    refusal,
-                )
             return False
         # Not captured yet (or awaiting the one-time CI parity check on the main stream).
         key = self._key(inputs)
@@ -177,7 +149,6 @@ class VerifyMetadataRunner:
             # Built on the side stream, read on the main stream after the replay takes it.
             track.record_stream(main)
         self._prepared = _Prepared(key=key, inputs=inputs, track=track)
-        self.runs += 1
 
     def prepared_for(
         self,
@@ -195,7 +166,7 @@ class VerifyMetadataRunner:
         if prepared is None:
             return False
         inputs = prepared.inputs
-        matches = (
+        return (
             not is_ragged
             and raw_bs == bs
             and prepared.key == key
@@ -215,20 +186,6 @@ class VerifyMetadataRunner:
                 or same_tensor_view(forward_batch.mamba_track_indices, prepared.track)
             )
         )
-        if matches:
-            self.taken += 1
-            if self.taken == 1:
-                logger.info("Prepared target verify metadata taken by the replay.")
-        else:
-            self.rejected += 1
-            if self.rejected == 1:
-                logger.info(
-                    "Prepared target verify metadata did not match the replay "
-                    "(key %s vs %s); preparing on the main stream.",
-                    prepared.key,
-                    key,
-                )
-        return matches
 
     def discard(self) -> None:
         """Order the current stream after the prepared side-stream work and drop it;
