@@ -125,6 +125,16 @@ Passing `--mm-attention-backend auto` on CUDA benchmarks the platform default ag
 - **Encoder DP (`--mm-enable-dp-encoder`):** Because ViTs are much smaller than the LLM decoder, tensor-sharding the ViT adds per-layer all-reduce overhead with little compute gain. `--mm-enable-dp-encoder` replicates the ViT across TP ranks (`dp_size = tp_size`) to lower TTFT and increase throughput on multi-GPU deployments. See [DP for Multi-Modal Encoder](/docs/advanced_features/dp_for_multi_modal_encoder).
 - **ViT CUDA Graphs (`SGLANG_VIT_ENABLE_CUDA_GRAPH=1`):** Captures ViT blocks and mergers per sequence length to reduce kernel-launch overhead on small-batch / low-latency workloads (note extra VRAM for graph pools when input resolutions vary widely). See [Cuda Graph for Multi-Modal Encoder](/docs/advanced_features/cuda_graph_for_multi_modal_encoder).
 
+### Deferred Preprocessing and Feature Reconstruction
+
+SGLang also applies two automatic internal optimizations that defer host/GPU work from request arrival to just before ViT forward. Neither requires a separate deferral flag, but both matter when attributing profiler time, sizing GPU 0 VRAM, and evaluating `--mm-enable-dp-encoder`:
+
+- **Deferred GPU image preprocessing:** Instead of resizing, normalizing, and patchifying every image eagerly in the tokenizer process on GPU 0, supported paths stage compact `uint8` pixels plus resize metadata and run the GPU transform on the assigned scheduler rank right before ViT forward:
+  - **Kimi-K3 / K3.1** automatically defers GPU preprocessing on NVIDIA CUDA with `--mm-feature-transport cpu` whenever `raw_bytes <= processed_bytes` (so staging raw `uint8` pixels is smaller than sending float32 patches). Note that Kimi-K3's custom image path does not follow `--mm-preprocessing-device cpu` (see [Choosing preprocessing settings](/docs/basic_usage/openai_api_vision#choosing-preprocessing-settings)).
+  - **DeepSeek-V4.1** defers GPU resize, padding, normalization, and patchification to `get_image_feature` when `SGLANG_ENCODER_IMAGE_PROCESSOR_USE_GPU=1` is set (and `--image-processor-backend` is not `pil`), mirroring how its default Rust/PIL preprocess-cache path sends packed `uint8` patches and unpacks them on GPU only on ViT miss.
+  - Together, deferral shrinks `/dev/shm` and H2D transfer bandwidth, pairs with `--mm-enable-dp-encoder` to distribute preprocessing off GPU 0 across vision-DP ranks, and skips preprocessing entirely whenever Layer 2 (RadixTree KV) or Layer 3 (ViT embedding cache) hits.
+- **Deferred CUDA IPC / VMM feature reconstruction:** Under `--mm-feature-transport cuda_ipc` or `cuda_vmm`, supported models keep a lightweight transport proxy on scheduler receipt instead of eagerly copying feature tensors onto every rank — enabled automatically for **Qwen3-VL / Qwen3.5 / Qwen3.6** and **Kimi-K2.5** with `--mm-enable-dp-encoder`, for **Qwen3-VL** at `tp_size = 1`, and for **Kimi-K3 / K3.1** whenever GPU feature transport is active. Just before ViT runs, only the rank assigned to encode each item materializes its tensor via `reconstruct()`; non-encoding ranks and items satisfied by KV or embedding caches release their transport pool leases without allocating or copying extra VRAM.
+
 ## Workload Recipes
 
 ### Single-Turn High-Throughput Images
