@@ -88,18 +88,23 @@ callers import the `ops.<group>` facade.
 
 ### MiniMax M3.1 on AMD
 
-SGLang chooses the layout. The model package in `sgl-amd-mono` chooses the
-kernel for each shape. The [adapter](amd/minimax_m31.py) checks gfx950 and
-the model's API version before importing implementations. Whole-layer plugin
-registration stays independent.
+SGLang owns sharding, process groups and tensor layouts. The
+[model adapter](amd/minimax_m31.py) checks gfx950 and operator API 2.
+Each family loads independently. Whole-layer plugins keep their own API.
 
-| Decision | When mono is unavailable |
+| Call | What mono needs |
 | --- | --- |
-| Read a draft prefix in the existing FP8 layout | Use the ordinary verification path. Both readers accept the same pages. |
-| Prepare TP4 weights and KV pages | Keep SGLang's original backend choices, including AITER where configured, before converting any tensors. |
-| Execute after packing | Propagate errors. A different backend may interpret the same bytes differently. |
+| `gemm().linear` | Local M, N, K, dtype and weight layout |
+| `attention().SparseDecodePlan(rows)` | Local query geometry, page layout and batch size |
+| `comm(group.world_size)` | A supported peer count. The caller supplies rank and group at setup. |
+| `draft_prefix()` | Compatible FP8 pages. A missing reader or a decline before writing uses ordinary verification. |
 
-For example, a faster small-batch sparse decode belongs in the model package.
-It shares the existing decode inputs, output and workspace contract, so only
-mono's selection code and tests change. A change to the packed layout instead
-requires both sides to agree on a new contract before loading weights.
+For example, an improved 32-row sparse decode belongs in the MiniMax attention
+package. With unchanged inputs, outputs and workspace ownership, only mono's
+implementation, selection rule and tests change. The same local operation
+can run wherever those tensors occur. Current IPC kernels require four peers.
+
+Before packing any weights, check every required family and projection shape
+for the serving configuration. If coverage is incomplete, keep the original
+SGLang path, including AITER where configured. After packing, propagate
+errors. A different backend may interpret the same bytes differently.

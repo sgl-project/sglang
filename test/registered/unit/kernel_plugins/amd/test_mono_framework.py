@@ -182,22 +182,29 @@ def switched(mode="decode", tokens=1, spec=SPEC):
 
 class TestMiniMaxOperators(CustomTestCase):
     def setUp(self):
-        minimax_m31._load_tp4.cache_clear()
-        self.addCleanup(minimax_m31._load_tp4.cache_clear)
+        minimax_m31._check_api.cache_clear()
+        self.addCleanup(minimax_m31._check_api.cache_clear)
 
-    def test_tp4_compatibility_before_import(self):
+    def test_local_compute_does_not_require_collectives(self):
         """A packed-weight backend must never be reused for an incompatible ISA."""
         package = "sgl_amd_mono.minimax_m31.ops"
-        fake = SimpleNamespace(API_VERSION=1, tp4=object())
+        fake = SimpleNamespace(API_VERSION=2)
+        gemm = SimpleNamespace(api=object())
         device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
         with (
             patch.object(minimax_m31, "current_arch", return_value=device),
-            patch.dict(sys.modules, {package: fake}),
+            patch.dict(
+                sys.modules,
+                {package: fake, package + ".gemm": gemm, package + ".comm": None},
+            ),
         ):
-            self.assertIs(minimax_m31.tp4_ops(), fake.tp4)
+            self.assertIs(minimax_m31.gemm(), gemm.api)
+            with self.assertRaises(ImportError):
+                minimax_m31.comm(4)
+            self.assertIsNone(minimax_m31.draft_prefix())
             device.hip.gcn_arch = "gfx942"
             with self.assertRaisesRegex(ImportError, "gfx942"):
-                minimax_m31.tp4_ops()
+                minimax_m31.gemm()
             device.hip = None
             self.assertIsNone(minimax_m31.draft_prefix())
 
@@ -205,13 +212,13 @@ class TestMiniMaxOperators(CustomTestCase):
         package = "sgl_amd_mono.minimax_m31.ops"
         device = SimpleNamespace(hip=SimpleNamespace(gcn_arch="gfx950"))
         with patch.object(minimax_m31, "current_arch", return_value=device):
-            for module in (None, SimpleNamespace(), SimpleNamespace(API_VERSION=2)):
+            for module in (None, SimpleNamespace(), SimpleNamespace(API_VERSION=1)):
                 with (
                     self.subTest(module=module),
                     patch.dict(sys.modules, {package: module}),
                 ):
                     with self.assertRaises(ImportError):
-                        minimax_m31.tp4_ops()
+                        minimax_m31.gemm()
                     self.assertIsNone(minimax_m31.draft_prefix())
 
 
