@@ -302,7 +302,7 @@ def _positional_kv_entries(mla_backend: bool, num_layers: int) -> int:
 
 class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     sender_trace_module = "mooncake"
-    supported_versions = {0: (0, 0), 1: (1, 1)}
+    supported_versions = {0: (0, 0), 1: (1, 2)}
     wire_bodies = mooncake_v1.BODIES
 
     # Implements teardown() below, so runtime PD role switching is supported.
@@ -4478,20 +4478,31 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     def build_receiver_registration_message(self) -> List[bytes]:
         return mooncake_legacy.encode_register(self._registration())
 
+    def registration_unsupported_reason(self, version: WireVersion) -> Optional[str]:
+        """Why this decode cannot register over `version`, for the caller to
+        fail the room with; None when it can."""
+        if not self.kv_args.dsa_index_k_replicated:
+            return None
+        if (
+            version.header_ver == 0
+            or version.transport_ver < mooncake_v1.TRANSPORT_VER_2
+        ):
+            return (
+                "a DCP decode that replicates its DSA index-K needs Mooncake "
+                f"Transport Ver {mooncake_v1.TRANSPORT_VER_2}, but this peer "
+                f"negotiated {version}. An older prefill sends each rank only "
+                "the tokens that rank owns, which the indexer then scores "
+                "against slots nothing wrote: the answers are wrong past the "
+                "DSA top-k and nothing reports it. Upgrade the prefill."
+            )
+        return None
+
     def build_registration_frames(self, *, version: WireVersion) -> List[bytes]:
         if version.header_ver == 0:
-            if self.kv_args.dsa_index_k_replicated:
-                raise ValueError(
-                    "a DCP decode that replicates its DSA index-K cannot register "
-                    "over the legacy Mooncake wire: a prefill that predates the "
-                    "layout frame ignores it and sends each rank only the tokens "
-                    "that rank owns, which the indexer then scores against slots "
-                    "nothing wrote. The answers are wrong past the DSA top-k and "
-                    "nothing reports it. Run a prefill that speaks the versioned "
-                    "control plane."
-                )
             return self.build_receiver_registration_message()
-        body, blobs = mooncake_v1.encode_register(self._registration())
+        body, blobs = mooncake_v1.encode_register(
+            self._registration(), version.transport_ver
+        )
         return self.wire_codec.encode(body, version=version, blobs=blobs)
 
     def build_transfer_frames(

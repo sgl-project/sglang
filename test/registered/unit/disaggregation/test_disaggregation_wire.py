@@ -29,6 +29,7 @@ from sglang.srt.disaggregation.common.conn import (
     PrefillServerInfo,
 )
 from sglang.srt.disaggregation.common.header import (
+    HEADER_SIZE,
     MsgType,
     TransportId,
     WireCodec,
@@ -3562,6 +3563,12 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
             state=manager.kv_args.state_data_ptrs,
             sessions=(),
         )
+        manager._peer_sessions = {}
+        manager.wire_codec = WireCodec(
+            transport=TransportId.MOONCAKE,
+            versions=MooncakeKVManager.supported_versions,
+            bodies=MooncakeKVManager.wire_bodies,
+        )
         return manager
 
     def test_registration_carries_draft_entry_count(self):
@@ -3575,42 +3582,66 @@ class TestMooncakeRegistrationDraftCount(CustomTestCase):
 
     def test_registration_carries_index_k_replicated(self):
         """A GLM-5.x DCP decode keeps the whole index-K on every rank, so it
-        says so and the prefill sends whole pages instead of owned tokens."""
+        says so over tv2 and the prefill sends whole pages instead of owned
+        tokens."""
+        hv1_tv2 = WireVersion(header_ver=1, transport_ver=2)
         replicating = self._manager(0, dsa_index_k_replicated=True)
         sharding = self._manager(0)
 
-        self.assertTrue(
-            mooncake_legacy.parse_register(
-                replicating.build_receiver_registration_message()
-            ).layout.dsa_index_k_replicated
+        info = replicating._parse_prefill_inbound(
+            replicating.build_registration_frames(version=hv1_tv2)
         )
-        sharding_msg = sharding.build_receiver_registration_message()
-        self.assertFalse(
-            mooncake_legacy.parse_register(sharding_msg).layout.dsa_index_k_replicated
+        self.assertTrue(info.layout.dsa_index_k_replicated)
+        info = sharding._parse_prefill_inbound(
+            sharding.build_registration_frames(version=hv1_tv2)
         )
+        self.assertFalse(info.layout.dsa_index_k_replicated)
 
-    def test_a_replicating_decode_refuses_the_legacy_wire(self):
-        """The legacy wire carries no version, so a prefill that predates the
-        layout frame drops it and token-shards anyway. That is a wrong answer
-        nothing reports, so the registration fails instead."""
+    def test_a_replicating_decode_refuses_a_version_without_the_field(self):
+        """tv1 and the legacy wire carry no replication bit, so a prefill that
+        speaks them token-shards anyway. That is a wrong answer nothing
+        reports, so the decode refuses to register instead of sending one."""
         replicating = self._manager(0, dsa_index_k_replicated=True)
+        sharding = self._manager(0)
 
-        with self.assertRaisesRegex(ValueError, "legacy Mooncake wire"):
-            replicating.build_registration_frames(version=LEGACY_WIRE)
+        for version in (LEGACY_WIRE, WireVersion(header_ver=1, transport_ver=1)):
+            with self.subTest(version=version):
+                self.assertIn(
+                    "Transport Ver 2",
+                    replicating.registration_unsupported_reason(version),
+                )
+                # A decode that token-shards registers over them as before.
+                self.assertIsNone(sharding.registration_unsupported_reason(version))
 
-        # tv1 carries the field, so only the legacy wire is refused; a decode
-        # that token-shards registers over it as before.
-        self.assertTrue(self._manager(0).build_registration_frames(version=LEGACY_WIRE))
-
-    def test_a_decode_predating_the_field_parses_as_token_sharding(self):
-        """The frame is appended, so an older peer's shorter message still
-        parses, and to the layout it used before."""
-        msg = self._manager(0, dsa_index_k_replicated=True)
-        older = msg.build_receiver_registration_message()[:24]
-
-        self.assertFalse(
-            mooncake_legacy.parse_register(older).layout.dsa_index_k_replicated
+        self.assertIsNone(
+            replicating.registration_unsupported_reason(
+                WireVersion(header_ver=1, transport_ver=2)
+            )
         )
+
+    def test_tv2_only_widens_mooncakes_own_export(self):
+        """What makes a rolling upgrade safe: tv2 shares every body with tv1
+        byte for byte, so only Mooncake's export carries the new bit, and only
+        when it is set."""
+        hv1_tv1 = WireVersion(header_ver=1, transport_ver=1)
+        hv1_tv2 = WireVersion(header_ver=1, transport_ver=2)
+
+        sharding = self._manager(0)
+        replicating = self._manager(0, dsa_index_k_replicated=True)
+        tv1 = sharding.build_registration_frames(version=hv1_tv1)
+        tv2 = sharding.build_registration_frames(version=hv1_tv2)
+        rep_tv2 = replicating.build_registration_frames(version=hv1_tv2)
+
+        # The shared REGISTER body is the same past the header, which only
+        # names the version: a peer that parses tv1 parses tv2's body too.
+        self.assertEqual(tv1[0][HEADER_SIZE:], tv2[0][HEADER_SIZE:])
+        self.assertEqual(tv1[0][HEADER_SIZE:], rep_tv2[0][HEADER_SIZE:])
+
+        # Only Mooncake's own export grows, by the one bit it adds.
+        self.assertEqual(tv2[1][:-1], tv1[1].replace(b"\x92", b"\x93", 1))
+        self.assertEqual(tv2[1][-1:], b"\xc2")
+        self.assertEqual(rep_tv2[1][:-1], tv2[1][:-1])
+        self.assertEqual(rep_tv2[1][-1:], b"\xc3")
 
 
 class TestMooncakePPStaging(unittest.TestCase):
@@ -4131,9 +4162,9 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
         expected = {
             "REGISTER": [
                 "ff 01 01 01 0001 0000"
-                " dc0017 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " dc0016 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
                 " 924040 9140 91920810 91920102 920001 91920001 01 00 c2 00 c3"
-                " c2 00 920001",
+                " 00 920001",
                 "92 ae31302e302e302e323a3136303030"
                 " 95 cd1000 cd2000 cd3000 cd4000 cd5000",
             ],
@@ -4215,7 +4246,6 @@ class TestMooncakeWireHv1Tv1(CustomTestCase):
                     "draft_rows_dcp_collapsed: bool = False",
                     "num_draft_entries: Optional[int] = None",
                     "needs_full_draft_kv: bool = True",
-                    "dsa_index_k_replicated: bool = False",
                     "staging_total_size: int = 0",
                     "staging_slot_layer_ids: List[int] = []",
                 ],
@@ -4463,9 +4493,9 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         expected = {
             "REGISTER": [
                 "ff 01 02 01 0001 0000"
-                " dc0017 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " dc0016 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
                 " 924040 9140 91920810 91920102 920001 91920001 01 00 c2 c0 c3"
-                " c2 cd1000 90",
+                " cd1000 90",
                 "98 ac6465636f64652d6167656e74 c40f006167656e742d6d65746164617461"
                 " 03 96 cd1000 cd2000 cd3000 cd4000 cd5000 cd9000"
                 " 92 a45652414d a44452414d 40 91 92 cd0100 cd0200"
@@ -5025,8 +5055,8 @@ class TestMoriWireHv1Tv1(_MoriTestCase):
         expected = {
             "REGISTER": [
                 "ff 01 03 01 0001 0000"
-                " dc0017 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
-                " 90 9140 91920810 91920102 920001 91920001 02 01 c2 c0 c3 c2 00 90",
+                " dc0016 a831302e302e302e32 cd1b58 00 01 02 40 02 01 9102"
+                " 90 9140 91920810 91920102 920001 91920001 02 01 c2 c0 c3 00 90",
                 "92 c40d6465636f64652d656e67696e65"
                 " 95 c4036b7630 c4036b7631 c40461757830 c406737461746530 c0",
             ],
