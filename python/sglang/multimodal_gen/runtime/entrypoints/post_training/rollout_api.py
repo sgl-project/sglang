@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Any
 
 import msgspec
-import torch
 from fastapi import APIRouter, HTTPException, Response
 
 from sglang.multimodal_gen.configs.sample.sampling_params import (
@@ -24,127 +22,20 @@ from sglang.multimodal_gen.runtime.entrypoints.post_training.io_struct import (
 from sglang.multimodal_gen.runtime.entrypoints.post_training.utils import (
     _maybe_serialize,
 )
+from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+    async_scheduler_client,
+)
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
-    RolloutDebugTensors,
-    RolloutDenoisingEnv,
-    RolloutDitTrajectory,
     RolloutTrajectoryData,
+    select_rollout_sample,
 )
-from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 router = APIRouter(prefix="/rollout", tags=["rollout"])
-
-
-def _extract_single_sample_tensor(
-    obj: Any, sample_idx: int, batch_size: int, *, current_key: str | None = None
-) -> Any:
-    if isinstance(obj, torch.Tensor):
-        if obj.dim() >= 1 and obj.shape[0] == batch_size:
-            return obj[sample_idx].contiguous()
-        return obj
-    if isinstance(obj, dict):
-        return {
-            k: _extract_single_sample_tensor(v, sample_idx, batch_size, current_key=k)
-            for k, v in obj.items()
-        }
-    if isinstance(obj, list):
-        if current_key == "img_shapes" and len(obj) == batch_size:
-            return [obj[sample_idx]]
-        return [
-            _extract_single_sample_tensor(
-                v, sample_idx, batch_size, current_key=current_key
-            )
-            for v in obj
-        ]
-    if isinstance(obj, tuple):
-        return tuple(
-            _extract_single_sample_tensor(
-                v, sample_idx, batch_size, current_key=current_key
-            )
-            for v in obj
-        )
-    return obj
-
-
-def _slice_rollout_trajectory_for_sample(
-    rtd: RolloutTrajectoryData | None,
-    sample_idx: int,
-    batch_size: int,
-) -> RolloutTrajectoryData | None:
-    if rtd is None:
-        return None
-    log_probs = rtd.rollout_log_probs
-    if (
-        isinstance(log_probs, torch.Tensor)
-        and log_probs.dim() >= 1
-        and log_probs.shape[0] == batch_size
-    ):
-        log_probs = log_probs[sample_idx].contiguous()
-    debug_tensors = None
-    if rtd.rollout_debug_tensors:
-        rd = rtd.rollout_debug_tensors
-        debug_tensors = RolloutDebugTensors(
-            rollout_variance_noises=_extract_single_sample_tensor(
-                rd.rollout_variance_noises, sample_idx, batch_size
-            ),
-            rollout_prev_sample_means=_extract_single_sample_tensor(
-                rd.rollout_prev_sample_means, sample_idx, batch_size
-            ),
-            rollout_noise_std_devs=_extract_single_sample_tensor(
-                rd.rollout_noise_std_devs, sample_idx, batch_size
-            ),
-            rollout_model_outputs=_extract_single_sample_tensor(
-                rd.rollout_model_outputs, sample_idx, batch_size
-            ),
-        )
-    denoising_env = None
-    if rtd.denoising_env:
-        env = rtd.denoising_env
-        denoising_env = RolloutDenoisingEnv(
-            image_kwargs=(
-                _extract_single_sample_tensor(env.image_kwargs, sample_idx, batch_size)
-                if env.image_kwargs
-                else None
-            ),
-            pos_cond_kwargs=(
-                _extract_single_sample_tensor(
-                    env.pos_cond_kwargs, sample_idx, batch_size
-                )
-                if env.pos_cond_kwargs
-                else None
-            ),
-            neg_cond_kwargs=(
-                _extract_single_sample_tensor(
-                    env.neg_cond_kwargs, sample_idx, batch_size
-                )
-                if env.neg_cond_kwargs
-                else None
-            ),
-            guidance=(
-                _extract_single_sample_tensor(env.guidance, sample_idx, batch_size)
-                if env.guidance is not None
-                else None
-            ),
-        )
-    dit_trajectory = None
-    if rtd.dit_trajectory:
-        dit = rtd.dit_trajectory
-        dit_trajectory = RolloutDitTrajectory(
-            latents=_extract_single_sample_tensor(dit.latents, sample_idx, batch_size),
-            timesteps=dit.timesteps,
-            sigmas=dit.sigmas,
-        )
-    return RolloutTrajectoryData(
-        rollout_log_probs=log_probs,
-        rollout_debug_tensors=debug_tensors,
-        denoising_env=denoising_env,
-        dit_trajectory=dit_trajectory,
-    )
 
 
 def _serialize_rollout_trajectory(
@@ -232,32 +123,13 @@ def _build_response(
 
     responses: list[RolloutResponse] = []
     for sample_idx in range(batch_size):
-        out_i = result.output[sample_idx]
-        if isinstance(out_i, torch.Tensor):
-            out_i = out_i.contiguous()
-        serialized_generated_output = _maybe_serialize(out_i)
-        if not rollout:
-            responses.append(
-                RolloutResponse(
-                    request_id=request_id,
-                    prompt=prompt,
-                    seed=seed,
-                    generated_output=serialized_generated_output,
-                    inference_time_s=inference_time_s,
-                    peak_memory_mb=peak_memory_mb,
-                )
-            )
-            continue
-        per_sample_trajectory = _slice_rollout_trajectory_for_sample(
-            result.rollout_trajectory_data, sample_idx, batch_size
+        trajectory = (
+            select_rollout_sample(rollout_trajectory_data, sample_idx, batch_size)
+            if rollout
+            else None
         )
-        (
-            serialized_log_probs,
-            serialized_debug_tensors,
-            serialized_denoising_env,
-            serialized_dit_trajectory,
-        ) = _serialize_rollout_trajectory(
-            per_sample_trajectory,
+        log_probs, debug, env, dit = _serialize_rollout_trajectory(
+            trajectory,
             serialized_dit_timesteps=serialized_dit_timesteps,
             serialized_dit_sigmas=serialized_dit_sigmas,
         )
@@ -266,11 +138,11 @@ def _build_response(
                 request_id=request_id,
                 prompt=prompt,
                 seed=seed,
-                generated_output=serialized_generated_output,
-                rollout_log_probs=serialized_log_probs,
-                rollout_debug_tensors=serialized_debug_tensors,
-                denoising_env=serialized_denoising_env,
-                dit_trajectory=serialized_dit_trajectory,
+                generated_output=_maybe_serialize(result.output[sample_idx]),
+                rollout_log_probs=log_probs,
+                rollout_debug_tensors=debug,
+                denoising_env=env,
+                dit_trajectory=dit,
                 inference_time_s=inference_time_s,
                 peak_memory_mb=peak_memory_mb,
             )

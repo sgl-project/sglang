@@ -16,7 +16,7 @@ from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKerne
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=25, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=35, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 LAYERS, LAYER = 4, 2  # a clone through layer 2 spans three layers
 BATCH, SLOTS = 4, 257  # enough slots that one layer dwarfs the step's own outputs
@@ -114,7 +114,8 @@ def test_packed_decode_writes_one_layer_in_place():
     torch.testing.assert_close(pool, expected_pool, rtol=0, atol=0)
 
 
-def test_kv_store_writes_k_and_v_in_place():
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_kv_store_writes_k_and_v_in_place(dtype):
     torch.manual_seed(0)
     head_num, head_dim = 2, 64
     kv_pool = MHATokenToKVPool(
@@ -122,7 +123,7 @@ def test_kv_store_writes_k_and_v_in_place():
         page_size=1,
         head_num=head_num,
         head_dim=head_dim,
-        dtype=torch.bfloat16,
+        dtype=dtype,
         layer_num=LAYERS,
         device="cuda",
         enable_memory_saver=False,
@@ -143,8 +144,13 @@ def test_kv_store_writes_k_and_v_in_place():
     _, extra = _run_twice(step, k, v)
 
     assert extra < _layer_bytes(k_buf)
-    torch.testing.assert_close(k_buf[loc], k, rtol=0, atol=0)
-    torch.testing.assert_close(v_buf[loc], v, rtol=0, atol=0)
+    # An fp8 pool stores bytes: compare those.
+    torch.testing.assert_close(
+        k_buf[loc], k.to(dtype).view(k_buf.dtype), rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        v_buf[loc], v.to(dtype).view(v_buf.dtype), rtol=0, atol=0
+    )
 
 
 if __name__ == "__main__":

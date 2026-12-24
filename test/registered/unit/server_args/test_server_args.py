@@ -28,6 +28,7 @@ from sglang.srt.arg_groups.attention_hook import (
     handle_attention_backend_compatibility,
     handle_deterministic_inference,
 )
+from sglang.srt.arg_groups.auto_kv_sizing import AutoKVSizingDecision
 from sglang.srt.arg_groups.choices import (
     KV_CACHE_DTYPE_CHOICES,
     WATERMARK_ALGORITHM_CHOICES,
@@ -70,6 +71,7 @@ from sglang.srt.arg_groups.mamba_hook import (
     handle_mamba_backend,
 )
 from sglang.srt.arg_groups.memory_hook import (
+    adjust_mem_fraction_for_vlm,
     finalize_prefill_token_budget,
     handle_gpu_memory_settings,
 )
@@ -84,7 +86,6 @@ from sglang.srt.arg_groups.moe_hook import (
 from sglang.srt.arg_groups.overrides import (
     declare_resolution,
     max_speculative_num_draft_tokens,
-    post_capture_kv_sizing_planned,
     resolution_result,
 )
 from sglang.srt.arg_groups.parallel_hook import (
@@ -114,7 +115,6 @@ from sglang.srt.arg_groups.validation_hook import (
 from sglang.srt.configs.model_config import AttentionArch
 from sglang.srt.entrypoints.sidecar import (
     SGLANG_GRPC_ENDPOINT_ENV,
-    Sidecar,
     _run_sidecar,
     build_sidecar_endpoint,
     rust_server_sidecar,
@@ -168,17 +168,26 @@ class TestServerArgsPositionalOrder(CustomTestCase):
             (524, "grpc_response_timeout_secs"),
             (525, "enable_paged_experts"),
             (526, "paged_experts_num_resident"),
-            (527, "enable_nvidia_megakernel"),
+            (527, "enable_megakernel"),
             (528, "enable_megamoe_for_layernorm_sp"),
+            (590, "prefill_delayer_mode"),
+            (601, "training_free_loop"),
+            (602, "shared_experts_dwdp_size"),
+            (603, "max_running_requests_cap"),
         ):
             with self.subTest(index=index):
                 self.assertEqual(fields[index].name, name)
         defaults = ServerArgs(model_path="dummy")
-        positional = [getattr(defaults, field.name) for field in fields[:525]]
+        default_values = msgspec.structs.asdict(defaults)
+        positional = [default_values[field.name] for field in fields[:604]]
         positional[94] = True
         positional[95] = False
         positional[96] = "cpu"
         positional[524] = 123.0
+        positional[590] = "coalesce"
+        positional[601] = True
+        positional[602] = 2
+        positional[603] = 32
 
         args = ServerArgs(*positional)
 
@@ -187,6 +196,14 @@ class TestServerArgsPositionalOrder(CustomTestCase):
         self.assertEqual(args.device, "cpu")
         self.assertEqual(args.grpc_response_timeout_secs, 123.0)
         self.assertFalse(args.enable_megamoe_for_layernorm_sp)
+        self.assertEqual(args.prefill_delayer_mode, "coalesce")
+        self.assertTrue(args.training_free_loop)
+        self.assertEqual(args.shared_experts_dwdp_size, 2)
+        self.assertEqual(args.max_running_requests_cap, 32)
+        self.assertEqual(
+            args.speculative_clover_accept_rule,
+            defaults.speculative_clover_accept_rule,
+        )
 
     def test_builtin_fields_have_explicit_positional_slots(self):
         """New namespace fields cannot shift previously appended built-in options."""
@@ -398,9 +415,10 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                     tempfile.TemporaryDirectory() as folder,
                     patch.dict(os.environ),
                 ):
-                    # The hook only defaults these when unset, and either one set by
+                    # The hook only defaults these when unset, and any of them set by
                     # the caller's shell would turn post-capture sizing off.
                     os.environ.pop("SGLANG_ENABLE_POST_CAPTURE_KV_SIZING", None)
+                    os.environ.pop("SGLANG_CUSTOM_MEM_POOL", None)
                     os.environ.pop("SGLANG_MOONCAKE_CUSTOM_MEM_POOL", None)
                     target, draft = Path(folder) / "target", Path(folder) / "draft"
                     self._write_nvfp4_checkpoint(target, standalone_quant_config)
@@ -461,14 +479,15 @@ class TestMuseSparkLaunchDefaults(CustomTestCase):
                             if platform == "blackwell"
                             else "marlin",
                         )
-                        # handle_mem_fraction_static under post-capture sizing (the
-                        # hook enables it): the 1536 MiB floor plus TP4 slack, then the
-                        # fixed 8 GiB VLM reserve, on the patched 183000 MiB device.
-                        self.assertAlmostEqual(
-                            resolution_result(args, "mem_fraction_static"),
-                            round((183000 - (1536 + 4 / 8 * 1024)) / 183000, 3)
-                            - 8 * 1024 / 183000,
-                        )
+                        decision = args._auto_kv_sizing_decision
+                        self.assertEqual(decision.active, platform == "blackwell")
+                        if decision.active:
+                            # The 1536 MiB floor plus TP4 slack, then the 8 GiB VLM reserve.
+                            self.assertAlmostEqual(
+                                resolution_result(args, "mem_fraction_static"),
+                                round((183000 - (1536 + 4 / 8 * 1024)) / 183000, 3)
+                                - 8 * 1024 / 183000,
+                            )
                         self.assertEqual(
                             resolution_result(
                                 args, "speculative_draft_attention_backend"
@@ -601,14 +620,14 @@ class TestPrepareServerArgs(CustomTestCase):
                 self.assertEqual(prepare_server_args(argv).elastic_ep_backend, expected)
 
     def test_monokernel_flags_in_config_and_cli(self):
-        """--enable-amd-monokernel and --enable-nvidia-megakernel parse the same
+        """--enable-amd-monokernel and --enable-megakernel parse the same
         from the command line and from a config file."""
         cases = (
             ("enable-amd-monokernel: true\n", [], (True, False)),
             ("enable-amd-monokernel: false\n", [], (False, False)),
-            ("enable-nvidia-megakernel: true\n", [], (False, True)),
+            ("enable-megakernel: true\n", [], (False, True)),
             (None, ["--enable-amd-monokernel"], (True, False)),
-            (None, ["--enable-nvidia-megakernel"], (False, True)),
+            (None, ["--enable-megakernel"], (False, True)),
         )
         for config, cli, expected in cases:
             with self.subTest(config=config, cli=cli):
@@ -622,7 +641,7 @@ class TestPrepareServerArgs(CustomTestCase):
                     argv += ["--config", f.name]
                 args = prepare_server_args(argv)
                 self.assertEqual(
-                    (args.enable_amd_monokernel, args.enable_nvidia_megakernel),
+                    (args.enable_amd_monokernel, args.enable_megakernel),
                     expected,
                 )
 
@@ -718,6 +737,23 @@ class TestPrepareServerArgs(CustomTestCase):
                     chunked_prefill_size=-1,
                 ).check_server_args()
 
+    def test_gc_freeze_batch_trigger_rejects_invalid_values(self):
+        for kwargs, message in (
+            (dict(gc_freeze_after_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=-1), "must be >= 0"),
+            (dict(gc_freeze_every_batches=70), "requires --gc-freeze-after-batches"),
+        ):
+            with (
+                self.subTest(**kwargs),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                ServerArgs(
+                    model_path="dummy",
+                    served_model_name="dummy",
+                    chunked_prefill_size=-1,
+                    **kwargs,
+                ).check_server_args()
+
     def test_disable_multimodal_rejects_enable_multimodal(self):
         with self.assertRaisesRegex(
             ValueError, "--disable-multimodal cannot be combined"
@@ -727,6 +763,24 @@ class TestPrepareServerArgs(CustomTestCase):
                 served_model_name="dummy",
                 enable_multimodal=True,
                 disable_multimodal=True,
+                chunked_prefill_size=-1,
+            ).check_server_args()
+
+    def test_mm_feature_shm_budget_mb_validation(self):
+        for valid in (-1, 0, 256):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                device="cpu",
+                mm_feature_shm_budget_mb=valid,
+                chunked_prefill_size=-1,
+            ).check_server_args()
+        with self.assertRaises(AssertionError):
+            ServerArgs(
+                model_path="dummy",
+                served_model_name="dummy",
+                device="cpu",
+                mm_feature_shm_budget_mb=-2,
                 chunked_prefill_size=-1,
             ).check_server_args()
 
@@ -747,7 +801,7 @@ class TestPrepareServerArgs(CustomTestCase):
 
     @staticmethod
     def _check_with_custom_mem_pool(device: str, pool: str) -> None:
-        with patch.dict(os.environ, {"SGLANG_MOONCAKE_CUSTOM_MEM_POOL": pool}):
+        with patch.dict(os.environ, {"SGLANG_CUSTOM_MEM_POOL": pool}):
             ServerArgs(
                 model_path="dummy",
                 served_model_name="dummy",
@@ -761,7 +815,7 @@ class TestPrepareServerArgs(CustomTestCase):
             with (
                 self.subTest(pool=pool),
                 self.assertRaisesRegex(
-                    ValueError, "SGLANG_MOONCAKE_CUSTOM_MEM_POOL is not supported"
+                    ValueError, "SGLANG_CUSTOM_MEM_POOL is not supported"
                 ),
             ):
                 self._check_with_custom_mem_pool("xpu", pool)
@@ -1031,6 +1085,22 @@ class TestPrepareServerArgs(CustomTestCase):
                 moe_a2a_backend="megamoe",
                 disaggregation_mode="decode",
             )
+
+        # A Hopper MXFP4 worker can verify 64 requests eagerly even when its
+        # largest graph captures only 32. Each request contributes six rows.
+        with (
+            override_platform(is_hip=False, is_sm90=True),
+            patch(
+                "sglang.srt.arg_groups.mega_moe_hook.resolving_view",
+                return_value=view(8, 8, 512, 32),
+            ),
+            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
+        ):
+            validate_mega_moe_token_budget(None, "DeepseekV4ForCausalLM")
+            with self.assertRaisesRegex(ValueError, "384"):
+                validate_mega_moe_token_budget(
+                    None, "DeepseekV4ForCausalLM", sm90_mxfp4=True
+                )
 
         self.assertEqual(
             mega_moe_decode_tokens_per_rank(view(16, 16, 4096, 4096)), 1536
@@ -1459,6 +1529,25 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
 
                 with self.assertRaisesRegex(ValueError, "encoder disaggregation"):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
+
+
+class TestLanguageModelOnlyArchitectures(CustomTestCase):
+    @staticmethod
+    def _handle(architecture):
+        from sglang.srt.arg_groups.model_hook import handle_language_model_only
+
+        server_args = ServerArgs(model_path="dummy", language_model_only=True)
+        server_args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        )
+        handle_language_model_only(server_args)
+
+    def test_accepts_qwen4_exp(self):
+        self._handle("Qwen4ExpForConditionalGeneration")
+
+    def test_rejects_an_unlisted_architecture(self):
+        with self.assertRaisesRegex(ValueError, "does not support"):
+            self._handle("LlamaForCausalLM")
 
 
 class TestMultimodalFeatureTransport(CustomTestCase):
@@ -2693,6 +2782,16 @@ class TestContextParallelServerArgs(CustomTestCase):
         defaults.update(overrides)
         return ServerArgs(**defaults)
 
+    def test_cp_decode_attn_mode(self):
+        base = ["--model-path", "dummy", "--enable-prefill-cp"]
+        self.assertIsNone(self.parser.parse_args(base).cp_decode_attn_mode)
+        for mode in ("tp", "dp"):
+            with self.subTest(mode=mode):
+                args = self.parser.parse_args([*base, "--cp-decode-attn-mode", mode])
+                self.assertEqual(args.cp_decode_attn_mode, mode)
+        with self.assertRaises(SystemExit):
+            self.parser.parse_args([*base, "--cp-decode-attn-mode", "invalid"])
+
     def test_canonical_prefill_cp_requires_strategy(self):
         args = self.parser.parse_args(["--model", "dummy", "--enable-prefill-cp"])
 
@@ -2741,6 +2840,7 @@ class TestContextParallelServerArgs(CustomTestCase):
 
     def test_generic_v1_cp_options_are_not_public_cli(self):
         removed_options = (
+            ("--enable-cp-decode-attn-tp", []),
             ("--enable-prefill-context-parallel", []),
             ("--enable-nsa-prefill-context-parallel", []),
             ("--nsa-prefill-cp-mode", ["round-robin-split"]),
@@ -4459,6 +4559,7 @@ class TestMlaPrefillCudaGraphDefault(CustomTestCase):
             chunked_prefill_size=16384,
             cuda_graph_config=CudaGraphConfig(prefill=PhaseConfig()),
         )
+        candidate = AutoKVSizingDecision(post_capture, "test")
         with (
             patch(
                 "sglang.srt.arg_groups.memory_hook.use_mla_backend",
@@ -4468,7 +4569,10 @@ class TestMlaPrefillCudaGraphDefault(CustomTestCase):
                 "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
                 return_value=180 * 1024,
             ),
-            envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING.override(post_capture),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.auto_kv_sizing_candidate",
+                return_value=candidate,
+            ),
         ):
             handle_gpu_memory_settings(args)
         return resolution_result(args, "cuda_graph_config").prefill.max_bs
@@ -5423,22 +5527,6 @@ class TestGrpcServerArgs(CustomTestCase):
 
         main.assert_called_once_with(["--provider-flag", "value"])
 
-    def test_sidecar_stop_uses_configured_shutdown_timeout(self):
-        proc = MagicMock(pid=1234)
-        proc.is_alive.side_effect = [True, True]
-        sidecar = Sidecar(
-            proc,
-            "example.sidecar",
-            shutdown_timeout=42.0,
-        )
-
-        with patch("sglang.srt.entrypoints.sidecar.kill_process_tree") as kill_tree:
-            sidecar.stop()
-
-        proc.terminate.assert_called_once_with()
-        proc.join.assert_called_once_with(timeout=42.0)
-        kill_tree.assert_called_once_with(1234, wait_timeout=42.0)
-
     def test_rust_server_grpc_accepts_multi_tokenizer(self):
         sa = self._args(grpc_port=40000, tokenizer_worker_num=4)
         with envs.SGLANG_RUST_SERVER.override(True):
@@ -5455,15 +5543,6 @@ class TestGrpcServerArgs(CustomTestCase):
             handle_admin_api_key_env(sa)
         with self.assertRaisesRegex(ValueError, "SGLANG_ADMIN_API_KEY"):
             handle_grpc_args(sa)
-
-    def test_admin_key_env_resolves_before_the_grpc_check(self):
-        from sglang.srt.arg_groups import pipeline
-
-        source = Path(pipeline.__file__).read_text()
-        self.assertLess(
-            source.index("run_hook(handle_admin_api_key_env"),
-            source.index("run_hook(handle_grpc_args"),
-        )
 
     def test_grpc_response_timeout(self):
         parser = self._sidecar_parser()
@@ -5803,64 +5882,6 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
                             resolution_result(args, "chunked_prefill_size"), 2112
                         )
 
-    def test_post_capture_kv_sizing_keeps_eager_prefill_headroom(self):
-        prefill_graph = SimpleNamespace(backend=Backend.BREAKABLE, bs=[4096])
-        args = ServerArgs(
-            model_path="dummy",
-            enable_kv_cache_sharding=True,
-            device="cuda",
-            dcp_size=1,
-            kv_cache_dtype="auto",
-            prefill_only_disable_kv_cache=False,
-            enable_memory_saver=False,
-            disaggregation_mode="prefill",
-            cuda_graph_config=CudaGraphConfig(prefill=prefill_graph),
-            chunked_prefill_size=4096,
-        )
-        with (
-            patch(
-                "sglang.srt.arg_groups.overrides.use_mla_backend",
-                return_value=False,
-            ),
-            patch(
-                "sglang.srt.arg_groups.overrides.max_prefill_buffer_tokens",
-                return_value=4096,
-            ),
-            patch(
-                "sglang.srt.arg_groups.overrides.model_config_of",
-                return_value=SimpleNamespace(
-                    hf_config=SimpleNamespace(architectures=["LlamaForCausalLM"])
-                ),
-            ),
-            patch.object(
-                envs.SGLANG_ENABLE_POST_CAPTURE_KV_SIZING,
-                "get",
-                return_value=True,
-            ),
-            patch.object(
-                envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL,
-                "get",
-                return_value=None,
-            ),
-        ):
-            self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.enable_kv_cache_sharding = False
-            self.assertTrue(post_capture_kv_sizing_planned(args))
-            args.disaggregation_transfer_backend = "nixl"
-            for mode in ("prefill", "decode"):
-                args.disaggregation_mode = mode
-                args.enable_unified_memory = False
-                self.assertTrue(post_capture_kv_sizing_planned(args))
-                args.enable_unified_memory = True
-                self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.disaggregation_mode = "null"
-            self.assertTrue(post_capture_kv_sizing_planned(args))
-            args.cuda_graph_config.decode.max_bs = 8
-            args.max_running_requests = 9
-            self.assertFalse(post_capture_kv_sizing_planned(args))
-            args.max_running_requests = 8
-            self.assertTrue(post_capture_kv_sizing_planned(args))
-
     def test_chunk_rounding_expands_automatic_activation_headroom(self):
         args = self._rounding_args(raw_mem_fraction=None, resolved_mem_fraction=0.9)
         gpu_mem = 80 * 1024
@@ -5915,6 +5936,41 @@ class TestKvCacheShardingCompatibility(CustomTestCase):
 
                     with self.assertRaisesRegex(ValueError, error):
                         handle_kv_cache_sharding(args, 80 * 1024)
+
+
+class TestVlmMemFractionReserve(CustomTestCase):
+    """Without post-capture sizing, a VLM's fraction reserves memory for its
+    vision tower; one whose config the estimate cannot read gets nothing."""
+
+    GPU_MEM = 275040  # B300, MiB
+
+    def _adjust(self, hf_config, post_capture=False):
+        return adjust_mem_fraction_for_vlm(
+            0.905,
+            SimpleNamespace(hf_config=hf_config),
+            post_capture,
+            self.GPU_MEM,
+        )
+
+    def test_flattened_vision_tower_gets_the_fixed_reserve(self):
+        # DeepSeek-V4.1 keeps its vision tower in top-level fields, with no
+        # vision_config; it used to keep the text-only fraction.
+        dsv41 = SimpleNamespace(vision_n_layers=32, vision_dim=1024)
+        self.assertAlmostEqual(self._adjust(dsv41), 0.905 - 8 * 1024 / self.GPU_MEM)
+        self.assertAlmostEqual(
+            self._adjust(dsv41, post_capture=True), 0.905 - 8 * 1024 / self.GPU_MEM
+        )
+
+    def test_unchanged_without_a_vision_tower(self):
+        self.assertEqual(self._adjust(SimpleNamespace(vision_n_layers=0)), 0.905)
+        self.assertEqual(self._adjust(SimpleNamespace()), 0.905)
+
+    def test_vision_config_keeps_the_size_based_estimate(self):
+        vision_config = SimpleNamespace(num_hidden_layers=32, hidden_size=1024)
+        self.assertAlmostEqual(
+            self._adjust(SimpleNamespace(vision_config=vision_config)),
+            0.905 * 0.95 * (1.0 - 0.1 * (32 / 24 - 1.0)),
+        )
 
 
 class TestDcpKvEventContract(CustomTestCase):
@@ -6488,7 +6544,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
         ):
-            self.assertEqual(self._resolved(dcp_size=2), "ag_rs")
+            self.assertEqual(self._resolved(dcp_size=2), "a2a")
 
     @override_platform(is_cuda=True, is_hip=False)
     def test_fi_a2a_where_supported(self):
@@ -6504,7 +6560,7 @@ class TestDcpCommBackendDefault(CustomTestCase):
         ):
             self.assertEqual(self._resolved(dcp_size=4), "a2a")
 
-    @override_platform(is_cuda=False, is_hip=False, is_xpu=False)
+    @override_platform(is_cuda=False, is_hip=False, is_xpu=False, is_npu=False)
     def test_ag_rs_off_cuda(self):
         with patch(
             "sglang.srt.arg_groups.overrides.is_fi_a2a_supported", return_value=False
@@ -6627,6 +6683,7 @@ class TestRustServerUnsupportedArgs(CustomTestCase):
         "checkpoint_prepare_on_startup": ["--checkpoint-prepare-on-startup"],
         "return_input_ids": ["--return-input-ids"],
         "return_output_ids": ["--return-output-ids"],
+        "speculative_token_map_record": ["--speculative-token-map-record"],
     }
 
     @staticmethod

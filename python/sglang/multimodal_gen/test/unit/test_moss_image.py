@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.models.dits.moss_image import (
     MOSSImageArchConfig,
     MOSSImageDiTConfig,
@@ -19,7 +20,6 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
     _map_tensors,
     _signature_kwargs,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits.moss_image import (
     MOSSImageTransformer,
@@ -682,7 +682,7 @@ def test_prepared_conditioning_requires_matching_latents(small_model, shape):
 def test_denoising_stage_prepares_actual_cfg_branches(
     small_model, use_cfg, quality, monkeypatch
 ):
-    from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
+    from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
     from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.moss_image import (
         MOSSImageDenoisingStage,
     )
@@ -749,9 +749,14 @@ def test_denoising_stage_prepares_actual_cfg_branches(
     def eligible():
         return stage._can_pair_cfg(small_model, x, batch, ctx.cfg_policy, args)
 
-    assert eligible() is (use_cfg and quality == "lossless")
+    assert eligible() is (use_cfg and quality in ("lossless", "high"))
     args.enable_breakable_cuda_graph = True
-    assert not eligible()
+    assert eligible() is (use_cfg and quality in ("lossless", "high"))
+    wrapped = SimpleNamespace(transformer=small_model)
+    with torch.inference_mode():
+        assert stage._can_pair_cfg(wrapped, x, batch, ctx.cfg_policy, args) is (
+            use_cfg and quality in ("lossless", "high")
+        )
     args.enable_breakable_cuda_graph = False
     stage._batched_cfg_fits = lambda size: False
     assert not eligible()
@@ -1168,6 +1173,7 @@ def test_pipeline_auto_uses_supported_encoder_offload(
         "is_cuda": True,
         "get_device_total_memory": 80 * 1024**3,
         "get_available_gpu_memory": available_gib,
+        "get_available_gpu_memory_without_context": available_gib,
         "enable_dit_layerwise_offload_by_default": True,
     }.items():
         monkeypatch.setattr(
@@ -1261,11 +1267,11 @@ def test_http_size_aligns_to_the_patch_grid(fields, expected):
 def test_warmup_resolution_aligns_to_the_patch_grid():
     from unittest.mock import patch
 
-    from sglang.multimodal_gen.runtime.warmup_request_builder import build_warmup_reqs
+    from sglang.multimodal_gen.runtime.warmup.request_builder import build_warmup_reqs
 
     server_args = _size_server_args(MOSSImagePipelineConfig())
     with patch(
-        "sglang.multimodal_gen.runtime.warmup_request_builder.get_model_sampling_defaults",
+        "sglang.multimodal_gen.runtime.warmup.request_builder.get_model_sampling_defaults",
         return_value=MOSSImageSamplingParams(),
     ):
         reqs = build_warmup_reqs(
@@ -1275,3 +1281,210 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
             server_based_warmup=True,
         )
     assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
+    from unittest.mock import patch
+
+    from sglang.kernels.ops.diffusion import (
+        can_defer_moss_gated_residual,
+        can_use_moss_gated_resnorm,
+        can_use_moss_norm_modulate,
+        can_use_moss_qk_rmsnorm_rope,
+        modulate_scale_shift,
+        moss_gated_resnorm_modulate_raw,
+        moss_norm_modulate_raw,
+        moss_qk_rmsnorm_rope_raw,
+        residual_gate_add,
+    )
+    from sglang.multimodal_gen.runtime.models.dits.moss_image import (
+        _RMSNorm,
+        _rotate_native,
+    )
+
+    torch.manual_seed(0)
+    norm = _RMSNorm(3072).cuda().bfloat16().eval()
+    q_norm = _RMSNorm(128).cuda().bfloat16().eval()
+    k_norm = _RMSNorm(128).cuda().bfloat16().eval()
+    torch.nn.init.normal_(norm.weight, mean=1.0, std=0.1)
+    torch.nn.init.normal_(q_norm.weight, mean=1.0, std=0.1)
+    torch.nn.init.normal_(k_norm.weight, mean=1.0, std=0.1)
+
+    for batch, seq in ((1, 64), (1, 137), (2, 33)):
+        res = torch.randn(batch, seq, 3072, device="cuda", dtype=torch.bfloat16)
+        upd = torch.randn_like(res)
+        mod = torch.randn(batch, 6, 3072, device="cuda", dtype=torch.bfloat16)
+        shift, scale, gate, _, _, _ = mod.unbind(1)
+
+        assert can_defer_moss_gated_residual(res, upd, gate)
+        assert can_use_moss_gated_resnorm(res, upd, gate, norm.weight, scale, shift)
+        assert can_use_moss_norm_modulate(res, norm.weight, scale, shift)
+
+        ref_res = residual_gate_add(res, upd, gate[:, None])
+        ref_out = modulate_scale_shift(norm.forward_native(ref_res), scale, shift)
+        act_out, act_res = moss_gated_resnorm_modulate_raw(
+            res, upd, gate, norm.weight, scale, shift
+        )
+        assert torch.equal(act_res, ref_res)
+        assert torch.equal(act_out, ref_out)
+
+        ref_nm = modulate_scale_shift(norm.forward_native(res), scale, shift)
+        act_nm = moss_norm_modulate_raw(res, norm.weight, scale, shift)
+        assert torch.equal(act_nm, ref_nm)
+
+        qkv = torch.randn(batch, seq, 3 * 3072, device="cuda", dtype=torch.bfloat16)
+        q, k, _ = qkv.chunk(3, -1)
+        q4, k4 = q.unflatten(-1, (24, 128)), k.unflatten(-1, (24, 128))
+        sin = torch.randn(batch, seq, 128, device="cuda", dtype=torch.bfloat16)
+        cos = torch.randn(batch, seq, 128, device="cuda", dtype=torch.bfloat16)
+        assert can_use_moss_qk_rmsnorm_rope(
+            q4, k4, q_norm.weight, k_norm.weight, cos.flatten(0, 1), sin.flatten(0, 1)
+        )
+        ref_q = _rotate_native(q_norm.forward_native(q4), (sin, cos))
+        ref_k = _rotate_native(k_norm.forward_native(k4), (sin, cos))
+        act_q, act_k = moss_qk_rmsnorm_rope_raw(
+            q4, k4, q_norm.weight, k_norm.weight, cos.flatten(0, 1), sin.flatten(0, 1)
+        )
+        assert torch.equal(act_q, ref_q)
+        assert torch.equal(act_k, ref_k)
+
+    # Reject wrong dtype, wrong width, and compile tracing cleanly.
+    res = torch.randn(1, 16, 3072, device="cuda", dtype=torch.bfloat16)
+    upd = torch.randn_like(res)
+    gate = torch.randn(1, 3072, device="cuda", dtype=torch.bfloat16)
+    assert not can_defer_moss_gated_residual(res.half(), upd.half(), gate.half())
+    assert not can_defer_moss_gated_residual(
+        res[:, :, :1024].contiguous(),
+        upd[:, :, :1024].contiguous(),
+        gate[:, :1024].contiguous(),
+    )
+    with patch("torch.compiler.is_compiling", return_value=True):
+        assert not can_defer_moss_gated_residual(res, upd, gate)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@torch.inference_mode()
+def test_cuda_dim3072_model_fusions_paired_cfg_hooks_and_mismatch_fallback(monkeypatch):
+    from sglang.kernels.ops.diffusion import BitExactFusionGate
+    from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+        DiffusionBreakableCudaGraphRunner,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import moss_image as moss_mod
+
+    config = MOSSImageDiTConfig(
+        arch_config=MOSSImageArchConfig(
+            dim=3072,
+            ffn_dim=512,
+            num_heads=24,
+            num_layers=2,
+            text_dim=32,
+            freq_dim=16,
+            latent_channels=8,
+        )
+    )
+    torch.manual_seed(7)
+    model = MOSSImageTransformer(config).cuda().bfloat16().eval()
+    lat = torch.randn(1, 8, 4, 4, device="cuda", dtype=torch.bfloat16)
+    pos_txt = torch.randn(1, 7, 32, device="cuda", dtype=torch.bfloat16)
+    neg_txt = torch.randn(1, 3, 32, device="cuda", dtype=torch.bfloat16)
+    t = torch.tensor([630.0], device="cuda")
+
+    with set_forward_context(0, None):
+        pos_cond = model.prepare_conditioning(pos_txt, None, 4, 4, torch.bfloat16)
+        neg_cond = model.prepare_conditioning(neg_txt, None, 4, 4, torch.bfloat16)
+
+        disabled = BitExactFusionGate("disabled")
+        disabled.disable()
+        with monkeypatch.context() as ref:
+            ref.setattr(moss_mod, "_CUDA_GATED_RESNORM_FUSION", disabled)
+            ref.setattr(moss_mod, "_CUDA_NORM_MOD_FUSION", disabled)
+            ref.setattr(moss_mod, "_CUDA_QK_ROPE_FUSION", disabled)
+            ref_exact = model(
+                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
+            )
+            ref_qkv = model(
+                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=True
+            )
+            ref_neg_qkv = model(
+                lat,
+                t,
+                neg_txt,
+                prepared_conditioning=neg_cond,
+                skip_layers=(1,),
+                fuse_qkv=True,
+            )
+
+        g_res = BitExactFusionGate("test resnorm")
+        g_nm = BitExactFusionGate("test norm_mod")
+        g_qk = BitExactFusionGate("test qk_rope")
+        monkeypatch.setattr(moss_mod, "_CUDA_GATED_RESNORM_FUSION", g_res)
+        monkeypatch.setattr(moss_mod, "_CUDA_NORM_MOD_FUSION", g_nm)
+        monkeypatch.setattr(moss_mod, "_CUDA_QK_ROPE_FUSION", g_qk)
+
+        actual_exact = model(
+            lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
+        )
+        assert torch.equal(actual_exact, ref_exact)
+        assert g_res.verified and g_nm.verified and g_qk.verified
+
+        # Full-block paired CFG with fuse_qkv=True matches unpaired outputs closely.
+        p_pos, p_neg = model(
+            lat,
+            t,
+            pos_txt,
+            prepared_conditioning=pos_cond,
+            fuse_qkv=True,
+            uncond_conditioning=neg_cond,
+            uncond_skip_layers=(1,),
+        )
+        torch.testing.assert_close(p_pos, ref_qkv, atol=1e-2, rtol=1e-2)
+        torch.testing.assert_close(p_neg, ref_neg_qkv, atol=1e-2, rtol=1e-2)
+
+        # Forward pre-hook disables block-boundary deferral so hook sees a Tensor.
+        seen_shapes = []
+        handle = model.layers[1].register_forward_pre_hook(
+            lambda _m, args: seen_shapes.append(args[0].shape)
+        )
+        try:
+            hooked = model(
+                lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
+            )
+        finally:
+            handle.remove()
+        assert seen_shapes == [torch.Size([1, 23, 3072])]
+        assert torch.equal(hooked, ref_exact)
+
+        # BCG capture + replay works cleanly on full-block paired CFG.
+        runner = DiffusionBreakableCudaGraphRunner(model, torch.device("cuda"))
+        try:
+            bcg_kwargs = dict(
+                hidden_states=lat,
+                timestep=t,
+                encoder_hidden_states=pos_txt,
+                prepared_conditioning=pos_cond,
+                fuse_qkv=True,
+                uncond_conditioning=neg_cond,
+                uncond_skip_layers=(1,),
+            )
+            assert runner.capture(**bcg_kwargs)
+            bcg_pos, bcg_neg = runner(**bcg_kwargs)
+            assert torch.equal(bcg_pos, p_pos)
+            assert torch.equal(bcg_neg, p_neg)
+        finally:
+            runner.reset()
+
+        # Kernel mismatch disables the gate and falls back bit-exact to eager.
+        bad_gate = BitExactFusionGate("test mismatch")
+        monkeypatch.setattr(moss_mod, "_CUDA_GATED_RESNORM_FUSION", bad_gate)
+        monkeypatch.setattr(
+            moss_mod,
+            "moss_gated_resnorm_modulate_raw",
+            lambda r, u, g, w, s, sh: (torch.zeros_like(r), torch.zeros_like(r)),
+        )
+        fallback = model(
+            lat, t, pos_txt, prepared_conditioning=pos_cond, fuse_qkv=False
+        )
+        assert bad_gate.disabled and not bad_gate.verified
+        assert torch.equal(fallback, ref_exact)
