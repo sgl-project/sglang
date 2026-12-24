@@ -912,7 +912,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
 #else
       uint32_t chosen = kCandidates[kNumCandidates - 1].threshold;
 #endif
-      uint32_t accum = 0, b200_chosen = UINT32_MAX, b200_admitted = 0;
+      uint32_t accum = 0, chosen_count = 0, b200_chosen = UINT32_MAX, b200_admitted = 0;
       bool fits = true, b200_fits = use_b200;
 #pragma unroll
       for (uint32_t i = 0; i < kNumCandidates; ++i) {
@@ -922,7 +922,11 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
         accum += s_counts[j];  // # items with seq_len > kCandidates[j].threshold
         fits = fits && accum <= c.max_batch_size;
         b200_fits = b200_fits && accum <= c.max_b200_batch_size;
-        if (fits && c.max_batch_size != kNotCandidate) chosen = c.threshold;
+        if (j == kNumCandidates - 1) chosen_count = accum;  // rows past the Hopper fallback threshold
+        if (fits && c.max_batch_size != kNotCandidate) {
+          chosen = c.threshold;
+          chosen_count = accum;
+        }
         if (b200_fits && c.max_b200_batch_size != kNotCandidate) {
           b200_chosen = c.threshold;
           b200_admitted = accum;
@@ -932,12 +936,14 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
       // any row wider than kReg4MaxSeqLen still streams (accum counts them all). At the default
       // thresholds its caps only admit more long rows, a win whatever streams beside them; the
       // smaller threshold keeps a default admission its walk passed over.
-      if (use_b200 && (b200_chosen >= kCandidates[kFirstDefault].threshold || b200_admitted == accum)) {
-        chosen = min(chosen, b200_chosen);
+      if (use_b200 && (b200_chosen >= kCandidates[kFirstDefault].threshold || b200_admitted == accum) &&
+          b200_chosen < chosen) {
+        chosen = b200_chosen;
+        chosen_count = b200_admitted;
       }
       s_threshold = chosen;
-      // accum counts the rows past the lowest threshold walked, and no choice is lower: 0 pools nothing.
-      s_count = accum == 0 ? 0 : UINT32_MAX;
+      // No row past the chosen threshold: an empty pool, without the scans.
+      s_count = chosen == UINT32_MAX || chosen_count == 0 ? 0 : UINT32_MAX;
     }
   }
   __syncthreads();
@@ -960,9 +966,12 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
   assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
   const bool pooled = seq_len > cluster_threshold;
-  // Rows the default table admits, beside the medium rows only the B200 column adds.
+  // Rows the default table admits, beside the medium rows only the B200 column adds. A threshold
+  // at or past the first default one (every automatic Hopper and B300 plan) pools long rows only,
+  // so the medium ballot and scan are skipped.
+  const bool has_medium = cluster_threshold < kCandidates[kFirstDefault].threshold;
   const bool is_long = pooled && seq_len > kCandidates[kFirstDefault].threshold;
-  const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled && !is_long);
+  const uint32_t ballot = has_medium ? __ballot_sync(device::warp::kFullMask, pooled && !is_long) : 0;
   const uint32_t ballot_long = __ballot_sync(device::warp::kFullMask, is_long);
   if (lane == 0) {
     s_warp_offset[warp] = __popc(ballot);
@@ -971,7 +980,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   __syncthreads();
   if (warp == 0) {
     const uint32_t count = s_warp_offset[lane], count_long = s_warp_offset_long[lane];
-    const uint32_t inclusive = device::warp::inclusive_sum(count, lane);
+    const uint32_t inclusive = has_medium ? device::warp::inclusive_sum(count, lane) : 0;
     const uint32_t inclusive_long = device::warp::inclusive_sum(count_long, lane);
     s_warp_offset[lane] = inclusive - count;
     s_warp_offset_long[lane] = inclusive_long - count_long;
