@@ -121,7 +121,7 @@ class TestNpuEngramTileLang(CustomTestCase):
             )
         torch.testing.assert_close(out[1], x[1], rtol=0, atol=0)
 
-    def test_engram_weight_cache_and_reset(self):
+    def test_engram_weight_cache_and_refresh(self):
         ops = _FakeEngramOps()
         layer = Engram.__new__(Engram)
         nn.Module.__init__(layer)
@@ -137,12 +137,26 @@ class TestNpuEngramTileLang(CustomTestCase):
             second = layer.fused_gate_weight()
             self.assertIs(first, second)
             self.assertEqual(ops.fused_calls, 1)
-            layer.reset_fused_gate_weight()
-            third = layer.fused_gate_weight()
-            self.assertIsNot(first, third)
+            layer.k_weight.data.fill_(3.0)
+            layer.refresh_fused_gate_weight()
+            # Captured graphs keep the cached tensor: refresh rewrites in place.
+            self.assertIs(layer._weight_fused, first)
             self.assertEqual(ops.fused_calls, 2)
-        self.assertEqual(third.dtype, torch.float32)
-        torch.testing.assert_close(third, torch.full_like(first, 2.0))
+            layer.k_weight.data.fill_(4.0)
+            layer._refresh_after_direct_weight_update()
+            self.assertIs(layer._weight_fused, first)
+            self.assertEqual(ops.fused_calls, 3)
+        self.assertEqual(first.dtype, torch.float32)
+        torch.testing.assert_close(first, torch.full_like(first, 4.0))
+
+    def test_engram_refresh_noop_before_cache_built(self):
+        layer = Engram.__new__(Engram)
+        nn.Module.__init__(layer)
+        layer.q_weight = nn.Parameter(torch.ones(4, 128), requires_grad=False)
+        layer.k_weight = nn.Parameter(torch.ones(4, 128), requires_grad=False)
+        layer._weight_fused = None
+        layer.refresh_fused_gate_weight()
+        self.assertIsNone(layer._weight_fused)
 
 
 if __name__ == "__main__":

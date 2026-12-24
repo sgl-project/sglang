@@ -468,6 +468,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_NPU_FORWARD_NATIVE_GELUTANH` | Use the native gelu-tanh activation forward (for Skywork-Reward-Gemma-2-27B-v0.2). | `false` |
 | `SGLANG_NPU_FORWARD_NATIVE_GEMMA_RMS_NORM` | Use the native Gemma RMSNorm forward (for Skywork-Reward-Gemma-2-27B-v0.2). | `false` |
 | `SGLANG_NPU_ENABLE_STATIC_KERNEL` | Compile static-shape kernels for the captured decode buckets. Requires `--enable-torch-compile` and decode graph capture, and `LOCAL_WORLD_SIZE` on more than one rank. Off by default because it adds a large startup cost. | `false` |
+| `SGLANG_NPU_ENGRAM_TILELANG` | Use the `sgl-kernel-npu` TileLang Engram gate and fused-weight operators on Ascend 950 (arch35). Set to `0` to keep the PyTorch fallback. | `true` |
 | `SGLANG_USE_AG_AFTER_QLORA` | Delay all-gather until after QLoRA for better DeepSeek V3.2 performance. | `false` |
 | `SGLANG_EXPERIMENTAL_LORA_OPTI` | Master switch for the experimental TRT-LLM LoRA fast path. When off, all fine-grained opt switches read false. | `false` |
 | `SGLANG_ENABLE_LORA_DUAL_GRAPH` | With the `triton_v2` LoRA backend, also capture a base-only decode CUDA graph next to the adapter graph for every batch size, so adapter-free batches replay the base-only graph. Two graphs per batch size; check the serving command with the `sglang-multi-graph-check` skill before enabling. | `false` |

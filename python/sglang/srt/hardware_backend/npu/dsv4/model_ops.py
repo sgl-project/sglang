@@ -117,7 +117,6 @@ def try_engram_gate_fwd(
     if (
         width <= 0
         or width % 128
-        or width > 8192
         or x.dtype != torch.bfloat16
         or kv.dtype != torch.bfloat16
         or kv.shape != (tokens, 5 * width)

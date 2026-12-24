@@ -5676,7 +5676,7 @@ class DeepseekV4ForCausalLM(
         for layer in self.model.layers:
             engram = getattr(layer, "engram", None)
             if engram is not None:
-                engram.reset_fused_gate_weight()
+                engram.refresh_fused_gate_weight()
         layers = self.model.layers
         for i, layer in enumerate(layers):
             if isinstance(layer, DeepseekV4PlatformDecoderLayer):
