@@ -103,9 +103,11 @@ class Llama32Detector(BaseFormatDetector):
         while idx < action_text_len:
             unseparated = idx == last_call_end
             idx = WHITESPACE.match(action_text, idx).end()
-            if idx == action_text_len:
-                break
-            if after_invalid_name and action_text[idx] != "{":
+            if action_text.startswith(self.bot_token, idx):
+                idx += len(self.bot_token)
+                continue
+            # Python literals can include leading comments. Never parse past prose.
+            if idx == action_text_len or action_text[idx] != "{":
                 break
             try:
                 obj, end = decoder.raw_decode(action_text, idx)
@@ -134,20 +136,17 @@ class Llama32Detector(BaseFormatDetector):
                     pass
 
                 if obj is None:
-                    # After an invalid name, only try the immediately following object.
-                    if after_invalid_name:
+                    # Only scan ahead to recover a malformed first call.
+                    if all_actions or after_invalid_name:
                         break
                     idx = action_text.find('{"name":', idx + 1)
                     if idx == -1:
                         break
                     continue
 
-            # Trailing text can start with a JSON value, e.g. "1 result found".
-            if not isinstance(obj, dict):
-                break
             name = obj.get("name")
             if not isinstance(name, str) or not name:
-                if unseparated or after_invalid_name:
+                if unseparated:
                     break
                 # Keep the invalid object as text unless a later call succeeds.
                 after_invalid_name = True
@@ -174,7 +173,7 @@ class Llama32Detector(BaseFormatDetector):
 
             all_actions.append(obj)
             after_invalid_name = False
-            idx = last_call_end = end
+            idx = last_call_end = WHITESPACE.match(action_text, end).end()
             if action_text.startswith(self.tool_call_separator, idx):
                 idx += len(self.tool_call_separator)
             safe_idx = idx

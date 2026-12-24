@@ -65,17 +65,21 @@ class TestLlama32Detector(CustomTestCase):
         self.assertEqual(result.calls[1].name, "search")
 
     def test_trailing_text_without_separator_preserves_first_character(self):
-        """Keep trailing text even when it starts with JSON or names a tool."""
+        """Keep trailing text even when it starts with JSON or shows a tool example."""
         self.tools.append(function_tool(name="get_time"))
         json_call = '{"name":"search","arguments":{"query":"x"}}'
         tagged_call = "<|python_tag|>" + json_call
         python_call = "{'name': 'search', 'arguments': {'query': 'x'}}"
+        example = 'Example: {"name":"search","arguments":{"query":"y"}}'
         for call, suffix in (
             (tagged_call, "Done"),
             (tagged_call, "1 result found"),
             (tagged_call, '{"count":1}'),
             (tagged_call, "{'count': 1}"),
             (json_call, "Done"),
+            (json_call, "# Example\n{'name':'search','arguments':{'query':'y'}}"),
+            (json_call, example),
+            (tagged_call, "{status} " + example),
             (json_call, '\n{"available":true,"name":"get_time"}'),
             (json_call, '\n{"name":"get_time","arguments":null}'),
             (json_call, '\n{"name":"unknown"}'),
@@ -105,6 +109,8 @@ class TestLlama32Detector(CustomTestCase):
             (invalid + ";" + call, ["search"]),
             ('{"name":["search"]}; \n' + call, ["search"]),
             (invalid + "<|python_tag|>" + call, ["search"]),
+            ('{"name":""};<|python_tag|>' + call, ["search"]),
+            (invalid + ';{"name":null};' + call, ["search"]),
             (invalid + "\n" + call, ["search"]),
             (
                 '{"name":"get_weather"};{"name":null,"arguments":{}};' + call,
