@@ -223,6 +223,22 @@ class TestInflightChunks(_CarryTestCase):
         hicache_carry.load(host, _slots((200, 216)))
         self._assert_device(_slots((200, 216)), newer_rows)
 
+    def test_rows_loaded_into_a_slot_an_inflight_forward_writes_are_kept(self):
+        """Overlap scheduling frees a finished request's last slot while the forward
+        that writes it is still in flight; a host hit that takes the slot must keep
+        the routing it loaded once that forward's rows land."""
+        freed, loaded, host = _slots((0, 8)), _slots((4, 20)), _slots((500, 516))
+        rows = _rows(16, seed=13)
+        self._write(_slots((100, 116)), rows)
+        hicache_carry.backup(_slots((100, 116)), host, HOST_ROWS)
+        late = self._output(freed, _rows(8, seed=14))
+
+        hicache_carry.load(host, loaded)
+        for output in late:
+            output.finalize()
+
+        self._assert_device(loaded, rows)
+
     def test_nothing_is_deferred_when_no_capture_is_in_flight(self):
         slots, host = _slots((0, 16)), _slots((500, 516))
         rows = _rows(16, seed=12)

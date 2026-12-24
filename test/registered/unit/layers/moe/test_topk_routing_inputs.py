@@ -40,6 +40,7 @@ from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
+    get_forward,
     get_model,
     get_parallel,
     get_resources,
@@ -258,6 +259,48 @@ class TestTopKRoutingInputs(CustomTestCase):
         self.assertEqual(output.topk_ids.tolist(), [[2, 4], [2, 4], [-1, -1], [-1, -1]])
         torch.testing.assert_close(output.topk_weights[:2, -1], torch.full((2,), 0.125))
         torch.testing.assert_close(output.topk_weights[2:], torch.zeros((2, 2)))
+
+    def test_vision_router_forces_routed_experts(self):
+        """DeepSeek-V4.1 routes every layer through vision_topk, not select_experts:
+        routed-experts forcing takes its rows there too."""
+        moe = SimpleNamespace(
+            topk=self._router(),
+            layer_id=0,
+            config=SimpleNamespace(image_token_id=99),
+            gate=SimpleNamespace(
+                e_score_correction_bias=torch.zeros(4),
+                e_score_correction_bias_vl=torch.zeros(4),
+            ),
+        )
+        input_ids = torch.tensor([1, 99, 1, 99])
+
+        class Forced:
+            def force_routing(self, *, topk_ids, topk_weights, **_):
+                return (
+                    topk_ids.new_tensor([[2, 3]]).expand_as(topk_ids).clone(),
+                    topk_weights.new_tensor([[0.25, 0.75]])
+                    .expand_as(topk_weights)
+                    .clone(),
+                )
+
+        with (
+            patch("sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False),
+            patch.object(topk_module, "get_global_experts_capturer") as capturer,
+            forward_context(
+                ForwardContext(attn_backend=object()), forward_batch=_batch(2)
+            ),
+            get_forward().scoped(routed_experts_forced=Forced()),
+        ):
+            forced = vision_topk(moe, self.logits, input_ids)
+        captured = capturer.return_value.capture.call_args.kwargs
+        self.assertEqual(captured["layer_id"], 0)
+        self.assertEqual(
+            captured["topk_indices"].tolist(), [[2, 3]] * 2 + [[-1, -1]] * 2
+        )
+        self.assertEqual(forced.topk_ids.tolist(), [[3, 1]] * 2 + [[-1, -1]] * 2)
+        torch.testing.assert_close(
+            forced.topk_weights, torch.tensor([[0.25, 0.75]] * 2 + [[0.0, 0.0]] * 2)
+        )
 
     def test_draft_without_input_ids_retains_prepared_live_width(self):
         """Deferred draft IDs must not turn a live draft's padding bound into zero."""
