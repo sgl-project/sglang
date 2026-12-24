@@ -19,7 +19,7 @@ Selection checks do not mutate cache state. Shared-pool load preparation
 realizes the selected reservation before a host transfer pins device rows.
 """
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from types import MappingProxyType
 from typing import (
     Dict,
@@ -457,6 +457,22 @@ class SWAPrefillBudget(PrefillBudget):
         # pool here, but a pure-SWA pool's total is its window.
         self.projects_decodes = not all_swa
         self.req_ring = is_swa_req_ring(self.allocator)
+        self._locked_window_tokens = 0
+
+    @contextmanager
+    def lock_prefix(self, last_node):
+        evictable_before = 0 if self.req_ring else self._window_evictable()
+        prev_locked = self._locked_window_tokens
+        lock = self.tree_cache.lock(last_node)
+        try:
+            evictable_after = 0 if self.req_ring else self._window_evictable()
+            self._locked_window_tokens = prev_locked + max(
+                0, evictable_before - evictable_after
+            )
+            yield
+        finally:
+            self._locked_window_tokens = prev_locked
+            self.tree_cache.unlock(lock)
 
     def _window_evictable(self) -> int:
         """Evictable tokens of the static pools' one window."""
@@ -507,7 +523,9 @@ class SWAPrefillBudget(PrefillBudget):
         size_swa = self.allocator.size_swa
         if is_cp_sharded_padded():
             size_swa = from_cp_sharded(size_swa)
-        return needed > size_swa if self.req_ring else needed >= size_swa
+        if self.req_ring:
+            return needed > size_swa
+        return needed >= max(0, size_swa - self._locked_window_tokens)
 
     def _chunk_cap(
         self,

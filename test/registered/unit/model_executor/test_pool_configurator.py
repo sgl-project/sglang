@@ -1591,11 +1591,15 @@ class TestHybridSWADefaultFloor(CustomTestCase):
         explicit_ratio=None,
         disable_radix_cache=False,
         max_running_requests=None,
+        max_total_tokens=None,
         context_length=None,
         chunked_prefill_size=4096,
         kv_cache_dtype="auto",
         full_layers=8,
         swa_layers=40,
+        sliding_window_size=1023,
+        page_size=128,
+        default_ratio=0.1,
     ):
         from sglang.srt.arg_groups.overrides import declare_resolution
         from sglang.srt.runtime_context import get_context
@@ -1613,24 +1617,27 @@ class TestHybridSWADefaultFloor(CustomTestCase):
             swa_num_kv_heads=8,
             swa_head_dim=128,
             swa_v_head_dim=128,
-            sliding_window_size=1023,
-            page_size=128,
+            sliding_window_size=sliding_window_size,
+            page_size=page_size,
         )
         mr.kv_cache_dtype_str = kv_cache_dtype
 
         sa = ServerArgs(
             model_path="dummy",
             swa_full_tokens_ratio=explicit_ratio,
-            page_size=128,
+            page_size=page_size,
             disable_radix_cache=disable_radix_cache,
             chunked_prefill_size=chunked_prefill_size,
             max_running_requests=max_running_requests,
+            max_total_tokens=max_total_tokens,
             context_length=context_length,
             kv_cache_dtype=kv_cache_dtype,
         )
         sa.resolve_once()
         if explicit_ratio is None:
-            declare_resolution(sa, "inkling_overrides", swa_full_tokens_ratio=0.1)
+            declare_resolution(
+                sa, "inkling_overrides", swa_full_tokens_ratio=default_ratio
+            )
         get_context().set_server_args(sa)
         mr.server_args = sa
         return mr
@@ -2020,6 +2027,112 @@ class TestHybridSWADefaultFloor(CustomTestCase):
                 )
                 capped = cfg.calculate_pool_sizes_from_max_tokens(capped_tokens, 128)
                 self.assertLessEqual(_actual_memory_used(mr, capped), self.BUDGET_5090)
+
+    def test_max_total_tokens_unchunked_radix_off_and_small_cap_guards(self):
+        from array import array
+
+        import torch
+
+        from sglang.srt.managers.req import Req
+        from sglang.srt.managers.scheduler_components.prefill_admission import (
+            AddReqResult,
+        )
+        from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+        from sglang.srt.mem_cache.radix_cache import RadixKey
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        # Explicit max_total_tokens (e.g. paged_experts.sizing) skips floor.
+        mr_mtt = self._make_inkling_runner(max_total_tokens=9_216)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            mtt_cfg = _make_configurator(mr_mtt).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(mtt_cfg.full_max_total_num_tokens, 115_840)
+        self.assertEqual(mtt_cfg.swa_max_total_num_tokens, 11_520)
+
+        # Unchunked prefill (--chunked-prefill-size -1) skips floor.
+        mr_unchunked = self._make_inkling_runner(chunked_prefill_size=-1)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            unchunked_cfg = _make_configurator(mr_unchunked).calculate_pool_sizes(
+                self.BUDGET_5090, 128
+            )
+        self.assertEqual(unchunked_cfg.full_max_total_num_tokens, 115_840)
+        self.assertEqual(unchunked_cfg.swa_max_total_num_tokens, 11_520)
+
+        # Radix off budgets unretired in-flight chunks so chunk 2 never stalls.
+        mr_no_radix = self._make_inkling_runner(disable_radix_cache=True)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            no_radix_small = _make_configurator(
+                mr_no_radix
+            ).calculate_pool_sizes_from_max_tokens(8_192, 128)
+        self.assertEqual(no_radix_small.swa_max_total_num_tokens, 8_192)
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=128):
+            alloc, _, adder, _ = self._make_swa_scheduler_stack(
+                no_radix_small.full_max_total_num_tokens,
+                no_radix_small.swa_max_total_num_tokens,
+                page_size=128,
+                chunk_size=4_096,
+            )
+            zeros = torch.tensor([0], dtype=torch.int64)
+            chunk1 = torch.tensor([3_968], dtype=torch.int64)
+            alloc.alloc_extend(
+                prefix_lens=zeros,
+                prefix_lens_cpu=zeros,
+                seq_lens=chunk1,
+                seq_lens_cpu=chunk1,
+                last_loc=torch.tensor([-1], dtype=torch.int64),
+                extend_num_tokens=3_968,
+            )
+            avail = adder.memory_budget.available_chunk_tokens(4_096)
+            self.assertIsNotNone(avail)
+            self.assertGreaterEqual(avail, 6_144 - 3_968)
+
+        # Idle prefix lock admits with a shrunk chunk when full_tokens caps the floor.
+        mr_gpt = self._make_inkling_runner(
+            full_layers=12,
+            swa_layers=12,
+            sliding_window_size=127,
+            page_size=64,
+            chunked_prefill_size=8_192,
+            default_ratio=0.8,
+        )
+        with mock_cpu_env(kv_size=2, swa_eviction_interval=64):
+            gpt_small = _make_configurator(mr_gpt).calculate_pool_sizes_from_max_tokens(
+                8_192, 64
+            )
+            self.assertEqual(gpt_small.swa_max_total_num_tokens, 8_192)
+            alloc, cache, adder, _ = self._make_swa_scheduler_stack(
+                gpt_small.full_max_total_num_tokens,
+                gpt_small.swa_max_total_num_tokens,
+                page_size=64,
+                sliding_window_size=127,
+                chunk_size=8_192,
+            )
+            prompt = array("q", range(20_000, 20_000 + 8_100))
+            zeros = torch.tensor([0], dtype=torch.int64)
+            hit = torch.tensor([128], dtype=torch.int64)
+            kv_ids = alloc.alloc_extend(
+                prefix_lens=zeros,
+                prefix_lens_cpu=zeros,
+                seq_lens=hit,
+                seq_lens_cpu=hit,
+                last_loc=torch.tensor([-1], dtype=torch.int64),
+                extend_num_tokens=128,
+            )
+            cache.insert(InsertParams(key=RadixKey(prompt[:128]), value=kv_ids))
+            req = Req(
+                rid="gpt-oss-idle-hit",
+                origin_input_text="",
+                origin_input_ids=prompt,
+                sampling_params=SamplingParams(max_new_tokens=1),
+            )
+            req.init_next_round_input(cache)
+            res = adder.add_one_req(
+                req, has_chunked_req=False, truncation_align_size=None
+            )
+            self.assertNotEqual(res, AddReqResult.NO_TOKEN)
+            self.assertIn(req, adder.can_run_list)
+            self.assertGreater(req.extend_len, 0)
 
 
 if __name__ == "__main__":

@@ -1150,11 +1150,16 @@ class PrefillAdder:
             else None
         )
         try:
-            lock = self.tree_cache.lock(last_node)
-            try:
-                yield None
-            finally:
-                self.tree_cache.unlock(lock)
+            lock_cm = getattr(self.memory_budget, "lock_prefix", None)
+            if lock_cm is not None:
+                with lock_cm(last_node):
+                    yield None
+            else:
+                lock = self.tree_cache.lock(last_node)
+                try:
+                    yield None
+                finally:
+                    self.tree_cache.unlock(lock)
         finally:
             if host_lock_params is not None:
                 self.tree_cache.dec_host_lock_ref(last_node, host_lock_params)

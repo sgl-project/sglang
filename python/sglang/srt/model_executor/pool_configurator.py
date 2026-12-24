@@ -1286,6 +1286,9 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         base_swa = (
             int(full_tokens * self._swa_full_tokens_ratio) // page_size
         ) * page_size
+        schedule = get_schedule()
+        chunk = schedule.chunked_prefill_size or 0
+        is_decode_node = get_disagg().disaggregation_mode == "decode"
         if (
             full_tokens <= 0
             or self._full_layers_num <= 0
@@ -1293,6 +1296,8 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             or self._sliding_window_size is None
             or self._sliding_window_size <= 0
             or get_model().context_length is not None
+            or schedule.max_total_tokens is not None
+            or (not is_decode_node and chunk <= 0)
             or is_swa_ratio_caller_supplied()
         ):
             return base_swa
@@ -1312,14 +1317,17 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
         )
         per_req_swa = own_window + (kept if radix_enabled else 0)
 
-        schedule = get_schedule()
-        chunk = schedule.chunked_prefill_size or 0
-        is_prefill_node = get_disagg().disaggregation_mode != "decode" and chunk > 0
-        prefill_peak = (
-            ceil_align(max(chunk, window), page_size) + page_size
-            if is_prefill_node
-            else per_req_swa
-        )
+        if is_decode_node:
+            prefill_peak = per_req_swa
+        elif radix_enabled:
+            prefill_peak = ceil_align(max(chunk, window), page_size) + page_size
+        else:
+            # Unretired prefill chunks stay resident until retire_window runs.
+            chunks_in_flight = 1 if schedule.disable_overlap_schedule else 2
+            prefill_peak = (
+                ceil_align(max(chunks_in_flight * chunk, window), page_size)
+                + 2 * page_size
+            )
         inflight_extra = max(page_size, prefill_peak - per_req_swa)
 
         ref_full_per_req = max(8 * kept, kept / self._swa_full_tokens_ratio)
@@ -1328,11 +1336,11 @@ class HybridSWAPoolConfigurator(MemoryPoolConfigurator):
             eff_cap = min(
                 eff_cap, max(1, schedule.max_running_requests // self._attn_dp_size)
             )
-        active_reqs = min(float(eff_cap), full_tokens / ref_full_per_req)
+        active_reqs = min(float(eff_cap), max(1.0, full_tokens / ref_full_per_req))
         floor_swa = ceil_align(
             math.ceil(active_reqs * per_req_swa) + inflight_extra, page_size
         )
-        if radix_enabled and is_prefill_node:
+        if radix_enabled and not is_decode_node:
             # Split-node prefix lock + one prefill chunk.
             prefix_lock_bound = max(kept, 2 * kept - page_size)
             floor_swa = max(
