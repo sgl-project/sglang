@@ -415,6 +415,31 @@ def _fill_mm_placeholder_token_ids_from_pad_values(
     )
 
 
+def _active_mm_items(
+    mm_inputs: MultimodalInputs, extend_prefix_len: int
+) -> List[MultimodalDataItem]:
+    """Items still eligible for embedding on this chunk, skipping committed
+    items whose payloads were evicted by a streaming session."""
+    if mm_inputs.released_mm_before_pos <= 0:
+        return [item for item in mm_inputs.mm_items if item is not None]
+    if extend_prefix_len >= mm_inputs.released_mm_before_pos:
+        return [
+            item
+            for item in mm_inputs.mm_items
+            if item is not None and not item.session_mm_released
+        ]
+    return [
+        item
+        for item in mm_inputs.mm_items
+        if item is not None
+        and not (
+            item.session_mm_released
+            and item.offsets
+            and max(stop for _, stop in item.offsets) < extend_prefix_len
+        )
+    ]
+
+
 def embed_mm_inputs(
     mm_inputs_list: List[MultimodalInputs],
     extend_prefix_lens: List[int],
@@ -426,6 +451,7 @@ def embed_mm_inputs(
     placeholder_tokens: dict[Modality, List[int]] = None,
     use_deepstack: Dict[Modality, bool] = {},
     owner_rids: Optional[List[str]] = None,
+    per_req_items: Optional[List[List[MultimodalDataItem]]] = None,
 ) -> Optional[torch.Tensor]:
     """
     Embed multimodal inputs and integrate them with text token embeddings.
@@ -449,8 +475,15 @@ def embed_mm_inputs(
     # 1. Calculate the multimodal data which exists in input_ids, with the help of pad_values
     # we assume that multimodal data are represented with its pad_values in input_ids
     item_flatten_list = []
-    for mm_inputs in mm_inputs_list:
-        item_flatten_list += [item for item in mm_inputs.mm_items if item is not None]
+    if per_req_items is None:
+        per_req_items = []
+        for mm_inputs, prefix_len in zip(mm_inputs_list, extend_prefix_lens):
+            req_items = _active_mm_items(mm_inputs, prefix_len)
+            per_req_items.append(req_items)
+            item_flatten_list.extend(req_items)
+    else:
+        for req_items in per_req_items:
+            item_flatten_list.extend(req_items)
 
     # deepstack_embeddings: per-modality
     modalities, embeddings, masks, deepstack_embeddings = [], [], [], []
@@ -478,11 +511,9 @@ def embed_mm_inputs(
             # calculate per request items length offset
             items_size = [0]
             items_offsets = []
-            for mm_inputs in mm_inputs_list:
+            for req_items in per_req_items:
                 mm_items = [
-                    item
-                    for item in mm_inputs.mm_items
-                    if item.is_modality(modality=modality)
+                    item for item in req_items if item.is_modality(modality=modality)
                 ]
                 items_size.append(items_size[-1] + len(mm_items))
                 items_offsets.append(
@@ -579,8 +610,11 @@ def _embed_mm_inputs_with_split(
     """Split batch into precomputed vs non-precomputed, embed each group, merge back."""
     precomputed_req_indices = []
     non_precomputed_req_indices = []
-    for idx, mm_input in enumerate(mm_inputs_list):
-        items = [item for item in mm_input.mm_items if item is not None]
+    active_items_per_req = [
+        _active_mm_items(mm_input, extend_prefix_lens[idx])
+        for idx, mm_input in enumerate(mm_inputs_list)
+    ]
+    for idx, items in enumerate(active_items_per_req):
         if items and all(
             getattr(item, "precomputed_embeddings", None) is not None for item in items
         ):
@@ -603,6 +637,7 @@ def _embed_mm_inputs_with_split(
             extend_seq_lens=extend_seq_lens,
             input_ids=input_ids,
             owner_rids=owner_rids,
+            per_req_items=active_items_per_req,
             **embed_kwargs,
         )
 
@@ -652,6 +687,7 @@ def _embed_mm_inputs_with_split(
                 if owner_rids is None
                 else [owner_rids[i] for i in group_req_indices]
             ),
+            per_req_items=[active_items_per_req[i] for i in group_req_indices],
             **embed_kwargs,
         )
 
