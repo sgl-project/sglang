@@ -1030,7 +1030,9 @@ def _sparse_verify():
         (dict(top_ks=(64, TOP_K_ALL)), False),
         (dict(top_ks=(TOP_K_ALL, TOP_K_ALL)), False),
         (dict(shard_width=_SPARSE_SHARD + 1), False),
-        (dict(facts={"need_top_p": True}), False),
+        (dict(facts={"need_top_p": True}), True),
+        (dict(facts={"need_top_p": True}, sampling_seeds=torch.zeros(4)), False),
+        (dict(facts={"need_top_p": True}, request_filtered_rows=torch.ones(1)), False),
         (dict(facts={"need_min_p": True}), False),
         (dict(facts={"custom_logit_processor": True}), False),
         (dict(facts={"penalties": True}), False),
@@ -1056,6 +1058,8 @@ def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected
         top_ks=torch.tensor(top_ks, dtype=torch.int32),
         min_ps=torch.zeros(bs),
         sampling_mask_batch_indices=case.get("sampling_mask_batch_indices"),
+        sampling_seeds=case.get("sampling_seeds"),
+        request_filtered_rows=case.get("request_filtered_rows"),
         facts=msgspec.structs.replace(facts, **case.get("facts", {})),
         vocab_size=_SPARSE_WORLD * _SPARSE_SHARD,
     )
@@ -1080,7 +1084,8 @@ def test_sparse_verify_gathers_rank_major_shards_with_global_ids(monkeypatch):
 
     calls = []
 
-    def fake_pack(logits_shard, *, max_top_k, col_offset):
+    def fake_pack(logits_shard, *, max_top_k, col_offset, extra):
+        assert extra == 0
         calls.append(("pack", max_top_k, col_offset))
         return torch.zeros(logits_shard.shape[0], 256, dtype=torch.int32)
 
@@ -1097,7 +1102,10 @@ def test_sparse_verify_gathers_rank_major_shards_with_global_ids(monkeypatch):
         all_gather_into_tensor=lambda output, input: gathered.append(output.shape),
     )
     support = _sparse_verify().support(
-        tp_group=group, logits_shard=torch.zeros(4 * 8, _SPARSE_SHARD), max_top_k=64
+        tp_group=group,
+        logits_shard=torch.zeros(4 * 8, _SPARSE_SHARD),
+        max_top_k=64,
+        sampling_info=SimpleNamespace(facts=SimpleNamespace(need_top_p=False)),
     )
     assert support == "support"
     assert calls == [

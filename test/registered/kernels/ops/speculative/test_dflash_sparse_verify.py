@@ -51,7 +51,9 @@ def _sparse_verify(world):
     return DFlashSparseVerify(softcap=SOFTCAP, vocab_size=VOCAB, tp_size=world)
 
 
-def _make_case(*, bs, top_ks, temperature, seed, scale=3.0, noise=0.3, peak=0.0):
+def _make_case(
+    *, bs, top_ks, temperature, seed, scale=3.0, noise=0.3, peak=0.0, top_ps=None
+):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     rows = bs * BLOCK
     raw = torch.randn(rows, VOCAB, device="cuda", generator=gen) * scale
@@ -81,11 +83,11 @@ def _make_case(*, bs, top_ks, temperature, seed, scale=3.0, noise=0.3, peak=0.0)
         candidates[:, slot + 1] = ids.gather(1, pick[:, None]).squeeze(1)
     sampling_info = SamplingBatchInfo(
         temperatures=torch.full((bs, 1), temperature, device="cuda"),
-        top_ps=torch.ones(bs, device="cuda"),
+        top_ps=torch.tensor(top_ps or [1.0] * bs, device="cuda"),
         top_ks=torch.tensor(top_ks, dtype=torch.int32, device="cuda"),
         min_ps=torch.zeros(bs, device="cuda"),
         facts=SamplingFacts.from_top_ks(
-            min(top_ks), max(top_ks), need_top_p=False, need_min_p=False
+            min(top_ks), max(top_ks), need_top_p=bool(top_ps), need_min_p=False
         ),
         vocab_size=VOCAB,
     )
@@ -131,6 +133,7 @@ def _support_on_every_rank(*, raw, world, sampling_info, draft_input):
                 tp_group=_SimulatedTpGroup(world, rank, packed),
                 logits_shard=shards[rank],
                 max_top_k=draft_input.max_top_k,
+                sampling_info=sampling_info,
             )
             for rank in range(world)
         ]
@@ -270,6 +273,92 @@ def test_mixed_top_k_and_greedy_rows_match_the_dense_verify():
         noise=0.02,
         peak=6.0,
     )
+
+
+@pytest.mark.parametrize("world", [1, 2, 8])
+@pytest.mark.parametrize(
+    "top_ks, top_ps, temperature",
+    [
+        ([64] * 4, [0.95] * 4, 1.0),
+        ([64] * 4, [0.95, 1.0, 0.3, 1e-6], 0.7),
+        ([64, 20, 1, 64], [0.9, 0.8, 0.5, 0.05], 1.0),
+    ],
+)
+def test_top_p_matches_the_dense_verify(monkeypatch, world, top_ks, top_ps, temperature):
+    """The support's probabilities are the dense verify's, on the same tokens, except
+    where the nucleus ends within rounding of top_p."""
+    from sglang.srt.layers import sampling_renorm
+
+    monkeypatch.setattr(sampling_renorm, "renorm_deterministic", lambda: True)
+    bs, cut, accepts = len(top_ks), 0, 0
+    for seed in range(12):
+        # Peaked rows keep few tokens, flat ones all: their top-k holds little mass.
+        raw, cands, q_ids, q_rows, info, draft_input = _make_case(
+            bs=bs,
+            top_ks=top_ks,
+            top_ps=top_ps,
+            temperature=temperature,
+            seed=seed,
+            scale=(1.0, 3.0, 12.0, 30.0)[seed % 4],
+            peak=(0.0, 14.0, 40.0)[seed % 3],
+        )
+        supports = _support_on_every_rank(
+            raw=raw, world=world, sampling_info=info, draft_input=draft_input
+        )
+        for other in supports[1:]:
+            assert torch.equal(supports[0][0], other[0])
+            assert torch.equal(supports[0][1], other[1])
+        k = draft_input.max_top_k
+        vals, ids = (t[:, :k] for t in supports[0])
+        ks = info.top_ks.repeat_interleave(BLOCK)[:, None]
+        vals = vals.masked_fill(torch.arange(k, device="cuda") >= ks, -torch.inf)
+        got = torch.zeros(raw.shape, device="cuda").scatter_(
+            1, ids.long(), torch.softmax(vals / temperature, dim=-1)
+        )
+        full = _dense_full_logits(raw, world)
+        with mock.patch.object(dflash_utils, "radix_topk", _topk_lowest_id_ties):
+            want = dflash_utils.build_speculative_verify_target_probs(
+                next_token_logits=full,
+                sampling_info=info,
+                draft_token_num=BLOCK,
+                bs=bs,
+                max_top_k=k,
+                uniform_top_k_value=draft_input.uniform_top_k_value,
+            ).view(-1, VOCAB)
+        probs = torch.softmax(full.double() / temperature, dim=-1)
+        top_p = info.top_ps.repeat_interleave(BLOCK).double()
+        for row in torch.nonzero(((got > 0) != (want > 0)).any(1)).flatten().tolist():
+            # Only a nucleus that ends at top_p itself may differ, by one token.
+            fewer = torch.minimum(got[row], want[row]) > 0
+            assert abs(float(probs[row][fewer].sum() - top_p[row])) < 1e-4
+            got[row] = want[row]
+        torch.testing.assert_close(got, want, rtol=1e-3, atol=1e-6)
+        cut += int((vals[:, : int(min(top_ks))] == -torch.inf).sum())
+
+        torch.cuda.manual_seed(seed)
+        with mock.patch.object(dflash_utils, "radix_topk", _topk_lowest_id_ties):
+            dense = _dense_selector_accept(
+                candidates=cands,
+                full=full,
+                q_ids=q_ids,
+                q_rows=q_rows,
+                sampling_info=info,
+                draft_input=draft_input,
+            )
+        torch.cuda.manual_seed(seed)
+        sparse = _sparse_verify(world).accept(
+            candidates=cands,
+            support=supports[0],
+            candidate_ids=q_ids,
+            q_rows=q_rows,
+            sampling_info=info,
+            max_top_k=k,
+        )
+        accepts += int(torch.equal(dense[0], sparse[0]) and torch.equal(dense[1], sparse[1]))
+    if min(top_ks) > 1:
+        assert cut > 0
+    # Rounding at the edge of a nucleus or of the CDF may change a rare draw.
+    assert accepts >= 11
 
 
 if __name__ == "__main__":
