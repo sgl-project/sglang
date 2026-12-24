@@ -1948,9 +1948,8 @@ def _broadcast_shard(group, tensor: torch.Tensor, src: int) -> None:
     if pynccl_comm is None:
         group.broadcast(tensor, src=src)
         return
-    # An all-reduce in which the other ranks add zeros: NCCL's first broadcast sets
-    # up connections that stay allocated before the KV pool is sized (6.3 MB per GPU
-    # on Rubin), while all-reduce reuses what PyNccl's startup warm-up created.
+    # Use all-reduce so NCCL's first broadcast does not allocate connections
+    # before KV pool sizing.
     # TODO(@yz-wqf): Switch from zero_() + all_reduce to a direct PyNccl broadcast
     # once broadcast connection memory is reclaimed or amortized, cutting collective
     # traffic in half and avoiding per-shard zeroing on non-owner ranks.
