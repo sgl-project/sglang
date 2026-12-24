@@ -56,6 +56,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.eagle_utils import draft_step_writes
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import (
     draft_kv_indices_buffer_width,
     draft_kv_indices_used_len,
@@ -122,6 +123,35 @@ def _should_use_verify_shared_kv(model_config, topk, use_mla, use_verify_splitkv
         )
         == 1
     )
+
+
+def _verify_reads_custom_mask(
+    spec_algorithm,
+    topk: int,
+    *,
+    is_encoder_decoder: bool = False,
+    is_generation: bool = True,
+    is_dllm: bool = False,
+) -> bool:
+    if is_encoder_decoder or not is_generation or is_dllm:
+        return True
+    if not isinstance(spec_algorithm, SpeculativeAlgorithm):
+        return True
+    if spec_algorithm in (
+        SpeculativeAlgorithm.DFLASH,
+        SpeculativeAlgorithm.DSPARK,
+        SpeculativeAlgorithm.DFLY,
+    ):
+        return False
+    if spec_algorithm in (
+        SpeculativeAlgorithm.EAGLE,
+        SpeculativeAlgorithm.EAGLE3,
+        SpeculativeAlgorithm.STANDALONE,
+    ):
+        return topk != 1
+    if spec_algorithm == SpeculativeAlgorithm.UNO:
+        return topk not in (0, 1)
+    return True
 
 
 def logit_capping_mod(logit_capping_method, logit_cap):
@@ -233,6 +263,7 @@ class TritonAttnBackend(AttentionBackend):
     gather_dequant_fp4_block16_kv: Optional[
         Callable[..., Tuple[torch.Tensor, torch.Tensor]]
     ] = None
+    verify_reads_custom_mask: bool = True
 
     def __init__(
         self,
@@ -511,6 +542,13 @@ class TritonAttnBackend(AttentionBackend):
         self._verify_mask = None
         # Tree-mask scratch is fetched from the target backend only.
         self.is_draft_runner = model_runner.is_draft_worker
+        self.verify_reads_custom_mask = _verify_reads_custom_mask(
+            model_runner.spec_algorithm,
+            self.topk,
+            is_encoder_decoder=model_runner.model_config.is_encoder_decoder,
+            is_generation=getattr(model_runner.model_config, "is_generation", True),
+            is_dllm=self.dllm_block_size is not None,
+        )
 
         # Auto-detect BLOCK_M that extend_attention kernel will use for this model.
         # This is used by the scheduler's tile-budget admission logic to match
@@ -970,11 +1008,25 @@ class TritonAttnBackend(AttentionBackend):
         self._window_rails(
             plan, bs, seq_lens[:bs], req_pool_indices, with_offsets=True, graph=True
         )
-        custom_mask = (
-            self._verify_mask.buffer if self._verify_mask is not None else None
-        )
-        if spec_info is not None and spec_info.custom_mask is not None:
-            custom_mask[: spec_info.custom_mask.shape[0]] = spec_info.custom_mask
+        if not self.verify_reads_custom_mask:
+            return qo_indptr, kv_indptr, None, None
+        src_mask = spec_info.custom_mask if spec_info is not None else None
+        dst_mask = self._verify_mask.buffer if self._verify_mask is not None else None
+        if src_mask is not None:
+            if dst_mask is None:
+                raise RuntimeError(
+                    "TARGET_VERIFY requires a verify custom_mask buffer, "
+                    "but TritonAttnBackend._verify_mask is not initialized."
+                )
+            same_buf = (
+                dst_mask.data_ptr() == src_mask.data_ptr()
+                and dst_mask.is_contiguous()
+                and src_mask.is_contiguous()
+                and dst_mask.element_size() == src_mask.element_size()
+            )
+            if not same_buf:
+                dst_mask[: src_mask.shape[0]] = src_mask
+            custom_mask = dst_mask
         else:
             custom_mask = None
         seq_mask_len = num_tokens_per_req * (seq_lens + num_tokens_per_req)
@@ -1345,13 +1397,17 @@ class TritonAttnBackend(AttentionBackend):
                 with_offsets=True,
             )
 
-            custom_mask = spec_info.custom_mask
-            seq_mask_len = num_tokens_per_req * (
-                forward_batch.seq_lens + num_tokens_per_req
-            )
-            mask_indptr = self.mask_indptr
-            mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
-            mask_indptr = mask_indptr[: bs + 1]
+            if self.verify_reads_custom_mask:
+                custom_mask = spec_info.custom_mask if spec_info is not None else None
+                seq_mask_len = num_tokens_per_req * (
+                    forward_batch.seq_lens + num_tokens_per_req
+                )
+                mask_indptr = self.mask_indptr
+                mask_indptr[1 : bs + 1] = torch.cumsum(seq_mask_len[:bs], dim=0)
+                mask_indptr = mask_indptr[: bs + 1]
+            else:
+                custom_mask = None
+                mask_indptr = None
             max_extend_len = num_tokens_per_req
             num_kv_splits = None
             attn_logits = None
@@ -1521,7 +1577,7 @@ class TritonAttnBackend(AttentionBackend):
             max_kv_len=self.max_kv_len,
             num_draft_tokens=self.num_draft_tokens,
             device=self.device,
-            is_read=True,
+            is_read=self.verify_reads_custom_mask,
             dtype=torch.uint8,
         )
 
@@ -1605,13 +1661,22 @@ class TritonAttnBackend(AttentionBackend):
                 uneven_batch=self.cuda_graph_uneven_batch,
             )
         elif forward_mode.is_target_verify():
-            custom_mask = (
-                self._verify_mask.buffer
-                if self._verify_mask is not None
-                and spec_info is not None
-                and spec_info.custom_mask is not None
-                else None
-            )
+            if not self.verify_reads_custom_mask:
+                custom_mask = None
+                mask_indptr = None
+            else:
+                src_mask = spec_info.custom_mask if spec_info is not None else None
+                if src_mask is not None and self._verify_mask is None:
+                    raise RuntimeError(
+                        "TARGET_VERIFY requires a verify custom_mask buffer, "
+                        "but TritonAttnBackend._verify_mask is not initialized."
+                    )
+                custom_mask = (
+                    self._verify_mask.buffer
+                    if self._verify_mask is not None and src_mask is not None
+                    else None
+                )
+                mask_indptr = self.mask_indptr[: bs + 1]
             max_extend_len = self._target_verify_num_tokens_per_req(spec_info)
             return ForwardMetadata(
                 attn_logits=None,
@@ -1622,7 +1687,7 @@ class TritonAttnBackend(AttentionBackend):
                 kv_indices=self.cuda_graph_kv_indices,
                 qo_indptr=self.qo_indptr[: bs + 1],
                 custom_mask=custom_mask,
-                mask_indptr=self.mask_indptr[: bs + 1],
+                mask_indptr=mask_indptr,
                 windows=self._graph_window_rails(bs, out_cache_locs, with_offsets=True),
             )
         elif forward_mode.is_dllm_extend():
