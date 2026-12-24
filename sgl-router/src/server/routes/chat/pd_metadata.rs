@@ -2,7 +2,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use base64::prelude::{Engine as _, BASE64_STANDARD};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+const FLAT_INPUT_TOP_LOGPROB_KEYS: &[&str] = &[
+    "input_top_logprobs_val_flat",
+    "input_top_logprobs_idx_flat",
+    "input_top_logprobs_val_flat_b64",
+    "input_top_logprobs_idx_flat_b64",
+    "input_top_logprobs_val_flat_b64_dtype",
+    "input_top_logprobs_idx_flat_b64_dtype",
+    "input_top_logprobs_shape",
+    "input_top_logprobs_null_prefix",
+];
+
+const INPUT_TOP_LOGPROB_WEIGHT_KEYS: &[&str] = &[
+    "input_top_logprobs_weights",
+    "input_top_logprobs_weights_flat",
+    "input_top_logprobs_weights_flat_b64",
+    "input_top_logprobs_weights_flat_b64_dtype",
+];
 
 /// Metadata produced by both legs of a buffered request to both PD workers.
 #[derive(Clone, Copy, Default)]
@@ -54,14 +72,7 @@ impl PrefillMetadata {
         let mut decode: Value = serde_json::from_slice(decode_body).ok()?;
         let mut changed = false;
         if self.input_logprobs {
-            const PATH: &str = "/meta_info/input_token_logprobs";
-            if let (Some(p), Some(d)) = (
-                prefill.pointer(PATH).and_then(Value::as_array),
-                decode.pointer_mut(PATH).and_then(Value::as_array_mut),
-            ) {
-                d.splice(0..0, p.iter().cloned());
-                changed = true;
-            }
+            changed |= merge_input_logprobs(&prefill, &mut decode);
         }
         if let Some(start) = self.routed_experts_start {
             let layout = self.layout;
@@ -85,6 +96,110 @@ impl PrefillMetadata {
             None
         }
     }
+}
+
+fn merge_input_logprobs(prefill: &Value, decode: &mut Value) -> bool {
+    let (Some(prefill), Some(decode)) = (
+        prefill.get("meta_info").and_then(Value::as_object),
+        decode.get_mut("meta_info").and_then(Value::as_object_mut),
+    ) else {
+        return false;
+    };
+    let mut changed = false;
+    changed |= merge_prompt_array(prefill, decode, "input_token_logprobs");
+    changed |= merge_prompt_array(prefill, decode, "input_token_ids_logprobs");
+
+    if FLAT_INPUT_TOP_LOGPROB_KEYS
+        .iter()
+        .any(|key| prefill.contains_key(*key))
+    {
+        changed |= replace_keys(prefill, decode, FLAT_INPUT_TOP_LOGPROB_KEYS);
+        changed |= decode.remove("input_top_logprobs").is_some();
+    } else {
+        changed |= merge_prompt_array(prefill, decode, "input_top_logprobs");
+        if prefill
+            .get("input_top_logprobs")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            for key in FLAT_INPUT_TOP_LOGPROB_KEYS {
+                changed |= decode.remove(*key).is_some();
+            }
+        }
+    }
+
+    if INPUT_TOP_LOGPROB_WEIGHT_KEYS
+        .iter()
+        .any(|key| prefill.contains_key(*key))
+    {
+        changed |= replace_keys(prefill, decode, INPUT_TOP_LOGPROB_WEIGHT_KEYS);
+    }
+
+    for (key, value) in prefill {
+        if is_prompt_column_name(key) && value.is_array() && !decode.contains_key(key) {
+            decode.insert(key.clone(), value.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn merge_prompt_array(
+    prefill: &Map<String, Value>,
+    decode: &mut Map<String, Value>,
+    key: &str,
+) -> bool {
+    let Some(rows) = prefill.get(key).and_then(Value::as_array) else {
+        return false;
+    };
+    if rows.is_empty() {
+        return false;
+    }
+    match decode.get_mut(key) {
+        Some(Value::Array(decode_rows)) => {
+            decode_rows.splice(0..0, rows.iter().cloned());
+            true
+        }
+        None => {
+            decode.insert(key.into(), Value::Array(rows.clone()));
+            true
+        }
+        Some(_) => false,
+    }
+}
+
+fn replace_keys(
+    prefill: &Map<String, Value>,
+    decode: &mut Map<String, Value>,
+    keys: &[&str],
+) -> bool {
+    let mut changed = false;
+    for &key in keys {
+        match prefill.get(key) {
+            Some(value) => {
+                if decode.get(key) != Some(value) {
+                    decode.insert(key.into(), value.clone());
+                    changed = true;
+                }
+            }
+            None => {
+                changed |= decode.remove(key).is_some();
+            }
+        }
+    }
+    changed
+}
+
+fn is_prompt_column_name(name: &str) -> bool {
+    name.starts_with("input_")
+        && name.len() > "input_".len()
+        && ![
+            "input_top_logprobs",
+            "input_token_logprobs",
+            "input_token_ids_logprobs",
+        ]
+        .iter()
+        .any(|reserved| name.starts_with(reserved))
 }
 
 fn merge_experts(prefill: &Value, decode: &mut Value, start: i64, layout: Layout) -> Option<()> {
@@ -275,6 +390,173 @@ mod tests {
                 BASE64_STANDARD.encode([7, 7, 7, 7, 8, 8, 8, 8])
             );
             assert!(merge(-2, d).is_none());
+        }
+    }
+
+    #[test]
+    fn preserves_prompt_top_k_nested_and_omitted() {
+        let flags = PrefillMetadata {
+            input_logprobs: true,
+            ..Default::default()
+        };
+        let p = json!({"meta_info": {
+            "input_token_logprobs": [[null, 10, null], [-0.5, 11, null]],
+            "input_top_logprobs": [null, [[-0.5, 11, null], [-2.0, 12, null]]],
+            "input_token_ids_logprobs": [null, [[-0.5, 11, null]]]
+        }});
+        for d in [
+            json!({"meta_info": {
+                "input_token_logprobs": [],
+                "input_top_logprobs": [],
+                "input_token_ids_logprobs": [],
+                "output_token_logprobs": [[-0.1, 14, null]],
+                "output_top_logprobs": [[[-0.1, 14, null], [-1.5, 15, null]]],
+                "output_token_ids_logprobs": [[[-0.1, 14, null]]]
+            }}),
+            json!({"meta_info": {
+                "input_token_logprobs": [],
+                "output_token_logprobs": [[-0.1, 14, null]],
+                "output_top_logprobs": [[[-0.1, 14, null], [-1.5, 15, null]]],
+                "output_token_ids_logprobs": [[[-0.1, 14, null]]]
+            }}),
+            json!({"meta_info": {
+                "output_token_logprobs": [[-0.1, 14, null]],
+                "output_top_logprobs": [[[-0.1, 14, null], [-1.5, 15, null]]],
+                "output_token_ids_logprobs": [[[-0.1, 14, null]]]
+            }}),
+        ] {
+            let merged = flags
+                .merge(
+                    &serde_json::to_vec(&p).unwrap(),
+                    &serde_json::to_vec(&d).unwrap(),
+                )
+                .unwrap();
+            let out: Value = serde_json::from_slice(&merged).unwrap();
+            assert_eq!(
+                out["meta_info"]["input_token_logprobs"],
+                p["meta_info"]["input_token_logprobs"]
+            );
+            assert_eq!(
+                out["meta_info"]["input_top_logprobs"],
+                p["meta_info"]["input_top_logprobs"]
+            );
+            assert_eq!(
+                out["meta_info"]["input_token_ids_logprobs"],
+                p["meta_info"]["input_token_ids_logprobs"]
+            );
+            assert_eq!(
+                out["meta_info"]["output_top_logprobs"],
+                d["meta_info"]["output_top_logprobs"]
+            );
+            assert_eq!(
+                out["meta_info"]["output_token_ids_logprobs"],
+                d["meta_info"]["output_token_ids_logprobs"]
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_flat_and_b64_prompt_top_k_weights_and_columns() {
+        let flags = PrefillMetadata {
+            input_logprobs: true,
+            ..Default::default()
+        };
+        let merge = |p: &Value, d: &Value| {
+            let merged = flags
+                .merge(
+                    &serde_json::to_vec(p).unwrap(),
+                    &serde_json::to_vec(d).unwrap(),
+                )
+                .unwrap();
+            serde_json::from_slice::<Value>(&merged).unwrap()
+        };
+
+        let p_flat = json!({"meta_info": {
+            "input_token_logprobs": [[null, 10, null], [-0.5, 11, null]],
+            "input_top_logprobs_val_flat": [-0.5, -2.0],
+            "input_top_logprobs_idx_flat": [11, 12],
+            "input_top_logprobs_shape": [1, 2],
+            "input_top_logprobs_null_prefix": 1,
+            "input_top_logprobs_weights_flat": [0.7, 0.3],
+            "input_entropy": [null, 0.61]
+        }});
+        let d_flat = json!({"meta_info": {
+            "input_token_logprobs": [],
+            "input_top_logprobs_val_flat": [],
+            "input_top_logprobs_idx_flat": [],
+            "input_top_logprobs_shape": [0, 2],
+            "input_top_logprobs_null_prefix": 0,
+            "output_top_logprobs_val_flat": [-0.1, -1.5],
+            "output_top_logprobs_idx_flat": [14, 15],
+            "output_top_logprobs_shape": [1, 2],
+            "output_top_logprobs_null_prefix": 0
+        }});
+        let out = merge(&p_flat, &d_flat);
+        assert_eq!(
+            out["meta_info"]["input_top_logprobs_val_flat"],
+            json!([-0.5, -2.0])
+        );
+        assert_eq!(
+            out["meta_info"]["input_top_logprobs_idx_flat"],
+            json!([11, 12])
+        );
+        assert_eq!(out["meta_info"]["input_top_logprobs_shape"], json!([1, 2]));
+        assert_eq!(out["meta_info"]["input_top_logprobs_null_prefix"], json!(1));
+        assert_eq!(
+            out["meta_info"]["input_top_logprobs_weights_flat"],
+            json!([0.7, 0.3])
+        );
+        assert_eq!(out["meta_info"]["input_entropy"], json!([null, 0.61]));
+        assert_eq!(out["meta_info"]["output_top_logprobs_shape"], json!([1, 2]));
+        assert!(out["meta_info"].get("input_top_logprobs").is_none());
+
+        let p_b64 = json!({"meta_info": {
+            "input_token_logprobs": [[null, 10, null], [-0.5, 11, null]],
+            "input_top_logprobs_val_flat_b64": "AAAAvwAAAED=",
+            "input_top_logprobs_idx_flat_b64": "CwAAAAwAAAA=",
+            "input_top_logprobs_val_flat_b64_dtype": "float32",
+            "input_top_logprobs_idx_flat_b64_dtype": "int32",
+            "input_top_logprobs_shape": [1, 2],
+            "input_top_logprobs_null_prefix": 1,
+            "input_top_logprobs_weights_flat_b64": "MzMzP5qZmT4=",
+            "input_top_logprobs_weights_flat_b64_dtype": "float32"
+        }});
+        let d_b64 = json!({"meta_info": {
+            "input_token_logprobs": [],
+            "input_top_logprobs_val_flat_b64": "",
+            "input_top_logprobs_idx_flat_b64": "",
+            "input_top_logprobs_val_flat_b64_dtype": "float32",
+            "input_top_logprobs_idx_flat_b64_dtype": "int32",
+            "input_top_logprobs_shape": [0, 2],
+            "input_top_logprobs_null_prefix": 0
+        }});
+        let out = merge(&p_b64, &d_b64);
+        assert_eq!(
+            out["meta_info"]["input_top_logprobs_val_flat_b64"],
+            p_b64["meta_info"]["input_top_logprobs_val_flat_b64"]
+        );
+        assert_eq!(
+            out["meta_info"]["input_top_logprobs_idx_flat_b64"],
+            p_b64["meta_info"]["input_top_logprobs_idx_flat_b64"]
+        );
+        assert_eq!(out["meta_info"]["input_top_logprobs_shape"], json!([1, 2]));
+        assert_eq!(out["meta_info"]["input_top_logprobs_null_prefix"], json!(1));
+        assert_eq!(
+            out["meta_info"]["input_top_logprobs_weights_flat_b64"],
+            p_b64["meta_info"]["input_top_logprobs_weights_flat_b64"]
+        );
+
+        let p_fallback = json!({"meta_info": {
+            "input_token_logprobs": [[null, 10, null], [-0.5, 11, null]],
+            "input_top_logprobs": [null, [[-0.5, 11, null]]]
+        }});
+        let out = merge(&p_fallback, &d_flat);
+        assert_eq!(
+            out["meta_info"]["input_top_logprobs"],
+            p_fallback["meta_info"]["input_top_logprobs"]
+        );
+        for key in FLAT_INPUT_TOP_LOGPROB_KEYS {
+            assert!(out["meta_info"].get(*key).is_none(), "stale flat key {key}");
         }
     }
 }
