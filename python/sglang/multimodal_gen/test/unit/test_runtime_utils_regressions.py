@@ -1,6 +1,9 @@
 import base64
 import io
+import os
+import threading
 import traceback
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -214,3 +217,42 @@ def test_ffmpeg_budget_applies_to_materialized_frames(tmp_path, monkeypatch):
     monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", limit - 1)
     with pytest.raises(media_budget.MediaBudgetExceeded):
         next(vision.iter_video_frames(path))
+
+
+def test_ffmpeg_starts_without_running_python_in_the_forked_child(tmp_path):
+    """Starting ffmpeg from a thread must not hang on a lock another thread held at fork.
+
+    A forked child keeps such a lock held forever, so no Python may run in it before exec.
+    """
+    import imageio.v2 as imageio
+    import numpy as np
+
+    path = str(tmp_path / "two_frames.mp4")
+    release_read, release_write = os.pipe()
+    released = threading.Event()
+
+    def wait_like_a_held_lock():
+        if not released.is_set():
+            os.close(release_write)
+            os.read(release_read, 1)
+
+    os.register_at_fork(after_in_child=wait_like_a_held_lock)
+    decoded = Future()
+
+    def write_and_decode():
+        try:
+            imageio.mimwrite(path, np.zeros((2, 16, 16, 3), dtype=np.uint8), fps=5)
+            decoded.set_result(list(vision.iter_video_frames(path)))
+        except BaseException as error:
+            decoded.set_exception(error)
+
+    try:
+        threading.Thread(target=write_and_decode, daemon=True).start()
+        frames = decoded.result(timeout=30)
+    except TimeoutError:
+        pytest.fail("ffmpeg's forked child ran Python before exec")
+    finally:
+        released.set()
+        os.close(release_write)
+        os.close(release_read)
+    assert len(frames) == 2

@@ -1735,7 +1735,25 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-algorithm`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Speculative algorithm.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`EAGLE`, `EAGLE3`, `NEXTN`, `STANDALONE`, `NGRAM`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`EAGLE`, `EAGLE3`, `NEXTN`, `STANDALONE`, `NGRAM`, `DFLASH`, `DSPARK`, `UNO`, `CLOVER`</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-rule</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose how Clover accepts draft tokens. <code>threshold</code> compares the verified probability against a threshold. <code>exact</code> requires a match with the token that has the highest verify score after penalties. Neither rule provides distribution-preserving stochastic acceptance.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>threshold</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>threshold</code>, <code>exact</code></td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-ratio</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cap the acceptance threshold for Clover's <code>threshold</code> rule. Binds only when set below the entropy term (which never exceeds <code>delta</code>), leaving the default <code>1.0</code> inactive at the default <code>delta</code> of <code>0.6</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1.0</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Finite float in <code>[0, 1]</code></td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-delta</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Scale the entropy term in Clover's <code>threshold</code> rule. The threshold is the smaller of the ratio and <code>delta * exp(-entropy)</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.6</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Finite non-negative float</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-draft-model-path`<br/>`--speculative-draft-model`</td>
@@ -3828,15 +3846,21 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-preprocess-cache-size-mb`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Python frontend only. Host memory budget in MiB for preprocessed media (decoded and patchified images), keyed by the media bytes and every setting that changes the result. Unset selects a model default (256 MiB for Kimi-K3 and Muse Spark, off for others); 0 disables it. Split across tokenizer workers; counts the bytes of the stored tensors. Used by the Qwen-VL family, Kimi-K3, Muse Spark and DeepSeek-V4.1.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Python frontend only. Host memory budget in MiB for preprocessed media (decoded and patchified images), keyed by the media bytes and every setting that changes the result. Unset selects a model default (256 MiB for Kimi-K3 and Muse Spark, off for others); 0 disables it. Split across tokenizer workers; counts the bytes of the stored tensors. Used by the Qwen-VL family, Kimi-K3, Muse Spark and DeepSeek-V4.1. See <a href="/docs/advanced_features/vlm_performance_tuning#sizing-the-preprocess-cache">VLM Serving &amp; Performance Tuning</a> for sizing guidance.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-preprocess-cache-admission`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Which preprocessed media the cache keeps. <code>reuse</code> keeps an input seen before, or one sent with an input the cache has seen (a conversation resending its history), so one-off media never displace reused media. <code>all</code> keeps every input on first sight.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Which preprocessed media the cache keeps. <code>reuse</code> keeps an input seen before, or one sent with an input the cache has seen (a conversation resending its history), so one-off media never displace reused media. <code>all</code> keeps every input on first sight. See <a href="/docs/advanced_features/vlm_performance_tuning#the-three-vlm-cache-layers">VLM Serving &amp; Performance Tuning</a>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`reuse`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>reuse</code>, <code>all</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-feature-shm-budget-mb`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MiB that multimodal features sent through <code>/dev/shm</code> (CPU feature transport) may hold at once; a request's features count until it finishes. A request that does not fit waits, and one larger than the budget runs alone. <code>0</code> selects half of <code>/dev/shm</code>, or no budget when <code>/dev/shm</code> is under 1 GiB or missing; <code>-1</code> turns the budget off. Divided across tokenizer workers. A waiting request also counts against <code>--max-queued-requests</code> per worker; that check only pre-screens, as the scheduler enforces the limit process-wide.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-mm-global-cache`</td>
