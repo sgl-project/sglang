@@ -91,7 +91,6 @@ class TestQwen38Adapter(CustomTestCase):
             patch.object(engine.mp, "set_start_method"),
             envs.SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK.override(True),
         ):
-            envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.clear()
             os.environ.pop("CUDA_DEVICE_MAX_CONNECTIONS", None)
             for step, (enabled, expected) in enumerate(
                 (
@@ -112,24 +111,21 @@ class TestQwen38Adapter(CustomTestCase):
                     self.assertEqual(
                         os.environ["CUDA_DEVICE_MAX_CONNECTIONS"], expected
                     )
-                    if step == 0:
-                        # A native launch leaves the captured KDA extend alone.
-                        self.assertFalse(
-                            envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.is_set()
-                        )
-                    elif enabled:
-                        self.assertTrue(
-                            envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
-                        )
 
-    def test_kda_extend_switch_is_scoped_to_the_scala_launch(self):
-        """A launch without SCALA after SCALA launches in the same process gets
-        the KDA prefill-extend switch back as the operator left it, set or unset."""
+    def test_kda_extend_capture_is_scoped_to_the_scala_launch(self):
+        """Only native launches may capture KDA, even after consecutive SCALA launches."""
         from sglang.srt.entrypoints import engine
         from sglang.srt.environ import envs
-        from sglang.srt.server_args import ServerArgs
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
+        from sglang.srt.layers.attention.linear.kernels.kda_triton import (
+            TritonKDAKernel,
+        )
 
-        switch = envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND
+        backend = SimpleNamespace(
+            kernel_dispatcher=SimpleNamespace(extend_kernel=TritonKDAKernel()),
+            accept_count=None,
+        )
+        retired = "SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND"
         for exported in (None, "0"):
             with (
                 self.subTest(exported=exported),
@@ -139,16 +135,21 @@ class TestQwen38Adapter(CustomTestCase):
                 patch.object(engine.mp, "set_start_method"),
                 envs.SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK.override(True),
             ):
-                switch.clear()
-                if exported is not None:
-                    os.environ[switch.name] = exported
-                seen = []
+                if exported is None:
+                    os.environ.pop(retired, None)
+                else:
+                    os.environ[retired] = exported
+                captured = []
                 for enabled in (False, True, True, False):
-                    engine._set_envs_and_config(
-                        ServerArgs(model_path="dummy", enable_scala=enabled)
-                    )
-                    seen.append(os.environ.get(switch.name))
-                self.assertEqual(seen, [exported, "True", "True", exported])
+                    with get_context().override_server_args(
+                        enable_scala=enabled
+                    ) as args:
+                        engine._set_envs_and_config(args)
+                        self.assertEqual(os.environ.get(retired), exported)
+                        captured.append(
+                            KDAAttnBackend.supports_prefill_graph_extend(backend)
+                        )
+                self.assertEqual(captured, [True, False, False, True])
 
     def test_scala_selection_and_kimi_only_residency(self):
         from test_scala_runtime_selection import TestScalaServerArgsSelection

@@ -2058,34 +2058,22 @@ class Engine(EngineScoreMixin, EngineBase):
     # score() and async_score() are provided by EngineScoreMixin
 
 
-# Restore launch settings if a native engine follows SCALA in this process.
-_scala_env_backup: Optional[Tuple[bool, Optional[str], str]] = None
+# Restore the original queue count if a native engine follows SCALA.
+_pre_scala_cuda_connections: Optional[str] = None
 
 
-def _scope_scala_env(enable_scala: bool) -> None:
-    global _scala_env_backup
-    switch = envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND
+def _scope_scala_cuda_connections(enable_scala: bool) -> None:
+    global _pre_scala_cuda_connections
     queues = "CUDA_DEVICE_MAX_CONNECTIONS"
     if enable_scala:
-        if _scala_env_backup is None:
-            _scala_env_backup = (
-                switch.is_set(),
-                os.environ.get(switch.name),
-                os.environ[queues],
-            )
+        if _pre_scala_cuda_connections is None:
+            _pre_scala_cuda_connections = os.environ[queues]
         # Qwen3.8's six-GDN ring can deadlock with the native eight queues.
         os.environ[queues] = "32"
-        # SCALA's per-layer state transfers need the eager linear-attention break.
-        switch.set(True)
-    elif _scala_env_backup is not None:
-        was_set, value, connections = _scala_env_backup
+    elif _pre_scala_cuda_connections is not None:
         if os.environ[queues] == "32":
-            os.environ[queues] = connections
-        if was_set:
-            switch.set(value)
-        else:
-            switch.clear()
-        _scala_env_backup = None
+            os.environ[queues] = _pre_scala_cuda_connections
+        _pre_scala_cuda_connections = None
 
 
 def _set_envs_and_config(server_args: ServerArgs):
@@ -2113,7 +2101,7 @@ def _set_envs_and_config(server_args: ServerArgs):
         if cfg.dcp_size > 1:
             os.environ["NCCL_GRAPH_MIXING_SUPPORT"] = "0"
     os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "8")
-    _scope_scala_env(cfg.enable_scala)
+    _scope_scala_cuda_connections(cfg.enable_scala)
     configure_torch_cuda_env(
         borrow_graph_pool=envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
     )

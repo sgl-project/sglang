@@ -277,15 +277,12 @@ def check_scala_prefill_graph_extend(hf_config) -> None:
     if is_pure_pd_decode():
         return
     if is_kimi_linear_48b_architecture(hf_config) or is_kimi_k3_architecture(hf_config):
-        # Under DCP the prefill graph backend is off and nothing is captured.
-        if (
-            not get_parallel().dcp_enabled
-            and not envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.get()
-        ):
+        # The KDA backend reads the published memory config to leave an eager
+        # break for state transfers. DCP disables prefill capture altogether.
+        if not get_parallel().dcp_enabled and not get_memory().enable_scala:
             raise RuntimeError(
-                "SCALA requires SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND=1 in the "
-                "scheduler process: the captured KDA prefill extend is not "
-                "supported"
+                "SCALA must be enabled in the scheduler's memory config to "
+                "prevent KDA prefill extend capture"
             )
     elif is_qwen38_27b_architecture(hf_config):
         if envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.get():

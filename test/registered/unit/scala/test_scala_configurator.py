@@ -679,24 +679,25 @@ class TestScalaPrefillGraphExtend(CustomTestCase):
     def test_decode_only_skips_prefill_extend_requirements(self):
         with (
             rc.get_context().override_server_args(
-                disaggregation_mode="decode", enable_pd_role_switch=False
+                disaggregation_mode="decode",
+                enable_pd_role_switch=False,
+                enable_scala=False,
             ),
-            envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.override(False),
             envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
         ):
             for model in (KIMI_LINEAR, KIMI_K3, QWEN38):
                 self._check(model)
 
-    def test_kda_models_need_the_kill_switch_unless_dcp_disables_capture(self):
+    def test_kda_requires_published_scala_unless_dcp_disables_capture(self):
         for hf_config in (KIMI_LINEAR, KIMI_K3):
             with self.subTest(model=hf_config.model_type):
-                with envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.override(False):
+                with rc.get_context().override_server_args(enable_scala=False):
                     with self.assertRaisesRegex(
-                        RuntimeError, "SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND=1"
+                        RuntimeError, "KDA prefill extend capture"
                     ):
                         self._check(hf_config)
                     self._check(hf_config, dcp_enabled=True)
-                with envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.override(True):
+                with rc.get_context().override_server_args(enable_scala=True):
                     self._check(hf_config)
 
     def test_qwen38_rejects_the_captured_gdn_extend(self):
@@ -707,14 +708,13 @@ class TestScalaPrefillGraphExtend(CustomTestCase):
                 self._check(QWEN38)
         with (
             envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(False),
-            # The KDA switch does not concern a GDN model.
-            envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.override(False),
+            rc.get_context().override_server_args(enable_scala=False),
         ):
             self._check(QWEN38)
 
     def test_dense_models_have_no_linear_attention_extend(self):
         with (
-            envs.SGLANG_DISABLE_KDA_PREFILL_GRAPH_EXTEND.override(False),
+            rc.get_context().override_server_args(enable_scala=False),
             envs.SGLANG_ENABLE_GDN_PREFILL_GRAPH_EXTEND.override(True),
         ):
             self._check(QWEN3_DENSE)
