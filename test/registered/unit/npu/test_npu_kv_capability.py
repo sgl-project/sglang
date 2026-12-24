@@ -700,6 +700,103 @@ class TestAscendMlaPoolBuilder(_NpuPatchedTestCase):
         )
         self.assertEqual(kwargs["kv_cache_dim"], PACKED_KV_CACHE_DIM)
 
+    def test_dcp_budget_reserves_dequantized_prefix_buffers(self):
+        """INT8 leaves the same runtime gather headroom as BF16, including the error hint."""
+        from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang.test.pool_configurator_fixtures import make_model_runner
+
+        runner = make_model_runner(self, use_mla_backend=True, page_size=128)
+        runner.model_config.hf_config.architectures = ["GlmMoeDsaForCausalLM"]
+        runner.model_config.hf_config.index_topk = 2048
+        runner.model_config.context_len = 65536
+        runner.model_config.is_multimodal = False
+        model = torch.nn.Module()
+        model.use_dsa = True
+        model.w_vc = torch.empty(1, dtype=torch.bfloat16)
+        model.o_proj = SimpleNamespace(output_size=6144)
+        model.kv_lora_rank, model.qk_rope_head_dim = 512, 64
+        configurator = KVCacheConfigurator(
+            device="npu",
+            gpu_id=0,
+            attn_dp_size=1,
+            pp_size=1,
+            pp_group=runner.pp_group,
+            model=model,
+            model_config=runner.model_config,
+            server_args=runner.server_args,
+            kv_cache_dtype=INT8,
+            model_dtype=torch.bfloat16,
+            page_size=128,
+            sliding_window_size=None,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
+            post_capture_kv_active=False,
+            spec_aux_config=runner.spec_aux_config,
+            is_hybrid_swa=False,
+            is_hybrid_swa_compress=False,
+            use_mla_backend=True,
+            layer_info=runner.layer_info,
+            forward_stream=None,
+            req_to_token_pool=None,
+            sampling_params_pool=None,
+            token_to_kv_pool_allocator=None,
+            memory_pool_config=None,
+        )
+        parallel = SimpleNamespace(
+            launch_world_size=1,
+            world_group=SimpleNamespace(cpu_group=None),
+            dcp_enabled=True,
+            dcp_size=2,
+            moe_ep_size=1,
+        )
+        with (
+            patch.object(
+                kv_cache_configurator, "get_available_gpu_memory", return_value=40
+            ),
+            patch.object(kv_cache_configurator, "get_parallel", return_value=parallel),
+            patch(
+                "sglang.srt.hardware_backend.npu.dcp_extend_gather.get_parallel",
+                return_value=parallel,
+            ),
+            kv_cache_configurator.get_schedule().override(
+                mem_fraction_static=0.5,
+                page_size=128,
+                chunked_prefill_size=4096,
+                max_prefill_tokens=4096,
+            ),
+            kv_cache_configurator.get_exec().graph.override(
+                cuda_graph_config=CudaGraphConfig()
+            ),
+        ):
+            # 8 GiB before reserving 96 MiB of outputs and 288.28125 MiB of KV.
+            for dtype in (INT8, torch.bfloat16, torch.float16):
+                with self.subTest(dtype=dtype):
+                    configurator.kv_cache_dtype = dtype
+                    self.assertEqual(
+                        configurator._profile_available_bytes(64), 8186986496
+                    )
+            configurator.kv_cache_dtype = INT8
+            with kv_cache_configurator.get_schedule().override(
+                mem_fraction_static=0.375
+            ):
+                with self.assertRaises(ValueError) as raised:
+                    configurator._profile_available_bytes(64)
+            suggested = float(
+                str(raised.exception)
+                .split("Raise --mem-fraction-static above ")[1]
+                .split()[0]
+            )
+            with kv_cache_configurator.get_schedule().override(
+                mem_fraction_static=suggested
+            ):
+                self.assertGreater(configurator._profile_available_bytes(64), 0)
+            with kv_cache_configurator.get_schedule().override(
+                mem_fraction_static=suggested - 0.001
+            ):
+                with self.assertRaises(ValueError):
+                    configurator._profile_available_bytes(64)
+
     def test_int8_record_rejects_the_dsa_cache_layer_split(self):
         """The CP layer-split pool does not support INT8 indexer scales."""
         self._use_npu(arch35=False)

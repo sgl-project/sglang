@@ -26,8 +26,6 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-import torch
-
 from sglang.srt.mem_cache import kv_cache_configurator as kcc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -46,7 +44,6 @@ def profile(
     draft_ring,
     dfly_buffer=0.0,
     indexpool_ring=0.0,
-    dcp_kv_dtype=None,
 ):
     configurator = kcc.KVCacheConfigurator.__new__(kcc.KVCacheConfigurator)
     configurator.device = "cpu"
@@ -57,29 +54,13 @@ def profile(
     schedule = SimpleNamespace(
         mem_fraction_static=mem_fraction_static, prefill_max_requests=None
     )
-    if dcp_kv_dtype is not None:
-        # force npu dcp branch
-        configurator.device = "npu"
-        configurator.is_draft_worker = False
-        configurator.kv_cache_dtype = dcp_kv_dtype
-        configurator.model = MagicMock()
-        configurator.model_config.hf_config = SimpleNamespace(
-            architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
-        )
-
-        configurator.model_config.context_len = 1048576
-        schedule.max_total_tokens = None
-        schedule.chunked_prefill_size = schedule.max_prefill_tokens = 4096
-        schedule.page_size = 128
     with (
         patch.object(kcc, "get_available_gpu_memory", return_value=available),
         patch.object(
             kcc,
             "get_parallel",
             return_value=SimpleNamespace(
-                launch_world_size=1,
-                world_group=SimpleNamespace(cpu_group=None),
-                dcp_enabled=dcp_kv_dtype is not None,
+                launch_world_size=1, world_group=SimpleNamespace(cpu_group=None)
             ),
         ),
         patch.object(kcc, "get_schedule", return_value=schedule),
@@ -131,18 +112,6 @@ class TestBudgetHint(CustomTestCase):
         self.assert_hint_is_the_minimum(
             0.10, available=40.0, pre=45.0, mm_reservation=0.0, draft_ring=0.5
         )
-
-    @patch(
-        "sglang.srt.hardware_backend.npu.dcp_extend_gather.runtime_gather_reserve_bytes"
-    )
-    def test_dcp_gather_uses_16_bit_buffers(self, reserve):
-        reserve.return_value = 1 << 30
-        budget = dict(available=40.0, pre=64.0, mm_reservation=0.0, draft_ring=0.0)
-        for dtype in (torch.int8, torch.bfloat16, torch.float16):
-            with self.subTest(dtype=dtype):
-                self.assertEqual(profile(0.5, dcp_kv_dtype=dtype, **budget), 7 << 30)
-                self.assertEqual(reserve.call_args.kwargs["kv_element_size"], 2)
-        self.assert_hint_is_the_minimum(0.38, dcp_kv_dtype=torch.int8, **budget)
 
     def test_hyv4_dfly_buffer(self):
         self.assert_hint_is_the_minimum(
