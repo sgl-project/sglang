@@ -1622,6 +1622,32 @@ mod tests {
     }
 
     #[test]
+    fn stop_token_ids_only_forwarded_through_into_requests() {
+        let (mut parsed, _) = requests(
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true}}"#,
+        )
+        .unwrap();
+        assert!(parsed[0].sampling_params.stop_token_ids_only);
+        assert_eq!(
+            parsed[0].sampling_params.stop_token_ids.as_deref(),
+            Some(&[99][..])
+        );
+        parsed[0].sampling_params.normalize(false, 1024).unwrap();
+        for bad in [
+            r#"{"text":"hi","sampling_params":{"stop_token_ids_only":true}}"#,
+            r#"{"text":"hi","sampling_params":{"stop_token_ids":[99],"stop_token_ids_only":true,"ignore_eos":true}}"#,
+        ] {
+            let (mut reqs, _) = requests(bad).unwrap();
+            let err = reqs[0]
+                .sampling_params
+                .normalize(false, 1024)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("stop_token_ids_only"), "{err}");
+        }
+    }
+
+    #[test]
     fn encoder_handoff_keeps_unexpanded_ids_without_media_work() {
         let (mut parsed, _) = requests(
             r#"{"rid":"r1","input_ids":[4,2,4],"encoder_handoff":{"encoder_url":"http://e:30000"}}"#,

@@ -579,7 +579,7 @@ For programmatic single-machine deployment, `launch_pool_disagg_server()` is ava
 
 ```python
 if __name__ == "__main__":
-    from sglang.multimodal_gen.runtime.launch_server import launch_pool_disagg_server
+    from sglang.multimodal_gen.runtime.entrypoints.launch_server import launch_pool_disagg_server
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
     server_args = ServerArgs.from_kwargs(
