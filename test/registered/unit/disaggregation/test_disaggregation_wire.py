@@ -11,7 +11,7 @@ import typing
 import unittest
 import weakref
 from collections import defaultdict, deque
-from itertools import product
+from itertools import count, product
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
@@ -4340,6 +4340,7 @@ class TestNixlWireHv1Tv1(CustomTestCase):
         manager._num_slots_src = 64
         manager._prepared_state_components = frozenset()
         manager._prepared_state_plans = weakref.WeakKeyDictionary()
+        manager._state_layout_indices = count()
         manager._state_layout_rejections = weakref.WeakKeyDictionary()
         manager.request_status = {}
         manager.transfer_infos = {}

@@ -186,6 +186,7 @@ def attach_nixl_transport(
     manager.transport = transport
     manager._staging_keys = staging_keys
     manager._staging_key_indices = itertools.count(len(staging_keys))
+    manager._state_layout_indices = itertools.count()
     manager._local_keys = local_keys
     manager._peers = {
         name: nixl_peer(

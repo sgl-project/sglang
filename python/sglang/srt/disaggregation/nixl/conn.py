@@ -242,6 +242,7 @@ class _PreparedStateComponent(msgspec.Struct, frozen=True):
 
 
 class _PreparedStatePlan(msgspec.Struct, frozen=True):
+    src_layout: str
     components: Dict[int, _PreparedStateComponent]
 
 
@@ -257,10 +258,6 @@ _KV_LAYOUT = "kv"
 _KV_SLICE_LAYOUT = "kv_slice"
 _KV_PACK_LAYOUT = "kv_pack"
 _STATE_LAYOUT = "state"
-
-
-def _state_src_layout(remote: NixlRemoteBuffers) -> str:
-    return f"{_STATE_LAYOUT}:{id(remote)}"
 
 
 def _kv_segment_layout(*, start: int, end: int, mem_kind: str) -> str:
@@ -486,6 +483,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         self._prepared_state_plans: weakref.WeakKeyDictionary[
             NixlPeer, _PreparedStatePlan
         ] = weakref.WeakKeyDictionary()
+        self._state_layout_indices = itertools.count()
         self._state_layout_rejections: weakref.WeakKeyDictionary[NixlPeer, str] = (
             weakref.WeakKeyDictionary()
         )
@@ -617,7 +615,9 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         )
 
     def _prepare_state_xfer(self, peer: NixlPeer) -> None:
-        self._prepared_state_plans.pop(peer, None)
+        prev_plan = self._prepared_state_plans.pop(peer, None)
+        if prev_plan is not None:
+            self.transport.discard_prepared(remote=None, layout=prev_plan.src_layout)
         self._state_layout_rejections.pop(peer, None)
         if not self._prepared_state_components:
             return
@@ -773,7 +773,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 src_capacity=min(c for _, _, c in src_entries),
                 dst_capacity=min(c for _, _, c in dst_entries),
             )
-        src_layout = _state_src_layout(peer.remote)
+        src_layout = f"{_STATE_LAYOUT}:{next(self._state_layout_indices)}"
         try:
             # Never expand to one descriptor per slot; a state pool holds millions.
             self.transport.prepare(
@@ -806,7 +806,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 e,
             )
             return None
-        return _PreparedStatePlan(components=components)
+        return _PreparedStatePlan(src_layout=src_layout, components=components)
 
     def _send_prepared_states(
         self,
@@ -855,7 +855,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             dst_parts[0] if len(dst_parts) == 1 else np.concatenate(dst_parts)
         )
         handles = self.transport.write_prepared(
-            src_layout=_state_src_layout(peer.remote),
+            src_layout=plan.src_layout,
             src_indices=src_selectors,
             remote=peer.remote,
             dst_layout=_STATE_LAYOUT,
@@ -2126,11 +2126,10 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                 self._prepare_state_xfer(peer)
             except Exception as exc:
                 # No transfer can use this new peer yet. Allow REGISTER to retry.
-                self._prepared_state_plans.pop(peer, None)
+                plan = self._prepared_state_plans.pop(peer, None)
                 self._state_layout_rejections.pop(peer, None)
-                self.transport.discard_prepared(
-                    remote=None, layout=_state_src_layout(peer.remote)
-                )
+                if plan is not None:
+                    self.transport.discard_prepared(remote=None, layout=plan.src_layout)
                 self.transport.discard_registration(peer.remote)
                 peer = self._rejected_peer(
                     registration, f"NIXL peer registration failed: {exc}"
@@ -2174,7 +2173,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     if not self.transport.is_prepared(
                         remote=remote, layout=_STATE_LAYOUT
                     ):
-                        self._prepared_state_plans.pop(peer, None)
+                        plan = self._prepared_state_plans.pop(peer, None)
+                        if plan is not None:
+                            self.transport.discard_prepared(
+                                remote=None, layout=plan.src_layout
+                            )
             except Exception:
                 logger.exception(
                     "Failed to reload NIXL metadata for remote agent %s",
@@ -3343,6 +3346,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             remote=peer.remote, layout=_STATE_LAYOUT
         ):
             self._prepared_state_plans.pop(peer, None)
+            self.transport.discard_prepared(remote=None, layout=plan.src_layout)
             plan = None
         if plan is not None:
             yield from self._send_prepared_states(

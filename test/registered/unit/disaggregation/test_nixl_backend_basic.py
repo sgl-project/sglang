@@ -1,6 +1,7 @@
 """Basic CPU unit tests for NIXL disaggregation control paths."""
 
 import contextlib
+import itertools
 import sys
 import threading
 import types
@@ -32,6 +33,7 @@ from sglang.srt.disaggregation.nixl.conn import (
     _KV_LAYOUT,
     _STATE_LAYOUT,
     NixlKVManager,
+    _PreparedStatePlan,
     num_kv_slots,
 )
 from sglang.srt.disaggregation.nixl.peer import KVXferPreparedSegment
@@ -117,6 +119,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 mgr.is_mla_backend = False
                 mgr._prepared_state_components = frozenset({0})
                 mgr._prepared_state_plans = weakref.WeakKeyDictionary()
+                mgr._state_layout_indices = itertools.count()
                 mgr._state_layout_rejections = weakref.WeakKeyDictionary()
                 mgr.kv_args = SimpleNamespace(
                     state_types=[StateType.MAMBA],
@@ -188,6 +191,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 mgr.state_tp_size = state_tp
                 mgr.is_mla_backend = False
                 mgr._prepared_state_plans = weakref.WeakKeyDictionary()
+                mgr._state_layout_indices = itertools.count()
                 mgr._state_layout_rejections = weakref.WeakKeyDictionary()
                 mgr.kv_args = SimpleNamespace(
                     engine_rank=0,
@@ -1889,7 +1893,18 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
             ],
             optional=True,
         )
-        mgr._prepared_state_plans[peer] = object()
+        mgr.transport.prepare(
+            remote=None,
+            layout="state:0",
+            runs=[
+                StridedRun(
+                    key=mgr._local_keys.kv[0], offset=0, length=16, stride=16, count=1
+                )
+            ],
+        )
+        mgr._prepared_state_plans[peer] = _PreparedStatePlan(
+            src_layout="state:0", components={}
+        )
         self.agent.remove_remote_agent("dropped")
         prep = self.agent.prep_xfer_dlist
 
@@ -1905,6 +1920,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
         self.assertFalse(
             mgr.transport.is_prepared(remote=peer.remote, layout=_STATE_LAYOUT)
         )
+        self.assertFalse(mgr.transport.is_prepared(remote=None, layout="state:0"))
         self.assertNotIn(peer, mgr._prepared_state_plans)
         self._assert_reloaded_kv_transfer(mgr)
 
@@ -1964,6 +1980,10 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
         new_peer = register_import([0x5000, 0x6000], 0x5200)
         self.assertIn(old_peer, mgr._prepared_state_plans)
         self.assertIn(new_peer, mgr._prepared_state_plans)
+        old_src_layout = mgr._prepared_state_plans[old_peer].src_layout
+        new_src_layout = mgr._prepared_state_plans[new_peer].src_layout
+        self.assertEqual(old_src_layout, f"{_STATE_LAYOUT}:0")
+        self.assertEqual(new_src_layout, f"{_STATE_LAYOUT}:1")
 
         self.agent.remove_remote_agent("dropped")
         prep = self.agent.prep_xfer_dlist
@@ -2004,6 +2024,8 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
             [("dropped", self.agent.sections["dropped"])],
         )
         self.assertNotIn(old_peer, mgr._prepared_state_plans)
+        self.assertFalse(mgr.transport.is_prepared(remote=None, layout=old_src_layout))
+        self.assertTrue(mgr.transport.is_prepared(remote=None, layout=new_src_layout))
 
         with patch.object(
             mgr, "_send_prepared_states", wraps=mgr._send_prepared_states
@@ -2052,6 +2074,7 @@ class TestNixlUnifiedMemory(CustomTestCase):
         mgr._peers = {}
         mgr._peer_agents = {}
         mgr._prepared_state_plans = weakref.WeakKeyDictionary()
+        mgr._state_layout_indices = itertools.count()
         mgr._state_layout_rejections = weakref.WeakKeyDictionary()
         return mgr
 
