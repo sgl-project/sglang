@@ -22,6 +22,7 @@ def dequantize_dsa_int8_kv(
     tiles = kv_lora_rank // quant_block_size
     rope_end = kv_lora_rank + rope_dim * 2
     assert rows.shape[-1] == rope_end + tiles * 4
+
     scales = rows[:, rope_end:].view(torch.float32).reshape(count, tiles, 1)
     latent = (
         rows[:, :kv_lora_rank]
@@ -30,6 +31,7 @@ def dequantize_dsa_int8_kv(
         .mul_(scales)
     ).reshape(count, 1, kv_lora_rank)
     rope = rows[:, kv_lora_rank:rope_end].view(torch.bfloat16)
+
     # RoPE is a strided slice of the record; attention requires contiguous keys.
     return latent.to(dtype), rope.reshape(count, 1, rope_dim).to(dtype).contiguous()
 

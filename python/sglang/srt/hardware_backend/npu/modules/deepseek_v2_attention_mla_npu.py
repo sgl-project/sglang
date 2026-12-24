@@ -624,16 +624,17 @@ def prepare_dcp_extend_metadata_npu(
         torch.int8,
     ):
         return None
+    is_int8 = kv_cache_dtype == torch.int8
     pool = getattr(backend, "token_to_kv_pool", None)
-    # INT8 reads return separate BF16 latent and RoPE buffers.
-    if kv_cache_dtype != torch.int8 and (
+    # The gathered operator reads separate latent and RoPE buffers.
+    if not is_int8 and (
         getattr(pool, "dsa_kv_cache_store_fp8", False) or not m.config.qk_rope_head_dim
     ):
         return None
     parallel = runtime_context.get_parallel()
     prefix_sum = sum(int(p) for p in extend_prefix_lens_cpu)
     # Query gather unpacks a full top-k of INT8 rows per query on every rank.
-    if kv_cache_dtype != torch.int8 and not dcp_extend_gathers_kv(
+    if not is_int8 and not dcp_extend_gathers_kv(
         [prefix_sum],
         [seq_lens_sum - prefix_sum],
         m.config.num_attention_heads * parallel.attn_dcp_size // parallel.attn_tp_size,
