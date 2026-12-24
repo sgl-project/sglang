@@ -1463,6 +1463,9 @@ class Envs:
     # Skip the token-level KV index build (and its DCP localization) before a
     # decode step: the gfx1250 asm MLA decode reads its own page table only.
     SGLANG_AITER_MLA_GFX1250_ASM_SKIP_TOKEN_KV_INDICES = EnvBool(False)
+    # Under DCP, drop an empty shard from the cross-rank merge with one kernel
+    # that touches empty rows only, instead of two masked_fill over all rows.
+    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_EMPTY_MASK = EnvBool(False)
     # KV splits per sequence for the gfx1250 page-64 asm MLA decode; 0 sizes it
     # from the batch size.
     SGLANG_AITER_MLA_GFX1250_ASM_SPLITS = EnvInt(0)

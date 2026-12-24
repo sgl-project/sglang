@@ -6055,16 +6055,21 @@ class AiterAttnBackend(AttentionBackend):
             )
         from sglang.kernels.ops.kvcache.mla_seg_buffer import (
             build_mla_page_table,
+            mask_empty_mla_rows,
             quant_pad_mla_q,
         )
 
         self._asm_mla_build_page_table = build_mla_page_table
         self._asm_mla_quant_pad_q = quant_pad_mla_q
+        self._asm_mla_mask_empty_rows = mask_empty_mla_rows
         # Every decode takes this kernel (speculative decoding is rejected
         # above), which reads _build_asm_mla_page_table's table and never the
         # token-level kv_indices.
         self.asm_mla_skip_token_kv_indices = (
             envs.SGLANG_AITER_MLA_GFX1250_ASM_SKIP_TOKEN_KV_INDICES.get()
+        )
+        self.asm_mla_fused_empty_mask = (
+            envs.SGLANG_AITER_MLA_GFX1250_DCP_FUSED_EMPTY_MASK.get()
         )
         max_reqs, max_tokens = self.req_to_token.shape
         max_pages = -(-max_tokens // self.page_size)
@@ -6209,8 +6214,11 @@ class AiterAttnBackend(AttentionBackend):
         lse = lse.view(bs, num_heads)
         # An empty shard attended one dummy row: drop it from the DCP merge.
         empty = self.asm_mla_dcp_empty[:bs]
-        o.masked_fill_(empty[:, None, None], 0.0)
-        lse.masked_fill_(empty[:, None], float("-inf"))
+        if self.asm_mla_fused_empty_mask and lse.is_contiguous():
+            self._asm_mla_mask_empty_rows(o, lse, empty)
+        else:
+            o.masked_fill_(empty[:, None, None], 0.0)
+            lse.masked_fill_(empty[:, None], float("-inf"))
         return o, lse
 
     def _forward_decode_tlx(
