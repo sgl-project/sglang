@@ -6,11 +6,6 @@ https://github.com/deepseek-ai/DeepGEMM
 
 import torch
 
-from sglang.srt.utils import is_cuda
-
-if is_cuda():
-    import deep_gemm
-
 
 def mhc_mega_boundary(
     x,
@@ -29,15 +24,23 @@ def mhc_mega_boundary(
     y_fp8=None,
     y_gemm_sf=None,
     moe_input=None,
+    *,
+    y_routed_sf=None,
 ):
     """Update the residual, collapse with carried pre, and compute next stats.
 
     The collapse uses ``pre`` from the preceding sublayer, not the new pre
     produced from the updated residual. Preserve this DSv4.1 shifted ordering.
-    Used by the opt-in SM10x prefill path. Before CUDA graph capture, warm up
-    on the capture stream to initialize DeepGEMM's per-stream barriers.
-    ``y_fp8`` / ``y_gemm_sf`` also receive the normed rows as a DeepGEMM MXFP8 pair.
+    Used by the opt-in SM10x prefill path and by Ascend prefill and decode.
+    Before CUDA graph capture, warm up on the capture stream to initialize
+    DeepGEMM's per-stream barriers.
+
+    Ascend writes optional MXFP8 scales to one destination: column-major
+    ``y_gemm_sf`` or row-major ``y_routed_sf``. CUDA MegaMoE supplies both
+    routed and shared scale destinations through ``moe_input``.
     """
+    import deep_gemm
+
     rows, hidden = x.shape
     hc = residual.shape[1]
     updated = torch.empty_like(residual)
@@ -45,10 +48,11 @@ def mhc_mega_boundary(
     next_pre = torch.empty((rows, hc, 1), device=x.device, dtype=torch.float32)
     next_post = torch.empty_like(next_pre)
     next_comb = torch.empty_like(comb)
-    y_routed_sf = y_shared_sf = None
+    y_shared_sf = None
     shared_sf_block_m = 0
     if moe_input is not None:
         assert y_fp8 is None
+        assert y_routed_sf is None
         y_fp8, y_routed_sf, y_shared_sf, shared_sf_block_m = moe_input
     deep_gemm.mega_mhc(
         x=x,
