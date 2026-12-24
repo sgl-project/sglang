@@ -1299,7 +1299,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
         # Prefill/extend.
         if fb.forward_mode.is_extend_without_speculative():
-            if dsa_shards_index_k():
+            # Rows this rank does not own, which is what the select-all top-k
+            # below misplaces, only reach a prefill through a cached prefix.
+            prefix_lens = fb.extend_prefix_lens_cpu
+            cached_prefix = prefix_lens is not None and any(prefix_lens)
+            if dsa_shards_index_k() and cached_prefix:
                 # the k-only path's select-all top-k misplaces rows once a request
                 # has a cached prefix; the gathered index-K path handles short rows
                 return False
