@@ -9,6 +9,12 @@ import torch
 import sglang.kernels.ops.attention.dsa.sparse_mla_decode_gfx950 as mla_gfx950
 import sglang.kernels.ops.attention.dsa.triton_sparse_mla as tsm
 from sglang.kernels.ops.attention.dsa import sparse_mla_prefill_gfx950
+from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+    REDUCE_MAX_TOKENS,
+    MlaValueProjection,
+    mla_reduce_v_absorb,
+    mla_v_absorb,
+)
 from sglang.kernels.ops.attention.dsa.transform_index import (
     transform_index_page_table_dcp,
 )
@@ -247,6 +253,151 @@ def test_reduce_d_chunk_is_bitwise_identical(active_splits):
     torch.testing.assert_close(
         run(_reduce_d_chunk(active_splits, batch * heads)), run(64), rtol=0, atol=0
     )
+
+
+def _reduce_reference(lse, acc, heads, active_splits):
+    """The plain split-K plan's reduce: [rows, heads, d_v] bf16 latent."""
+    rows, kv_splits, _, d_v = acc.shape
+    out = torch.empty(rows, heads, d_v, device=acc.device, dtype=torch.bfloat16)
+    _sparse_mla_reduce_kernel[(rows, heads, d_v // 64)](
+        lse,
+        acc,
+        out,
+        H=heads,
+        D_V=d_v,
+        KV_SPLITS=kv_splits,
+        ACTIVE_SPLITS=active_splits,
+        ACTIVE_SPLITS_POW2=tsm._next_pow2(active_splits),
+        D_CHUNK=64,
+        BLOCK_K=64,
+        num_warps=4,
+    )
+    return out
+
+
+def _gated_absorb_reference(latent, w_vc, gate):
+    """bf16(latent @ w_vc), gated as kimi_k3_mla_output_gate rounds it."""
+    y = torch.einsum("rhk,hkv->rhv", latent.float(), w_vc.float()).bfloat16()
+    return y if gate is None else _gate_reference(y, gate)
+
+
+def _gate_reference(y, gate):
+    return (y.reshape(gate.shape) * torch.sigmoid(gate)).view(y.shape)
+
+
+@pytest.mark.parametrize("gated", [False, True])
+@pytest.mark.parametrize("rows", range(1, REDUCE_MAX_TOKENS + 1))
+def test_reduce_v_absorb_keeps_both_bf16_roundings(rows, gated):
+    """Bit for bit against the unfused chain: power-of-two merge weights and small
+    integer partials make every fp32 sum exact, so only the bf16 roundings remain.
+    NaN past active_splits and in the padded heads must never be read."""
+    torch.manual_seed(rows)
+    heads, h_padded, kv_splits, active, k_dim, v_dim = 12, 16, 32, 30, 512, 128
+    dev = "cuda"
+    lse = torch.full((rows, kv_splits, h_padded), 1000.0, device=dev)
+    acc = torch.full(
+        (rows, kv_splits, h_padded, k_dim), float("nan"), device=dev
+    ).bfloat16()
+    acc[:, :active, :heads] = torch.randint(
+        -256, 257, (rows, active, heads, k_dim), device=dev
+    ).bfloat16()
+    top = torch.randn(rows, 1, heads, device=dev) * 4
+    lse[:, :active, :heads] = top - 200.0
+    for t in range(rows):
+        for h in range(heads):
+            live = torch.randperm(active, device=dev)[: 1 << (t + h) % 5]
+            lse[t, live, h] = top[t, 0, h]
+    w_vc = (
+        torch.randint(-4, 5, (heads, v_dim, k_dim), device=dev)
+        .bfloat16()
+        .transpose(1, 2)
+    )
+    gate = (
+        torch.randn(rows, heads * v_dim, device=dev, dtype=torch.bfloat16)
+        if gated
+        else None
+    )
+
+    out = torch.empty(rows, heads, v_dim, device=dev, dtype=torch.bfloat16)
+    mla_reduce_v_absorb(
+        lse_partial=lse,
+        acc_partial=acc,
+        active_splits=active,
+        w_vc=w_vc,
+        out=out,
+        gate=gate,
+    )
+    latent = _reduce_reference(lse, acc, heads, active)
+    expected = _gated_absorb_reference(latent, w_vc, gate)
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.skipif(not _IS_GFX950, reason="the 16-row HIP split plan is gfx950-only")
+@pytest.mark.parametrize("seq", [1, 8, REDUCE_MAX_TOKENS, REDUCE_MAX_TOKENS + 1, 16])
+def test_value_projection_through_sparse_mla(seq):
+    """Kimi-K3.1 verify at TP8: served up to REDUCE_MAX_TOKENS rows (eager and graph
+    replay), declined past that. A served result may differ from the unfused
+    chain only by the latent's and the output's bf16 roundings."""
+    heads, v_dim = 12, 128
+    kv, _, q_nope, q_rope, idx = _scaled_kv_case(seq, heads, 2048, 8192, seed=seq)
+    sm_scale = 576**-0.5
+    torch.manual_seed(seq + 100)
+    w_vc = (
+        (torch.randn(heads, v_dim, 512, device="cuda") * 0.05)
+        .bfloat16()
+        .transpose(1, 2)
+    )
+    gate = torch.randn(seq, heads * v_dim, device="cuda", dtype=torch.bfloat16)
+    out = torch.full((seq, heads, v_dim), float("nan"), device="cuda").bfloat16()
+    request = MlaValueProjection(weight=w_vc, out=out, gate=gate)
+
+    def run():
+        return triton_sparse_mla_fwd(
+            q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, value_projection=request
+        )
+
+    if seq > REDUCE_MAX_TOKENS or seq >= tsm._HIP_SPLIT_MIN_ROWS:
+        # a request reused from a served call must not stay marked done
+        request.projected = True
+        run()
+        assert not request.projected
+        assert out.isnan().all()
+        return
+    # the LSE belongs to the latent, so a call that returns it is not projected
+    request.projected = True
+    with_lse = triton_sparse_mla_fwd(
+        q_nope,
+        q_rope,
+        kv,
+        idx.unsqueeze(1),
+        sm_scale,
+        return_lse=True,
+        value_projection=request,
+    )
+    assert not request.projected
+    assert out.isnan().all()
+    plain = triton_sparse_mla_fwd(
+        q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale, return_lse=True
+    )
+    assert torch.equal(with_lse[0], plain[0]) and torch.equal(with_lse[1], plain[1])
+    run()
+    assert request.projected
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    q_nope.normal_(0.0, 0.1)
+    gate.normal_()
+    out.fill_(float("nan"))
+    graph.replay()
+
+    latent = triton_sparse_mla_fwd(q_nope, q_rope, kv, idx.unsqueeze(1), sm_scale)[0]
+    y = _gated_absorb_reference(latent, w_vc, None)
+    expected = _gate_reference(y, gate).float()
+    s = torch.sigmoid(gate).float().view(expected.shape)
+    spread = torch.einsum("rhk,hkv->rhv", latent.float().abs(), w_vc.float().abs())
+    eps = 2.0**-7
+    bound = eps * s * (spread + y.float().abs()) + eps * expected.abs()
+    assert ((out.float() - expected).abs() <= bound).all()
 
 
 def _dcp_decode_table(dcp_size, topk, num_slots):
@@ -695,6 +846,386 @@ def test_dcp_partial_reads_the_indexer_local_slots():
     assert torch.equal(torch.isfinite(lse), finite)
     torch.testing.assert_close(lse[finite], lse_ref[finite], rtol=0, atol=1e-3)
     torch.testing.assert_close(o.float(), o_ref, rtol=0, atol=3e-2)
+
+
+def test_reduce_v_absorb_multitoken_gemv_and_validation():
+    """T=1 GEMV and the per-token kernel at T=7/10 match unfused reduce+absorb+gate,
+    and invalid shapes/strides/splits raise ValueError."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        mla_reduce_v_absorb,
+        reduce_covered,
+    )
+
+    H, K, N = 12, 512, 128
+    for w_transposed in (True, False):
+        w_vc = (
+            (torch.randn(H, N, K, device="cuda") * 0.05).bfloat16().transpose(1, 2)
+            if w_transposed
+            else (torch.randn(H, K, N, device="cuda") * 0.05).bfloat16()
+        )
+        for T, kv_splits, active_splits in (
+            (1, 16, 16),
+            (1, 8, 5),
+            (10, 8, 8),
+            (7, 8, 5),
+        ):
+            lse = torch.randn((T, kv_splits, 16), dtype=torch.float32, device="cuda")
+            acc = (torch.randn((T, kv_splits, 16, K), device="cuda") * 0.2).bfloat16()
+            gate = torch.randn((T, H * N), dtype=torch.bfloat16, device="cuda")
+            out = torch.empty((T, H, N), dtype=torch.bfloat16, device="cuda")
+            mla_reduce_v_absorb(lse, acc, active_splits, w_vc, out, gate=gate)
+
+            # Reference in fp32 with bf16 latent & bf16 sigmoid rounding
+            l_act = lse[:, :active_splits, :H]
+            l_max = l_act.max(dim=1, keepdim=True).values
+            w_s = torch.exp2(l_act - l_max)
+            w_s = w_s / w_s.sum(dim=1, keepdim=True).clamp(min=1e-30)
+            latent = (
+                (acc[:, :active_splits, :H, :].float() * w_s.unsqueeze(-1))
+                .sum(dim=1)
+                .bfloat16()
+            )
+            y = torch.einsum("bhk,hkn->bhn", latent.float(), w_vc.float()).bfloat16()
+            s = torch.sigmoid(gate.float()).bfloat16().view(T, H, N)
+            expected = (y.float() * s.float()).bfloat16()
+            spread = torch.einsum(
+                "bhk,hkn->bhn", latent.float().abs(), w_vc.float().abs()
+            )
+            eps = 2.0**-7
+            bound = (
+                eps * s.float() * (spread + y.float().abs())
+                + eps * expected.float().abs()
+                + 1e-4
+            )
+            assert ((out.float() - expected.float()).abs() <= bound).all()
+
+    # Validation guards: N=0, non-contiguous lse, active_splits > kv_splits
+    acc = torch.zeros((4, 8, 16, K), dtype=torch.bfloat16, device="cuda")
+    lse = torch.zeros((4, 8, 16), dtype=torch.float32, device="cuda")
+    w_zero = torch.zeros((H, K, 0), dtype=torch.bfloat16, device="cuda")
+    out_zero = torch.zeros((4, H, 0), dtype=torch.bfloat16, device="cuda")
+    assert not reduce_covered(
+        acc, H, w_zero, out_zero, lse_partial=lse, active_splits=8
+    )
+    w_ok = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
+    out_ok = torch.zeros((4, H, N), dtype=torch.bfloat16, device="cuda")
+    over = REDUCE_MAX_TOKENS + 1
+    assert not reduce_covered(
+        torch.zeros((over, 8, 16, K), dtype=torch.bfloat16, device="cuda"),
+        H,
+        w_ok,
+        torch.zeros((over, H, N), dtype=torch.bfloat16, device="cuda"),
+    )
+    with pytest.raises(ValueError):
+        mla_reduce_v_absorb(
+            torch.empty((4, 16, 8), device="cuda").transpose(1, 2),
+            acc,
+            8,
+            w_ok,
+            out_ok,
+        )
+    with pytest.raises(ValueError):
+        mla_reduce_v_absorb(
+            lse,
+            torch.empty((4, 8, K, 16), dtype=torch.bfloat16, device="cuda").transpose(
+                2, 3
+            ),
+            8,
+            w_ok,
+            out_ok,
+        )
+    with pytest.raises(ValueError):
+        mla_reduce_v_absorb(lse, acc, 9, w_ok, out_ok)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+@pytest.mark.parametrize("tokens", [1, REDUCE_MAX_TOKENS])
+def test_reduce_v_absorb_is_invariant_to_a_large_common_lse_offset(tokens):
+    """Merge weights depend only on LSE differences; adding 2**24 to two equal splits
+    must not change the output (log2(w_sum) added to the max would round away)."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import mla_reduce_v_absorb
+
+    H, K, N = 12, 512, 128
+    w_vc = (torch.randn(H, K, N, device="cuda") * 0.05).bfloat16()
+    lse = torch.zeros((tokens, 2, 16), dtype=torch.float32, device="cuda")
+    acc = (torch.randn((tokens, 2, 16, K), device="cuda") * 0.2).bfloat16()
+    base = torch.empty((tokens, H, N), dtype=torch.bfloat16, device="cuda")
+    shifted = torch.empty_like(base)
+    mla_reduce_v_absorb(lse, acc, 2, w_vc, base)
+    mla_reduce_v_absorb(lse + 2.0**24, acc, 2, w_vc, shifted)
+    assert torch.equal(base, shifted)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+def test_reduce_v_absorb_rejects_overlapping_output_views():
+    """Expanded outputs alias every token onto one slab, so tokens would race."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import mla_reduce_v_absorb
+
+    H, K, N, T = 12, 512, 128, 4
+    w_vc = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
+    lse = torch.zeros((T, 8, 16), dtype=torch.float32, device="cuda")
+    acc = torch.zeros((T, 8, 16, K), dtype=torch.bfloat16, device="cuda")
+    overlapping = torch.empty((1, H, N), dtype=torch.bfloat16, device="cuda").expand(
+        T, H, N
+    )
+    with pytest.raises(ValueError, match="contiguous"):
+        mla_reduce_v_absorb(lse, acc, 8, w_vc, overlapping)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+def test_absorb_outputs_are_contiguous_and_overlap_no_input():
+    """Both entry points refuse an expanded out and an out whose bytes overlap an
+    input, also through a DLPack import (its own storage base), and take an out
+    in another part of an input's storage."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        mla_reduce_v_absorb,
+        mla_v_absorb,
+        reduce_covered,
+    )
+
+    H, K, N, T = 12, 512, 128, 4
+    n_out = T * H * N
+    w_vc = torch.zeros((H, K, N), dtype=torch.bfloat16, device="cuda")
+    lse = torch.zeros((T, 8, 16), dtype=torch.float32, device="cuda")
+    acc = torch.zeros((T, 8, 16, K), dtype=torch.bfloat16, device="cuda")
+    expanded = torch.empty((1, H, N), dtype=torch.bfloat16, device="cuda").expand(
+        T, H, N
+    )
+    assert not reduce_covered(acc, H, w_vc, expanded, lse_partial=lse, active_splits=8)
+    imported = torch.from_dlpack(acc.reshape(-1)[1 : 1 + n_out]).view(T, H, N)
+    assert imported.untyped_storage().data_ptr() != acc.untyped_storage().data_ptr(), (
+        "the import must not share acc's storage base"
+    )
+    for on_acc in (acc.reshape(-1)[:n_out].view(T, H, N), imported):
+        assert not reduce_covered(
+            acc, H, w_vc, on_acc, lse_partial=lse, active_splits=8
+        )
+        with pytest.raises(ValueError, match="not covered"):
+            mla_reduce_v_absorb(lse, acc, 8, w_vc, on_acc)
+    on_w = w_vc.reshape(-1)[:n_out].view(T, H, N)
+    assert not reduce_covered(acc, H, w_vc, on_w, lse_partial=lse, active_splits=8)
+    pool = torch.zeros(lse.numel() + n_out, dtype=torch.float32, device="cuda")
+    pooled_lse = pool[: lse.numel()].view_as(lse)
+    halves = pool.view(torch.bfloat16)
+    for start, covered in ((2 * lse.numel() - 2, False), (2 * lse.numel(), True)):
+        out = halves[start : start + n_out].view(T, H, N)
+        assert covered == reduce_covered(
+            acc, H, w_vc, out, lse_partial=pooled_lse, active_splits=8
+        )
+    fresh = torch.empty((T, H, N), dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="share storage with its gate"):
+        mla_reduce_v_absorb(lse, acc, 8, w_vc, fresh, gate=fresh.view(T, H * N))
+
+    n_in = T * H * K
+    buf = torch.zeros(n_in + 2 * n_out, dtype=torch.bfloat16, device="cuda")
+    attn = buf[:n_in].view(T, H, K)
+    last = buf[n_in - 1 : n_in - 1 + n_out].view(T, H, N)
+    for on_attn in (last, torch.from_dlpack(last)):
+        with pytest.raises(ValueError, match="share storage"):
+            mla_v_absorb(attn, w_vc, on_attn)
+    gate = buf[n_in : n_in + n_out].view(T, H * N)
+    with pytest.raises(ValueError, match="share storage"):
+        mla_v_absorb(attn, w_vc, gate.view(T, H, N), gate)
+    beside = buf[n_in + n_out :].view(T, H, N)
+    assert mla_v_absorb(attn, w_vc, beside, gate) is beside
+
+
+def test_reduce_w_tile_fits_the_devices_shared_memory():
+    """gfx942 (64 KiB) halves the K tile gfx950 (160 KiB) takes at N block 128."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import _reduce_block_k
+
+    assert _reduce_block_k(512, 128, 160 << 10) == 512
+    assert _reduce_block_k(512, 128, 64 << 10) == 256
+    assert _reduce_block_k(512, 32, 64 << 10) == 512
+    assert _reduce_block_k(192, 128, 16 << 10) == 64
+
+
+def test_reduce_declines_more_splits_than_its_tile_holds():
+    """The reduce holds a [next_pow2(splits), BLOCK_K] tile, so 2049 splits at K 512
+    pass Triton's tensor limit; it takes at most REDUCE_MAX_SPLITS."""
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        REDUCE_MAX_SPLITS,
+        mla_reduce_v_absorb,
+        reduce_covered,
+    )
+
+    H, K, N, T, splits = 16, 512, 128, 2, 2 * REDUCE_MAX_SPLITS
+    w_vc = torch.randn((H, K, N), dtype=torch.bfloat16, device="cuda")
+    lse = torch.randn((T, splits, H), dtype=torch.float32, device="cuda")
+    acc = torch.randn((T, splits, H, K), dtype=torch.bfloat16, device="cuda")
+    out = torch.empty((T, H, N), dtype=torch.bfloat16, device="cuda")
+    assert not reduce_covered(acc, H, w_vc, out, lse_partial=lse)
+    assert not reduce_covered(
+        acc, H, w_vc, out, lse_partial=lse, active_splits=REDUCE_MAX_SPLITS + 1
+    )
+    with pytest.raises(ValueError, match="not covered"):
+        mla_reduce_v_absorb(lse, acc, REDUCE_MAX_SPLITS + 1, w_vc, out)
+    assert reduce_covered(
+        acc, H, w_vc, out, lse_partial=lse, active_splits=REDUCE_MAX_SPLITS
+    )
+    mla_reduce_v_absorb(lse, acc, REDUCE_MAX_SPLITS, w_vc, out)
+    torch.cuda.synchronize()
+
+
+def test_weight_offsets_must_fit_the_kernels_int32_index_math():
+    """The kernels index w_vc with int32 products of its strides, so a view whose
+    farthest element is 2**31 or more elements away is not covered."""
+    from types import SimpleNamespace
+
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        _offsets_fit_i32,
+        weight_covered,
+    )
+
+    def view(head_stride):
+        return SimpleNamespace(shape=(3, 64, 32), stride=lambda: (head_stride, 32, 1))
+
+    # (64 - 1) * 32 + (32 - 1) elements within a head
+    within = 63 * 32 + 31
+    assert _offsets_fit_i32(view((2**31 - 1 - within) // 2))
+    assert not _offsets_fit_i32(view((2**31 - 1 - within) // 2 + 1))
+    assert not _offsets_fit_i32(view(2**30))
+    w_vc = torch.zeros((3, 32, 64), dtype=torch.bfloat16, device="cuda")
+    assert weight_covered(w_vc.transpose(1, 2), 3, 64)
+
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import covered, gate_covered
+
+    class View:
+        """A bf16 view the predicates can inspect without backing storage."""
+
+        dtype = torch.bfloat16
+        device = torch.device("cuda", torch.cuda.current_device())
+
+        def __init__(self, shape, strides=None, base=0):
+            self.shape = torch.Size(shape)
+            if strides is None:
+                strides, step = [], 1
+                for n in reversed(shape):
+                    strides.insert(0, step)
+                    step *= n
+            self._strides, self._base = tuple(strides), base
+
+        def dim(self):
+            return len(self.shape)
+
+        def stride(self, d=None):
+            return self._strides if d is None else self._strides[d]
+
+        def is_contiguous(self):
+            return self._strides == View(self.shape)._strides
+
+        def numel(self):
+            return self.shape.numel()
+
+        def element_size(self):
+            return 2
+
+        def data_ptr(self):
+            return self._base
+
+    heads, k, v_dim, rows = 3, 64, 32, 5
+    w_ok = torch.zeros((heads, k, v_dim), dtype=torch.bfloat16, device="cuda")
+    far = 2**29
+    assert not covered(View((rows, heads, k), (far, k, 1)), w_ok)
+    assert covered(View((rows, heads, k), (heads * k, k, 1)), w_ok)
+    assert not gate_covered(View((rows, heads * v_dim), (far, 1)), rows, heads, v_dim)
+    assert gate_covered(
+        View((rows, heads * v_dim), (heads * v_dim, 1)), rows, heads, v_dim
+    )
+
+    # The public predicates, not only the helper, reject an oversized weight.
+    big_heads = 2**31 // (k * v_dim) + 1
+    assert not weight_covered(View((big_heads, k, v_dim)), big_heads, k)
+    assert weight_covered(View((big_heads - 1, k, v_dim)), big_heads - 1, k)
+
+    # A contiguous out is no proof its offsets fit: 10 x 32768 x 8192 passes 2**31.
+    from sglang.kernels.ops.attention.dsa.mla_v_absorb import (
+        mla_v_absorb,
+        reduce_covered,
+    )
+
+    tokens, wide_heads, k_dim = REDUCE_MAX_TOKENS, 32768, 64
+    acc = View((tokens, 1, wide_heads, k_dim), base=1 << 40)
+    for n, fits in ((4096, True), (8192, False)):
+        w_bcast = View((wide_heads, k_dim, n), (0, n, 1), base=1 << 41)
+        out = View((tokens, wide_heads, n), base=1 << 42)
+        assert reduce_covered(acc, wide_heads, w_bcast, out) == fits, n
+        if not fits:
+            x = View((tokens, wide_heads, k_dim), base=1 << 43)
+            with pytest.raises(ValueError, match="int32 offsets"):
+                mla_v_absorb(x, w_bcast, out)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+@pytest.mark.parametrize("heads,tokens", [(12, 8), (12, 16), (96, 48)])
+def test_mla_v_absorb_fused_gate_keeps_both_bf16_roundings(heads, tokens):
+    """The fused output gate rounds to BF16 twice, as absorb then x * sigmoid(gate),
+    for typical, extreme-magnitude and non-finite gate inputs."""
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    x = torch.randn(tokens, heads, 512, dtype=torch.bfloat16, device=device)
+    w = torch.randn(heads, 512, 128, dtype=torch.bfloat16, device=device) * 0.05
+    gate = torch.randn(tokens, heads * 128, dtype=torch.bfloat16, device=device)
+    edge = torch.tensor(
+        [
+            0.0,
+            -0.0,
+            20.0,
+            -20.0,
+            100.0,
+            -100.0,
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ],
+        dtype=torch.bfloat16,
+        device=device,
+    )
+    gate[0, : edge.numel()] = edge
+    out_ref = torch.empty(tokens, heads, 128, dtype=torch.bfloat16, device=device)
+    out_got = torch.empty_like(out_ref)
+    mla_v_absorb(x, w, out_ref)
+    ref = (out_ref.view(tokens, heads * 128) * torch.sigmoid(gate)).view(
+        tokens, heads, 128
+    )
+    mla_v_absorb(x, w, out_got, gate=gate)
+    nan_ref = torch.isnan(ref)
+    assert torch.equal(nan_ref, torch.isnan(out_got))
+    assert torch.equal(
+        ref[~nan_ref].view(torch.uint16), out_got[~nan_ref].view(torch.uint16)
+    ), f"mismatch at H={heads}, T={tokens}"
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
+def test_mla_v_absorb_fused_gate_hip_graph_replay():
+    """The gated absorb must capture into a HIP graph and match eager outputs
+    after its inputs are mutated in place before the replay."""
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    tokens, heads, v_dim = 8, 12, 128
+    x = torch.randn(tokens, heads, 512, dtype=torch.bfloat16, device=device)
+    w = torch.randn(heads, 512, v_dim, dtype=torch.bfloat16, device=device) * 0.05
+    out_gate = torch.randn(tokens, heads * v_dim, dtype=torch.bfloat16, device=device)
+    v_out = torch.empty(tokens, heads, v_dim, dtype=torch.bfloat16, device=device)
+
+    mla_v_absorb(x, w, v_out, gate=out_gate)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        mla_v_absorb(x, w, v_out, gate=out_gate)
+
+    x.normal_(0.0, 1.0)
+    out_gate.normal_(0.0, 1.0)
+    v_out.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+
+    v_mid = torch.empty_like(v_out)
+    mla_v_absorb(x, w, v_mid)
+    v_ref = (v_mid.view(tokens, heads * v_dim) * torch.sigmoid(out_gate)).view(
+        tokens, heads, v_dim
+    )
+    assert torch.equal(v_out, v_ref)
 
 
 if __name__ == "__main__":
