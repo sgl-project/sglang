@@ -807,8 +807,9 @@ ENV CARGO_BUILD_JOBS=4
 RUN pip uninstall -y sgl_kernel sglang
 
 # Obtain sglang source: copied from the build context (BRANCH_TYPE=local) or git clone.
-COPY --from=local_src /src /tmp/local_src
-RUN if [ "$BRANCH_TYPE" = "local" ]; then \
+# Bind-mounted because a COPY would keep the whole checkout, .git included, in its own layer.
+RUN --mount=type=bind,from=local_src,source=/src,target=/tmp/local_src \
+    if [ "$BRANCH_TYPE" = "local" ]; then \
          echo "Using local source (BRANCH_TYPE=local)."; \
          cp -r /tmp/local_src sglang; \
        else \
@@ -823,7 +824,6 @@ RUN if [ "$BRANCH_TYPE" = "local" ]; then \
             fi \
          && cd ..; \
        fi \
-    && rm -rf /tmp/local_src \
     && cd sglang \
     && cd python/sglang/kernels/aot \
     && rm -f pyproject.toml \
