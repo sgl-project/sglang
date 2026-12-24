@@ -75,9 +75,6 @@ NIGHTLY_1_GPU_MUSA_CASES: list[DiffusionTestCase] = [
         DiffusionServerArgs(
             model_path=hf_cached_model("Qwen/Qwen-Image-Layered"),
             modality="image",
-            # The pinned GitHub input is about 1.9 MiB and can stream slowly
-            # on the MUSA runner. Keep the direct-URL coverage, but give the
-            # server enough time to receive the complete body.
             extras=["--media-url-timeout", "120"],
         ),
         MULTI_FRAME_I2I_sampling_params,
