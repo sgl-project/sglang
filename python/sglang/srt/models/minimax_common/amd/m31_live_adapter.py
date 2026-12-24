@@ -152,27 +152,30 @@ def try_prepare(attn, x, pos, batch):
         return None
     fused, writer, trig, unit = constants(cs)
     slots = slots.long()
-    q = torch.empty((n, 2048), device=device, dtype=torch.bfloat16)
-    iq = torch.empty((n, 128), device=device, dtype=torch.float8_e4m3fn)
-    targets = (*weights, trig, pos.long(), slots, slots, main, index, unit, unit, q, iq)
+    targets = (*weights, trig, pos.long(), slots, slots, main, index, unit, unit)
     eps = attn.q_norm.variance_epsilon
-    if not (
-        _can_fuse(x, proj, n, eps)
-        and fused.mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
-            x.codes, x.scales, proj.weight, proj.weight_scale_inv, n, targets, eps
-        )
-    ):
-        raw = attn.fused_qkv_index_proj(x)
-        if (
-            raw.shape != (n, 2560)
-            or raw.dtype != torch.bfloat16
-            or not raw.is_contiguous()
+    if _can_fuse(x, proj, n, eps):
+        q = torch.empty((n, 2048), device=device, dtype=torch.bfloat16)
+        iq = torch.empty((n, 128), device=device, dtype=torch.float8_e4m3fn)
+        if fused.mxfp8_qkv_norm_rope_nvfp4_insert_sglang(
+            x.codes,
+            x.scales,
+            proj.weight,
+            proj.weight_scale_inv,
+            n,
+            (*targets, q, iq),
+            eps,
         ):
-            raise RuntimeError("Expected contiguous BF16 projection")
-        writer.run_writer(
-            raw, targets, eps, q_hpw=2, nw=2, vec_kv_store=True, kv_first=True
-        )
+            attn._mark_sparse_kv_cached_by_fusion(batch, lid)
+            # Only the fused projection may omit the three BF16 side outputs.
+            placeholder = q.new_empty((n, 128))
+            return q, placeholder, placeholder, iq, placeholder
+
+    raw = attn.fused_qkv_index_proj(x)
+    if raw.shape != (n, 2560) or raw.dtype != torch.bfloat16 or not raw.is_contiguous():
+        raise RuntimeError("Expected contiguous BF16 projection")
+    outputs = writer.run_writer(
+        raw, targets, eps, q_hpw=2, nw=2, vec_kv_store=True, kv_first=True
+    )
     attn._mark_sparse_kv_cached_by_fusion(batch, lid)
-    # forward_core reshapes these rows. The backend consumes the cache directly.
-    placeholder = q.new_empty((n, 128))
-    return q, placeholder, placeholder, iq, placeholder
+    return outputs
