@@ -1,18 +1,17 @@
 """Shared forward metadata for MLU attention backends."""
 
 from collections.abc import Callable
-from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, TypeVar, overload
 
+import msgspec
 import torch
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
-@dataclass
-class ForwardMetadata:
+class ForwardMetadata(msgspec.Struct):
     """Per-forward attention state shared across decoder layers.
 
     Keep one metadata class per backend as it grows, with optional or defaulted
