@@ -20,6 +20,8 @@ import unittest
 from unittest.mock import patch
 
 import torch
+from huggingface_hub import hf_hub_download
+from safetensors import safe_open
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from sglang.srt.entrypoints.engine import Engine
@@ -311,6 +313,73 @@ class TestCausalLMScoring(CustomTestCase):
         torch.testing.assert_close(torch.tensor(after), torch.tensor(without))
         self.assertIsNotNone(
             self.engine.tokenizer_manager.positional_embeds_transport._pool
+        )
+
+
+class TestQwen35ScoreEmbeddingOverride(CustomTestCase):
+    MODEL = "Qwen/Qwen3.5-0.8B"
+    REVISION = "2fc06364715b967f1860aea9cf38778875588b17"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = Engine(
+            model_path=cls.MODEL,
+            revision=cls.REVISION,
+            enable_multimodal=True,
+            disable_radix_cache=True,
+            disable_cuda_graph=True,
+            disable_prefill_cuda_graph=True,
+            context_length=1024,
+        )
+        cls.addClassCleanup(cls.engine.shutdown)
+
+    def test_token_embedding_override_matches_replacement_prompt(self):
+        """A text-only score uses the supplied embedding, not the placeholder row."""
+        tokenizer = AutoTokenizer.from_pretrained(self.MODEL, revision=self.REVISION)
+
+        def ids(text):
+            return tokenizer.encode(text, add_special_tokens=False)
+
+        (placeholder,) = ids(" France")
+        (replacement,) = ids(" Germany")
+        (paris,) = ids(" Paris")
+        (berlin,) = ids(" Berlin")
+        shard = hf_hub_download(
+            self.MODEL,
+            "model.safetensors-00001-of-00001.safetensors",
+            revision=self.REVISION,
+            local_files_only=True,
+        )
+        with safe_open(shard, framework="pt", device="cpu") as checkpoint:
+            embedding = checkpoint.get_slice(
+                "model.language_model.embed_tokens.weight"
+            )[replacement].clone()
+
+        prefix = ids("The capital of")
+        kwargs = dict(
+            items=[ids(" is")],
+            label_token_ids=[paris, berlin],
+            return_token_logprobs=True,
+        )
+        original = self.engine.score(query=[*prefix, placeholder], **kwargs)
+        expected = self.engine.score(query=[*prefix, replacement], **kwargs)
+        overridden = self.engine.score(
+            query=[*prefix, placeholder],
+            embed_override_token_id=placeholder,
+            query_embed_overrides=[embedding],
+            **kwargs,
+        )
+
+        original_logprobs = torch.tensor(original.token_logprobs)
+        expected_logprobs = torch.tensor(expected.token_logprobs)
+        self.assertGreater(
+            (original_logprobs - expected_logprobs).abs().max().item(), 0.1
+        )
+        torch.testing.assert_close(
+            torch.tensor(overridden.token_logprobs),
+            expected_logprobs,
+            atol=0.02,
+            rtol=0,
         )
 
 
