@@ -261,6 +261,19 @@ def _shared_graph_table(
     key = (str(device), kind, group)
     table = _shared_graph_tables.get(key)
     if table is None or table.shape[0] < rows or table.shape[1] != cols:
+        if table is not None:
+            # Graphs captured against the old table hold it, so from here the
+            # sharing, and the saving, only covers what is built after it.
+            logger.info(
+                "DSA %s graph table regrown from %dx%d to %dx%d on %s; graphs "
+                "captured against the previous one keep it alive",
+                kind,
+                table.shape[0],
+                table.shape[1],
+                rows,
+                cols,
+                device,
+            )
         table = torch.zeros(rows, cols, dtype=torch.int32, device=device)
         _shared_graph_tables[key] = table
     return table[:rows]
