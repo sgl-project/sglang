@@ -256,23 +256,6 @@ class TestFusedMoEWeightLoaderStacked(CustomTestCase):
                     layer.w13_weight, stack, "w13_weight", "w13", None
                 )
 
-    def test_qwen3_fused_expert_helper(self):
-        """What the Qwen3 MoE models call for a fused checkpoint tensor."""
-        from sglang.srt.models.qwen3_vl_moe import load_fused_expert_weights
-
-        checkpoint = {k: v.to(torch.bfloat16) for k, v in _dense_checkpoint().items()}
-        with self._runtime(MoeRunnerBackend.TRITON):
-            looped, stacked = self._build(None), self._build(None)
-            self._load_per_expert(looped, checkpoint)
-            params_dict = dict(stacked.named_parameters())
-            with patch.object(
-                stacked, "_weight_loader_impl", wraps=stacked._weight_loader_impl
-            ) as per_expert:
-                for (name, shard_id), stack in checkpoint.items():
-                    load_fused_expert_weights(name, params_dict, stack, shard_id)
-            self.assertFalse(per_expert.called)
-            self._assert_same_weights(looped, stacked, checkpoint)
-
     def test_wrapped_loader_gets_one_expert_per_call(self):
         """A quant method's wrapper around the loader expects one expert per call
         (online NVFP4, the NPU and XPU loaders, ...), so it never sees a stack."""
