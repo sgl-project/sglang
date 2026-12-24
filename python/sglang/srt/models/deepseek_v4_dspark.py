@@ -28,6 +28,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hf_transformers import get_rope_config
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -84,6 +85,7 @@ from sglang.srt.models.dspark import (
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_platform,
 )
@@ -91,6 +93,10 @@ from sglang.srt.speculative.dspark_components.dspark_config import (
     builds_confidence_head,
     get_dspark_sample_from_anchor,
     parse_dspark_draft_config,
+)
+from sglang.srt.speculative.ragged_verify import (
+    RaggedVerifyMode,
+    read_ragged_verify_mode,
 )
 from sglang.srt.utils import is_gfx1250_supported, is_npu
 
@@ -566,6 +572,26 @@ def _dspark_stage_config(config: DeepSeekV4Config) -> DeepSeekV4Config:
     return stage_config
 
 
+def _build_main_projection(
+    config: DeepSeekV4Config,
+    num_target_layers: int,
+    quant_config: Optional[QuantizationConfig],
+    prefix: str,
+) -> tuple[ReplicatedLinear, RMSNorm]:
+    if num_target_layers <= 0:
+        raise ValueError("DSpark needs target layers for the target-hidden projection.")
+    return (
+        ReplicatedLinear(
+            config.hidden_size * num_target_layers,
+            config.hidden_size,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("main_proj", prefix),
+        ),
+        RMSNorm(config.hidden_size, eps=config.rms_norm_eps),
+    )
+
+
 class DSparkV4StageMixin:
     def __init__(
         self,
@@ -598,18 +624,9 @@ class DSparkV4StageMixin:
         self.dim = config.hidden_size
 
         if stage_id == 0:
-            if num_target_layers <= 0:
-                raise ValueError(
-                    "DSpark needs target layers for the target-hidden projection."
-                )
-            self.main_proj = ReplicatedLinear(
-                config.hidden_size * num_target_layers,
-                config.hidden_size,
-                bias=False,
-                quant_config=quant_config,
-                prefix=add_prefix("main_proj", prefix),
+            self.main_proj, self.main_norm = _build_main_projection(
+                config, num_target_layers, quant_config, prefix
             )
-            self.main_norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
         if stage_id == num_stages - 1:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -676,6 +693,84 @@ def _uses_stage_local_draft_weights() -> bool:
     return _model_ops is not None and _model_ops.uses_stage_local_draft_weights()
 
 
+def _use_prefill_kv_only(config: DeepSeekV4Config) -> bool:
+    if not envs.SGLANG_DSV4_DSPARK_PREFILL_KV_ONLY.get() or (
+        get_disagg().disaggregation_mode != "prefill"
+    ):
+        return False
+    # An idle attention-DP rank can still participate in a draft forward.
+    if (
+        not get_platform().is_cuda
+        or config.model_type != "deepseek_v4"
+        or get_parallel().tp_size != 1
+        or get_parallel().attn_dp_enabled
+        or read_ragged_verify_mode() is not RaggedVerifyMode.STATIC
+    ):
+        raise ValueError(
+            "SGLANG_DSV4_DSPARK_PREFILL_KV_ONLY requires CUDA DeepSeek-V4 "
+            "PD prefill with TP1, no attention DP and SGLANG_RAGGED_VERIFY_MODE=static"
+        )
+    return True
+
+
+class DSparkV4KVAttention(nn.Module):
+    """Only the attention state read by project_commit_kv and store_commit_kv."""
+
+    def __init__(
+        self,
+        config: DeepSeekV4Config,
+        layer_id: int,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        self.layer_id = layer_id
+        self.eps = config.rms_norm_eps
+        self.wkv = ReplicatedLinear(
+            config.hidden_size,
+            config.head_dim,
+            bias=False,
+            quant_config=quant_config,
+            prefix=add_prefix("wkv", prefix),
+        )
+        self.kv_norm = RMSNorm(config.head_dim, eps=self.eps)
+
+        # DSparkAttention uses pure SWA RoPE even for compressed target layers.
+        from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
+
+        theta, scaling = get_rope_config(config)
+        scaling = scaling or {}
+        freqs_cis = precompute_freqs_cis(
+            dim=config.qk_rope_head_dim,
+            seqlen=config.max_position_embeddings,
+            original_seq_len=0,
+            base=theta,
+            factor=scaling.get("factor", 1.0),
+            beta_fast=scaling.get("beta_fast", 32),
+            beta_slow=scaling.get("beta_slow", 1),
+        )
+        self.register_buffer("freqs_cis", freqs_cis, persistent=False)
+
+
+class DSparkV4KVStage(nn.Module):
+    def __init__(
+        self,
+        config: DeepSeekV4Config,
+        layer_id: int,
+        num_target_layers: int,
+        quant_config: Optional[QuantizationConfig],
+        prefix: str,
+    ) -> None:
+        super().__init__()
+        self.self_attn = DSparkV4KVAttention(
+            config, layer_id, quant_config, add_prefix("self_attn", prefix)
+        )
+        if layer_id == 0:
+            self.main_proj, self.main_norm = _build_main_projection(
+                config, num_target_layers, quant_config, prefix
+            )
+
+
 class DeepseekV4ForCausalLMDSpark(nn.Module):
     draft_parallel_spec = DraftParallelSpec(tp_execution=DraftTPExecution.TARGET_LAYOUT)
 
@@ -713,7 +808,10 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.config = config
         self.quant_config = quant_config
         self.uses_own_vocab_modules = _uses_stage_local_draft_weights()
-        self.num_fused_shared_experts = get_num_fused_shared_experts()
+        self.prefill_kv_only = _use_prefill_kv_only(config)
+        self.num_fused_shared_experts = (
+            0 if self.prefill_kv_only else get_num_fused_shared_experts()
+        )
 
         dspark_config = parse_dspark_draft_config(draft_hf_config=config)
         if not dspark_config.require_markov():
@@ -743,6 +841,29 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
 
         self.start_layer = 0
         self.end_layer = self.num_stages
+        if self.prefill_kv_only:
+            self.stages = nn.ModuleList(
+                DSparkV4KVStage(
+                    config=config,
+                    layer_id=stage_id,
+                    num_target_layers=self.num_target_features,
+                    quant_config=quant_config,
+                    prefix=add_prefix(f"stages.{stage_id}", prefix),
+                )
+                for stage_id in range(self.num_stages)
+            )
+            self.markov_head = self.confidence_head = None
+            self.embed_tokens = self.lm_head = None
+            # Resolve names once, before loading or quantization can change the
+            # parameter set. Both shard selection and mmap readers use this rule.
+            self._kv_parameter_names = frozenset(
+                name for name, _ in self.named_parameters()
+            )
+            self.is_unused_checkpoint_weight = self._is_unused_prefill_weight
+            self.filter_safetensors_by_name = True
+            logger.info("DSpark V4 prefill loading only KV projections and norms")
+            return
+
         use_multi_stream = (
             (
                 envs.SGLANG_OPT_USE_MULTI_STREAM_OVERLAP.get()
@@ -834,6 +955,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     def attach_shared_modules(
         self, *, embed_tokens: nn.Module, lm_head: nn.Module
     ) -> None:
+        if self.prefill_kv_only:
+            return
         if not self.uses_own_vocab_modules:
             if lm_head_vp_spans_replicas():
                 raise ValueError(
@@ -957,6 +1080,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
 
     def forward_embed(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.prefill_kv_only:
+            raise RuntimeError("The prefill KV injector cannot run draft decoding.")
         if self.embed_tokens is None:
             raise ValueError(
                 "DeepseekV4ForCausalLMDSpark requires the target embed_tokens "
@@ -976,6 +1101,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         get_embedding: bool = False,
         pp_proxy_tensors=None,
     ) -> LogitsProcessorOutput:
+        if self.prefill_kv_only:
+            raise RuntimeError("The prefill KV injector cannot run draft decoding.")
         if not _is_cuda:
             return self._forward_impl(input_ids, positions, forward_batch, input_embeds)
         from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
@@ -1083,8 +1210,28 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             markov_head=self.markov_head,
         )
 
+    def _is_unused_prefill_weight(self, name: str) -> bool:
+        if not name.startswith("mtp."):
+            return True
+        return self._remap_dspark_weight_name(name) not in self._kv_parameter_names
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = dict(self.named_parameters())
+        if self.prefill_kv_only:
+            # No WO dequantization, expert mapping or mHC caches on this path.
+            for name, weight in weights:
+                param = params_dict.pop(self._remap_dspark_weight_name(name), None)
+                if param is not None:
+                    weight_loader = getattr(
+                        param, "weight_loader", default_weight_loader
+                    )
+                    weight_loader(param, weight)
+            if params_dict:
+                raise ValueError(
+                    f"Missing DSpark V4 prefill KV weights: {sorted(params_dict)}"
+                )
+            return
+
         loaded_params = set()
 
         weights = _dequant_fp8_wo_a_streaming(weights)
@@ -1176,6 +1323,8 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
+        if self.prefill_kv_only:
+            return
         for stage in self.stages:
             stage.refresh_mhc_norm_weight_cache()
 

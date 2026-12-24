@@ -634,6 +634,13 @@ class DefaultModelLoader(BaseModelLoader):
         extra weights; the model's load_weights still owns mapping and loading.
         """
 
+        filter_safetensors_by_name: bool = False
+        """Also apply is_unused_weight inside mixed shards before get_tensor.
+
+        Opt in only for sparse reads with a thread-safe predicate. Whole-file
+        prefetch would read the skipped tensors into the page cache.
+        """
+
         @classmethod
         def init_new(cls, model_config: ModelConfig, model):
             return cls(
@@ -649,6 +656,9 @@ class DefaultModelLoader(BaseModelLoader):
                     model, "safetensors_index_file", SAFE_WEIGHTS_INDEX_NAME
                 ),
                 is_unused_weight=getattr(model, "is_unused_checkpoint_weight", None),
+                filter_safetensors_by_name=getattr(
+                    model, "filter_safetensors_by_name", False
+                ),
             )
 
     @dataclasses.dataclass(frozen=True)
@@ -827,13 +837,18 @@ class DefaultModelLoader(BaseModelLoader):
 
         return hf_folder, hf_weights_files, use_safetensors
 
-    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
+    def _unused_checkpoint_weight(
+        self, source: Source
+    ) -> Optional[Callable[[str], bool]]:
         # Prefixing and draft layer remapping happen after file iteration.
         if source.prefix or self.load_config.draft_model_idx is not None:
-            return files
+            return None
+        return source.is_unused_weight
+
+    def _select_safetensors_files(self, source: Source, files: List[str]) -> List[str]:
         return filter_safetensors_files_by_weight_name(
             hf_weights_files=files,
-            is_unused_weight=source.is_unused_weight,
+            is_unused_weight=self._unused_checkpoint_weight(source),
         )
 
     def _get_weights_iterator(
@@ -881,6 +896,21 @@ class DefaultModelLoader(BaseModelLoader):
             if source.model_config is not None
             else None
         )
+        tensor_filter = None
+        if source.filter_safetensors_by_name:
+            if (
+                not use_safetensors
+                or self.load_config.load_format
+                not in (LoadFormat.AUTO, LoadFormat.SAFETENSORS)
+                or get_model().weight_loader_disable_mmap
+                or row_fp8_precision in ("fp8", "nvfp4")
+            ):
+                raise ValueError(
+                    "Per-tensor filtering requires the standard mmap safetensors "
+                    "reader with --load-format auto or safetensors"
+                )
+            tensor_filter = self._unused_checkpoint_weight(source)
+
         apply_w8a8 = (
             should_apply_row_fp8_w8a8_corrections(
                 row_fp8_precision, source.model_config.quantization
@@ -913,14 +943,16 @@ class DefaultModelLoader(BaseModelLoader):
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
-            if configured_prefetch is None:
+            if tensor_filter is not None:
+                configured_prefetch = False
+            elif configured_prefetch is None:
                 configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )
             concurrent_prefetch_active = (
                 startup_prefetch_active or start_iterator_prefetch
-            )
+            ) and tensor_filter is None
             prefetch_num_threads = get_model().weight_loader_prefetch_num_threads
             weight_loader_drop_cache_after_load = (
                 get_model().weight_loader_drop_cache_after_load
@@ -1001,6 +1033,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    is_unused_weight=tensor_filter,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -1014,6 +1047,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    is_unused_weight=tensor_filter,
                 )
 
         else:
@@ -1131,7 +1165,12 @@ class DefaultModelLoader(BaseModelLoader):
                 "Startup weight-loading overlap requires safetensors checkpoints"
             )
         weight_files = sorted(
-            {path for source in resolved_sources for path in source.weight_files}
+            {
+                path
+                for source in resolved_sources
+                if not source.source.filter_safetensors_by_name
+                for path in source.weight_files
+            }
         )
         return _prefetch_all_checkpoints(weight_files, num_threads=num_threads)
 
