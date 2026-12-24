@@ -160,9 +160,29 @@ class LowPassFilter1d(nn.Module):
         self.padding_mode = padding_mode
         filter = kaiser_sinc_filter1d(cutoff, half_width, kernel_size)
         self.register_buffer("filter", filter)
+        self._sgl_gate = None
 
     # Input [B, C, T]
     def forward(self, x):
+        if (
+            self._sgl_gate is not None
+            and self._sgl_gate.enabled
+            and current_platform.is_cuda()
+            and not current_platform.is_rocm()
+            and x.is_cuda
+            and x.ndim == 3
+            and x.shape[2] > 0
+            and x.dtype == self.filter.dtype == torch.float32
+            and self.stride == 2
+            and self.kernel_size == 12
+            and self.padding
+            and self.padding_mode == "replicate"
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.diffusion import alias_free_downsample1d_s2_k12
+
+            return alias_free_downsample1d_s2_k12(x, self.filter)
         _, C, _ = x.shape
 
         if self.padding:
@@ -197,8 +217,53 @@ class UpSample1d(nn.Module):
             kernel_size=self.kernel_size,
         )
         self.register_buffer("filter", filter)
+        self._sgl_gate = None
+
+    def _forward_polyphase(self, x):
+        batch, channels, _ = x.shape
+        taps = self.kernel_size // self.stride
+        weight = (
+            self.filter.reshape(1, 1, taps, self.stride)
+            .permute(0, 3, 1, 2)
+            .flip(-1)
+            .expand(channels, -1, -1, -1)
+            .reshape(channels * self.stride, 1, taps)
+        )
+        x = F.pad(x, (self.pad, self.pad), mode="replicate")
+        out = F.conv1d(x, weight, padding=taps - 1, groups=channels)
+        out = (
+            out.reshape(batch, channels, self.stride, -1)
+            .transpose(2, 3)
+            .reshape(batch, channels, -1)
+        )
+        out.mul_(self.ratio)
+        return out[..., self.pad_left : -self.pad_right]
 
     def forward(self, x):
+        if (
+            self._sgl_gate is not None
+            and self._sgl_gate.enabled
+            and current_platform.is_cuda()
+            and not current_platform.is_rocm()
+            and x.is_cuda
+            and x.ndim == 3
+            and x.shape[2] > 0
+            and x.dtype == self.filter.dtype == torch.float32
+            and self.ratio == 2
+            and self.kernel_size == 12
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+        ):
+            from sglang.kernels.ops.diffusion import alias_free_upsample1d_r2_k12
+
+            return alias_free_upsample1d_r2_k12(x, self.filter)
+        if (
+            x.device.type == "npu"
+            and x.dtype == self.filter.dtype == torch.float32
+            and self.ratio == 2
+            and self.kernel_size == 12
+        ):
+            return self._forward_polyphase(x)
         _, C, _ = x.shape
 
         x = F.pad(x, (self.pad, self.pad), mode="replicate")
