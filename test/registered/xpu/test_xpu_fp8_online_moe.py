@@ -60,6 +60,9 @@ class _StubFusedMoE(torch.nn.Module):
         super().__init__()
         self.moe_tp_size = tp_size
         self.moe_tp_rank = tp_rank
+        # weight_loader_fused narrows fused [E_global, ...] checkpoints under EP (#57228).
+        self.moe_ep_size = ep_size
+        self.moe_ep_rank = ep_rank
         self.num_local_experts = NUM_EXPERTS
         self._num_local_routed = NUM_EXPERTS
         self._num_global_routed = NUM_EXPERTS * ep_size
