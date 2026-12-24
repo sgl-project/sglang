@@ -275,13 +275,14 @@ class TestPrebuiltBatchHonoursCap(CustomTestCase):
             model_config=None,
             enable_overlap=False,
             spec_algorithm=None,
+            device="cpu",
             sampling_params_pool=SimpleNamespace(admit=lambda reqs: None),
             disagg_decode_admit_cap=_cap(k=1),
         )
         with (
             patch(
                 "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
-                side_effect=lambda reqs, *args: MagicMock(reqs=reqs),
+                side_effect=lambda reqs, *args, **kwargs: MagicMock(reqs=reqs),
             ),
             patch("sglang.srt.disaggregation.decode.set_time_batch"),
         ):
