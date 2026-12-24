@@ -293,6 +293,8 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
     supports_role_switch = True
     # Bootstrap thread defers the ABORT ack until the transfer worker drains.
     supports_deferred_decode_kv_release = True
+    # _on_transfer drops a repeat.
+    accepts_repeated_control = True
     # send_kvcache_page_row_slice / send_kvcache_slice and maybe_send_extra.
     supports_minimax_heterogeneous_tp = True
     # Packs main KV and index K; only on a prefill rank with pools of page rows.
@@ -4513,6 +4515,14 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             self._reject_decode_without_fan_in(
                 mooncake_session_id, required_dst_info_num
             )
+        if not self._admits_destinations(room, info.endpoint, info.dst_port):
+            return
+        if (
+            self.deferred_bootstrap is not None
+            and mooncake_session_id in self.transfer_infos.get(room, ())
+        ):
+            # Decode repeated them; the transfer may already be running.
+            return
         self._record_transfer_info(
             room, mooncake_session_id, info, required_dst_info_num
         )
