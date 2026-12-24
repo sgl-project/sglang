@@ -925,6 +925,31 @@ class MiniMaxM3MoE(nn.Module):
                         pre_quant=pre_quant,
                     )
                 current_stream.wait_stream(self.alt_stream)
+            elif (
+                self.router_quant_overlap
+                and self.shared_experts is not None
+                and self.alt_stream is not None
+                and self.tp_size <= 4
+                and not defer_finalize
+                and not torch.compiler.is_compiling()
+                and not is_in_tc_piecewise_cuda_graph()
+                and not get_is_capture_mode()
+                # On B300, stream overhead outweighed overlap below 16K rows at TP4.
+                and hidden_states.shape[0] >= 16_384
+            ):
+                # Only overlap the read-only router with the shared MLP.
+                # Routed experts may overwrite hidden_states in place.
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                shared_output = self._forward_shared_experts(hidden_states)
+                with torch.cuda.stream(self.alt_stream):
+                    logits = self._compute_router_logits(hidden_states)
+                    topk_output = self.topk(hidden_states, logits)
+                current_stream.wait_stream(self.alt_stream)
+                for tensor in topk_output:
+                    if isinstance(tensor, torch.Tensor):
+                        tensor.record_stream(current_stream)
+                final_hidden_states = self.experts(hidden_states, topk_output)
             else:
                 shared_output = self._forward_shared_experts(hidden_states)
                 final_hidden_states = self._forward_router_experts(

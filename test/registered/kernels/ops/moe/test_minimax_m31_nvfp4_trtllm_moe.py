@@ -2,6 +2,7 @@
 
 import socket
 import sys
+from functools import partial
 from types import SimpleNamespace
 from typing import Optional
 from unittest import mock
@@ -171,6 +172,46 @@ def _scheme(runner, a2a):
         mock.patch.object(minimax_m3_nvfp4, "get_moe_a2a_backend", return_value=a2a),
     ):
         return minimax_m3_nvfp4.MiniMaxM3Nvfp4MoE()
+
+
+@requires_sm100
+@pytest.mark.parametrize("rows,overlap", [(32, False), (16384, True)])
+def test_eager_router_shared_input(rows, overlap):
+    """The shared expert must finish reading the input before routed experts reuse it."""
+    from sglang.srt.models import minimax_m3
+
+    current = torch.cuda.current_stream()
+    alt_stream = torch.cuda.Stream()
+
+    def topk(h, logits):
+        assert torch.cuda.current_stream() == (alt_stream if overlap else current)
+        return StandardTopKOutput(logits, logits.int(), None)
+
+    def experts(h, routes, pre_quant_input=None):
+        assert torch.cuda.current_stream() == current
+        return h.copy_(routes.topk_weights)
+
+    moe = SimpleNamespace(
+        router_quant_overlap=True,
+        shared_experts=object(),
+        alt_stream=alt_stream,
+        tp_size=1,
+        _forward_shared_experts=lambda h: h * 3,
+        _compute_router_logits=lambda h: h * 2,
+        topk=topk,
+        experts=experts,
+    )
+    moe._forward_router_experts = partial(
+        minimax_m3.MiniMaxM3MoE._forward_router_experts, moe
+    )
+    x = torch.ones(rows, 32, device="cuda", dtype=torch.bfloat16)
+    with mock.patch.object(
+        minimax_m3,
+        "get_forward",
+        return_value=SimpleNamespace(defer_moe_finalize=False),
+    ):
+        out = minimax_m3.MiniMaxM3MoE.forward_normal(moe, x)
+    torch.testing.assert_close(out, torch.full_like(out, 5))
 
 
 @requires_sm100
