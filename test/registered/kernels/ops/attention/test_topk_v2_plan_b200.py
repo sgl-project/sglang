@@ -406,23 +406,25 @@ def test_no_pool_launch_below_the_plan_floor(width: int) -> None:
 
 @requires_b200
 @pytest.mark.parametrize(
-    "batch,topk,width,cluster",
+    "batch,topk,width,columns,cluster",
     [
-        (30, 512, 16385, True),
-        (31, 512, 20480, False),
-        (33, 512, 20481, True),
-        (31, 2048, 16385, True),
+        (30, 512, 16385, 16385, True),
+        (31, 512, 20480, 20480, False),
+        (33, 512, 20481, 20481, True),
+        (31, 2048, 16385, 16385, True),
+        (32, 512, 18432, 65536, True),
     ],
 )
 @torch.inference_mode()
 def test_small_batch_cluster_floor(
-    batch: int, topk: int, width: int, cluster: bool
+    batch: int, topk: int, width: int, columns: int, cluster: bool
 ) -> None:
-    """A top-k 512 batch that leaves at most two C8 clusters free streams rows of up
-    to 20480 columns; otherwise the small-batch cluster takes rows past 16384."""
+    """A top-k 512 batch that leaves at most two C8 clusters free launches the
+    small-batch cluster only for scores past 20480 columns, however short the rows;
+    the selection stays within each row's length."""
     seq_lens = torch.full((batch,), width, dtype=torch.int32, device="cuda")
     # Rows of 16-byte-aligned stride.
-    scores = torch.randn(batch, (width + 3) // 4 * 4, device="cuda")[:, :width]
+    scores = torch.randn(batch, (columns + 3) // 4 * 4, device="cuda")[:, :columns]
     metadata = plan_topk_v2(seq_lens)
     out = torch.empty(batch, topk, dtype=torch.int32, device="cuda")
     topk_transform_paged_v2(scores, seq_lens, None, out, PAGE_SIZE, metadata)
@@ -435,7 +437,7 @@ def test_small_batch_cluster_floor(
     kernels = [e.name for e in prof.events() if e.device_type.name == "CUDA"]
     used = any("topk_small_batch_cluster_kernel" in n for n in kernels)
     assert used == cluster, kernels
-    _assert_topk_values(scores.cpu()[0], out.cpu()[0], topk)
+    _assert_topk_values(scores[0, :width].cpu(), out.cpu()[0], topk)
 
 
 @requires_b200

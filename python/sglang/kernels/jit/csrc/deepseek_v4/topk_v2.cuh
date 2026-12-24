@@ -1457,16 +1457,13 @@ struct TopKKernel {
 #endif
   }
 
-  static uint32_t get_static_cluster_floor(uint32_t batch_size, uint32_t topk) {
+  static uint32_t get_static_cluster_floor(uint32_t batch_size) {
     if constexpr (SGL_ARCH_BLACKWELL_OR_GREATER) {
 #if SUPPORT_CLUSTER
       // Past the small-batch kernel this gates the persistent pool, which the plan gives no shorter row.
       if (batch_size > std::max(kNumPersistentClusters, kMaxCluster16BatchSize)) return kPoolMinSeqLen;
-      // Measured on B200 and B300 (33 C8 clusters), top-k 512: with at most two clusters free, C8 is
-      // up to 1.14x Streaming in back-to-back calls of 16385-20480 columns.
-      if (topk <= 512 && batch_size + 2 >= kNumPersistentClusters) return 20480;
 #endif
-      // Measured on B200, 1-33 rows: a row one block streams is bound by its SM,
+      // Measured on B200, 1-33 rows, all top-k modes: a row one block streams is bound by its SM,
       // so the cluster wins from kReg4MaxSeqLen + 1 columns (24K: ~4.5-6 us vs ~7.5 us).
       return kReg4MaxSeqLen;
     } else if constexpr (SGL_ARCH_HOPPER_OR_GREATER) {
@@ -1482,7 +1479,12 @@ struct TopKKernel {
     using namespace host;
     const auto batch_size = params.batch_size;
 #if SUPPORT_CLUSTER
-    const bool use_cluster = (max_seq_len > params.static_cluster_floor) && (batch_size <= kClusterMaxBatch);
+    // B200/B300, top-k 512, at most two of 33 C8 clusters free: C8 is up to 1.14x Streaming at 16385-20480
+    // columns. Once wider scores launch C8, splitting 18432-column rows is 0.77-0.89x Streaming.
+    const bool fills_c8 = params.topk <= 512 && batch_size + 2 >= kNumPersistentClusters;
+    const uint32_t launch_floor =
+        fills_c8 ? std::max(params.static_cluster_floor, 20480u) : params.static_cluster_floor;
+    const bool use_cluster = (max_seq_len > launch_floor) && (batch_size <= kClusterMaxBatch);
     if (use_cluster) {
       if constexpr (kMaxCluster16BatchSize > 0) {
         if (batch_size <= kMaxCluster16BatchSize) {
@@ -1654,7 +1656,7 @@ struct TopKKernel {
         .page_table_stride = page_table_stride,
         .topk = topk,
         .page_bits = page_bits,
-        .static_cluster_floor = get_static_cluster_floor(batch_size, topk),
+        .static_cluster_floor = get_static_cluster_floor(batch_size),
         // used for persistent cluster kernel and main kernel
         .batch_size = batch_size,
         .out_stride = static_cast<int64_t>(topk),
@@ -1785,7 +1787,7 @@ struct TopKKernel {
         .page_table_stride = page_table_stride,
         .topk = topk,
         .page_bits = static_cast<uint32_t>(std::countr_zero(page_size)),
-        .static_cluster_floor = get_static_cluster_floor(batch_size, topk),
+        .static_cluster_floor = get_static_cluster_floor(batch_size),
         .batch_size = batch_size,
         .out_stride = O.unwrap(),
         .token_seq_lens = token_seq_lens_ptr,
