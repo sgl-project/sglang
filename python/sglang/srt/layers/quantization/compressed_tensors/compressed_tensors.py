@@ -152,13 +152,11 @@ class CompressedTensorsConfig(QuantizationConfig):
         # Model adapters may set these when their checkpoints name only
         # quantized modules in `targets`, when layer prefixes differ from those
         # names, or when every routed expert of a fused bank must resolve one
-        # scheme. Pure allowlist configs (non-empty `target_scheme_map` where
-        # every target is a `re:` regex and `ignore` is empty) opt in
-        # automatically so unmatched layers fall back to unquantized execution.
+        # scheme. Allowlist configs (non-empty `target_scheme_map` without a
+        # `"Linear"` catch-all) opt in automatically so unmatched layers fall
+        # back to unquantized execution.
         self.ignore_unmatched_layers = bool(
-            self.target_scheme_map
-            and not self.ignore
-            and all(target.startswith("re:") for target in self.target_scheme_map)
+            self.target_scheme_map and "Linear" not in self.target_scheme_map
         )
         self.checkpoint_layer_name: Optional[Callable[[str], str]] = None
         self.check_all_experts = False
@@ -229,38 +227,54 @@ class CompressedTensorsConfig(QuantizationConfig):
                     return False
 
         # Also check mixed-precision target_scheme_map (e.g. MXFP4 routed
-        # experts + FP8_BLOCK shared experts with an empty ignore list).
+        # experts + FP8_BLOCK shared experts, or blocklist "Linear" with a
+        # per-group override for routed or shared experts).
         if len(self.target_scheme_map) > 1 or any(
             t != "Linear" for t in self.target_scheme_map
         ):
             target_prefixes = set(prefixes)
             for target in self.target_scheme_map:
+                if target == "Linear":
+                    continue
                 match = _LAYER_MLP_PREFIX.match(target)
                 if match is not None:
                     target_prefixes.add(match.group(1))
-                elif target.startswith("re:") or any(
-                    f".{tail}".endswith(f".{target}") for tail in _EXPERT_PROBE_TAILS
-                ):
-                    target_prefixes.update(
-                        f"model.layers.{i}.mlp" for i in range(_FUSION_PROBE_LAYERS)
-                    )
+                elif target.startswith("re:"):
+                    for base in ("model", "language_model.model"):
+                        target_prefixes.update(
+                            f"{base}.layers.{i}.mlp"
+                            for i in range(_FUSION_PROBE_LAYERS)
+                        )
 
-            def matched_scheme(layer_name: str):
+            linear_key = (
+                self._loaded_scheme_key("Linear")
+                if "Linear" in self.target_scheme_map
+                else None
+            )
+
+            def resolved_scheme(layer_name: str):
                 if ignored(layer_name):
-                    return None
+                    return None, True
                 target = _find_first_match(layer_name, self.target_scheme_map.keys())
-                if target is None and "Linear" in self.target_scheme_map:
-                    target = "Linear"
-                return self.target_scheme_map.get(target) if target is not None else None
+                if target is not None:
+                    return self._loaded_scheme_key(target), True
+                return linear_key, False
 
             for prefix in target_prefixes:
                 for proj in _EXPERT_PROJS:
-                    routed_scheme = matched_scheme(f"{prefix}.experts.0.{proj}")
-                    shared_schemes = [
-                        matched_scheme(f"{prefix}.{name}.{proj}")
+                    routed_key, _ = resolved_scheme(f"{prefix}.experts.0.{proj}")
+                    shared_results = [
+                        resolved_scheme(f"{prefix}.{name}.{proj}")
                         for name in _SHARED_EXPERT_NAMES
                     ]
-                    if routed_scheme not in shared_schemes:
+                    # Compare against whichever shared-expert name(s) matched
+                    # explicitly (target or ignore) so an unused spelling
+                    # falling back to "Linear"/None cannot mask a mismatch.
+                    explicit_shared = [key for key, exp in shared_results if exp]
+                    if explicit_shared:
+                        if any(key != routed_key for key in explicit_shared):
+                            return False
+                    elif routed_key != linear_key:
                         return False
         return True
 
@@ -1104,9 +1118,11 @@ class CompressedTensorsConfig(QuantizationConfig):
         self._add_fused_moe_to_target_scheme_map()
         # One scheme serves the whole bank: under unmatched-layer fallback, or
         # when a model opts in, every routed expert must resolve to it.
+        num_experts = getattr(layer, "num_global_routed_experts", None)
         expert_ids = (
-            range(layer.num_global_routed_experts)
-            if self.ignore_unmatched_layers or self.check_all_experts
+            range(num_experts)
+            if (self.ignore_unmatched_layers or self.check_all_experts)
+            and num_experts is not None
             else (0,)
         )
         unfused_names = [

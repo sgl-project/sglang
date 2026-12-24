@@ -563,74 +563,216 @@ class TestDeclaredFusedMappingSweep(CustomTestCase):
 
 
 class TestAllowlistMixedPrecisionMxfp4Fp8Block(CustomTestCase):
-    """Allowlist-only regex compressed-tensors configs (e.g. GLM-5.3-Flash-MXFP4xFP8)."""
+    """Allowlist & mixed-precision compressed-tensors configs (incl. RedHatAI/GLM-5.3-Flash-MXFP4xFP8)."""
 
     @staticmethod
-    def _glm53_mxfp4_fp8_config() -> CompressedTensorsConfig:
+    def _fp8_block_group(targets, **extra):
+        group = {
+            "format": "float-quantized",
+            "targets": list(targets),
+            "weights": {
+                "num_bits": 8,
+                "type": "float",
+                "strategy": "block",
+                "block_structure": [128, 128],
+                "symmetric": True,
+                "dynamic": False,
+            },
+            "input_activations": {
+                "num_bits": 8,
+                "type": "float",
+                "strategy": "group",
+                "group_size": 128,
+                "symmetric": True,
+                "dynamic": True,
+            },
+        }
+        group.update(extra)
+        return group
+
+    @staticmethod
+    def _mxfp4_group(targets, **extra):
+        group = {
+            "format": "mxfp4-pack-quantized",
+            "targets": list(targets),
+            "weights": {
+                "num_bits": 4,
+                "type": "float",
+                "strategy": "group",
+                "group_size": 32,
+                "symmetric": True,
+                "dynamic": False,
+            },
+        }
+        group.update(extra)
+        return group
+
+    @classmethod
+    def _glm53_mxfp4_fp8_config(cls) -> CompressedTensorsConfig:
+        # Excerpt of RedHatAI/GLM-5.3-Flash-MXFP4xFP8's quantization_config:
+        # allowlist-only regex targets with empty ignore list.
         cfg = {
             "quant_method": "compressed-tensors",
             "format": "mixed-precision",
             "ignore": [],
             "config_groups": {
-                "dense": {
-                    "format": "float-quantized",
-                    "targets": [
-                        r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$",
+                "dense": cls._fp8_block_group(
+                    [
+                        r"re:.*layers\.(3|7|11|15|19|23|27|31|35|39|43|45)\.self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)$",
                         r"re:.*layers\.(0|1|2)\.mlp\.(gate|up|down)_proj$",
-                    ],
-                    "weights": {
-                        "num_bits": 8,
-                        "type": "float",
-                        "strategy": "block",
-                        "block_structure": [128, 128],
-                        "symmetric": True,
-                        "dynamic": False,
-                    },
-                    "input_activations": {
-                        "num_bits": 8,
-                        "type": "float",
-                        "strategy": "group",
-                        "group_size": 128,
-                        "symmetric": True,
-                        "dynamic": True,
-                    },
-                },
-                "experts": {
-                    "format": "mxfp4-pack-quantized",
-                    "targets": [
-                        r"re:.*mlp\.experts\.\d+\.(gate|up|down)_proj$",
-                    ],
-                    "weights": {
-                        "num_bits": 4,
-                        "type": "float",
-                        "strategy": "group",
-                        "group_size": 32,
-                        "symmetric": True,
-                        "dynamic": False,
-                    },
-                },
+                        r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$",
+                    ]
+                ),
+                "experts": cls._mxfp4_group(
+                    [r"re:.*mlp\.experts\.\d+\.(gate|up|down)_proj$"]
+                ),
             },
         }
         return CompressedTensorsConfig.from_config(cfg)
 
-    def test_unmatched_layers_fall_back_to_unquantized(self):
+    def test_glm53_unmatched_layers_fall_back_to_unquantized(self):
         quant_config = self._glm53_mxfp4_fp8_config()
         self.assertTrue(quant_config.ignore_unmatched_layers)
         dummy = torch.nn.Linear(16, 16)
+        for unmatched in (
+            "model.layers.0.linear_attn.in_proj_qkv",
+            "model.layers.3.self_attn.kv_b_proj",
+            "model.layers.3.self_attn.indexer.wq_b",
+            "model.layers.3.mlp.gate",
+            "lm_head",
+        ):
+            self.assertIsNone(quant_config.get_scheme_dict(dummy, unmatched), unmatched)
+        for matched in (
+            "model.layers.0.mlp.down_proj",
+            "model.layers.3.self_attn.o_proj",
+            "model.layers.3.mlp.shared_experts.down_proj",
+            "model.layers.3.mlp.experts.0.down_proj",
+        ):
+            self.assertIsNotNone(quant_config.get_scheme_dict(dummy, matched), matched)
+
+    def test_allowlist_with_ignore_and_exact_targets(self):
+        cfg = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+            "ignore": ["lm_head"],
+            "config_groups": {
+                "exact": self._fp8_block_group(["model.layers.0.mlp.down_proj"]),
+            },
+        }
+        quant_config = CompressedTensorsConfig.from_config(cfg)
+        self.assertTrue(quant_config.ignore_unmatched_layers)
+        dummy = torch.nn.Linear(16, 16)
+        self.assertIsNone(quant_config.get_scheme_dict(dummy, "model.layers.0.mlp.gate_proj"))
+        self.assertIsNotNone(quant_config.get_scheme_dict(dummy, "model.layers.0.mlp.down_proj"))
+
+    def test_partial_fused_layer_match_raises_mixed_shard_error(self):
+        cfg = {
+            "quant_method": "compressed-tensors",
+            "format": "float-quantized",
+            "ignore": [],
+            "config_groups": {
+                "gate_only": self._fp8_block_group([r"re:.*mlp\.gate_proj$"]),
+            },
+        }
+        quant_config = CompressedTensorsConfig.from_config(cfg)
+        quant_config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+        dummy = torch.nn.Linear(16, 16)
+        with self.assertRaisesRegex(ValueError, "Found different quantization schemes"):
+            quant_config.get_scheme_dict(dummy, "model.layers.0.mlp.gate_up_proj")
+        # Completely unmatched fused layer still falls back to unquantized.
         self.assertIsNone(
-            quant_config.get_scheme_dict(
-                dummy, "model.layers.0.linear_attn.in_proj_qkv"
-            )
-        )
-        self.assertIsNotNone(
-            quant_config.get_scheme_dict(
-                dummy, "model.layers.3.mlp.shared_experts.down_proj"
-            )
+            quant_config.get_scheme_dict(dummy, "model.layers.0.self_attn.qkv_proj")
         )
 
-    def test_can_fuse_shared_expert_false_for_mixed_scheme_targets(self):
-        quant_config = self._glm53_mxfp4_fp8_config()
-        self.assertFalse(quant_config.can_fuse_shared_expert())
+    def test_can_fuse_shared_expert_mixed_precision_matrix(self):
+        # 1. RedHatAI/GLM-5.3-Flash-MXFP4xFP8: MXFP4 routed + FP8_BLOCK shared_experts
+        self.assertFalse(self._glm53_mxfp4_fp8_config().can_fuse_shared_expert())
+
+        # 2. Blocklist "Linear" (MXFP4) + explicit FP8 shared_experts override
+        #    (unused "shared_expert" spelling must NOT mask the mismatch).
+        blocklist_override = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mixed-precision",
+                "ignore": [],
+                "config_groups": {
+                    "shared": self._fp8_block_group(
+                        [r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]
+                    ),
+                    "default": self._mxfp4_group(["Linear"]),
+                },
+            }
+        )
+        self.assertFalse(blocklist_override.can_fuse_shared_expert())
+
+        # 3. Allowlist FP8 shared_experts with unquantized (BF16) routed experts.
+        allowlist_shared_only = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "ignore": [],
+                "config_groups": {
+                    "shared": self._fp8_block_group(
+                        [r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]
+                    ),
+                },
+            }
+        )
+        self.assertFalse(allowlist_shared_only.can_fuse_shared_expert())
+
+        # 4. Allowlist MXFP4 routed experts with unquantized (BF16) shared experts.
+        allowlist_routed_only = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mxfp4-pack-quantized",
+                "ignore": [],
+                "config_groups": {
+                    "experts": self._mxfp4_group(
+                        [r"re:.*mlp\.experts\.\d+\.(gate|up|down)_proj$"]
+                    ),
+                },
+            }
+        )
+        self.assertFalse(allowlist_routed_only.can_fuse_shared_expert())
+
+        # 5. Start-anchored VLM regex prefix (language_model.model.layers.*).
+        vlm_anchored = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mixed-precision",
+                "ignore": [],
+                "config_groups": {
+                    "shared": self._fp8_block_group(
+                        [r"re:^language_model\.model\.layers\.\d+\.mlp\.shared_experts\.(gate|up|down)_proj$"]
+                    ),
+                    "experts": self._mxfp4_group(
+                        [r"re:^language_model\.model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj$"]
+                    ),
+                },
+            }
+        )
+        self.assertFalse(vlm_anchored.can_fuse_shared_expert())
+
+        # 6. Equivalent runtime schemes differing only in calibration-only
+        #    fields (observer) or inherited top-level format -> fusable.
+        g_shared = self._fp8_block_group(
+            [r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]
+        )
+        g_shared.pop("format")
+        g_shared["weights"]["observer"] = "minmax"
+        g_experts = self._fp8_block_group(
+            [r"re:.*mlp\.experts\.\d+\.(gate|up|down)_proj$"]
+        )
+        g_experts["weights"]["observer"] = "mse"
+        same_runtime = CompressedTensorsConfig.from_config(
+            {
+                "quant_method": "compressed-tensors",
+                "format": "float-quantized",
+                "ignore": [],
+                "config_groups": {"shared": g_shared, "experts": g_experts},
+            }
+        )
+        self.assertTrue(same_runtime.can_fuse_shared_expert())
 
 
 if __name__ == "__main__":

@@ -254,8 +254,10 @@ def _match_fused_layer(
         else:
             unfused_matches.append(None)
 
-    if not all(unfused_matches):
+    if not any(unfused_matches):
         return None
+    if not all(unfused_matches):
+        raise _mixed_shard_schemes_error(fused_mapping[fused], layer_name)
 
     # Exact per-shard targets can give the shards different schemes (FP8 q/k,
     # INT4 v); taking the first one would build v with q's scheme.
