@@ -116,11 +116,8 @@ SGL_DEVICE packed_t<T> vec_absmax(const VecStorage<T, kVecSize>& input_vec, pack
 }
 
 template <typename T, uint32_t kVecSize>
-SGL_DEVICE void quantize_store_fp8(
-    const VecStorage<T, kVecSize>& input_vec,
-    float scale_inv,
-    fp8_e4m3_t* output_ptr,
-    int64_t offset) {
+SGL_DEVICE void
+quantize_store_fp8(const VecStorage<T, kVecSize>& input_vec, float scale_inv, fp8_e4m3_t* output_ptr, int64_t offset) {
   constexpr uint32_t kPacks = kVecSize / 2;
   AlignedVector<fp8x2_e4m3_t, kPacks> output_vec;
 #pragma unroll
@@ -217,10 +214,7 @@ __global__ void per_token_quant_fp8_reg_kernel(
 // Two-pass fallback for rows exceeding the 128 KB register-cached capacity.
 template <typename T, uint32_t kVecSize>
 __global__ void per_token_quant_fp8_cta_kernel(
-    const T* __restrict__ input,
-    fp8_e4m3_t* __restrict__ output_q,
-    float* __restrict__ output_s,
-    uint32_t hidden_dim) {
+    const T* __restrict__ input, fp8_e4m3_t* __restrict__ output_q, float* __restrict__ output_s, uint32_t hidden_dim) {
   using namespace device;
   using namespace device::per_token_quant;
   static_assert(kVecSize % 2 == 0);
