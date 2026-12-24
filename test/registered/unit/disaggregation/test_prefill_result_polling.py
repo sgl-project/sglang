@@ -65,7 +65,7 @@ from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import FakeReq, leaving_retirer
-from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang.test.test_utils import CustomTestCase, published_topology, run_in_child
 from sglang.test.tree_slots import tree_slots_of
 
 register_cpu_ci(est_time=94, suite="base-a-test-cpu")
@@ -952,11 +952,13 @@ class TestPrefillResultPolling(CustomTestCase):
                 scheduler.send_kv.assert_called_once_with(other.reqs[0])
 
     def _run_ranks(self, worker, world_size, *args):
-        context = multiprocessing.get_context("spawn")
+        context = multiprocessing.get_context("fork")
         with tempfile.TemporaryDirectory() as directory:
             rendezvous = str(Path(directory) / "rendezvous")
             processes = [
-                context.Process(target=worker, args=(rank, rendezvous, *args))
+                context.Process(
+                    target=run_in_child, args=(worker, rank, rendezvous, *args)
+                )
                 for rank in range(world_size)
             ]
             try:

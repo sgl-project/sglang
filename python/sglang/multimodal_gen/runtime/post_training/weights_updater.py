@@ -237,7 +237,6 @@ def _weight_only_fp8_param_map(
 
 
 def _apply_generic_fp8_updates(
-    module: torch.nn.Module,
     entries: list[tuple[str, torch.Tensor, Any]],
     model_params: dict[str, torch.nn.Parameter],
     offload_managers: list,
@@ -400,7 +399,6 @@ def _load_weights_into_module(
         fp8_linears = _weight_only_fp8_linears(module)
         if fp8_linears:
             _apply_generic_fp8_updates(
-                module,
                 list(weights_iter),
                 model_params,
                 offload_managers,
