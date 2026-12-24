@@ -56,7 +56,8 @@ def flashinfer_bi_moe_bf16_sm_supported(device_sm: int) -> bool:
 @functools.lru_cache(maxsize=None)
 def flashinfer_bi_supported(device_index: int, *kernels: str) -> bool:
     """Whether CUDA device ``device_index`` runs every FlashInfer batch-invariant
-    kernel in ``kernels`` ("mm_bf16", "mm_mxfp8", "mxfp8_quantize", "moe_bf16")."""
+    kernel in ``kernels`` ("mm_bf16", "mm_mxfp8", "mxfp8_quantize", "moe_bf16",
+    "recurrent_kda")."""
     if not is_flashinfer_available():
         return False
     if "moe_bf16" in kernels and not has_flashinfer_bi_moe_bf16():
@@ -78,5 +79,9 @@ def flashinfer_bi_supported(device_index: int, *kernels: str) -> bool:
         )
 
         archs_of["moe_bf16"] = BatchInvariantMoeRunner.ARCHS
+    if "recurrent_kda" in kernels:
+        from flashinfer.batch_invariant.kda.spec import KDA_ARCHS
+
+        archs_of["recurrent_kda"] = KDA_ARCHS
     device = torch.device("cuda", device_index)
     return all(is_supported_device(device, archs_of[kernel]) for kernel in kernels)
