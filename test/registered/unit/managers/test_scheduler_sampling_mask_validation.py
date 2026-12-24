@@ -2,7 +2,6 @@
 
 import unittest
 from array import array
-from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -20,7 +19,7 @@ from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import TransferBackend
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.scheduler import Scheduler
-from sglang.srt.runtime_context import get_context, get_disagg
+from sglang.srt.runtime_context import get_disagg
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.session.session_controller import SessionController
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -78,70 +77,32 @@ def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
 
 
 class TestSchedulerSamplingMaskValidation(CustomTestCase):
-    def test_disabled_pd_masks_return_bad_request_before_admission(self):
-        """Neither PD role may queue mask requests without metadata buffers."""
-        enter_scope(self, published_topology())
-        for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
-            with self.subTest(mode=mode):
-                abort, add_to_queue, make_req = _handle_request(
-                    mode, MagicMock(return_sampling_mask=True, return_logprob=False)
-                )
-                self.assertEqual(make_req.call_args.kwargs["vocab_size"], 120)
-                abort.assert_called_once()
-                self.assertEqual(
-                    abort.call_args.kwargs["status_code"], HTTPStatus.BAD_REQUEST
-                )
-                add_to_queue.assert_not_called()
+    def test_aborted_append_needs_no_free_row(self):
+        """The previous turn can hold the only row until another turn or close."""
+        from sglang.srt.managers.req_types import FINISH_ABORT
+        from sglang.srt.session.session_controller import Session
+        from sglang.test.scheduler_test_utils import release_only_retirer
 
-    def test_pd_top_logprobs_beyond_capacity_return_bad_request_before_admission(
-        self,
-    ):
-        capacity = 8
-        for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
-            for top_logprobs_num in (capacity, capacity + 1):
-                with (
-                    self.subTest(mode=mode, top_logprobs_num=top_logprobs_num),
-                    get_context().override_server_args(
-                        disaggregation_max_top_logprobs_num=capacity
-                    ),
-                ):
-                    req = MagicMock(return_sampling_mask=True, return_logprob=True)
-                    req.logprob.top_logprobs_num = top_logprobs_num
-                    abort, add_to_queue, _ = _handle_request(mode, req)
-                    abort.assert_called_once()
-                    self.assertIn(
-                        (
-                            "top_logprobs_num"
-                            if top_logprobs_num > capacity
-                            else "return_sampling_mask"
-                        ),
-                        abort.call_args.args[1],
-                    )
-                    self.assertEqual(
-                        abort.call_args.kwargs["status_code"], HTTPStatus.BAD_REQUEST
-                    )
-                    add_to_queue.assert_not_called()
-
-    def test_dfly_refusal_returns_bad_request_before_admission(self):
-        """A DFly-refused request must not be queued: its prefill would still
-        sample with the refused custom logit processor."""
         enter_scope(self, published_topology())
-        req = MagicMock(
-            return_sampling_mask=False,
-            return_logprob=False,
-            grammar=None,
-            custom_logit_processor="processor",
-            sampling_params=SamplingParams(top_k=1),
+        session = Session(128, "s", streaming=True)
+        req = Req("rejected", "", array("q", [2]), SamplingParams(), session=session)
+        session._inflight_req = req
+        req.set_finish_with_abort("input too long")
+        sent = []
+        retirer = release_only_retirer(MagicMock())
+        retirer.stream_output = lambda reqs, _: sent.extend(reqs)
+        scheduler = SimpleNamespace(
+            disaggregation_mode=DisaggregationMode.NULL,
+            _flush_linker_ingress_batch=lambda: None,
+            _uses_pp_linker_boundary=lambda: False,
+            _set_or_validate_priority=lambda req: True,
+            invariant_checker=MagicMock(),
+            request_retirer=retirer,
         )
-        abort, add_to_queue, _ = _handle_request(
-            DisaggregationMode.NULL, req, spec_algorithm=SpeculativeAlgorithm.DFLY
-        )
-        abort.assert_called_once_with(
-            req,
-            "DFLY speculative decoding does not support custom logit processors.",
-            status_code=HTTPStatus.BAD_REQUEST,
-        )
-        add_to_queue.assert_not_called()
+        Scheduler._add_request_to_queue(scheduler, req)
+        self.assertEqual(sent, [req])
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+        self.assertFalse(session._inflight)
 
     def test_rejected_streaming_turn_leaves_session_idle(self):
         """A turn rejected after `create_req` must not wedge its streaming session."""

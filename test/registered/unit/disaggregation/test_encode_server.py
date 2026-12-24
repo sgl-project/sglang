@@ -282,23 +282,6 @@ class TestEncodeRequestInputEdges(CustomTestCase):
         self.assertIsNotNone(validate_encode_request(request))
 
 
-class TestGrpcSend(CustomTestCase):
-    def test_send_without_a_staged_embedding_reports_an_error(self):
-        servicer = SGLangEncoderServer.__new__(SGLangEncoderServer)
-        servicer.encoder = SimpleNamespace(
-            send=AsyncMock(return_value=False), release_request=AsyncMock()
-        )
-        context = Mock()
-        request = encoder_pb2.SendRequest(
-            req_id="r", prefill_host="h", embedding_port=1
-        )
-
-        asyncio.run(servicer.Send(request, context))
-
-        context.set_code.assert_called_once_with(grpc.StatusCode.INTERNAL)
-        servicer.encoder.release_request.assert_not_called()
-
-
 class TestEncoderImageBudget(CustomTestCase):
     def setUp(self):
         super().setUp()

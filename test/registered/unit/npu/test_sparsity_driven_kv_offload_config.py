@@ -523,6 +523,64 @@ class TestSparsityDrivenKVOffloadConfig(CustomTestCase):
                 index_pages * page_size * 4 * packed_row_bytes,
             )
 
+    def test_fp8_fused_lim_rejects_mx_indexer_recipes_at_bind(self):
+        """The fused FP8 LIM kernel only ships the token-wise recipe."""
+        from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget import (
+            BudgetPlan,
+        )
+        from sglang.srt.mem_cache.kv_cache_dtype import (
+            QUANT_MODE_MXFP4,
+            QUANT_MODE_MXFP8,
+            QUANT_MODE_TOKEN_FP8,
+        )
+
+        page_size = 4
+        row_bytes = 656
+
+        def make_plan(uses_fp8_kv):
+            return BudgetPlan(
+                request_rows=4,
+                resident_rows=4,
+                context_len=4 * page_size,
+                num_layers=2,
+                top_k=3,
+                kv_dtype=torch.float8_e4m3fn if uses_fp8_kv else torch.bfloat16,
+                kv_bytes_per_token=row_bytes,
+                copy_sfa_query_heads=1,
+                max_query_width=4,
+                cache_tokens=2 * page_size,
+                page_size=page_size,
+                kv_head_num=1,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                index_head_dim=128,
+                uses_fp8_kv=uses_fp8_kv,
+            )
+
+        def bind(plan, indexer_quant_mode):
+            pool = SimpleNamespace(
+                start_layer=0,
+                indexer_layer_ids=(0,),
+                kv_cache_dim=row_bytes,
+                get_index_k_buffer=lambda _: torch.empty(
+                    (6, page_size, 1, 128),
+                    dtype=plan.kv_dtype,
+                ),
+            )
+            if indexer_quant_mode is not None:
+                pool.indexer_quant_mode = indexer_quant_mode
+            plan.bind_index_k_pool(pool)
+
+        for mode in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(ValueError, "token-wise indexer recipe"):
+                    bind(make_plan(True), mode)
+        for mode in (QUANT_MODE_TOKEN_FP8, None):
+            with self.subTest(mode=mode):
+                bind(make_plan(True), mode)
+        # The MX recipes stay legal for the BF16 (non-FP8) offload plan.
+        bind(make_plan(False), QUANT_MODE_MXFP8)
+
     def test_glm_dsa_model_enables_sparse_kv_offload(self):
         with (
             patch.dict(
