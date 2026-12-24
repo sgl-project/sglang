@@ -10,17 +10,21 @@ and pin the refusals: every tokenizer configuration outside that pipeline, and
 every gate, must reach the original encode instead.
 
 The tests never assert that the rayon pool actually ran the chunks in
-parallel. The helper probes for a serial `encode_batch` once and then disables
-itself for the process, which is a correctness-preserving decision a CPU
-runner is free to make; `_parallel_ok` is pinned per test so the id
-comparisons do not depend on it.
+parallel. The helper probes for a serial `encode_batch` once and then uses its
+own threads, which is a correctness-preserving decision a CPU runner is free to
+make; `_parallel_ok` is pinned per test so the id comparisons do not depend on
+it.
 """
 
+import os
 import random
 import sys
+import threading
+import time
 import unittest
 import unittest.mock
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 
 import pytest
@@ -30,6 +34,7 @@ from tokenizers import (
     Tokenizer,
     decoders,
     models,
+    normalizers,
     pre_tokenizers,
     processors,
     trainers,
@@ -71,7 +76,7 @@ _SPECIALS = [
 
 @lru_cache(maxsize=1)
 def _safe_backend_json():
-    """A GLM / Llama-3 shaped backend: the pipeline `_intra_cut_safe` accepts.
+    """A GLM / Llama-3 shaped backend: the pipeline `_intra_cut_pattern` accepts.
 
     Only the pre-tokenizer pipeline and the model type decide which cut points
     the helper takes, so a 900-token vocabulary exercises the same code path a
@@ -172,6 +177,7 @@ class _EncodeCase(CustomTestCase):
         self.addCleanup(setattr, ppe, "_plans", ppe._plans)
         ppe._plans = weakref.WeakKeyDictionary()
         self.addCleanup(setattr, ppe, "_parallel_ok", ppe._parallel_ok)
+        self.addCleanup(setattr, ppe, "_threads", ppe._threads)
         ppe._parallel_ok = True
 
     def _set_min_chars(self, value):
@@ -212,25 +218,198 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
             )
             self._assert_matches_encode(self.tokenizer, text)
 
-    def _run_probe(self, process_cpu, thread_cpu):
+    def _run_probe(self, thread_cpu):
         ppe._parallel_ok = None
         text = "hello world, this is a test\n" * 4000
         with (
+            unittest.mock.patch.dict(os.environ),
             unittest.mock.patch.object(
                 ppe.time, "perf_counter", side_effect=(1.0, 1.01)
             ),
             unittest.mock.patch.object(
                 ppe.time, "thread_time", side_effect=(1.0, 1.0 + thread_cpu)
             ),
-            unittest.mock.patch.object(
-                ppe.time,
-                "process_time",
-                side_effect=(1.0, 1.0 + process_cpu),
-                create=True,
-            ),
         ):
+            os.environ.pop("TOKENIZERS_PARALLELISM", None)
             ppe.parallel_prompt_encode(self.tokenizer, text, {})
         return ppe._parallel_ok
+
+    def test_a_caller_that_does_the_encoding_itself_means_no_rayon(self):
+        self.assertIs(self._run_probe(thread_cpu=0.0095), False)
+        self.assertIs(self._run_probe(thread_cpu=0.0005), True)
+
+    def test_concurrent_requests_all_use_our_threads_when_the_pool_is_off(self):
+        ppe._parallel_ok = ppe._threads = None
+        backend, seen = self.tokenizer._tokenizer, set()
+
+        class Backend:
+            def encode_batch(self, chunks, **kwargs):
+                seen.add(threading.current_thread().name)
+                return backend.encode_batch(chunks, **kwargs)
+
+        chunks = [f"hello world {i} " * 300 for i in range(40)]
+        expected = [
+            e.ids for e in backend.encode_batch(chunks, add_special_tokens=False)
+        ]
+        with (
+            unittest.mock.patch.dict(os.environ, TOKENIZERS_PARALLELISM="false"),
+            ThreadPoolExecutor(6, thread_name_prefix="request") as requests,
+        ):
+            encodes = [
+                requests.submit(ppe._encode_batch_ids, Backend(), chunks)
+                for _ in range(24)
+            ]
+            for encode in encodes:
+                self.assertEqual(encode.result(), expected)
+        self.assertTrue(all(name.startswith("prompt-encode") for name in seen), seen)
+
+    def test_without_rayon_a_long_prompt_is_shared_among_threads(self):
+        ppe._parallel_ok = False
+        backend, seen = self.tokenizer._tokenizer, set()
+
+        class Backend:
+            def encode_batch(self, chunks, **kwargs):
+                seen.add(threading.current_thread().name)
+                time.sleep(0.01)
+                return backend.encode_batch(chunks, **kwargs)
+
+        chunks = [f"hello world {i} " * 300 for i in range(40)] + ["", "tail"]
+        self.assertEqual(
+            ppe._encode_batch_ids(Backend(), chunks),
+            [e.ids for e in backend.encode_batch(chunks, add_special_tokens=False)],
+        )
+        self.assertGreater(len(seen), 1)
+        self.assertNotIn(threading.current_thread().name, seen)
+        self._assert_matches_encode(self.tokenizer, "<think>".join(chunks))
+
+    def test_a_fork_drops_the_threads_and_the_measurement(self):
+        ppe._parallel_ok, ppe._threads = False, object()
+        self.addCleanup(setattr, ppe, "_parallel_pid", ppe._parallel_pid)
+        ppe._parallel_pid = -1
+        self._assert_matches_encode(self.tokenizer, "hello world " * 900, ({},))
+        self.assertIsNone(ppe._threads)
+        self.assertIsNot(ppe._parallel_ok, False)
+
+
+def _o200k_backend(backend, **kwargs):
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(
+                Regex(kwargs.get("pattern", ppe._O200K_SPLIT_REGEX)),
+                behavior=kwargs.get("behavior", "removed"),
+                invert=kwargs.get("invert", True),
+            ),
+            pre_tokenizers.ByteLevel(
+                add_prefix_space=kwargs.get("prefix", False),
+                use_regex=kwargs.get("regex", False),
+            ),
+        ]
+    )
+
+
+class TestNFCWordCuts(_EncodeCase):
+    def setUp(self):
+        super().setUp()
+        self._no_min_chars()
+
+    def test_every_cut_matches_single_encode(self):
+        def configure(backend):
+            _o200k_backend(backend)
+            # A raw added token can cover a would-be word boundary.
+            backend.add_tokens(
+                [AddedToken(t, normalized=False) for t in ("go now", "go now!")]
+            )
+
+        tokenizer = _tokenizer(configure)
+        self.assertIs(ppe._plan_for(tokenizer)[4], ppe._O200K_CUT)
+        self.assertEqual(
+            _chunk_ids(tokenizer, "go now!\nHello world", all_cuts=True)[1],
+            ["go now!", "\n", "Hello", " world"],
+        )
+        rng = random.Random(9)
+        atoms = [
+            "I'm",
+            " they'd",
+            " O'NEILL",
+            "foo BAR",
+            "a e\u0301",
+            "a fo\u0308",
+            "cafe\u0301",
+            "go now!",
+            "go now",
+            "，中文",
+            " 1234",
+            "🤗",
+            "β",
+            " \r\n",
+            "a!!/\n/",
+            "\nNext",
+            "\t\r\nWord",
+            "  \n",
+            "\u0301",
+            "\u1100\u1161",
+            "\u200b",
+            "<|user|>",
+            "<think>",
+            "\x00",
+        ]
+        texts = list(_EDGE_TEXTS)
+        texts.extend("".join(rng.choices(atoms, k=36)) for _ in range(300))
+        for text in texts:
+            self.assertEqual(
+                _chunk_ids(tokenizer, text, all_cuts=True)[0],
+                tokenizer.encode(text, add_special_tokens=False),
+            )
+
+    def test_unverified_pipelines_still_cut_only_at_raw_tokens(self):
+        variants = [
+            {"behavior": "isolated"},
+            {"invert": False},
+            {"prefix": True},
+            {"regex": True},
+            {"pattern": ppe._INTRA_SPLIT_REGEX},
+        ]
+        for options in variants:
+            with self.subTest(options):
+                tokenizer = _tokenizer(lambda b: _o200k_backend(b, **options))
+                self.assertIsNone(ppe._plan_for(tokenizer)[4])
+
+        def normalized(backend):
+            backend.add_tokens([AddedToken("café now", normalized=True)])
+
+        for mutate in (
+            normalized,
+            lambda b: setattr(b, "normalizer", normalizers.NFKC()),
+            lambda b: setattr(b.model, "dropout", 0.1),
+        ):
+
+            def configure(backend, mutate=mutate):
+                _o200k_backend(backend)
+                mutate(backend)
+
+            tokenizer = _tokenizer(configure)
+            self.assertIsNone(ppe._plan_for(tokenizer)[4])
+            text = "cafe\u0301 now see this\nnext turn"
+            self.assertEqual(_chunk_ids(tokenizer, text, all_cuts=True)[1], [text])
+
+    def test_cache_reuses_prefix_inside_one_long_turn(self):
+        tokenizer = _tokenizer(_o200k_backend)
+        encoder = ppe._segment_encoder_for(tokenizer)
+        text = "hello world, it's fine\r\nAnother line. " * 1100
+        with (
+            envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(1 << 20),
+            unittest.mock.patch.object(ppe, "_parallel_ok", False),
+            unittest.mock.patch.object(
+                encoder, "_encode", wraps=encoder._encode
+            ) as enc,
+        ):
+            self._assert_matches_encode(tokenizer, text)
+            self.assertEqual(enc.call_count, 1)
+            self.assertGreater(len(encoder.cache), 1)
+            self._assert_matches_encode(tokenizer, text + "new words")
+            self.assertEqual(enc.call_count, 2)
+            self.assertLess(sum(map(len, enc.call_args.args[0])), 4096)
 
 
 def _post_processor_adds_bos(backend):
@@ -437,6 +616,66 @@ class TestPromptSegments(_EncodeCase):
             ids = ppe.encode_prompt_segments(tokenizer, segments, encode_kwargs)
         fallback.assert_called_once()
         self.assertEqual(ids, tokenizer.encode("".join(segments), **encode_kwargs))
+
+    def test_rendered_history_reuses_stable_chunks_even_without_rayon(self):
+        def configure(backend):
+            backend.normalizer = normalizers.NFC()
+            backend.add_tokens([AddedToken("<|user|>+", normalized=False)])
+
+        tokenizer = _tokenizer(configure)
+        history = "<|user|>" + "e\u0301 回答\n" * 650 + "<|assistant|>"
+        reply = "answer <think>hello world</think> " * 130 + "<|user|>+"
+        self._no_min_chars()
+        encoder = ppe._segment_encoder_for(tokenizer)
+        with (
+            envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(1 << 20),
+            unittest.mock.patch.object(ppe, "_parallel_ok", False),
+            unittest.mock.patch.object(
+                encoder, "_encode", wraps=encoder._encode
+            ) as enc,
+        ):
+            first = history + reply
+            second = first + "follow-up" * 2000
+            self._assert_matches_encode(tokenizer, first)
+            self.assertEqual(enc.call_count, 1)
+            self._assert_matches_encode(tokenizer, second)
+            self.assertEqual(enc.call_count, 2)
+            misses = enc.call_args.args[0]
+            self.assertFalse(any("回答" in chunk for chunk in misses))
+            self._assert_matches_encode(tokenizer, history + "changed" + reply)
+            self.assertGreater(enc.call_count, 2)
+
+    def test_rendered_cache_respects_truncation_and_mutable_outputs(self):
+        self._no_min_chars()
+        text = ("<|user|>" + "hello world! " * 320 + "<|assistant|>") * 2
+        with envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(1 << 20):
+            expected = self.tokenizer.encode(text)
+            ppe.parallel_prompt_encode(self.tokenizer, text).clear()
+            self.assertEqual(ppe.parallel_prompt_encode(self.tokenizer, text), expected)
+            self.tokenizer._tokenizer.enable_truncation(max_length=10)
+            with unittest.mock.patch.object(
+                self.tokenizer, "encode", return_value=[42]
+            ) as encode:
+                self.assertEqual(ppe.parallel_prompt_encode(self.tokenizer, text), [42])
+                encode.assert_called_once_with(text)
+
+    def test_rendered_cache_is_opt_in_and_bounded(self):
+        self._no_min_chars()
+        tokenizer = self.tokenizer
+        text = ("<|user|>" + "hello world " * 300 + "<|assistant|>") * 3
+        encoder = ppe._segment_encoder_for(tokenizer)
+        with envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(0):
+            self._assert_matches_encode(tokenizer, text)
+            self.assertFalse(encoder.cache)
+        with envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.override(2000):
+            for i in range(6):
+                prompt = text.replace("hello", f"word{i}")
+                self._assert_matches_encode(tokenizer, prompt)
+            self.assertGreater(encoder.cached_tokens, 0)
+            self.assertLessEqual(encoder.cached_tokens, 2000)
+            self.assertEqual(
+                encoder.cached_tokens, sum(map(len, encoder.cache.values()))
+            )
 
     def test_the_cache_keeps_to_its_token_budget(self):
         with (

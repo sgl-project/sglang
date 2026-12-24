@@ -5,12 +5,13 @@ A HF fast tokenizer first splits the text at added tokens and runs the
 normalizer, pre-tokenizer and model on each piece in between independently.
 Cutting the text right after an added-token match therefore cannot change the
 ids, so the pieces go through the backend's ``encode_batch``, which runs on the
-tokenizers (rayon) thread pool.
+tokenizers (rayon) thread pool. Where that pool is off (TOKENIZERS_PARALLELISM=false,
+which multimodal servers set, or a fork), threads of our own each encode a share.
 
 A single message is often most of the prompt, so long gaps between added
 tokens are also cut at pre-token boundaries, but only for the exact
-Split-regex + ByteLevel + BPE pipeline of GLM / Llama-3 style tokenizers
-(``_INTRA_SPLIT_REGEX``). For that regex, a match containing a letter ends at
+Split-regex + ByteLevel + BPE pipelines below. For GLM / Llama-3 tokenizers
+(``_INTRA_SPLIT_REGEX``), a match containing a letter ends at
 the last letter of a run (only the ``'s``-style and ``?\p{L}+`` alternatives
 contain letters) and a match containing ``\n`` never continues into a letter,
 so "letter|space letter" and "\n|letter" are always pre-token boundaries.
@@ -42,6 +43,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from itertools import chain
 
 from sglang.srt.environ import envs
@@ -52,6 +54,8 @@ logger = logging.getLogger(__name__)
 # overhead in encode_batch.
 _MIN_CHUNK_CHARS = 2048
 _MAX_CHUNKS = 64
+# Threads per process when tokenizers' own pool is off. encode_batch releases the GIL.
+_MAX_THREADS = 8
 
 # Per tokenizer; a text longer than the entry limit is encoded but not kept.
 _SEGMENT_CACHE_MAX_TOKENS = 1 << 20
@@ -85,12 +89,29 @@ _INTRA_SPLIT_REGEX = (
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
 
+# MiniMax M3.1 uses NFC followed by an inverted, removed o200k split.
+# Neither word alternative nor a contraction spans a space after a letter.
+# A newline cannot consume a following letter, as for _INTRA_CUT. Space and
+# LF are NFC boundaries here. Require two ASCII letters on the right so a
+# combining mark cannot change the first one into a non-ASCII character.
+_O200K_SPLIT_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+"
+    r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+    r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_O200K_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z]{2})|(?<=\n)(?=[A-Za-z]{2})")
+
+_RAYON_OFF = ("", "off", "false", "f", "no", "n", "0")
+
 _plans = weakref.WeakKeyDictionary()
 _segment_encoders = weakref.WeakKeyDictionary()
-# None: not yet checked; False: encode_batch consumed only one CPU (rayon
-# disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
+# None: not yet checked; False: encode_batch did its work on the calling thread
+# (rayon disabled, e.g. after a fork). The PID prevents inheriting the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
+_threads = None
 
 
 def _pre_tokenizer_safe(cfg):
@@ -126,25 +147,39 @@ def _post_processor_safe(cfg):
     return processor_type in _ID_PRESERVING_POST_PROCESSORS
 
 
-def _intra_cut_safe(cfg):
+def _intra_cut_pattern(cfg, has_normalized_tokens):
     pre = cfg.get("pre_tokenizer") or {}
     subs = pre.get("pretokenizers") if pre.get("type") == "Sequence" else None
     if not subs or len(subs) != 2:
-        return False
+        return None
     split, bl = subs
     model = cfg.get("model") or {}
-    return (
-        cfg.get("normalizer") is None
-        and split.get("type") == "Split"
-        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
-        and split.get("behavior") == "Isolated"
-        and not split.get("invert")
+    if not (
+        split.get("type") == "Split"
         and bl.get("type") == "ByteLevel"
         and not bl.get("add_prefix_space")
         and not bl.get("use_regex")
         and model.get("type") == "BPE"
         and model.get("dropout") is None
-    )
+    ):
+        return None
+    if (
+        cfg.get("normalizer") is None
+        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
+        and split.get("behavior") == "Isolated"
+        and not split.get("invert")
+    ):
+        return _INTRA_CUT
+    # With NFC we cannot locate second-pass added tokens on the raw text.
+    if (
+        not has_normalized_tokens
+        and cfg.get("normalizer") == {"type": "NFC"}
+        and split.get("pattern") == {"Regex": _O200K_SPLIT_REGEX}
+        and split.get("behavior") == "Removed"
+        and split.get("invert") is True
+    ):
+        return _O200K_CUT
+    return None
 
 
 def _alternation(tokens):
@@ -197,7 +232,7 @@ def _build_plan(tokenizer):
     # Without a normalizer that text is the original, so their ends are cut
     # points too; with one, only the first-pass (raw) tokens are used.
     npattern = _alternation(normed) if backend.normalizer is None else None
-    intra = _INTRA_CUT if _intra_cut_safe(cfg) else None
+    intra = _intra_cut_pattern(cfg, bool(normed))
     if pattern is None and npattern is None and intra is None:
         return None
     pp = backend.post_processor
@@ -240,11 +275,17 @@ def _added_spans(text, pattern, npattern):
     return spans
 
 
-def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
-    """Split text into at most ~max_chunks pieces at added-token ends and, if
-    intra is given, at its matches strictly inside the gaps between them."""
+def split_prompt(
+    text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS, *, stable=False
+):
+    """Cut at added-token ends and optionally at intra matches inside gaps.
+
+    Aim for max_chunks pieces unless stable boundaries are requested.
+    """
     n = len(text)
-    target = max(_MIN_CHUNK_CHARS, -(-n // max_chunks))
+    # For cache lookups the boundaries of previous turns must not shift as
+    # the conversation grows. Group short pieces up to a fixed minimum.
+    target = _MIN_CHUNK_CHARS if stable else max(_MIN_CHUNK_CHARS, -(-n // max_chunks))
     chunks, start, pos = [], 0, 0
     for s, e in _added_spans(text, pattern, npattern) + [(n, n)]:
         # Gap [pos, s): both characters around an intra cut must lie in it.
@@ -262,17 +303,70 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
     return chunks
 
 
-def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
-    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
-    global _parallel_ok, _parallel_pid
+def _rayon_switched_off():
+    """Whether tokenizers reads its own switch as off (its ``get_env_parallelism``)."""
+    value = os.environ.get("TOKENIZERS_PARALLELISM")
+    return value is not None and value.lower() in _RAYON_OFF
+
+
+def _encode_batch_ids(backend, chunks):
+    """The ids of each chunk, encoded in parallel. HTTP workers call this on several
+    executor threads at once."""
+    global _parallel_ok, _parallel_pid, _threads
     pid = os.getpid()
     if pid != _parallel_pid:
-        _parallel_pid = pid
-        _parallel_ok = None
+        # Neither rayon's threads nor ours survive a fork.
+        _parallel_pid, _parallel_ok, _threads = pid, None, None
+    size = sum(map(len, chunks))
+    serial = _parallel_ok is False or _rayon_switched_off()
+    if not serial or size < 2 * _MIN_CHUNK_CHARS or len(chunks) < 2:
+        check = not serial and _parallel_ok is None
+        if check:
+            w0, c0 = time.perf_counter(), time.thread_time()
+        encodings = backend.encode_batch(chunks, add_special_tokens=False)
+        if check:
+            wall, cpu = time.perf_counter() - w0, time.thread_time() - c0
+            # The caller sleeps while rayon's threads encode. The process's CPU time
+            # would also count other requests' encodes.
+            # A shorter call shows nothing; the next one is measured instead.
+            if wall > 0.005:
+                _parallel_ok = cpu < 0.5 * wall
+        return [e.ids for e in encodings]
+
+    pool = _threads
+    if pool is None:
+        logger.info(
+            "parallel_prompt_encode: tokenizers encode_batch runs serially in this "
+            "process (TOKENIZERS_PARALLELISM off or process forked after tokenizers "
+            "used its pool); encoding on up to %d Python threads.",
+            _MAX_THREADS,
+        )
+        pool = _threads = ThreadPoolExecutor(
+            _MAX_THREADS, thread_name_prefix="prompt-encode"
+        )
+    share = max(_MIN_CHUNK_CHARS, -(-size // _MAX_THREADS))
+    groups, group, chars = [], [], 0
+    for chunk in chunks:
+        group.append(chunk)
+        chars += len(chunk)
+        if chars >= share:
+            groups.append(group)
+            group, chars = [], 0
+    if group:
+        groups.append(group)
+
+    def encode(group):
+        return [e.ids for e in backend.encode_batch(group, add_special_tokens=False)]
+
+    return list(chain.from_iterable(pool.map(encode, groups)))
+
+
+def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
+    """Drop-in for ``tokenizer.encode(text, **encode_kwargs)``."""
     encode_kwargs = encode_kwargs or {}
+    cache_budget = envs.SGLANG_RENDERED_PROMPT_CACHE_TOKENS.get()
     if (
-        _parallel_ok is False
-        or not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
+        not envs.SGLANG_PARALLEL_PROMPT_ENCODE.get()
         or not isinstance(text, str)
         or len(text) < envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         or set(encode_kwargs) - {"add_special_tokens"}
@@ -290,26 +384,22 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
         or backend.encode_special_tokens
     ):
         return tokenizer.encode(text, **encode_kwargs)
+    if cache_budget > 0 and pattern is not None:
+        # Match raw added tokens on the whole prompt before cutting. These
+        # boundaries are independent even with NFC and overlapping specials.
+        # The segment encoder can split a long miss further for encode_batch.
+        encoder = _segment_encoder_for(tokenizer)
+        if encoder is not None and not getattr(backend.model, "dropout", None):
+            # Reuse the unchanged part of a long MiniMax turn. This plan
+            # excludes normalized added tokens, so only raw spans are needed.
+            stable_intra = intra if intra is _O200K_CUT else None
+            chunks = split_prompt(text, pattern, None, stable_intra, stable=True)
+            if len(chunks) > 1:
+                return encoder.encode_layout(chunks, cache_budget)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
-
-    check = _parallel_ok is None
-    if check:
-        w0, c0 = time.perf_counter(), time.process_time()
-    encodings = backend.encode_batch(chunks, add_special_tokens=False)
-    if check:
-        wall, cpu = time.perf_counter() - w0, time.process_time() - c0
-        # Rayon worker CPU adds up well beyond wall time. Serial stays near 1.0;
-        # 1.5 leaves headroom for scheduler and measurement noise.
-        _parallel_ok = not (wall > 0.005 and cpu < 1.5 * wall)
-        if not _parallel_ok:
-            logger.warning(
-                "parallel_prompt_encode: tokenizers encode_batch runs serially in "
-                "this process (TOKENIZERS_PARALLELISM off or process forked after "
-                "tokenizers used its pool); using the original encode."
-            )
-    return list(chain.from_iterable(e.ids for e in encodings))
+    return list(chain.from_iterable(_encode_batch_ids(backend, chunks)))
 
 
 def _cuts_at(token, added_tokens):
@@ -368,6 +458,10 @@ class _SegmentEncoder:
         if run:
             layout.append("".join(run))
 
+        return self.encode_layout(layout, _SEGMENT_CACHE_MAX_TOKENS)
+
+    def encode_layout(self, layout, budget):
+        """Join cached text chunks and any literal token IDs in prompt order."""
         texts = [item for item in layout if isinstance(item, str)]
         known = {}
         with self.lock:
@@ -378,7 +472,7 @@ class _SegmentEncoder:
                     known[text] = ids
         missing = list(dict.fromkeys(text for text in texts if text not in known))
         if missing:
-            known.update(self._encode(missing))
+            known.update(self._encode(missing, budget))
 
         ids = []
         for item in layout:
@@ -388,7 +482,7 @@ class _SegmentEncoder:
                 ids.append(item)
         return ids
 
-    def _encode(self, texts):
+    def _encode(self, texts, budget):
         min_chars = envs.SGLANG_PARALLEL_PROMPT_ENCODE_MIN_CHARS.get()
         chunks, counts = [], []
         for text in texts:
@@ -399,23 +493,23 @@ class _SegmentEncoder:
             )
             chunks.extend(pieces)
             counts.append(len(pieces))
-        encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
+        chunk_ids = _encode_batch_ids(self.backend, chunks)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
-            encoded[text] = tuple(
-                chain.from_iterable(e.ids for e in encodings[start : start + count])
-            )
+            encoded[text] = tuple(chain.from_iterable(chunk_ids[start : start + count]))
             start += count
 
         with self.lock:
             for text, ids in encoded.items():
                 if (
                     text not in self.cache
-                    and len(ids) <= _SEGMENT_CACHE_MAX_ENTRY_TOKENS
+                    and 0 < len(ids) <= min(budget, _SEGMENT_CACHE_MAX_ENTRY_TOKENS)
+                    # A normalizer may discard arbitrary amounts of input.
+                    and len(text) <= 32 * len(ids)
                 ):
                     self.cache[text] = ids
                     self.cached_tokens += len(ids)
-            while self.cached_tokens > _SEGMENT_CACHE_MAX_TOKENS:
+            while self.cached_tokens > budget:
                 self.cached_tokens -= len(self.cache.popitem(last=False)[1])
         return encoded
 
