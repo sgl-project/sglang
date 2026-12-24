@@ -437,6 +437,7 @@ class TestNpuMlaTpDedup(unittest.TestCase):
         )
         cache = SimpleNamespace(
             cache_controller=controller,
+            enable_storage=False,
             host_memory_mode="normal",
             prefetch_stop_policy="best_effort",
             write_through_threshold=1,
