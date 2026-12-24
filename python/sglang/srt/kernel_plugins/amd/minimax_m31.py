@@ -34,7 +34,6 @@ _REQUIRED_OPS = (
     "attention.minimax_m31.nvfp4.wr3_qkv_insert",
     "attention.minimax_m31.fp8.draft_prefix_gqa16_d128",
     "attention.minimax_m31.fp8.norm_rope_insert_d128_rot64.qkv_host",
-    "indexer.minimax_m31.nvfp4.d128_p128_top16.reference",
     "indexer.minimax_m31.nvfp4.d128_p128_top16.prefill_top16",
     "indexer.minimax_m31.nvfp4.d128_p128_top16.score_decode",
     "indexer.minimax_m31.nvfp4.d128_p128_top16.split4_host",

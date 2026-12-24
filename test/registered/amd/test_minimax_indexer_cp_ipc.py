@@ -25,9 +25,11 @@ def _run_tp4_index(rank: int, port: int):
         IndexPool,
         IndexStep,
     )
+    from sglang.srt.plugins import load_plugins
 
     device = torch.device(f"cuda:{rank}")
     torch.cuda.set_device(device)
+    load_plugins()
     dist.init_process_group(
         "gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=4
     )

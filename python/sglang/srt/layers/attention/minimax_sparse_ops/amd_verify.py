@@ -64,8 +64,9 @@ class AmdFp8PrefillIndexer:
         req = torch.searchsorted(self.cu_seqlens[1:], rows, right=True)
         positions = rows + (prefix_lens - self.cu_seqlens[:-1])[req]
         self.num_valid_pages = (positions + 128) // 128
-        self.select = _index_op("prefill_top16").index_prefill_top16
-        width = _index_op("reference").score_width(max_seq_len)
+        indexer = _index_op("prefill_top16")
+        self.select = indexer.index_prefill_top16
+        width = indexer.score_width(max_seq_len)
         self.score = torch.empty(
             (1, num_rows, width), dtype=torch.float32, device=req_to_token.device
         )

@@ -144,7 +144,9 @@ def test_tp4_decode_uses_updated_page_on_replay(rows):
     from sglang.kernels.ops.attention.minimax_sparse.decode.m31_sparse_adapter import (
         SparseDecode,
     )
+    from sglang.srt.plugins import load_plugins
 
+    load_plugins()
     # Two NVFP4 pages with K zero and V +1/-1 (E2M1 2/A with E4M3 scale 1).
     raw = torch.zeros((2, 18432), dtype=torch.uint8, device="cuda")
     raw[:, 8192:9216] = 0x38

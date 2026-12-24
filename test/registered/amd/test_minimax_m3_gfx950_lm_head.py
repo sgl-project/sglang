@@ -21,7 +21,9 @@ class TestMiniMaxM3Gfx950Head(CustomTestCase):
     def test_decode_and_reload(self):
         from sglang.srt.layers.logits_processor import minimax_gfx950_lm_head
         from sglang.srt.models.minimax_common.amd.minimax_m3_hip import prepare_lm_head
+        from sglang.srt.plugins import load_plugins
 
+        load_plugins()
         kw = dict(device="cuda", dtype=torch.bfloat16)
         gen = torch.Generator(device="cuda").manual_seed(77)
         head = torch.nn.Module()

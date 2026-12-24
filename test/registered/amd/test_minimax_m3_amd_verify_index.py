@@ -103,21 +103,28 @@ class TestPrefillLanes(CustomTestCase):
 class TestMiniMaxAmdVerify(CustomTestCase):
     def test_ragged_prefill(self):
         from sglang.kernels.ops.attention.minimax_sparse.common.nvfp4 import Nvfp4Cache
-        from sglang.kernels.plugin_kernels.amd.ops import require_op
         from sglang.srt.layers.attention.minimax_sparse_ops.amd_verify import (
             AmdFp8PrefillIndexer,
         )
+        from sglang.srt.plugins import load_plugins
+        from sglang.test.quant_ref_utils import break_fp4_bytes, nvfp4_kv_quantize
 
-        reference = require_op("indexer.minimax_m31.nvfp4.d128_p128_top16.reference")
+        load_plugins()
         gen = torch.Generator(device="cuda").manual_seed(735)
 
         def ints(xs):
             return torch.tensor(xs, device="cuda", dtype=torch.int32)
 
-        pages = reference.nvfp4_index_pages(
-            torch.randn((128 * 128, 128), generator=gen, device="cuda")
+        payload, scales = nvfp4_kv_quantize(
+            torch.randn((128 * 128, 128), generator=gen, device="cuda"),
+            torch.ones(1, device="cuda"),
         )
-        flat = pages.flatten(1)
+        flat = torch.cat((payload.view(128, -1), scales.view(128, -1)), dim=1)
+        # The reference reads logical keys before the operator permutes pages.
+        dequant = break_fp4_bytes(payload) * scales.view(
+            torch.float8_e4m3fn
+        ).float().repeat_interleave(16, dim=1)
+        decoded = dequant.to(torch.float8_e4m3fn).float().view(128, 128, 128)
         cache = Nvfp4Cache(
             flat[:, :8192].view(-1, 128, 64),
             flat[:, 8192:].view(-1, 128, 8),
@@ -168,17 +175,24 @@ class TestMiniMaxAmdVerify(CustomTestCase):
             for i, (start, n) in enumerate(zip(starts, sizes)):
                 pos = torch.arange(start, start + n, device="cuda", dtype=torch.int32)
                 positions.append(pos)
-                keys = reference.request_keys(pages, blocks, i, 32, exact=False)
-                score, _ = reference.prefill_scores_reference(
-                    q[begin : begin + n].to(torch.float8_e4m3fn), keys, pos, 0, 1
-                )
-                want[:, begin : begin + n, :32] = score
+                keys = decoded[blocks[i].long()].reshape(-1, 128)
+                queries = q[begin : begin + n, 0].to(torch.float8_e4m3fn).float()
+                # The newest page is always selected. Earlier pages are fully
+                # visible, so compute their max dot product over all 128 keys.
+                score = (queries @ keys.T).reshape(n, 32, 128).amax(-1)
+                current = (pos // 128)[:, None]
+                pages = torch.arange(32, device="cuda")
+                score.masked_fill_(pages > current, -torch.inf)
+                score.masked_fill_(pages == current, torch.inf)
+                want[0, begin : begin + n, :32] = score
                 begin += n
             valid = (torch.cat(positions) + 128) // 128
             torch.testing.assert_close(counts, valid, rtol=0, atol=0)
-            torch.testing.assert_close(
-                got, reference.topk_reference(want, valid, 4096), rtol=0, atol=0
-            )
+            # Prefer higher page IDs on ties. Do not expose padding.
+            order = want.flip(-1).argsort(descending=True, stable=True)[..., :16]
+            expected = (want.shape[-1] - 1 - order).int()
+            expected.masked_fill_(torch.arange(16, device="cuda") >= valid[:, None], -1)
+            torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
