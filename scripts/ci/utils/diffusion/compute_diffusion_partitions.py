@@ -146,13 +146,24 @@ def item_repo_ids(
         for case_id, calls in visitor.case_calls.items()
     }
     for standalone_file in standalone_files:
-        path = os.path.normpath(repo_root / STANDALONE_DIR_REL_PATH / standalone_file)
+        filename = standalone_file.partition("::")[0]
+        path = os.path.normpath(repo_root / STANDALONE_DIR_REL_PATH / filename)
         found[standalone_file] = scanner.file_repo_ids(os.path.relpath(path, repo_root))
     # The NVFP4 pipeline loads its shared components from a second Hub repo.
     # Only partitions that load the Comfy checkpoint need to prefetch it.
     for repos in found.values():
         if "Comfy-Org/Ideogram-4" in repos:
             repos.add("ideogram-ai/ideogram-4-fp8")
+        # Vidu S3 loads its text encoder, Avatar's audio encoder and the video
+        # VAE teacher from other Hub repos when the snapshot has no local/ copy.
+        if "GensPI/Vidu-S3" in repos:
+            repos.update(
+                (
+                    "google/t5gemma-9b-9b-prefixlm-it",
+                    "facebook/wav2vec2-base-960h",
+                    "Wan-AI/Wan2.2-TI2V-5B",
+                )
+            )
     return found
 
 

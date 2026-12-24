@@ -17,7 +17,7 @@ from sglang.kernels.ops.moe.moe_fused_gate import moe_fused_gate
 from sglang.kernels.ops.moe.moe_route_warp import covered, moe_route_warp
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 DEVICE = "cuda"
 
@@ -90,6 +90,7 @@ def _kwargs(config: str, **overrides):
         topk_group=topk_groups,
     )
     kwargs.update(overrides)
+    kwargs["topk"] += overrides.get("num_fused_shared_experts", 0)
     return kwargs
 
 
@@ -175,6 +176,7 @@ def _check(scores, bias, **kwargs):
     w, i = moe_route_warp(scores, bias, **kwargs)
     k_routed = kwargs["topk"] - kwargs.get("num_fused_shared_experts", 0)
     _assert_matches(w, i, _reference(scores, bias, **kwargs), k_routed)
+    return w, i
 
 
 @pytest.mark.parametrize("config", list(CONFIGS))
@@ -209,9 +211,7 @@ def test_matches_reference(config: str, num_tokens: int) -> None:
 )
 def test_options_match_reference(config: str, overrides) -> None:
     scores, bias = _inputs(config, 100, seed=11)
-    kwargs = _kwargs(config, **overrides)
-    kwargs["topk"] += overrides.get("num_fused_shared_experts", 0)
-    _check(scores, bias, **kwargs)
+    _check(scores, bias, **_kwargs(config, **overrides))
 
 
 @pytest.mark.parametrize("scale,shift", [(1, 0), (8, 0), (30, 0), (1, -12)])
@@ -224,6 +224,15 @@ def test_sqrtsoftplus_logit_ranges(scale: float, shift: float, bias_dtype) -> No
     _check(scores, bias, topk=6, scoring_func="sqrtsoftplus", renormalize=True)
 
 
+def _check_sqrtsoftplus_tail(scores, bias, **overrides):
+    kwargs = dict(topk=6, scoring_func="sqrtsoftplus", renormalize=True, **overrides)
+    w, i = moe_route_warp(scores, bias, **kwargs)
+    rw, ri, _, _ = _reference(scores, bias, **kwargs)
+    assert torch.equal(i.long(), ri)
+    torch.testing.assert_close(w.double(), rw, rtol=1e-5, atol=1e-6)
+    return w
+
+
 @pytest.mark.parametrize("shift", [-50, -88, -104, -120, -170])
 @pytest.mark.parametrize("zero_bias", [True, False])
 def test_sqrtsoftplus_negative_tail(shift: float, zero_bias: bool) -> None:
@@ -233,11 +242,7 @@ def test_sqrtsoftplus_negative_tail(shift: float, zero_bias: bool) -> None:
     bias = torch.randn(384, device=DEVICE, generator=g) * 0.1
     if zero_bias:
         bias.zero_()
-    kwargs = dict(topk=6, scoring_func="sqrtsoftplus", renormalize=True)
-    w, i = moe_route_warp(scores, bias, **kwargs)
-    rw, ri, _, _ = _reference(scores, bias, **kwargs)
-    assert torch.equal(i.long(), ri)
-    torch.testing.assert_close(w.double(), rw, rtol=1e-5, atol=1e-6)
+    _check_sqrtsoftplus_tail(scores, bias)
 
 
 def test_sqrtsoftplus_uniform_tail() -> None:
@@ -260,16 +265,7 @@ def test_sqrtsoftplus_underflow(renormalize_epsilon: float) -> None:
     scores[4, ::2] = float("-inf")
     scores[4, 1::2] = torch.randn(192, device=DEVICE)
     bias = torch.zeros(384, device=DEVICE)
-    kwargs = dict(
-        topk=6,
-        scoring_func="sqrtsoftplus",
-        renormalize=True,
-        renormalize_epsilon=renormalize_epsilon,
-    )
-    w, i = moe_route_warp(scores, bias, **kwargs)
-    rw, ri, _, _ = _reference(scores, bias, **kwargs)
-    assert torch.equal(i.long(), ri)
-    torch.testing.assert_close(w.double(), rw, rtol=1e-5, atol=1e-6)
+    w = _check_sqrtsoftplus_tail(scores, bias, renormalize_epsilon=renormalize_epsilon)
     assert (w[0] == 0).all() and (w[5] == 0).all()
     torch.testing.assert_close(w[1], torch.tensor([1.0, 0, 0, 0, 0, 0], device=DEVICE))
 
@@ -296,10 +292,7 @@ def test_softmax_bias(config: str, bias_dtype, overrides) -> None:
     scores, _ = _inputs(config, 600, seed=21)
     bias = _softmax_bias(scores, bias_dtype)
     kwargs = _kwargs(config, **overrides)
-    kwargs["topk"] += overrides.get("num_fused_shared_experts", 0)
-    w, i = moe_route_warp(scores, bias, **kwargs)
-    k_routed = kwargs["topk"] - overrides.get("num_fused_shared_experts", 0)
-    _assert_matches(w, i, _reference(scores, bias, **kwargs), k_routed)
+    w, i = _check(scores, bias, **kwargs)
     # The bias must change the selection, or this test checks nothing.
     _, i0 = moe_route_warp(scores, None, **kwargs)
     assert not torch.equal(i, i0)
@@ -437,7 +430,6 @@ def test_dp_pad_rows(config: str, counts_dtype, num_shared: int) -> None:
     num_rows = 5 * counts.numel()
     scores, bias = _inputs(config, num_rows, seed=31)
     kwargs = _kwargs(config, num_fused_shared_experts=num_shared)
-    kwargs["topk"] += num_shared
     w_all, i_all = moe_route_warp(scores, bias, **kwargs)
     packed = torch.empty(num_rows, kwargs["topk"], dtype=torch.int32, device=DEVICE)
     w, i = moe_route_warp(

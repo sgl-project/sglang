@@ -1238,12 +1238,13 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                 RequestWindowSpec,
                 request_window_workspace_rows,
             )
-            from sglang.srt.mem_cache.kv.memory.request_window import (
-                RequestWindowMemory,
-            )
 
             self.swa_kv_pool = None
             self.unified_kv_pool = None
+            window_layout = self._window_kv_layout()
+            memory_cls, window_dtype, row_bytes = self._request_window_config(
+                window_layout, dtype
+            )
             window_spec = RequestWindowSpec.create(
                 num_slots=self.num_req_slots,
                 layers=swa_layer_num,
@@ -1254,11 +1255,12 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
                     self.sliding_window,
                     online_mtp_max_draft_tokens or 0,
                 ),
-                kv_layout=self._window_kv_layout(),
+                kv_layout=window_layout,
+                flat_row_bytes=row_bytes,
             )
-            self.request_window_memory = RequestWindowMemory(
+            self.request_window_memory = memory_cls(
                 window_spec,
-                dtype=dtype,
+                dtype=window_dtype,
                 device=device,
                 enable_memory_saver=enable_memory_saver,
             )
@@ -1383,6 +1385,15 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         self._init_compressed_layer_mapping()
 
         self._init_paged_compress_states(enable_memory_saver)
+
+    @property
+    def supports_decode_radix_cache(self) -> bool:
+        """Whether the decode radix cache can share prefix pages in this layout.
+
+        ``SpeculativeAlgorithm.supports_decode_radix_cache()`` separately checks
+        whether the prefix tree accounts for the draft model's KV.
+        """
+        return getattr(self, "_unified_kv", False)
 
     def get_unified_kv(self, layer_id: int) -> torch.Tensor:
         # Under HiCache the compressed region is loaded H->D per layer; wait for this
@@ -1889,6 +1900,11 @@ class DeepSeekV4TokenToKVPool(BaseSWAKVPool):
         :func:`compressed_kv_layout` so backends resolve their row format per
         pool role; the default keeps the model-level value."""
         return self.kv_layout
+
+    def _request_window_config(self, layout, dtype):
+        from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
+
+        return RequestWindowMemory, dtype, None
 
     def compressed_kv_layout(self, compress_ratio: int) -> KVLayout:
         """See :func:`resolve_compressed_kv_layout`."""
