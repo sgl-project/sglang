@@ -26,6 +26,7 @@ from transformers import (
 from transformers.utils import cached_file
 
 from sglang.srt.configs.jina_ocr import JinaOCRConfig, is_jina_ocr_config
+from sglang.srt.configs.mistral_large_5 import MISTRAL_LARGE_5_MODEL_TYPE
 from sglang.srt.multimodal.customized_mm_processor_utils import _CUSTOMIZED_MM_PROCESSOR
 from sglang.srt.utils import logger
 
@@ -552,9 +553,9 @@ def _get_processor(
         image_processor_backend,
         kwargs,
     )
-    if (
-        isinstance(processor, PreTrainedTokenizerBase)
-        and getattr(config, "model_type", None) == "pixtral"
+    if isinstance(processor, PreTrainedTokenizerBase) and config.model_type in (
+        "pixtral",
+        MISTRAL_LARGE_5_MODEL_TYPE,
     ):
         processor = wrap_as_pixtral(processor, config)
 

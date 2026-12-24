@@ -12,6 +12,7 @@ from transformers.models.pixtral.image_processing_pixtral import (
 from sglang.srt.hf_transformers.mistral_utils import mistral_common_image_encoder
 from sglang.srt.managers.io_struct import EmbeddingReqInput
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
+from sglang.srt.models.mistral_large_5 import MistralLarge5ForConditionalGeneration
 from sglang.srt.models.pixtral import (
     PixtralForConditionalGeneration,
     PixtralVisionModel,
@@ -24,7 +25,11 @@ from sglang.srt.multimodal.processors.base_processor import (
 
 
 class PixtralProcessor(BaseMultimodalProcessor):
-    models = [PixtralVisionModel, PixtralForConditionalGeneration]
+    models = [
+        PixtralVisionModel,
+        PixtralForConditionalGeneration,
+        MistralLarge5ForConditionalGeneration,
+    ]
     # Native Pixtral masks vision attention between images; its causal decoder
     # receives their embeddings only at the per-image patch rows. The standalone
     # encoder and architectures sharing this processor are not decoder opt-ins.
