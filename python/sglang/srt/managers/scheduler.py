@@ -4883,6 +4883,14 @@ class Scheduler(
                 req, self.model_config.num_key_value_heads
             )
             req.time_stats.set_prefill_bootstrap_queue_entry_time()
+            if getattr(self, "pp_step_trace", None) is not None:
+                self.pp_step_trace.note(
+                    "arr",
+                    r=req.rid[-12:],
+                    n=len(req.origin_input_ids),
+                    h=req.external_cache_hit_length,
+                    d=req.num_matched_prefix_tokens,
+                )
         elif self.disaggregation_mode == DisaggregationMode.DECODE:
             self.disagg_decode_prealloc_queue.add(req, is_retracted=is_retracted)
             if not is_retracted:

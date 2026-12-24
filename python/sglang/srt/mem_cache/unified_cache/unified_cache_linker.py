@@ -523,6 +523,7 @@ class UnifiedCacheLinkerWrapper:
         # Loaded tails stay outside the tree until their forward completes.
         self.private_load_indices: dict[str, torch.Tensor] = {}
         self.inflight_load_index = -1
+        self.last_loads = None
         # PP loads the backend refused to queue, reported as failed after the forward.
         self.rejected_pp_loads: set[str] = set()
         # Offloads in flight, each holding a lock on its node until it lands.
@@ -1816,6 +1817,10 @@ class UnifiedCacheLinkerWrapper:
         self.cache._all_reduce_attn_groups(landed, torch.distributed.ReduceOp.MIN)
         failures = [rid for rid, ok in zip(rows, landed.tolist()) if not ok]
         loaded_tokens = 0
+        self.last_loads = [
+            index >= 0 and round(forward_wait or 0.0, 5),
+            {r[-12:]: len(self.private_load_indices.get(r, ())) for r in rids},
+        ]
         for rid in rids:
             indices = self.private_load_indices.pop(rid, None)
             if indices is not None and rid not in failures:

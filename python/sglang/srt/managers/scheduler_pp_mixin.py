@@ -40,6 +40,7 @@ from sglang.srt.managers.req import LaunchedPrefillKV, Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler_components.pp_launch_window import PPLaunchWindow
+from sglang.srt.managers.scheduler_components.pp_step_trace import PPStepTrace
 from sglang.srt.managers.scheduler_components.pp_load_verdicts import (
     MAX_VERDICT_ROWS,
     PPLoadVerdicts,
@@ -479,6 +480,10 @@ class SchedulerPPMixin:
             elif not ready.query():
                 return
             pending.popleft()
+            if getattr(self, "pp_step_trace", None) is not None:
+                self.pp_step_trace.note(
+                    "first", f=forward_iter, r=[req.rid[-12:] for _, req in reqs]
+                )
             for i, req in reqs:
                 # Aborted since launch: its result retires it instead.
                 if not is_aborted(req):
@@ -703,10 +708,13 @@ class SchedulerPPMixin:
             is_first_stage=get_parallel().pp_rank == 0,
         )
 
+        trace = self.pp_step_trace = PPStepTrace.create(get_parallel().pp_rank)
         while True:
             server_is_idle = True
             for mb_id in range(self.pp_loop_size):
                 self.increment_scheduler_iterations()
+                if trace is not None:
+                    trace.begin()
                 self.running_batch = self.running_mbs[mb_id]
                 self.last_batch = self.last_mbs[mb_id]
                 next_first_rank_mb_id = (
@@ -724,6 +732,8 @@ class SchedulerPPMixin:
                 if launch_window is not None:
                     # Before the requests are read, so this batch sees the newest.
                     launch_window.wait()
+                if trace is not None:
+                    trace.mark()
                 self._pp_mark_capacity_digest()
                 recv_reqs = self._pp_ingest_requests()
                 self._pp_check_capacity_digest()
@@ -735,7 +745,11 @@ class SchedulerPPMixin:
                     self.send_req_work = self._pp_send_reqs_to_next_stage(recv_reqs)
                     self._pp_send_capacity_digest()
 
+                if trace is not None:
+                    trace.mark()
                 self.process_bootstrapped_queue()
+                if trace is not None:
+                    trace.mark()
 
                 self.process_pending_chunked_abort()
                 self.process_prefill_chunk(
@@ -755,6 +769,8 @@ class SchedulerPPMixin:
                     self.running_batch = prefill_plan.running_batch
                     self.signal_prefill_start_decode_readiness(batch)
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
+                if trace is not None:
+                    trace.mark()
                 self.mbs[mb_id] = batch
                 self.running_mbs[mb_id] = self.running_batch
 
@@ -777,6 +793,8 @@ class SchedulerPPMixin:
                         if snapshots is not None:
                             snapshots.prefetch(cur_batch.reqs, cur_batch.prefix_lens)
                     pp_proxy_tensors = self._pp_recv_proxy_tensors()
+                    if trace is not None:
+                        trace.mark()
 
                 if get_parallel().pp_async_batch_depth > 0:
                     next_pp_outputs, next_batch_result, d2h_event = (
@@ -805,6 +823,9 @@ class SchedulerPPMixin:
                             self.launch_event,
                             self.disagg_prefill_result_wait_event,
                         )
+                if trace is not None and cur_batch:
+                    trace.mark()
+                    launched_prefixes = list(cur_batch.prefix_lens)
                 if early_send:
                     self._pp_pd_flush_early_sends()
                 if get_parallel().pp_async_batch_depth == 0:
@@ -843,6 +864,8 @@ class SchedulerPPMixin:
                 self.process_disagg_prefill_transfer_queue()
                 if cur_batch and not self.pp_group.is_last_rank:
                     self._pp_send_proxy_to_next_stage(result)
+                if trace is not None:
+                    trace.mark()
                 self._pp_answer_verdict_requests()
                 self._pp_finish_flush()
                 self._pp_finish_checkpoint()
@@ -852,6 +875,13 @@ class SchedulerPPMixin:
                     self._pp_apply_war_barrier()
 
                 self.running_batch.batch_is_full = False
+                if trace is not None:
+                    if cur_batch:
+                        linker = self.tree_cache.linker
+                        trace.end(cur_batch, launched_prefixes, linker.last_loads)
+                        linker.last_loads = None
+                    else:
+                        trace.drain()
 
                 self.invariant_checker.run(CheckPhase.BUSY, cur_batch)
 
@@ -2564,7 +2594,12 @@ class SchedulerPPMixin:
                             # A target may have been loaded while its matching
                             # state was evicted. Reject with the PP-wide verdict.
                             earlier_failures = (*earlier_failures, req.rid)
+                trace = getattr(self, "pp_step_trace", None)
+                if trace is not None:
+                    trace.forward_start()
                 result = self.run_batch(cur_batch, pp_proxy_tensors)
+                if trace is not None:
+                    trace.forward_end()
                 if verdict_chunked_req is not None:
                     # After run_batch, so this forward's own early send still runs.
                     verdict_chunked_req.pp_linker_verdict_pending = True
