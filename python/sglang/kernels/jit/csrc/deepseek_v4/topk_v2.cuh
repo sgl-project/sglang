@@ -838,19 +838,22 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
     uint32_t max_b200_batch_size = kNotCandidate;
   };
 #if SGL_ARCH_BLACKWELL_OR_GREATER
-  // The B200 caps are measured on sm_100 with the full 33-cluster C8 pool.
-  constexpr bool kB200Policy = SGL_TOPK_V2_DEVICE_SM100 && kNumPersistentClusters == 33;
+  // B200 and B300 can report the same cluster count and share an sm_100 family build, so
+  // the B200-tuned third column is selected by the device (SGL_TOPK_V2_DEVICE_SM100).
+  constexpr uint32_t N = kNumPersistentClusters;
+  constexpr bool kB200Policy = SGL_TOPK_V2_DEVICE_SM100 && N > 0;
   constexpr Pair kCandidates[] = {
-      // Tuned on B300 (second column) and B200 (third) with the exact paths.
+      // Tuned on B300 (second column) and B200 (third) with the exact paths. The B200 caps
+      // are in pool waves of N clusters: one wave, just past one, 1.5 and 2 waves, then 4.
       // The kReg4MaxSeqLen row is never chosen; it counts the rows that stream.
       {kReg4MaxSeqLen, kNotCandidate, kNotCandidate},
-      {kPoolMinSeqLen, kNotCandidate, 32},
-      {49152, kNotCandidate, 34},
-      {65535, kNotCandidate, 48},
-      {90112, kNotCandidate, 64},
+      {kPoolMinSeqLen, kNotCandidate, N - 1},
+      {49152, kNotCandidate, N + 1},
+      {65535, kNotCandidate, (3 * N - 3) / 2},
+      {90112, kNotCandidate, 2 * N - 2},
       {122880, 48},
-      {163840, 66, 66},
-      {229376, 99, 128},
+      {163840, 66, 2 * N},
+      {229376, 99, 4 * N - 4},
   };
 #else  // tuned on H200
   constexpr bool kB200Policy = false;
@@ -864,8 +867,9 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   };
 #endif
   constexpr uint32_t kNumCandidates = std::size(kCandidates);
-  constexpr uint32_t kB200MinBatch = 64;
-  constexpr uint32_t kB200MaxBatch = 128;
+  // The B200 batch window scales with the pool (64..128 at 33 clusters).
+  constexpr uint32_t kB200MinBatch = 2 * kNumPersistentClusters - 2;
+  constexpr uint32_t kB200MaxBatch = 4 * kNumPersistentClusters - 4;
   // Rows before kFirstDefault only feed the B200 policy.
   constexpr uint32_t kFirstDefault = [](const auto& candidates) {
     uint32_t j = 0;
