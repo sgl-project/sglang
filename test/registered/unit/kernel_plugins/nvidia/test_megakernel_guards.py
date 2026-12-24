@@ -15,8 +15,8 @@ from msgspec.structs import replace
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins import megakernel
-from sglang.srt.kernel_plugins.megakernel import binding, install_megakernel
+from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
+from sglang.srt.kernel_plugins.megakernel.lifecycle import install_megakernel
 from sglang.srt.kernel_plugins.megakernel.validation import (
     megakernel_launch_disable_reasons,
 )
@@ -48,7 +48,7 @@ class TestMegakernelGuards(CustomTestCase):
 
     def test_a_disabled_flag_looks_nothing_up_and_keeps_the_forward(self):
         with patch.object(settings, "plugin_reasons") as plugin:
-            megakernel.resolve_megakernel(server_args())
+            lifecycle.resolve_megakernel(server_args())
         plugin.assert_not_called()
         model = SimpleNamespace()  # any attribute read would raise
         with patch.object(FORWARD, "plan") as plan:
@@ -86,7 +86,7 @@ class TestMegakernelGuards(CustomTestCase):
             patch.object(binding, "model_config_of", return_value=model_config),
             self.assertRaises(ValueError) as error,
         ):
-            megakernel.resolve_megakernel(args)
+            lifecycle.resolve_megakernel(args)
         self.assertIn("pp_size=2 is in use", str(error.exception))
         self.assertIn("enable_lora=True is in use", str(error.exception))
         self.assertNotIn("speculative_algorithm", str(error.exception))
@@ -172,7 +172,7 @@ class TestFlagSetsEnv(CustomTestCase):
             patch.object(FORWARD, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
-            megakernel.resolve_megakernel(
+            lifecycle.resolve_megakernel(
                 server_args(**{"enable_megakernel": True, **kw})
             )
 
@@ -199,7 +199,7 @@ class TestFlagSetsEnv(CustomTestCase):
             ) as target,
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
-            megakernel.resolve_megakernel(args)
+            lifecycle.resolve_megakernel(args)
 
         target.assert_called_once_with(1)
         self.assertTrue(envs.SGLANG_ENABLE_EMBED_REPLICATION.get())
@@ -324,7 +324,7 @@ class TestMegakernelHooks(CustomTestCase):
         args._model_config = SimpleNamespace(
             hf_config=SimpleNamespace(architectures=[ARCH])
         )
-        megakernel.install_megakernel_hooks(args, gpu_id=0)
+        lifecycle.install_megakernel_hooks(args, gpu_id=0)
 
     def test_without_the_flag_no_hook_is_registered(self):
         with patch.object(binding, "find_spec_with_path") as find:

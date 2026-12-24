@@ -118,7 +118,7 @@ class SRTPlatform(DeviceMixin):
 
     def get_megakernel_binding(self, server_args):
         """Return the integration used at launch and on each model worker."""
-        from sglang.srt.kernel_plugins.megakernel import PlatformBinding
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import PlatformBinding
 
         if not (self.is_out_of_tree() and self.capabilities.supports_megakernel):
             raise ValueError(

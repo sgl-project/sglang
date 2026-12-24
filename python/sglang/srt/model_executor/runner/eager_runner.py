@@ -73,7 +73,7 @@ if TYPE_CHECKING:
 class EagerRunner(BaseRunner):
     def __init__(self, model_runner: ModelRunner, *, run_warmup: bool = True) -> None:
         super().__init__(model_runner)
-        from sglang.srt.kernel_plugins.megakernel import (
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import (
             oot_megakernel_dispatch,
             prepare_megakernel,
         )
