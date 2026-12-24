@@ -255,18 +255,32 @@ def _load_fused_expert_tensor(
     params_dict: Dict[str, torch.Tensor],
 ) -> Optional[str]:
     mappings = (
-        (".experts.gate_up_proj_scale", ".experts.w13_weight_scale_inv", "w13"),
-        (".experts.down_proj_scale", ".experts.w2_weight_scale_inv", "w2"),
-        (".experts.gate_up_proj", ".experts.w13_weight", "w13"),
-        (".experts.down_proj", ".experts.w2_weight", "w2"),
+        (".experts.gate_up_proj_packed", (".experts.w13_weight_packed",), "w13"),
+        (".experts.down_proj_packed", (".experts.w2_weight_packed",), "w2"),
+        (
+            ".experts.gate_up_proj_scale",
+            (".experts.w13_weight_scale", ".experts.w13_weight_scale_inv"),
+            "w13",
+        ),
+        (
+            ".experts.down_proj_scale",
+            (".experts.w2_weight_scale", ".experts.w2_weight_scale_inv"),
+            "w2",
+        ),
+        (".experts.gate_up_proj", (".experts.w13_weight",), "w13"),
+        (".experts.down_proj", (".experts.w2_weight",), "w2"),
     )
-    for source, target, shard_id in mappings:
+    for source, targets, shard_id in mappings:
         if not name.endswith(source):
             continue
-        param_name = name[: -len(source)] + target
-        param = params_dict.get(param_name)
-        if param is None:
+        prefix = name[: -len(source)]
+        param_name = next(
+            (prefix + target for target in targets if prefix + target in params_dict),
+            None,
+        )
+        if param_name is None:
             return None
+        param = params_dict[param_name]
         weight_loader = param.weight_loader
         for expert_id, expert_weight in enumerate(loaded_weight):
             if shard_id == "w13":
@@ -474,6 +488,14 @@ class DeepseekV2WeightLoaderMixin:
                 )
                 if fused_expert_param is not None:
                     loaded_params.add(fused_expert_param)
+                    if fused_expert_param.endswith("_weight_packed"):
+                        # Fused packed compressed-tensors checkpoints do not store
+                        # unused per-expert weight_shape metadata tensors.
+                        shape_param = (
+                            fused_expert_param.removesuffix("_packed") + "_shape"
+                        )
+                        if shape_param in params_dict:
+                            loaded_params.add(shape_param)
                     continue
 
                 if "rotary_emb.inv_freq" in name:
@@ -513,6 +535,7 @@ class DeepseekV2WeightLoaderMixin:
                     if ("mlp.experts." in name) and name not in params_dict:
                         continue
                     name = name.replace(weight_name, param_name)
+                    name = _resolve_quark_fp8_block_scale_name(name, params_dict)
                     # Skip loading extra bias for GPTQ models.
                     if name.endswith(".bias") and name not in params_dict:
                         continue
