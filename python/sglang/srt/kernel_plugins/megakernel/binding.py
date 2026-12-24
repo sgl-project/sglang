@@ -34,6 +34,7 @@ from sglang.kernels.plugin_kernels.megakernel.spec import (
     WeightRelayout,
     find_spec,
     find_spec_with_path,
+    find_spec_with_registration,
     spec_registered,
 )
 from sglang.srt.arg_groups.model_override_base import model_config_of, resolving_view
@@ -42,10 +43,12 @@ from sglang.srt.kernel_plugins.megakernel import lifecycle
 from sglang.srt.kernel_plugins.megakernel.lifecycle import (
     InstalledMegakernel,
     MegakernelBuild,
+    MegakernelSelection,
     ProviderBinding,
     _gather_tp,
     _local_phase,
     apply_provider_hooks,
+    get_megakernel_selection,
     installed_megakernel,
     megakernel_state,
 )
@@ -989,7 +992,7 @@ class ForwardBinding(ProviderBinding):
             raise ValueError(
                 f"{FLAG}: no device target is visible for {self.entry_point}"
             )
-        selected, path, why = find_spec_with_path(
+        selected, registration, why = find_spec_with_registration(
             architectures=hf_config.architectures, isa=target
         )
         spec, reasons = self.check_spec(selected, why)
@@ -1016,7 +1019,15 @@ class ForwardBinding(ProviderBinding):
                 f"{FLAG} cannot run this setup:\n  - " + "\n  - ".join(reasons)
             )
         logger.warning("%s is experimental. Its kernels and coverage may change.", FLAG)
-        server_args._megakernel_provider = (path, spec.name, spec.api_version)
+        architecture, path = registration
+        server_args._megakernel_selection = MegakernelSelection(
+            architecture,
+            target,
+            path,
+            spec.api_version,
+            name=spec.name,
+            allow_default=True,
+        )
         logger.info("%s: %s on %s", FLAG, spec.name, target)
         for name in env_set:
             logger.info(
@@ -1030,11 +1041,11 @@ class ForwardBinding(ProviderBinding):
         spec, path, _ = find_spec_with_path(
             architectures=archs, isa=self.target_before_init(gpu_id)
         )
-        expected = getattr(server_args, "_megakernel_provider", None)
+        expected = get_megakernel_selection(server_args)
         if (
             spec is not None
             and expected is not None
-            and (path, spec.name, spec.api_version) != expected
+            and (path, spec.name, spec.api_version) != expected.identity
         ):
             raise ValueError(
                 f"{FLAG}: worker hook provider {path!r} differs from launch selection {expected!r}"
@@ -1059,7 +1070,7 @@ class ForwardBinding(ProviderBinding):
         *,
         hf_config: PretrainedConfig,
         is_draft: bool,
-        launch_provider: tuple[str, str, int] | None = None,
+        selection: MegakernelSelection | None = None,
     ) -> Optional[MegakernelSpec]:
         """The spec every rank found; for a draft model, None when no rank has one
         registered; else raise on every rank."""
@@ -1073,11 +1084,12 @@ class ForwardBinding(ProviderBinding):
         if (
             identity is not None
             and not is_draft
-            and launch_provider not in (None, identity)
+            and selection is not None
+            and selection.identity != identity
         ):
             why = (
                 f"device {gpu_id} ({target}) selected {identity!r}, "
-                f"but launch validated {launch_provider!r}"
+                f"but launch validated {selection!r}"
             )
             identity = None
         # Ranks branch together; one skipping the collectives below would hang its peers.
@@ -1142,11 +1154,10 @@ class ForwardBinding(ProviderBinding):
         model = model_runner.model
         hf_config = model_runner.model_config.hf_config
         is_draft = model_runner.is_draft_worker
-        launch_provider = getattr(
-            model_runner.server_args, "_megakernel_provider", None
-        )
         spec = self.find_spec_on_every_rank(
-            hf_config=hf_config, is_draft=is_draft, launch_provider=launch_provider
+            hf_config=hf_config,
+            is_draft=is_draft,
+            selection=get_megakernel_selection(model_runner.server_args),
         )
         if spec is None:
             return
