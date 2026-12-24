@@ -456,8 +456,6 @@ def gluon_sparse_mla_prefill(
         if return_lse
         else out
     )
-    if seq == 0:
-        return (out, lse) if return_lse else out
     _sparse_mla_prefill_kernel[(seq,)](
         q_nope,
         q_rope,
