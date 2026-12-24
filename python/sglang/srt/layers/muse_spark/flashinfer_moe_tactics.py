@@ -7,11 +7,13 @@ experts re-read their weights once per tile. The files in ``flashinfer_moe_tacti
 tactics chosen on real decode routing for Muse Spark EP4 and EP8 shapes per ``(arch, backend)``.
 
 A file uses the FlashInfer autotune cache format (``AutoTuner.load_configs``), with the same keys
-and records. Under the managed autotune store, FlashInfer checks ``_file_configs`` before the
-store, so preloaded shipped tactics take precedence over auto-saved store entries without wiping
-the user's cache. Set ``SGLANG_FLASHINFER_AUTOTUNE_CACHE=0`` to bypass shipped tactics and
-re-tune from scratch. Shapes not covered by the file, or dropped on metadata/tactic validation
-mismatch, fall back to autotune.
+and records. Preloaded at runner warmup into ``_file_configs``, which FlashInfer checks before
+the managed store, so shipped tactics take precedence over auto-saved store entries without
+wiping the user's cache and are still used under ``--disable-flashinfer-autotune`` (uncovered
+shapes fall back to autotune when tuning is enabled, or FlashInfer's default ``tactic=-1`` when
+disabled). Set ``SGLANG_FLASHINFER_AUTOTUNE_CACHE=0`` (or ``--enable-deterministic-inference``)
+to bypass shipped tactics. Shapes dropped on metadata/tactic validation mismatch fall back
+the same way.
 """
 
 from __future__ import annotations
