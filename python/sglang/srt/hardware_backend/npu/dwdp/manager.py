@@ -137,7 +137,6 @@ class NpuDwdpManager:
             torch.npu.synchronize(self.device)
             self._group.barrier()
             self._setup_complete = True
-            torch.npu.empty_cache()
             logger.info(
                 "NPU DWDP ready: %d ranks, %d MoE layers, native ACL prefetch, two remote-only VMM slots",
                 self.dwdp_size,
@@ -165,6 +164,8 @@ class NpuDwdpManager:
     def _bind_weights(self):
         from sglang.srt.hardware_backend.npu.dwdp.buffer import NpuWeightBuffer
 
+        # Return the old loader storage to ACL before allocating the two VMM slots.
+        torch.npu.empty_cache()
         self._weight_buffer = NpuWeightBuffer(
             self._specs, self._transport, self.dwdp_rank
         )
