@@ -21,7 +21,7 @@ from compressed_tensors.compressors.pack_quantized.helpers import pack_to_int32
 from sglang.kernels.ops.gemm.fused_a_gemm import fused_a_gemm_weight_eligible
 from sglang.kernels.ops.quantization import awq_dequantize as awq_dequantize_jit
 from sglang.kernels.ops.quantization.awq_triton import awq_dequantize_decomposition
-from sglang.srt.layers.quantization import fp8_utils
+from sglang.srt.layers.quantization import fp8_utils, w8a8_fp8
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
     CompressedTensorsLinearMethod,
@@ -584,6 +584,15 @@ class TestPostLoadChannelwiseFp8KvBProj(CustomTestCase):
                 layer = self._layer(12, cols)
                 checkpoint = layer.weight.detach().clone()
                 scale = layer.weight_scale.detach().clone()
+                expected_weight, expected_scale = checkpoint, scale
+                if w8a8_fp8._is_fp8_fnuz:
+                    # ROCm preserves dequantized values by halving the raw FP8
+                    # values and doubling their scales.
+                    expected_weight, expected_scale, _ = (
+                        fp8_utils.normalize_e4m3fn_to_e4m3fnuz(
+                            checkpoint.clone(), scale.clone()
+                        )
+                    )
                 _, attn = self._absorb(layer)
                 self._assert_absorbed(attn, checkpoint, scale)
                 layer.quant_method.process_weights_after_loading(layer)
@@ -597,7 +606,10 @@ class TestPostLoadChannelwiseFp8KvBProj(CustomTestCase):
                 self._assert_absorbed(attn, checkpoint, scale)
                 self.assertIs(layer.weight, kernel_weight)
                 torch.testing.assert_close(
-                    layer.weight.float(), checkpoint.t().float(), rtol=0, atol=0
+                    layer.weight.float(), expected_weight.t().float(), rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    layer.weight_scale, expected_scale, rtol=0, atol=0
                 )
 
     def test_absorption_accepts_online_fp8_postprocessed_weights(self):
