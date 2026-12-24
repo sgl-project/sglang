@@ -10,8 +10,8 @@ import torch
 
 from sglang.kernels.ops.attention.dllm_kv_pack import pack_prefix_current
 from sglang.kernels.ops.attention.extend_attention import extend_attention_fwd_unified
-from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_gqa_512
-from sglang.kernels.ops.attention.flash_attn.cute.interface import (
+from sglang.kernels.ops.attention.flash_attention_v4 import (
+    flash_attn_gqa_512,
     flash_attn_varlen_func,
 )
 from sglang.srt.layers.attention.triton_backend import (
@@ -166,7 +166,7 @@ class DllmFlashAttention:
         key = (bs, tokens)
         if in_capture:
             self.init_graph_state(bs, tokens)
-            capacity = batch.max_seq_len_override or backend.max_context_len
+            capacity = batch.max_seq_len_override or backend.req_to_token_pool.row_width
             self._prefill_graph_metadata[key] = ForwardMetadata(
                 attn_logits=None,
                 attn_lse=None,
@@ -317,7 +317,7 @@ class DllmFlashAttention:
         prefix_capacity = (
             self.backend.sliding_window_size
             if is_window_layer
-            else self.backend.max_context_len
+            else self.backend.req_to_token_pool.row_width
         )
         prefix_tokens = bs * prefix_capacity if self.graph_mode else ids.numel()
         capacity = prefix_tokens + q.shape[0]

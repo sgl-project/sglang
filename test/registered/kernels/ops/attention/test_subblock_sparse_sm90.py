@@ -16,42 +16,32 @@ requires_sm90 = unittest.skipUnless(
 )
 
 
+def _sm90_fwd_tile(head_dim, sparse_block_size_q, sparse_block_size_kv):
+    """The SM90 forward tile for explicit sparse blocks, as select_initial_fwd_tile picks it."""
+    from sglang.kernels.ops.attention.flash_attn.cute.config import (
+        fit_tile_to_block_sparsity,
+        select_sm90_tile,
+    )
+
+    tile_m, tile_n, _, _ = select_sm90_tile(
+        head_dim, head_dim, False, False, sparse_block_size_q
+    )
+    return fit_tile_to_block_sparsity(
+        tile_m, tile_n, sparse_block_size_q, sparse_block_size_kv
+    )
+
+
 @requires_sm90
 class TestSubBlockSparseSM90(CustomTestCase):
     def test_64x64_routing_mask_uses_matching_compute_tile(self):
         """A tile spanning routing rows would apply one row's mask to another row."""
-        from sglang.kernels.ops.attention.flash_attn.cute.interface import (
-            _tile_size_fwd_sm90,
-        )
+        self.assertEqual(_sm90_fwd_tile(128, 64, 64), (64, 64))
 
-        config = _tile_size_fwd_sm90(
-            head_dim=128,
-            head_dim_v=128,
-            is_causal=False,
-            is_local=False,
-            sparse_block_size_q=64,
-            sparse_block_size_kv=64,
-        )
-
-        self.assertEqual(config.m_block_size, 64)
-        self.assertEqual(config.n_block_size, 64)
-
-    def test_64x64_special_case_is_limited_to_head_dim_128(self):
-        from sglang.kernels.ops.attention.flash_attn.cute.interface import (
-            _tile_size_fwd_sm90,
-        )
-
-        config = _tile_size_fwd_sm90(
-            head_dim=96,
-            head_dim_v=96,
-            is_causal=False,
-            is_local=False,
-            sparse_block_size_q=64,
-            sparse_block_size_kv=64,
-        )
-
-        self.assertEqual(config.m_block_size, 128)
-        self.assertEqual(config.n_block_size, 128)
+    def test_64x64_routing_mask_fits_every_head_dim(self):
+        """The tile fits 64x64 sparse blocks for every head dim, head_dim 96 included."""
+        self.assertEqual(_sm90_fwd_tile(96, 64, 64), (64, 64))
+        self.assertEqual(_sm90_fwd_tile(64, 64, 64), (64, 64))
+        self.assertEqual(_sm90_fwd_tile(128, 128, 128), (128, 128))
 
 
 if __name__ == "__main__":
