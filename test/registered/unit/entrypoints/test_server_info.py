@@ -332,7 +332,10 @@ class TestModelInfoTransportParity(CustomTestCase):
         scheduler = SimpleNamespace(
             server_args=server_args,
             model_config=model_config,
-            kv_events_publisher=SimpleNamespace(local_kv_event_sources=lambda _: []),
+            kv_events_publisher=SimpleNamespace(
+                local_kv_event_sources=lambda _: [],
+                local_kv_event_relay=lambda _: None,
+            ),
             page_size=1,
             tree_cache=None,
             # The server loads the scheduler's tokenizer copy but reports the
@@ -516,6 +519,18 @@ class TestLoadPublishEndpointValidation(CustomTestCase):
             kv_events_config='{"publisher": "zmq", "endpoint": "tcp://*:5557"}',
             dp_size=4,
             load_publish_endpoint="tcp://*:5558",
+        )
+        with self.assertRaisesRegex(ValueError, "overlaps"):
+            check_load_publish_args(args)
+
+    def test_rejects_endpoint_overlapping_the_snapshot_port(self):
+        args = ServerArgs(
+            model_path="dummy",
+            kv_events_config=(
+                '{"publisher": "zmq", "endpoint": "tcp://*:5557",'
+                ' "snapshot_endpoint": "tcp://*:6000"}'
+            ),
+            load_publish_endpoint="tcp://*:6000",
         )
         with self.assertRaisesRegex(ValueError, "overlaps"):
             check_load_publish_args(args)
