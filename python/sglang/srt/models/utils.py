@@ -187,16 +187,21 @@ ROUTER_QUANT_FORMATS = ("modelslim", "compressed_tensors", "fp8")
 def router_quant_config(quant_config):
     """The quantization config a MoE router (``gate`` / ``router``) is built with.
 
-    For ModelSlim, compressed-tensors and fp8, the router is built as the config describes it, so a router the
-    checkpoint stores quantized (FP8 codes with a ``weight_scale``, or W4A16 ``weight_packed``) is loaded and
-    dequantized with its scales instead of being read as plain numbers or skipped. Other formats keep the router
-    unquantized. A checkpoint may still store the router unquantized although its config would quantize it, and
-    fp8 quantization of a 16-bit checkpoint at load keeps the router in 16 bits: ``load_weights`` handles both with
-    ``unquantize_router_if_stored_so``.
+    For ModelSlim, compressed-tensors and FP8 checkpoints, the router is built as the config describes it, so a
+    router the checkpoint stores quantized (FP8 codes with a ``weight_scale``, or W4A16 ``weight_packed``) is loaded
+    and dequantized with its scales instead of being read as plain numbers or skipped. Other formats, and fp8
+    quantization of a 16-bit checkpoint at load, keep the router unquantized. A checkpoint may still store the router
+    unquantized although its config would quantize it, so every ``load_weights`` of a model that builds its router
+    with this config calls ``unquantize_router_if_stored_so``.
     """
-    if quant_config is not None and quant_config.get_name() in ROUTER_QUANT_FORMATS:
-        return quant_config
-    return None
+    if quant_config is None or quant_config.get_name() not in ROUTER_QUANT_FORMATS:
+        return None
+    if (
+        quant_config.get_name() == "fp8"
+        and not quant_config.is_checkpoint_fp8_serialized
+    ):
+        return None
+    return quant_config
 
 
 def unquantize_router_if_stored_so(
