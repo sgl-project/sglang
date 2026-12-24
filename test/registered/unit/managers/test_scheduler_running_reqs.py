@@ -452,8 +452,7 @@ class TestRunningReqsHooks(CustomTestCase):
         )
         s.invariant_checker = MagicMock()
         s.log_schedule_decisions = False
-        s.req_to_token_pool = s.model_config = None
-        s.device = "cpu"
+        s.req_to_token_pool = s.model_config = s.device = None
         s.spec_algorithm = SpeculativeAlgorithm.NONE
         s.enable_hierarchical_cache = False
         # A prefetch that hits takes a slot when it is submitted.
