@@ -5,7 +5,12 @@ import torch
 
 from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.managers.req import Req, ReqKvInfo
-from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
+from sglang.srt.managers.req_types import (
+    FINISH_ABORT,
+    FINISH_LENGTH,
+    MultimodalDataItem,
+    MultimodalInputs,
+)
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache, MatchPrefixParams
 from sglang.srt.mem_cache.common import drop_inflight_sampled_tail
@@ -18,14 +23,18 @@ from sglang.srt.mem_cache.prefill_match import (
     take_pending_state_init,
 )
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import get_context, publish, reset_context
+from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.session.session_controller import Session
 from sglang.srt.session.streaming_session import (
     ParkedPrefix,
     SessionSlot,
     StreamingSession,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.scheduler_test_utils import release_only_retirer
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -77,6 +86,9 @@ class _FakeInnerCache:
 
     free_kv_row = BasePrefixCache.free_kv_row
     is_session_owned = BasePrefixCache.is_session_owned
+    streaming_session_reusable_prefix_len = (
+        UnifiedRadixCache.streaming_session_reusable_prefix_len
+    )
 
     def __init__(
         self,
@@ -736,6 +748,82 @@ def test_npu_rewind_requires_state_at_the_aligned_depth(monkeypatch):
     assert turn.kv.mamba_cow_src_index.tolist() == [2]
 
 
+@pytest.mark.parametrize(
+    "consumed, latest, previous, block, expected, source",
+    [
+        (128, None, None, None, 128, None),  # Aligned working state.
+        (129, None, None, None, None, None),  # Cannot replay from state 129.
+        (129, 128, None, None, 128, 3),
+        (200, 128, None, None, 128, 3),
+        (384, 256, None, None, 384, None),
+        (385, 256, None, None, 256, 3),  # Deepest readable page.
+        (385, 384, None, 256, None, None),  # Page but not block aligned.
+        (385, 384, 256, 256, 256, 2),
+    ],
+)
+def test_npu_mamba_checkpoint_on_page_rewind(
+    monkeypatch, consumed, latest, previous, block, expected, source
+):
+    """Parking can trim KV without rewinding the live Mamba state."""
+    from sglang.srt.session import streaming_session
+
+    monkeypatch.setattr(streaming_session, "is_npu", lambda: True)
+    monkeypatch.setattr(
+        streaming_session,
+        "get_spec",
+        lambda: SimpleNamespace(speculative_algorithm=None),
+    )
+    cache = _recurrent_cache(page_size=128)
+    first = _tracked_turn(consumed, latest, previous)
+    first.decode_batch_idx = 0
+    turn = _FakeReq("session-a", None, 0, 0)
+    if block is not None:
+        first.dllm_config = turn.dllm_config = DllmConfig(
+            "LowConfidence", {}, block, 15, 8
+        )
+    slot = _finished_turn(cache, first)
+    if expected is None:
+        assert slot is None
+        assert cache.req_to_token_pool.free_slots == [0]
+        return
+
+    assert slot.kv.kv_committed_len == expected
+    assert slot.parked.working_depth == consumed
+    probe = MatchPrefixParams(req=turn, key=range(consumed), is_probe=True)
+    assert cache.session.try_match_prefix(probe).device_prefix_len == expected
+    assert slot.kv.mamba_cow_src_index is None
+
+    _admit(cache, turn, consumed)
+    assert turn.prefix_len == expected
+    if source is None:
+        assert turn.kv.mamba_cow_src_index is None
+    else:
+        assert turn.kv.mamba_last_track_seqlen == expected
+        assert turn.kv.mamba_cow_src_index.tolist() == [source]
+
+
+def test_non_npu_session_keeps_exact_recurrent_prefix(monkeypatch):
+    monkeypatch.setattr("sglang.srt.session.streaming_session.is_npu", lambda: False)
+    previous = _tracked_turn(depth=129, latest=128, previous=None)
+    cache, slot, turn = _recurrent_slot(previous, page_size=128)
+    _admit(cache, turn, 129)
+    assert turn.prefix_len == 129
+    assert turn.kv is slot.kv
+    assert turn.kv.mamba_cow_src_index is None
+
+
+@pytest.mark.parametrize("retained", [0, 8])
+def test_attention_eviction_keeps_live_state_on_admission(retained):
+    cache, slot, turn = _recurrent_slot(page_size=1)
+    slot.kv.truncate(retained)
+    turn.eviction_request = SimpleNamespace(previous_committed_len=retained)
+    _admit(cache, turn, retained)
+    assert turn.prefix_len == retained
+    assert turn.kv is slot.kv
+    assert turn.kv.mamba_pool_idx.item() == 1
+    assert turn.kv.mamba_cow_src_index is None
+
+
 def test_short_matches_cannot_consume_the_next_turn():
     cache = _single_row_cache()
     slot = _finished_turn(cache, _FakeReq("s", 0, 12, 12))
@@ -953,6 +1041,162 @@ def test_session_rewind_keeps_component_cursors_page_aligned(operation, componen
         if component == "swa"
         else [list(range(32, 64))]
     )
+
+
+def test_streaming_session_releases_committed_mm_respecting_retract_and_page_floor(
+    monkeypatch,
+):
+    """Retraction, partial tail pages, unreadable mamba state, and window holes
+    never release historical media that a later turn might need to replay."""
+    req_to_token = torch.arange(128, dtype=torch.int32).reshape(1, 128)
+    tree_cache = _FakeInnerCache(
+        _FakeReqToTokenPool(req_to_token), _FakeAllocator(page_size=16), page_size=16
+    )
+    retirer = release_only_retirer(tree_cache)
+    session = Session(
+        capacity_of_str_len=0,
+        session_id="session-mm",
+        streaming=True,
+        max_retained_mm_items=0,
+        tree_cache=tree_cache,
+    )
+    req = Req(
+        rid="r0",
+        origin_input_text=None,
+        origin_input_ids=list(range(20)),
+        sampling_params=SamplingParams(max_new_tokens=4),
+        session=session,
+        vocab_size=1024,
+    )
+    session._inflight_req = req
+    early = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(2, 12)], feature=torch.ones(1024)
+    )
+    tail = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(14, 18)], feature=torch.ones(1024)
+    )
+    req.extend_image_inputs(MultimodalInputs(mm_items=[early, tail]))
+    req.kv = ReqKvInfo(
+        req_pool_idx=0, kv_committed_len=20, kv_allocated_len=20, cache_protected_len=0
+    )
+    tree_cache.maybe_hand_to_session(req)
+
+    # retraction (finished_reason=None): returns False (drops slot), leaves
+    # media features and _session_mm_items intact for subsequent retry/abort
+    monkeypatch.setattr(
+        "sglang.srt.session.streaming_session.get_spec",
+        lambda: SimpleNamespace(speculative_algorithm=None),
+    )
+    assert tree_cache.session.try_cache_finished_req(req) is False
+    assert early.feature is not None and tail.feature is not None
+    assert req._session_mm_items == [early, tail]
+    assert "session-mm" not in tree_cache.session.slots
+
+    # re-admit and finish via RequestRetirer.release with page_size=16:
+    # safe floor is 16 -> early (end=12) freed, tail (end=18) kept
+    req.kv = ReqKvInfo(
+        req_pool_idx=0, kv_committed_len=20, kv_allocated_len=20, cache_protected_len=0
+    )
+    tree_cache.maybe_hand_to_session(req)
+    req.finished_reason = FINISH_LENGTH(length=0)
+    retirer.release(req, checkpoint=True)
+    assert early.feature is None
+    assert tail.feature is not None
+    assert req._session_mm_items == []
+    assert tree_cache.session.reusable_prefix_len("session-mm") == 16
+
+    # Mamba slot with working_depth=None (e.g. spec decode / !can_resume_after_decode):
+    # no checkpoint -> 0; tracked checkpoint at 16 -> 16; attention eviction -> 16.
+    mamba_cache = _FakeInnerCache(
+        _FakeReqToTokenPool(req_to_token),
+        _FakeAllocator(page_size=16),
+        page_size=16,
+        mamba=True,
+    )
+    kv_mamba = ReqKvInfo(
+        req_pool_idx=0,
+        kv_committed_len=20,
+        kv_allocated_len=20,
+        cache_protected_len=0,
+        mamba_pool_idx=torch.tensor(0),
+        mamba_last_track_seqlen=None,
+    )
+    slot_no_ckpt = SessionSlot(kv=kv_mamba, parked=ParkedPrefix(working_depth=None))
+    mamba_cache.token_to_kv_pool_allocator.state = SimpleNamespace(
+        resume_points=lambda pool, kv, wd: (
+            [ResumePoint(kv.mamba_last_track_seqlen)]
+            if kv.mamba_last_track_seqlen is not None
+            else []
+        )
+    )
+    assert mamba_cache.session._safe_committed_mm_prefix_len(slot_no_ckpt) == 0
+    slot_evict = SessionSlot(
+        kv=kv_mamba,
+        parked=ParkedPrefix(working_depth=None),
+        attention_eviction=True,
+    )
+    assert mamba_cache.session._safe_committed_mm_prefix_len(slot_evict) == 16
+    kv_mamba.mamba_last_track_seqlen = 16
+    assert mamba_cache.session._safe_committed_mm_prefix_len(slot_no_ckpt) == 16
+
+    # Window hole reported by session_windows_cover -> safe floor drops to 0.
+    monkeypatch.setattr(
+        mamba_cache, "session_windows_cover", lambda kv, lock, depth: False
+    )
+    assert mamba_cache.session._safe_committed_mm_prefix_len(slot_no_ckpt) == 0
+    assert mamba_cache.session._safe_committed_mm_prefix_len(slot_evict) == 0
+
+
+def test_attention_eviction_trim_resets_released_mm_bounds():
+    """Dropping evicted tail media keeps released-media bounds consistent with retained KV."""
+    tree_cache = _FakeInnerCache(
+        _FakeReqToTokenPool(torch.arange(128, dtype=torch.int32).reshape(1, 128)),
+        _FakeAllocator(page_size=1),
+        page_size=1,
+    )
+    session = Session(
+        capacity_of_str_len=0,
+        session_id="session-evict-mm",
+        streaming=True,
+        max_retained_mm_items=1,
+        tree_cache=tree_cache,
+        attention_eviction=True,
+    )
+    img0 = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(2, 6)], feature=torch.ones(64)
+    )
+    img1 = MultimodalDataItem(
+        modality=Modality.IMAGE, offsets=[(10, 14)], feature=torch.ones(64)
+    )
+    mm = MultimodalInputs(mm_items=[img0, img1])
+    req = Req(
+        rid="r0",
+        origin_input_text=None,
+        origin_input_ids=list(range(20)),
+        sampling_params=SamplingParams(max_new_tokens=4),
+        session=session,
+        vocab_size=1024,
+    )
+    req.extend_image_inputs(mm)
+    session.turns["r0"] = req
+
+    assert session.release_committed_mm_features(20) == 1
+    assert session._released_mm_before_pos == 7
+    assert session._next_unreleased_mm_idx == 1
+
+    # Partial eviction retains img0 (released) and drops img1 -> bounds stay at 7.
+    StreamingSession._trim_evicted_media(req, retained_len=8)
+    session.on_media_trimmed(req.multimodal_inputs)
+    assert session._released_mm_before_pos == 7
+    assert session._next_unreleased_mm_idx == 1
+    assert req.multimodal_inputs.released_mm_before_pos == 7
+
+    # Full eviction drops img0 too -> bounds reset to 0 so later turns continue.
+    StreamingSession._trim_evicted_media(req, retained_len=2)
+    session.on_media_trimmed(req.multimodal_inputs)
+    assert req.multimodal_inputs is None
+    assert session._released_mm_before_pos == 0
+    assert session._next_unreleased_mm_idx == 0
 
 
 if __name__ == "__main__":

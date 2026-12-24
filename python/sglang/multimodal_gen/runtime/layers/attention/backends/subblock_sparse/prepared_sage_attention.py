@@ -228,8 +228,10 @@ def prepared_subblock_sage_attention_forward(
             ring_active=ring_active,
             transport=transport,
         )
-    from sglang.multimodal_gen.runtime.distributed import sage_ulysses
-    from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
+    from sglang.multimodal_gen.runtime.distributed.device_communicators import (
+        sage_ulysses,
+    )
+    from sglang.multimodal_gen.runtime.layers.attention.parallel.sage_ulysses_route import (
         resolve_prepared_sage_route,
     )
 

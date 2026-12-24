@@ -78,6 +78,7 @@ if _is_cuda:
     from sgl_kernel.utils import is_arch_support_pdl
 if _is_hip:
     from sglang.srt.layers.attention import triton_backend_hip as _hip
+    from sglang.srt.layers.attention import triton_draft_hip as _draft_hip
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.triton_draft_hip import MlaDcpWindowVerify
@@ -210,6 +211,8 @@ class TritonAttnBackend(AttentionBackend):
     verify_mla_draft_fwd: Optional[Callable[..., bool]] = None
     runs_decode: bool = True
     mla_dcp_window_verify: Optional[MlaDcpWindowVerify] = None
+    # A ROCm GQA DSpark draft's KV ring; None reads the window from pool slots.
+    gqa_draft_kv_ring_hip: Optional[DFlashDraftKVRing] = None
     # Every window rail this backend builds: the sub-pool the window layers
     # read, with the window they attend over; set per instance in __init__.
     window_lengths: Mapping[str, int] = MappingProxyType({})
@@ -722,6 +725,21 @@ class TritonAttnBackend(AttentionBackend):
     ) -> Dict[str, WindowRail]:
         """Every window rail over the last ``lens`` tokens of each request, in the
         CUDA-graph buffers when ``graph``; ``aligned`` adds the tile-aligned rail."""
+        ring_rails = (
+            _draft_hip.ring_window_rails(
+                self,
+                req_pool_indices,
+                lens,
+                bs,
+                with_offsets=with_offsets,
+                graph=graph,
+                aligned=aligned,
+            )
+            if _is_hip
+            else None
+        )
+        if ring_rails is not None:
+            return ring_rails
         rails = {}
         for name, window in self.window_lengths.items():
             kv_indptr, kv_indices, kv_lens, kv_offsets = update_sliding_window_buffer(
@@ -1143,8 +1161,12 @@ class TritonAttnBackend(AttentionBackend):
         return rails
 
     def set_draft_kv_ring(self, ring: DFlashDraftKVRing) -> None:
-        """Read a DFLASH MLA draft's window keys from its per-request KV ring; only
-        ROCm's DCP window verify admits the ring on this backend."""
+        """Read the draft's window keys from its per-request KV ring, on ROCm only;
+        a GQA DSpark draft reads it in window rails, a DFLASH MLA draft in DCP verify."""
+        if _is_hip and not self.use_mla:
+            self.gqa_draft_kv_ring_hip = ring
+            self.verify_reads_window_kv_only = True
+            return
         assert self.mla_dcp_window_verify is not None, "no reader for the draft KV ring"
         self.mla_dcp_window_verify.draft_kv_ring = ring
 

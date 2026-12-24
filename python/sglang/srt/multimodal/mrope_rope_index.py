@@ -527,6 +527,15 @@ def get_rope_index_qwen3_omni(
         return position_ids, mrope_position_deltas
 
 
+def _glm4v_uses_mrope(hf_config) -> bool:
+    """Match ``ModelConfig.model_is_mrope`` so processor and runner stay aligned."""
+    text_config = getattr(hf_config, "text_config", None) or hf_config
+    rope_cfg = getattr(text_config, "rope_parameters", None) or getattr(
+        text_config, "rope_scaling", None
+    )
+    return isinstance(rope_cfg, dict) and "mrope_section" in rope_cfg
+
+
 def get_rope_index_glm4v(
     input_ids: torch.Tensor,
     hf_config: Any,

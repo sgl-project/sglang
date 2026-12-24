@@ -5,7 +5,7 @@ import pytest
 import sgl_kernel  # noqa: F401
 import torch
 
-import sglang.multimodal_gen.runtime.layers.usp as usp
+import sglang.multimodal_gen.runtime.layers.attention.parallel.usp as usp
 from sglang.kernels.ops.diffusion import pack_qkv_destination_major_cpu
 from sglang.test.ci.ci_register import register_cpu_ci
 

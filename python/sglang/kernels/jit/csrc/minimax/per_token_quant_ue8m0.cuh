@@ -28,7 +28,7 @@ using deepseek_v4::fp8::pack_fp8;
 struct PerTokenQuantUe8m0ScatterParams {
   const bf16_t* __restrict__ x;              // [num_tokens, hidden]
   fp8_e4m3_t* __restrict__ gateup_input;     // [E, m_max, hidden]
-  int32_t* __restrict__ gateup_input_scale;  // [E, num_groups/4, m_max] int32 (MN-major), written as bytes
+  int32_t* __restrict__ gateup_input_scale;  // [E, ceil(num_groups/4), m_max] int32 (MN-major), written as bytes
   const int32_t* __restrict__ src2dst;       // [num_tokens, topk] -> dst row = expert*m_max + slot
   const int32_t* __restrict__ topk_ids;      // [num_tokens, topk]; <0 = skip
   uint32_t num_tokens;
@@ -92,7 +92,7 @@ __global__ __launch_bounds__(1024, 2) void  //
   const uint32_t within_group = tid % kThreadsPerGroup;
   const uint32_t c = group_id / 4u;  // packed int32 index along the group axis
   const uint32_t b = group_id % 4u;  // byte within that int32
-  const uint64_t scale_g4 = params.num_groups / 4u;
+  const uint64_t scale_g4 = (params.num_groups + 3u) / 4u;
   auto* scale_bytes = reinterpret_cast<uint8_t*>(params.gateup_input_scale);
 
   // 1) Output fp8: every thread replicates its 16B chunk to all kTopK dst rows.
@@ -114,10 +114,16 @@ __global__ __launch_bounds__(1024, 2) void  //
     if (dst < 0) continue;
     const uint32_t expert = static_cast<uint32_t>(dst) / params.m_max;
     const uint32_t m = static_cast<uint32_t>(dst) % params.m_max;
-    // int32 element [expert, c, m] of [E, G/4, m_max], byte b within it.
+    // int32 element [expert, c, m] of [E, ceil(G/4), m_max], byte b within it.
     const uint64_t int32_index =
         static_cast<uint64_t>(expert) * scale_g4 * params.m_max + static_cast<uint64_t>(c) * params.m_max + m;
     scale_bytes[int32_index * 4u + b] = static_cast<uint8_t>(ue8m0_exp);
+    // Zero unused trailing exponent lanes in the final packed int32 when num_groups % 4 != 0.
+    if (group_id == params.num_groups - 1u) {
+      for (uint32_t pad = b + 1u; pad < 4u; ++pad) {
+        scale_bytes[int32_index * 4u + pad] = 0u;
+      }
+    }
   }
 
   PDLTriggerSecondary<kUsePDL>();
@@ -165,8 +171,9 @@ void per_token_quant_ue8m0_scatter(
   const uint32_t hidden = static_cast<uint32_t>(H.unwrap());
   CHECK_HOST(hidden % kGroupSize == 0) << "hidden " << hidden << " not divisible by group_size " << kGroupSize;
   const uint32_t num_groups = hidden / static_cast<uint32_t>(kGroupSize);
-  CHECK_HOST(num_groups % 4 == 0) << "num_groups must be a multiple of 4 for int32 packing";
-  CHECK_HOST(static_cast<uint32_t>(G4.unwrap()) * 4 == num_groups) << "scale G/4 mismatch";
+  const uint32_t scale_g4 = (num_groups + 3u) / 4u;
+  CHECK_HOST(static_cast<uint32_t>(G4.unwrap()) == scale_g4)
+      << "scale ceil(G/4) mismatch: got " << G4.unwrap() << ", expected " << scale_g4;
   CHECK_HOST(MM.unwrap() == m_max) << "m_max mismatch";
   const uint32_t threads = hidden / 8;  // kVecElems
   CHECK_HOST(threads <= 1024) << "hidden/8 must be <= 1024, got " << threads;

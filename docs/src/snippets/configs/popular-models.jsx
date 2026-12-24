@@ -13,6 +13,23 @@
 
 export const popularModels = [
   {
+    name: "Hy4.1-flash",
+    vendor: "Tencent",
+    href: "/cookbook/autoregressive/Tencent/Hy4.1-flash",
+    logo: "/cards/logos/tencent.png",
+    badge: "New",
+    tags: ["3 platforms", "DFly2.1 + Engram", "BF16 / INT4 / NVFP4"],
+    hero: {
+      eyebrow: "Featured model \u00b7 New",
+      headline: "Meet Hy4.1-flash on SGLang",
+      blurb:
+        "Deploy Tencent's vision-language model on NVIDIA B300, GB300, or H200. Compare measured performance across precisions and try DFly2.1 speculative decoding for interactive chat.",
+      tags: ["220B / 12B active MoE", "1M context", "Text + image + video"],
+      cta: "Open the Hy4.1-flash cookbook",
+      caption: "Hy4.1-flash deployment guide",
+    },
+  },
+  {
     name: "GLM-5.4",
     vendor: "Z.ai",
     href: "/cookbook/autoregressive/GLM/GLM-5.4",

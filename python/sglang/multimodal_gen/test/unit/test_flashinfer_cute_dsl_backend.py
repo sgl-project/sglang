@@ -5,6 +5,7 @@ plan caching, packed-varlen padding, hybrid routing, and Ulysses verification.""
 from __future__ import annotations
 
 import logging
+import os
 import sys
 from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
@@ -12,7 +13,6 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from sglang.multimodal_gen import envs
 from sglang.multimodal_gen.runtime.breakable_cuda_graph.replay_token import (
     replay_token_scope,
 )
@@ -662,7 +662,7 @@ def test_dynamic_cudnn_sdpa_hybrid_routing_sm100_quality_and_arch_isolation():
     assert not b200._use_flashinfer_cute_dsl(*_fake_cuda_qkv(37760, 37760, 56))
 
     with (
-        patch.object(envs, "SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL", False),
+        patch.dict(os.environ, {"SGLANG_DIFFUSION_SM100_FLASHINFER_CUTE_DSL": "0"}),
         set_forward_context(0, None, quality="lossless"),
     ):
         assert not b200._use_flashinfer_cute_dsl(*_fake_cuda_qkv(37760, 37760, 56))
@@ -692,7 +692,7 @@ def _patch_h3_pipeline_env(monkeypatch, transport, state=None):
     if state is not None:
         monkeypatch.setattr(ipc_a2a_multi, "IPC_A2A_MULTI", state)
     monkeypatch.setattr(h3, "get_ulysses_ctx", lambda: (4, 0))
-    monkeypatch.setattr(h3.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "-1")
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
     monkeypatch.setattr(
         h3.torch, "empty_like", lambda t: torch.empty(t.shape, dtype=t.dtype)
@@ -933,7 +933,7 @@ def test_masked_and_varlen_usp_pipelines_ignore_flashinfer_routing(monkeypatch):
         )
         return "ok"
 
-    monkeypatch.setattr(layer_mod.envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", -1)
+    monkeypatch.setenv("SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS", "-1")
     monkeypatch.setattr(layer_mod, "get_ulysses_parallel_world_size", lambda: 4)
     monkeypatch.setattr(layer_mod, "get_ring_parallel_world_size", lambda: 1)
     monkeypatch.setattr(layer_mod, "get_request_skip_softmax_params", lambda: None)

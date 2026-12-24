@@ -14,7 +14,9 @@ from sglang.kernels.ops.attention.fa4_sm120.dispatch import (
     resolve_runtime_policy,
     try_cached_paged,
 )
-from sglang.kernels.ops.attention.flash_attention_v4 import (
+
+# The frozen copy's wrapper (main's): the synced forward does not call the fa4_sm120 kernels.
+from sglang.kernels.ops.attention.flash_attention_v4_legacy import (
     _flash_attn_import_error,
     _flash_attn_varlen_func,
     _maybe_contiguous,

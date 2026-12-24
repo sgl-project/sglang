@@ -106,6 +106,15 @@ class TargetHiddenKvInjector:
             ctx_lens,
             int(sum(batch.extend_lens)),
         )
+        mrope_positions = None
+        if getattr(self.draft_model, "is_mrope_enabled", False):
+            # The target extend's own host positions, staged for one async copy.
+            host = ForwardBatch.extend_mrope_positions_cpu(
+                batch, batch.seq_lens_cpu
+            ).to(torch.int64)
+            if pin_memory:
+                host = host.pin_memory()
+            mrope_positions = host.to(device, non_blocking=pin_memory)
         if self.draft_kv_ring is not None:
             self.draft_kv_ring.record_floors(
                 batch.reqs,
@@ -118,7 +127,9 @@ class TargetHiddenKvInjector:
                 extend_lens=ctx_lens,
                 seq_ends=draft_seq_lens + ctx_lens,
             )
-            return PrefillPlacement(cache_loc, positions, None, None, None)
+            return PrefillPlacement(
+                cache_loc, positions, None, None, None, mrope_positions
+            )
         # A SWA ring is keyed by (draft req slot, position); thread the per-token
         # state_slot + the req's final position so the injector keeps only the
         # last SWA window (older prefill tokens share a ring slot and would race).
@@ -155,15 +166,6 @@ class TargetHiddenKvInjector:
             swa_loc = iteration_ids.write_ids(
                 self.draft_model_runner.runner_ids, kind=IdSpaceKind.SLIDING_WINDOW
             )
-        mrope_positions = None
-        if getattr(self.draft_model, "is_mrope_enabled", False):
-            # The target extend's own host positions, staged for one async copy.
-            host = ForwardBatch.extend_mrope_positions_cpu(
-                batch, batch.seq_lens_cpu
-            ).to(torch.int64)
-            if pin_memory:
-                host = host.pin_memory()
-            mrope_positions = host.to(device, non_blocking=pin_memory)
         return PrefillPlacement(
             cache_loc, positions, state_slot, final_pos, swa_loc, mrope_positions
         )

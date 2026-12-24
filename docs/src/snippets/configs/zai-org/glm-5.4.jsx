@@ -165,7 +165,7 @@ export const config = {
             (s.hw === "m890" && s.quant === "mxfp4-fp8" && s.pdMode === "multi") ||
             (s.hw === "m890" && s.quant === "fp8" && s.pdMode === "single"),
           disableReason:
-            "Long Context supports Blackwell MXFP8 and NVFP4 (1M), H200 Block-128 FP8 (~256K–320K), single-node M890 MXFP4-FP8 (up to 964K in fp8_e4m3 KV / 578K KV pool in bfloat16 KV), two-node M890 Block-128 FP8 (1M in bfloat16 KV), and 16x Zhenwu 810E W8A8 INT8 (starter; bring-up verified with --load-format dummy only).",
+            "Long Context supports Blackwell MXFP8 and NVFP4 (1M), H200 Block-128 FP8 (~256K–320K), single-node M890 MXFP4-FP8 (up to 964K in fp8_e4m3 KV / 578K KV pool in bfloat16 KV), two-node M890 Block-128 FP8 (1M in bfloat16 KV), and 16x Zhenwu 810E W8A8 INT8 (128K BF16 KV pool; tested up to 100K–120K input).",
         },
       ],
     },
@@ -2817,7 +2817,7 @@ sgl-eval run ruler2 \\
     {
       match: { hw: "810e", quant: "int8", pdMode: "single", strategy: "high-throughput" },
       nnodes: 1,
-      verified: false,
+      verified: true,
       env: [
         "SGLANG_DISABLE_THP=1",
         "SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8=0",
@@ -2850,9 +2850,9 @@ sgl-eval run ruler2 \\
         "--num-continuous-decode-steps 1",
         "--enforce-disable-flashinfer-allreduce-fusion",
         "--speculative-algorithm EAGLE",
-        "--speculative-num-steps 2",
+        "--speculative-num-steps 3",
         "--speculative-eagle-topk 1",
-        "--speculative-num-draft-tokens 3",
+        "--speculative-num-draft-tokens 4",
         "--reasoning-parser auto",
         "--tool-call-parser auto",
         "--watchdog-timeout 1800",
@@ -2860,14 +2860,14 @@ sgl-eval run ruler2 \\
         "--port {{PORT}}",
       ],
       hints: [
-        "Starter 16x Zhenwu 810E (96 GiB HBM/card) DEP16 + DeepEP + EAGLE MTP (2/1/3) recipe inside unified lmsysorg/sglang-ppu:glm-5.4 (W8A8 Per-Channel INT8 + INT8 DSA indexer + BF16 KV). Bring-up and HTTP serving verified with --load-format dummy only; keep --max-running-requests 32 and --cuda-graph-max-bs-decode 16 until real-weight evaluation on RadixArk/GLM-5.4-INT8 checks concurrency 24 and 32 (output throughput and TPOT) before tuning further.",
+        "Verified 16x Zhenwu 810E (96 GiB HBM/card) DEP16 + DeepEP + EAGLE MTP (3/1/4) recipe inside unified lmsysorg/sglang-ppu:glm-5.4 on RadixArk/GLM-5.4-INT8 (W8A8 Per-Channel INT8 + INT8 DSA indexer + 1.98M aggregate BF16 KV = 123,776 tokens/rank). Passed full GSM8K (97.57% on 1,319 questions, T=1.0, 100% natural stop, 0 leaks), 14/14 protocol and image/MP4 video checks, and concurrency 24 and 32 checks with --max-running-requests 32 and --cuda-graph-max-bs-decode 16.",
         "For 2x8 Zhenwu 810E hosts, add --nnodes 2 --node-rank <0|1> --dist-init-addr <node0-ip>:20000.",
       ],
     },
     {
       match: { hw: "810e", quant: "int8", pdMode: "single", strategy: "long-context" },
       nnodes: 1,
-      verified: false,
+      verified: true,
       env: [
         "SGLANG_DISABLE_THP=1",
         "SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK=4096",
@@ -2910,7 +2910,7 @@ sgl-eval run ruler2 \\
         "--port {{PORT}}",
       ],
       hints: [
-        "Starter 16x Zhenwu 810E (96 GiB HBM/card) TP16 + EP16 + Interleave CP16 + INT8 MegaMoE recipe inside unified lmsysorg/sglang-ppu:glm-5.4 (W8A8 Per-Channel INT8 + INT8 DSA indexer + BF16 KV). Bring-up and HTTP serving verified with --load-format dummy only (does not establish 1M context); keeps --chunked-prefill-size 32768 (2,048 logical rows/rank within the 4,096-row MegaMoE cap) until real-weight evaluation on RadixArk/GLM-5.4-INT8 checks cold 64K and 100K prompts and establishes tested input length and output reserve.",
+        "Verified 16x Zhenwu 810E (96 GiB HBM/card) TP16 + EP16 + Interleave CP16 + INT8 MegaMoE recipe inside unified lmsysorg/sglang-ppu:glm-5.4 on RadixArk/GLM-5.4-INT8 (W8A8 Per-Channel INT8 + INT8 DSA indexer + 128,064 full / 38,976 SWA BF16 KV slots). Keeps --chunked-prefill-size 32768 (2,048 logical rows/rank within the 4,096-row MegaMoE cap); verified on 14/14 protocol/VLM checks, GSM8K-200 (99.50%), 32K–120K independent-prefix NIAH (4/4), and cold 64K, 100K (~28K output reserve), and 120K (~8K output reserve) prompts.",
         "For 2x8 Zhenwu 810E hosts, add --nnodes 2 --node-rank <0|1> --dist-init-addr <node0-ip>:20000.",
       ],
     },

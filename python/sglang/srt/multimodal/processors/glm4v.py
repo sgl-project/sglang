@@ -19,6 +19,7 @@ from sglang.srt.multimodal.exact_gpu_image_preprocess import (
 from sglang.srt.multimodal.media_budget import cpu_only_media_tasks
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.mrope_rope_index import _glm4v_uses_mrope
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor as SGLangBaseProcessor,
 )
@@ -512,15 +513,6 @@ def _passthrough_video_metadata(video, video_config):
     num_frames = video.shape[0] if hasattr(video, "shape") else len(video)
     fps = float(video_config.get("fps") or GLM_VIDEO_DEFAULT_FPS)
     return _glm_video_metadata(num_frames, fps, num_frames / fps, range(num_frames))
-
-
-def _glm4v_uses_mrope(hf_config) -> bool:
-    """Match ``ModelConfig.model_is_mrope`` so processor and runner stay aligned."""
-    text_config = getattr(hf_config, "text_config", None) or hf_config
-    rope_cfg = getattr(text_config, "rope_parameters", None) or getattr(
-        text_config, "rope_scaling", None
-    )
-    return isinstance(rope_cfg, dict) and "mrope_section" in rope_cfg
 
 
 class Glm4vImageProcessor(SGLangBaseProcessor):

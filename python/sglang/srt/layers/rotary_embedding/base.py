@@ -633,7 +633,11 @@ class RotaryEmbedding(BaseFusedOp):
         if self.cos_sin_cache.dtype != query.dtype or (
             self.cos_sin_cache.dtype != key.dtype
         ):
-            return self.forward_native(positions, query, key, offsets)
+            # Native DeepSeek YaRN broadcasts over heads, even for single-head DSA keys.
+            q = query.unflatten(-1, (-1, self.head_size)) if query.ndim == 2 else query
+            k = key.unflatten(-1, (-1, self.head_size)) if key.ndim == 2 else key
+            q, k = self.forward_native(positions, q, k, offsets)
+            return q.reshape_as(query), k.reshape_as(key)
 
         if offsets is not None:
             positions = positions + offsets

@@ -9,8 +9,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from sglang.multimodal_gen.runtime.distributed import sage_ulysses
-from sglang.multimodal_gen.runtime.distributed.sage_ulysses_route import (
+from sglang.multimodal_gen.runtime.distributed.device_communicators import sage_ulysses
+from sglang.multimodal_gen.runtime.layers.attention.parallel.sage_ulysses_route import (
     resolve_prepared_sage_route,
 )
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger

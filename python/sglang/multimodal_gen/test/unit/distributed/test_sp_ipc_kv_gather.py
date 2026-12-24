@@ -8,6 +8,7 @@ cross-wired, which is what the IPC mapping is, so the slot rotation and the
 rank-ordered placement are covered without a GPU.
 """
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -184,7 +185,9 @@ class TestIpcKvGather(CustomTestCase):
         def fake_all_reduce(flag, op=None, group=None):
             self.assertEqual(int(flag), 1)
 
-        with patch.object(mod.envs, "SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS", 2):
+        with patch.dict(
+            os.environ, {"SGLANG_DIFFUSION_IPC_KV_GATHER_MAX_BUFFERS": "2"}
+        ):
             with (
                 patch.object(mod._State, "_share", lambda self, t, handle=None: t),
                 patch.object(mod.dist, "all_reduce", fake_all_reduce),

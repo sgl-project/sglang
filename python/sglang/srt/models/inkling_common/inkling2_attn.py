@@ -38,7 +38,6 @@ from sglang.srt.model_executor.cuda_graph_config import (
     Phase,
     check_cuda_graph_backend,
 )
-from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.models.inkling_common.attn import (
     RelLogitsProj,
@@ -436,12 +435,11 @@ class Inkling2Attention(nn.Module):
         padded,
         *,
         verify=False,
-        shear=None,
         kv_pool=None,
     ):
         """_prologue and rel_logits_proj in one kernel; q and the rel bias come out
         padded when padded. With verify (MTP verify tokens), the K/V conv windows
-        are saved instead of updating the conv cache; shear: see attention_prologue.
+        are saved instead of updating the conv cache.
         kv_pool (k_buffer, v_buffer, loc) also stores K and V into the KV cache."""
         meta = self.k_sconv._conv_state(forward_batch)
         if self.is_local:
@@ -496,7 +494,6 @@ class Inkling2Attention(nn.Module):
             tau_alpha=self.log_scaling_alpha,
             track_mask=None if verify else forward_batch.mamba_track_mask,
             track_indices=None if verify else meta.track_cache_indices,
-            shear=shear,
             verify_windows=(
                 (
                     self.k_sconv._intermediate_window(),
@@ -741,48 +738,20 @@ class Inkling2Attention(nn.Module):
             and (get_platform().is_sm90 or tokens >= PADDED_DECODE_MIN_TOKENS)
             and (mode.is_decode() or verify)
         )
-        presheared = False
         if compact:
             q, k, v, rel_bias = self._decode_prologue(
                 q, k, v, r, sources, positions, forward_batch, False, verify=verify
             )
         elif padded and verify and self.fused_decode_prologue:
-            fa_meta = get_attn_backend().forward_metadata
-            # The MXFP8 score modifier consumes the unsheared relative-bias row;
-            # SM120 FA4 tiles differ from the 128-row preshear layout, so it shears.
-            presheared = (
-                not mxfp8
-                and not get_platform().is_sm90
-                and not get_platform().is_sm120
-                and fa_meta.swa_spec_metadata is None
-                and fa_meta.max_seq_len_q * self.padded_group <= 128
-            )
-            shear = (
-                (
-                    fa_meta.cache_seqlens_int32,
-                    attn.sliding_window_size if self.is_local else None,
-                )
-                if presheared
-                else None
-            )
+            # FA4 adds the bias from the compact (tokens, heads, rel_extent) rows.
             q, k, v, rel_bias = self._decode_prologue(
-                q,
-                k,
-                v,
-                r,
-                sources,
-                positions,
-                forward_batch,
-                True,
-                verify=True,
-                shear=shear,
+                q, k, v, r, sources, positions, forward_batch, True, verify=True
             )
         else:
             q, k, v, r = self._prologue(q, k, v, r, sources, positions, forward_batch)
             rel_bias = self.rel_logits_proj(r)
             if padded:
                 q, rel_bias = self._pad_heads(q), self._pad_heads(rel_bias)
-        bias_kwargs = {"rel_bias_presheared": True} if presheared else {}
         output_dtype = q.dtype
         if fa4_mxfp8:
             from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
@@ -796,7 +765,7 @@ class Inkling2Attention(nn.Module):
                 q_descale=quantized_q.scale.view(torch.float8_e8m0fnu),
             )
         else:
-            attention_kwargs = dict(rel_bias=rel_bias, **bias_kwargs)
+            attention_kwargs = dict(rel_bias=rel_bias)
         if compact:
             output = attn(
                 q,

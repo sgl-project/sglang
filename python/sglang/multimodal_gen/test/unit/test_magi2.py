@@ -26,7 +26,7 @@ from sglang.multimodal_gen.configs.sample.magi2 import (
 )
 from sglang.multimodal_gen.runtime import server_args as server_args_module
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
-from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpShard
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     VideoGenerationsRequest,
 )
@@ -974,22 +974,23 @@ def _unbiased_scores(router, tokens):
 
 class TestMagi2PipelineGroups(unittest.TestCase):
     def test_explicit_counts_reduce_to_a_divisor(self):
-        from sglang.multimodal_gen import envs
         from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
             resolve_pipeline_groups,
         )
 
-        try:
-            for requested, local_heads, want in (
-                (0, 6, 1),
-                (1, 6, 1),
-                (2, 6, 2),
-                (5, 6, 3),
-                (6, 6, 6),
-                (4, 3, 3),
-                (2, 1, 1),
+        for requested, local_heads, want in (
+            (0, 6, 1),
+            (1, 6, 1),
+            (2, 6, 2),
+            (5, 6, 3),
+            (6, 6, 6),
+            (4, 3, 3),
+            (2, 1, 1),
+        ):
+            with mock.patch.dict(
+                os.environ,
+                {"SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS": str(requested)},
             ):
-                envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS = requested
                 self.assertEqual(
                     resolve_pipeline_groups(
                         local_heads=local_heads, preferred=4, group=None
@@ -997,9 +998,6 @@ class TestMagi2PipelineGroups(unittest.TestCase):
                     want,
                     f"requested={requested} local_heads={local_heads}",
                 )
-        finally:
-            # The module resolves this lazily; a restore would shadow the getter.
-            del envs.SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS
 
     def test_a_group_spanning_hosts_is_not_one_nvlink_domain(self):
         """Two ranks on each of two hosts report distinct ids, but NVML here sees

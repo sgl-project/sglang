@@ -223,6 +223,8 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoeWeightScaleSupported
 
+        # Set by process_weights_after_loading when it preshuffles w13 gate/up-interleaved.
+        layer.w13_gu_interleaved = False
         original_weight_loader = extra_weight_attrs.get("weight_loader")
 
         # Handle source-checkpoint -> MXFP4 requantization at load time. The
@@ -968,6 +970,63 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
 
         layer.w2_weight = torch.nn.Parameter(qw2_weight, requires_grad=False)
 
+    def _runs_aiter_deterministic_moe(self, layer: torch.nn.Module) -> bool:
+        """Whether deterministic mode runs these experts through AITER's
+        fused_moe(deterministic=True), which takes gate/up-interleaved weights: on
+        the AITER runner, without expert parallelism, with bf16 output and shapes
+        within its limits. Other layers keep the default layout and path."""
+        from sglang.srt.layers.moe.moe_runner.aiter import (
+            aiter_deterministic_moe_covers,
+            aiter_deterministic_moe_fits,
+            deterministic_inference_enabled,
+        )
+
+        return (
+            deterministic_inference_enabled()
+            and _is_gfx95
+            and self._owns_moe_runner
+            # the standard dispatcher builds its expert mask at the first dispatch
+            and layer.moe_ep_size == 1
+            and layer.dispatcher.expert_mask_gpu is None
+            and layer.moe_runner_config.params_dtype == torch.bfloat16
+            and aiter_deterministic_moe_covers(layer.moe_runner_config)
+            and aiter_deterministic_moe_fits(
+                layer.w13_weight,
+                layer.w2_weight,
+                # the same pads apply_weights passes (NVFP4-source layers set none)
+                hidden_pad=getattr(layer, "hidden_pad", 0),
+                intermediate_pad=self._aiter_intermediate_pad(
+                    layer, layer.moe_runner_config
+                ),
+                # apply_weights passes no expert biases to the runner
+                has_b13=False,
+                has_b2=False,
+            )
+            and self._aiter_stage2_runs_deterministic(layer)
+        )
+
+    def _aiter_stage2_runs_deterministic(self, layer: torch.nn.Module) -> bool:
+        """The runtime check also keeps layers with a stage-2 activation scale or a
+        scattered stage-2 output on the default path; read both from the quant info
+        apply_weights builds, so the load-time and runtime rules match."""
+        quant_info = self._aiter_quant_info(layer)
+        return (
+            quant_info.a2_scale is None
+            and (quant_info.fused_moe_kwargs or {}).get("stage2_scatter") is None
+        )
+
+    def _aiter_intermediate_pad(
+        self, layer: torch.nn.Module, config: MoeRunnerConfig
+    ) -> int:
+        from sglang.srt.layers.moe.moe_runner.aiter import aiter_swiglu_oai_limit
+
+        # The pad rows are zero-filled, so computing them is exact; declaring them
+        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
+        # layout (ROCm/aiter#3862).
+        if aiter_swiglu_oai_limit(config) is not None:
+            return 0
+        return getattr(layer, "intermediate_pad", 0)
+
     def _shuffle_gu_interleaved(self, layer: torch.nn.Module) -> None:
         """Preshuffle into the GU-interleaved layout the a16w4/a8w4 kernels read.
 
@@ -1053,6 +1112,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
                         AiterQuantType.PER_1X32,
                         gate_up_interleaved=_is_gfx1250,
                     )
+                )
+            return
+
+        if (
+            _is_shuffle_moe_mxfp4
+            and not _is_gfx1250
+            and self._runs_aiter_deterministic_moe(layer)
+        ):
+            self._shuffle_gu_interleaved(layer)
+            layer.w13_gu_interleaved = True
+            if hasattr(layer, "dispatcher"):
+                layer.dispatcher.set_quant_config(
+                    {"weight_dtype": torch.float4_e2m1fn_x2}
                 )
             return
 
@@ -1156,6 +1228,11 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
         if _use_triton_w4a16:
             return self._apply_triton_w4a16(layer, dispatch_output)
 
+        return self.runner.run(dispatch_output, self._aiter_quant_info(layer))
+
+    def _aiter_quant_info(self, layer: torch.nn.Module):
+        """The quant info apply_weights passes to the AITER runner; the load-time
+        check in _runs_aiter_deterministic_moe reads the same object."""
         from sglang.srt.layers.moe.moe_runner.aiter import (
             AiterMoeQuantInfo,
             AiterQuantType,
@@ -1181,18 +1258,19 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             from aiter.ops.flydsl.moe_common import GateMode
 
             # Quark checkpoints store gate and up projections as separate
-            # contiguous row ranges. Keep that ordering for correctness.
-            _fused_moe_kwargs = {"gate_mode": GateMode.SEPARATED.value}
+            # contiguous row ranges. Keep that ordering for correctness, unless the
+            # weights were preshuffled GU-interleaved (deterministic mode).
+            _fused_moe_kwargs = {
+                "gate_mode": (
+                    GateMode.INTERLEAVE.value
+                    if layer.w13_gu_interleaved
+                    else GateMode.SEPARATED.value
+                )
+            }
         else:
             _fused_moe_kwargs = None
 
         swiglu_oai_limit = aiter_swiglu_oai_limit(self.moe_runner_config)
-        # The pad rows are zero-filled, so computing them is exact; declaring them
-        # makes AITER's CK-Tile SwiGLU-OAI stage 1 wrong on the separated gate/up
-        # layout (ROCm/aiter#3862).
-        intermediate_pad = (
-            0 if swiglu_oai_limit is not None else getattr(layer, "intermediate_pad", 0)
-        )
 
         quant_info = AiterMoeQuantInfo(
             w13_weight=w13_weight,
@@ -1202,13 +1280,15 @@ class QuarkW4A4MXFp4MoE(QuarkMoEScheme):
             w2_scale=layer.w2_weight_scale,
             expert_mask=layer.dispatcher.expert_mask_gpu,
             hidden_pad=getattr(layer, "hidden_pad", 0),
-            intermediate_pad=intermediate_pad,
+            intermediate_pad=self._aiter_intermediate_pad(
+                layer, self.moe_runner_config
+            ),
             swiglu_limit=(
                 swiglu_oai_limit or self.moe_runner_config.swiglu_limit or 0.0
             ),
             fused_moe_kwargs=_fused_moe_kwargs,
         )
-        return self.runner.run(dispatch_output, quant_info)
+        return quant_info
 
     def _process_weights_triton_w4a16(self, layer: torch.nn.Module) -> None:
         from triton_kernels.matmul import FlexCtx, PrecisionConfig

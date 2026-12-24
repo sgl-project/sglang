@@ -68,6 +68,9 @@ class TokenSpaceProcessStrategy:
     # Media loading options; None keeps the loader's 16 kHz audio default.
     audio_sample_rate: int | None = None
     discard_alpha_channel: bool = True
+    smart_rgb_conversion: bool = False
+    # Add HF token types only to the BatchFeature returned directly to trainers.
+    trainer_mm_token_type_ids: bool = False
 
     def __init__(self, hf_config, processor, *, mm_process_config=None):
         # `processor` is the shared original; read config from it here, never keep it.

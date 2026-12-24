@@ -41,6 +41,7 @@ from sglang.srt.mem_cache.storage.supernode.transport import (
     rpc,
 )
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+from sglang.srt.mem_cache.unified_cache.linker_config import resolve_supernode_peer
 from sglang.srt.mem_cache.unified_cache.unified_cache_linker import (
     LayerWiseLoadCounter,
     LookupCoverage,
@@ -633,30 +634,14 @@ def create_peer_tier(
     - Nested ``peer`` dict:
       - ``enabled=False`` or ``backend in ("none", "disabled")`` -> ``None``.
       - ``backend="default"`` (or omitted) -> generic :class:`PeerTier` backed by
-        :func:`create_peer_transport` (``ipc``, ``fabric``, or ``dynamic``).
+        :func:`create_peer_transport` (``nvlink_ipc``, ``nvlink_fabric``, or ``dynamic``).
       - ``backend="dynamic"`` -> custom :class:`PeerTier` subclass via
         ``peer_module_path`` + ``peer_class`` when replacing the control plane too.
     """
-    peer_cfg = config.get("peer")
-    if peer_cfg is None:
-        if "peers" not in config:
-            return None
-        backend = "default"
-        resolved_cfg = dict(config)
-    else:
-        if not isinstance(peer_cfg, dict):
-            raise ValueError("Supernode 'peer' config must be a JSON object")
-        if peer_cfg.get("enabled") is False:
-            return None
-        backend = peer_cfg.get("backend", "default")
-        if backend in ("none", "disabled"):
-            return None
-        resolved_cfg = {
-            **{
-                k: config[k] for k in ("model_id", "domain", "transport") if k in config
-            },
-            **peer_cfg,
-        }
+    peer = resolve_supernode_peer(config)
+    if peer is None:
+        return None
+    backend, resolved_cfg = peer
 
     if backend in ("default", "nvlink"):
         return PeerTier(

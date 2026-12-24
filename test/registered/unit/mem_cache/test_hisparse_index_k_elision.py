@@ -74,6 +74,7 @@ def test_pp_pool_mask_allocation_and_budget(start, end, ratio, shared):
             kv_cache_dtype=torch.float8_e4m3fn,
             pool_page_size=64,
             mambaish_config=None,
+            use_fabric_backend=False,
             kv_shard_rank=None,
             model_config=SimpleNamespace(
                 hf_config=hf,
@@ -140,11 +141,33 @@ def test_speculative_and_draft_paths_remain_dense(algorithm, draft):
         )
 
 
-def test_external_linker_guard_is_preserved():
-    with get_context().override_server_args(
-        enable_hisparse=True,
-        speculative_algorithm=None,
-        enable_unified_cache_external_linker=True,
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_external_linker_elides_index_k_only_outside_pp(pp_size):
+    with (
+        get_context().override_server_args(
+            enable_hisparse=False,
+            enable_hierarchical_cache=False,
+            speculative_algorithm=None,
+            pp_size=pp_size,
+            disaggregation_mode="null",
+            enable_unified_cache_external_linker=True,
+        ),
+        patch.object(kcc, "_is_npu", False),
+    ):
+        assert kcc._should_elide_dsa_index_k(is_draft_worker=False) == (pp_size == 1)
+        assert not kcc._should_elide_dsa_shared_kv(is_draft_worker=False)
+
+
+def test_external_linker_keeps_packed_draft_index_k_dense():
+    with (
+        get_context().override_server_args(
+            enable_hisparse=False,
+            enable_hierarchical_cache=False,
+            speculative_algorithm="EAGLE",
+            disaggregation_mode="null",
+            enable_unified_cache_external_linker=True,
+        ),
+        patch.object(kcc, "_is_npu", False),
     ):
         assert not kcc._should_elide_dsa_index_k(is_draft_worker=False)
 

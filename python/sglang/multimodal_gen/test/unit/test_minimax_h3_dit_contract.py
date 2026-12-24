@@ -24,6 +24,9 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
     DynamicCudnnSDPAImpl,
     SDPAImpl,
 )
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
+    _usp_input_all_to_all_packed_qkv,
+)
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
 )
@@ -33,7 +36,6 @@ from sglang.multimodal_gen.runtime.layers.quantization.fp8 import (
     Fp8LinearMethod,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.mxfp8 import MXFP8Config
-from sglang.multimodal_gen.runtime.layers.usp import _usp_input_all_to_all_packed_qkv
 from sglang.multimodal_gen.runtime.loader.transformer_load_utils import (
     _needs_device_weight_postprocess,
 )
@@ -1348,7 +1350,7 @@ def test_sdpa_varlen_fallback_matches_naive_packed_reference():
 
 
 @patch(
-    "sglang.multimodal_gen.runtime.layers.usp.get_ulysses_parallel_world_size",
+    "sglang.multimodal_gen.runtime.layers.attention.parallel.usp.get_ulysses_parallel_world_size",
     return_value=2,
 )
 def test_packed_qkv_exchange_preserves_rank_and_head_order(_):
@@ -1381,7 +1383,7 @@ def test_packed_qkv_exchange_preserves_rank_and_head_order(_):
         )
 
     with patch(
-        "sglang.multimodal_gen.runtime.layers.usp._usp_all_to_all_single",
+        "sglang.multimodal_gen.runtime.layers.attention.parallel.usp._usp_all_to_all_single",
         side_effect=fake_all_to_all,
     ):
         actual = _usp_input_all_to_all_packed_qkv(q_ranks[0], k_ranks[0], v_ranks[0])

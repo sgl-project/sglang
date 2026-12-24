@@ -60,6 +60,13 @@ elif is_cpu():
 
 elif is_npu():
     from sgl_kernel_npu.operators.mamba import causal_conv1d_fn, causal_conv1d_update
+
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+        causal_conv1d_fn as causal_conv1d_fn_triton,
+    )
+    from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+        causal_conv1d_update as causal_conv1d_update_triton,
+    )
 elif is_xpu():
     # XPU has no native causal_conv1d kernel yet; use the portable Triton
     # implementation for both the "native" and the "_triton" entry points so
@@ -80,6 +87,11 @@ elif is_xpu():
 LoaderFunction = Callable[[torch.Tensor, torch.Tensor], None]
 
 logger = logging.getLogger(__name__)
+
+
+def mamba2_conv_state_view(state: torch.Tensor) -> torch.Tensor:
+    """Expose [..., channels, window] to both convolution and tracking."""
+    return state.transpose(-1, -2) if is_npu() else state
 
 
 def mamba_v2_sharded_weight_loader(
@@ -470,7 +482,7 @@ class MambaMixer2(torch.nn.Module):
         # modes; they are computed at top-level model forward since they
         # stay the same and reused for all mamba layers in the same iteration
         state_indices_tensor = metadata.mamba_cache_indices
-        conv_state = layer_cache.conv[0]
+        conv_state = mamba2_conv_state_view(layer_cache.conv[0])
         ssm_state = layer_cache.temporal
         intermediate_states = None
         track_states = None

@@ -23,7 +23,7 @@ import numpy as np
 from sglang.srt.disaggregation.common.head_slice_layout import (
     draft_window_chunk_start,
     page_row_head_segments,
-    paged_segment_addresses,
+    paged_segment_ranges,
     token_major_head_segments,
 )
 from sglang.srt.disaggregation.common.staging_buffer import compute_head_slice_params
@@ -94,16 +94,14 @@ def _simulate_paged_send(*, segments_for, src_tp, dst_tp, layout, pages):
         for src_rank in src_ranks:
             src = src_fill(src_rank).reshape(-1)
             out = dst_rows[dst_rank].reshape(-1)
-            s_addr, d_addr, lengths = paged_segment_addresses(
-                src_base_ptr=0,
-                dst_base_ptr=0,
+            ranges = paged_segment_ranges(
                 src_page_indices=page_ids,
                 dst_page_indices=page_ids,
                 src_page_bytes=src_row,
                 dst_page_bytes=dst_row,
                 segments=segments_for(src_rank, dst_rank),
             )
-            for a, b, n in zip(s_addr, d_addr, lengths):
+            for a, b, n in ranges.tolist():
                 out[b : b + n] = src[a : a + n]
     return dst_rows
 

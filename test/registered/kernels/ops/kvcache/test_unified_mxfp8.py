@@ -170,5 +170,61 @@ def test_fa4_matches_mxfp8_and_bf16_references(
         torch.testing.assert_close(outputs[0], expected, atol=3e-3, rtol=3e-3)
 
 
+def test_fa4_mxfp8_open_split_count_does_not_depend_on_the_batch():
+    """Batch-invariant mode with the split count left open (num_splits < 1): one long
+    MXFP8 decode row has the same bits alone, in a batch of 4 and in a batch of 64."""
+    from sglang.kernels.ops.attention.flash_attention_v4 import flash_attn_with_kvcache
+    from sglang.kernels.ops.attention.flash_attn.cute.batch_invariance import (
+        is_batch_invariant,
+        set_batch_invariant,
+    )
+    from sglang.kernels.ops.quantization.mxfp8_quant import to_mxfp8
+
+    torch.manual_seed(0)
+    keys, heads, query_heads = 16384, 2, 16
+    pages = keys // PS
+    e8m0 = torch.float8_e8m0fnu
+    k, v = [
+        to_mxfp8(torch.randn(keys, heads, HD, device="cuda", dtype=torch.bfloat16))
+        for _ in range(2)
+    ]
+    q = to_mxfp8(torch.randn(1, query_heads, HD, device="cuda", dtype=torch.bfloat16))
+
+    def paged(x, width, batch):
+        return x.reshape(pages, PS, heads, width).repeat(batch, 1, 1, 1)
+
+    def decode_row(batch):
+        out = flash_attn_with_kvcache(
+            q=q.data.expand(batch, -1, -1).contiguous(),
+            sfq=q.scale.view(e8m0).expand(batch, -1, -1).contiguous(),
+            k_cache=paged(k.data, HD, batch),
+            v_cache=paged(v.data, HD, batch),
+            sfk=paged(k.scale, HD // 32, batch).view(e8m0),
+            sfv=paged(v.scale, HD // 32, batch).view(e8m0),
+            page_table=torch.arange(
+                batch * pages, dtype=torch.int32, device="cuda"
+            ).view(batch, pages),
+            cache_seqlens=torch.full((batch,), keys, dtype=torch.int32, device="cuda"),
+            cu_seqlens_q=torch.arange(batch + 1, dtype=torch.int32, device="cuda"),
+            max_seqlen_q=1,
+            causal=True,
+            window_size=(-1, 0),
+            num_splits=0,
+            pack_gqa=True,
+            out=torch.empty(batch, query_heads, HD, device="cuda", dtype=torch.float32),
+        )
+        torch.cuda.synchronize()
+        return out[0].clone()
+
+    previous = is_batch_invariant()
+    set_batch_invariant(True)
+    try:
+        rows = {batch: decode_row(batch) for batch in (1, 4, 64)}
+    finally:
+        set_batch_invariant(previous)
+    differing = [b for b, row in rows.items() if not torch.equal(row, rows[1])]
+    assert not differing, f"row differs from the single-row call at batch {differing}"
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

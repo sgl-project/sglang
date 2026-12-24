@@ -98,6 +98,9 @@ class FlyDSLGDNKernel(TritonGDNKernel):
             self._prepare_supported,
             self._metadata_builder,
         ) = _load_aiter_flydsl_gdn()
+        # FlyDSL returns per-chunk states; do not inherit Triton's packed
+        # checkpoint advertisement or the backend will remap track indices.
+        self._uses_state_checkpoints_override = False
 
     def build_prefill_metadata(
         self,
