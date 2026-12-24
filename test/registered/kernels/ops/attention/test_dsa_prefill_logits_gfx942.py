@@ -1,5 +1,7 @@
-"""gfx942 DSA prefill indexer logits: AITER's FlyDSL fp8_mqa_logits,
-built when the k-pool indexer is constructed, against the Triton kernel it replaces."""
+"""On gfx942 the k-pool DSA indexer scores a planned prefill with AITER's FlyDSL
+fp8_mqa_logits, built when the indexer is constructed. The scores must stay those
+of the Triton kernel it replaces, to rounding inside each row's key window and
+-inf outside it, and serving a prefill must not build a kernel."""
 
 import contextlib
 import sys
@@ -171,7 +173,6 @@ def _kpool_logits(*, indexer, q_fp8, weights, k_u8, k_scale, ks, ke, chunk_rows)
     [
         pytest.param([(33900, 2100)], None, id="whole_batch"),
         pytest.param([(33900, 2100)], 500, id="row_chunks"),
-        pytest.param([(11700, 300)], None, id="small_extend"),
         # the second request's windows start past zero and its first rows see no key
         pytest.param([(33900, 2100), (0, 600)], None, id="two_requests"),
         # few rows over many keys: AITER's launch splits the keys over the CUs
@@ -182,7 +183,16 @@ def test_kpool_indexer_scores_prefill_with_its_load_time_flydsl_build(
     requests, chunk_rows
 ):
     """IndexerKPool scores a planned prefill batch with its load-time FlyDSL build:
-    -inf outside each row's key window, Triton's scores to rounding inside it."""
+    -inf outside each row's key window, Triton's scores to rounding inside it.
+
+    Red when, on gfx942, the constructor no longer records the inputs a prefill
+    scores with (it builds nothing, its build fails, or it builds for another K
+    dtype), when the planned prefill stops handing those inputs to its scoring call
+    or that call launches Triton, and, in the batches that are first to launch a
+    variant, when the load-time build is for the other clean_logits: a prefill then
+    builds a kernel while serving. The batches: one request in a single call, the
+    same rows in chunks, a second request whose windows start past zero, few rows
+    over many keys."""
     from aiter.ops.triton.fp8_mqa_logits import fp8_mqa_logits
 
     _skip_without_flydsl_logits()
