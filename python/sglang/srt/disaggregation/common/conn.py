@@ -119,6 +119,10 @@ from sglang.srt.utils.network import (
 
 logger = logging.getLogger(__name__)
 
+# A PD handshake or transfer normally takes well under a second. One this old
+# is reported once per request, long before the waiting timeout fails it.
+STALLED_ROOM_REPORT_S = 30.0
+
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
 # so we don't open a fresh TCP connection per query (that churns short-lived
@@ -919,6 +923,22 @@ class CommonKVManager(BaseKVManager):
         # A room already concluded and cleaned up (or shared by a racing n>1
         # fan-out) polls as Failed instead of raising KeyError.
         return self.request_status.get(bootstrap_room, KVPoll.Failed)
+
+    def describe_bootstrap(self, bootstrap_room: int) -> str:
+        """The destinations this prefill rank holds for a room, for a report."""
+        infos = dict(self.transfer_infos.get(bootstrap_room, {}))
+        required = next(
+            (info.required_dst_info_num for info in infos.values()), "unknown"
+        )
+        peers = [self.decode_kv_args_table.get(session) for session in infos]
+        ranks = sorted(getattr(peer, "dst_tp_rank", -1) for peer in peers)
+        text = (
+            f"status={self.request_status.get(bootstrap_room)} "
+            f"destinations={len(infos)}/{required} from decode ranks {ranks}"
+        )
+        if isinstance(self.request_status, PPConsensusStore) and self.pp_rank == 0:
+            text += f", stage statuses {self.request_status.collect(bootstrap_room)}"
+        return text
 
     def check_status_pp_consensus(self, bootstrap_room: int) -> KVPoll:
         statuses = self.request_status.collect(bootstrap_room)
@@ -2949,6 +2969,7 @@ class CommonKVManager(BaseKVManager):
 
 class CommonKVSender(BaseKVSender):
     _speculative_zero_prefix: bool = False
+    _stall_reported: bool = False
 
     def __init__(
         self,
@@ -3277,6 +3298,25 @@ class CommonKVSender(BaseKVSender):
             self.trace_ctx.trace_req_finish()
         return status
 
+    def report_stalled_bootstrap(self) -> None:
+        """Warn once when decode was told to allocate long ago and its
+        destinations are still missing. Every PP stage reports its own view and
+        stage 0 every stage's status, which names the message that was lost."""
+        start = self._readiness_time
+        if self._stall_reported or start is None:
+            return
+        elapsed = time.time() - start
+        if elapsed < STALLED_ROOM_REPORT_S:
+            return
+        self._stall_reported = True
+        logger.warning(
+            "Room %s: prefill still waits for decode's destinations %.0fs after "
+            "it asked decode to allocate: %s",
+            self.bootstrap_room,
+            elapsed,
+            self.kv_mgr.describe_bootstrap(self.bootstrap_room),
+        )
+
     def _concluded_room_in_worker_cleanup(self) -> bool:
         """An abort after the worker's Success caches Failed, yet releasing the
         room must still wait for the worker's room-keyed cleanup, as the Success
@@ -3425,6 +3465,7 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
+    _stall_reported: bool = False
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3885,6 +3926,20 @@ class CommonKVReceiver(BaseKVReceiver):
         if self.init_time is None:
             return None
         elapsed = time.time() - self.init_time
+        if elapsed >= STALLED_ROOM_REPORT_S and not self._stall_reported:
+            self._stall_reported = True
+            done = self.kv_mgr.prefill_response_tracker.get(self.bootstrap_room, ())
+            logger.warning(
+                "Room %s: decode still waits for KV %.0fs after it sent its "
+                "destinations; %s of %s prefill ranks finished: %s",
+                self.bootstrap_room,
+                elapsed,
+                len(done),
+                self.kv_mgr.required_prefill_response_num_table.get(
+                    self.bootstrap_room
+                ),
+                sorted(done),
+            )
         if elapsed < self.kv_mgr.waiting_timeout:
             return None
         logger.warning_once(
