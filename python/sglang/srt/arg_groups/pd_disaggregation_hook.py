@@ -148,12 +148,26 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
             )
             logger.warning("EXPERIMENTAL: Radix cache is enabled for decode server")
         else:
+            # A dual-shape engine is a prefill engine later (disaggregation/role_shape.py): it builds the prefix
+            # tree now, and with it the external linker to the pool every engine shares, so that it has both
+            # after the switch. While its role is decode the tree is out of use (UnifiedRadixCache.disable).
+            # --disable-radix-cache stays in force: no tree in either role, as on an engine launched as prefill.
+            keeps_tree = (
+                cfg.enable_pd_role_switch
+                and envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.get()
+                and not cfg.disable_radix_cache
+            )
             declare_resolution(
                 server_args,
                 "handle_pd_disaggregation",
-                disable_radix_cache=True,
+                disable_radix_cache=not keeps_tree,
             )
-            logger.warning("Radix cache is disabled for decode server")
+            logger.warning(
+                "Radix cache is %s for decode server",
+                "built, out of use until a switch to prefill"
+                if keeps_tree
+                else "disabled",
+            )
 
         # Default the number of *extra* decode req_to_token slots reserved for
         # in-transfer (being-received-from-prefill) requests, on top of the
@@ -203,6 +217,9 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
         if cfg.enable_pd_role_switch:
             view = resolved_view(server_args)
             unsupported = []
+            # An engine that keeps what it needs for the other role keeps its draft model through the
+            # switch (disaggregation/role_shape.py): speculative decoding is no reason to refuse.
+            keeps_draft = envs.SGLANG_PD_ROLE_SWITCH_DUAL_SHAPE.get()
             if view.ep_size > 1:
                 unsupported.append(f"expert parallelism (--ep-size {view.ep_size})")
             if view.moe_a2a_backend != "none":
@@ -220,7 +237,7 @@ def handle_pd_disaggregation(server_args: ServerArgs) -> None:
                 unsupported.append(
                     f"decode context parallelism (--dcp-size {view.dcp_size})"
                 )
-            if view.speculative_algorithm is not None:
+            if view.speculative_algorithm is not None and not keeps_draft:
                 unsupported.append(
                     "speculative decoding "
                     f"(--speculative-algorithm {view.speculative_algorithm})"

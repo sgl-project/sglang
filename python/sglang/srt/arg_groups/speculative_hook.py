@@ -228,9 +228,10 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
 
     # Check the final algorithm: NEXTN aliases EAGLE, while Gemma4 drafts promote
     # EAGLE/NEXTN to FROZEN_KV_MTP. A registered algorithm opts in itself.
+    # An engine that can change role is a decode server later: the same check at its launch.
     if (
-        cfg.disaggregation_mode == "decode"
-        and cfg.disaggregation_decode_enable_radix_cache
+        cfg.disaggregation_decode_enable_radix_cache
+        and (cfg.disaggregation_mode == "decode" or cfg.enable_pd_role_switch)
         and cfg.speculative_algorithm is not None
         and not SpeculativeAlgorithm.from_string(
             cfg.speculative_algorithm

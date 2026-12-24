@@ -154,6 +154,21 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
     return create_unified_radix_cache(ctx)
 
 
+def decode_keeps_no_tree(is_pure_swa: bool) -> bool:
+    """Whether a decode engine that keeps what it needs for the prefill role has no tree after all. Only
+    UnifiedRadixCache holds a tree out of use while its engine plays decode (``follow_role``): true when
+    default_radix_cache_factory would build another cache. A backend registered by name is taken for another."""
+    from sglang.srt.mem_cache.unified_radix_cache import kept_tree_out_of_use
+
+    mem = get_memory()
+    unified = not mem.radix_cache_backend and (
+        mem.enable_lmcache
+        or mem.enable_unified_cache_external_linker
+        or not (is_pure_swa or mem.enable_flexkv)
+    )
+    return kept_tree_out_of_use() and not unified
+
+
 def keep_full_kv_only(params: CacheInitParams, tree_slots) -> list:
     from sglang.srt.mem_cache.kv.plan import TREE_STATE
 
