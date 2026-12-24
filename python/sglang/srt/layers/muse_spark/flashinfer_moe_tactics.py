@@ -7,13 +7,19 @@ experts re-read their weights once per tile. The files in ``flashinfer_moe_tacti
 tactics chosen on real decode routing for Muse Spark EP4 and EP8 shapes per ``(arch, backend)``.
 
 A file uses the FlashInfer autotune cache format (``AutoTuner.load_configs``), with the same keys
-and records. It is preloaded before autotune so missing shapes are not profiled, while entries
-already present in the user's cache (JSON or managed store) always take precedence. Shapes not
-covered by the file, or dropped on metadata/tactic validation mismatch, fall back to autotune.
+and records. It is loaded ahead of auto-saved user caches (both the managed store and per-rank
+JSON caches) so existing environments pick up the shipped winners without wiping their cache.
+Set ``SGLANG_FLASHINFER_AUTOTUNE_CACHE=0`` to bypass shipped tactics and re-tune from scratch.
+Shapes not covered by the file, or dropped on metadata/tactic validation mismatch, fall back to
+autotune.
+
+To regenerate tables after a FlashInfer version bump, run
+``benchmark/kernels/muse_spark/collect_flashinfer_moe_tactics.py`` on the target GPU.
 """
 
 from __future__ import annotations
 
+import copy
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
@@ -52,31 +58,16 @@ def shipped_tactics_file(model_runner: ModelRunner) -> Optional[Path]:
     return path if path.is_file() else None
 
 
-def _drop_managed_store_overlaps(tuner) -> None:
-    """Keep existing managed-store entries ahead of ``load_configs`` entries.
-
-    FlashInfer checks ``_file_configs`` before ``_active_managed_store``. Drop any
-    preloaded key already stored in the attached managed store so user-cached
-    tactics are never overridden by shipped ones.
-    """
-    store = getattr(tuner, "_active_managed_store", None)
-    if store is None or not tuner._file_configs:
-        return
-    with tuner._lock:
-        overlaps = [key for key in tuner._file_configs if store.lookup(key) is not None]
-        for key in overlaps:
-            tuner._file_configs.pop(key, None)
-            tuner._file_config_policies.pop(key, None)
-            tuner._file_config_selections.pop(key, None)
-
-
 def preload_shipped_moe_tactics(model_runner: ModelRunner, tuner) -> bool:
-    """Load shipped tactics into ``tuner`` once per process without overriding user entries."""
+    """Load shipped tactics into ``tuner`` once per process, taking precedence over cached entries."""
     path = shipped_tactics_file(model_runner)
-    # load_configs also resets the tuner's namespaced records, so each file is tried once.
     if path is None or path in _tried:
         return False
     _tried.add(path)
+    # load_configs replaces _namespaced_records; preserve any loaded from a prior user JSON cache.
+    with tuner._lock:
+        saved_namespaced = copy.deepcopy(getattr(tuner, "_namespaced_records", {}))
+        saved_dirty = set(getattr(tuner, "_dirty_namespaces", ()))
     try:
         loaded = tuner.load_configs(str(path))
     except (OSError, ValueError) as exc:
@@ -84,8 +75,11 @@ def preload_shipped_moe_tactics(model_runner: ModelRunner, tuner) -> bool:
         reason = f"{type(exc).__name__}: {exc}"
     else:
         reason = "environment mismatch"
+    if saved_namespaced:
+        with tuner._lock:
+            tuner._namespaced_records = saved_namespaced
+            tuner._dirty_namespaces = saved_dirty
     if loaded:
-        _drop_managed_store_overlaps(tuner)
         logger.info("Preloaded shipped FlashInfer MoE tactics from %s.", path)
     else:
         logger.warning(

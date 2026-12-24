@@ -1,18 +1,18 @@
-"""Shipped Muse Spark FlashInfer MoE tactics (routed FP4 and BF16 records): preloaded before
-autotune, overridden by the user cache, skipped on a metadata mismatch, and only for Muse Spark
-target models."""
+"""Shipped Muse Spark FlashInfer MoE tactics (routed FP4 and BF16 records): preloaded ahead of
+auto-saved user caches, skipped on a metadata mismatch, and only for Muse Spark target models."""
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=15, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 
 import ast
+import importlib.util
 import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import PropertyMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -94,13 +94,21 @@ class TestShippedMoeTactics(CustomTestCase):
             context.__enter__()
             self.addCleanup(context.__exit__, None, None, None)
 
-    def _write(self, path, metadata, tactic):
-        path.write_text(json.dumps({"_metadata": metadata, _KEY: ["MoERunner", tactic]}))
+    def _write(self, path, metadata, entries):
+        path.write_text(json.dumps({"_metadata": metadata, **entries}))
 
-    def test_shipped_tactic_loaded_then_user_cache_overrides(self):
-        self._write(self.file, self.metadata, [16, 67])
+    def test_shipped_tactic_overrides_existing_user_cache(self):
+        other_key = _KEY.replace("128", "256")
+        self._write(self.file, self.metadata, {_KEY: ["MoERunner", [16, 67]]})
         user_cache = self.dir / "user.json"
-        self._write(user_cache, self.metadata, [32, 109])
+        self._write(
+            user_cache,
+            self.metadata,
+            {
+                _KEY: ["MoERunner", [32, 109]],
+                other_key: ["MoERunner", [64, 99]],
+            },
+        )
         runner = _runner()
         with (
             patch.object(
@@ -109,7 +117,7 @@ class TestShippedMoeTactics(CustomTestCase):
             patch.object(
                 autotune,
                 "flashinfer_autotune_cache_path",
-                return_value=self.dir / "none.json",
+                return_value=user_cache,
             ),
             patch.object(autotune, "get_flashinfer_autotune_skip_ops", return_value=set()),
             patch.object(
@@ -121,44 +129,19 @@ class TestShippedMoeTactics(CustomTestCase):
             # TP 4 like the shipped file; a None CPU group keeps the timing reduction local.
             get_parallel().override(tp_group=SimpleNamespace(world_size=4, cpu_group=None)),
         ):
-            # No user cache on disk: the shipped tactic is what the tuner serves.
+            # Shipped tactic overrides the overlapping key while keeping other cached entries.
             with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
                 self.assertEqual(self.tuner._file_configs[_KEY], ("MoERunner", (16, 67)))
-            # A user cache loaded after the shipped file wins for the same key.
-            with patch.object(autotune, "flashinfer_autotune_cache_path", return_value=user_cache):
-                with autotune.flashinfer_autotune_context(runner, run_lm_head=False):
-                    self.assertEqual(self.tuner._file_configs[_KEY], ("MoERunner", (32, 109)))
-
-    def test_managed_store_entry_not_overridden_by_shipped_tactic(self):
-        other_key = _KEY.replace("128", "256")
-        self.file.write_text(
-            json.dumps(
-                {
-                    "_metadata": self.metadata,
-                    _KEY: ["MoERunner", [16, 67]],
-                    other_key: ["MoERunner", [32, 88]],
-                }
-            )
-        )
-        fake_store = SimpleNamespace(
-            lookup=lambda k: SimpleNamespace(runner="MoERunner", tactic=(64, 99))
-            if k == _KEY
-            else None
-        )
-        with patch.object(
-            type(self.tuner),
-            "_active_managed_store",
-            new_callable=PropertyMock,
-            return_value=fake_store,
-        ):
-            self.assertTrue(shipped.preload_shipped_moe_tactics(_runner(), self.tuner))
-        # _KEY already exists in the managed store, so shipped must not shadow it.
-        self.assertNotIn(_KEY, self.tuner._file_configs)
-        # Missing key still uses the shipped tactic.
-        self.assertEqual(self.tuner._file_configs[other_key], ("MoERunner", (32, 88)))
+                self.assertEqual(
+                    self.tuner._file_configs[other_key], ("MoERunner", (64, 99))
+                )
 
     def test_metadata_mismatch_falls_back_to_autotune(self):
-        self._write(self.file, {**self.metadata, "flashinfer_version": "0.0.0"}, [16, 67])
+        self._write(
+            self.file,
+            {**self.metadata, "flashinfer_version": "0.0.0"},
+            {_KEY: ["MoERunner", [16, 67]]},
+        )
         with self.assertLogs(shipped.logger, level="WARNING") as logs:
             self.assertFalse(shipped.preload_shipped_moe_tactics(_runner(), self.tuner))
         self.assertIn("autotuning those shapes", logs.output[0])
@@ -167,7 +150,7 @@ class TestShippedMoeTactics(CustomTestCase):
         self.assertFalse(shipped.preload_shipped_moe_tactics(_runner(), self.tuner))
 
     def test_only_muse_spark_targets(self):
-        self._write(self.file, self.metadata, [16, 67])
+        self._write(self.file, self.metadata, {_KEY: ["MoERunner", [16, 67]]})
         self.assertIsNone(shipped.shipped_tactics_file(_runner(model_type="llama")))
         self.assertIsNone(shipped.shipped_tactics_file(_runner(is_draft_worker=True)))
         self.assertEqual(shipped.shipped_tactics_file(_runner()), self.file)
@@ -210,6 +193,24 @@ class TestShippedMoeTacticFiles(CustomTestCase):
                 self.assertEqual(global_num_experts % local_num_experts, 0)
                 tile_n, config = record[1]
                 self.assertIn(tile_n, (8, 16, 32, 64, 128, 192, 256, 512))
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("flashinfer") is not None,
+        "FlashInfer is not installed",
+    )
+    def test_files_match_installed_flashinfer_version(self):
+        import flashinfer
+
+        installed_version = flashinfer.__version__
+        for path in sorted(shipped.TACTICS_DIR.glob("*.json")):
+            metadata = json.loads(path.read_text()).get("_metadata", {})
+            self.assertEqual(
+                metadata.get("flashinfer_version"),
+                installed_version,
+                f"{path.name} targets FlashInfer {metadata.get('flashinfer_version')!r}, "
+                f"but installed version is {installed_version!r}; regenerate with "
+                "benchmark/kernels/muse_spark/collect_flashinfer_moe_tactics.py",
+            )
 
 
 if __name__ == "__main__":
