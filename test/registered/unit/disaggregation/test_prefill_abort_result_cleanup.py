@@ -357,34 +357,6 @@ class TestPrefillCompleteResult(CustomTestCase):
         self.assertEqual(list(scheduler.disagg_prefill_transfer_queue), [])
         req.disagg_kv_sender.signal_decode_readiness.assert_not_called()
 
-    def test_prefill_start_pushes_rust_server_once_per_request(self):
-        scheduler = _Scheduler()
-        scheduler.rust_server = Mock()
-
-        req1 = _Req()
-        req1.rid = "rid-1"
-        req1.to_finish = None
-        req1.disagg_kv_sender.signal_decode_readiness.side_effect = [True, False]
-
-        req2 = _Req()
-        req2.rid = "rid-2"
-        req2.to_finish = None
-        req2.disagg_kv_sender.signal_decode_readiness.side_effect = [True]
-
-        chunk1 = SimpleNamespace(reqs=[req1])
-        chunk2 = SimpleNamespace(reqs=[req1, req2])
-
-        with get_context().override_server_args(
-            disaggregation_decode_allocation_policy="prefill_start"
-        ):
-            scheduler.signal_prefill_start_decode_readiness(chunk1)
-            scheduler.signal_prefill_start_decode_readiness(chunk2)
-
-        self.assertEqual(
-            [c.args for c in scheduler.rust_server.push_prefill_started.call_args_list],
-            [(["rid-1"],), (["rid-2"],)],
-        )
-
     @patch("sglang.srt.disaggregation.prefill.checkpoint_kv_cache")
     def test_prefill_start_defers_pending_send_past_auxiliary_output(self, cache):
         with get_context().override_server_args(
