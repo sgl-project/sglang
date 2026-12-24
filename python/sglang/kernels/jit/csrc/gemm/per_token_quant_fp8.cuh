@@ -1,5 +1,6 @@
 // Dynamic per-token FP8 E4M3 quantization (CUDA / ROCm, fp16 / bf16 / fp32).
-// Rows <= 128 KB run single-pass in registers; wider rows fall back to two-pass CTA with L1 carveout.
+// Rows <= 128 KB run single-pass in registers (SM120 <= 4 KB uses two-pass warp);
+// wider rows fall back to two-pass CTA with L1 carveout.
 
 #pragma once
 
@@ -27,7 +28,13 @@ namespace device::per_token_quant {
 
 inline constexpr uint32_t kTokensPerCTA = 8;
 inline constexpr uint32_t kDefaultBlockSize = 256;
+inline constexpr uint32_t kSM120TwoPassMaxRowBytes = 4096;
 static_assert(kTokensPerCTA * kWarpThreads == kDefaultBlockSize);
+#if defined(SGL_CUDA_ARCH) && SGL_CUDA_ARCH >= 1200 && SGL_CUDA_ARCH < 1300
+inline constexpr bool kUseTwoPassNarrowWarp = true;
+#else
+inline constexpr bool kUseTwoPassNarrowWarp = false;
+#endif
 
 // __nv_bfloat162 / __half2 are not trivially copyable in CUDA, so std::bit_cast cannot be used.
 template <typename To, typename From>
@@ -270,9 +277,20 @@ struct PerTokenQuantFP8Kernel {
     constexpr uint32_t kVecBytes = kVecSize * sizeof(T);
     static_assert(kVecBytes == 8 || kVecBytes == 16 || kVecBytes == 32);
 
-    // Multi-row single-pass tiers for large batches: zero barriers on 32T x 8 rows.
+    // Multi-row tiers for large batches: zero barriers on 32T x 8 rows.
     if (a.num_tokens >= runtime::get_sm_count(a.device.device_id) * 2 * kTokensPerCTA) {
-      if constexpr (kVecBytes == 32) {
+      if constexpr (kUseTwoPassNarrowWarp) {
+        // SM120 (GDDR7): rows <= 4 KB stay L2-resident across both passes,
+        // avoiding L1-knee writeback contention in steady-state cold-L2 workloads.
+        if (a.row_bytes() <= kSM120TwoPassMaxRowBytes) {
+          launch<device::kWarpThreads, kTokensPerCTA>(
+              per_token_quant_fp8_kernel<T, kVecSize, device::kWarpThreads, kTokensPerCTA>, a);
+          return;
+        }
+        if constexpr (kVecBytes == 32) {
+          if (launch_tiers<kVecSize, Tier<128, 2, 64>>(a)) return;
+        }
+      } else if constexpr (kVecBytes == 32) {
         if (launch_tiers<
                 kVecSize,
                 Tier<32, 8, 32>,
