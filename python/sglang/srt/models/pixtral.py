@@ -74,6 +74,46 @@ _is_hip = is_hip()
 
 PATCH_MERGE = "patch_merge"
 
+VISION_STACKED_PARAMS_MAPPING = (
+    (".attention.qkv_proj", ".attention.wq", "q"),
+    (".attention.qkv_proj", ".attention.wk", "k"),
+    (".attention.qkv_proj", ".attention.wv", "v"),
+    (".feed_forward.gate_up_proj", ".feed_forward.w1", 0),
+    (".feed_forward.gate_up_proj", ".feed_forward.w3", 1),
+)
+
+
+def load_pixtral_vision_encoder_weight(
+    vision_encoder_dict: dict[str, nn.Parameter],
+    trimmed_name: str,
+    weight: torch.Tensor,
+) -> Optional[str]:
+    """Remap and load one vision_encoder.* weight; returns loaded param key or None."""
+    # NOTE: The current nvfp4 model has extra weights that we need to ignore, called
+    # vision_encoder.transformer.layers.*.attention.{k,v}_fake_quantizer.qscale_act
+    # TODO: Remove this if condition once the model is fixed
+    if "fake_quantizer.qscale_act" in trimmed_name:
+        return None
+    for param_name, weight_name, shard_id in VISION_STACKED_PARAMS_MAPPING:
+        if weight_name in trimmed_name:
+            target_name = trimmed_name.replace(weight_name, param_name)
+            param = vision_encoder_dict[target_name]
+            weight_loader = getattr(param, "weight_loader", default_weight_loader)
+            with torch.no_grad():
+                weight_loader(param, weight, shard_id)
+            return target_name
+    if ".attention.wo." in trimmed_name:
+        trimmed_name = trimmed_name.replace(".attention.wo.", ".attention.proj.")
+    elif ".feed_forward.w2." in trimmed_name:
+        trimmed_name = trimmed_name.replace(
+            ".feed_forward.w2.", ".feed_forward.down_proj."
+        )
+    param = vision_encoder_dict[trimmed_name]
+    weight_loader = getattr(param, "weight_loader", default_weight_loader)
+    with torch.no_grad():
+        weight_loader(param, weight)
+    return trimmed_name
+
 
 # Vision encoder
 @dataclass
@@ -224,56 +264,15 @@ class PixtralForConditionalGeneration(nn.Module):
         )
         vision_lang_adapter_dict = dict(self.vision_language_adapter.named_parameters())
 
-        vision_stacked_params_mapping = (
-            (".attention.qkv_proj", ".attention.wq", "q"),
-            (".attention.qkv_proj", ".attention.wk", "k"),
-            (".attention.qkv_proj", ".attention.wv", "v"),
-            (".feed_forward.gate_up_proj", ".feed_forward.w1", 0),
-            (".feed_forward.gate_up_proj", ".feed_forward.w3", 1),
-        )
-
         def llm_weights_generator():
             # Single pass over weights
             for name, w in weights:
                 if is_vision_encoder_weights((name, w)):
                     # Load vision encoder weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
-                    # NOTE: The current nvfp4 model has extra weights that we need to ignore, called
-                    # vision_encoder.transformer.layers.*.attention.{k,v}_fake_quantizer.qscale_act
-                    # TODO: Remove this if condition once the model is fixed
-                    if "fake_quantizer.qscale_act" in trimmed_name:
-                        continue
-                    for (
-                        param_name,
-                        weight_name,
-                        shard_id,
-                    ) in vision_stacked_params_mapping:
-                        if weight_name in trimmed_name:
-                            transformed_name = trimmed_name.replace(
-                                weight_name, param_name
-                            )
-                            param = vision_encoder_dict[transformed_name]
-                            weight_loader = getattr(
-                                param, "weight_loader", default_weight_loader
-                            )
-                            with torch.no_grad():
-                                weight_loader(param, w, shard_id)
-                            break
-                    else:
-                        if ".attention.wo." in trimmed_name:
-                            trimmed_name = trimmed_name.replace(
-                                ".attention.wo.", ".attention.proj."
-                            )
-                        elif ".feed_forward.w2." in trimmed_name:
-                            trimmed_name = trimmed_name.replace(
-                                ".feed_forward.w2.", ".feed_forward.down_proj."
-                            )
-                        param = vision_encoder_dict[trimmed_name]
-                        weight_loader = getattr(
-                            param, "weight_loader", default_weight_loader
-                        )
-                        with torch.no_grad():
-                            weight_loader(param, w)
+                    load_pixtral_vision_encoder_weight(
+                        vision_encoder_dict, trimmed_name, w
+                    )
                 elif is_patch_merger((name, w)):
                     # Load vision patch merger weights directly
                     trimmed_name = ".".join(name.split(".")[1:])
