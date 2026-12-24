@@ -7,7 +7,11 @@ from typing import List, NamedTuple, Optional
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.dsa.dsa_token_shard import get_dsa_token_shard_plan
+from sglang.srt.layers.attention.dsa.dsa_token_shard import (
+    dsa_token_shard_gather_tokens,
+    dsa_token_shard_slice,
+    get_dsa_token_shard_plan,
+)
 from sglang.srt.layers.attention.dsa.dsa_token_shard_layout import (
     cumulative,
     plan_dsa_token_shard,
@@ -755,6 +759,8 @@ def _try_fused_prep_qwk(
 
 
 class DSANPUIndexerMixin:
+    supports_token_sharded_input = True
+
     def _forward_npu_lsa_indexer(
         self,
         query: torch.Tensor,
@@ -835,6 +841,19 @@ class DSANPUIndexerMixin:
         use_fp8_lim = use_fused_lim and backend.sparse_kv_manager.budget.uses_fp8_kv
 
         bs = q_lora.shape[0]
+        # The attention layer may hand us an already token-sharded input (the
+        # boundary skipped its ATTN_TP hidden-states gather, see
+        # SGLANG_NPU_DSA_STREAM_QB_WKC): x/q_lora carry this rank's rows only,
+        # while positions and the KV metadata stay full width. Only the narrow
+        # index-K is all-gathered below, not the full-width hidden states.
+        plan = get_dsa_token_shard_plan(forward_batch) if is_prefill else None
+        input_already_sharded_by_tokens = (
+            plan is not None
+            and bs == plan.rows
+            and x.shape[0] == plan.rows
+            and positions.shape[0] == plan.num_tokens_pad
+            and not (_use_ag_after_qlora and input_on_attn_tp_slices)
+        )
 
         # A rank that scores only its own rows projects only those: wq_b is
         # 25.2 MFLOP per token. k stays full width -- every rank writes the whole
@@ -845,12 +864,21 @@ class DSANPUIndexerMixin:
             self.dsa_enable_prefill_cp and forward_batch.attn_cp_metadata is not None
         )
         shard = (
-            _get_indexer_query_shard(forward_batch, bs)
+            _get_indexer_query_shard(
+                forward_batch,
+                positions.shape[0] if input_already_sharded_by_tokens else bs,
+            )
             if is_prefill and not uses_prefill_cp
             else None
         )
+        if input_already_sharded_by_tokens and (shard is None or shard.rows != bs):
+            raise RuntimeError(
+                f"indexer received token-sharded input ({bs} rows) without a "
+                f"matching query shard ({getattr(shard, 'rows', None)})"
+            )
         q_quant: Optional[torch.Tensor] = None
         q_scale: Optional[torch.Tensor] = None
+        k_scale: Optional[torch.Tensor] = None
         k_fused = False
         q_rope_event = None
         weights_event = None
@@ -885,9 +913,10 @@ class DSANPUIndexerMixin:
             )
         )
         if q_sliced_early and fused is None:
-            if dynamic_scale is not None:
-                dynamic_scale = shard.take(dynamic_scale)
-            q_lora = shard.take(q_lora)
+            if not input_already_sharded_by_tokens:
+                if dynamic_scale is not None:
+                    dynamic_scale = shard.take(dynamic_scale)
+                q_lora = shard.take(q_lora)
             bs_q = shard.rows
         else:
             bs_q = bs
@@ -922,6 +951,8 @@ class DSANPUIndexerMixin:
 
             k_proj = self.wk(x)[0]  # [bs, 7168] @ [7168, 128] = [bs, 128]
             k = self.k_norm(k_proj).unsqueeze(1)  # [bs, 1, 128]
+            if input_already_sharded_by_tokens:
+                k = dsa_token_shard_gather_tokens(k, plan)
 
         elif self.rotary_emb.is_neox_style:
             if not hasattr(forward_batch, "npu_indexer_sin_cos_cache"):
@@ -993,6 +1024,8 @@ class DSANPUIndexerMixin:
             k = self.k_norm(k_proj)
             if _use_ag_after_qlora and input_on_attn_tp_slices:
                 k = scattered_to_tp_attn_full(k, forward_batch)
+            if input_already_sharded_by_tokens:
+                k = dsa_token_shard_gather_tokens(k, plan)
             k_pe, k_nope = torch.split(
                 k,
                 [self.rope_head_dim, self.head_dim - self.rope_head_dim],
@@ -1001,7 +1034,7 @@ class DSANPUIndexerMixin:
 
             k_pe = k_pe.view(-1, 1, 1, self.rope_head_dim)
             k_pe = rotary_mul(k_pe, cos, sin).view(
-                bs, 1, self.rope_head_dim
+                k.shape[0], 1, self.rope_head_dim
             )  # [bs, 1, d]
             k = torch.cat([k_pe, k_nope.unsqueeze(1)], dim=-1)  # [bs, 1, 128]
 
@@ -1028,6 +1061,8 @@ class DSANPUIndexerMixin:
 
             k_proj = self.wk(x)[0]  # [b, s, 7168] @ [7168, 128] = [b, s, 128]
             k = self.k_norm(k_proj)
+            if input_already_sharded_by_tokens:
+                k = dsa_token_shard_gather_tokens(k, plan)
             k_pe, k_nope = torch.split(
                 k,
                 [self.rope_head_dim, self.head_dim - self.rope_head_dim],
@@ -1036,12 +1071,42 @@ class DSANPUIndexerMixin:
 
             k_pe = k_pe.unsqueeze(1)
 
-            if layer_id == get_token_to_kv_pool().start_layer:
+            # positions arrive unpadded on this stack while q/k are padded to
+            # num_tokens_pad; build a rope-width copy so the preselected
+            # sin_cos_cache and the rope calls match the padded activations.
+            if positions.shape[0] < bs:
+                positions_rope = torch.nn.functional.pad(
+                    positions, (0, bs - positions.shape[0])
+                )
+            else:
+                positions_rope = positions
+
+            if (
+                layer_id == get_token_to_kv_pool().start_layer
+                or positions_rope is not positions
+            ):
                 self.rotary_emb.sin_cos_cache = (
-                    self.rotary_emb.cos_sin_cache.index_select(0, positions)
+                    self.rotary_emb.cos_sin_cache.index_select(0, positions_rope)
                 )
 
-            q_pe, k_pe = self.rotary_emb(positions, q_pe, k_pe)
+            if input_already_sharded_by_tokens:
+                # q is already this rank's rows; rotate it with sliced positions
+                # while k (just gathered to full width) keeps full positions.
+                # RotaryEmbedding is shared process-wide and forward_npu prefers
+                # its existing sin_cos_cache over the positions argument. Select
+                # the local rows explicitly so nonzero ranks do not reuse rank
+                # 0's full-width cache prefix, then restore the table for index-K.
+                q_positions = dsa_token_shard_slice(positions_rope, plan)
+                self.rotary_emb.sin_cos_cache = (
+                    self.rotary_emb.cos_sin_cache.index_select(0, q_positions)
+                )
+                q_pe = self.rotary_emb(q_positions, q_pe, q_pe)[0]
+                self.rotary_emb.sin_cos_cache = (
+                    self.rotary_emb.cos_sin_cache.index_select(0, positions_rope)
+                )
+                _, k_pe = self.rotary_emb(positions_rope, k_pe, k_pe)
+            else:
+                q_pe, k_pe = self.rotary_emb(positions_rope, q_pe, k_pe)
             k_pe = k_pe.squeeze(1)
             q = torch.cat([q_pe, q_nope], dim=-1)
             k = torch.cat([k_pe, k_nope], dim=-1)
@@ -1080,6 +1145,12 @@ class DSANPUIndexerMixin:
                 "NPU DSA+DCP origin_out_cache_loc metadata has an incompatible "
                 f"length: {indexer_cache_loc.shape[0]} != {positions.shape[0]}"
             )
+        if k.shape[0] != indexer_cache_loc.shape[0]:
+            # x/k arrive padded to num_tokens_pad on this stack while the
+            # cache locs cover real tokens only; scatter the real rows.
+            k = k[: indexer_cache_loc.shape[0]]
+            if k_scale is not None:
+                k_scale = k_scale[: indexer_cache_loc.shape[0]]
         use_quant_indexer = pool.index_k_scale_buffer is not None
         quant_mode = (
             getattr(pool, "indexer_quant_mode", QUANT_MODE_MXFP8)
@@ -1279,15 +1350,18 @@ class DSANPUIndexerMixin:
             else:
                 query = q.view(-1, self.n_heads, self.head_dim)
             # The full width for the gather, NOT query.shape[0] (already cut).
-            num_query_tokens = bs
+            num_query_tokens = (
+                positions.shape[0] if input_already_sharded_by_tokens else bs
+            )
             if shard is not None:
-                if not q_sliced_early:
+                if not q_sliced_early and not input_already_sharded_by_tokens:
                     query = shard.take(query)
                     if query_scale is not None:
                         query_scale = shard.take(query_scale)
                 # A late take: under _use_ag_after_qlora weights is gathered
                 # to full width above, so an earlier slice would cut twice.
-                weights = shard.take(weights)
+                if not input_already_sharded_by_tokens:
+                    weights = shard.take(weights)
                 actual_seq_lengths_q = shard.actual_seq_lengths_q
                 actual_seq_lengths_kv = shard.actual_seq_lengths_kv
 
