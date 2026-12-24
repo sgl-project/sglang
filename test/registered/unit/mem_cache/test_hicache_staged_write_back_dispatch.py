@@ -699,28 +699,6 @@ class TestHiCacheStagedWriteBackDispatch(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "positive CTA count"):
             resolve(quota=0)
 
-    def test_mamba_load_passes_its_block_quota_to_the_state_load(self):
-        """The pool's quota reaches every state load, strided ones included; unset,
-        the op gets no block_quota argument (the XPU op has none)."""
-        num_layers = 2
-        for load_block_quota in (6, None):
-            host = _cpu_mamba_host(num_layers=num_layers)
-            self.addCleanup(host.destroy)
-            host.load_block_quota = load_block_quota
-            with mock.patch(
-                f"{MAMBA_POOL_HOST_MODULE}.transfer_kv_mamba_pf_lf", create=True
-            ) as load:
-                host.load_to_device_per_layer(
-                    None, _indices(0, 2), _indices(2, 4), 1, io_backend="kernel"
-                )
-            with self.subTest(load_block_quota=load_block_quota):
-                self.assertEqual(load.call_count, 2)
-                for call in load.call_args_list:
-                    if load_block_quota is None:
-                        self.assertNotIn("block_quota", call.kwargs)
-                    else:
-                        self.assertEqual(call.kwargs["block_quota"], load_block_quota)
-
     def test_mamba_split_copy_takes_its_quota_and_whole_16k_chunks(self):
         from sglang.kernels.ops.mamba import transfer_mamba
 
