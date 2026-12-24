@@ -1237,6 +1237,34 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
         self.assertEqual(len(cached.mm_preprocess_cache), 2)
         self.assertNotEqual(got.mm_items[0].identity, got.mm_items[1].identity)
 
+        # live getexif() mutations (JPEG 3->1 reset and PIL 1->3 set) must update
+        # both snapshot's live EXIF object and raw info['exif']
+        buf = io.BytesIO()
+        img_ori3.save(buf, format="JPEG", exif=img_ori3.info["exif"])
+        jpeg_reset = Image.open(io.BytesIO(buf.getvalue()))
+        jpeg_reset.getexif()[ExifTags.Base.Orientation] = 1
+        snap_reset = snapshot_media(jpeg_reset)
+        self.assertEqual(snap_reset.data.getexif().get(ExifTags.Base.Orientation), 1)
+        self.assertEqual(
+            snap_reset.data.copy().getexif().get(ExifTags.Base.Orientation), 1
+        )
+
+        pil_live_3 = Image.fromarray(pixels.copy())
+        pil_live_3.getexif()[ExifTags.Base.Orientation] = 3
+        snap_live_3 = snapshot_media(pil_live_3)
+        self.assertEqual(snap_live_3.data.getexif().get(ExifTags.Base.Orientation), 3)
+        self.assertEqual(
+            snap_live_3.data.copy().getexif().get(ExifTags.Base.Orientation), 3
+        )
+
+        want_live = asyncio.run(
+            uncached.process_mm_data_async([jpeg_reset, pil_live_3], prompt, _NO_VIDEO)
+        )
+        got_live = asyncio.run(
+            cached.process_mm_data_async([jpeg_reset, pil_live_3], prompt, _NO_VIDEO)
+        )
+        _assert_outputs_bit_exact(self, got_live, want_live)
+
     def test_skip_compute_hash_assigns_fresh_identity_on_cache_hit(self):
         proc = self._build_gemma3(cache_mb=64, admission=ADMIT_ALL)
         raw = _png_bytes(112, 112, 455)
@@ -1259,6 +1287,39 @@ class TestGenericPreprocessCacheSafetyAndOomGates(CustomTestCase):
                     )
                 )
             proc.finalize_cache_identities(second)
+
+            # fallback under SGLANG_MM_SKIP_COMPUTE_HASH=1 must skip tensor hashing
+            fake_key = "sha256:" + "c" * 64
+            with patch(
+                "sglang.srt.multimodal.media_artifacts.base.resolve_multimodal_item_hashes",
+                side_effect=AssertionError("skip-hash fallback must not hash tensors"),
+            ):
+                fallback_a = build_image_artifact(
+                    MediaArtifactInput(
+                        fake_key,
+                        fake_key,
+                        Modality.IMAGE,
+                        None,
+                        retain=False,
+                        decode_fallback=True,
+                    ),
+                    [(torch.empty((4, 4), device="meta"), {}, 1)],
+                    max_cache_size_bytes=1024 * 1024,
+                    cacheable=False,
+                )
+                fallback_b = build_image_artifact(
+                    MediaArtifactInput(
+                        fake_key,
+                        fake_key,
+                        Modality.IMAGE,
+                        None,
+                        retain=False,
+                    ),
+                    [(torch.empty((4, 4), device="meta"), {}, 1)],
+                    max_cache_size_bytes=1024 * 1024,
+                    cacheable=False,
+                )
+            self.assertNotEqual(fallback_a.feature_hash, fallback_b.feature_hash)
         self.assertNotEqual(first.mm_items[0].identity, second.mm_items[0].identity)
         self.assertNotEqual(first.mm_items[0].pad_value, second.mm_items[0].pad_value)
 

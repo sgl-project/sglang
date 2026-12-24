@@ -170,6 +170,19 @@ def _pil_exif_orientation(image: Image.Image) -> int:
     return orientation if orientation in (2, 3, 4, 5, 6, 7, 8) else 1
 
 
+def _sync_pil_exif_orientation(snapshot: Image.Image, orientation: int) -> None:
+    """Keep both live getexif() and raw info['exif'] aligned with orientation."""
+    if _pil_exif_orientation(snapshot) == orientation:
+        return
+    try:
+        snapshot_exif = snapshot.getexif()
+    except Exception:
+        snapshot.info.pop("exif", None)
+        snapshot_exif = snapshot.getexif()
+    snapshot_exif[ExifTags.Base.Orientation] = orientation
+    snapshot.info["exif"] = snapshot_exif.tobytes()
+
+
 def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
     try:
         snapshot = image.copy()
@@ -177,8 +190,7 @@ def _snapshot_pil(image: Image.Image) -> MediaSnapshot:
     except OSError as e:
         raise ValueError(f"Could not decode image: {e}") from e
     orientation = _pil_exif_orientation(image)
-    if orientation != 1 and _pil_exif_orientation(snapshot) != orientation:
-        snapshot.info["exif"] = image.getexif().tobytes()
+    _sync_pil_exif_orientation(snapshot, orientation)
     payload = snapshot.tobytes()
     palette = snapshot.palette.tobytes() if snapshot.palette is not None else b""
     palette_mode = (

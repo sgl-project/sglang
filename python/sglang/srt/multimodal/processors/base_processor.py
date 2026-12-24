@@ -1732,6 +1732,10 @@ class BaseMultimodalProcessor(_MediaArtifactCacheCore, MultimodalProcessorMixin,
             images_kwargs["use_image_special_tokens"] = text_kwargs.pop(
                 "use_image_special_tokens"
             )
+        elif "use_image_special_tokens" in merged:
+            images_kwargs["use_image_special_tokens"] = merged[
+                "use_image_special_tokens"
+            ]
         text_kwargs.pop("return_mm_token_type_ids", None)
         text_kwargs.pop("return_text_replacement_offsets", None)
         return images_kwargs, text_kwargs

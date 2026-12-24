@@ -1507,6 +1507,10 @@ def build_image_artifact(
         feature_hash = resolve_multimodal_item_hashes(
             [{"namespace": entry.artifact_key}], force_compute=True
         )[0]
+    elif should_skip_mm_content_hash(preprocess_cache_enabled=True):
+        # build_image_mm_items assigns a fresh identity anyway, so skip hashing
+        # fallback tensors (avoids a per-image host sync for CUDA features)
+        feature_hash = int.from_bytes(next_uncached_identity(), "big")
     else:
         # fallback decode/preprocess pixels may differ from the primary backend,
         # so hash the actual produced tensors and metadata into the item identity
