@@ -9,6 +9,10 @@ from typing import TYPE_CHECKING
 import msgspec
 import torch
 
+from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP4,
+    QUANT_MODE_MXFP8,
+)
 from sglang.srt.utils.common import ceil_div
 
 if TYPE_CHECKING:
@@ -259,6 +263,20 @@ class BudgetPlan:
         )
         if not indexer_layer_ids:
             raise ValueError("Native LIM requires at least one indexer K layer.")
+        if self.uses_fp8_kv:
+            # The fused FP8 LIM kernel ships with the token-wise recipe:
+            # query/key descales are per-token FP32. The MX recipes
+            # (block-32 E8M0 scales) are untested against it, so refuse them
+            # at startup instead of running mismatched scale layouts.
+            resolved = getattr(index_k_pool, "indexer_quant_mode", None)
+            if resolved in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+                raise ValueError(
+                    "Fused FP8 sparse KV offload (LIM/CopySFA) supports only "
+                    "the token-wise indexer recipe, but the pool resolved "
+                    f"indexer quant mode {resolved} (mxfp8/fp4_e2m1). Relaunch "
+                    "with --indexer-kv-cache-dtype=fp8_e4m3 or disable "
+                    "SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD."
+                )
         if self.uses_fp8_kv and index_k_pool.kv_cache_dim != self.kv_bytes_per_token:
             raise ValueError("Packed FP8 KV row width does not match the budget plan.")
         key = index_k_pool.get_index_k_buffer(indexer_layer_ids[0])
