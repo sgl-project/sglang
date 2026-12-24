@@ -57,6 +57,7 @@ class FakeReq:
         self.last_node = None
         self.uniboost_first_seen_step = None
         self.external_hit_end = None
+        self.external_cache_hit_length = None
         self.finished_reason = None
         self.extra_key = None
         self.cache_salt = None

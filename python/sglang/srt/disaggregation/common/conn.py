@@ -2969,6 +2969,7 @@ class CommonKVManager(BaseKVManager):
 
 class CommonKVSender(BaseKVSender):
     _speculative_zero_prefix: bool = False
+    _readiness_time: Optional[float] = None
     _stall_reported: bool = False
 
     def __init__(
@@ -3002,7 +3003,7 @@ class CommonKVSender(BaseKVSender):
         # inner state
         self.curr_idx = 0
         self.init_time: Optional[float] = None
-        self._readiness_time: Optional[float] = None
+        self._readiness_time = None
         self._speculative_zero_prefix = False
         self._owns_bootstrap_room = True
         if mgr.deferred_bootstrap is not None:
