@@ -237,8 +237,8 @@ ROUTER_HOST_IP="<router-host-ip>"
 sgl-router \
     --model-id glm54 \
     --no-tokenizer \
-    --policy round_robin \
-    --worker-urls "http://${P_MASTER_IP}:30001" "http://${D_MASTER_IP}:30002" \
+    --worker-urls "http://${P_MASTER_IP}:30001" \
+                  "http://${D_MASTER_IP}:30002" \
     --host "${ROUTER_HOST_IP}" \
     --port 30000
 ```
