@@ -2080,6 +2080,7 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # requests with an input candidate selector: one row per non-null entry.
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
@@ -2166,6 +2167,7 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+    input_logprob_columns: Optional[List[Optional[dict[str, np.ndarray]]]] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:
@@ -2392,6 +2394,24 @@ class PauseContinueBroadcastReq(BaseReq, kw_only=True):
 
     is_pause: bool
     control_id: Optional[str] = None
+
+
+class AbortBroadcastReq(BaseReq, kw_only=True):
+    """Sent from router to tokenizer workers to cancel queued local waiters."""
+
+    abort_all: bool = False
+
+
+class AbortConsumedReq(BaseReq, kw_only=True):
+    """Sent by a tokenizer worker to router after cancelling undispatched rids locally."""
+
+    rids: List[str]
+
+
+class ShmWaiterTrackReq(BaseReq, kw_only=True):
+    """Track a tokenizer worker's live SHM budget waiter on MultiTokenizerRouter."""
+
+    active: bool = True
 
 
 class UpdateWeightFromDiskReqInput(BaseReq, kw_only=True):
@@ -2753,6 +2773,19 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class AbortRequestHttpInput(BaseReq, kw_only=True):
+    """HTTP body for cancellation; never emitted on the scheduler IPC wire."""
+
+    abort_all: bool = False
+    wait_for_retirement: bool = False
+    cancellation_id: Optional[str] = None
+    timeout_seconds: float = 1.0
+
+    def __post_init__(self):
+        if self.rid is None:
+            self.rid = ""
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False
@@ -2763,11 +2796,6 @@ class AbortReq(BaseReq, kw_only=True):
     prefill_weight_versions: Optional[WeightVersionSpans] = None
     # The sending tokenizer worker does not hold this rid; read only by the router.
     from_non_owner: bool = False
-
-    # HTTP-only opt-in; legacy cancellation still returns without a receipt.
-    wait_for_retirement: bool = False
-    cancellation_id: Optional[str] = None
-    timeout_seconds: float = 1.0
 
     def __post_init__(self):
         # FIXME: This is a hack to keep the same with the old code

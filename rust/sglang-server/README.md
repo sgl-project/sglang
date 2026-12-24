@@ -23,32 +23,13 @@ A permanently lost ACK requires fencing the old Prefill writer and restarting
 the affected Decode instance to reclaim those pages. Ordinary transfer failures
 retain the configured release deadline.
 
+**Semantics.** Capture one internal generation for the public RID. Ambiguous RIDs and `abort_all` are refused in wait mode. The frontend retains each `cancellation_id` for five minutes. With all 256 bindings occupied, a new ID gets `RESOURCE_EXHAUSTED` before capture or cancellation. Existing operations still replay and ordinary Abort stays available. If the scheduler's receipt table refuses the operation after capture, the request keeps running and the bound ID replays `RESOURCE_EXHAUSTED`. After either capacity refusal, wait for capacity and retry with a new `cancellation_id` only if the public RID still identifies the intended generation. A new ID performs a fresh capture. Transport backpressure retries the original binding. A bounded wait returns `success=true, retirement_confirmed=false` if it expires before proof, including when the scheduler has yet to admit the operation. The client can poll with the same ID within retention. After expiry a retry has no old-target guarantee.
 
-**Semantics.** Capture exactly one original internal rid under the public ID before cancel. Retries reuse that capture. Ambiguous duplicate public IDs and `abort_all` are refused for the wait mode. A wait timeout returns `success=true`, `retirement_confirmed=false`. Retry the same `cancellation_id` within the five-minute retention window (capacity 256). Unknown or lost receipts return `FailedPrecondition` / `Unavailable`. A positive Decode receipt requires a nonempty set of matching transfer-drain ACKs and completed local KV, metadata and receiver release. The Decode receipt covers the Decode worker's ownership, independent of Prefill request retirement. A Generate terminal outcome, channel closure, transfer release deadline, or load counter cannot establish retirement.
+An established native Generate stream reports cancellation by the gRPC Abort RPC as a per-item error with code 499, including when the scheduler's abort terminal arrives before the retirement receipt. A generation that finishes normally keeps its terminal. Only `retirement_confirmed=true` proves release from scheduler ownership or that Intake never admitted the captured generation. Unknown or lost receipts return `FailedPrecondition` or `Unavailable`.
 
-**Dependencies.** [PR #50617](https://github.com/sgl-project/sglang/pull/50617) provides the scheduler retirement machinery. [PR #50042](https://github.com/sgl-project/sglang/pull/50042) exposes that machinery in native `api.v1` for single-rank text serving. The Decode transfer receipt builds on #50042. Rust HTTP waiting remains unsupported.
-
-**Linux CPU checks.** From `rust/`:
-`cargo test -p sglang-api-types`,
-`cargo test -p sglang-server api_server::handlers::retirement::tests`,
-`cargo test -p sglang-server api_server::grpc::service::tests::abort_`, and
-`cargo test -p sglang-server tokenizer_manager::to_scheduler::tests`.
-From the repository root, run the scheduler and transport regressions:
-
-```bash
-python -m pytest -q \
-  test/registered/unit/managers/test_scheduler_cancellation_retirement.py \
-  test/registered/unit/disaggregation/test_deferred_decode_kv_release.py
-```
-
-**Validation plan.**
-
-1. First-token cancel ordering in unified serving: receipt only after scheduler retirement (or Intake-local nonadmission). For Decode, a request still in Intake must go through the scheduler control path and cannot produce a local receipt.
-2. Timeout and disconnect: bounded wait expires or client disconnects without implying retirement; shared operation retains the result.
-3. Public RID reuse: later request with the same public ID does not satisfy the prior instance’s receipt.
-4. Unsupported topology: unknown or unsupported scope fails closed.
-5. Normal generation positive control: completed generate still succeeds without opt-in retirement. Legacy Abort still reports acceptance only.
-6. Decode transport drain: run one Prefill and one Decode worker with the same text model and `--disaggregation-transfer-backend mooncake`. Enable the Rust server (`SGLANG_RUST_SERVER=1`), native gRPC (`--grpc-port`), receipts (`SGLANG_ENABLE_CANCEL_RETIREMENT_RECEIPTS=1`) and deferred device KV release (`SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE=1`). Send the same P/D bootstrap room to both workers. Hold the Prefill drain ACK in the test environment once Decode has entered the receive queue. Call `Abort` on Decode with an exact `rid`, a new `cancellation_id`, and `wait_for_retirement_ms=0`. While the ACK is held, polling the same operation must return `retirement_confirmed=false`. Release the ACK and poll again. The positive receipt must follow both the ACK and local release. In a separate run, hold the ACK past `SGLANG_DISAGGREGATION_DEFERRED_DECODE_KV_RELEASE_TIMEOUT`. A released slot without a confirmed drain must end with `FAILED_PRECONDITION`. Run a normal P/D request afterwards to check recovery.
+The scheduler validates the captured request's cache and resource ownership.
+Set the opt-in flag before launch. Rust HTTP supports accepted-only cancellation.
+Retirement waiting on the Rust server uses native gRPC.
 
 ## api.v1 engine instance identity
 
@@ -58,7 +39,7 @@ python -m pytest -q \
 
 **Distributed scope.** Scope is the embedded Rust runtime that serves this listener and owns the scheduler process. Multiple protocol listeners sharing one `CoreHandle` share the id. Independent DP/node owning runtimes each have their own id. This is not a cluster-wide epoch and does not prove that every TP follower restarted. Server info still uses its normal scheduler round-trip; this field alone is not a health check or request-cleanup proof. An empty field from an older peer means identity is unsupported/unknown; clients must not replace it with static model metadata.
 
-**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. `sglang-api-types` is bumped to 0.2.0 for the schema change.
+**Compatibility.** Older peers omit field 16; current decoders treat that as an empty id. Legacy readers ignore the new field and keep their `version`. The published crate version follows the API types [release policy](../sglang-api-types/README.md#releases-and-versions).
 
 **Validation.** Deterministic fake-transport coverage lives in the existing Rust unit tests (no GPU/model required):
 

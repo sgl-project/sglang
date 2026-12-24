@@ -3996,8 +3996,13 @@ pub struct AbortRequest {
     /// KV receive/drain stage in single-rank text P/D. A Decode receipt covers
     /// confirmed transport drain and local release; Prefill retirement is separate.
     /// Other distributed and multimodal scopes are unsupported. A wait timeout returns
-    /// success=true with retirement_confirmed=false; retry the same
-    /// cancellation_id within the bounded five-minute retention window.
+    /// success=true with retirement_confirmed=false; the operation may still be
+    /// awaiting scheduler admission. Poll the same cancellation_id within five
+    /// minutes. A full frontend table rejects a new ID before binding it. A full
+    /// scheduler receipt table refuses cancellation of the captured generation;
+    /// that bound ID replays the refusal. After either RESOURCE_EXHAUSTED,
+    /// retry with a new cancellation_id only if the public RID still identifies
+    /// the intended generation. A new ID performs a fresh capture.
     #[prost(uint32, optional, tag = "3")]
     pub wait_for_retirement_ms: ::core::option::Option<u32>,
     /// Required only with wait_for_retirement_ms; max 128 UTF-8 bytes; scoped to

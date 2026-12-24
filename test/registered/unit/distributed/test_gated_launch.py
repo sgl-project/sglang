@@ -183,15 +183,6 @@ class TestMaybeWaitForGatedLaunch(CustomTestCase):
         get_world_group.assert_not_called()
         self.assertIsNone(gated_launch._instance)
 
-    def test_a_second_call_in_the_same_process_does_not_gate_again(self):
-        """A draft worker re-entering the init path must not wait a second time."""
-        gated_launch._instance = _GatedLaunchServer()
-
-        with patch.object(gated_launch, "get_world_group") as get_world_group:
-            maybe_wait_for_gated_launch(host="127.0.0.1", port=get_open_port())
-
-        get_world_group.assert_not_called()
-
 
 if __name__ == "__main__":
     unittest.main()

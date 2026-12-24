@@ -1096,7 +1096,7 @@ async fn abort_request(
                 "rid": body.rid.unwrap_or_default(),
                 "cancellation_id": body.cancellation_id.unwrap_or_default(),
                 "status": "unsupported",
-                "reason": "Retirement receipts require the Python tokenizer",
+                "reason": "HTTP retirement receipts require the Python tokenizer; use native gRPC Abort on the Rust server",
                 "completion_scope": "scheduler_owned_request",
             })),
         )
@@ -2326,6 +2326,12 @@ mod tests {
                 let body: Value = serde_json::from_slice(&bytes).unwrap();
                 assert_eq!(body["status"], "unsupported");
                 assert_eq!(body["completion_scope"], "scheduler_owned_request");
+                assert!(
+                    body["reason"]
+                        .as_str()
+                        .unwrap()
+                        .contains("native gRPC Abort")
+                );
             }
             if aborted {
                 assert!(
@@ -2641,11 +2647,13 @@ mod tests {
     #[test]
     fn relayed_by_covers_every_control_message() {
         use crate::message::io_struct::ControlRequest;
-        let mut relayed: Vec<&str> = RELAYED_BY.iter().map(|(tag, _)| *tag).collect();
-        relayed.sort_unstable();
+        // Native gRPC retirement addresses the owning scheduler only.
+        let mut classified = vec!["CancellationRetirementReq"];
+        classified.extend(RELAYED_BY.iter().map(|(tag, _)| *tag));
+        classified.sort_unstable();
         let mut tags = ControlRequest::TAGS.to_vec();
         tags.sort_unstable();
-        assert_eq!(relayed, tags);
+        assert_eq!(classified, tags);
         for route in RELAYED_BY.iter().flat_map(|(_, routes)| *routes) {
             assert!(super::super::auth::has_level(route), "{route}");
         }
@@ -2656,7 +2664,11 @@ mod tests {
     #[tokio::test]
     async fn peer_route_refuses_a_message_no_listener_relays() {
         let (state, intake_rx, _abort_rx) = test_state(rank0_args());
-        for tag in ["TokenizedGenerateReqInput", "NotAControlMessage"] {
+        for tag in [
+            "CancellationRetirementReq",
+            "TokenizedGenerateReqInput",
+            "NotAControlMessage",
+        ] {
             let body = rmp_serde::to_vec(&(tag, "sender-rid", ())).unwrap();
             let response = routes()
                 .with_state(state.clone())

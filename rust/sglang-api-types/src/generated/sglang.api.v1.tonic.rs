@@ -284,6 +284,9 @@ pub mod sglang_service_client {
         /// response IDs are not supported as rid selectors.
         /// Duplicate native IDs cancel all matching generations. A later reuse of the
         /// ID is unaffected. Internal control/detokenization requests are not targeted.
+        /// On an established native Generate stream, an item cancelled by this RPC
+        /// ends with GenerateStreamItem.error.error.code = 499. Other items and
+        /// generations that finished naturally keep their outcomes.
         pub async fn abort(
             &mut self,
             request: impl tonic::IntoRequest<super::AbortRequest>,
@@ -1574,6 +1577,9 @@ pub mod sglang_service_server {
         /// response IDs are not supported as rid selectors.
         /// Duplicate native IDs cancel all matching generations. A later reuse of the
         /// ID is unaffected. Internal control/detokenization requests are not targeted.
+        /// On an established native Generate stream, an item cancelled by this RPC
+        /// ends with GenerateStreamItem.error.error.code = 499. Other items and
+        /// generations that finished naturally keep their outcomes.
         async fn abort(
             &self,
             request: tonic::Request<super::AbortRequest>,

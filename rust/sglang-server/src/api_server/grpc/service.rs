@@ -1107,24 +1107,14 @@ impl SglangService for GrpcService {
                     "wait_for_retirement_ms requires an exact rid, not abort_all",
                 ));
             }
-            if request.cancellation_id.is_empty() || request.cancellation_id.len() > 128 {
-                return Err(Status::invalid_argument(
-                    "wait_for_retirement_ms requires a nonempty cancellation_id of at most 128 UTF-8 bytes",
-                ));
-            }
-            if wait_ms > 30_000 {
-                return Err(Status::invalid_argument(
-                    "wait_for_retirement_ms must be <= 30000",
-                ));
-            }
             let outcome = self
                 .core
                 .abort_and_wait(&request.rid, &request.cancellation_id, wait_ms)
                 .await
                 .map_err(native_api::status)?;
             return Ok(Response::new(api::AbortResponse {
-                success: outcome.success,
-                retirement_confirmed: outcome.retirement_confirmed,
+                success: true,
+                retirement_confirmed: outcome,
             }));
         }
         Ok(Response::new(api::AbortResponse {
@@ -2870,6 +2860,36 @@ mod tests {
         assert!(!again.retirement_confirmed);
         assert!(harness.intake_rx.try_recv().is_err());
 
+        control
+            .sink
+            .try_send(ResponseItem::Error(crate::utils::error::Error::QueueFull(
+                crate::utils::error::QueueStage::Scheduler,
+            )))
+            .unwrap();
+        let control = tokio::time::timeout(Duration::from_secs(1), harness.next_control())
+            .await
+            .expect("retry after transient scheduler ring backpressure");
+        let RequestKind::Control(boxed) = control.kind else {
+            panic!("expected control");
+        };
+        let crate::message::io_struct::ControlRequest::CancellationRetirementReq(ring_retry) =
+            *boxed
+        else {
+            panic!("expected CancellationRetirementReq");
+        };
+        assert_eq!(ring_retry.target_rid(), req.target_rid());
+        assert_eq!(ring_retry.cancellation_id(), req.cancellation_id());
+        assert_ne!(ring_retry.get_rid(), req.get_rid());
+        let req = ring_retry;
+
+        let reused = harness
+            .service
+            .generate(Request::new(ids_request(&[1], Some("retire-me"))))
+            .await
+            .unwrap()
+            .into_inner();
+        let reuse = harness.next_generation().await;
+        assert!(reuse.admission.try_accept());
         let payload = crate::message::io_struct::CancellationRetirementOutput {
             rid: req.get_rid().to_owned(),
             cancellation_id: req.cancellation_id().to_owned(),
@@ -2898,6 +2918,8 @@ mod tests {
         assert!(retired.success);
         assert!(retired.retirement_confirmed);
 
+        // The mock detokenizer consumes Local/Deregister and drops its sink.
+        drop(intake.sink);
         let error = stream_error(stream.next().await.unwrap().unwrap());
         assert_eq!(error.error.unwrap().code, 499);
         assert!(stream.next().await.is_none());
@@ -2909,18 +2931,195 @@ mod tests {
         ));
         assert!(harness.abort_rx.try_recv().is_err());
 
-        // Public RID reuse must not receive the prior Local abort.
-        let reused = harness
+        assert_ne!(reuse.rid, intake.rid);
+        assert!(reuse.admission.is_accepted());
+        drop(reused);
+    }
+
+    /// A scheduler terminal can be observed before the independent retirement RPC answers.
+    #[tokio::test]
+    async fn abort_wait_preserves_natural_finish_and_normalizes_scheduler_abort() {
+        for (natural_finish, receipt_first) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let harness = Harness::new(4, false, Duration::from_secs(2));
+            harness
+                .service
+                .core()
+                .set_cancel_retirement_receipts_enabled(true);
+            let rid = format!("race-{natural_finish}-{receipt_first}");
+            let mut stream = harness
+                .service
+                .generate(Request::new(ids_request(&[1], Some(&rid))))
+                .await
+                .unwrap()
+                .into_inner();
+            let intake = harness.next_generation().await;
+            assert!(intake.admission.try_accept());
+            let request = api::AbortRequest {
+                rid: rid.clone(),
+                cancellation_id: format!("op-{rid}"),
+                wait_for_retirement_ms: Some(0),
+                ..Default::default()
+            };
+            let reply = harness
+                .service
+                .abort(Request::new(request.clone()))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(reply.success && !reply.retirement_confirmed);
+            let control = harness.next_control().await;
+            let mut terminal = chunk(&intake.rid, "done", 1, true);
+            if !natural_finish {
+                terminal.finish_reason =
+                    Some(serde_json::from_value(serde_json::json!({"type":"abort"})).unwrap());
+            }
+            let terminal = ResponseItem::Done(terminal);
+            if receipt_first {
+                let RequestKind::Control(boxed) = &control.kind else {
+                    panic!("expected control");
+                };
+                let crate::message::io_struct::ControlRequest::CancellationRetirementReq(req) =
+                    &**boxed
+                else {
+                    panic!("expected retirement");
+                };
+                let receipt = crate::message::io_struct::CancellationRetirementOutput {
+                    rid: req.get_rid().to_owned(),
+                    cancellation_id: req.cancellation_id().to_owned(),
+                    request_instance_id: req.request_instance_id().to_owned(),
+                    status: crate::message::io_struct::CancellationRetirementStatus::Retired,
+                    reason: String::new(),
+                };
+                control
+                    .sink
+                    .try_send(ResponseItem::Control(receipt.encode().unwrap()))
+                    .unwrap();
+                let wait = harness
+                    .service
+                    .abort(Request::new(api::AbortRequest {
+                        wait_for_retirement_ms: Some(1_000),
+                        ..request.clone()
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert!(wait.retirement_confirmed);
+                // The receipt shard has finished. The generation shard still
+                // owns its sink and has not decoded the last chunk.
+                assert!(futures::poll!(stream.next()).is_pending());
+            }
+            intake.sink.try_send(terminal).unwrap();
+            let item = stream.next().await.unwrap().unwrap();
+            if natural_finish {
+                assert!(frame(item).meta_info.unwrap().finish_reason.is_some());
+            } else {
+                assert_eq!(stream_error(item).error.unwrap().code, 499);
+            }
+            assert!(stream.next().await.is_none());
+            // Neither stream terminal is independent retirement proof.
+            let poll = harness
+                .service
+                .abort(Request::new(request))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(poll.success);
+            assert_eq!(poll.retirement_confirmed, receipt_first);
+        }
+    }
+
+    #[tokio::test]
+    async fn abort_wait_refused_operations_release_only_their_own_stream_claim() {
+        use crate::message::io_struct::{
+            CancellationRetirementOutput, CancellationRetirementStatus, ControlRequest,
+        };
+
+        let harness = Harness::new(4, false, Duration::from_secs(2));
+        let core = harness.service.core();
+        core.set_cancel_retirement_receipts_enabled(true);
+        let mut stream = harness
             .service
-            .generate(Request::new(ids_request(&[1], Some("retire-me"))))
+            .generate(Request::new(ids_request(&[1], Some("refused"))))
             .await
             .unwrap()
             .into_inner();
-        let reuse_intake = harness.next_generation().await;
-        assert_ne!(reuse_intake.rid, intake.rid);
-        assert!(reuse_intake.admission.try_accept());
-        assert!(harness.abort_rx.try_recv().is_err());
-        let _ = (stream, reused);
+        let intake = harness.next_generation().await;
+        assert!(intake.admission.try_accept());
+        let request = |id: &str, wait| api::AbortRequest {
+            rid: "refused".into(),
+            cancellation_id: id.into(),
+            wait_for_retirement_ms: Some(wait),
+            ..Default::default()
+        };
+        let mut controls = Vec::new();
+        for id in ["full", "unsupported"] {
+            let pending = harness
+                .service
+                .abort(Request::new(request(id, 0)))
+                .await
+                .unwrap()
+                .into_inner();
+            assert!(!pending.retirement_confirmed);
+            controls.push(harness.next_control().await);
+        }
+        for (control, (id, status, reason, code)) in controls.into_iter().zip([
+            (
+                "full",
+                CancellationRetirementStatus::Unknown,
+                "receipt_capacity",
+                tonic::Code::ResourceExhausted,
+            ),
+            (
+                "unsupported",
+                CancellationRetirementStatus::Unsupported,
+                "unsupported_request_ownership",
+                tonic::Code::Unimplemented,
+            ),
+        ]) {
+            let RequestKind::Control(command) = &control.kind else {
+                panic!("expected control")
+            };
+            let ControlRequest::CancellationRetirementReq(req) = &**command else {
+                panic!("expected retirement")
+            };
+            let receipt = CancellationRetirementOutput {
+                rid: req.get_rid().into(),
+                cancellation_id: req.cancellation_id().into(),
+                request_instance_id: req.request_instance_id().into(),
+                status,
+                reason: reason.into(),
+            };
+            control
+                .sink
+                .try_send(ResponseItem::Control(receipt.encode().unwrap()))
+                .unwrap();
+            for wait in [1_000, 0] {
+                assert_eq!(
+                    harness
+                        .service
+                        .abort(Request::new(request(id, wait)))
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    code
+                );
+            }
+            assert_eq!(intake.admission.retirement_requested(), id == "full");
+        }
+        assert!(harness.intake_rx.try_recv().is_err());
+        // A plain HTTP abort after both refused operations must retain its
+        // scheduler finish reason and partial text, including on a gRPC stream.
+        assert!(core.abort(
+            Some("refused"),
+            crate::api_server::handlers::AbortEnding::AbortFinishReason
+        ));
+        let mut end = chunk(&intake.rid, "partial", 1, true);
+        end.finish_reason =
+            Some(serde_json::from_value(serde_json::json!({"type":"abort"})).unwrap());
+        intake.sink.try_send(ResponseItem::Done(end)).unwrap();
+        assert_eq!(frame(stream.next().await.unwrap().unwrap()).text, "partial");
     }
 
     /// Zero-poll waiter fully gone, then reply with no receivers; replay still
@@ -3095,6 +3294,7 @@ mod tests {
             )))
         ));
 
+        assert!(!intake.admission.retirement_requested());
         let payload = crate::message::io_struct::CancellationRetirementOutput {
             rid: req.get_rid().to_owned(),
             cancellation_id: req.cancellation_id().to_owned(),

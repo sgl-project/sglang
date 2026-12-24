@@ -150,6 +150,7 @@ class TestWaitingRequestTimeout(CustomTestCase):
             mm_receiver=receiver,
             request_lists=lambda: {},
             collect_inflight_reqs=lambda: [],
+            enable_cancel_retirement_receipts=False,
         )
         for req in new_recv_reqs:
             Scheduler.abort_request(scheduler, req)
