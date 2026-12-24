@@ -79,7 +79,13 @@ class _FetchingReceiver(_ConcreteReceiver):
         self, prefill_dp_rank, prefill_cp_rank, target_tp_rank, target_pp_rank
     ):
         self.fetch_count += 1
-        return {"rank_ip": "10.0.0.1", "rank_port": 2001, "pp_rank": target_pp_rank}
+        # the real fetch stamps each row with its reply's generation
+        return {
+            "rank_ip": "10.0.0.1",
+            "rank_port": 2001,
+            "pp_rank": target_pp_rank,
+            "generation": 0,
+        }
 
     def _register_kv_args(self):
         return True
@@ -101,6 +107,7 @@ def _fetching_receiver(connection_pool):
     receiver.target_pp_ranks = [0]
     receiver._connection_pool_entries = {}
     receiver.fetch_count = 0
+    receiver.prefill_info = SimpleNamespace(generation=0)  # init() sets it first
     return receiver
 
 

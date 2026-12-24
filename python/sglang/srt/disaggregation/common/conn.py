@@ -3456,7 +3456,8 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
-    # the generation init() bound the room under; send_metadata's arguments, for _rebind
+    # generation of the bound rows (written only by _setup_bootstrap_infos);
+    # send_metadata's arguments, for _rebind
     _prefill_generation: Optional[int] = None
     _sent_metadata: Optional[tuple] = None
 
@@ -3561,13 +3562,9 @@ class CommonKVReceiver(BaseKVReceiver):
             )
 
         self.prefill_dp_rank = prefill_dp_rank
-        self._prefill_generation = info.generation
         self._setup_bootstrap_infos()
         if self.conclude_state == KVPoll.Failed:
             return
-        if self._prefill_generation != info.generation:
-            # the ranks left during the setup: cache none of it, the next poll binds again
-            self.invalidate_cached_bootstrap_infos()
         if policy == "early":
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
@@ -3713,11 +3710,11 @@ class CommonKVReceiver(BaseKVReceiver):
             all_bootstrap_infos.extend(self.bootstrap_infos)
 
         self.bootstrap_infos = all_bootstrap_infos
-        # Bound under the generation its rows were fetched at (the first is the oldest), not the one the table
-        # held before: a fetch that finds a newer one has the new ranks' rows.
-        self._prefill_generation = all_bootstrap_infos[0].get(
-            "generation", self._prefill_generation
-        )
+        # bound under the generation the rows were fetched at (the first is the oldest)
+        self._prefill_generation = all_bootstrap_infos[0]["generation"]
+        if self._prefill_generation != self.prefill_info.generation:
+            # the ranks left during the setup: cache none of it, the next poll binds again
+            self.invalidate_cached_bootstrap_infos()
 
     def invalidate_cached_bootstrap_infos(self) -> None:
         with self.kv_mgr.connection_lock:
