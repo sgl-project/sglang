@@ -108,12 +108,12 @@ fn parse(
     let inline_system = !workers.is_empty() && workers.iter().all(|w| w.supports_inline_system());
     let mut converted = anthropic::to_chat(req, count_only, inline_system, mistral_common)
         .map_err(ApiError::BadRequest)?;
-    apply_deepseek_messages_effort(
-        &mut converted.chat,
-        ctx.preprocessor
-            .tokenizers()
-            .uses_deepseek_v4_recipe(ctx.config.model.id.as_str()),
-    );
+    let tokenizers = ctx.preprocessor.tokenizers();
+    let model = ctx.config.model.id.as_str();
+    let uses_deepseek_recipe = tokenizers.uses_deepseek_v4_recipe(model)
+        || (!tokenizers.has_chat_formatter(model)
+            && Worker::all_report_deepseek_v4_recipe(&workers));
+    apply_deepseek_messages_effort(&mut converted.chat, uses_deepseek_recipe);
     Ok((converted, mistral_common))
 }
 
