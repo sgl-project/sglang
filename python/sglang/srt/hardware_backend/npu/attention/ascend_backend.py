@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import TYPE_CHECKING, List, Optional
 
+import msgspec
 import torch
 import torch_npu
 from sgl_kernel_npu.operators.attention import (
@@ -71,6 +73,10 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+from sglang.srt.layers.cp.interleave import (
+    interleave_contiguous_runs,
+    is_interleave_extend,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import (
     DcpPackedReadPlan,
@@ -115,6 +121,49 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
+
+
+class _BlockInterleaveRuns(msgspec.Struct, frozen=True):
+    q_ends: torch.Tensor
+    req_ids: torch.Tensor
+    causal_lens: torch.Tensor
+    real_local: int
+
+
+def _build_block_interleave_runs(
+    extend_lens: list[int],
+    cp_rank: int,
+    cp_size: int,
+    block_size: int,
+    positions: torch.Tensor,
+) -> _BlockInterleaveRuns:
+    """Build packed contiguous-run descriptors for unpadded local positions."""
+    runs = interleave_contiguous_runs(
+        extend_lens, cp_rank, cp_size, block_size=block_size
+    )
+    real_local = int(positions.numel())
+    total_run_tokens = sum(length for _, length in runs)
+    if not runs or total_run_tokens != real_local:
+        raise ValueError(
+            "Block-interleave CP run metadata mismatch: "
+            f"runs={len(runs)}, sum(run_lens)={total_run_tokens}, "
+            f"real_local={real_local}, extend_lens={extend_lens}, "
+            f"cp_rank={cp_rank}, cp_size={cp_size}, block_size={block_size}"
+        )
+    n_runs = len(runs)
+    packed_cpu = [
+        *accumulate(length for _, length in runs),
+        *(req_idx for req_idx, _ in runs),
+    ]
+    packed = torch.tensor(packed_cpu, dtype=torch.int64, device=positions.device)
+    q_ends, req_ids = packed[:n_runs], packed[n_runs:]
+    causal_lens = positions.index_select(0, q_ends - 1).to(torch.int32) + 1
+    return _BlockInterleaveRuns(
+        q_ends=q_ends,
+        req_ids=req_ids,
+        causal_lens=causal_lens,
+        real_local=real_local,
+    )
 
 
 def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
@@ -2273,12 +2322,12 @@ class AscendAttnBackend(AttentionBackend):
                 getattr(forward_batch.attn_cp_metadata, "total_seq_lens", num_tokens)
             )
             local_idx = local_idx[local_idx < shard_bound]
-        local_positions = global_positions.index_select(0, local_idx)
+        raw_local_positions = global_positions.index_select(0, local_idx)
 
         from sglang.srt.layers.cp.padding import pad_local_rows
 
         local_positions = pad_local_rows(
-            local_positions, forward_batch.attn_cp_metadata, dim=0
+            raw_local_positions, forward_batch.attn_cp_metadata, dim=0
         )
 
         # Per-token request ids for the local rows: the Ascend paged-attention
@@ -2293,6 +2342,25 @@ class AscendAttnBackend(AttentionBackend):
                 extend_lens = [num_tokens]
         extend_lens = [int(x) for x in extend_lens]
         real_num_tokens = min(sum(extend_lens), num_tokens)
+
+        if (
+            is_interleave_extend(forward_batch)
+            and forward_batch.attn_cp_metadata.block_size > 1
+        ):
+            runs = _build_block_interleave_runs(
+                extend_lens,
+                strategy.cp_rank,
+                strategy.cp_size,
+                forward_batch.attn_cp_metadata.block_size,
+                raw_local_positions,
+            )
+            self._apply_block_interleave_sfa_metadata(
+                runs, int(local_positions.numel())
+            )
+            forward_batch.dsa_cp_local_positions = local_positions
+            forward_batch.positions = local_positions
+            forward_batch.dsa_cp_metadata_prepared = True
+            return
 
         batch_ids_parts = []
         for batch_id, length in enumerate(extend_lens):
@@ -2355,6 +2423,27 @@ class AscendAttnBackend(AttentionBackend):
         # downstream reader sees the local rows (parity with the model hook).
         forward_batch.positions = local_positions
         forward_batch.dsa_cp_metadata_prepared = True
+
+    def _apply_block_interleave_sfa_metadata(
+        self, runs: _BlockInterleaveRuns, padded_tokens: int
+    ) -> None:
+        fm = self.forward_metadata
+        req_ids = runs.req_ids
+        q_ends = runs.q_ends.to(torch.int32)
+        kv_lens = runs.causal_lens.clamp(min=1)
+        pad_rows = padded_tokens - runs.real_local
+        if pad_rows > 0:
+            req_ids = torch.cat((req_ids, req_ids.new_zeros(1)))
+            q_ends = torch.cat(
+                (q_ends, q_ends.new_full((1,), padded_tokens, dtype=torch.int32))
+            )
+            kv_lens = torch.cat(
+                (kv_lens, kv_lens.new_full((1,), max(1, pad_rows), dtype=torch.int32))
+            )
+        if fm.block_tables is not None:
+            fm.block_tables = fm.block_tables.index_select(0, req_ids)
+        fm.actual_seq_lengths_q = q_ends
+        fm.actual_seq_lengths_kv = kv_lens
 
     def do_cp_balance_attn(
         self,

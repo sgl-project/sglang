@@ -10,6 +10,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_backend import (
     AscendAttnBackend,
     AscendAttnMultiStepDraftBackend,
     ForwardMetadata,
+    _build_block_interleave_runs,
 )
 from sglang.srt.layers.attention.dsa.dsa_indexer_metadata import BaseIndexerMetadata
 from sglang.srt.layers.attention.dsa.kpool_plan import (
@@ -35,14 +36,16 @@ if TYPE_CHECKING:
 class AscendDSACPReadMetadata:
     """Vendor query view; full-request KPool metadata remains unchanged.
 
-    Like GPU local_query_inputs, this view only changes reads. Interleaved
-    queries are one-query segments for the Ascend request-level indexer ABI.
+    Like GPU local_query_inputs, this view only changes reads. Under single-row
+    interleave each query is a one-query segment; under block-interleave each
+    contiguous stripe (split at request boundaries) is a multi-query segment.
     """
 
     pool_query_ends: torch.Tensor
     pool_key_lens: torch.Tensor
     pool_tail_lens: torch.Tensor
     pool_page_table: torch.Tensor
+    skip_sentinel: bool = False
 
 
 @dataclass
@@ -286,19 +289,52 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         total = sum(forward_batch.extend_seq_lens_cpu)
         device = forward_batch.positions.device
         local_idx = strategy.local_q_indices(total, forward_batch)
+        positions = forward_batch.positions.index_select(0, local_idx)
+        metadata.cp_query_num_tokens = local_idx.numel()
+
+        ratio = self.dsa_index_kpool
+        cp_metadata = forward_batch.attn_cp_metadata
+        cp_block_size = cp_metadata.block_size
+        extend_lens_cpu = forward_batch.extend_seq_lens_cpu[: forward_batch.batch_size]
+        local_positions = pad_local_rows(positions, cp_metadata, dim=0)
+
+        if cp_block_size > 1:
+            # Block-interleave CP: each contiguous stripe (split at request
+            # boundaries) is a multi-query causal request for both PoolKeyIndexer
+            # (mask_mode=3) and SglSparseFlashAttention (sparse_mode=3).
+            runs = _build_block_interleave_runs(
+                extend_lens_cpu,
+                strategy.cp_rank,
+                strategy.cp_size,
+                cp_block_size,
+                positions,
+            )
+            run_end_causal_i64 = runs.causal_lens.to(torch.int64)
+            metadata.cp_read_metadata = AscendDSACPReadMetadata(
+                pool_query_ends=runs.q_ends,
+                pool_key_lens=torch.div(
+                    run_end_causal_i64, ratio, rounding_mode="floor"
+                ),
+                pool_tail_lens=run_end_causal_i64 % ratio,
+                pool_page_table=metadata.pool_page_table.index_select(0, runs.req_ids),
+                skip_sentinel=True,
+            )
+            self._apply_block_interleave_sfa_metadata(
+                runs, int(local_positions.numel())
+            )
+            forward_batch.dsa_cp_local_positions = local_positions
+            forward_batch.dsa_cp_metadata_prepared = True
+            return
+
+        # A request-level causal indexer assumes consecutive query positions.
+        # Single-row interleave queries have gaps: represent each as a one-query
+        # request whose KV endpoint is its original position, including any prefix.
+        causal_lens = positions.to(torch.int32) + 1
         batch_ids = torch.repeat_interleave(
             torch.arange(forward_batch.batch_size, device=device),
             forward_batch.extend_seq_lens[: forward_batch.batch_size],
             output_size=total,
         ).index_select(0, local_idx)
-        positions = forward_batch.positions.index_select(0, local_idx)
-        causal_lens = positions.to(torch.int32) + 1
-        metadata.cp_query_num_tokens = local_idx.numel()
-
-        # A request-level causal indexer assumes consecutive query positions.
-        # Interleave queries have gaps: represent each as a one-query request
-        # whose KV endpoint is its original position, including any prefix.
-        ratio = self.dsa_index_kpool
         metadata.cp_read_metadata = AscendDSACPReadMetadata(
             pool_query_ends=torch.arange(
                 1, local_idx.numel() + 1, dtype=torch.int64, device=device
@@ -310,10 +346,8 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
         # Sparse attention consumes padded local Q rows, whereas compression
         # keeps the original request-level page table and global positions.
-        cp_metadata = forward_batch.attn_cp_metadata
         padded_batch_ids = pad_local_rows(batch_ids, cp_metadata, dim=0)
         metadata.block_tables = metadata.block_tables.index_select(0, padded_batch_ids)
-        local_positions = pad_local_rows(positions, cp_metadata, dim=0)
         metadata.actual_seq_lengths_q = torch.arange(
             1, local_positions.numel() + 1, dtype=torch.int32, device=device
         )
@@ -457,21 +491,6 @@ def _get_topk_npu(
             dtype=torch.int32,
             device=query.device,
         )
-    (
-        query_safe,
-        weights_safe,
-        query_ends_safe,
-        pool_lens_safe,
-        tail_lens_safe,
-        page_table_safe,
-    ) = prepare_pool_key_indexer_inputs(
-        query,
-        weights,
-        read_metadata.pool_query_ends,
-        read_metadata.pool_key_lens,
-        read_metadata.pool_tail_lens,
-        read_metadata.pool_page_table,
-    )
 
     pool = get_token_to_kv_pool()
     kv = pool.layer_router.read(layer_id)
@@ -503,6 +522,60 @@ def _get_topk_npu(
     elif pool_quant_mode == QUANT_MODE_TOKEN_FP8:
         quant_mode = 0  # FP8 per-token-head quant
 
+    pool_key = pool.get_index_k_buffer(layer_id)
+    if (
+        isinstance(read_metadata, AscendDSACPReadMetadata)
+        and read_metadata.skip_sentinel
+    ):
+        if pool_key.shape[0] == 0:
+            indices = torch.full(
+                (query.shape[0], index_topk + index_kpool - 1),
+                -1,
+                dtype=torch.int32,
+                device=query.device,
+            )
+            result = pack_pool_key_indexer_indices(
+                indices=indices,
+                positions=positions,
+                query_ends=read_metadata.pool_query_ends,
+                topk=index_topk,
+                pool_size=index_kpool,
+            )
+            if result.shape[0] < output_rows:
+                result = torch.nn.functional.pad(
+                    result, (0, 0, 0, output_rows - result.shape[0]), value=-1
+                )
+            return result
+        # Block-interleave CP: all runs have actS1 >= 1 and exact ends == T_local;
+        # skipping the actS1=1 sentinel preserves arch22's minActS1OverBatches > 4
+        # UB/prefetch fast paths (PKI_SORTOUT_MAIN_CACHE_EXCLUSIVE & WROW_PREFETCH).
+        query_safe = query.contiguous()
+        weights_safe = weights.contiguous()
+        query_ends_safe = read_metadata.pool_query_ends
+        pool_lens_safe = read_metadata.pool_key_lens.clamp_min(1)
+        tail_lens_safe = torch.where(
+            read_metadata.pool_key_lens > 0,
+            read_metadata.pool_tail_lens,
+            torch.zeros_like(read_metadata.pool_tail_lens),
+        )
+        page_table_safe = read_metadata.pool_page_table
+    else:
+        (
+            query_safe,
+            weights_safe,
+            query_ends_safe,
+            pool_lens_safe,
+            tail_lens_safe,
+            page_table_safe,
+        ) = prepare_pool_key_indexer_inputs(
+            query,
+            weights,
+            read_metadata.pool_query_ends,
+            read_metadata.pool_key_lens,
+            read_metadata.pool_tail_lens,
+            read_metadata.pool_page_table,
+        )
+
     indexer_kwargs = {}
     if quant_mode != -1:
         from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
@@ -528,7 +601,7 @@ def _get_topk_npu(
         )
     indices, _ = pool_key_indexer(
         query=query_safe,
-        pool_key=pool.get_index_k_buffer(layer_id),
+        pool_key=pool_key,
         weights=weights_safe.to(weights_dtype),
         pool_tail_k=tail_lens_safe,
         actual_seq_q=query_ends_safe,
