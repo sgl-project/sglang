@@ -98,8 +98,7 @@ See the [Ascend hardware reference](/docs/hardware-platforms/ascend-npus/referen
 </AscendTable>
 
 The 32B W8A8 recipe follows the command in the
-[A2 best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-2p-in3k5-out1k5-55ms-a2-series).
-That source labels the scenario as two cards but launches with `--tp-size 4`.
+[A2 best practice](/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-4cards-in3k5-out1k5-55ms-a2-series).
 This selector explicitly requires four A2 devices to match the command.
 
 The measured 32B BF16 recipe uses TP4, up to eight concurrent requests, chunked prefill,
@@ -457,17 +456,15 @@ workload is measured; the historical 235B workload at `b44e248` timed out after
 per request.
 
 <AscendTable headers={["Hardware", "Model / quantization", "Workload", "ISL", "OSL", "Concurrency", "Requests", "Reference TPOT"]} minWidth={1000}>
-  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1p-in3k5-out1k5-5ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>4</td><td>5 ms</td></tr>
-  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1p-in3k5-out1k5-37ms">High throughput</a></td><td>3500</td><td>1500</td><td>64</td><td>256</td><td>37 ms</td></tr>
-  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-10ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>1</td><td>10 ms</td></tr>
-  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1p-in3k5-out1k5-50ms">High throughput</a></td><td>3500</td><td>1500</td><td>160</td><td>640</td><td>50 ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1card-in3k5-out1k5-5ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>4</td><td>5ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-8B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_8b#qwen3-8b-w8a8-1card-in3k5-out1k5-37ms">High throughput</a></td><td>3500</td><td>1500</td><td>64</td><td>256</td><td>37ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1card-in3k5-out1k5-10ms">Low latency</a></td><td>3500</td><td>1500</td><td>1</td><td>1</td><td>10ms</td></tr>
+  <tr><td>A3</td><td>Qwen3-30B-A3B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_30b_a3b#qwen3-30b-a3b-w8a8-1card-in3k5-out1k5-50ms">High throughput</a></td><td>3500</td><td>1500</td><td>160</td><td>640</td><td>50ms</td></tr>
   <tr><td>A2</td><td>Qwen3-32B / BF16</td><td>Low latency</td><td>18000</td><td>4000</td><td>1</td><td>4</td><td>No reference target</td></tr>
-  <tr><td>A2</td><td>Qwen3-32B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-2p-in3k5-out1k5-55ms-a2-series">High throughput</a></td><td>3584</td><td>1536</td><td>100</td><td>400</td><td>55 ms (source)</td></tr>
+  <tr><td>A2</td><td>Qwen3-32B / W8A8</td><td><a href="/docs/hardware-platforms/ascend-npus/model-deployment/best-practices/qwen3_32b#qwen3-32b-w8a8-4cards-in3k5-out1k5-55ms-a2-series">High throughput</a></td><td>3584</td><td>1536</td><td>100</td><td>400</td><td>55ms (source)</td></tr>
   <tr><td>A2</td><td>Qwen3-235B-A22B / W8A8</td><td>Verified (b44e248)</td><td>3500</td><td>1500</td><td>8</td><td>32</td><td>No published performance number</td></tr>
 </AscendTable>
 
-The A2 32B reference's card-count inconsistency prevents treating its published
-55 ms as a matched-hardware baseline until the source topology is clarified.
 Record A2 results separately from A3, and compare performance only when the
 hardware, checkpoint pair, runtime, and workload match.
 
