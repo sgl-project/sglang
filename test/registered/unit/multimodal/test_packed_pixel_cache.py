@@ -7,7 +7,6 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 import asyncio
 import io
 import unittest
-from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -51,7 +50,7 @@ from sglang.srt.multimodal.packed_pixels import (
 from sglang.srt.multimodal.processors.paddleocr_vlm import PaddleOCRVLImageProcessor
 from sglang.srt.multimodal.processors.qwen_vl import QwenVLImageProcessor
 from sglang.srt.multimodal.transport.cuda_ipc import (
-    BORROW_CUDA_IPC_FEATURE_KEY,
+    CUDA_IPC_FEATURE_COPY_EVENT_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
     CudaIpcTensorTransportProxy,
 )
@@ -818,81 +817,6 @@ class TestQwenVLPackedPreprocessCache(CustomTestCase):
         self.assertFalse(has_packed_pixel_patches(image_items[0]))
         self.assertFalse(has_packed_pixel_patches(video_items[0]))
 
-    def test_qwen3_borrowed_cuda_ipc_packed_item_survives_reprefill(self):
-        """A packed CUDA IPC item replaced with its unpacked slice clears packed
-        metadata so a subsequent re-prefill does not try to unpack it twice."""
-        hf = _make_hf_qwen_processor(
-            patch_size=16, mean=_QWEN3_MEAN, std=_QWEN3_STD, qwen3=True
-        )
-        ip = hf.image_processor
-        ref = ip(images=[_ramp_image(64, 64)], return_tensors="pt")["pixel_values"].to(
-            torch.bfloat16
-        )
-        _, _, spec, packed = _pack_reference_patches(
-            ip, ref, patch_size=16, dtype=torch.bfloat16
-        )
-
-        visual = Mock()
-        visual.device = torch.device("cuda:0")
-        visual.dtype = torch.bfloat16
-        visual.side_effect = lambda pixel_values, *, grid_thw: pixel_values
-
-        model = _Qwen3VLHarness(visual)
-        proxy = _FakeCudaIpcProxy(packed)
-
-        item = MultimodalDataItem(
-            modality=Modality.IMAGE,
-            feature=proxy,
-            model_specific_data={
-                BORROW_CUDA_IPC_FEATURE_KEY: True,
-                PACKED_PIXEL_PATCHES_KEY: spec,
-            },
-        )
-        item.image_grid_thw = torch.tensor([[1, 4, 4]])
-
-        def cpu_materialize(items, *, features=None, device, dtype):
-            return materialize_pixel_features(
-                items, features=features, device=torch.device("cpu"), dtype=dtype
-            )
-
-        with (
-            patch(
-                "sglang.srt.models.qwen3_vl.get_parallel",
-                return_value=SimpleNamespace(tp_size=1),
-            ),
-            patch(
-                "sglang.srt.models.qwen3_vl.materialize_pixel_features",
-                side_effect=cpu_materialize,
-            ),
-            patch(
-                "sglang.srt.models.qwen3_vl.materialize_multimodal_features",
-                side_effect=lambda features, **_kwargs: torch.cat(features),
-            ),
-            patch(
-                "sglang.srt.models.qwen3_vl.torch.cuda.is_available", return_value=False
-            ),
-            patch(
-                "sglang.srt.models.qwen3_vl.torch.cuda.current_stream",
-                return_value=Mock(),
-            ),
-            patch(
-                "sglang.srt.models.qwen3_vl.torch.cuda.Event",
-                side_effect=(Mock(), Mock()),
-            ),
-            patch("sglang.srt.models.qwen3_vl.torch.cuda.Stream", return_value=Mock()),
-            patch(
-                "sglang.srt.models.qwen3_vl.torch.cuda.stream",
-                return_value=nullcontext(),
-            ),
-        ):
-            first = model.get_image_feature([item])
-            self.assertFalse(has_packed_pixel_patches(item))
-            second = model.get_image_feature([item])
-
-        _assert_bitwise_equal(self, first, ref)
-        _assert_bitwise_equal(self, second, ref)
-        MultimodalInputs(mm_items=[item]).release_features()
-
     def test_mm_buffer_handoff_preserves_packed_uint8_dtype_and_unpacks_bitwise(self):
         """With SGLANG_MM_BUFFER_SIZE_MB>0, scheduler handoff must skip the float32
         hashing buffer for packed uint8 items while still buffering unpacked items."""
@@ -1042,6 +966,32 @@ class TestQwenVLPackedPreprocessCache(CustomTestCase):
         self.assertNotIn(DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, captured_kwargs)
         self.assertIn("image_grid_thw", captured_kwargs)
         _assert_bitwise_equal(self, encoded, ref)
+
+        # 3. Pending offload event synchronizes before re-prefill, and non-proxy items do not offload.
+        pending_event = Mock()
+        item_pending = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=packed,
+            model_specific_data={
+                "image_grid_thw": torch.tensor([[1, 4, 4]]),
+                PACKED_PIXEL_PATCHES_KEY: spec,
+                CUDA_IPC_FEATURE_COPY_EVENT_KEY: pending_event,
+            },
+        )
+        pending_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_decode=lambda: False),
+            contains_mm_inputs=lambda: True,
+            mm_inputs=[SimpleNamespace(mm_items=[item_pending])],
+        )
+        with patch.object(tf_model, "_offload_reconstructed_feature") as offload_spy:
+            pending_kwargs = tf_model._collect_mm_kwargs(pending_batch)
+        pending_event.synchronize.assert_called_once_with()
+        offload_spy.assert_not_called()
+        self.assertNotIn(
+            CUDA_IPC_FEATURE_COPY_EVENT_KEY, item_pending.model_specific_data
+        )
+        self.assertNotIn(CUDA_IPC_FEATURE_COPY_EVENT_KEY, pending_kwargs)
+        _assert_bitwise_equal(self, pending_kwargs["pixel_values"], ref)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,12 @@ import torch
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.packed_pixels import (
+    PACKED_PIXEL_PATCHES_KEY,
+    has_packed_pixel_patches,
+    make_packed_pixel_spec,
+    materialize_pixel_features,
+)
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     CUDA_IPC_FEATURE_COPY_EVENT_KEY,
@@ -125,6 +131,98 @@ class TestQwen3VLFeatureMaterialization(CustomTestCase):
         proxy.release_without_reconstruction.assert_not_called()
         self.assertIsNone(item.feature)
         self.assertNotIn(CUDA_IPC_FEATURE_COPY_EVENT_KEY, item.model_specific_data)
+
+    def test_retract_reprefill_clears_packed_metadata_on_borrowed_item(self):
+        visual = Mock()
+        visual.device = torch.device("cuda:0")
+        visual.dtype = torch.bfloat16
+        visual.side_effect = lambda pixel_values, *, grid_thw: pixel_values
+        model = self._model(visual, use_data_parallel=False)
+
+        lut = torch.linspace(-1.0, 1.0, 256, dtype=torch.bfloat16).unsqueeze(0)
+        spec = make_packed_pixel_spec(lut, channels=3, temporal_repeat=2, patch_elems=1)
+        packed_feature = torch.tensor(
+            [[0, 64, 128], [192, 224, 255]], dtype=torch.uint8
+        )
+        expected = materialize_pixel_features(
+            [
+                MultimodalDataItem(
+                    modality=Modality.IMAGE,
+                    feature=packed_feature,
+                    model_specific_data={PACKED_PIXEL_PATCHES_KEY: spec},
+                )
+            ],
+            device=torch.device("cpu"),
+            dtype=torch.bfloat16,
+        )
+
+        class _BorrowedProxy(CudaIpcTensorTransportProxy):
+            def __init__(self, borrowed):
+                self.total_consumer_count = 1
+                self.reconstruct_on_target_device = Mock()
+                self.borrow_on_target_device = Mock(return_value=borrowed)
+                self.release_borrowed_on_current_stream = Mock()
+                self.release_without_reconstruction = Mock()
+
+        proxy = _BorrowedProxy(packed_feature)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            feature=proxy,
+            model_specific_data={
+                BORROW_CUDA_IPC_FEATURE_KEY: True,
+                PACKED_PIXEL_PATCHES_KEY: spec,
+            },
+        )
+        item.image_grid_thw = torch.tensor([[1, 1, 2]])
+
+        with (
+            patch(
+                "sglang.srt.models.qwen3_vl.get_parallel",
+                return_value=SimpleNamespace(tp_size=1),
+            ),
+            patch(
+                "sglang.srt.models.qwen3_vl.materialize_pixel_features",
+                side_effect=lambda items, *, features=None, device, dtype: (
+                    materialize_pixel_features(
+                        items,
+                        features=features,
+                        device=torch.device("cpu"),
+                        dtype=dtype,
+                    )
+                ),
+            ),
+            patch(
+                "sglang.srt.models.qwen3_vl.materialize_multimodal_features",
+                side_effect=lambda features, **_kwargs: torch.cat(features),
+            ),
+            patch(
+                "sglang.srt.models.qwen3_vl.torch.cuda.is_available",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.models.qwen3_vl.torch.cuda.current_stream",
+                return_value=Mock(),
+            ),
+            patch(
+                "sglang.srt.models.qwen3_vl.torch.cuda.Event",
+                side_effect=(Mock(), Mock()),
+            ),
+            patch(
+                "sglang.srt.models.qwen3_vl.torch.cuda.Stream",
+                return_value=Mock(),
+            ),
+            patch(
+                "sglang.srt.models.qwen3_vl.torch.cuda.stream",
+                return_value=nullcontext(),
+            ),
+        ):
+            first = model.get_image_feature([item])
+            self.assertFalse(has_packed_pixel_patches(item))
+            second = model.get_image_feature([item])
+
+        self.assertTrue(torch.equal(first, expected))
+        self.assertTrue(torch.equal(second, expected))
+        MultimodalInputs(mm_items=[item]).release_features()
 
     def test_image_features_are_packed_on_the_visual_device(self):
         visual = _RecordingVisual()
