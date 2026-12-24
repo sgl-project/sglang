@@ -266,11 +266,48 @@ def _install_norm_silu(
     return count + 1
 
 
+def _patch_resample_conv2d(conv: nn.Conv2d) -> None:
+    """Keep 2D upsample Conv2d weights channels_last and fuse NHWC bias via Triton."""
+    if getattr(conv, "_sgl_cl_bias_patched", False):
+        return
+    if conv.weight.is_cuda and conv.weight.dim() == 4:
+        try:
+            conv.weight.data = conv.weight.data.to(memory_format=torch.channels_last)
+        except Exception:
+            pass
+    if conv.bias is None:
+        conv._sgl_cl_bias_patched = True
+        return
+    orig_conv_forward = conv._conv_forward
+
+    def _conv_forward_cl_bias(x, weight, bias):
+        if (
+            bias is not None
+            and not torch.compiler.is_compiling()
+            and x.is_cuda
+            and x.dim() == 4
+            and x.is_contiguous(memory_format=torch.channels_last)
+        ):
+            if weight.is_cuda and not weight.is_contiguous(
+                memory_format=torch.channels_last
+            ):
+                weight = weight.to(memory_format=torch.channels_last)
+            y = orig_conv_forward(x, weight, None)
+            if can_use_conv_bias_epilogue(y, bias, None):
+                return conv_bias_epilogue(y, bias, None, inplace=True)
+            return y.add_(bias.to(y.dtype).view(1, -1, 1, 1))
+        return orig_conv_forward(x, weight, bias)
+
+    conv._conv_forward = _conv_forward_cl_bias
+    conv._sgl_cl_bias_patched = True
+
+
 def _install_channels_last_upsample(
     decoder: nn.Module, gate: VaeFastPathGate, upsample_cls: type
 ) -> int:
     """Wrap the 2D nearest upsample of every ``Resample`` (index 0 of its
-    ``resample`` Sequential, no parameters, so state_dict names are kept)."""
+    ``resample`` Sequential, no parameters, so state_dict names are kept) and
+    optimize its paired 2D Conv with channels_last + bit-exact bias epilogue."""
     count = 0
     for m in decoder.modules():
         seq = getattr(m, "resample", None)
@@ -280,6 +317,8 @@ def _install_channels_last_upsample(
             and type(seq[0]) is upsample_cls
         ):
             seq[0] = GatedChannelsLastUpsample(seq[0], gate)
+            if len(seq) >= 2 and type(seq[1]) is nn.Conv2d:
+                _patch_resample_conv2d(seq[1])
             count += 1
     return count
 
