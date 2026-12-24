@@ -266,7 +266,11 @@ def _pad_last_dim(x: T, multiples_of: int = PAGE_INDEX_ALIGNED_SIZE) -> T:
 def _create_flashmla_metadata():
     if get_platform().is_sm120 or _is_xpu:
         return None
-    from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
+    # The scheduler metadata must come from the same extension as the reader.
+    if get_platform().is_sm90 and envs.SGLANG_DSV4_KV_LAYOUT.get().lower() == "v41_new":
+        from flash_mla_sm90 import get_mla_metadata
+    else:
+        from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
 
     return get_mla_metadata()[0]
 
@@ -1417,10 +1421,15 @@ class DeepseekV4AttnBackend(
             self._swa_interleaved = (
                 self.token_to_kv_pool.get_swa_key_layout().is_interleaved
             )
-            self._flash_mla_with_kvcache = functools.partial(
-                flash_mla_interface.flash_mla_with_kvcache,
-                use_legacy=not self._swa_interleaved,
-            )
+            if get_platform().is_sm90 and self._swa_interleaved:
+                from flash_mla_sm90 import flash_mla_with_kvcache
+
+                self._flash_mla_with_kvcache = flash_mla_with_kvcache
+            else:
+                self._flash_mla_with_kvcache = functools.partial(
+                    flash_mla_interface.flash_mla_with_kvcache,
+                    use_legacy=not self._swa_interleaved,
+                )
             self._flashmla_split_kv_min_topk = flash_mla_interface.SPLIT_KV_MIN_TOPK
         # The C4 state ring is addressed per SWA page, so a page holds whole windows.
         assert self.token_to_kv_pool.swa_page_size % SWA_WINDOW == 0
@@ -1435,6 +1444,8 @@ class DeepseekV4AttnBackend(
         self.has_c128: bool = 128 in self.present_ratios
         cfg = model_runner.model_config.hf_text_config
         self.is_dsv41: bool = getattr(cfg, "model_type", None) == "deepseek_v41"
+        if get_platform().is_sm90 and self._swa_interleaved and not self.is_dsv41:
+            raise ValueError("SM90 v41_new requires DeepSeek-V4.1")
         self.dsa_topk_backend: DSATopKBackend = DSATopKBackend.resolve(model_runner)
         low_ratio_topk_selector = TopKSelector(
             self.dsa_topk_backend, device=self.device
@@ -1507,6 +1518,8 @@ class DeepseekV4AttnBackend(
                     "FlashMLA, and 16 TP-local query heads with width 512."
                 )
         if use_dsv4_q8kv8_sparse_prefill(self.dsv4_prefill_backend):
+            if get_platform().is_sm90 and self._swa_interleaved:
+                raise ValueError("SM90 Q8KV8 prefill requires V4 KV pages")
             if not get_platform().is_sm90:
                 raise ValueError(
                     "DeepSeek-V4 flashmla_sparse_q8 prefill requires SM90 CUDA GPUs."

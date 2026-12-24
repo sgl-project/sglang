@@ -221,8 +221,7 @@ def resolve_compressed_kv_layout(
 
 def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
     """The (main-cache layout, compressed-cache option) for a new DeepSeek-V4
-    family pool; the V4.1 layouts exist only in SM100 / SM103 FlashMLA or gfx950
-    AITER attention."""
+    family pool. Hopper requires the optional interleaved FlashMLA extension."""
     mode = envs.SGLANG_DSV4_KV_LAYOUT.get().lower()
     option = envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
     if get_exec().kernel.dsv4_attn_backend == "flashmla_mega" and mode != "v41_new":
@@ -256,6 +255,20 @@ def select_dsv4_kv_layout() -> Tuple[KVLayout, Optional[str]]:
 
             return KVLayout.V41_NEW, option
         return KVLayout.V41, option
+    if mode == "v41_new" and current_arch().is_sm(9):
+        if get_exec().kernel.dsv4_attn_backend != "flashmla":
+            raise ValueError("SM90 v41_new requires --dsv4-attn-backend flashmla")
+        try:
+            from flash_mla_sm90 import (  # noqa: F401
+                flash_mla_with_kvcache,
+                get_mla_metadata,
+            )
+        except (ImportError, OSError) as exc:
+            raise RuntimeError(
+                "SM90 v41_new needs flash_mla_sm90 with the DeepInfer #92 "
+                "V4.1 patch. Use SGLANG_DSV4_KV_LAYOUT=v4 without it."
+            ) from exc
+        return KVLayout.V41_NEW, option
     if mode == "auto" and not is_sm100:
         return KVLayout.V4, None
     assert is_sm100, "the V4.1 KV cache layouts need an SM100 / SM103 GPU"
