@@ -74,6 +74,7 @@ def _staged_fixture(full_match=2):
         empty_match_result=SimpleNamespace(last_device_node=0),
     )
     cache.host_memory_mode = "buffer_only"
+    cache.pp_size = 1
     cache.linker = None
     # The one window slot, by the sub-pool name its hits go by.
     cache.__dict__["_window_slot_sub_pools"] = {ComponentType.SWA: "swa"}
@@ -111,6 +112,9 @@ def _staged_fixture(full_match=2):
     cc.prefetch_queue = Queue()
     cc.prefetch_tokens_occupied = 6
     cc.prefetch_rate_limited = lambda: False
+    cc.load_queue = []
+    cc.ack_load_queue = []
+    cc.layer_done_counter = SimpleNamespace(num_counters=3)
     cc.load = Mock(return_value=None)
     cc.storage_backend = Mock()
     cc.storage_backend.batch_exists.return_value = 0

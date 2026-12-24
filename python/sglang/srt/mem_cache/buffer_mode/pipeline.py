@@ -2094,6 +2094,20 @@ class BufferModePipeline:
         if f is None:
             self.release_anchor_lock(request)
             return unchanged
+        # Guard the shared LayerDoneCounter producer ring before queuing a new
+        # batch's first H2D; requests joining an already non-empty load_queue
+        # share that batch's single start_loading() slot.
+        cc = cache.cache_controller
+        if not cc.load_queue and not cache.has_free_load_back_slot():
+            if cache.pp_size <= 1:
+                return None
+            # In buffer_only mode with PP > 1, each stage reaps ack_load_queue
+            # independently, so rejecting admission locally would diverge PP
+            # microbatch schedules. Wait for the soon-to-be-reused producer
+            # slot's H2D event instead of deferring admission.
+            counter = cc.layer_done_counter
+            next_idx = (counter.producer_index + 1) % counter.num_counters
+            counter.events[next_idx].finish_event.synchronize()
         plan = req.staged_prefetch_plan
         assert plan is not None, f"staged prefetch was not planned for {req.rid}"
         assert f.operation_id == plan.operation_id

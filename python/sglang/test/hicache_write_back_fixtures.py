@@ -105,6 +105,7 @@ class InstantWriteBackController:
         self.ack_write_queue = []
         self.load_queue = []
         self.ack_load_queue = []
+        self.layer_done_counter = SimpleNamespace(num_counters=3)
 
     def _done_ack(self, queue):
         op = CacheOperation.merge_ops(queue)
