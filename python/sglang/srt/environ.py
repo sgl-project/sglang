@@ -356,6 +356,11 @@ class Envs:
     SGLANG_ENABLE_AMD_MONO_RUNTIME_K31_OPTIMIZATION = EnvBool(False)
 
     # ===================================================================
+    # Diffusion Cache-DiT
+    # ===================================================================
+    SGLANG_CACHE_DIT_ADAPTIVE_RDT = EnvBool(False)
+
+    # ===================================================================
     # Model configuration, discovery, and weight loading
     # ===================================================================
     SGLANG_USE_MODELSCOPE = EnvBool(False)
@@ -1274,6 +1279,11 @@ class Envs:
     SGLANG_AITER_INTREE_GEMM_TUNE = EnvBool(True)
     # TODO(aiter#6030): remove once ROCm/aiter#6030 is in the aiter pin
     SGLANG_AITER_INTREE_MHC_TILE_M16 = EnvBool(True)
+    # User policy: off keeps the in-tree HC mix (BLAS + Triton, or the FlyDSL fused site).
+    # Set 1 when serving a Qwen4-Exp model (Qwen3.8-Flash-Next, HC = 4) on gfx950 and you
+    # accept mix outputs that differ from that path by bf16 rounding, for the gfx950 Gluon
+    # mix kernels on decode rows past the fused site and on prefill rows. The default stays off.
+    SGLANG_ROCM_GFX950_HC = EnvBool(False)
     # gfx95 quark DeepSeek-V3/R1: keep the kv_b_proj MLA-absorb weights (w_kc /
     # w_vc) in BF16 instead of re-quantizing them to mxfp4, for accuracy at
     # tight gates (MLPerf DeepSeek-R1 99%). Only applies when the checkpoint
@@ -1323,6 +1333,10 @@ class Envs:
     # aiter FlyDSL Mega-mHC launch, for row counts up to MAX_ROWS.
     SGLANG_HIP_DSV41_MEGA_MHC = EnvBool(False)
     SGLANG_HIP_DSV41_MEGA_MHC_MAX_ROWS = EnvInt(2048)
+    # gfx950 DeepSeek-V4 TP MoE (no EP, no a2a), 1-16384 rows: the router gate (or the fused
+    # hash top-k) also MXFP8-quantizes the MoE input, and the sort places those scales, in place
+    # of aiter's sort + stage1 quant (kernels/ops/moe/rocm_dsv4_tp_router/). Routing is bit-equal.
+    SGLANG_HIP_DSV4_TP_MOE_ROUTER_SORT = EnvBool(False)
     # The gfx950 TP4 JIT quick all-reduce (quick_all_reduce_hip) runs an INT4 request below this
     # many MiB in INT8, which is as fast at decode sizes with about 1/16 of INT4's error; 0 runs
     # INT4 at every size.
@@ -1437,6 +1451,11 @@ class Envs:
     # out_proj of a quantized Qwen3.5/3.8 checkpoint (e.g. Quark MXFP4) to MXFP4
     # after loading. BF16 checkpoints are left alone. 0 keeps them BF16.
     SGLANG_ROCM_GDN_ONLINE_MXFP4 = EnvBool(True)
+    # User policy: off keeps the FLA Triton GDN chunk prefill. Set 1 when serving a GDN model
+    # with 128-dim heads (Qwen3.8-Flash-Next) on gfx950 and you accept outputs and prefix-cache
+    # states that differ from FLA by bf16 rounding, for the gfx950 Gluon chunk prefill;
+    # prefix-cache tracking then uses packed state checkpoints. The default stays off.
+    SGLANG_ROCM_GFX950_GDN_PREFILL = EnvBool(False)
     # ROCm decode attention kernel: auto (aiter_sparse on gfx950, tilelang elsewhere) |
     # aiter_sparse | tilelang | triton | torch | comparison | unified_kv_triton
     SGLANG_HACK_FLASHMLA_BACKEND = EnvStr("auto")
@@ -2185,6 +2204,9 @@ class Envs:
     # startup to off where it does not fit, unless set explicitly (also on for
     # Mistral Large 4 DSpark on SM100 trtllm_mha outside PD).
     SGLANG_ENABLE_DFLASH_DRAFT_KV_RING = EnvBool(True)
+    # The same ring for a GQA DSpark draft on ROCm's Triton draft backend
+    # (dspark_components/dspark_draft_ring_hip.py); startup fails where it does not fit.
+    SGLANG_ENABLE_DSPARK_DRAFT_KV_RING = EnvBool(False)
     # DFLASH sampled verify on each row's top-k support, all-gathered from the
     # target's vocab shards instead of the full logits; batches the support
     # cannot reproduce (max top_k > 64, top-p, penalties, ...) keep the dense path.
