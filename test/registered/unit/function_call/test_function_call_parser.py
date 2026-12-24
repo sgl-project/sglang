@@ -1594,6 +1594,30 @@ class TestDeepSeekV31EndMarkerInArguments(CustomTestCase):
             [(c.name, json.loads(c.parameters)) for c in result.calls], self.expected
         )
 
+    def test_one_shot_keeps_completed_call_when_a_later_call_is_truncated(self):
+        # Generation can stop mid-arguments of a later call; the completed
+        # first call must survive instead of the whole text becoming content.
+        marker = "<｜tool▁call▁end｜>"
+        name, args = self.expected[0]
+        raw = json.dumps(args, ensure_ascii=False)
+        before, _ = raw.split(marker)
+        header = f"<｜tool▁call▁begin｜>{name}<｜tool▁sep｜>"
+        text = (
+            "<｜tool▁calls▁begin｜>"
+            + header
+            + raw
+            + marker
+            + header
+            + before
+            + marker
+        )
+        result = DeepSeekV31Detector().detect_and_parse(text, self.tools)
+        self.assertEqual(result.normal_text, "")
+        self.assertEqual(
+            [(c.name, json.loads(c.parameters)) for c in result.calls],
+            [self.expected[0]],
+        )
+
     def test_streaming_sends_arguments_once_and_intact(self):
         detector = DeepSeekV31Detector()
         names, streamed = [], {}

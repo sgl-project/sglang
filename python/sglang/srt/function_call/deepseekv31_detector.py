@@ -80,7 +80,14 @@ class DeepSeekV31Detector(BaseFormatDetector):
                 args_start = sep + len(sep_token)
                 while args_start < len(text) and text[args_start].isspace():
                     args_start += 1
-                func_args, args_end = decoder.raw_decode(text, args_start)
+                try:
+                    func_args, args_end = decoder.raw_decode(text, args_start)
+                except json.JSONDecodeError:
+                    # Generation can stop mid-arguments of a later call; keep
+                    # the calls already parsed instead of dropping everything.
+                    if calls:
+                        break
+                    raise
                 match_result = {"name": func_name, "parameters": func_args}
                 calls.extend(self.parse_base_json(match_result, tools))
                 pos = text.find(call_begin, args_end)
