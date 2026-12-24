@@ -4024,7 +4024,7 @@ pub struct AbortResponse {
     /// True only after the captured internal generation has retired from
     /// scheduler ownership (or was proven never admitted). Unknown targets,
     /// stream terminals, channel closure, and load counters cannot confirm it.
-    /// This is not device-wide idleness, native/MM completion, or PD drain.
+    /// For supported P/D Decode, this includes the remote drain and local KV release.
     /// Defaults to false. Old servers ignore wait_for_retirement_ms, so clients
     /// MUST require an explicit true and MUST NOT infer completion from success.
     #[prost(bool, tag = "2")]

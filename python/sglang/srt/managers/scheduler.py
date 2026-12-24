@@ -8351,7 +8351,9 @@ class Scheduler(
             if owner_kind == ListKind.PD_RECEIVING:
                 self.disagg_decode_transfer_queue.abort_receiving(req)
         else:
-            self.abort_request(AbortReq(rid=req.rid), target=req, check_retirements=False)
+            self.abort_request(
+                AbortReq(rid=req.rid), target=req, check_retirements=False
+            )
         self._check_cancellation_retirement(entry, time.monotonic())
 
     def _abort_waiting(self, recv_req: AbortReq, target: Optional[Req] = None) -> None:
