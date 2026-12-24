@@ -114,6 +114,7 @@ class AttentionBackend(ABC):
     decode_attention_backend_str: Optional[str] = None
 
     supports_ragged_verify_graph: bool = False
+    supports_retained_recurrent_state: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
     max_window_sub_pools: int = 1
 
@@ -185,11 +186,6 @@ class AttentionBackend(ABC):
 
     def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
         return self.requires_eager_metadata
-
-    def glue_target_verify_metadata(self) -> str:
-        """Empty if the target verify prep may be captured into the metadata glue graph
-        (reads only runner slots and backend buffers), else the reason it may not."""
-        return "the attention backend declares no host-free target verify prep"
 
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
@@ -472,6 +468,14 @@ class AttentionBackend(ABC):
     ):
         """Run a forward for decode."""
         raise NotImplementedError()
+
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.dtype]:
+        """The fp8 dtype this backend casts ``layer``'s query to for this batch,
+        or None. A model may then hand attention a query already in that dtype
+        (e.g. written by the RoPE kernel) and skip the cast."""
+        return None
 
     def forward_extend(
         self,

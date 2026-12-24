@@ -72,6 +72,10 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
         result.moe_local_token_count = torch.zeros(
             (), dtype=torch.int32, device=runner.device
         )
+        cp_size = get_parallel().attn_cp_size
+        prepare = getattr(runner.model_runner.model, "prepare_kda_cp_async_graph", None)
+        if prepare is not None:
+            prepare((capacity + cp_size - 1) // cp_size, runner.device)
         return result
 
     def allows_replay(self, batch_size, num_tokens, prefix_lens, contains_mm_inputs):
