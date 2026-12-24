@@ -2,7 +2,7 @@ import threading
 import unittest
 from http import HTTPStatus
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import torch
@@ -418,6 +418,9 @@ class _HoldingStorage:
     def wire_entries(self):
         return ()
 
+    def set_network_waiter(self, waiter):
+        self.network_waiter = waiter
+
     def record_network_transfer(self, req, *, pages, page_size, states, writes, peer):
         self.recorded.append((req.rid, self.owner, list(np.asarray(pages))))
 
@@ -517,7 +520,20 @@ def _decode_req(receiver):
 
 
 def _metadata_transfer_queue(queue):
-    transfer = DecodeTransferQueue.__new__(DecodeTransferQueue)
+    metadata_allocator = queue.req_to_metadata_buffer_idx_allocator
+    with patch(
+        "sglang.srt.disaggregation.decode.get_parallel",
+        return_value=SimpleNamespace(
+            attn_tp_group=SimpleNamespace(cpu_group=queue.gloo_group), tp_rank=0
+        ),
+    ):
+        transfer = DecodeTransferQueue(
+            req_to_metadata_buffer_idx_allocator=metadata_allocator,
+            metadata_buffers=MagicMock(),
+            scheduler=queue.scheduler,
+            request_retirer=leaving_retirer(),
+            tree_cache=queue.tree_cache,
+        )
     transfer.queue = queue.transfer_queue.queue
     transfer.gloo_group = queue.gloo_group
     transfer.scheduler = queue.scheduler
@@ -1220,21 +1236,37 @@ class TestAsyncMetadataSenderAndStaging(CustomTestCase):
         after.send_metadata.assert_called_once_with("d")
 
     def test_saturated_sender_falls_back_inline(self):
+        """A full worker queue delivers the next payload before the worker drains."""
+        started = threading.Event()
         release = threading.Event()
+        deliveries = []
         sender = _AsyncMetadataSender(max_pending=1)
-        stalled = Mock(spec=CommonKVReceiver)
-        stalled._is_send_cancelled.return_value = False
-        stalled.send_metadata.side_effect = lambda *args, **kwargs: release.wait(5)
-        healthy = Mock(spec=CommonKVReceiver)
-        healthy._is_send_cancelled.return_value = False
+
+        def send_stalled(payload, *, timeout_started):
+            started.set()
+            if release.wait(5):
+                deliveries.append((payload, threading.get_ident()))
+
+        def send_healthy(payload, **kwargs):
+            deliveries.append((payload, threading.get_ident()))
+
+        stalled = SimpleNamespace(
+            _is_send_cancelled=lambda: False, send_metadata=send_stalled
+        )
+        healthy = SimpleNamespace(
+            _is_send_cancelled=lambda: False, send_metadata=send_healthy
+        )
+        caller = threading.get_ident()
 
         try:
             sender.submit(stalled, ("stalled",), {})
+            self.assertTrue(started.wait(5))
             sender.submit(healthy, ("healthy",), {})
-            healthy.send_metadata.assert_called_once_with("healthy")
+            self.assertEqual(deliveries, [("healthy", caller)])
         finally:
             release.set()
             sender.close()
+        self.assertEqual([payload for payload, _ in deliveries], ["healthy", "stalled"])
 
 
 if __name__ == "__main__":
