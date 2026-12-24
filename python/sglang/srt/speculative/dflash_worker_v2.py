@@ -73,6 +73,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.grammar_mask import grammar_commit_limit
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
@@ -3580,6 +3581,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     if tok in stop_ids:
                         limit = idx + 1
                         break
+        if req.grammar is not None and limit > 1:
+            return grammar_commit_limit(req.grammar, accepted_tokens[:limit])
         return limit
 
     def _clamp_eviction_verify_accept(

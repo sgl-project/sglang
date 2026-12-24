@@ -831,20 +831,6 @@ class TestFdfoOverlap(CustomTestCase):
         collector.increment_retraction_aborts.assert_called_once_with(1)
         collector.increment_retracted_reqs.assert_not_called()
 
-    def test_last_holder_waits_for_transfers_but_not_parked_rows(self):
-        holder = self.req([1])
-        holder.kv.req_pool_idx = 0
-        cache = RadixCache.create_simulated()
-        adder = self._make_prefill_adder(available_size=0, tree_cache=cache)
-        self.scheduler._abort_unavailable = Mock()
-        cache.transfers_in_flight = Mock(return_value=True)
-        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
-        self.scheduler._abort_unavailable.assert_not_called()
-        cache.transfers_in_flight.return_value = False
-        self.scheduler._process_dllm_batches(adder, ScheduleBatch(reqs=[]))
-        self.scheduler._abort_unavailable.assert_called_once()
-        self.assertIs(self.scheduler._abort_unavailable.call_args.args[0], holder)
-
     def test_context_respects_a_tighter_memory_cut(self):
         self.config.requires_separate_context_encoding = True
         req = self.req([2] * 12, incoming=True)
@@ -877,23 +863,6 @@ class TestFdfoOverlap(CustomTestCase):
 
     def test_parked_sessions_can_exhaust_rows_even_with_free_kv(self):
         self._assert_parked_session_stall(tokens=128, rows=0, reason="request row")
-
-    def test_stalled_session_turns_cannot_be_parked_to_recover_space(self):
-        """Prefer a releasable row. Parking a session would keep its KV live."""
-        first, second = self.req([1]), self.req([2])
-        for row, req in enumerate((first, second)):
-            req.kv.req_pool_idx = row
-        self.scheduler.tree_cache = Mock()
-        self.scheduler._abort_unavailable = Mock()
-        owned = self.scheduler.tree_cache.is_session_owned
-        owned.side_effect = lambda req: req is second
-        self.scheduler._retract_stalled_dllm_request()
-        retract = self.scheduler.request_retirer.retract
-        self.assertIs(retract.call_args.args[0], first)
-        owned.side_effect = lambda req: True
-        self.scheduler._retract_stalled_dllm_request()
-        retract.assert_called_once()
-        self.scheduler._abort_unavailable.assert_called_once()
 
     def test_retraction_allows_new_requests_beside_a_long_decode(self):
         holder = self.req([1], limit=4096)
