@@ -518,6 +518,17 @@ pub fn lower_chat(
     }
     let mut request: ChatRequest =
         serde_json::from_value(Value::Object(raw)).map_err(|_| Unsupported("unparsed_request"))?;
+    // `map_deepseek_prefix_completion`: a final assistant message carrying
+    // `prefix: true` spells `continue_final_message`, which `render` and the
+    // engine both read, so the typed flag must agree.
+    if !request.continue_final_message
+        && let Some(last) = request.messages.last()
+    {
+        request.continue_final_message = last["prefix"] == Value::Bool(true)
+            && last["role"]
+                .as_str()
+                .is_some_and(|role| role.eq_ignore_ascii_case("assistant"));
+    }
     validate(&request, settings, model)?;
     if request.logprobs && tokenizer.is_none() {
         return Err(Unsupported("no_tokenizer"));
@@ -1808,6 +1819,35 @@ mod tests {
             Some(sampling_params_or_list::Value::One(sampling)) => sampling.max_new_tokens,
             _ => unreachable!("one sampling configuration"),
         }
+    }
+
+    /// The DeepSeek `prefix: true` spelling reaches the typed
+    /// `continue_final_message`, so beam's continuation refusal catches both
+    /// spellings and the reasoning parser sees the continued content.
+    #[test]
+    fn prefix_spells_continue_final_message() {
+        let settings = OpenAiSettings {
+            reasoning_parser: Some("beam".into()),
+            ..OpenAiSettings::default()
+        };
+        let messages = |prefix: bool| {
+            let mut last = json!({"role": "assistant", "content": "Hel"});
+            if prefix {
+                last["prefix"] = json!(true);
+            }
+            json!([{"role": "user", "content": "hi"}, last])
+        };
+        for body in [
+            json!({"messages": messages(true)}),
+            json!({"messages": messages(false), "continue_final_message": true}),
+        ] {
+            assert_eq!(
+                lower(body.clone(), &settings).err(),
+                Some("continue_final_message"),
+                "{body}"
+            );
+        }
+        assert!(lower(json!({"messages": messages(false)}), &settings).is_ok());
     }
 
     /// An `n` outside Python's `[1, OPENAI_MAX_N]` goes to the engine, whose

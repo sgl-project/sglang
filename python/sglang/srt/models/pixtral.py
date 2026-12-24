@@ -712,7 +712,13 @@ class PixtralHFMLP(nn.Module):
 
 
 class VisionLanguageAdapter(nn.Module):
-    def __init__(self, args: VisionEncoderArgs, dim: int, use_tp: bool = False):
+    def __init__(
+        self,
+        args: VisionEncoderArgs,
+        dim: int,
+        gelu_approximate: str = "none",
+        use_tp: bool = False,
+    ):
         super().__init__()
         assert isinstance(args, VisionEncoderArgs)
         attn_tp_size = get_parallel().attn_tp_size if use_tp else 1
@@ -726,7 +732,7 @@ class VisionLanguageAdapter(nn.Module):
                 parallel_group="attn_tp",
                 prefix="vision_language_adapter.w_in",
             )
-            self.gelu = nn.GELU()
+            self.gelu = nn.GELU(approximate=gelu_approximate)
             self.w_out = RowParallelLinear(
                 dim,
                 dim,
@@ -741,7 +747,7 @@ class VisionLanguageAdapter(nn.Module):
                 dim,
                 bias=args.adapter_bias,
             )
-            self.gelu = nn.GELU()
+            self.gelu = nn.GELU(approximate=gelu_approximate)
             self.w_out = nn.Linear(dim, dim, bias=args.adapter_bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
