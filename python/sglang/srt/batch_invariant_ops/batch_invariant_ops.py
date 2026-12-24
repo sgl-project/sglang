@@ -11,7 +11,7 @@ import triton.language as tl
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.deep_gemm_wrapper.configurer import ENABLE_JIT_DEEPGEMM
-from sglang.srt.utils import is_gfx95_supported, is_npu
+from sglang.srt.utils import is_gfx95_supported, is_hip, is_npu
 from sglang.srt.utils.common import calc_diff
 from sglang.srt.utils.device import (
     get_device_core_count,
@@ -21,6 +21,7 @@ from sglang.srt.utils.device import (
 from .flashinfer_support import flashinfer_bi_supported
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 _is_gfx95 = is_gfx95_supported()
 if _is_npu:
     import torch_npu
@@ -93,6 +94,7 @@ def matmul_kernel_persistent(
     stride_bn,
     stride_cm,
     stride_cn,
+    stride_bias,
     BLOCK_SIZE_M: tl.constexpr,  #
     BLOCK_SIZE_N: tl.constexpr,  #
     BLOCK_SIZE_K: tl.constexpr,  #
@@ -157,18 +159,25 @@ def matmul_kernel_persistent(
             offs_cn = offs_cn.to(tl.int64)
         c_ptrs = c_ptr + stride_cm * offs_cm[:, None] + stride_cn * offs_cn[None, :]
         c_mask = (offs_cm[:, None] < M) & (offs_cn[None, :] < N)
-        if HAS_BIAS:
-            bias_ptrs = bias_ptr + offs_cn
-            bias = tl.load(bias_ptrs, mask=offs_cn < N, other=0.0).to(tl.float32)
-            accumulator += bias
-        if c_ptr.dtype.element_ty == tl.float8e4nv:
-            c = accumulator.to(tl.float8e4nv)
-        elif c_ptr.dtype.element_ty == tl.bfloat16:
+        if c_ptr.dtype.element_ty == tl.bfloat16:
+            # Round to BF16 before adding BF16 bias so fused bias matches the
+            # post-GEMM `out += bias` semantics of the DeepGEMM and FlashInfer paths.
             c = accumulator.to(tl.bfloat16)
-        elif c_ptr.dtype.element_ty == tl.float32:
-            c = accumulator.to(tl.float32)
+            if HAS_BIAS:
+                bias_ptrs = bias_ptr + offs_cn * stride_bias
+                bias = tl.load(bias_ptrs, mask=offs_cn < N, other=0.0).to(tl.bfloat16)
+                c = c + bias[None, :]
         else:
-            c = accumulator.to(tl.float16)
+            if HAS_BIAS:
+                bias_ptrs = bias_ptr + offs_cn * stride_bias
+                bias = tl.load(bias_ptrs, mask=offs_cn < N, other=0.0).to(tl.float32)
+                accumulator += bias
+            if c_ptr.dtype.element_ty == tl.float8e4nv:
+                c = accumulator.to(tl.float8e4nv)
+            elif c_ptr.dtype.element_ty == tl.float32:
+                c = accumulator.to(tl.float32)
+            else:
+                c = accumulator.to(tl.float16)
         tl.store(c_ptrs, c, mask=c_mask)
 
 
@@ -259,12 +268,179 @@ def _matmul_persistent_triton(
         b.stride(1),  #
         c.stride(0),
         c.stride(1),  #
+        bias.stride(0) if bias is not None else 0,
         NUM_SMS=NUM_SMS,  #
-        A_LARGE=a.numel() > 2**31,
-        B_LARGE=b.numel() > 2**31,
-        C_LARGE=c.numel() > 2**31,
+        A_LARGE=(
+            (M - 1) * abs(a.stride(0)) + (K - 1) * abs(a.stride(1)) >= 2**31
+            if M > 0 and K > 0
+            else False
+        ),
+        B_LARGE=(
+            (K - 1) * abs(b.stride(0)) + (N - 1) * abs(b.stride(1)) >= 2**31
+            if K > 0 and N > 0
+            else False
+        ),
+        C_LARGE=c.numel() >= 2**31,
         HAS_BIAS=bias is not None,
         **configs[a.dtype],
+    )
+    return c
+
+
+_SMALL_K_BF16_MAX_K = 256
+
+
+@triton.jit
+def _matmul_small_k_bf16_kernel(
+    a_ptr,
+    b_ptr,
+    c_ptr,
+    bias_ptr,
+    M,
+    N,
+    K,
+    stride_am,
+    stride_ak,
+    stride_bk,
+    stride_bn,
+    stride_cm,
+    stride_cn,
+    stride_bias,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    A_LARGE: tl.constexpr,
+    B_LARGE: tl.constexpr,
+    C_LARGE: tl.constexpr,
+):
+    # 1D flattened tile grid avoids the 65535 CUDA gridDim.y limit.
+    # BLOCK_M <= 32 keeps lowering on warp-level mma.sync.aligned.m16n8k16 across
+    # all M and all NVIDIA CUDA architectures (SM80/SM90/SM100/SM103/SM120),
+    # keeping K-reduction bitwise invariant across tile shapes and identical to
+    # the unsplit FlashInfer/DeepGEMM BF16 kfold class.
+    pid = tl.program_id(0)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    pid_m = pid // num_pid_n
+    pid_n = pid % num_pid_n
+
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    if A_LARGE or C_LARGE:
+        offs_m = offs_m.to(tl.int64)
+    if B_LARGE or C_LARGE:
+        offs_n = offs_n.to(tl.int64)
+    mask_m = offs_m < M
+    mask_n = offs_n < N
+
+    offs_k_base = tl.arange(0, BLOCK_K)
+    if A_LARGE or B_LARGE:
+        offs_k_base = offs_k_base.to(tl.int64)
+
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        k = k0 + offs_k_base
+        mask_k = k < K
+        a = tl.load(
+            a_ptr + offs_m[:, None] * stride_am + k[None, :] * stride_ak,
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        )
+        b = tl.load(
+            b_ptr + k[:, None] * stride_bk + offs_n[None, :] * stride_bn,
+            mask=mask_k[:, None] & mask_n[None, :],
+            other=0.0,
+        )
+        acc = tl.dot(a, b, acc)
+
+    # Round accumulator to BF16 before adding BF16 bias to match post-GEMM
+    # `out += bias` bitwise.
+    bias = tl.load(bias_ptr + offs_n * stride_bias, mask=mask_n, other=0.0).to(
+        tl.bfloat16
+    )
+    c = acc.to(tl.bfloat16) + bias[None, :]
+    tl.store(
+        c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+        c,
+        mask=mask_m[:, None] & mask_n[None, :],
+    )
+
+
+def _can_use_small_k_bf16_triton(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    out_dtype: torch.dtype,
+    bias: torch.Tensor | None,
+) -> bool:
+    # Depends only on device, dtypes, weight shape (K, N), and bias shape/dtype,
+    # never on M or A contiguity, so batch invariance holds across every M and
+    # strided A slices (e.g. Mamba-1 dt_proj) are read directly with zero copy.
+    K, N = b.shape
+    return (
+        a.is_cuda
+        and b.is_cuda
+        and not _is_hip
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and out_dtype == torch.bfloat16
+        and bias is not None
+        and bias.is_cuda
+        and bias.dtype == torch.bfloat16
+        and bias.dim() == 1
+        and bias.shape[0] == N
+        and 0 < K <= _SMALL_K_BF16_MAX_K
+        and N > 0
+        and b.device == a.device
+        and bias.device == a.device
+    )
+
+
+def _matmul_small_k_bf16_triton(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    bias: torch.Tensor,
+) -> torch.Tensor:
+    M, K = a.shape
+    N = b.shape[1]
+    c = torch.empty((M, N), device=a.device, dtype=torch.bfloat16)
+    if M == 0:
+        return c
+
+    if M <= 16:
+        if N <= 2048:
+            block_m, block_n, num_warps, num_stages = 16, 32, 2, 2
+        else:
+            block_m, block_n, num_warps, num_stages = 16, 64, 4, 2
+    elif M <= 256 or N < 1024:
+        block_m, block_n, num_warps, num_stages = 32, 64, 4, 3
+    else:
+        block_m, block_n, num_warps, num_stages = 32, 128, 4, 3
+
+    grid = (triton.cdiv(M, block_m) * triton.cdiv(N, block_n),)
+    stride_am, stride_ak = a.stride(0), a.stride(1)
+    stride_bk, stride_bn = b.stride(0), b.stride(1)
+    _matmul_small_k_bf16_kernel[grid](
+        a,
+        b,
+        c,
+        bias,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bk,
+        stride_bn,
+        c.stride(0),
+        c.stride(1),
+        bias.stride(0),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=64,
+        A_LARGE=(M - 1) * abs(stride_am) + (K - 1) * abs(stride_ak) >= 2**31,
+        B_LARGE=(K - 1) * abs(stride_bk) + (N - 1) * abs(stride_bn) >= 2**31,
+        C_LARGE=M * N >= 2**31,
+        num_warps=num_warps,
+        num_stages=num_stages,
     )
     return c
 
@@ -566,6 +742,9 @@ def matmul_persistent(
     K, N = b.shape
     out_dtype = out_dtype or a.dtype
 
+    if _can_use_small_k_bf16_triton(a, b, out_dtype, bias):
+        return _matmul_small_k_bf16_triton(a=a, b=b, bias=bias)
+
     if _can_use_flashinfer_mm_bf16(a, b, out_dtype):
         return _matmul_persistent_flashinfer(a=a, b=b, bias=bias)
 
@@ -579,7 +758,10 @@ def matmul_persistent(
         and ENABLE_JIT_DEEPGEMM
         and (a.dtype == torch.bfloat16)
         and (b.dtype == torch.bfloat16)
-        and a.is_contiguous()
+        # Check strides explicitly rather than a.is_contiguous(), which is True
+        # for M=1 strided views (e.g. stride=(80, 1)) and False for M>1.
+        and a.stride(1) == 1
+        and a.stride(0) == K
         and b.transpose(0, 1).is_contiguous()
         and N >= MIN_DEEPGEMM_DIM
         and deepgemm_tma_aligned
