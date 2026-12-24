@@ -3,6 +3,7 @@
 Checkpoint: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16-DFlash-NVFP4.
 """
 
+import itertools
 import unittest
 from unittest.mock import patch
 
@@ -10,6 +11,7 @@ import torch
 from torch import nn
 from transformers import Qwen3Config
 
+from sglang.srt.environ import envs
 from sglang.srt.models.dflash import DFlashDraftModel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
@@ -21,13 +23,13 @@ class TestDFlashHeadWeights(CustomTestCase):
     def setUp(self):
         self.enterContext(published_topology())
 
-    def make_model(self):
+    def make_model(self, *, num_context_features=1):
         config = Qwen3Config(
             hidden_size=8,
             num_hidden_layers=1,
             vocab_size=64,
             has_own_lm_head=True,
-            dflash_config={"target_layer_ids": [0]},
+            dflash_config={"target_layer_ids": list(range(num_context_features))},
         )
         with patch.object(DFlashDraftModel, "decoder_layer_cls") as layer_cls:
             layer_cls.return_value = nn.Module()
@@ -93,6 +95,33 @@ class TestDFlashHeadWeights(CustomTestCase):
     def test_declared_head_cannot_remain_uninitialized(self):
         with self.assertRaisesRegex(ValueError, "missing head weights"):
             self.make_model().load_weights([])
+
+    def test_owned_head_loads_tp_split_fc(self):
+        """Each TP rank must load its rows from the full FC even with an owned head."""
+        self.enterContext(envs.SGLANG_OPT_DFLASH_TP_AUX_FC.override(True))
+        self.enterContext(patch("sglang.srt.models.dflash._is_cuda", False))
+        fc = torch.arange(8 * 24, dtype=torch.float32).reshape(8, 24)
+        head = torch.arange(512, dtype=torch.float32).reshape(64, 8)
+
+        for rank, prefix in itertools.product((0, 1), ("", "model.", "encoder.")):
+            with (
+                self.subTest(rank=rank, prefix=prefix),
+                published_topology(tp_size=2, ranks={"world_rank": rank}),
+            ):
+                model = self.make_model(num_context_features=3)
+                name = prefix + "fc.weight"
+                local_fc = fc.chunk(2)[rank]
+                local_head = head.chunk(2)[rank]
+                model.load_weights([(name, fc), ("lm_head.weight", head)])
+                torch.testing.assert_close(model.fc.weight, local_fc)
+                torch.testing.assert_close(model.own_lm_head.weight, local_head)
+
+                model.load_weights([(name, -fc)])
+                torch.testing.assert_close(model.fc.weight, -local_fc)
+                torch.testing.assert_close(model.own_lm_head.weight, local_head)
+
+                with self.assertRaisesRegex(ValueError, r"fc\.weight shape mismatch"):
+                    model.load_weights([(name, local_fc)])
 
 
 if __name__ == "__main__":
