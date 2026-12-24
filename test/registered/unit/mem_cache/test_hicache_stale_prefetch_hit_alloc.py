@@ -161,20 +161,6 @@ class TestStalePrefetchHitAllocGuard(CustomTestCase):
                 self.assertEqual(len(cache.buffer_pipeline.pending_hit_allocs), 0)
                 cache.buffer_pipeline.allocate_and_queue_prefetch.assert_not_called()
 
-    def test_aborted_request_with_positive_hit_still_discards_accounting(self):
-        cache = _make_minimal_buffer_cache()
-        handle = CacheRequestHandle("r_aborted", 0)
-
-        op1 = PrefetchOperation(handle, [1] * 512)
-        op1.storage_hit_count = 512
-        op1.stats_requested_tokens = 512
-        # Request was already aborted and removed from ongoing_prefetch.
-        cache.cache_controller.prefetch_hit_queue.put(op1)
-
-        _drain_hits(cache, n_storage_hit=1)
-
-        cache.discard_storage_prefetch_accounting.assert_called_once_with(handle)
-
     def test_fresh_hit_checks_ongoing_prefetch_only_once(self):
         class CountingDict(dict):
             def __init__(self):

@@ -263,6 +263,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "speculative_moe_a2a_backend",
                     "disable_shared_experts_fusion",
                     "kv_cache_dtype",
+                    "indexer_kv_cache_dtype",
                     "reasoning_parser",
                     "tool_call_parser",
                     "default_chat_template_kwargs",
@@ -2523,6 +2524,28 @@ class TestQwen3VLHopperServingOverrides(CustomTestCase):
         )
         self.assertEqual(envs.SGLANG_VLM_CACHE_SIZE_MB.get(), 0)
         self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+    @patch.object(
+        qwen3_vl_module,
+        "large_hopper_qwen3_vl_model_type",
+        return_value="qwen3_vl",
+    )
+    def test_only_the_gpu_embedding_cache_gives_up_cuda_ipc(self, _mock_model_type):
+        """The preprocess cache holds host copies, so turning it on keeps the
+        GPU feature transport; the GPU embedding cache still turns it off."""
+        updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(
+            self._args(mm_preprocess_cache_size_mb=4096), None
+        )
+        self.assertEqual(updates["mm_feature_transport"], "cuda_ipc")
+        self.assertEqual(envs.SGLANG_MM_FEATURE_CACHE_MB.get(), 3 * 1024)
+
+        envs.SGLANG_MM_FEATURE_CACHE_MB.clear()
+        envs.SGLANG_VLM_CACHE_SIZE_MB.set(1024)
+        updates = qwen3_vl_module._qwen3vl_hopper_serving_overrides(
+            self._args(mm_preprocess_cache_size_mb=4096), None
+        )
+        self.assertNotIn("mm_feature_transport", updates)
+        self.assertFalse(envs.SGLANG_MM_FEATURE_CACHE_MB.is_set())
 
 
 def _sm100_head_dim_model_config(head_dim, v_head_dim=None, *, swa_head_dim=None):

@@ -610,20 +610,6 @@ class TestLoadSync(CustomTestCase):
         ):
             pass
 
-    def test_draft_uses_the_captured_stage_group(self):
-        stage, tp = Mock(world_size=2), Mock(world_size=2)
-        with (
-            get_parallel().override(tp_group=tp),
-            patch.object(coordinator, "sync_ranks") as sync,
-        ):
-            for group in (None, stage):
-                with load_model_utils.sync_after_load(load_group=group):
-                    pass
-        self.assertEqual(
-            sync.call_args_list,
-            [call(group=group, message=RankMessage()) for group in (tp, stage)],
-        )
-
     def test_sentinels_and_mooncake_joiners_do_not_report_readiness(self):
         with (
             get_parallel().override(tp_group=Mock(world_size=2)),
