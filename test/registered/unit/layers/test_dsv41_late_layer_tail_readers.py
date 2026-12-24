@@ -360,10 +360,12 @@ class TestDecoderReplayDpAdmission(CustomTestCase):
             attn_cp_size=1,
             dcp_size=1,
             enable_prefill_cp=False,
+            cp_strategy=None,
             enable_return_hidden_states=False,
             ep_join_mode=None,
             moe_a2a_backend=a2a,
             enable_decoder_swa_bounded_replay=replay,
+            enable_decoder_tail_cuda_graph=None,
         )
         model_config = SimpleNamespace(
             hf_config=SimpleNamespace(model_type="deepseek_v41")
