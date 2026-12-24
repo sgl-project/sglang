@@ -56,7 +56,7 @@ from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
 from sglang.srt.mem_cache.dsv41_request_window import RequestWindowSpec, WindowLayout
 from sglang.srt.mem_cache.registry import create_unified_radix_cache
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.speculative.ragged_verify import RaggedVerifyMode
+from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout, RaggedVerifyMode
 
 
 class TestDraftRingLayout(CustomTestCase):
@@ -200,7 +200,7 @@ def _replay_decode_rows(batch, live):
     )
     _seed_graph_index_page_tables(backend, bs=len(live), cols=1)
     backend._init_dsv41_graph_metadata(
-        metadata, bs=len(live), tokens_per_req=1, device="cpu", num_tokens=len(live)
+        metadata, bs=len(live), device="cpu", num_tokens=len(live)
     )
     backend.forward_metadata = metadata
     ctx = SimpleNamespace(
@@ -1322,9 +1322,7 @@ class TestGraphBuffers(CustomTestCase):
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=4, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=4, tokens_per_req=1, device="cpu", num_tokens=4
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
 
         # Decode bucket: one row per request, tail filled with the skip sentinel.
         self.assertEqual(metadata.c1_loc.shape, (4,))
@@ -1345,9 +1343,7 @@ class TestGraphBuffers(CustomTestCase):
         indices = metadata.dsv41_win_sparse_indices
         lengths = metadata.dsv41_win_topk_length
         lengths.fill_(3)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=4, tokens_per_req=1, device="cpu", num_tokens=4
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=4, device="cpu", num_tokens=4)
         self.assertIs(metadata.dsv41_win_sparse_indices, indices)
         self.assertIs(metadata.dsv41_win_topk_length, lengths)
         self.assertTrue((lengths == 3).all())
@@ -1361,9 +1357,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         # ratio 2 pages at the full granule (k=1): its slice aliases the shared
         # graph buffer's storage, never the block-table alias.
         self.assertIsNot(metadata.c2_index_page_table, block_tables)
@@ -1382,9 +1376,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         c1_pt_before = metadata.c1_index_page_table
         batch = _batch(positions=[1], out_cache_loc=[201], seq_lens=[2], batch_size=1)
         backend.forward_metadata = metadata
@@ -1420,9 +1412,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         self.assertIs(metadata.c1_page_table, block_tables)
         self.assertIs(metadata.c2_page_table, block_tables)
 
@@ -1436,9 +1426,7 @@ class TestGraphBuffers(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=1, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=1, tokens_per_req=1, device="cpu", num_tokens=1
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=1, device="cpu", num_tokens=1)
         # The parent's replay refresh rewrites the shared table in place.
         block_tables[0, 0] = 9
         backend.forward_metadata = metadata
@@ -1463,9 +1451,7 @@ class TestGraphBuffers(CustomTestCase):
         )
         metadata.kernel_metadata = {}
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=2, device="cpu", num_tokens=2)
         loc_before = metadata.c1_loc
         win_before = metadata.dsv41_win_sparse_indices
 
@@ -1524,7 +1510,7 @@ class TestGraphBuffers(CustomTestCase):
                     )
                     _seed_graph_index_page_tables(backend, bs=bs, cols=2)
                     backend._init_dsv41_graph_metadata(
-                        metadata, bs, width, "cpu", num_tokens=bs * width
+                        metadata, bs, "cpu", num_tokens=bs * width
                     )
 
     def test_a3_graph_metadata_sizes_dynamically_and_updates_in_place(self):
@@ -1556,9 +1542,7 @@ class TestGraphBuffers(CustomTestCase):
                         actual_seq_lengths_kv=torch.tensor([16], dtype=torch.int32),
                         kernel_metadata={},
                     )
-                    backend._init_dsv41_graph_metadata(
-                        meta_bs1, 1, 1, "cpu", num_tokens=1
-                    )
+                    backend._init_dsv41_graph_metadata(meta_bs1, 1, "cpu", num_tokens=1)
 
                     self.assertEqual(set(meta_bs1.kernel_metadata), set(expected_keys))
                     self.assertEqual(len(produced), 3)
@@ -1582,9 +1566,7 @@ class TestGraphBuffers(CustomTestCase):
                         actual_seq_lengths_kv=torch.tensor([32, 48], dtype=torch.int32),
                         kernel_metadata={},
                     )
-                    backend._init_dsv41_graph_metadata(
-                        meta_bs2, 2, 1, "cpu", num_tokens=2
-                    )
+                    backend._init_dsv41_graph_metadata(meta_bs2, 2, "cpu", num_tokens=2)
 
                     self.assertEqual(len(produced), 3)
                     for k, expected in zip(expected_keys, produced):
@@ -2573,7 +2555,6 @@ class TestKernelMetadataBuilders(CustomTestCase):
         backend._init_dsv41_graph_metadata(
             metadata,
             bs=bs,
-            tokens_per_req=tokens_per_req,
             device="cpu",
             num_tokens=bs * tokens_per_req,
         )
@@ -2713,9 +2694,7 @@ class TestKernelMetadataBuilders(CustomTestCase):
             kernel_metadata={},
         )
         _seed_graph_index_page_tables(backend, bs=2, cols=2)
-        backend._init_dsv41_graph_metadata(
-            metadata, bs=2, tokens_per_req=1, device="cpu", num_tokens=2
-        )
+        backend._init_dsv41_graph_metadata(metadata, bs=2, device="cpu", num_tokens=2)
         backend.forward_metadata = metadata
 
         out = backend._dsv41_index_kernel_metadata(self._batch())
@@ -3018,7 +2997,6 @@ class TestVerifyGraphRefresh(CustomTestCase):
         backend._init_dsv41_graph_metadata(
             metadata,
             bs=bs,
-            tokens_per_req=tokens_per_req,
             device="cpu",
             num_tokens=n_tok,
         )
@@ -3220,6 +3198,97 @@ class TestVerifyGraphRefresh(CustomTestCase):
         self.assertEqual(metadata.dsv41_win_topk_length.tolist(), [[0]] * 6)
         self.assertEqual(metadata.start_pos.tolist(), [0, 0])
         self.assertEqual(metadata.seqused.tolist(), [0, 0])
+
+    def test_compact_verify_device_trimmed_avoids_host_mirror_and_uses_device_lens(
+        self,
+    ):
+        backend = _low_ratio_backend()
+        backend._is_dspark_algorithm = True
+        backend._is_dspark_draft_worker = False
+        backend._dsv4_has_c4 = False
+        backend._dsv4_has_c128 = False
+        backend._dsv4_graph_tokens_per_req = 4
+        metadata = self._graph_metadata(backend, bs=3, tokens_per_req=2)
+        metadata.actual_seq_lengths_q_pa = torch.zeros(4, dtype=torch.int32)
+        metadata.seq_lens_cpu_int = torch.tensor([99, 99, 99], dtype=torch.int32)
+        backend.forward_metadata = metadata
+
+        # Device-trimmed compact layout: verify_lens_cpu is None.
+        layout = RaggedVerifyLayout.from_verify_lens_device(
+            verify_lens=torch.tensor([2, 1], dtype=torch.int32),
+            graph_num_tokens=6,
+        )
+        # seq_lens_cpu carries the full-block upper bound (live + 4) from _run_ragged.
+        fb = SimpleNamespace(
+            forward_mode=_Mode("target_verify"),
+            actual_forward_mode=_Mode("target_verify"),
+            batch_size=3,
+            num_padding=1,
+            seq_lens=torch.tensor([10, 20, 0], dtype=torch.int32),
+            seq_lens_cpu=torch.tensor([14, 24, 99], dtype=torch.int32),
+            spec_info=SimpleNamespace(
+                live_seq_lens_cpu=torch.tensor([10, 20]),
+                draft_token_num=4,
+            ),
+            ragged_verify_layout=layout,
+            out_cache_loc=torch.tensor([100, 101, 200], dtype=torch.int64),
+        )
+        fb.forward_mode.is_idle = lambda: False
+        fb.actual_forward_mode.is_idle = lambda: False
+
+        ctx = backend._build_dsv4_graph_replay_ctx(fb)
+        self.assertIsNone(ctx.effective_verify_lens_cpu)
+        self.assertEqual(ctx.verify_lens.tolist(), [2, 1, 0])
+        self.assertEqual(ctx.live_seq_lens.tolist(), [10, 20, 0])
+        # Host upper bound stays available for page-table sizing (ghost zeroed).
+        self.assertEqual(ctx.final_seq_lens_cpu.tolist(), [14, 24, 0])
+
+        with patch.object(
+            backend, "_seq_lens_cpu_int_view", side_effect=AssertionError("D2H")
+        ):
+            backend._refresh_graph_seq_metadata(ctx)
+        # Exact device-side final lengths: live + verify_lens (ghost clamped to 1).
+        self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), [12, 21, 1])
+        self.assertIsNone(metadata.seq_lens_cpu_int)
+        # QLI kv_lens falls back to the exact device actual_seq_lengths_kv.
+        self.assertEqual(backend._dsv41_qli_kv_lens(fb).tolist(), [12, 21, 1])
+
+    def test_mirrorless_seq_metadata_skips_host_mirror_copy(self):
+        backend = _low_ratio_backend()
+        for mode_name, is_verify in (("decode", False), ("target_verify", True)):
+            with self.subTest(mode=mode_name):
+                metadata = self._graph_metadata(
+                    backend, bs=2, tokens_per_req=3 if is_verify else 1
+                )
+                metadata.seq_lens_cpu_int = torch.tensor([99, 99], dtype=torch.int32)
+                live = torch.tensor([6, 0], dtype=torch.int32)
+                final = torch.tensor([9, 0] if is_verify else [6, 0], dtype=torch.int32)
+                ctx = SimpleNamespace(
+                    fm=metadata,
+                    graph_mode=_Mode(mode_name),
+                    mirrorless=True,
+                    bs=2,
+                    raw_bs=1,
+                    tokens_per_bs=3 if is_verify else 1,
+                    device=torch.device("cpu"),
+                    is_idle_replay=False,
+                    ragged_layout=None,
+                    verify_lens=None,
+                    effective_verify_lens_cpu=None,
+                    live_seq_lens=live,
+                    live_seq_lens_cpu=live,
+                    final_seq_lens_cpu=final,
+                    forward_batch=SimpleNamespace(
+                        out_cache_loc=torch.tensor([300, 301, 302], dtype=torch.int64)
+                    ),
+                )
+                with patch.object(
+                    backend, "_seq_lens_cpu_int_view", side_effect=AssertionError("D2H")
+                ):
+                    backend._refresh_graph_seq_metadata(ctx)
+                self.assertIsNone(metadata.seq_lens_cpu_int)
+                expected_kv = [9, 1] if is_verify else [6, 1]
+                self.assertEqual(metadata.actual_seq_lengths_kv.tolist(), expected_kv)
 
     def test_decode_replay_leaves_the_verify_rows_alone(self):
         # Decode owns the shared scalars and the c{1,2} rows; the verify-only
