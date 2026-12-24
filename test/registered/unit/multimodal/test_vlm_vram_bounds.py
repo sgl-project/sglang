@@ -547,6 +547,18 @@ class _StubScheduler(scheduler_module.Scheduler):
         self.return_health_check_ipcs = []
         self.is_fully_idle = lambda **_kwargs: True
         self._rust_control_ack = lambda _req: None
+        self.kv_release_gate = None
+        self.metrics_reporter = SimpleNamespace(record_scheduler_active=lambda _t: None)
+        self.session_controller = SimpleNamespace(maybe_reap=lambda _now: None)
+        self.tree_cache = SimpleNamespace(linker=None)
+        self.enable_unified_cache_external_linker = False
+        self.flush_wrapper = SimpleNamespace(check_pending=lambda: None)
+        self.checkpoint_manager = SimpleNamespace(check_pending=lambda: None)
+        self.external_corpus_manager = None
+        self.enable_metrics = False
+        self.server_args = SimpleNamespace(enable_dp_attention=False)
+        self._poll_timeout_aborts = lambda: []
+        self.scheduler_stage_metrics = None
 
     def handle_generate_request(self, recv_req, *, mm_input_error=None):
         self.handled_generate.append((recv_req, recv_req.mm_inputs, mm_input_error))
@@ -784,6 +796,230 @@ class TestReceiveFeatureBudgetCudaIpc(CustomTestCase):
         self.assertIsNone(pp1.handled_generate[0][2])
         self.assertEqual(pp1.handled_generate[1][2], bad_req.mm_inputs.message)
         self.assertIsInstance(relayed.batch[1].mm_inputs, MMInputsProcessError)
+
+    def test_pp_relay_reflects_session_bos_strip_without_leaking_absolute_offsets(self):
+        """Session BOS stripping shifts turn-local offsets on recv_req.mm_inputs
+        before adjust_mm_offsets(copy_items=True) adds prefix_len; relayed items
+        keep the BOS-stripped turn-local offsets."""
+        from array import array as arr
+
+        from sglang.srt.session.session_controller import Session, SessionController
+
+        proxy = _FakeCudaIpcProxy(nbytes=40, value=3.0)
+        item = MultimodalDataItem(
+            modality=Modality.IMAGE,
+            hash=95,
+            pad_value=95,
+            feature=proxy,
+            offsets=[(2, 4)],
+        )
+        req = _make_tokenized_req(
+            "pp-session",
+            MultimodalProcessorOutput(
+                input_ids=[1, 10, 20, 30, 40],
+                padded_input_ids=[1, 10, 95, 95, 95],
+                mm_items=[item],
+            ),
+        )
+        req.input_ids = [1, 10, 20, 30, 40]
+        fake_tokenizer = SimpleNamespace(bos_token_id=1)
+
+        def _simulate_session_dispatch(dispatched_req):
+            # Mimic SessionController.create_req + adjust_mm_offsets(copy_items=True).
+            Session._strip_bos_token(dispatched_req, fake_tokenizer)
+            SessionController.adjust_mm_offsets(
+                100, dispatched_req.mm_inputs, arr("q", [0] * 104), copy_items=True
+            )
+
+        sched = _StubScheduler(on_dispatch=_simulate_session_dispatch)
+        sched.mm_feature_receive_budget = ReceiveFeatureBudget(
+            device_index=0, gpu_budget_bytes=1024
+        )
+
+        with (
+            get_parallel().override(pp_size=2, pp_rank=0, attn_tp_size=1, tp_size=1),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            sched._process_input_request(req)
+
+        # BOS was stripped from input_ids; relayed offsets match the stripped turn
+        # [(1, 3)] rather than original [(2, 4)] or absolute [(101, 103)].
+        self.assertEqual(req.input_ids, [10, 20, 30, 40])
+        self.assertIsInstance(req.mm_inputs, MultimodalProcessorOutput)
+        self.assertEqual(req.mm_inputs.mm_items[0].offsets, [(1, 3)])
+        self.assertEqual(req.mm_inputs.padded_input_ids, [10, 95, 95, 95])
+        # Local dispatched MultimodalInputs kept the absolute shifted offsets.
+        self.assertEqual(sched.dispatched_mm[0].mm_items[0].offsets, [(101, 103)])
+
+    def test_pp_held_requests_behind_pause_relay_materialization_error_to_pp1(self):
+        """Requests held behind PauseGenerationReqInput on PP0 are materialized
+        before PP relay so a host-room failure sends MMInputsProcessError to PP1
+        and aborts identically when PP0 later drains the pause."""
+        from sglang.srt.managers.io_struct import PauseGenerationReqInput
+        from sglang.srt.managers.scheduler_components.pause_state import PauseState
+
+        failing_proxy = _FakeCudaIpcProxy(nbytes=40, value=1.0)
+        bad_item = MultimodalDataItem(
+            modality=Modality.IMAGE, hash=99, pad_value=99, feature=failing_proxy
+        )
+        held_req = _make_tokenized_req(
+            "pp-held-fail",
+            MultimodalProcessorOutput(input_ids=[0, 1], mm_items=[bad_item]),
+        )
+        pause_req = PauseGenerationReqInput()
+
+        pp0 = _StubScheduler()
+        pp0.pause_state = PauseState()
+        pp0.request_receiver = SimpleNamespace(
+            recv_requests=lambda local_reqs=None: [pause_req, held_req]
+        )
+        pp0_budget = ReceiveFeatureBudget(device_index=0, gpu_budget_bytes=20)
+        pp0.mm_feature_receive_budget = pp0_budget
+
+        # Ingest [pause_req, held_req] with stop_at_pause=True; both stay held
+        # behind the pause while PP0 still relays the materialization failure.
+        with (
+            patch.object(
+                scheduler_module,
+                "get_disagg",
+                return_value=SimpleNamespace(enable_pd_role_switch=False),
+            ),
+            get_parallel().override(
+                pp_size=2,
+                pp_rank=0,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                tp_size=1,
+            ),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                pp0_budget, "_check_host_room", side_effect=RuntimeError("paused oom")
+            ),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            relayed = pp0.ingest_requests(stop_at_pause=True)
+        self.assertEqual(pp0.dispatched, [])
+
+        self.assertTrue(failing_proxy.released)
+        self.assertIsInstance(relayed[1].mm_inputs, MMInputsProcessError)
+        self.assertIn("paused oom", relayed[1].mm_inputs.message)
+
+        # When PP0 drains the held request after pause, it takes the same abort path.
+        drained = pp0.pause_state.take_inputs([], stop_at_pause=False)
+        with (
+            get_parallel().override(pp_size=2, pp_rank=0, attn_tp_size=1, tp_size=1),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            pp0._process_input_request(drained[1])
+        self.assertEqual(len(pp0.handled_generate), 1)
+        self.assertEqual(pp0.handled_generate[0][2], relayed[1].mm_inputs.message)
+
+        # PP1 also recognizes the relayed MMInputsProcessError and aborts identically.
+        pp1 = _StubScheduler()
+        pp1.mm_feature_receive_budget = ReceiveFeatureBudget(
+            device_index=0, gpu_budget_bytes=1024
+        )
+        with (
+            get_parallel().override(pp_size=2, pp_rank=1, attn_tp_size=1, tp_size=1),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+        ):
+            pp1._process_input_request(relayed[1])
+        self.assertEqual(len(pp1.handled_generate), 1)
+        self.assertEqual(pp1.handled_generate[0][2], relayed[1].mm_inputs.message)
+
+    def test_pp_kv_release_gate_generator_dispatches_and_relays_held_errors(self):
+        """process_input_requests must not exhaust a generator from kv_release_gate.admit()
+        and held requests must still relay materialization errors to later PP stages."""
+        admitted_req = _make_tokenized_req(
+            "pp-gate-ok",
+            MultimodalProcessorOutput(
+                input_ids=[1, 2],
+                mm_items=[
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        hash=101,
+                        pad_value=101,
+                        feature=_FakeCudaIpcProxy(nbytes=16, value=1.0),
+                    )
+                ],
+            ),
+        )
+        held_bad_req = _make_tokenized_req(
+            "pp-gate-held-bad",
+            MultimodalProcessorOutput(
+                input_ids=[3, 4],
+                mm_items=[
+                    MultimodalDataItem(
+                        modality=Modality.IMAGE,
+                        hash=102,
+                        pad_value=102,
+                        feature=_FakeCudaIpcProxy(nbytes=256, value=2.0),
+                    )
+                ],
+            ),
+        )
+
+        class _FakeKvReleaseGate:
+            def admit(self, recv_reqs):
+                # Yield only the first request as a one-shot generator; hold the second.
+                yield recv_reqs[0]
+
+        from sglang.srt.managers.scheduler_components.pause_state import PauseState
+
+        sched = _StubScheduler()
+        sched.kv_release_gate = _FakeKvReleaseGate()
+        sched.mm_feature_receive_budget = ReceiveFeatureBudget(
+            device_index=0, gpu_budget_bytes=64
+        )
+        sched.request_receiver = SimpleNamespace(
+            recv_requests=lambda local_reqs=None: [admitted_req, held_bad_req]
+        )
+        sched.pause_state = PauseState()
+
+        with (
+            patch.object(
+                scheduler_module,
+                "get_disagg",
+                return_value=SimpleNamespace(enable_pd_role_switch=False),
+            ),
+            get_parallel().override(
+                pp_size=2,
+                pp_rank=0,
+                attn_tp_size=1,
+                attn_tp_rank=0,
+                attn_cp_rank=0,
+                tp_size=1,
+            ),
+            patch("torch.cuda.current_device", return_value=0),
+            patch.object(
+                scheduler_module, "is_health_check_generate_req", return_value=False
+            ),
+            patch.object(
+                sched.mm_feature_receive_budget,
+                "_check_host_room",
+                side_effect=RuntimeError("host room exhausted"),
+            ),
+        ):
+            relayed = sched.ingest_requests(stop_at_pause=False)
+
+        # Admitted request was NOT dropped by premature generator consumption.
+        self.assertEqual(len(sched.dispatched_mm), 1)
+        self.assertIsInstance(relayed[0].mm_inputs, MultimodalProcessorOutput)
+        # Held request failed materialization and relays MMInputsProcessError.
+        self.assertIsInstance(relayed[1].mm_inputs, MMInputsProcessError)
+        self.assertIsInstance(held_bad_req.mm_inputs, MMInputsProcessError)
 
     def test_broadcast_mm_inputs_process_rejects_gpu_feature_transports(self):
         from sglang.srt.server_args import ServerArgs

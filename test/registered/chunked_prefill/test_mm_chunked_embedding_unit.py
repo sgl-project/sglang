@@ -1484,11 +1484,12 @@ def test_image_vit_chunking_splits_by_patch_budget_and_matches_unchunked(
 ):
     """Per-image ViT misses are partitioned by patch budget with bitwise-identical output."""
     monkeypatch.setattr(mm_schedule, "_is_hip", per_request)
-    # 5 images * 8192 patches each (grid [1, 64, 128]) -> under 16384 cap: [2, 2, 1].
+    # 6 images * 8192 patches each (grid [1, 64, 128]) -> under 16384 cap: [2, 2, 2];
+    # under default 40960 cap: [5, 1] (5 images stay unsplit, 6th splits).
     grid_8k = torch.tensor([[1, 64, 128]], dtype=torch.long)
-    items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(5)]
+    items = [_sized_image(i, i * 4, 3, grid=grid_8k) for i in range(6)]
     offsets = [item.offsets[0] for item in items]
-    total_len = 24
+    total_len = 28
     input_ids = torch.zeros(total_len, dtype=torch.long)
 
     def run_with_cap(cap):
@@ -1517,9 +1518,9 @@ def test_image_vit_chunking_splits_by_patch_budget_and_matches_unchunked(
     chunked_16k, calls_16k = run_with_cap(16384)
     chunked_default, calls_default = run_with_cap(None)
 
-    assert unchunked_calls == [5]
-    assert calls_16k == [2, 2, 1]
-    assert calls_default == [4, 1]
+    assert unchunked_calls == [6]
+    assert calls_16k == [2, 2, 2]
+    assert calls_default == [5, 1]
     assert (
         max(calls_default) * 8192 <= mm_schedule._DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL
     )
@@ -1632,11 +1633,18 @@ def test_image_vit_chunking_enforces_dp_encoder_per_rank_load_and_oversized_imag
     ) == [(0, 4)]
     assert lb_calls == 0
 
-    # Fits across 2 ranks in one call: exactly one DP LB call on the full batch.
+    # Fits across 2 ranks well within greedy LPT upper bound: zero planner LB calls.
     fit_two_ranks = [_sized_image(10 + i, i * 4, 3, grid=grid_8k) for i in range(6)]
     assert mm_schedule._partition_image_miss_chunks(
         fit_two_ranks, [3] * 6, 32768, dp_shards=2
     ) == [(0, 6)]
+    assert lb_calls == 0
+
+    # Tight fit at exact 2 * 16,384 boundary runs exactly one DP LB call on full batch.
+    tight_fit = [_sized_image(100 + i, i * 4, 3, grid=grid_8k) for i in range(4)]
+    assert mm_schedule._partition_image_miss_chunks(
+        tight_fit, [3] * 4, 16384, dp_shards=2
+    ) == [(0, 4)]
     assert lb_calls == 1
 
     # Uneven split: three 18,432-patch images fit 2 * 32,768 aggregate, but

@@ -2138,9 +2138,10 @@ class Envs:
     # Vision patches one encoder call takes per encoder rank (under
     # --mm-enable-dp-encoder, chunking enforces the per-rank limit using the DP
     # encoder's load-balanced rank assignment). For per-image batches, unset
-    # defaults to 32768 patches per rank to bound peak ViT activation memory and
-    # allocator fragmentation, while <= 0 disables per-image chunking without
-    # altering existing frame-group video packing.
+    # defaults to 40960 patches per rank to keep normal chunked-prefill batches
+    # unsplit while bounding peak ViT activation memory and allocator
+    # fragmentation on larger multi-image bursts; <= 0 disables per-image
+    # chunking without altering existing frame-group video packing.
     SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")

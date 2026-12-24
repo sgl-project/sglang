@@ -175,11 +175,10 @@ class TestVmmErrorConsensus(CustomTestCase):
 
     def test_one_cp_peer_failure_rejects_across_cp_when_attn_tp_size_is_one(self):
         with TemporaryDirectory() as directory:
-            torch.multiprocessing.spawn(
+            fork_ranks(
                 _agree_on_cp_errors,
                 args=(str(Path(directory) / "gloo-cp-init"),),
                 nprocs=2,
-                join=True,
             )
 
 

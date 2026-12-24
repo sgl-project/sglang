@@ -589,10 +589,12 @@ class PerImageRequestInfo:
 
 
 # Per-rank vision patch ceiling for per-image ViT batches when
-# SGLANG_MM_VIT_MAX_PATCHES_PER_CALL is unset. Four 1080p Qwen-VL images
-# (~32,640 patches) fully saturate modern ViT GEMMs while preventing multi-GiB
-# caching-allocator fragmentation across larger multi-image batch sizes.
-_DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL = 32768
+# SGLANG_MM_VIT_MAX_PATCHES_PER_CALL is unset. Five 1080p Qwen-VL images
+# (~40,800 patches) keep normal 8192-token chunked-prefill batches (up to 4
+# full images plus 1 boundary-overlapping image) in a single ViT call while
+# splitting larger multi-turn bursts that otherwise cause multi-GiB
+# caching-allocator fragmentation.
+_DEFAULT_IMAGE_VIT_MAX_PATCHES_PER_CALL = 40960
 
 
 def _image_vit_max_patches_per_rank() -> Optional[int]:
@@ -679,6 +681,18 @@ def _dp_chunk_peak_rank_load(
     return max(loads_per_gpu)
 
 
+def _dp_unpinned_fits_without_lb(
+    total: int, max_cost: int, max_patches_per_rank: int, dp_shards: int
+) -> bool:
+    """Upper bound on greedy least-loaded rank load when no item is pinned.
+
+    Before placing any item ``c``, the least-loaded rank holds at most
+    ``(total - c) // dp_shards``, so after placing ``c <= max_cost`` every rank
+    stays within ``(total + (dp_shards - 1) * max_cost) // dp_shards``.
+    """
+    return (total + (dp_shards - 1) * max_cost) // dp_shards <= max_patches_per_rank
+
+
 def _partition_dp_image_miss_chunks(
     patches: List[int],
     pinned: Optional[List[Optional[int]]],
@@ -692,15 +706,28 @@ def _partition_dp_image_miss_chunks(
     chunks: List[Tuple[int, int]] = []
     start = 0
     remaining_patches = total_patches
+
+    def _slice_fits(end_idx: int, slice_sum: int, slice_max: int) -> bool:
+        if slice_sum <= max_patches_per_rank:
+            return True
+        if slice_sum > max_aggregate:
+            return False
+        if pinned is None and _dp_unpinned_fits_without_lb(
+            slice_sum, slice_max, max_patches_per_rank, dp_shards
+        ):
+            return True
+        cand_pinned = pinned[start:end_idx] if pinned is not None else None
+        return (
+            _dp_chunk_peak_rank_load(patches[start:end_idx], cand_pinned, dp_shards)
+            <= max_patches_per_rank
+        )
+
     while start < n:
         if start == n - 1 or remaining_patches <= max_patches_per_rank:
             chunks.append((start, n))
             break
-        full_pinned = pinned[start:n] if pinned is not None else None
-        if (
-            remaining_patches <= max_aggregate
-            and _dp_chunk_peak_rank_load(patches[start:n], full_pinned, dp_shards)
-            <= max_patches_per_rank
+        if remaining_patches <= max_aggregate and _slice_fits(
+            n, remaining_patches, max(patches[start:n])
         ):
             chunks.append((start, n))
             break
@@ -709,24 +736,16 @@ def _partition_dp_image_miss_chunks(
         # prefix [start:end] (end < n) whose peak rank load stays within cap.
         end = start + 1
         prefix_sum = patches[start]
+        prefix_max = patches[start]
         while end < n - 1:
             next_end = end + 1
-            next_sum = prefix_sum + patches[end]
-            if next_sum <= max_patches_per_rank:
+            cost = patches[end]
+            next_sum = prefix_sum + cost
+            next_max = cost if cost > prefix_max else prefix_max
+            if _slice_fits(next_end, next_sum, next_max):
                 end = next_end
                 prefix_sum = next_sum
-                continue
-            if next_sum > max_aggregate:
-                break
-            cand_pinned = pinned[start:next_end] if pinned is not None else None
-            if (
-                _dp_chunk_peak_rank_load(
-                    patches[start:next_end], cand_pinned, dp_shards
-                )
-                <= max_patches_per_rank
-            ):
-                end = next_end
-                prefix_sum = next_sum
+                prefix_max = next_max
             else:
                 break
         chunks.append((start, end))

@@ -2810,8 +2810,21 @@ class Scheduler(
         if recv_reqs:
             # Count successful receive/broadcast time as active; empty polls stay idle.
             self.metrics_reporter.record_scheduler_active(recv_start_ns)
-        self.process_input_requests(recv_reqs)
-        return received_reqs
+        track_held_pp_relay = (
+            get_parallel().pp_size > 1
+            and get_parallel().pp_rank == 0
+            and self.mm_feature_receive_budget is not None
+        )
+        self._last_dispatched_req_ids = set() if track_held_pp_relay else None
+        try:
+            self.process_input_requests(recv_reqs)
+            if track_held_pp_relay:
+                return self._prepare_held_pp_relay_requests(
+                    received_reqs, self._last_dispatched_req_ids
+                )
+            return received_reqs
+        finally:
+            self._last_dispatched_req_ids = None
 
     def _process_input_request(self, recv_req) -> None:
         # Before any early exit, so every request releases its CUDA IPC pool slot.
@@ -2821,15 +2834,15 @@ class Scheduler(
                     get_device().gpu_id
                 )
 
-        pp_relay_mm_by_req = None
+        pp_relay_states = None
         vmm_errors = None
         if self.mm_feature_receive_budget is not None:
             if get_parallel().pp_size > 1:
-                pp_relay_mm_by_req = self._snapshot_mm_inputs_for_pp_relay(recv_req)
+                pp_relay_states = self._snapshot_mm_inputs_for_pp_relay(recv_req)
             vmm_errors = self._materialize_cuda_vmm_inputs(recv_req)
-            if pp_relay_mm_by_req:
-                pp_relay_mm_by_req = self._build_pp_relay_mm_inputs(
-                    pp_relay_mm_by_req, vmm_errors
+            if pp_relay_states:
+                pp_relay_states = self._capture_pp_relay_states(
+                    pp_relay_states, vmm_errors
                 )
 
         try:
@@ -2869,8 +2882,13 @@ class Scheduler(
                 else:
                     self.send_control_output(output, recv_req)
         finally:
-            if pp_relay_mm_by_req:
-                for tokenized_req, relay_mm in pp_relay_mm_by_req:
+            if pp_relay_states:
+                # Build relay payloads after dispatch so turn-local mutations
+                # (e.g. session BOS stripping) stay aligned with input_ids while
+                # adjust_mm_offsets(copy_items=True) does not leak absolute offsets.
+                for tokenized_req, relay_mm in self._build_pp_relay_mm_inputs(
+                    pp_relay_states
+                ):
                     tokenized_req.mm_inputs = relay_mm
 
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_REQUESTS)
@@ -2893,8 +2911,11 @@ class Scheduler(
             if self.kv_release_gate is None
             else self.kv_release_gate.admit(recv_reqs)
         )
+        dispatched_ids = getattr(self, "_last_dispatched_req_ids", None)
         try:
             for recv_req in inputs:
+                if dispatched_ids is not None:
+                    dispatched_ids.add(id(recv_req))
                 self._process_input_request(recv_req)
             self._flush_linker_ingress_batch()
         finally:
@@ -3020,38 +3041,106 @@ class Scheduler(
         return snapshots
 
     @staticmethod
-    def _build_pp_relay_mm_inputs(snapshots, vmm_errors: Optional[List[Optional[str]]]):
-        """Build wire-compatible PP relay payloads from materialized ``mm_inputs``."""
-        relay_pairs = []
+    def _capture_pp_relay_states(snapshots, vmm_errors: Optional[List[Optional[str]]]):
+        """Capture materialized turn-local items before dispatch mutates ``local_mm``."""
+        states = []
         for idx, tokenized_req, relay_template in snapshots:
             err = vmm_errors[idx] if vmm_errors is not None else None
             if err is not None:
-                relay_pairs.append((tokenized_req, MMInputsProcessError(err)))
+                states.append((tokenized_req, relay_template, None, None, err))
                 continue
             local_mm = tokenized_req.mm_inputs
-            if isinstance(local_mm, MultimodalInputs):
-                relay_items = [
-                    msgspec.structs.replace(
-                        item,
-                        feature=None,
-                        precomputed_embeddings=None,
-                        model_specific_data={
-                            k: v
-                            for k, v in item.model_specific_data.items()
-                            if not isinstance(v, CudaIpcTensorTransportProxy)
-                        },
-                    )
-                    for item in local_mm.mm_items
-                ]
-                relay_pairs.append(
-                    (
-                        tokenized_req,
-                        msgspec.structs.replace(relay_template, mm_items=relay_items),
-                    )
+            assert isinstance(local_mm, MultimodalInputs)
+            states.append(
+                (tokenized_req, relay_template, local_mm, list(local_mm.mm_items), None)
+            )
+        return states
+
+    @staticmethod
+    def _build_pp_relay_mm_inputs(states):
+        """Build wire-compatible PP relay payloads from materialized turn-local items."""
+        relay_pairs = []
+        for tokenized_req, relay_template, local_mm, turn_local_items, err in states:
+            if err is not None:
+                relay_pairs.append((tokenized_req, MMInputsProcessError(err)))
+                continue
+            relay_items = [
+                msgspec.structs.replace(
+                    item,
+                    feature=None,
+                    precomputed_embeddings=None,
+                    model_specific_data={
+                        k: v
+                        for k, v in item.model_specific_data.items()
+                        if not isinstance(v, CudaIpcTensorTransportProxy)
+                    },
                 )
-            else:
-                relay_pairs.append((tokenized_req, local_mm))
+                for item in turn_local_items
+            ]
+            relay_pairs.append(
+                (
+                    tokenized_req,
+                    msgspec.structs.replace(
+                        relay_template,
+                        mm_items=relay_items,
+                        padded_input_ids=local_mm.padded_input_ids,
+                    ),
+                )
+            )
         return relay_pairs
+
+    @staticmethod
+    def _copy_req_with_relay_mm_inputs(recv_req, relay_by_id: Dict[int, Any]):
+        """Return a shallow request copy carrying wire-compatible relay ``mm_inputs``."""
+        if isinstance(
+            recv_req, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)
+        ):
+            return msgspec.structs.replace(
+                recv_req, mm_inputs=relay_by_id[id(recv_req)]
+            )
+        if isinstance(
+            recv_req,
+            (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput),
+        ):
+            return msgspec.structs.replace(
+                recv_req,
+                batch=[
+                    (
+                        msgspec.structs.replace(sub, mm_inputs=relay_by_id[id(sub)])
+                        if id(sub) in relay_by_id
+                        else sub
+                    )
+                    for sub in recv_req.batch
+                ],
+            )
+        return recv_req
+
+    def _prepare_held_pp_relay_requests(
+        self, received_reqs: List, dispatched_ids: Set[int]
+    ) -> List:
+        """Materialize PP0 requests held behind a pause/gate before relaying them so
+        failures propagate as ``MMInputsProcessError`` and raw proxies are not sent."""
+        if all(id(req) in dispatched_ids for req in received_reqs):
+            return received_reqs
+        relay_reqs = []
+        for req in received_reqs:
+            if id(req) in dispatched_ids:
+                relay_reqs.append(req)
+                continue
+            snapshots = self._snapshot_mm_inputs_for_pp_relay(req)
+            if not snapshots:
+                relay_reqs.append(req)
+                continue
+            vmm_errors = self._materialize_cuda_vmm_inputs(req)
+            states = self._capture_pp_relay_states(snapshots, vmm_errors)
+            relay_pairs = self._build_pp_relay_mm_inputs(states)
+            for tokenized_req, relay_mm in relay_pairs:
+                if isinstance(relay_mm, MMInputsProcessError):
+                    # Keep the same rejection on the held PP0 request for drain time.
+                    tokenized_req.mm_inputs = relay_mm
+            relay_by_id = {id(t_req): relay_mm for t_req, relay_mm in relay_pairs}
+            relay_reqs.append(self._copy_req_with_relay_mm_inputs(req, relay_by_id))
+        return relay_reqs
 
     def _vmm_error_consensus_groups(self) -> List:
         """CPU groups whose ranks share a request queue and must reject together."""
