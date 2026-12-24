@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import os
 import threading
 import time
 from types import SimpleNamespace
@@ -119,9 +120,11 @@ def test_auto_pipeline_group_sizes_matrix(sms, rows, heads, world, expected):
 @pytest.mark.parametrize(
     ("rows", "heads", "world", "expected"),
     [
-        # 2xB200 H3 (28 heads/rank): min(4, 28//4)=4 -> (7, 7, 7, 7)
-        (37760, 56, 2, (7, 7, 7, 7)),
-        # 2xB200 Wan 14B (20 heads/rank): min(4, 20//4)=4 -> (5, 5, 5, 5)
+        # 2xB200 H3 (28 heads/rank >= 24): world==2 caps at 2 groups -> (14, 14)
+        (37760, 56, 2, (14, 14)),
+        # 2xB200 48 heads (24 heads/rank >= 24): world==2 caps at 2 groups -> (12, 12)
+        (37760, 48, 2, (12, 12)),
+        # 2xB200 Wan 14B (20 heads/rank < 24): keeps min(4, 20//4)=4 -> (5, 5, 5, 5)
         (75600, 40, 2, (5, 5, 5, 5)),
         # 4xB200 H3 (14 heads/rank): min(4, 14//4)=3 -> (4, 5, 5) (all >= 4 heads, beats (7, 7) by 0.25s)
         (37760, 56, 4, (4, 5, 5)),
@@ -159,7 +162,15 @@ def test_sm100_auto_pipeline_caps_groups_to_avoid_cga_contention(
         sizes = _auto_pipeline_group_sizes(plan)
     assert sizes == expected
     if sizes:
-        assert len(sizes) <= ipc_a2a_multi._SM100_MAX_AUTO_PIPELINE_GROUPS
+        expected_cap = (
+            ipc_a2a_multi._SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS
+            if (
+                world == 2
+                and heads // world >= ipc_a2a_multi._SM100_WORLD2_TWO_GROUP_MIN_HEADS
+            )
+            else ipc_a2a_multi._SM100_MAX_AUTO_PIPELINE_GROUPS
+        )
+        assert len(sizes) <= expected_cap
         assert sum(sizes) == heads // world
         if heads // world >= 8:
             assert min(sizes) >= ipc_a2a_multi._SM100_MIN_GROUP_HEADS
@@ -167,13 +178,52 @@ def test_sm100_auto_pipeline_caps_groups_to_avoid_cga_contention(
         assert all(s * tiles >= ipc_a2a_multi._MIN_GROUP_WAVES * 148 for s in sizes)
 
 
+def test_sm100_world2_caps_high_head_auto_groups_and_preserves_other_shapes_and_archs():
+    # SM100 world=2 high local head count (hq_local=28 >= 24) caps at 2 groups,
+    # including GQA (preserving KV ratio), while hq_local=20 (< 24) stays unchanged.
+    plan_gqa = _plan(37760, (56, 28, 28), world=2)
+    assert _auto_pipeline_group_sizes(plan_gqa, sm_count=148, capability=(10, 0)) == (
+        14,
+        14,
+    )
+    plan_wan = _plan(75600, 40, world=2)
+    assert _auto_pipeline_group_sizes(plan_wan, sm_count=148, capability=(10, 0)) == (
+        5,
+        5,
+        5,
+        5,
+    )
+
+    # Non-SM100 architectures keep existing world=2 behavior untouched.
+    plan_h3 = _plan(37760, 56, world=2)
+    for cap in ((9, 0), (10, 3), (12, 0)):
+        assert (
+            _auto_pipeline_group_sizes(plan_h3, sm_count=148, capability=cap)
+            == (4,) * 7
+        )
+
+    # Explicit groups=4 override still overrides SM100 world=2 auto sizing.
+    q = torch.zeros(1, 18880, 56, 128, dtype=torch.bfloat16)
+    with (
+        mock.patch.object(torch.cuda, "current_device", return_value=0),
+        mock.patch.object(ipc_a2a_multi, "_sm_count", return_value=148),
+        mock.patch.object(ipc_a2a_multi, "_device_capability", return_value=(10, 0)),
+        mock.patch.object(IpcA2AMultiState, "_prebuild_group_copies"),
+    ):
+        st = IpcA2AMultiState()
+        st.world = 2
+        auto_plan = st._plan(q, q, q, (None, None, None), True, -1, False)
+        explicit_plan = st._plan(q, q, q, (None, None, None), True, 4, False)
+    assert auto_plan is not None and auto_plan.group_sizes == (14, 14)
+    assert explicit_plan is not None and explicit_plan.group_sizes == (7, 7, 7, 7)
+
+
 def test_serialize_group_attention_defaults_sm100_and_respects_override():
-    from sglang.multimodal_gen import envs
+    env_var = "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN"
+    unset_env = {k: v for k, v in os.environ.items() if k != env_var}
 
     with (
-        mock.patch.object(
-            envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", None
-        ),
+        mock.patch.dict(os.environ, unset_env, clear=True),
         mock.patch.object(torch.cuda, "is_available", return_value=True),
         mock.patch.object(torch.cuda, "current_device", return_value=0),
     ):
@@ -189,9 +239,7 @@ def test_serialize_group_attention_defaults_sm100_and_respects_override():
 
     for override in (False, True):
         with (
-            mock.patch.object(
-                envs, "SGLANG_DIFFUSION_ULYSSES_PIPELINE_SERIALIZE_ATTN", override
-            ),
+            mock.patch.dict(os.environ, {env_var: "1" if override else "0"}),
             mock.patch.object(torch.cuda, "is_available", return_value=True),
             mock.patch.object(torch.cuda, "current_device", return_value=0),
             mock.patch.object(

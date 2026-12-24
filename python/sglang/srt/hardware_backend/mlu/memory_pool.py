@@ -7,7 +7,9 @@ import torch_mlu_ops
 
 from sglang.kernels.ops.kvcache.mla_buffer_mlu import get_mla_kv_buffer_mlu
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.index_key_cache import IndexKeyCache
 from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
     MHATokenToKVPool,
     MLATokenToKVPool,
     unwrap_write_loc,
@@ -190,3 +192,130 @@ class MLUMLATokenToKVPool(MLATokenToKVPool):
             core_count=self.device_core_count,
         )
         return cache_k_nope, cache_k_rope
+
+
+class MLUDSATokenToKVPool(MLUMLATokenToKVPool, DSATokenToKVPool):
+    """BF16 latent KV and BF16 index keys with shared slot/page allocation."""
+
+    def __init__(self, *args, **kwargs):
+        if kwargs.get("dtype") != torch.bfloat16:
+            raise NotImplementedError("MLU DSA requires BF16 KV cache.")
+        if kwargs.get("index_kpool", 1) != 1:
+            raise NotImplementedError("MLU DSA requires index_kpool=1.")
+        super().__init__(*args, **kwargs)
+        # Prepare the normalized rotation once, before any Indexer graph capture.
+        matrix = torch.ones((1, 1), dtype=torch.bfloat16, device="cpu")
+        while matrix.shape[0] < self.index_head_dim:
+            matrix = torch.cat(
+                (
+                    torch.cat((matrix, matrix), dim=1),
+                    torch.cat((matrix, -matrix), dim=1),
+                ),
+                dim=0,
+            )
+        matrix.mul_(self.index_head_dim**-0.5)
+        self.indexer_hadamard_matrix = matrix.to(device=self.device).contiguous()
+
+    @staticmethod
+    def index_bytes_per_token_for(index_head_dim, use_fp4_indexer=False):
+        if use_fp4_indexer:
+            raise NotImplementedError("MLU DSA does not support FP4 index keys.")
+        return index_head_dim * torch.bfloat16.itemsize
+
+    def _create_buffers(self):
+        # Bypass the dense-only MLU guard. The MLA constructor calls this once;
+        # DSATokenToKVPool allocates index storage afterward.
+        DSATokenToKVPool._create_buffers(self)
+
+    def _create_index_key_cache(self):
+        return MLUDSAIndexKeyCache(pool=self, index_buf_size=self.index_buf_size)
+
+    def get_index_k_buffer(self, layer_id):
+        return self.index_key_cache.get_local_buffer(layer_id).view(
+            -1, 1, self.page_size, self.index_head_dim
+        )
+
+    def set_index_k_scale_buffer(
+        self,
+        layer_id: int,
+        loc: torch.Tensor,
+        index_k: torch.Tensor,
+        index_k_scale: torch.Tensor | None,
+    ) -> None:
+        """Store unquantized BF16 index keys; no scale buffer is needed."""
+        # Negative slots skip graph padding rows.
+        torch_mlu_ops.reshape_paged_cache(
+            k=index_k.unsqueeze(1).contiguous(),
+            v=None,
+            k_cache=self.get_index_k_buffer(layer_id),
+            v_cache=None,
+            slot_mapping=loc,
+        )
+
+    def get_device_pool_infos(self):
+        # The shared descriptor currently labels DSA index pages as quantized.
+        raise NotImplementedError("MLU BF16 DSA pool transfer is not supported yet.")
+
+
+class MLUDSAIndexKeyCache(IndexKeyCache):
+    """Reuse shared index-page ownership with the TMO BF16 storage ABI."""
+
+    def get_local_buffer(self, layer_id):
+        return super().get_local_buffer(layer_id).view(torch.bfloat16)
+
+    def get_k_and_scale(
+        self, layer_id, seq_lens, page_indices, seq_len_sum, max_seq_len
+    ):
+        lengths = seq_lens.tolist() if isinstance(seq_lens, torch.Tensor) else seq_lens
+        if sum(lengths) != seq_len_sum or max(lengths, default=0) > max_seq_len:
+            raise ValueError(
+                "MLU indexer sequence lengths do not match cache metadata."
+            )
+        requests = self.prepare_gather(lengths, page_indices)
+        return self.gather(layer_id, requests), None
+
+    def prepare_gather(
+        self, lengths: list[int], page_indices: torch.Tensor
+    ) -> list[tuple[int, torch.Tensor]]:
+        if len(page_indices) != len(lengths) or any(length < 0 for length in lengths):
+            raise ValueError("MLU indexer page tables must cover every request.")
+        page_size = self.pool.index_page_size
+        requests = []
+        for length, pages in zip(lengths, page_indices):
+            count = (length + page_size - 1) // page_size
+            if count > pages.numel():
+                raise ValueError("MLU indexer page table is shorter than the sequence.")
+            requests.append((length, pages[:count].long()))
+        return requests
+
+    def gather(
+        self, layer_id: int, requests: list[tuple[int, torch.Tensor]]
+    ) -> torch.Tensor:
+        cache = self.pool.get_index_k_buffer(layer_id)
+        head_dim = self.pool.index_head_dim
+        if len(requests) == 1:
+            length, pages = requests[0]
+            return cache.index_select(0, pages).view(-1, head_dim)[:length]
+
+        # Gather whole pages directly into packed K. The next request overwrites
+        # the unused tail of the previous request's last page.
+        page_size = self.pool.index_page_size
+        total = sum(length for length, _ in requests)
+        packed = cache.new_empty((total + page_size - 1, head_dim))
+        offset = 0
+        for length, pages in requests:
+            out = packed.narrow(0, offset, pages.numel() * page_size)
+            torch.index_select(cache, 0, pages, out=out.view(-1, *cache.shape[1:]))
+            offset += length
+        return packed[:total]
+
+    def store_quantized(self, layer_id, loc, index_k, index_k_scale):
+        raise NotImplementedError("MLU DSA stores unquantized BF16 index keys.")
+
+    def move(self, tgt_loc, src_loc):
+        for index, skip in enumerate(self.pool.skip_topk_layers):
+            if not skip:
+                cache = self.get_local_buffer(index + self.pool.start_layer).reshape(
+                    -1, self.pool.index_head_dim
+                )
+                cache[tgt_loc.long()] = cache[src_loc.long()]

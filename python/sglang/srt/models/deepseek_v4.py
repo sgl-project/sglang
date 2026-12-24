@@ -339,11 +339,8 @@ DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
 ]
 
 
-def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
-    if _is_xpu:
-        return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
-
-    return False
+def _use_fused_mhc_post_pre() -> bool:
+    return is_cross_layer_mhc_fusion_enabled() or _is_xpu
 
 
 # FlashInfer's mhc_pre_big_fuse only accepts these split-K counts.
@@ -2391,10 +2388,7 @@ class MQALayer(MqaAttentionBase):
         # a verify batch carrying several draft tokens per request is a shape it
         # already handles. Only the cache store differs between decode and
         # verify, and under fp8 that store takes the packed pair instead of bf16.
-        fuse_verify = (
-            envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get()
-            and forward_batch.forward_mode.is_target_verify()
-        )
+        fuse_verify = forward_batch.forward_mode.is_target_verify()
         # fp8 verify stores like decode: the kernel writes each token's ring row
         # (swa_loc) before attention, so no packed pair, kv copy or backend
         # scatter. Keyed off the caller's buffers the same way fuse_prefill is.
@@ -2912,16 +2906,6 @@ class MQALayer(MqaAttentionBase):
             and not forward_batch.forward_mode.is_decode_or_idle()
             and not forward_batch.forward_mode.is_target_verify()
         )
-        if unified_fp8_verify and not envs.SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY.get():
-            # The packed pair is produced by the fused norm+RoPE store; with that
-            # off the unfused arm hands the backend bf16 kv and the ring scatter
-            # dies on a dtype assert that says nothing about MTP.
-            raise NotImplementedError(
-                "fp8 two-pool unified_kv needs the fused verify store for "
-                "speculative decoding: set "
-                "SGLANG_OPT_FUSED_QK_NORM_ROPE_VERIFY=1, or run with "
-                "SGLANG_DSV4_UNIFIED_KV_FP8=0."
-            )
 
         tp_slice, q_padded, q_out, q_rope = slice(None), None, None, None
         k_nope, k_rope = None, None
@@ -3490,9 +3474,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         ) = make_hc_mixing_params(hc_mult, config.hidden_size)
         self.rms_norm_eps = config.rms_norm_eps
         self.dsa_enable_prefill_cp = is_dsa_enable_prefill_cp()
-        self.use_fused_mhc_post_pre = (
-            is_cross_layer_mhc_fusion_enabled() or _is_fused_mhc_post_pre_enabled_xpu()
-        )
+        self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
         # The fused post+pre boundary bakes in the same-sublayer pre-mix.
         self.hc_pre_from_prev_sublayer = config.hc_pre_from_prev_sublayer
         if self.hc_pre_from_prev_sublayer:
@@ -3629,10 +3611,7 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                         self._hc_ffn_bf16_parts = split_bf16_hc_weight(
                             self.hc_ffn_fn.data
                         )
-                        if (
-                            get_platform().device_sm == 103
-                            and envs.SGLANG_ENABLE_SM103_MHC_MIX.get()
-                        ):
+                        if get_platform().device_sm == 103:
                             from sglang.kernels.ops.layernorm.mhc_mix_sinkhorn_sm103 import (
                                 pack_hc_weight_sm103,
                             )
@@ -4234,10 +4213,7 @@ class DeepseekV4Model(nn.Module):
         )
 
         if not _is_cuda:
-            self.use_fused_mhc_post_pre = (
-                is_cross_layer_mhc_fusion_enabled()
-                or _is_fused_mhc_post_pre_enabled_xpu()
-            )
+            self.use_fused_mhc_post_pre = _use_fused_mhc_post_pre()
 
         self.dspark_layers_to_capture: Optional[List[int]] = None
 
