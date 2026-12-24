@@ -119,6 +119,7 @@ _FUSION_PROBE_LAYERS = 256
 _EXPERT_PROJS = ("gate_proj", "up_proj", "down_proj")
 _LINEAR_TARGET = "Linear"
 _SHARED_EXPERT_NAMES = ("shared_experts", "shared_expert")
+_FUSION_PROBE_BASES = ("model", "model.language_model", "language_model.model")
 _EXPERT_PROBE_TAILS = tuple(
     f"mlp.{expert}.{proj}"
     for expert in ("experts.0", *_SHARED_EXPERT_NAMES)
@@ -241,7 +242,7 @@ class CompressedTensorsConfig(QuantizationConfig):
                 if match is not None:
                     target_prefixes.add(match.group(1))
                 elif target.startswith("re:"):
-                    for base in ("model", "language_model.model"):
+                    for base in _FUSION_PROBE_BASES:
                         target_prefixes.update(
                             f"{base}.layers.{i}.mlp"
                             for i in range(_FUSION_PROBE_LAYERS)

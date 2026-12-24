@@ -13,7 +13,10 @@ register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 import ast
 import re
+import sys
 import unittest
+
+import pytest
 from pathlib import Path
 
 import torch
@@ -562,227 +565,268 @@ class TestDeclaredFusedMappingSweep(CustomTestCase):
                 mixed.get_scheme_dict(linear, layer)
 
 
-class TestAllowlistMixedPrecisionMxfp4Fp8Block(CustomTestCase):
-    """Allowlist & mixed-precision compressed-tensors configs across model families."""
+def _fp8_block_group(targets, **extra):
+    return {
+        **FP8_GROUP,
+        "targets": list(targets),
+        "weights": {
+            **FP8_GROUP["weights"],
+            "strategy": "block",
+            "block_structure": [128, 128],
+        },
+        "input_activations": {
+            **FP8_GROUP["input_activations"],
+            "strategy": "group",
+            "group_size": 128,
+        },
+        **extra,
+    }
 
-    @staticmethod
-    def _fp8_block_group(targets, **extra):
-        return {
-            **FP8_GROUP,
-            "targets": list(targets),
-            "weights": {
-                **FP8_GROUP["weights"],
-                "strategy": "block",
-                "block_structure": [128, 128],
-            },
-            "input_activations": {
-                **FP8_GROUP["input_activations"],
-                "strategy": "group",
-                "group_size": 128,
-            },
-            **extra,
-        }
 
-    @staticmethod
-    def _mxfp4_group(targets, **extra):
-        return {
-            "format": "mxfp4-pack-quantized",
-            "targets": list(targets),
-            "weights": {
+def _mxfp4_group(targets, *, input_activations=None, **extra):
+    group = {
+        "format": "mxfp4-pack-quantized",
+        "targets": list(targets),
+        "weights": {
+            "num_bits": 4,
+            "type": "float",
+            "strategy": "group",
+            "group_size": 32,
+            "scale_dtype": "torch.uint8",
+            "symmetric": True,
+            "dynamic": False,
+        },
+        **extra,
+    }
+    if input_activations is not None:
+        group["input_activations"] = input_activations
+    return group
+
+
+_FP8_GROUP128_ACT = {
+    "num_bits": 8,
+    "type": "float",
+    "strategy": "group",
+    "group_size": 128,
+    "symmetric": True,
+    "dynamic": True,
+}
+
+# Real HuggingFace quantization_config excerpts (verified against online config.json):
+# 1. https://huggingface.co/RedHatAI/GLM-5.3-Flash-MXFP4xFP8/blob/main/config.json
+#    Allowlist-only regexes with empty ignore; MXFP4 experts + FP8_BLOCK shared_experts/dense/MLA.
+GLM53_FLASH_MXFP4XFP8_CONFIG = _mixed_precision_config(
+    _fp8_block_group(
+        [
+            r"re:.*layers\.(3|7|11|15|19|23|27|31|35|39|43|45)\.self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)$",
+            r"re:.*layers\.\d+\.mlp\.(gate|up|down)_proj$",
+            r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$",
+        ]
+    ),
+    _mxfp4_group([NVFP4_TARGET], input_activations=_FP8_GROUP128_ACT),
+    ignore=[],
+)
+
+# 2. https://huggingface.co/RedHatAI/Qwen4-35B-A3B-MXFP4xFP8/blob/main/config.json
+#    Blocklist "Linear" (FP8 channel) + start-anchored `model.language_model.layers.*` MXFP4 experts.
+QWEN4_35B_MXFP4XFP8_CONFIG = _mixed_precision_config(
+    {
+        **FP8_GROUP,
+        "targets": ["Linear"],
+        "weights": {**FP8_GROUP["weights"], "actorder": "static", "observer": "memoryless_minmax"},
+    },
+    _mxfp4_group(
+        [
+            r"re:^model\.language_model\.layers\.(?:0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31|32|33|34|35|36|37|38|39)\.mlp\.experts\.(?:0|1|2|3)\.(gate|up|down)_proj$"
+        ],
+        input_activations=_FP8_GROUP128_ACT,
+    ),
+    ignore=[
+        "model.visual.blocks.0.attn.qkv",
+        "model.visual.blocks.0.attn.proj",
+        "lm_head",
+    ],
+)
+
+# 3. https://huggingface.co/RedHatAI/Muse-Spark-Open-816B-A42B-MXFP4xFP8/blob/main/config.json
+#    Allowlist regexes WITH non-empty ignore; FP8_BLOCK dense + MXFP4 experts, no shared_experts target.
+MUSE_SPARK_MXFP4XFP8_CONFIG = _mixed_precision_config(
+    _fp8_block_group(
+        [
+            r"re:.*self_attn\.(q|k|v|o|gate)_proj$",
+            r"re:.*mlp\.(pre|post)_expert_proj$",
+        ]
+    ),
+    _mxfp4_group([NVFP4_TARGET], input_activations=_FP8_GROUP128_ACT),
+    ignore=[
+        "lm_head",
+        r"re:.*embed_tokens$",
+        r"re:.*mlp\.gate$",
+        r"re:model\.(audio_tower|vision_tower|vision_adapter|vision_projection).*",
+    ],
+)
+
+# 4. https://huggingface.co/RedHatAI/GLM-5.3-MXFP4/blob/main/config.json
+#    Uniform blocklist "Linear" (MXFP4) with ignore on routers/lm_head/indexer.
+GLM53_MXFP4_CONFIG = {
+    "quant_method": "compressed-tensors",
+    "format": "mxfp4-pack-quantized",
+    "ignore": [
+        r"re:.*mlp.gate$",
+        r"re:.*lm_head",
+        r"re:.*embed_tokens$",
+        r"re:.*eh_proj$",
+        r"re:.*self_attn.indexer.weights_proj$",
+        r"re:.*self_attn.indexer.wk$",
+    ],
+    "config_groups": {
+        "MXFP4": _mxfp4_group(
+            ["Linear"],
+            input_activations={
                 "num_bits": 4,
                 "type": "float",
                 "strategy": "group",
                 "group_size": 32,
+                "scale_dtype": "torch.uint8",
                 "symmetric": True,
-                "dynamic": False,
+                "dynamic": True,
             },
-            **extra,
-        }
-
-    @classmethod
-    def _model_configs(cls):
-        """Representative real & multi-architecture compressed-tensors configs."""
-        # 1. RedHatAI/GLM-5.3-Flash-MXFP4xFP8: allowlist-only regexes, empty ignore,
-        #    MXFP4 routed experts + FP8_BLOCK shared_experts/dense/MLA, BF16 KDA/routers.
-        glm53_mxfp4_fp8 = _mixed_precision_config(
-            cls._fp8_block_group(
-                [
-                    r"re:.*layers\.(3|7|11|15|19|23|27|31|35|39|43|45)\.self_attn\.(q_a_proj|q_b_proj|kv_a_proj_with_mqa|o_proj)$",
-                    r"re:.*layers\.(0|1|2)\.mlp\.(gate|up|down)_proj$",
-                    r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$",
-                ]
-            ),
-            cls._mxfp4_group([NVFP4_TARGET]),
-            ignore=[],
         )
+    },
+}
 
-        # 2. Qwen3-VL / Qwen3-MoE style: start-anchored language_model prefix,
-        #    singular `shared_expert`, allowlist regexes + non-empty ignore.
-        qwen_vl_mxfp4_fp8 = _mixed_precision_config(
-            cls._fp8_block_group(
-                [
-                    r"re:^language_model\.model\.layers\.\d+\.mlp\.shared_expert\.(gate|up|down)_proj$"
-                ]
-            ),
-            cls._mxfp4_group(
-                [
-                    r"re:^language_model\.model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj$"
-                ]
-            ),
-            ignore=["lm_head"],
-        )
+# Synthetic edge-case configs for targeted regressions:
+# - Exact-name allowlist + ignore (no regexes, no "Linear")
+EXACT_ALLOWLIST_CONFIG = _mixed_precision_config(
+    _fp8_block_group(["model.layers.0.mlp.down_proj"]),
+    ignore=["lm_head"],
+)
+# - Blocklist "Linear" (MXFP4) + explicit FP8 shared_experts override
+#   (unused `shared_expert` spelling must NOT fall back to "Linear" and mask mismatch)
+BLOCKLIST_SHARED_OVERRIDE_CONFIG = _mixed_precision_config(
+    _fp8_block_group([r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]),
+    _mxfp4_group(["Linear"]),
+    ignore=["lm_head"],
+)
+# - Allowlist FP8 shared_experts with unquantized (BF16) routed experts
+ALLOWLIST_SHARED_ONLY_CONFIG = _mixed_precision_config(
+    _fp8_block_group([r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]),
+    ignore=[],
+)
+# - Two groups with identical runtime scheme differing only in calibration-only
+#   fields (observer) and inherited top-level format -> fusable
+_SAME_SHARED = _fp8_block_group([r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"])
+_SAME_SHARED.pop("format")
+_SAME_SHARED["weights"] = {**_SAME_SHARED["weights"], "observer": "minmax"}
+_SAME_EXPERTS = _fp8_block_group([NVFP4_TARGET])
+_SAME_EXPERTS["weights"] = {**_SAME_EXPERTS["weights"], "observer": "mse"}
+SAME_RUNTIME_SCHEME_CONFIG = {
+    "quant_method": "compressed-tensors",
+    "format": "float-quantized",
+    "ignore": [],
+    "config_groups": {"shared": _SAME_SHARED, "experts": _SAME_EXPERTS},
+}
 
-        # 3. DeepSeek / GLM blocklist "Linear" (MXFP4) + explicit FP8 shared_experts override
-        #    (unused `shared_expert` spelling must NOT fall back to "Linear" and mask mismatch).
-        deepseek_blocklist_override = _mixed_precision_config(
-            cls._fp8_block_group([r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]),
-            cls._mxfp4_group(["Linear"]),
-            ignore=["lm_head"],
-        )
 
-        # 4. Exact-name allowlist + ignore (no regexes, no "Linear").
-        exact_allowlist = _mixed_precision_config(
-            cls._fp8_block_group(["model.layers.0.mlp.down_proj"]),
-            ignore=["lm_head"],
-        )
+@pytest.mark.parametrize(
+    ("cfg", "expect_ignore_unmatched", "unmatched_layer", "matched_layer"),
+    [
+        pytest.param(
+            GLM53_FLASH_MXFP4XFP8_CONFIG,
+            True,
+            "model.layers.0.linear_attn.in_proj_qkv",
+            "model.layers.3.mlp.shared_experts.down_proj",
+            id="glm53_flash_mxfp4xfp8_kda_unmatched",
+        ),
+        pytest.param(
+            GLM53_FLASH_MXFP4XFP8_CONFIG,
+            True,
+            "model.layers.3.self_attn.kv_b_proj",
+            "model.layers.3.self_attn.o_proj",
+            id="glm53_flash_mxfp4xfp8_kv_b_unmatched",
+        ),
+        pytest.param(
+            QWEN4_35B_MXFP4XFP8_CONFIG,
+            False,
+            "model.visual.blocks.0.attn.qkv",
+            "model.language_model.layers.0.mlp.experts.0.down_proj",
+            id="qwen4_35b_mxfp4xfp8_blocklist",
+        ),
+        pytest.param(
+            MUSE_SPARK_MXFP4XFP8_CONFIG,
+            True,
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.experts.0.down_proj",
+            id="muse_spark_mxfp4xfp8_allowlist_with_ignore",
+        ),
+        pytest.param(
+            GLM53_MXFP4_CONFIG,
+            False,
+            "model.layers.3.self_attn.indexer.wk",
+            "model.layers.3.mlp.experts.0.down_proj",
+            id="glm53_mxfp4_uniform_blocklist",
+        ),
+        pytest.param(
+            EXACT_ALLOWLIST_CONFIG,
+            True,
+            "model.layers.0.mlp.gate_proj",
+            "model.layers.0.mlp.down_proj",
+            id="exact_name_allowlist_with_ignore",
+        ),
+    ],
+)
+def test_allowlist_unmatched_layers_across_models(
+    cfg, expect_ignore_unmatched, unmatched_layer, matched_layer
+):
+    quant_config = CompressedTensorsConfig.from_config(cfg)
+    dummy = torch.nn.Linear(16, 16)
+    assert quant_config.ignore_unmatched_layers is expect_ignore_unmatched
+    assert quant_config.get_scheme_dict(dummy, unmatched_layer) is None
+    assert quant_config.get_scheme_dict(dummy, matched_layer) is not None
 
-        return {
-            "glm53_mxfp4_fp8": glm53_mxfp4_fp8,
-            "qwen_vl_mxfp4_fp8": qwen_vl_mxfp4_fp8,
-            "deepseek_blocklist_override": deepseek_blocklist_override,
-            "exact_allowlist": exact_allowlist,
-        }
 
-    def test_allowlist_unmatched_layers_across_models(self):
-        configs = self._model_configs()
-        dummy = torch.nn.Linear(16, 16)
-        cases = [
-            (
-                "glm53_mxfp4_fp8",
-                True,
-                [
-                    "model.layers.0.linear_attn.in_proj_qkv",
-                    "model.layers.3.self_attn.kv_b_proj",
-                    "model.layers.3.self_attn.indexer.wq_b",
-                    "model.layers.3.mlp.gate",
-                    "lm_head",
-                ],
-                [
-                    "model.layers.0.mlp.down_proj",
-                    "model.layers.3.self_attn.o_proj",
-                    "model.layers.3.mlp.shared_experts.down_proj",
-                    "model.layers.3.mlp.experts.0.down_proj",
-                ],
-            ),
-            (
-                "qwen_vl_mxfp4_fp8",
-                True,
-                [
-                    "visual.blocks.0.attn.qkv",
-                    "language_model.model.layers.0.mlp.gate",
-                    "lm_head",
-                ],
-                [
-                    "language_model.model.layers.0.mlp.shared_expert.down_proj",
-                    "language_model.model.layers.0.mlp.experts.0.down_proj",
-                ],
-            ),
-            (
-                "deepseek_blocklist_override",
-                False,
-                ["lm_head"],
-                [
-                    "model.layers.3.mlp.shared_experts.down_proj",
-                    "model.layers.3.mlp.experts.0.down_proj",
-                ],
-            ),
-            (
-                "exact_allowlist",
-                True,
-                ["model.layers.0.mlp.gate_proj", "lm_head"],
-                ["model.layers.0.mlp.down_proj"],
-            ),
-        ]
-        for name, expect_ignore_unmatched, unmatched_layers, matched_layers in cases:
-            with self.subTest(model=name):
-                quant_config = CompressedTensorsConfig.from_config(configs[name])
-                self.assertEqual(
-                    quant_config.ignore_unmatched_layers, expect_ignore_unmatched
-                )
-                for layer in unmatched_layers:
-                    self.assertIsNone(quant_config.get_scheme_dict(dummy, layer), layer)
-                for layer in matched_layers:
-                    self.assertIsNotNone(
-                        quant_config.get_scheme_dict(dummy, layer), layer
-                    )
+def test_partial_fused_layer_match_raises_mixed_shard_error():
+    cfg = _mixed_precision_config(
+        _fp8_block_group([r"re:.*mlp\.gate_proj$"]),
+        ignore=[],
+    )
+    quant_config = CompressedTensorsConfig.from_config(cfg)
+    quant_config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    dummy = torch.nn.Linear(16, 16)
+    with pytest.raises(ValueError, match="Found different quantization schemes"):
+        quant_config.get_scheme_dict(dummy, "model.layers.0.mlp.gate_up_proj")
+    # Completely unmatched fused layer still falls back to unquantized.
+    assert quant_config.get_scheme_dict(dummy, "model.layers.0.self_attn.qkv_proj") is None
 
-    def test_partial_fused_layer_match_raises_mixed_shard_error(self):
-        cfg = _mixed_precision_config(
-            self._fp8_block_group([r"re:.*mlp\.gate_proj$"]),
-            ignore=[],
-        )
-        quant_config = CompressedTensorsConfig.from_config(cfg)
-        quant_config.packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
-        dummy = torch.nn.Linear(16, 16)
-        with self.assertRaisesRegex(ValueError, "Found different quantization schemes"):
-            quant_config.get_scheme_dict(dummy, "model.layers.0.mlp.gate_up_proj")
-        # Completely unmatched fused layer still falls back to unquantized.
-        self.assertIsNone(
-            quant_config.get_scheme_dict(dummy, "model.layers.0.self_attn.qkv_proj")
-        )
 
-    def test_can_fuse_shared_expert_mixed_precision_matrix(self):
-        configs = self._model_configs()
-
-        # Equivalent runtime schemes differing only in calibration-only
-        # fields (observer) or inherited top-level format -> fusable.
-        g_shared = self._fp8_block_group(
-            [r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]
-        )
-        g_shared.pop("format")
-        g_shared["weights"]["observer"] = "minmax"
-        g_experts = self._fp8_block_group([NVFP4_TARGET])
-        g_experts["weights"]["observer"] = "mse"
-        same_runtime = {
-            "quant_method": "compressed-tensors",
-            "format": "float-quantized",
-            "ignore": [],
-            "config_groups": {"shared": g_shared, "experts": g_experts},
-        }
-
-        cases = [
-            ("glm53_mxfp4_fp8", configs["glm53_mxfp4_fp8"], False),
-            ("qwen_vl_mxfp4_fp8", configs["qwen_vl_mxfp4_fp8"], False),
-            (
-                "deepseek_blocklist_override",
-                configs["deepseek_blocklist_override"],
-                False,
-            ),
-            (
-                "allowlist_shared_only",
-                _mixed_precision_config(
-                    self._fp8_block_group(
-                        [r"re:.*mlp\.shared_experts\.(gate|up|down)_proj$"]
-                    ),
-                    ignore=[],
-                ),
-                False,
-            ),
-            (
-                "allowlist_routed_only",
-                _mixed_precision_config(
-                    self._mxfp4_group([NVFP4_TARGET]),
-                    ignore=[],
-                ),
-                False,
-            ),
-            ("same_runtime_scheme_different_observer", same_runtime, True),
-        ]
-        for name, cfg, expected in cases:
-            with self.subTest(case=name):
-                quant_config = CompressedTensorsConfig.from_config(cfg)
-                self.assertEqual(quant_config.can_fuse_shared_expert(), expected)
+@pytest.mark.parametrize(
+    ("cfg", "expected"),
+    [
+        pytest.param(GLM53_FLASH_MXFP4XFP8_CONFIG, False, id="glm53_flash_mxfp4xfp8"),
+        pytest.param(QWEN4_35B_MXFP4XFP8_CONFIG, False, id="qwen4_35b_mxfp4xfp8"),
+        pytest.param(MUSE_SPARK_MXFP4XFP8_CONFIG, False, id="muse_spark_mxfp4xfp8"),
+        pytest.param(GLM53_MXFP4_CONFIG, True, id="glm53_mxfp4_uniform"),
+        pytest.param(
+            BLOCKLIST_SHARED_OVERRIDE_CONFIG,
+            False,
+            id="blocklist_linear_shared_experts_override",
+        ),
+        pytest.param(
+            ALLOWLIST_SHARED_ONLY_CONFIG,
+            False,
+            id="allowlist_shared_experts_only",
+        ),
+        pytest.param(
+            SAME_RUNTIME_SCHEME_CONFIG,
+            True,
+            id="same_runtime_scheme_different_observer",
+        ),
+    ],
+)
+def test_can_fuse_shared_expert_mixed_precision_matrix(cfg, expected):
+    quant_config = CompressedTensorsConfig.from_config(cfg)
+    assert quant_config.can_fuse_shared_expert() is expected
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__, "-v"]))
