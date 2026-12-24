@@ -10,6 +10,7 @@ from sglang.srt.configs.mamba_utils import SnapshotGrid
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_exec,
     get_parallel,
     mamba_cache_chunk_size,
@@ -62,7 +63,7 @@ class PrefillCheckpoint(msgspec.Struct, frozen=True):
 
 
 def _select_checkpoint(
-    req: Req, *, tree_page: int, snapshots: SnapshotGrid
+    req: Req, *, tree_page: int, snapshots: SnapshotGrid, is_swa: bool = False
 ) -> PrefillCheckpoint:
     prefix = req.prefix_len
     end = req.extend_end
@@ -105,6 +106,24 @@ def _select_checkpoint(
             depth = branch
             origin = "branch"
 
+    if (
+        origin == "extend"
+        and req.mamba_branching_seqlen is None
+        and depth == end == len(req.origin_input_ids)
+        and get_exec().mamba.hybrid_cache_checkpoints_level < 3
+        and get_disagg().disaggregation_mode != "prefill"
+        and not is_swa
+        and not req.shares_history
+    ):
+        # A template can rewrite the final token on the next turn. Keep a
+        # reusable state before it without displacing a selected branch.
+        earlier = depth - grid
+        if earlier > prefix and (earlier - prefix) % chunk == 0:
+            depth = earlier
+        elif earlier == prefix == req.kv.mamba_last_track_seqlen:
+            # A single-grid tail has no earlier snapshot of its own.
+            return PrefillCheckpoint(position)
+
     assert (depth - prefix) % chunk == 0, (depth, prefix, chunk)
     return PrefillCheckpoint(position, depth, origin)
 
@@ -116,8 +135,11 @@ def prepare_checkpoint(
     snapshots: SnapshotGrid,
     pool: ReqToTokenPool,
     allocator: BaseTokenToKVPoolAllocator,
+    is_swa: bool = False,
 ) -> PrefillCheckpoint:
-    row = _select_checkpoint(req, tree_page=tree_page, snapshots=snapshots)
+    row = _select_checkpoint(
+        req, tree_page=tree_page, snapshots=snapshots, is_swa=is_swa
+    )
     if row.depth is not None:
         kv_storage_of(pool, allocator).advance(
             req,
@@ -151,10 +173,12 @@ def prepare_prefill_checkpoints(
     if not get_exec().mamba.enable_mamba_extra_buffer:
         return None
     snapshots = SnapshotGrid.for_model(model_config)
+    is_swa = tree_cache.supports_swa()
     rows = [
         prepare_checkpoint(
             req,
             tree_page=tree_cache.page_size,
+            is_swa=is_swa,
             snapshots=snapshots,
             pool=pool,
             allocator=allocator,

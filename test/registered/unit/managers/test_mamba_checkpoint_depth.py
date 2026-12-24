@@ -60,6 +60,10 @@ def _prepare_extend(
     prefix_len: int,
     extend_len: int,
     dcp_enabled: bool = False,
+    level: int = 3,
+    is_swa: bool = False,
+    disaggregation_mode: str | None = None,
+    previous_track_seqlen: int | None = None,
     next_idx: int = 0,
     share_history: bool = False,
     branch: int | None = None,
@@ -68,7 +72,12 @@ def _prepare_extend(
     cache_chunk_size: int = CHUNK,
 ) -> tuple[PrefillCheckpoint, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
-    server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
+    server_args = ServerArgs(
+        model_path="dummy",
+        page_size=CHUNK,
+        hybrid_cache_checkpoints_level=level,
+        disaggregation_mode=disaggregation_mode,
+    )
     # The property would otherwise load the HF config for the dummy model.
     server_args._mamba_cache_chunk_size = cache_chunk_size
     set_global_server_args_for_scheduler(server_args)
@@ -85,6 +94,8 @@ def _prepare_extend(
     req.prefix_len = prefix_len
     req.extend_end = prefix_len + extend_len
     req.kv.mamba_next_track_idx = next_idx
+    req.kv.mamba_last_track_seqlen = previous_track_seqlen
+    req.kv.mamba_last_track_idx = 1 - next_idx
     req.refresh_fill_ids()
     req.mamba_branching_seqlen = branch
     req.shares_history = share_history
@@ -98,6 +109,7 @@ def _prepare_extend(
         entry = prepare_checkpoint(
             req,
             tree_page=tree_page,
+            is_swa=is_swa,
             snapshots=SnapshotGrid(state_chunk_size),
             pool=pool,
             allocator=SimpleNamespace(storage=None),
@@ -115,6 +127,75 @@ def _track_seqlen(**kwargs) -> int | None:
 
 
 class TestMambaCheckpointDepth(unittest.TestCase):
+    def test_single_grid_tail_preserves_the_previous_chunks_checkpoint(self):
+        """The final chunk must not overwrite the only state shared by the next turn."""
+        for page, dcp in ((64, False), (256, True)):
+            with self.subTest(page=page, dcp=dcp):
+                entry, req = _prepare_extend(
+                    tree_page=page,
+                    prefix_len=20480,
+                    extend_len=page,
+                    level=2,
+                    dcp_enabled=dcp,
+                    previous_track_seqlen=20480,
+                )
+                self.assertIsNone(entry.depth)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, 20480)
+                self.assertEqual(req.kv.mamba_last_track_idx, 1)
+                self.assertEqual(req.kv.mamba_next_track_idx, 0)
+        for overrides in (
+            {"level": 3},
+            {"is_swa": True},
+            {"disaggregation_mode": "prefill"},
+            {"previous_track_seqlen": 20416},
+        ):
+            with self.subTest(overrides=overrides):
+                args = dict(
+                    tree_page=64,
+                    prefix_len=20480,
+                    extend_len=64,
+                    level=2,
+                    previous_track_seqlen=20480,
+                )
+                args.update(overrides)
+                entry, req = _prepare_extend(**args)
+                self.assertIsNotNone(entry.depth)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, 20544)
+
+    def test_grid_aligned_prompt_keeps_a_state_before_its_last_token(self):
+        """A chat template changes the prompt's last token on the next turn;
+        a state at the full prompt length cannot serve that shared prefix."""
+        for page, dcp, expected in ((64, False, 20416), (256, True, 20224)):
+            with self.subTest(page=page, dcp=dcp):
+                entry, req = _prepare_extend(
+                    tree_page=page,
+                    prefix_len=16384,
+                    extend_len=4096,
+                    level=2,
+                    dcp_enabled=dcp,
+                )
+                self.assertIsNotNone(entry.depth)
+                self.assertEqual(req.kv.mamba_last_track_seqlen, expected)
+                self.assertEqual(
+                    encode_track_seqlen(entry, req, snapshots=SnapshotGrid(CHUNK)),
+                    expected + 1,
+                )
+
+    def test_prompt_end_shift_preserves_other_checkpoint_contracts(self):
+        cases = (
+            ({"level": 3}, 20480),
+            ({"is_swa": True}, 20480),
+            ({"disaggregation_mode": "prefill"}, 20480),
+            ({"remaining": 4096}, 20480),
+            ({"extend_len": 64}, 16448),
+            ({"branch": 18432, "remaining": 64}, 18432),
+        )
+        for overrides, expected in cases:
+            with self.subTest(overrides=overrides):
+                args = dict(tree_page=64, prefix_len=16384, extend_len=4096, level=2)
+                args.update(overrides)
+                self.assertEqual(_track_seqlen(**args), expected)
+
     def test_donated_depth_matches_the_selected_state(self):
         # A fork displaces the tail only if another checkpoint fits.
         # The final state and an interior snapshot can have the same depth.
@@ -180,7 +261,9 @@ class TestMambaCheckpointDepth(unittest.TestCase):
                 req.kv.mamba_next_track_idx = 0
                 batch = prepare_prefill_checkpoints(
                     [req],
-                    tree_cache=SimpleNamespace(page_size=512),
+                    tree_cache=SimpleNamespace(
+                        page_size=512, supports_swa=lambda: False
+                    ),
                     model_config=SimpleNamespace(
                         hf_text_config=SimpleNamespace(mamba_chunk_size=chunk)
                     ),
