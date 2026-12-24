@@ -107,7 +107,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            joint_head_config=None, pointer_head=None, input_vocab_size=256
         )
 
         for lengths in ((90, 10), (10, 90)):
@@ -149,6 +149,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.model_config = SimpleNamespace(
             joint_head_config=None,
             pointer_head=None,
+            input_vocab_size=256,
             hf_config=SimpleNamespace(
                 architectures=["XLMRobertaForSequenceClassification"]
             ),
@@ -218,7 +219,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            joint_head_config=None, pointer_head=None, input_vocab_size=256
         )
         req = GenerateReqInput(
             input_ids=[1] * 120, sampling_params={"max_new_tokens": 20}
