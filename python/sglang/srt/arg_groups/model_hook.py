@@ -280,6 +280,31 @@ def handle_model_specific_adjustments(server_args: Any):
             ),
         )
 
+    if (
+        decision_config is not None
+        and decision_config.get("inference_mode") == "isolated"
+    ):
+        if (
+            attn_dp_enabled_of(cfg)
+            or cfg.enable_torch_compile
+            or cfg.speculative_algorithm is not None
+        ):
+            raise ValueError(
+                "PPLX isolated currently requires eager TP without DP attention or speculation"
+            )
+        graph_config = with_phase(
+            cfg.cuda_graph_config, Phase.DECODE, backend=Backend.DISABLED
+        )
+        graph_config = with_phase(graph_config, Phase.PREFILL, backend=Backend.DISABLED)
+        declare_resolution(
+            server_args,
+            "_handle_model_specific_adjustments",
+            disable_cuda_graph=True,
+            cuda_graph_config=graph_config,
+            skip_server_warmup=True,
+            disable_flashinfer_autotune=True,
+        )
+
     # Collect the declarative model overrides (registry) on the
     # pristine config and stash them for publish-time flags resolution;
     # server_args is never mutated — mid-resolution readers see the

@@ -36,7 +36,7 @@ class TestSamplingMaskValidation(CustomTestCase):
         self.manager.is_generation = True
         self.manager.disaggregation_mode = DisaggregationMode.NULL
         self.manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            decision_config=None, joint_head_config=None, pointer_head=None
         )
 
     def _validate(

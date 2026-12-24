@@ -107,7 +107,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            decision_config=None, joint_head_config=None, pointer_head=None
         )
 
         for lengths in ((90, 10), (10, 90)):
@@ -147,6 +147,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.tokenizer = object()
         manager.mm_processor = None
         manager.model_config = SimpleNamespace(
+            decision_config=None,
             joint_head_config=None,
             pointer_head=None,
             hf_config=SimpleNamespace(
@@ -218,7 +219,7 @@ class TestSamplingParamsTruncation(CustomTestCase):
         manager.validate_total_tokens = True
         manager.is_generation = True
         manager.model_config = SimpleNamespace(
-            joint_head_config=None, pointer_head=None
+            decision_config=None, joint_head_config=None, pointer_head=None
         )
         req = GenerateReqInput(
             input_ids=[1] * 120, sampling_params={"max_new_tokens": 20}
