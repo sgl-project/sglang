@@ -215,6 +215,20 @@ class TestLinearAttentionParallelGroups(CustomTestCase):
                     torch.testing.assert_close(model.A, -shard.exp(), atol=0, rtol=0)
                     torch.testing.assert_close(model.D, shard, atol=0, rtol=0)
 
+    def test_mamba_single_head_preserves_scalar_overflow_check(self):
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=2)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=1))
+        initialize_dp_attention_flags(server)
+        model, _ = build_linear_attention("mamba", n_groups=2, heads=2)
+        model.A.weight_loader(model.A, torch.zeros(2))
+        before = model.A.detach().clone()
+        weights = torch.tensor(
+            [0.0, torch.finfo(torch.float64).max], dtype=torch.float64
+        )
+        with self.assertRaisesRegex(RuntimeError, "overflow"):
+            model.A.weight_loader(model.A, weights)
+        torch.testing.assert_close(model.A, before, rtol=0, atol=0)
+
     def test_checkpoint_reload_projection_math_and_row_policy(self):
         # The existing CPU bias-padding loader cannot load duplicated Mamba groups.
         variants = [

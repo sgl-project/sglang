@@ -19,6 +19,25 @@ register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 class TestHiSparseDecodeRemap(CustomTestCase):
+    def test_kpool_spec_scratch_is_page_aligned(self):
+        """Align scratch pages and 64-bit metadata without dropping KPool tails."""
+        from sglang.srt.managers.hisparse_coordinator import HiSparseSpecSwapManager
+
+        coordinator = MagicMock(
+            device="cpu", is_dsv4_hisparse=False, top_k=2051, device_buffer_size=4096
+        )
+        coordinator.mem_pool_device.layer_num = 1
+        coordinator.req_to_token_pool.req_to_token = torch.empty(1, 1)
+        allocator = object.__new__(HiSparseTokenToKVPoolAllocator)
+        for steps, page_size, expected in ((3, 64, 2112), (4, 256, 4352)):
+            with self.subTest(steps=steps, page_size=page_size):
+                coordinator.page_size = allocator.page_size = page_size
+                swap = HiSparseSpecSwapManager(coordinator, num_draft_tokens=steps)
+                allocator.configure_spec_scratch(swap.scratch_capacity)
+                self.assertEqual(swap.req_to_scratch.shape[-1], expected)
+                self.assertEqual(swap.top_k_device_locs.shape[-1], 2051)
+                self.assertEqual(swap.states[0].scratch_state.stride(0) % 2, 0)
+
     def test_page_size_one_reclaims_temporary_device_slot(self):
         """Decode remapping must reclaim its temporary slot without freeing the live slot."""
         from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
@@ -183,7 +202,7 @@ class TestDeepSeekV4HiSparseAllocator(CustomTestCase):
 
         with ThreadPoolExecutor(max_workers=1) as executor:
             ret = manager._send_kvcache_generic(
-                mooncake_session_id="session",
+                peer=manager._peers["session"],
                 item_lens=[100, 100, 100],
                 prefill_data_indices=np.array([1, 2], dtype=np.int32),
                 dst_data_indices=np.array([7, 8], dtype=np.int32),

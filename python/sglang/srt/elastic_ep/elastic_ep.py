@@ -220,6 +220,9 @@ class ElasticEPStateManager:
             if get_exec().moe.moe_a2a_backend == "nixl":
                 cls._on_scale = cls._on_scale_nixl
                 cls._poll_faults = cls._poll_faults_nixl
+            elif get_exec().moe.moe_a2a_backend == "mooncake":
+                cls._on_scale = cls._on_scale_mooncake
+                cls._poll_faults = cls._poll_faults_mooncake
 
             inst.ep_join_rank_offset = get_parallel().ep_join_rank_offset
             if get_exec().moe.is_ep_joiner:
@@ -466,6 +469,12 @@ class ElasticEPStateManager:
 
         NixlEPBuffer.on_scale(from_ep_size, to_ep_size)
 
+    @staticmethod
+    def _on_scale_mooncake(from_ep_size: int, to_ep_size: int) -> None:
+        from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+        EPBuffer.on_scale(from_ep_size, to_ep_size)
+
     @classmethod
     def poll_faults(cls) -> None:
         if cls._poll_faults is not None:
@@ -476,6 +485,13 @@ class ElasticEPStateManager:
         from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
 
         NixlEPBuffer.poll_rank_faults()
+
+    @staticmethod
+    def _poll_faults_mooncake() -> None:
+        from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+        if EPBuffer.is_elastic_ep_enabled():
+            EPBuffer.poll_rank_faults()
 
     @classmethod
     def get_inactive_ranks(cls) -> tuple[int, ...]:
@@ -534,6 +550,10 @@ def _refresh_ep_members() -> None:
 
     buffer = EPBuffer.get_existing_buffer()
     if buffer is not None:
+        if EPBuffer.is_elastic_ep_enabled():
+            # Elastic Mooncake grows through on_scale() and the dispatcher's
+            # lazy connect path. Do not call the legacy PG-backed refresh API.
+            return
         buffer.update_ep_member()
 
 
@@ -930,22 +950,33 @@ def retire_barrier_consume(state: _BarrierHandle) -> None:
         state.consume()
 
 
-def _pre_nixl_retire(retiree_global_ranks: List[int]) -> None:
-    """Survivor-only NIXL peer disconnect before the retire barrier."""
-    from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
+def _get_retire_buffer_cls():
+    backend = get_exec().moe.moe_a2a_backend
+    if backend == "nixl":
+        from sglang.srt.layers.moe.token_dispatcher.nixl import NixlEPBuffer
 
-    if NixlEPBuffer._state().buffer is None or not torch.distributed.is_initialized():
+        return NixlEPBuffer
+    if backend == "mooncake":
+        from sglang.srt.layers.moe.token_dispatcher.mooncake import EPBuffer
+
+        if EPBuffer.is_elastic_ep_enabled():
+            return EPBuffer
+    return None
+
+
+def _pre_a2a_retire(retiree_global_ranks: List[int]) -> None:
+    """Disconnect survivor peers before retiring the old cohort."""
+    if not torch.distributed.is_initialized():
         return
-    NixlEPBuffer.on_retire(retiree_global_ranks)
+    buffer = _get_retire_buffer_cls()
+    if buffer is not None and buffer._state().buffer is not None:
+        buffer.on_retire(retiree_global_ranks)
 
 
-def nixl_retire_barrier_post() -> _BarrierHandle:
-    """The NIXL retire barrier; same handle contract as ``retire_barrier_post``."""
+def a2a_retire_barrier_post() -> _BarrierHandle:
+    """The a2a retire barrier; same handle contract as ``retire_barrier_post``."""
     # Keyed off the backend, not the lazily built buffer: skipping must be cohort-wide.
-    if (
-        not torch.distributed.is_initialized()
-        or get_exec().moe.moe_a2a_backend != "nixl"
-    ):
+    if not torch.distributed.is_initialized() or _get_retire_buffer_cls() is None:
         return BARRIER_SKIP
     return _post_retire_barrier("nixl")
 

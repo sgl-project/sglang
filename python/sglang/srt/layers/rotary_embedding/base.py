@@ -26,7 +26,6 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
 )
-from sglang.srt.utils.aiter import use_aiter
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.attention.rope import (
@@ -38,7 +37,6 @@ logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_mlu = is_mlu()
-_use_aiter = use_aiter()
 _is_npu = is_npu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_cpu = is_cpu()
@@ -635,7 +633,11 @@ class RotaryEmbedding(BaseFusedOp):
         if self.cos_sin_cache.dtype != query.dtype or (
             self.cos_sin_cache.dtype != key.dtype
         ):
-            return self.forward_native(positions, query, key, offsets)
+            # Native DeepSeek YaRN broadcasts over heads, even for single-head DSA keys.
+            q = query.unflatten(-1, (-1, self.head_size)) if query.ndim == 2 else query
+            k = key.unflatten(-1, (-1, self.head_size)) if key.ndim == 2 else key
+            q, k = self.forward_native(positions, q, k, offsets)
+            return q.reshape_as(query), k.reshape_as(key)
 
         if offsets is not None:
             positions = positions + offsets
