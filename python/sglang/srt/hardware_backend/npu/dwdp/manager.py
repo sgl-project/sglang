@@ -51,6 +51,9 @@ class NpuDwdpManager:
         return moe_layers
 
     def _collect_weight_specs(self, model):
+        from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
+            NPUW4A8Int8MoEMethod,
+        )
         from sglang.srt.layers.moe.dwdp.layout import build_layer_weight_specs
 
         layers = self._collect_moe_layers(model)
@@ -65,7 +68,11 @@ class NpuDwdpManager:
         for li, experts in layers:
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
-                if weight.dtype not in _DTYPES:
+                kernel = getattr(experts, name.replace("_weight", "_kernel"), None)
+                if weight.dtype not in _DTYPES and not (
+                    weight.dtype == torch.int32
+                    and isinstance(kernel, NPUW4A8Int8MoEMethod)
+                ):
                     raise ValueError(
                         f"NPU DWDP unsupported {name} dtype: {weight.dtype}"
                     )
@@ -150,22 +157,28 @@ class NpuDwdpManager:
         for li, experts in self._moe_layers:
             for name in _WEIGHTS:
                 weight = getattr(experts, name)
-                # Preserve logical values after loader transforms. Only BF16,
-                # FP16 and INT8 are accepted; MXFP transpose/scale contracts
-                # require a separate, format-aware implementation.
-                data = torch.ops.npu.npu_format_cast(weight.data, 2).contiguous()
+                # W4A8 packs the INT8 NZ allocation as an INT32 view. Convert
+                # the original bytes to ND before restoring the packed view.
+                data = weight.data
+                if data.dtype == torch.int32:
+                    data = data.view(torch.int8)
+                data = torch.ops.npu.npu_format_cast(data, 2).contiguous()
+                if weight.dtype == torch.int32:
+                    data = data.view(torch.int32)
                 torch.npu.current_stream(self.device).synchronize()
                 offset = self.dwdp_rank * data.nbytes % self._transport.granularity
                 local = self._transport.publish((li, name), data, peer_pids, offset)
                 # Drop loader storage one weight at a time. This temporary
                 # view aliases the resident shard until full views are bound.
                 experts.replace_expert_tensor(name, local)
+            # ACL allocations cannot reuse cached PyTorch blocks. Release each
+            # layer's loader storage before publishing the next one.
+            del data
+            torch.npu.empty_cache()
 
     def _bind_weights(self):
         from sglang.srt.hardware_backend.npu.dwdp.buffer import NpuWeightBuffer
 
-        # Return the old loader storage to ACL before allocating the two VMM slots.
-        torch.npu.empty_cache()
         self._weight_buffer = NpuWeightBuffer(
             self._specs, self._transport, self.dwdp_rank
         )
