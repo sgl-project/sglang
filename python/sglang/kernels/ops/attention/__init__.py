@@ -229,6 +229,12 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+register_op(
+    "attention.fill_dspark_ring_window_buffer_hip",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dspark_ring_window_hip",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -489,6 +495,12 @@ register_op(
     KernelBackend.JIT,
     spec.CUDA_ONLY,
     module="topk_page_table",
+)
+register_op(
+    "attention.topk_page_table_transform_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
 )
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
