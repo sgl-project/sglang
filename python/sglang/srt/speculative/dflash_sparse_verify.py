@@ -37,6 +37,11 @@ _SPARSE_VERIFY_MAX_TOP_K = 64
 SparseSupport = Tuple[torch.Tensor, torch.Tensor]
 
 
+def _valid_width(rank: int, shard_width: int, vocab_size: int) -> int:
+    """Columns of a rank's vocab shard that are tokens; the rest is head padding."""
+    return max(0, min(shard_width, vocab_size - rank * shard_width))
+
+
 class DFlashSparseVerify:
     """Built once per worker by ``create``; None where the sparse path cannot run."""
 
@@ -68,10 +73,16 @@ class DFlashSparseVerify:
             and logits_processor is not None
             and bool(logits_processor.final_logit_softcapping)
             # Verify gets this head's vocab shard (its logical width, whatever the
-            # weight layout); a padded one carries columns past the vocabulary.
+            # weight layout); the last one may carry columns past the vocabulary.
             and isinstance(lm_head, VocabParallelEmbedding)
+            and _valid_width(
+                tp_size - 1,
+                lm_head.num_embeddings_per_partition,
+                logits_processor.vocab_size,
+            )
+            > 0
             and tp_size * lm_head.num_embeddings_per_partition
-            == logits_processor.vocab_size
+            >= logits_processor.vocab_size
             and logits_processor.valid_vocab_limit == logits_processor.vocab_size
         ):
             return None
@@ -113,8 +124,10 @@ class DFlashSparseVerify:
                 )
             )
             and not facts.need_min_p
-            and shard_topk_width(max_top_k) <= shard_width
-            and self._tp_size * shard_width == self._vocab_size
+            # Same answer on every rank: the last shard has the fewest valid columns.
+            and shard_topk_width(max_top_k)
+            <= _valid_width(self._tp_size - 1, shard_width, self._vocab_size)
+            and self._tp_size * shard_width >= self._vocab_size
             # A sampling mask is captured from the full target distribution.
             and sampling_info.sampling_mask_batch_indices is None
         )
@@ -130,7 +143,9 @@ class DFlashSparseVerify:
         """The top-k of the full softcapped rows, from this rank's vocab shard, with
         the values outside a row's top-p nucleus at -inf."""
         num_rows, shard_width = logits_shard.shape
-        logits_shard = logits_shard.float()
+        valid = _valid_width(tp_group.rank_in_group, shard_width, self._vocab_size)
+        # Without the head's padding columns, which are no tokens.
+        logits_shard = logits_shard[:, :valid].float().contiguous()
         need_top_p = sampling_info.facts.need_top_p
         local = pack_shard_topk(
             logits_shard,

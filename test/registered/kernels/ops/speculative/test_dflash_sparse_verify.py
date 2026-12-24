@@ -28,6 +28,8 @@ BLOCK = 8
 SELECTOR_TOP_K = 16
 SOFTCAP = 20.0
 GRAPH_BUCKET_BS = 4
+# The lm_head rounds its vocabulary up to a multiple of this.
+HEAD_PADDING = 128
 
 
 class _SimulatedTpGroup:
@@ -102,11 +104,13 @@ def _rank_shards(raw, world):
     """Each rank's logits shard in its own contiguous lm_head output buffer; verify
     reads the first bs * block rows of a larger graph bucket's buffer."""
     rows = raw.shape[0]
-    shard = VOCAB // world
+    shard = -(-VOCAB // HEAD_PADDING) * HEAD_PADDING // world
     shards = []
     for rank in range(world):
-        bucket = torch.zeros(GRAPH_BUCKET_BS * BLOCK, shard, device=raw.device)
-        bucket[:rows] = raw[:, rank * shard : (rank + 1) * shard]
+        # Padding columns would win every top-k if they were read.
+        bucket = torch.full((GRAPH_BUCKET_BS * BLOCK, shard), 1e4, device=raw.device)
+        tokens = raw[:, rank * shard : (rank + 1) * shard]
+        bucket[:rows, : tokens.shape[1]] = tokens
         shards.append(bucket[:rows])
     return shards
 
@@ -243,6 +247,11 @@ def test_top_k_64_matches_the_dense_verify(world, bs, temperature):
         seed=17 * world + 101 * bs,
     )
     assert stats["rejected"] > 0
+
+
+def test_an_unpadded_head_matches_the_dense_verify(monkeypatch):
+    monkeypatch.setitem(globals(), "HEAD_PADDING", 1)
+    _check_parity(world=2, bs=3, top_ks=[64] * 3, temperature=1.0, trials=6, seed=5)
 
 
 def test_long_accepts_sample_the_bonus_from_the_last_row():

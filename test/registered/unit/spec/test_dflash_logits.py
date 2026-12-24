@@ -1029,7 +1029,11 @@ def _sparse_verify():
         (dict(top_ks=(64, 128)), False),
         (dict(top_ks=(64, TOP_K_ALL)), False),
         (dict(top_ks=(TOP_K_ALL, TOP_K_ALL)), False),
-        (dict(shard_width=_SPARSE_SHARD + 1), False),
+        # The last shard holds 253, then 124 tokens (128 are needed) before its padding.
+        (dict(shard_width=_SPARSE_SHARD + 1), True),
+        (dict(shard_width=300), False),
+        # Four of these do not cover the vocabulary.
+        (dict(shard_width=_SPARSE_SHARD - 1), False),
         (dict(facts={"need_top_p": True}), True),
         (dict(facts={"need_top_p": True}, sampling_seeds=torch.zeros(4)), False),
         (dict(facts={"need_top_p": True}, request_filtered_rows=torch.ones(1)), False),
@@ -1045,8 +1049,8 @@ def _sparse_verify():
     ],
 )
 def test_sparse_verify_is_eligible_only_where_the_support_matches(case, expected):
-    """Only a sampled batch with top_k <= 64, no logit adjustment and unpadded vocab
-    shards may skip the dense gather; top_k -1 or above 64 keeps it."""
+    """Only a sampled batch with top_k <= 64, no logit adjustment and enough
+    tokens per shard may skip the dense gather; top_k -1 or above 64 keeps it."""
     top_ks = case.get("top_ks", (64, 20, 1, 64))
     bs = len(top_ks)
     facts = SamplingFacts.from_top_ks(
@@ -1132,8 +1136,9 @@ class _SparseHead(VocabParallelEmbedding):
         (dict(tp_size=1), False),
         (dict(has_selector=False), False),
         (dict(block_verification=True), False),
-        # 1000 splits evenly over TP 4, but the LM head pads each shard to 256.
-        (dict(vocab_size=1000), False),
+        # Shards of 256 hold 1000 tokens with padding in the last one, but not 2000.
+        (dict(vocab_size=1000), True),
+        (dict(vocab_size=2000), False),
         # Processor padded vocab_size to match LM head, with fewer valid columns.
         (dict(valid_vocab_limit=1000), False),
         # No vocab-parallel head, so verify never gets a vocab shard.
@@ -1144,8 +1149,8 @@ def test_sparse_verify_is_built_only_where_it_can_run(case, expected, monkeypatc
     """merge_shard_topk always softcaps, so a target without softcap keeps the
     dense gather; enabling sparse verify there compiled the merge kernel with
     softcap=None and failed startup.
-    Without a sampled draft, under block verification or with padded vocab shards
-    the sparse path never runs, so it must not log, prewarm or count."""
+    Without a sampled draft, under block verification or without a full set of
+    shards the sparse path never runs, so it must not log, prewarm or count."""
     from sglang.srt.environ import envs
     from sglang.srt.speculative import dflash_sparse_verify as sparse_mod
 
