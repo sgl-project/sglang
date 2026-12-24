@@ -200,15 +200,23 @@ def handle_moe_kernel_config(server_args: Any):
         )
 
     if view.moe_runner_backend == "flashinfer_prims_ts":
+        from sglang.srt.layers.layernorm_sp import is_muse_spark_architecture
+
         architectures = (
             getattr(model_config_of(server_args).hf_config, "architectures", None) or []
         )
-        if "ErgoForCausalLM" not in architectures:
+        is_muse_spark = bool(
+            architectures and is_muse_spark_architecture(architectures[0])
+        )
+        if "ErgoForCausalLM" not in architectures and not (
+            is_muse_spark and view.quantization in ("modelopt_fp4", None)
+        ):
             raise ValueError(
                 "flashinfer_prims_ts returns unweighted permuted routes "
-                "(no_combine=True) and requires a model with a route "
-                "finalizer (ErgoForCausalLM); "
-                f"got architectures={list(architectures)!r}."
+                "(no_combine=True) and requires ErgoForCausalLM or Muse Spark "
+                "(modelopt_fp4 / bfloat16); "
+                f"got architectures={list(architectures)!r}, "
+                f"quantization={view.quantization!r}."
             )
 
     if view.moe_runner_backend == "flashinfer_batch_invariant":

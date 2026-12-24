@@ -388,9 +388,30 @@ def _process_managed_cache_root(model_runner: ModelRunner) -> Optional[Path]:
     return resources.flashinfer_autotune_root or None
 
 
+def _preload_shipped_moe_tactics(model_runner: ModelRunner) -> None:
+    """Preload shipped Muse Spark MoE tactics into ``_file_configs`` once per process."""
+    if (
+        model_runner.device != "cuda"
+        or not get_platform().has_flashinfer
+        or not envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+        or get_exec().deterministic.enable_deterministic_inference
+    ):
+        return
+    from flashinfer.autotuner import AutoTuner
+
+    from sglang.srt.layers.muse_spark.flashinfer_moe_tactics import (
+        preload_shipped_moe_tactics,
+    )
+
+    preload_shipped_moe_tactics(model_runner, AutoTuner.get())
+
+
 def attach_flashinfer_managed_autotune_cache(model_runner: ModelRunner) -> None:
     """Attach before anything tunes; serving reads only the attached store."""
     mr = model_runner
+    # Preload shipped tactics even when online autotuning is disabled so covered
+    # shapes still use them; uncovered shapes fall back to tactic=-1.
+    _preload_shipped_moe_tactics(mr)
     # First, so a target decides for the process even when it attaches nothing:
     # its draft then follows it, and never a target of an earlier engine.
     root = _process_managed_cache_root(mr)
@@ -591,7 +612,7 @@ def flashinfer_autotune_context(model_runner: ModelRunner, *, run_lm_head: bool)
     mr = model_runner
     root = _process_managed_cache_root(mr)
     if root is not None:
-        tuning = _managed_cache_autotune(root)
+        tuning = _managed_cache_autotune(mr, root)
     else:
         tuning = _json_cache_autotune(mr)
 
@@ -647,7 +668,7 @@ def _megamoe_autotune(model_runner: ModelRunner, *, managed: bool):
 
 
 @contextlib.contextmanager
-def _managed_cache_autotune(root: Path):
+def _managed_cache_autotune(model_runner: ModelRunner, root: Path):
     """Tune into this rank's managed store, agreeing on winners across TP.
 
     Over the sync group FlashInfer reduces the timings and checks every cache
@@ -657,7 +678,8 @@ def _managed_cache_autotune(root: Path):
     the group agreed on.
     """
     sync_group = _autotune_tactic_sync_group(get_parallel().tp_group)
-    if envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get():
+    reuse_cache = envs.SGLANG_FLASHINFER_AUTOTUNE_CACHE.get()
+    if reuse_cache:
         logger.info("Running FlashInfer autotune with managed cache: %s", root)
     else:
         logger.info(
@@ -673,6 +695,8 @@ def _managed_cache_autotune(root: Path):
             skip_ops=get_flashinfer_autotune_skip_ops(),
         ),
     ):
+        # Idempotent if attach_flashinfer_managed_autotune_cache already preloaded.
+        _preload_shipped_moe_tactics(model_runner)
         yield
 
 

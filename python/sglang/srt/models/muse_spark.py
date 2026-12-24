@@ -1413,7 +1413,7 @@ class MuseSpark1xMoE(nn.Module):
         """Return combined source-token shards, before the nonlinear FFN tail."""
         if self.pre_expert_norm is not None:
             expert_input = self.pre_expert_norm(expert_input)
-        if self.use_megamoe:
+        if self.experts.use_megamoe:
             from sglang.srt.layers.muse_spark.muse_spark_megamoe import forward_megamoe
 
             return forward_megamoe(
@@ -1422,6 +1422,19 @@ class MuseSpark1xMoE(nn.Module):
                 topk_scores,
                 topk_ids,
                 self.experts.post_expert_norm,
+            )
+        if self.use_megamoe:
+            # BF16 experts on prims_ts (MajorK layout): every rank runs its local
+            # experts on all rows.
+            ids, scores = (
+                layernorm_sp.all_gather_token_rows(t) for t in (topk_ids, topk_scores)
+            )
+            return layernorm_sp.run_replicated_token_rows(
+                expert_input,
+                lambda rows: self.experts(
+                    rows, scores, ids, self.experts.post_expert_norm
+                ),
+                output_is_tp_partial=True,
             )
         if self.sp_dispatcher is None:
             raise RuntimeError(

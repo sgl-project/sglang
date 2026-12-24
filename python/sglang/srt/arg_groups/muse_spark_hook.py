@@ -118,9 +118,23 @@ def _apply_muse_spark_launch_defaults(server_args: Any) -> None:
             defaults["quantization"] = "modelopt_fp4"
     quantization = defaults.get("quantization", cfg.quantization)
     if quantization == "modelopt_fp4" and cfg.moe_runner_backend == "auto":
-        # TRT-LLM FP4 MoE supports data-center Blackwell (SM100/SM103),
+        # TRT-LLM / prims_ts FP4 MoE supports data-center Blackwell (SM100/SM103/SM107),
         # not the SM120 consumer cards handled by the generic Cutlass default.
-        if platform.is_sm100:
+        # On SM107, auto-select flashinfer_prims_ts when FP4 localization is active
+        # (static activation scales, i.e. per-token activation explicitly disabled)
+        # and no A2A backend is used (SP without MegaMoE requires one-sided A2A).
+        per_token_off = (
+            envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.is_set()
+            and not envs.SGLANG_FLASHINFER_NVFP4_PER_TOKEN_ACTIVATION.get()
+        )
+        if (
+            platform.device_capability == (10, 7)
+            and envs.SGLANG_OPT_MUSE_SPARK_LOCALIZED_MOE.get()
+            and per_token_off
+            and cfg.moe_a2a_backend in (None, "none")
+        ):
+            defaults["moe_runner_backend"] = "flashinfer_prims_ts"
+        elif platform.is_sm100:
             defaults["moe_runner_backend"] = "flashinfer_trtllm"
         elif platform.is_sm90:
             defaults["moe_runner_backend"] = "marlin"
