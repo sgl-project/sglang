@@ -189,9 +189,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
             dtype=torch.bfloat16,
             token_to_kv_pool=SimpleNamespace(dtype=torch.float8_e4m3fn, layer_num=61),
         )
-        self.assertEqual(
-            kv_pool_runtime._mla_kv_cast_reserve_bytes(non_mla, budget), 0
-        )
+        self.assertEqual(kv_pool_runtime._mla_kv_cast_reserve_bytes(non_mla, budget), 0)
 
     def test_eager_decode_gap_keeps_activation_reserve(self):
         self.assertEqual(

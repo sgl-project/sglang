@@ -84,9 +84,7 @@ def _dsa_indexer_logits_reserve_bytes(model_runner: ModelRunner) -> int:
     return mqa_logits_static_budget_bytes(device_index=torch.cuda.current_device())
 
 
-def _mla_kv_cast_reserve_bytes(
-    model_runner: ModelRunner, kv_budget_bytes: int
-) -> int:
+def _mla_kv_cast_reserve_bytes(model_runner: ModelRunner, kv_budget_bytes: int) -> int:
     """Reserve one layer's cast buffer when MLA paged prefill converts KV to q.dtype.
 
     FlashInfer / FlashAttention MLA paged prefill casts the whole layer KV
