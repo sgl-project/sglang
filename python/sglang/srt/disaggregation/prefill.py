@@ -46,7 +46,6 @@ from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
 )
-from sglang.srt.disaggregation.minimax import minimax_index_transfer_pages
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.disaggregation.utils import (
     ABORT_REASON_PEER,
@@ -377,7 +376,8 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         return state_page_indices(kv_indices_full)
 
     def _block_scale_suffix_payload():
-        # Block scales follow the KV pages they describe: send only the
+        # Block scales and MiniMax index keys follow the KV pages they
+        # describe: send only the
         # pages past the decode's cached prefix (decode_prefix_len,
         # page-aligned), positionally matching decode's
         # _block_scale_suffix_payload, as _dsa_pages_payload does. Prefix 0
@@ -386,13 +386,6 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
             scheduler.req_to_token_pool.req_to_token[
                 req.kv.req_pool_idx, req.disagg_decode_prefix_len : seq_len
             ]
-        )
-
-    def _minimax_payload():
-        return minimax_index_transfer_pages(
-            scheduler.req_to_token_pool.req_to_token[req.kv.req_pool_idx, :seq_len],
-            page_size=page_size,
-            prefix_len=req.disagg_decode_prefix_len,
         )
 
     def _dsa_pages_payload():
@@ -462,7 +455,7 @@ def _send_state_indices(scheduler: Scheduler, req: Req, host_indices: bool):
         StateType.SWA: _swa_payload,
         StateType.DSA: _dsa_pages_payload,
         StateType.DSA_TAIL: _dsa_tail_payload,
-        StateType.MINIMAX_INDEX_K: _minimax_payload,
+        StateType.MINIMAX_INDEX_K: _block_scale_suffix_payload,
         StateType.MINIMAX_DENSE_KV: _full_kv_pages_payload,
         StateType.SWA_RING: _swa_ring_payload,
         StateType.DRAFT_RING: _draft_ring_payload,
@@ -874,6 +867,11 @@ class PrefillBootstrapQueue:
             self.is_mla_backend,
         )
         # main_kv_page_row implies the Mooncake manager, the only one that packs.
+        if kv_args.main_kv_page_row:
+            kv_manager.set_page_row_slabs(
+                self.token_to_kv_pool.main_pool.slab,
+                self.token_to_kv_pool.index_k_pool.slab,
+            )
         if kv_args.main_kv_page_row and kv_args.draft_kv_head_num:
             kv_manager.set_draft_kv_tensors(
                 draft_kv_pool.k_buffer + draft_kv_pool.v_buffer

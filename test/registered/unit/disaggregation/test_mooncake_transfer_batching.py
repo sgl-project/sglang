@@ -1144,6 +1144,7 @@ class TestMooncakeEarlySend(CustomTestCase):
             decode_kv_args_table={"peer": registration},
             _get_dsa_cache_transfer_skip_flags=lambda reg: (False, False),
             kv_args=SimpleNamespace(kv_data_ptrs=[1]),
+            _index_rows_follow_kv=False,
             is_mla_backend=True,
             send_kvcache=MagicMock(return_value=0),
             _maybe_ack_drained_abort=MagicMock(),

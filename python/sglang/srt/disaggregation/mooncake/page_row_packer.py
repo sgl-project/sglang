@@ -1,0 +1,157 @@
+"""Packs one decode rank's NVFP4 page rows into registered GPU memory.
+
+A decode rank with fewer KV heads reads several short cuts from each prefill page
+row, but they fill its own row without gaps. Sending each cut separately costs one
+RDMA write per cut, and at that size a NIC runs out of messages before bandwidth.
+Packing on the prefill GPU leaves one write per run of consecutive decode pages.
+Index rows have the KV's page ids and are the same on every decode rank, so they
+take the same route as rows of a single cut.
+"""
+
+from __future__ import annotations
+
+from typing import Callable, List, Sequence, Tuple
+
+import numpy as np
+import numpy.typing as npt
+import torch
+
+from sglang.srt.disaggregation.common.head_slice_layout import HeadSliceSegment
+from sglang.srt.disaggregation.mooncake.tp_up_gather import (
+    STATE_SCRATCH_MIN_BYTES,
+    GatherScratchPool,
+)
+
+_WORD = torch.int64
+_WORD_BYTES = 8
+
+
+class PageRowPacker:
+    def __init__(
+        self,
+        *,
+        scratch: GatherScratchPool,
+        slabs: Sequence[torch.Tensor],
+        batch_bytes: int = STATE_SCRATCH_MIN_BYTES,
+    ):
+        """``slabs`` are uint8 ``[layer, page, row bytes]`` pools with the same page
+        ids. ``batch_bytes`` bounds the scratch, not the request: a longer send takes
+        several batches."""
+        self._scratch = scratch
+        self._slabs = [slab.view(_WORD) for slab in slabs]
+        self._layer_ptrs = [[layer.data_ptr() for layer in slab] for slab in slabs]
+        self._row_bytes = [slab.shape[2] for slab in slabs]
+        self._batch_bytes = batch_bytes
+
+    def accepts(self, groups: Sequence[Sequence[dict]]) -> bool:
+        """Whether each group covers every layer of its slab in whole decode rows."""
+        return (
+            len(groups) <= len(self._slabs)
+            and all(
+                self._covers(jobs, *slab)
+                for jobs, *slab in zip(groups, self._layer_ptrs, self._row_bytes)
+            )
+            and _page_bytes(groups) <= self._batch_bytes
+        )
+
+    @staticmethod
+    def _covers(jobs: Sequence[dict], layer_ptrs: List[int], row_bytes: int) -> bool:
+        if [job["src_base_ptr"] for job in jobs] != layer_ptrs:
+            return False
+        cuts: List[HeadSliceSegment] = jobs[0]["segments"]
+        dst_row_bytes = jobs[0]["dst_page_bytes"]
+        end = 0
+        for cut in sorted(cuts, key=lambda c: c.dst_offset):
+            if cut.dst_offset != end or cut.src_offset % _WORD_BYTES:
+                return False
+            if cut.num_bytes % _WORD_BYTES:
+                return False
+            end += cut.num_bytes
+        return end == dst_row_bytes and all(
+            job["segments"] == cuts
+            and job["src_page_bytes"] == row_bytes
+            and job["dst_page_bytes"] == dst_row_bytes
+            for job in jobs
+        )
+
+    def send(
+        self,
+        session_id: str,
+        *,
+        groups: Sequence[Sequence[dict]],
+        src_page_indices: npt.NDArray,
+        dst_page_indices: npt.NDArray,
+        write: Callable[[str, Tuple[np.ndarray, np.ndarray, np.ndarray]], int],
+    ) -> int:
+        """Send the pages of every layer, ``groups[i]`` from slab ``i``; the status
+        of the first failed write."""
+        # Packing takes pages in any order, so take the one that leaves the fewest
+        # runs at the destination.
+        order = np.argsort(dst_page_indices, kind="stable")
+        src_pages = src_page_indices[order].astype(np.int64)
+        dst_pages = dst_page_indices[order].astype(np.int64)
+        step = self._batch_bytes // _page_bytes(groups)
+        for start in range(0, len(src_pages), step):
+            scratch = self._scratch.get(self._batch_bytes)
+            self._pack(scratch, src_pages[start : start + step], groups)
+            writes = self._plan(
+                scratch.get_ptr(), dst_pages[start : start + step], groups
+            )
+            ret = self._scratch.send(session_id, scratch, writes, write)
+            if ret != 0:
+                return ret
+        return 0
+
+    def _pack(
+        self, scratch, pages: npt.NDArray, groups: Sequence[Sequence[dict]]
+    ) -> None:
+        """One layer-major ``[layer, page, decode row]`` block per group."""
+        stream = scratch.get_gather_stream()
+        with torch.cuda.device(scratch.device), torch.cuda.stream(stream):
+            index = torch.from_numpy(pages).to(scratch.device, non_blocking=True)
+            words = scratch.buffer.view(_WORD)
+            for slab, jobs in zip(self._slabs, groups):
+                shape = (
+                    len(jobs),
+                    len(pages),
+                    jobs[0]["dst_page_bytes"] // _WORD_BYTES,
+                )
+                size = shape[0] * shape[1] * shape[2]
+                packed, words = words[:size].view(shape), words[size:]
+                for cut in jobs[0]["segments"]:
+                    width = cut.num_bytes // _WORD_BYTES
+                    rows = slab.narrow(2, cut.src_offset // _WORD_BYTES, width)
+                    packed.narrow(2, cut.dst_offset // _WORD_BYTES, width).copy_(
+                        rows.index_select(1, index)
+                    )
+        stream.synchronize()
+
+    @staticmethod
+    def _plan(
+        src_ptr: int, dst_pages: npt.NDArray, groups: Sequence[Sequence[dict]]
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """uint64 addresses and lengths, one write per layer and run of pages."""
+        starts = np.append(0, np.flatnonzero(np.diff(dst_pages) != 1) + 1)
+        lengths = np.diff(np.append(starts, len(dst_pages))).astype(np.uint64)
+        plans = []
+        for jobs in groups:
+            row_bytes = np.uint64(jobs[0]["dst_page_bytes"])
+            layers = np.arange(len(jobs), dtype=np.uint64)[:, None]
+            src_pages = layers * np.uint64(len(dst_pages)) + starts.astype(np.uint64)
+            dst_ptrs = np.array([job["dst_base_ptr"] for job in jobs], dtype=np.uint64)
+            dst_offsets = dst_pages[starts].astype(np.uint64) * row_bytes
+            plans.append(
+                (
+                    (np.uint64(src_ptr) + src_pages * row_bytes).ravel(),
+                    (dst_ptrs[:, None] + dst_offsets).ravel(),
+                    np.tile(lengths * row_bytes, len(jobs)),
+                )
+            )
+            src_ptr += len(jobs) * len(dst_pages) * int(row_bytes)
+        src, dst, size = zip(*plans)
+        return np.concatenate(src), np.concatenate(dst), np.concatenate(size)
+
+
+def _page_bytes(groups: Sequence[Sequence[dict]]) -> int:
+    """What one page takes in the buffer, over every layer of every group."""
+    return sum(len(jobs) * jobs[0]["dst_page_bytes"] for jobs in groups)

@@ -1100,6 +1100,9 @@ class Envs:
     # synchronous all-layer Mooncake batch. Set to a positive value to split
     # larger transfers; 0 preserves the legacy single-batch behavior.
     SGLANG_MOONCAKE_MAX_TRANSFER_BATCH_INDICES = EnvInt(0)
+    # Pack each decode rank's page-row heads on the prefill GPU before the write,
+    # and send index K with its KV pages instead of after the last chunk.
+    SGLANG_MOONCAKE_PACK_PAGE_ROWS = EnvBool(True)
     ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE = EnvBool(False)
     ASCEND_NPU_PHY_ID = EnvInt(-1)
     SGLANG_MOONCAKE_SEND_AUX_TCP = EnvBool(False)
@@ -1109,6 +1112,8 @@ class Envs:
     # dead decode stalls every transfer worker on the prefill rank for about
     # one timeout.
     SGLANG_MOONCAKE_ENABLE_ROOM_QUEUE_SHARDING = EnvBool(False)
+    # PP4/TP1 prefill: every stage writes to a TP4 decoder over four isolated rails.
+    SGLANG_PP_MATCHED_RAILS = EnvBool(False)
     # PP prefill server: a step smaller than the chunk size, for prompts with more than
     # a chunk to compute and until pp_size + 2 chunks of uncached tokens are waiting.
     # Zero keeps the static budget.

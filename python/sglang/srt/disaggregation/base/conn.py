@@ -135,6 +135,9 @@ class KVArgs:
     draft_kv_ring_head_num: int = 0
     # Each local row holds all of the draft's KV heads.
     draft_kv_ring_whole_heads: bool = False
+    # MiniMax index rows have the main KV's page and layer ids, so they can travel
+    # with it.
+    index_rows_follow_kv: bool = False
     # for system dp
     system_dp_rank: int
     # Local Rust /route registry port; None on scheduler ranks without a listener.

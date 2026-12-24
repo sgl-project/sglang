@@ -2252,6 +2252,15 @@ def setup_state_kv_args(
     elif empty_corrector_context:
         append_state_component(kv_args, StateType.CORRECTOR_RING, [], [], [])
         append_state_component(kv_args, StateType.REQUEST_ROW, [], [], [])
+    if (
+        getattr(kv_args, "main_kv_page_row", False)
+        and StateType.MINIMAX_INDEX_K in kv_args.state_types
+        and not kv_args.num_draft_entries
+    ):
+        index = kv_args.state_types.index(StateType.MINIMAX_INDEX_K)
+        kv_args.index_rows_follow_kv = bool(kv_args.kv_layer_ids) and (
+            kv_args.kv_layer_ids == kv_args.state_layer_ids[index]
+        )
     if draft_kv_ring is not None:
         kv_args.draft_kv_ring_paged = draft_kv_ring.paged
         if draft_kv_ring.paged:
