@@ -41,6 +41,7 @@ from sglang.srt.disaggregation.common import legacy
 from sglang.srt.disaggregation.common.bootstrap import (
     BootstrapNotification,
     DeferredBootstrap,
+    Destinations,
 )
 from sglang.srt.disaggregation.common.header import (
     MsgType,
@@ -123,6 +124,18 @@ logger = logging.getLogger(__name__)
 # Connect budget for the retract rebootstrap POST: an unreachable prefill must
 # fail in seconds, not waiting_timeout (urllib3 also applies it to body writes).
 REBOOTSTRAP_CONNECT_TIMEOUT_S = 5.0
+# A PD handshake or transfer normally takes well under a second. One this old
+# is reported once per request, long before the waiting timeout fails it.
+STALLED_ROOM_REPORT_S = 30.0
+
+# How long a PD control connection may hold unacknowledged data. A NIC that
+# fails to read one segment fails every retransmission of it, and Linux keeps
+# such a connection for about 15 minutes with all later messages behind it.
+CONTROL_UNACKED_MS = 2000
+# A reset connection loses the messages it held. Decode repeats a room's last
+# message while prefill is silent, at these first and longest intervals.
+CONTROL_REPEAT_S = 3.0
+CONTROL_REPEAT_MAX_S = 30.0
 
 
 # Reuse a keep-alive session per bootstrap_addr for decode-side bootstrap queries
@@ -343,6 +356,13 @@ class CommonKVManager(BaseKVManager):
     defer_decode_allocation: bool = False
     is_hybrid_mla_backend: bool = False
     deferred_bootstrap: Optional[DeferredBootstrap] = None
+    # Whether prefill tells a repeated control message from a new one; set by a
+    # backend that asks _admits_destinations.
+    accepts_repeated_control: bool = False
+    # Decode only. Rooms with repeated destinations, and for the next request of
+    # such a room the prefill ranks that announced readiness since it began.
+    _repeated_rooms: Optional[Dict[int, None]] = None
+    _ready_ranks: Optional[Dict[int, Set[int]]] = None
     _staging_ctx = None
     _status_lock = threading.Lock()
     MAX_CLOSED_ROOMS = 16384
@@ -982,6 +1002,22 @@ class CommonKVManager(BaseKVManager):
         # fan-out) polls as Failed instead of raising KeyError.
         return self.request_status.get(bootstrap_room, KVPoll.Failed)
 
+    def describe_bootstrap(self, bootstrap_room: int) -> str:
+        """The destinations this prefill rank holds for a room, for a report."""
+        infos = dict(self.transfer_infos.get(bootstrap_room, {}))
+        required = next(
+            (info.required_dst_info_num for info in infos.values()), "unknown"
+        )
+        peers = [self.decode_kv_args_table.get(session) for session in infos]
+        ranks = sorted(getattr(peer, "dst_tp_rank", -1) for peer in peers)
+        text = (
+            f"status={self.request_status.get(bootstrap_room)} "
+            f"destinations={len(infos)}/{required} from decode ranks {ranks}"
+        )
+        if isinstance(self.request_status, PPConsensusStore) and self.pp_rank == 0:
+            text += f", stage statuses {self.request_status.collect(bootstrap_room)}"
+        return text
+
     def check_status_pp_consensus(self, bootstrap_room: int) -> KVPoll:
         statuses = self.request_status.collect(bootstrap_room)
         if any(status is None for status in statuses):
@@ -1405,6 +1441,39 @@ class CommonKVManager(BaseKVManager):
             failure_reason="Prefill bootstrap failed" if failed else None,
         )
 
+    def _admits_destinations(self, room: int, endpoint: str, port: int) -> bool:
+        """Whether to record a decode rank's destinations for a room. A repeat for
+        a room that already ended is answered with how it ended."""
+        if self.deferred_bootstrap is None:
+            return True
+        verdict = self.deferred_bootstrap.admit_destinations(room, (endpoint, port))
+        if verdict in (Destinations.SUCCEEDED, Destinations.FAILED):
+            failed = verdict is Destinations.FAILED
+            self.send_kv_status_message(
+                targets=[(endpoint, port)],
+                bootstrap_room=room,
+                status=KVPoll.Failed if failed else KVPoll.Success,
+                failure_reason="Prefill bootstrap failed" if failed else None,
+            )
+        return verdict is Destinations.ACCEPT
+
+    def note_repeated_destinations(self, room: int) -> None:
+        """Decode: a second Success may now reach this room's next request."""
+        if self._repeated_rooms is None:
+            self._repeated_rooms = {}
+        self._repeated_rooms[room] = None
+        if len(self._repeated_rooms) > 4096:
+            del self._repeated_rooms[next(iter(self._repeated_rooms))]
+
+    def open_receiver_room(self, room: int) -> None:
+        """Decode: a prefill rank sends an earlier request's Success before its
+        readiness for this one, so only Success after readiness counts here."""
+        if self._repeated_rooms is not None and room in self._repeated_rooms:
+            del self._repeated_rooms[room]
+            if self._ready_ranks is None:
+                self._ready_ranks = {}
+            self._ready_ranks[room] = set()
+
     def _handle_bootstrap_message(self, msg: List[bytes]) -> bool:
         if self.deferred_bootstrap is None or not msg:
             return False
@@ -1718,13 +1787,18 @@ class CommonKVManager(BaseKVManager):
             # would pick up as its own root cause.
             logger.debug("Dropping late status for cleared room %s", bootstrap_room)
             return
+        ready_ranks = (self._ready_ranks or {}).get(bootstrap_room)
         if status == KVPoll.WaitingForInput and self.defer_decode_allocation:
+            if ready_ranks is not None:
+                ready_ranks.add(prefill_rank)
             # Any prefill rank's readiness admits the room: each PP stage sends
             # its readiness before its own Success on the same socket.
             # Do not mix this notification into the transfer-success counter.
             self.update_status(bootstrap_room, KVPoll.WaitingForInput)
             return
         if status == KVPoll.Success:
+            if ready_ranks is not None and prefill_rank not in ready_ranks:
+                return
             completed_ranks = self.prefill_response_tracker.get(bootstrap_room)
             if completed_ranks is None:
                 return
@@ -2555,6 +2629,7 @@ class CommonKVManager(BaseKVManager):
                         disconnected = True
                 if not disconnected:
                     return sock
+                logger.warning("PD control connection to %s was lost", endpoint)
                 sock.close(linger=0)
                 if monitor is not None:
                     monitor.close()
@@ -2576,6 +2651,7 @@ class CommonKVManager(BaseKVManager):
             sock.setsockopt(zmq.TCP_KEEPALIVE_IDLE, 30)
             sock.setsockopt(zmq.TCP_KEEPALIVE_INTVL, 5)
             sock.setsockopt(zmq.TCP_KEEPALIVE_CNT, 3)
+            sock.setsockopt(zmq.TCP_MAXRT, CONTROL_UNACKED_MS)
             sock.connect(endpoint)
             self._socket_cache[endpoint] = sock
             self._monitor_cache[endpoint] = sock.get_monitor_socket(
@@ -3032,6 +3108,8 @@ class CommonKVManager(BaseKVManager):
 
 class CommonKVSender(BaseKVSender):
     _speculative_zero_prefix: bool = False
+    _stall_reported: bool = False
+    _readiness_time: Optional[float] = None
 
     def __init__(
         self,
@@ -3064,7 +3142,6 @@ class CommonKVSender(BaseKVSender):
         # inner state
         self.curr_idx = 0
         self.init_time: Optional[float] = None
-        self._readiness_time: Optional[float] = None
         self._speculative_zero_prefix = False
         self._owns_bootstrap_room = True
         if mgr.deferred_bootstrap is not None:
@@ -3363,6 +3440,25 @@ class CommonKVSender(BaseKVSender):
             self.trace_ctx.trace_req_finish()
         return status
 
+    def report_stalled_bootstrap(self) -> None:
+        """Warn once when decode was told to allocate long ago and its
+        destinations are still missing. Every PP stage reports its own view and
+        stage 0 every stage's status, which names the message that was lost."""
+        start = self._readiness_time
+        if self._stall_reported or start is None:
+            return
+        elapsed = time.time() - start
+        if elapsed < STALLED_ROOM_REPORT_S:
+            return
+        self._stall_reported = True
+        logger.warning(
+            "Room %s: prefill still waits for decode's destinations %.0fs after "
+            "it asked decode to allocate: %s",
+            self.bootstrap_room,
+            elapsed,
+            self.kv_mgr.describe_bootstrap(self.bootstrap_room),
+        )
+
     def _concluded_room_in_worker_cleanup(self) -> bool:
         """An abort after the worker's Success caches Failed, yet releasing the
         room must still wait for the worker's room-keyed cleanup, as the Success
@@ -3515,6 +3611,15 @@ class CommonKVReceiver(BaseKVReceiver):
     prefill_info: Optional[PrefillServerInfo] = None
     _prefill_wait_start: Optional[float] = None
     _owns_bootstrap_room: bool = True
+    _stall_reported: bool = False
+    # When a poll first found the KV complete and the metadata row empty.
+    _metadata_wait_start: Optional[float] = None
+    _metadata_stall_reported: bool = False
+    # The last control message sent to each prefill rank, until the room ends.
+    _unanswered: List[Tuple[dict, List[bytes]]] = []
+    _repeats_destinations: bool = False
+    _repeat_interval: float = CONTROL_REPEAT_S
+    _repeat_time: float = 0.0
 
     _ctx = zmq.Context()
     _ctx.set(zmq.MAX_SOCKETS, envs.SGLANG_DISAGGREGATION_ZMQ_MAX_SOCKETS.get())
@@ -3551,6 +3656,7 @@ class CommonKVReceiver(BaseKVReceiver):
             self.conclude_state = KVPoll.Failed
             return
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].add(self.bootstrap_room)
+        self.kv_mgr.open_receiver_room(self.bootstrap_room)
         self.kv_mgr.prefill_response_tracker.setdefault(self.bootstrap_room, set())
         self.kv_mgr.update_status(self.bootstrap_room, KVPoll.Bootstrapping)
 
@@ -3626,22 +3732,60 @@ class CommonKVReceiver(BaseKVReceiver):
             self.kv_mgr.update_status(self.bootstrap_room, KVPoll.WaitingForInput)
             return
         self._prefill_wait_start = time.time()
+        message = self.encode_to_prefill(
+            Bootstrap(
+                room=self.bootstrap_room,
+                host=self.kv_mgr.local_ip,
+                port=self.kv_mgr.rank_port,
+                required_dst_info_num=self.required_dst_info_num,
+            )
+        )
         try:
             for info in self.bootstrap_infos:
                 sock, lock = self._connect_to_bootstrap_server(info)
                 with lock:
-                    sock.send_multipart(
-                        self.encode_to_prefill(
-                            Bootstrap(
-                                room=self.bootstrap_room,
-                                host=self.kv_mgr.local_ip,
-                                port=self.kv_mgr.rank_port,
-                                required_dst_info_num=self.required_dst_info_num,
-                            )
-                        )
-                    )
+                    sock.send_multipart(message)
         except zmq.ZMQError:
             self.abort()
+            return
+        self._await_answer([(info, message) for info in self.bootstrap_infos])
+
+    def _await_answer(
+        self, messages: List[Tuple[dict, List[bytes]]], *, destinations: bool = False
+    ) -> None:
+        """Keep what was sent to each prefill rank for _repeat_unanswered."""
+        if not (
+            self.kv_mgr.defer_decode_allocation and self.kv_mgr.accepts_repeated_control
+        ):
+            return
+        self._unanswered = messages
+        self._repeats_destinations = destinations
+        self._repeat_interval = CONTROL_REPEAT_S
+        self._repeat_time = time.time() + CONTROL_REPEAT_S
+
+    def _repeat_unanswered(self) -> None:
+        """Send the room's last message again. The first copy or its answer may
+        have been lost with a reset connection; prefill ignores a spare copy."""
+        now = time.time()
+        if not self._unanswered or now < self._repeat_time:
+            return
+        self._repeat_interval = min(2 * self._repeat_interval, CONTROL_REPEAT_MAX_S)
+        self._repeat_time = now + self._repeat_interval
+        if self._repeats_destinations:
+            self.kv_mgr.note_repeated_destinations(self.bootstrap_room)
+        for info, message in self._unanswered:
+            try:
+                sock, lock = self._connect_to_bootstrap_server(info)
+                with lock:
+                    sock.send_multipart(message, zmq.NOBLOCK)
+            except zmq.ZMQError as e:
+                logger.debug(
+                    "Room %s: could not repeat a control message to %s:%s: %s",
+                    self.bootstrap_room,
+                    info.get("rank_ip"),
+                    info.get("rank_port"),
+                    e,
+                )
 
     def _dropped_aux_row(self) -> bool:
         rooms = self.kv_mgr._dropped_aux_rooms
@@ -3668,6 +3812,7 @@ class CommonKVReceiver(BaseKVReceiver):
                     self.bootstrap_room, "Timed out waiting for prefill completion"
                 )
                 return KVPoll.Failed
+            self._repeat_unanswered()
         elif status == KVPoll.WaitingForInput:
             # Observe readiness before evaluating the old compute deadline.
             # send_metadata starts the transfer timeout using this same clock.
@@ -3677,7 +3822,32 @@ class CommonKVReceiver(BaseKVReceiver):
             timeout = self._check_waiting_timeout()
             if timeout is not None:
                 return timeout
+            self._repeat_unanswered()
         return status
+
+    def poll_without_metadata(self) -> KVPoll:
+        """With SGLANG_MOONCAKE_SEND_AUX_TCP the metadata row shares a connection
+        with the control messages. A reset connection loses both, but only the
+        control messages are repeated, so an overdue row fails the request."""
+        now = time.monotonic()
+        if self._metadata_wait_start is None:
+            self._metadata_wait_start = now
+        elapsed = now - self._metadata_wait_start
+        if elapsed >= STALLED_ROOM_REPORT_S and not self._metadata_stall_reported:
+            self._metadata_stall_reported = True
+            logger.warning(
+                "Room %s: decode has the KV but still waits for the metadata row "
+                "after %.0fs",
+                self.bootstrap_room,
+                elapsed,
+            )
+        if elapsed < self.kv_mgr.waiting_timeout:
+            return KVPoll.Transferring
+        self.kv_mgr.record_failure(
+            self.bootstrap_room,
+            f"The metadata row did not arrive within {elapsed:.0f}s of the KV",
+        )
+        return KVPoll.Failed
 
     def _setup_bootstrap_infos(self):
         all_bootstrap_infos = []
@@ -3840,6 +4010,7 @@ class CommonKVReceiver(BaseKVReceiver):
                     zmq.SNDTIMEO,
                     envs.SGLANG_DISAGGREGATION_ZMQ_SEND_TIMEOUT.get() * 1000,
                 )
+                sock.setsockopt(zmq.TCP_MAXRT, CONTROL_UNACKED_MS)
                 sock.connect(endpoint)
                 cls._socket_cache[endpoint] = sock
                 cls._socket_locks[endpoint] = threading.Lock()
@@ -3967,6 +4138,7 @@ class CommonKVReceiver(BaseKVReceiver):
                 self.bootstrap_room, self.bootstrap_infos, self
             )
 
+        messages = []
         for bootstrap_info in self.bootstrap_infos:
             message = self.kv_mgr.build_transfer_frames(
                 version=self.wire_version,
@@ -3986,13 +4158,29 @@ class CommonKVReceiver(BaseKVReceiver):
             ):
                 self.invalidate_cached_bootstrap_infos()
                 return
+            messages.append((bootstrap_info, message))
 
+        self._await_answer(messages, destinations=True)
         self.init_time = time.time()
 
     def _check_waiting_timeout(self) -> Optional[KVPoll]:
         if self.init_time is None:
             return None
         elapsed = time.time() - self.init_time
+        if elapsed >= STALLED_ROOM_REPORT_S and not self._stall_reported:
+            self._stall_reported = True
+            done = self.kv_mgr.prefill_response_tracker.get(self.bootstrap_room, ())
+            logger.warning(
+                "Room %s: decode still waits for KV %.0fs after it sent its "
+                "destinations; %s of %s prefill ranks finished: %s",
+                self.bootstrap_room,
+                elapsed,
+                len(done),
+                self.kv_mgr.required_prefill_response_num_table.get(
+                    self.bootstrap_room
+                ),
+                sorted(done),
+            )
         if elapsed < self.kv_mgr.waiting_timeout:
             return None
         logger.warning_once(
@@ -4022,6 +4210,7 @@ class CommonKVReceiver(BaseKVReceiver):
     def _clear(self) -> None:
         if not self._owns_bootstrap_room:
             return
+        self._unanswered = []
         if (
             self.kv_mgr.defer_decode_allocation
             and self.kv_mgr.request_status.get(self.bootstrap_room) != KVPoll.Success
@@ -4042,6 +4231,8 @@ class CommonKVReceiver(BaseKVReceiver):
                 self.kv_mgr._dropped_aux_rooms.discard(self.bootstrap_room)
         self.kv_mgr.required_prefill_response_num_table.pop(self.bootstrap_room, None)
         self.kv_mgr.prefill_response_tracker.pop(self.bootstrap_room, None)
+        if self.kv_mgr._ready_ranks:
+            self.kv_mgr._ready_ranks.pop(self.bootstrap_room, None)
         self.kv_mgr.addr_to_rooms_tracker[self.bootstrap_addr].discard(
             self.bootstrap_room
         )

@@ -7,6 +7,7 @@ control endpoint. It performs no I/O, including while holding its lock.
 
 from __future__ import annotations
 
+import enum
 import threading
 import time
 
@@ -14,6 +15,17 @@ import msgspec
 
 Endpoint = tuple[str, int]
 BootstrapNotification = tuple[list[Endpoint], bool] | None
+
+
+class Destinations(enum.Enum):
+    """What prefill does with the destinations a decode rank sent for a room."""
+
+    ACCEPT = enum.auto()
+    # Of an earlier request of the room, or too early for its next one.
+    IGNORE = enum.auto()
+    # Decode has not heard how the room ended.
+    SUCCEEDED = enum.auto()
+    FAILED = enum.auto()
 
 
 class BootstrapRoom(msgspec.Struct):
@@ -31,12 +43,16 @@ class BootstrapRoom(msgspec.Struct):
     # this one was concluded but not released.
     next_endpoints: list[Endpoint] = []
     next_fan_in: int = 1
+    # An earlier request used the room too.
+    reused: bool = False
 
 
 class DeferredBootstrap:
     def __init__(self, timeout: float):
         self.timeout = timeout
         self.rooms: dict[int, BootstrapRoom] = {}
+        # When to forget each released success, oldest first.
+        self.finished: dict[int, float] = {}
         self.lock = threading.Lock()
         self._next_cleanup = 0.0
 
@@ -50,8 +66,16 @@ class DeferredBootstrap:
                 for key, state in self.rooms.items()
                 if state.owner is not None or state.expires_at > now
             }
+            while self.finished and next(iter(self.finished.values())) <= now:
+                del self.finished[next(iter(self.finished))]
             self._next_cleanup = now + min(1.0, self.timeout)
-        return self.rooms.setdefault(room, BootstrapRoom(expires_at=now + self.timeout))
+        state = self.rooms.get(room)
+        if state is None:
+            state = self.rooms[room] = BootstrapRoom(
+                expires_at=now + self.timeout,
+                reused=self.finished.pop(room, None) is not None,
+            )
+        return state
 
     @staticmethod
     def _notification(
@@ -96,6 +120,12 @@ class DeferredBootstrap:
                     state.next_endpoints = state.next_endpoints + [endpoint]
                 return None
             if endpoint in state.endpoints:
+                # Decode repeats a registration it got no answer to. Its
+                # destinations follow on the same connection, so the room cannot
+                # conclude before this readiness is sent.
+                state.ready_notified = [
+                    e for e in state.ready_notified if e != endpoint
+                ]
                 return self._notification(state, [endpoint])
             if not state.endpoints:
                 state.fan_in = fan_in
@@ -105,6 +135,26 @@ class DeferredBootstrap:
                 return [endpoint], True
             state.endpoints = state.endpoints + [endpoint]
             return self._notification(state, [endpoint])
+
+    def admit_destinations(self, room: int, endpoint: Endpoint) -> Destinations:
+        """Decode repeats a room's destinations until it hears Success, so a copy
+        can arrive after the room concluded or while its next request opens.
+        Recording that copy would point the next transfer at released pages."""
+        with self.lock:
+            state = self.rooms.get(room)
+            if state is None:
+                if self.finished.get(room, 0.0) > time.monotonic():
+                    return Destinations.SUCCEEDED
+                return Destinations.ACCEPT
+            if state.failed:
+                return Destinations.FAILED
+            if state.concluded:
+                if endpoint in state.next_endpoints:
+                    return Destinations.IGNORE
+                return Destinations.SUCCEEDED
+            if state.reused and endpoint not in state.endpoints:
+                return Destinations.IGNORE
+            return Destinations.ACCEPT
 
     def complete(self, room: int, owner: object) -> BootstrapNotification:
         with self.lock:
@@ -158,11 +208,14 @@ class DeferredBootstrap:
                 # room's next request that arrived since starts that room.
                 if not state.next_endpoints:
                     del self.rooms[room]
+                    self.finished.pop(room, None)
+                    self.finished[room] = time.monotonic() + self.timeout
                 else:
                     self.rooms[room] = BootstrapRoom(
                         endpoints=state.next_endpoints,
                         fan_in=state.next_fan_in,
                         expires_at=time.monotonic() + self.timeout,
+                        reused=True,
                     )
                 return None
             state.owner = None

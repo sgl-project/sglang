@@ -2317,6 +2317,7 @@ class SchedulerDisaggregationPrefillMixin:
             self.handle_bootstrap_failure(req)
             return False
         elif poll == KVPoll.Bootstrapping:
+            req.disagg_kv_sender.report_stalled_bootstrap()
             return False
         elif poll == KVPoll.WaitingForInput:
             if should_force_retry(req):  # test hook
