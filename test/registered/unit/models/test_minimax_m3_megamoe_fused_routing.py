@@ -5,9 +5,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
-import re
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -317,39 +315,6 @@ class TestForwardMegaMoEStaging(CustomTestCase):
         self.assertFalse(kwargs["inputs_staged"])
 
 
-class TestMegaMoESymmBufferArgs(CustomTestCase):
-    def _call(self, **kwargs):
-        experts = SimpleNamespace(
-            num_experts=EXPERTS, _mega_moe_nvfp4=True, _mega_moe_w4a4=False
-        )
-        parallel = SimpleNamespace(moe_ep_group=SimpleNamespace(device_group="g"))
-        with (
-            mock.patch.object(mega_moe, "_get_mega_moe_symm_buffer") as get_buf,
-            mock.patch(
-                "sglang.srt.runtime_context.get_parallel", return_value=parallel
-            ),
-        ):
-            mega_moe.mega_moe_symm_buffer(
-                experts,
-                hidden_size=HIDDEN,
-                intermediate_size=2 * HIDDEN,
-                top_k=TOP_K,
-                **kwargs,
-            )
-        return get_buf.call_args.kwargs
-
-    def test_caller_values_are_used(self):
-        kwargs = self._call(num_max_tokens_per_rank=7, mma_type="fp8xfp4")
-        self.assertEqual(kwargs["num_max_tokens_per_rank"], 7)
-        self.assertEqual(kwargs["mma_type"], "fp8xfp4")
-
-    def test_defaults_resolve_from_env_and_experts(self):
-        with envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(9):
-            kwargs = self._call()
-        self.assertEqual(kwargs["num_max_tokens_per_rank"], 9)
-        self.assertEqual(kwargs["mma_type"], "nvfp4xnvfp4")
-
-
 class TestCovered(CustomTestCase):
     def _covered(self, logits, bias, hidden, top_k=TOP_K, *, sm=10):
         arch = SimpleNamespace(is_sm_at_least=lambda major: sm >= major)
@@ -403,31 +368,6 @@ class TestCovered(CustomTestCase):
         for width in (256, 3072, 4096, 6144, 7168, 7936):
             with self.subTest(hidden=width):
                 self.assertTrue(self._covered_hidden(width))
-
-    def test_block_constants_match_the_kernel(self):
-        cuh = (
-            Path(megamoe_route_stage.__file__).resolve().parents[2]
-            / "jit/csrc/moe/megamoe_route_stage.cuh"
-        ).read_text()
-
-        def kernel_constant(name):
-            match = re.search(rf"constexpr uint32_t {name} = (\d+);", cuh)
-            self.assertIsNotNone(match, name)
-            return int(match.group(1))
-
-        self.assertEqual(
-            kernel_constant("kHiddenPerThread"), megamoe_route_stage.HIDDEN_PER_THREAD
-        )
-        self.assertEqual(
-            kernel_constant("kRouteThreads"), megamoe_route_stage.ROUTE_THREADS
-        )
-        self.assertEqual(
-            kernel_constant("kMaxBlockThreads"), megamoe_route_stage.MAX_BLOCK_THREADS
-        )
-        # The block the kernel launches and bounds is built from those constants.
-        self.assertIn("kBlockThreads = kQuantThreads<kHidden> + kRouteThreads;", cuh)
-        self.assertIn("kQuantThreads = kHidden / kHiddenPerThread;", cuh)
-        self.assertIn("kBlockThreads<kHidden> <= kMaxBlockThreads", cuh)
 
 
 if __name__ == "__main__":

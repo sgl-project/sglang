@@ -9,9 +9,9 @@ import torch
 
 from sglang.kernels.ops.communication import dcp_a2a_hip
 from sglang.srt.layers.attention.dsa import dcp_a2a_comm_hip
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 def _fake_comm(device: torch.device) -> dcp_a2a_hip.DcpLLComm:
