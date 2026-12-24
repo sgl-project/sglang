@@ -1488,6 +1488,7 @@ def test_inkling2_non_multicast_fallbacks(monkeypatch):
     fake_group = SimpleNamespace(
         world_size=4,
         torch_symm_mem_comm=None,
+        cpu_group=None,
         device_group=SimpleNamespace(group_name="fake_no_mc_group"),
         all_reduce=lambda t: t * 4,
     )
@@ -1506,58 +1507,110 @@ def test_inkling2_non_multicast_fallbacks(monkeypatch):
     assert ("fake_no_mc_group", 4608) not in inkling2_comm._PREFILL_EXCHANGE
 
     # Attention resolves group_all_reduce=True when multicast is unavailable.
-    attn = Inkling2Attention.__new__(Inkling2Attention)
-    attn.group_all_reduce = None
     fake_parallel = SimpleNamespace(
         attn_tp_size=4,
         attn_tp_group=fake_group,
+        moe_ep_rank=0,
+        moe_ep_size=4,
         moe_ep_group=fake_group,
+        moe_tp_rank=0,
+        moe_tp_size=1,
         moe_tp_group=fake_group,
+        tp_size=4,
         tp_group=fake_group,
+        attn_dp_size=1,
+        enable_dp_lm_head=False,
+        enable_tp_lm_head_all_to_all=False,
     )
-    monkeypatch.setattr(attn_mod, "get_parallel", lambda: fake_parallel)
-    attn.prepare_collectives()
-    assert attn.group_all_reduce is True
+    with _qkvr_target(tp_size=2) as (_, attn):
+        assert attn.group_all_reduce is None
+        monkeypatch.setattr(attn_mod, "get_parallel", lambda: fake_parallel)
+        attn.prepare_collectives()
+        assert attn.group_all_reduce is True
 
     # Experts disable multicast_combine, skip MegaMoE, and combine via group.all_reduce.
-    experts = moe.Inkling2Experts.__new__(moe.Inkling2Experts)
-    experts.ep_size = 4
-    experts.tp_size = 1
-    experts.use_marlin = False
-    experts._routed_kernels = torch.float8_e4m3fn
-    experts.moe_a2a_backend = SimpleNamespace(is_megamoe=lambda: True)
-    experts.mega = None
-    experts.multicast_combine = True
-    monkeypatch.setattr(moe, "get_parallel", lambda: fake_parallel)
-    experts.prepare_collectives()
-    assert experts.multicast_combine is False
-    experts.prepare_mega_moe()
-    assert experts.mega is None
-
-    # Even with multicast_combine left True, _combine_marlin_partials checks capability.
-    experts.multicast_combine = True
-    partial_tensor = torch.ones((2, 8), dtype=torch.bfloat16)
-    combined = experts._combine_marlin_partials(
-        lambda out: partial_tensor, 2, 8, torch.bfloat16, combine=True
+    expert_prefix = "model.llm.layers.0.mlp.experts."
+    expert_quant = Inkling2QuantConfig(
+        dict(
+            quant_method="inkling2",
+            model=dict(
+                parameter_groups=[
+                    precision_group(
+                        "mxfp8",
+                        [f"{expert_prefix}{name}_weight" for name in ("w13", "w2")],
+                    )
+                ]
+            ),
+        )
     )
-    assert torch.equal(combined, partial_tensor * 4)
+    expert_config = SimpleNamespace(
+        intermediate_size=128,
+        hidden_size=64,
+        mlp_gate_softcap=4.0,
+        mlp_up_softcap=25.0,
+        num_experts_per_tok=2,
+        route_scale=8.0,
+    )
+    monkeypatch.setattr(moe, "get_parallel", lambda: fake_parallel)
+    reset_context()
+    try:
+        publish(
+            ServerArgs(
+                model_path="dummy",
+                device="cpu",
+                tp_size=4,
+                ep_size=4,
+                moe_a2a_backend="megamoe",
+            ),
+            role="test",
+            ranks=SpawnRanks(world_rank=0),
+        )
+        with (
+            override_platform(is_sm120=False, is_sm90=False, is_hip=False),
+            set_default_torch_dtype(torch.bfloat16),
+        ):
+            experts = moe.Inkling2Experts(expert_config, 4, expert_prefix, expert_quant)
+        assert experts.multicast_combine is True
+        experts.prepare_collectives()
+        assert experts.multicast_combine is False
+        experts.prepare_mega_moe()
+        assert experts.mega is None
 
-    # Logits processor disables multimem all-gather on non-multicast groups.
-    for use_fp32 in (False, True):
-        lp = Inkling2LogitsProcessor.__new__(Inkling2LogitsProcessor)
-        lp.do_tensor_parallel_all_gather = True
-        lp.use_fp32_lm_head = use_fp32
-        lp._logits_gatherer = SimpleNamespace(_state=object())
+        # Even with multicast_combine left True, _combine_marlin_partials checks capability.
+        experts.multicast_combine = True
+        partial_tensor = torch.ones((2, 8), dtype=torch.bfloat16)
+        combined = experts._combine_marlin_partials(
+            lambda out: partial_tensor, 2, 8, torch.bfloat16, combine=True
+        )
+        assert torch.equal(combined, partial_tensor * 4)
+
+        # Logits processor disables multimem all-gather on non-multicast groups.
+        monkeypatch.setattr(logits_module, "get_parallel", lambda: fake_parallel)
         monkeypatch.setattr(inkling2_mod, "get_parallel", lambda: fake_parallel)
-        if use_fp32:
-            monkeypatch.setattr(
-                inkling2_mod.MultimemAllGatherer,
-                "__call__",
-                lambda self, x: x,
-            )
-        lp.warm_logits_gather(shard_width=16, device=torch.device("cpu"))
-        gatherer = lp._logits_gatherer.gatherer if use_fp32 else lp._logits_gatherer
-        assert gatherer._state is None
+        for use_fp32 in (False, True):
+            with override_platform(is_cuda=False, is_sm120=False, is_hip=False):
+                lp = Inkling2LogitsProcessor(
+                    Inkling2ModelConfig(
+                        vocab_size=16,
+                        padded_vocab_size=16,
+                        final_logit_softcapping=None,
+                    ),
+                    output_dtype=torch.float32 if use_fp32 else torch.bfloat16,
+                )
+            assert lp.do_tensor_parallel_all_gather is True
+            initial = lp._logits_gatherer.gatherer if use_fp32 else lp._logits_gatherer
+            initial._state = object()
+            if use_fp32:
+                monkeypatch.setattr(
+                    inkling2_mod.MultimemAllGatherer,
+                    "__call__",
+                    lambda self, x: x,
+                )
+            lp.warm_logits_gather(shard_width=16, device=torch.device("cpu"))
+            gatherer = lp._logits_gatherer.gatherer if use_fp32 else lp._logits_gatherer
+            assert gatherer._state is None
+    finally:
+        reset_context()
 
     if torch.cuda.is_available():
         for dtype in (torch.bfloat16, torch.float32):
