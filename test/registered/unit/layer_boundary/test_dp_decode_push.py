@@ -1,5 +1,6 @@
 """DP-aware CARv2 boundary routing; the device test checks the TP8 reduction."""
 
+import unittest
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -39,7 +40,9 @@ class TestDpDecodePush(CustomTestCase):
         with (
             dp_attention.envs.SGLANG_DP_DECODE_CARV2_PUSH.override(True),
             patch.object(dp_attention, "get_parallel", return_value=parallel),
-            patch.object(dp_attention, "get_flags", return_value=SimpleNamespace(dp=dp)),
+            patch.object(
+                dp_attention, "get_flags", return_value=SimpleNamespace(dp=dp)
+            ),
             patch.object(dp_attention, "CustomAllReduceV2", SimpleNamespace),
             patch("sglang.srt.utils.is_gfx1250_supported", return_value=True),
         ):
@@ -78,8 +81,12 @@ class TestDpDecodePush(CustomTestCase):
             patch.object(
                 prepare, "get_parallel", return_value=SimpleNamespace(tp_group=group)
             ),
-            patch.object(prepare, "try_dp_decode_push_norm", return_value=result) as fuse,
-            patch.object(prepare, "complete_owed", side_effect=RuntimeError("fallback")),
+            patch.object(
+                prepare, "try_dp_decode_push_norm", return_value=result
+            ) as fuse,
+            patch.object(
+                prepare, "complete_owed", side_effect=RuntimeError("fallback")
+            ),
         ):
             self.assertIs(run(), result)
             for kwargs in (
@@ -146,7 +153,9 @@ class TestDpDecodePush(CustomTestCase):
         with (
             dp_attention.envs.SGLANG_DP_DECODE_CARV2_PUSH.override(True),
             patch.object(dp_attention, "get_parallel", return_value=parallel),
-            patch.object(dp_attention, "get_flags", return_value=SimpleNamespace(dp=dp)),
+            patch.object(
+                dp_attention, "get_flags", return_value=SimpleNamespace(dp=dp)
+            ),
             patch.object(dp_attention, "CustomAllReduceV2", SimpleNamespace),
         ):
             push = dp_attention.try_dp_decode_push
@@ -158,3 +167,7 @@ class TestDpDecodePush(CustomTestCase):
             self.assertIsNone(push(batch, hidden))
             batch.dp_decode_slot_start = 0
             self.assertIsNone(push(batch, hidden, hidden))
+
+
+if __name__ == "__main__":
+    unittest.main()

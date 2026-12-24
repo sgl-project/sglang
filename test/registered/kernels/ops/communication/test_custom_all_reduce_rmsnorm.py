@@ -186,7 +186,13 @@ def test_dp_decode_push(rows: int):
                 comm.obj, x, residual, gamma, EPS, comm._rmsnorm_partials, dispatch=True
             ),
             dp_decode_push_norm(
-                comm.obj, y, residual, gamma, EPS, comm._rmsnorm_partials, dispatch=False
+                comm.obj,
+                y,
+                residual,
+                gamma,
+                EPS,
+                comm._rmsnorm_partials,
+                dispatch=False,
             ),
         )
 
@@ -204,7 +210,9 @@ def test_dp_decode_push(rows: int):
             torch.testing.assert_close(
                 out.float(), normalized * gamma.float(), rtol=5e-3, atol=1e-6
             )
-        assert all(torch.equal(v, fused_dispatch[0]) for v in _gather(fused_dispatch[0]))
+        assert all(
+            torch.equal(v, fused_dispatch[0]) for v in _gather(fused_dispatch[0])
+        )
 
     check(*run())
     graph = torch.cuda.CUDAGraph()

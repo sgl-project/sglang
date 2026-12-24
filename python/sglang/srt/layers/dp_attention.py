@@ -786,7 +786,9 @@ def _dp_decode_push_comm(
         or not isinstance(ca, CustomAllReduceV2)
         or ca.rank != parallel.tp_rank
         # Each peer receives one DP slot, not the full four-slot tensor.
-        or not ca.uses_one_shot_push(rows * dp.buffer_hidden_size * tokens.element_size())
+        or not ca.uses_one_shot_push(
+            rows * dp.buffer_hidden_size * tokens.element_size()
+        )
     ):
         return None
     from sglang.srt.utils import is_gfx1250_supported

@@ -68,8 +68,8 @@ SGL_DEVICE void dp_drain_norm(const DpPushParams& p, const device::distributed::
       sum_sq += acc[j].x * acc[j].x + acc[j].y * acc[j].y;
     }
     if (dp == p.rank / 2) x.store(p.residual_out, offset);
-    const auto scale = push_rms_scale(
-        p.partials, tag, i / kWarpThreads, i / kRow, kRow / kWarpThreads, sum_sq, 1.0f / 7168, p.eps);
+    const auto scale =
+        push_rms_scale(p.partials, tag, i / kWarpThreads, i / kRow, kRow / kWarpThreads, sum_sq, 1.0f / 7168, p.eps);
 #pragma unroll
     for (uint32_t j = 0; j < 4; ++j) {
       const auto w = cast<fp32x2_t>(weight[j]);
@@ -158,8 +158,8 @@ __global__ void dp_decode_push_kernel(const __grid_constant__ DpPushParams p) {
 
 template <typename T>
 struct DpDecodePush {
-  static void run(
-      const host::distributed::CommunicatorRef ref,
+  static void
+  run(const host::distributed::CommunicatorRef ref,
       tvm::ffi::TensorView in,
       tvm::ffi::TensorView residual,
       tvm::ffi::TensorView out,
@@ -195,8 +195,16 @@ struct DpDecodePush {
     const auto& push = comm.get_push_obj();
     const auto bytes = rows * 7168 * sizeof(T);
     auto p = DpPushParams{
-        in.data_ptr(), residual.data_ptr(), out.data_ptr(), static_cast<uint32_t>(bytes / 16),
-        push.rank, push.get_workspace<8>(bytes), nullptr, nullptr, nullptr, 0.0f};
+        in.data_ptr(),
+        residual.data_ptr(),
+        out.data_ptr(),
+        static_cast<uint32_t>(bytes / 16),
+        push.rank,
+        push.get_workspace<8>(bytes),
+        nullptr,
+        nullptr,
+        nullptr,
+        0.0f};
     if constexpr (kNorm) {
       for (const auto& t : {weight, residual_out, partials}) {
         CHECK_HOST(t.device().device_type == in.device().device_type && t.device().device_id == in.device().device_id);
