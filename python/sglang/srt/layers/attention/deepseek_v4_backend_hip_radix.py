@@ -3731,6 +3731,7 @@ class DeepseekV4HipRadixBackend(
                         ),
                         csr_cache=core_attn_metadata._aiter_sparse_masked_indices,
                         q_is_rotated=q_rope_freqs is None,
+                        compress_ratio=compress_ratio,
                     )
             if (
                 backend == "aiter_sparse"
@@ -3802,6 +3803,7 @@ class DeepseekV4HipRadixBackend(
                 input_dict["csr_cache"] = (
                     core_attn_metadata._aiter_sparse_masked_indices
                 )
+                input_dict["compress_ratio"] = compress_ratio
             o = flash_mla_with_kvcache_entrypoint(**input_dict, backend=backend)[0]
 
             o = o.squeeze(1)

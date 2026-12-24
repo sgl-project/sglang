@@ -68,6 +68,7 @@ def aiter_sparse_decode_fwd(
     extra_topk_length: Optional[torch.Tensor] = None,
     csr_cache: Optional[dict] = None,
     q_rope_freqs: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    compress_ratio: Optional[int] = None,
     **_,
 ):
     """aiter's gfx950 gluon sparse decode kernel (pa_decode_sparse) behind the
@@ -94,6 +95,7 @@ def aiter_sparse_decode_fwd(
             ),
             csr_cache=csr_cache,
             q_rope_freqs=q_rope_freqs,
+            compress_ratio=compress_ratio,
         )
         if inv_rope is not None:
             _apply_inverse_rope(out, inv_rope)
