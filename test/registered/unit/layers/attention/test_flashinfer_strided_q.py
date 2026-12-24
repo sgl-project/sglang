@@ -17,8 +17,15 @@ from sglang.srt.layers.attention.flashinfer_backend import (  # noqa: E402
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
-def _wrapper(backend: str | None, batch_invariant=None):
-    return SimpleNamespace(_backend=backend, _batch_invariant=batch_invariant)
+def _wrapper(
+    backend: str | None,
+    resolved_backend: str | None = None,
+    batch_invariant=None,
+):
+    ns = SimpleNamespace(_backend=backend, _batch_invariant=batch_invariant)
+    if resolved_backend is not None:
+        ns.resolved_backend = resolved_backend
+    return ns
 
 
 class TestFlashInferMaybeContiguousQ(CustomTestCase):
@@ -28,8 +35,13 @@ class TestFlashInferMaybeContiguousQ(CustomTestCase):
         self.assertFalse(q_2d.is_contiguous())
         self.assertEqual(q_2d.stride(-1), 1)
 
-        for backend in ("auto", "fa2", "fa3"):
-            out = _maybe_contiguous_q(q_2d, _wrapper(backend))
+        for wrapper in (
+            _wrapper("fa2"),
+            _wrapper("fa3"),
+            _wrapper("auto", resolved_backend="fa2"),
+            _wrapper("auto", resolved_backend="fa3"),
+        ):
+            out = _maybe_contiguous_q(q_2d, wrapper)
             self.assertEqual(out.data_ptr(), q_2d.data_ptr())
 
         q_3d = q_2d.view(8, 14, 64)
@@ -43,16 +55,20 @@ class TestFlashInferMaybeContiguousQ(CustomTestCase):
         qkv = torch.randn(8, 14 * 64 + 4 * 64, dtype=torch.bfloat16)
         q_2d = qkv[:, : 14 * 64]
 
-        for backend in (
-            "cudnn",
-            "trtllm-gen",
-            "cute-dsl",
-            "cute-dsl-rubin",
-            "cutile",
-            "cutlass",
-            None,
+        for wrapper in (
+            _wrapper("auto"),
+            _wrapper("auto", resolved_backend="cudnn"),
+            _wrapper("auto", resolved_backend="xqa"),
+            _wrapper("auto", resolved_backend="batch_invariant"),
+            _wrapper("cudnn"),
+            _wrapper("trtllm-gen"),
+            _wrapper("cute-dsl"),
+            _wrapper("cute-dsl-rubin"),
+            _wrapper("cutile"),
+            _wrapper("cutlass"),
+            _wrapper(None),
         ):
-            out = _maybe_contiguous_q(q_2d, _wrapper(backend))
+            out = _maybe_contiguous_q(q_2d, wrapper)
             self.assertTrue(out.is_contiguous())
             self.assertNotEqual(out.data_ptr(), q_2d.data_ptr())
 
