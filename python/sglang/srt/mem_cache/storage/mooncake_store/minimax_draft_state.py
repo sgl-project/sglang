@@ -11,6 +11,7 @@ import logging
 import time
 from array import array
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 PAGE, WINDOW, ROWS = 128, 4096, 4224
@@ -43,7 +44,17 @@ def state_keys(req, ends):
     return keys
 
 
-def choose_boundary(req, probe):
+@dataclass(slots=True)
+class DraftBoundarySample:
+    """PP0 only. No content, cache keys or extra probes."""
+
+    ceiling: int
+    safe: int
+    images: tuple[int, ...]
+    target: int | None = None
+
+
+def choose_boundary(req, probe, *, observe=False):
     n = len(req.origin_input_ids)
     safe = rebuild_at(n)
     if req.positional_embed_overrides is not None or req.multimodal_inputs is not None:
@@ -55,11 +66,21 @@ def choose_boundary(req, probe):
         return safe
     try:
         found = probe(state_keys(req, ends))
-        if len(found) == len(ends):
-            return max((end for end, ok in zip(ends, found) if ok == 1), default=safe)
+        if len(found) != len(ends):
+            return safe
+        best = max((end for end, ok in zip(ends, found) if ok == 1), default=safe)
     except Exception:
         logger.exception("M3.1 draft state probe failed, rebuilding tail")
-    return safe
+        return safe
+    if observe and all(ok in (0, 1) for ok in found):
+        # Before the scheduler installs the draft cap. Keep only the at-most
+        # 33 page boundaries that were already probed, never the token IDs.
+        req._m31_boundary_sample = DraftBoundarySample(
+            req._compute_max_prefix_len(n) // PAGE * PAGE,
+            safe,
+            tuple(end for end, ok in zip(ends, found) if ok == 1),
+        )
+    return best
 
 
 def slices(end):

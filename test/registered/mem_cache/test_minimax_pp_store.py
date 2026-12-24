@@ -61,6 +61,8 @@ class TestStoreObserver(unittest.TestCase):
                 loaded=384,
                 lost=768,
                 lost_anchor=384,
+                lost_anchor_tail=256,
+                anchor_losses=1,
                 lost_device=384,
                 checkpoint=1,
             ),

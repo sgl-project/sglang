@@ -69,16 +69,59 @@ class StoreObserver:
         admitted = req.prefix_len
         loaded = req.host_loaded_length
         lost = max(0, frozen - admitted)
+        # A draft cap can reduce the frozen prefix to or below the old device
+        # anchor. In that case none of the frozen tokens relied on the Store.
+        has_tail = start is not None and frozen > start
+        anchor_lost = has_tail and admitted - loaded < start and lost > 0
+        tail_lost = min(lost, frozen - start) if anchor_lost else 0
         self.record(
             "admit",
             frozen=frozen,
             admitted=admitted,
             loaded=loaded,
             lost=lost,
-            lost_device=lost if start is None else 0,
-            lost_anchor=lost if start is not None and admitted - loaded < start else 0,
+            lost_device=lost if not has_tail else 0,
+            lost_anchor=lost if anchor_lost else 0,
+            lost_anchor_tail=tail_lost,
+            anchor_losses=int(anchor_lost),
             checkpoint=int(bool(req.m31_draft_restore_tokens)),
         )
+        sample = getattr(req, "_m31_boundary_sample", None)
+        if sample is not None and sample.target is not None:
+            req._m31_boundary_sample = None
+            self._boundary(sample, frozen, admitted, start, tail_lost)
+
+    def _boundary(self, sample, frozen, admitted, start, tail_lost):
+        # Earlier images are known from the same lease probe. They overlap the
+        # observed target at arrival, but may expire before actual admission.
+        target = sample.target
+        latest = sample.images[-1] if sample.images else 0
+        usable = max((end for end in sample.images if end <= target), default=0)
+        earlier = max(0, usable - frozen)
+        # No image means the target probe stopped at safe. Beyond that we
+        # cannot distinguish a resident prefix from a miss without another RPC.
+        upper = (
+            max(0, sample.ceiling - sample.safe)
+            if not latest and target == sample.safe
+            else 0
+        )
+        self.record(
+            "boundary",
+            absent=int(not latest),
+            absent_capped=int(upper > 0),
+            absent_cap_upper=upper,
+            beyond_target=int(latest > target),
+            clipped=max(0, target - frozen),
+            earlier=int(earlier > 0),
+            earlier_tokens=earlier,
+        )
+        if (self.totals["boundary"]["calls"] - 1) % self.every == 0:
+            logger.info(
+                "M31_PP_BOUNDARY ceiling=%d safe=%d latest=%d target=%d usable=%d "
+                "frozen=%d admitted=%d anchor=%s tail_lost=%d absent_cap_upper=%d",
+                sample.ceiling, sample.safe, latest, target, usable,
+                frozen, admitted, start, tail_lost, upper,
+            )
 
 
 class PipelineWaits:

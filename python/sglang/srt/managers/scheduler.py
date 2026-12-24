@@ -4390,7 +4390,11 @@ class Scheduler(
             )
 
             if get_parallel().pp_rank == 0:
-                cap = choose_boundary(req, cache_linker._m31_pp_stores.probe_draft)
+                cap = choose_boundary(
+                    req,
+                    cache_linker._m31_pp_stores.probe_draft,
+                    observe=getattr(cache_linker, "m31_observer", None) is not None,
+                )
                 recv_req.m31_draft_prefix_cap = cap
             else:
                 cap = recv_req.m31_draft_prefix_cap
@@ -4446,6 +4450,10 @@ class Scheduler(
 
     @staticmethod
     def _publish_pp_linker_boundary(req: Req, recv_req) -> None:
+        sample = getattr(req, "_m31_boundary_sample", None)
+        if sample is not None:
+            # The finalizer may discard a target hit between two draft images.
+            sample.target = req.external_cache_hit_length or 0
         Scheduler._finalize_m31_boundary(req)
         recv_req.external_cache_hit_length = req.external_cache_hit_length
         recv_req.external_cache_store_start = req.external_cache_store_start

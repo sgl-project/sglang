@@ -2,7 +2,7 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sglang.srt.managers.scheduler_components.pp_prefill_budget import PPPrefillBudget
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -186,6 +186,101 @@ class TestPPPrefillBudget(unittest.TestCase):
         self.assertEqual(self.policy.adjust(adder, req, SMALL), FULL)
         self.assertEqual(adder.rem_input_tokens, FULL - 128)
         self.assertEqual(adder.rem_chunk_tokens, FULL - 128)
+
+
+class TestDraftBoundaryObservation(unittest.TestCase):
+    def _arrival(self, images, target, *, observe=True, start=4096, admitted=None):
+        import sglang.srt.managers.scheduler as sched
+        from sglang.srt.mem_cache.storage.mooncake_store.minimax_draft_state import (
+            state_keys,
+        )
+        from sglang.srt.mem_cache.storage.mooncake_store.minimax_pp_store import (
+            StoreObserver,
+        )
+
+        # At 9,501 tokens PP0 can query up to 9,472. Safe rebuild is 5,248.
+        req = SimpleNamespace(
+            origin_input_ids=range(9501),
+            extra_key="private",
+            multimodal_inputs=None,
+            positional_embed_overrides=None,
+            _compute_max_prefix_len=Mock(return_value=9500),
+            m31_draft_restore_tokens=0,
+            external_cache_store_start=start,
+            host_loaded_length=0,
+        )
+        keys = set(state_keys(req, images))
+        probe = Mock(side_effect=lambda ks: [int(key in keys) for key in ks])
+        observer = StoreObserver(0, 128) if observe else None
+        linker = SimpleNamespace(
+            m31_ring=True,
+            m31_observer=observer,
+            _m31_pp_stores=SimpleNamespace(probe_draft=probe),
+        )
+        scheduler = sched.Scheduler.__new__(sched.Scheduler)
+        scheduler.tree_cache = SimpleNamespace(
+            linker=SimpleNamespace(cache_linker=linker)
+        )
+
+        def match(*args, **kwargs):
+            req.external_cache_hit_length = min(target, req.m31_draft_prefix_cap)
+
+        req.init_next_round_input = Mock(side_effect=match)
+        wire = SimpleNamespace()
+        with patch.object(
+            sched, "get_parallel", return_value=SimpleNamespace(pp_rank=0)
+        ):
+            scheduler._bind_pp_linker_arrival(req, wire, batch_ingress=False)
+        probe.assert_called_once()
+        req.init_next_round_input.assert_called_once()
+        self.assertFalse(hasattr(wire, "_m31_boundary_sample"))
+        if observer is None:
+            req._compute_max_prefix_len.assert_not_called()
+            self.assertFalse(hasattr(req, "_m31_boundary_sample"))
+            return wire, None
+        req.prefix_len = req.external_cache_hit_length if admitted is None else admitted
+        observer.admission(req)
+        self.assertIsNone(req._m31_boundary_sample)
+        return wire, observer.totals
+
+    def test_newer_image_overshoots_earlier_image_is_available(self):
+        baseline, _ = self._arrival([6400, 7680, 9216], 8192, observe=False)
+        with self.assertLogs(
+            "sglang.srt.mem_cache.storage.mooncake_store", "INFO"
+        ) as logs:
+            wire, stats = self._arrival([6400, 7680, 9216], 8192)
+        self.assertEqual(wire, baseline)
+        self.assertEqual(wire.external_cache_hit_length, 5248)
+        self.assertEqual(stats["boundary"]["earlier_tokens"], 7680 - 5248)
+        self.assertEqual(stats["boundary"]["clipped"], 8192 - 5248)
+        self.assertIn("latest=9216 target=8192 usable=7680", str(logs.output))
+        self.assertNotIn("private", str(logs.output))
+
+    def test_missing_image_only_bounds_unknown_residency(self):
+        for target, upper in ((9472, 4224), (5248, 4224), (5120, 0)):
+            with self.subTest(target=target):
+                _, stats = self._arrival([], target)
+                self.assertEqual(stats["boundary"]["absent_cap_upper"], upper)
+                self.assertEqual(stats["boundary"]["clipped"], 0)
+                self.assertEqual(stats["boundary"]["earlier_tokens"], 0)
+
+    def test_exact_checkpoint_and_unusable_images_have_no_earlier_credit(self):
+        for images, target in (([8192], 8192), ([9216], 8192), ([6400], 6144)):
+            with self.subTest(images=images):
+                _, stats = self._arrival(images, target)
+                self.assertEqual(stats["boundary"]["earlier_tokens"], 0)
+                self.assertEqual(stats["boundary"]["absent_cap_upper"], 0)
+                self.assertEqual(
+                    stats["admit"]["checkpoint"], int(images[-1] == target)
+                )
+
+    def test_anchor_loss_excludes_prefix_clipped_to_device(self):
+        _, stats = self._arrival([9216], 8192, start=6144, admitted=4096)
+        self.assertEqual(stats["admit"]["lost_device"], 5248 - 4096)
+        self.assertEqual(stats["admit"]["lost_anchor_tail"], 0)
+        _, stats = self._arrival([8192], 8192, start=6144, admitted=4096)
+        self.assertEqual(stats["admit"]["lost_anchor"], 8192 - 4096)
+        self.assertEqual(stats["admit"]["lost_anchor_tail"], 8192 - 6144)
 
 
 if __name__ == "__main__":
