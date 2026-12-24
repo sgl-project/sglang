@@ -139,8 +139,6 @@ def _run_swap(
 ) -> torch.Tensor:
     if out is None:
         out = torch.full_like(top_k_tokens, -1)
-    else:
-        out.fill_(-1)
     num_reqs = top_k_tokens.size(0)
     if req_pool_indices is None:
         req_pool_indices = torch.arange(num_reqs, dtype=torch.int64, device=DEVICE)
@@ -346,11 +344,13 @@ class TestHiSparseSpec(CustomTestCase):
             (2, total_occurrences), -1, dtype=torch.int32, device=DEVICE
         )
         miss_count = torch.full((2,), 123, dtype=torch.int32, device=DEVICE)
+        out = torch.zeros_like(top_k_tokens)
 
         _run_swap(
             top_k_tokens=top_k_tokens,
             seq_lens=seq_lens,
             state=state,
+            out=out,
             num_real_reqs=torch.ones(1, dtype=torch.int32, device=DEVICE),
             miss_src=miss_src,
             miss_dst=miss_dst,
@@ -359,6 +359,8 @@ class TestHiSparseSpec(CustomTestCase):
         torch.cuda.synchronize()
 
         self.assertEqual(int(miss_count[1].item()), 0)
+        self.assertTrue(torch.all(out[1] == -1).item())
+        self.assertTrue(torch.all(out[0] >= 0).item())
 
     def test_resolves_all_speculative_extra_page_slots_without_host_io(self) -> None:
         num_steps, top_k = 4, 2048
