@@ -22,9 +22,15 @@ class QSAIndexerPoolHost(DeepSeekV4PagedHostPool):
         # A full-KV page and its compressed groups share ownership. Packing the
         # groups into a byte row lets the existing whole-page kernels move both
         # coordinate spaces using the same full-KV page number.
+        pages = list(buffer_info.page_views())
+        if pages and pages[0].device.type == "npu":
+            # Ascend expands full-KV page numbers into the physical slots of
+            # [pages, slots, 1, bytes_per_key] before submitting the transfer.
+            slots = buffer_info.page_size // buffer_info.compress_ratio
+            pages = [page.view(page.shape[0], slots, 1, -1) for page in pages]
         super().__init__(
             pool_name=pool_name,
-            device_buffers=list(buffer_info.page_views()),
+            device_buffers=pages,
             item_bytes=buffer_info.page_bytes,
             num_host_pages=num_host_pages,
             slot_page_size=buffer_info.page_size,

@@ -390,7 +390,7 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         self._ascend_host_views = []
         if (
             _is_npu
-            and self.layout in ("layer_first", "page_first")
+            and self.layout in ("layer_first", "page_first", "page_first_direct")
             and all(buf.ndim == 4 for buf in device_buffers)
         ):
             self._ascend_dev_views = [buf.unsqueeze(0) for buf in device_buffers]
@@ -432,13 +432,13 @@ class DeepSeekV4PagedHostPool(HiSparseHostPoolMixin, HostKVCache):
         if self.layout == "layer_first":
             layer_buffer = self.kv_buffer[l]
             shape = (1, self.num_host_pages, *page_shape)
-        elif self.layout == "page_first":
-            layer_buffer = self.kv_buffer[:, l, :]
+        elif self.layout in ("page_first", "page_first_direct"):
+            layer_buffer = self.kv_buffer[:, l]
             shape = (self.num_host_pages, 1, *page_shape)
         else:
             raise ValueError(
                 f"{self.pool_name} _host_page_view: kernel_ascend requires "
-                "page_first or layer_first layout, "
+                "page_first, page_first_direct or layer_first layout, "
                 f"got {self.layout!r}"
             )
         return layer_buffer.view(device_buffer.dtype).view(shape)
