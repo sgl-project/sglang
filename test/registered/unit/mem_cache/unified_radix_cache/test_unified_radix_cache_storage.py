@@ -3225,6 +3225,7 @@ class TestPrefetchCommitOrdering(CustomTestCase):
         commit_hicache_transfers, whose emissions ride a fresh list."""
         cache = mock.MagicMock()
         cache.page_size = 1
+        cache.linker = None
         cache.enable_storage_metrics = False
         cache.buffer_pipeline = None  # cache-mode commit path
         cache._is_pp_ticketed.return_value = False
