@@ -39,7 +39,7 @@ from sglang.srt.model_executor.runner_backend import capture_profile as profile_
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 _CAPTURE_TRACE = "SGLANG_ENABLE_CUDA_GRAPH_CAPTURE_TRACE"
 _BATCH_CAPTURE = "SGLANG_GRAPH_BATCH_CAPTURE"
@@ -398,6 +398,64 @@ class TestSkipPrefilledInputs(CustomTestCase):
         r._prefilled_inputs = (other.input_ids, other.positions)
         r._copy_replay_inputs(self._batch())
         self.assertEqual(self._copied(r), ([10, 11, 12], [100, 101, 102]))
+
+
+class TestSubclassSeams(CustomTestCase):
+    """The capture and replay steps a subclass overrides keep the stock work in the
+    base runner."""
+
+    def _runner(self, **attrs):
+        r = DecodeCudaGraphRunner.__new__(DecodeCudaGraphRunner)
+        r.__dict__.update(attrs)
+        return r
+
+    def test_the_base_runner_keeps_no_private_or_staged_slots(self):
+        r = self._runner()
+        self.assertEqual(r._private_input_slots(), frozenset())
+        staged = r._take_staged_inputs(
+            SimpleNamespace(), raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
+        )
+        self.assertEqual(staged, frozenset())
+
+    def test_capture_metadata_and_tail_hooks(self):
+        calls = []
+        backend = SimpleNamespace(
+            init_forward_metadata_out_graph=lambda fb, in_capture: calls.append(
+                ("metadata", fb, in_capture)
+            )
+        )
+        r = self._runner(
+            model_runner=SimpleNamespace(
+                capture_tail_hooks=[lambda *args: calls.append(("tail", *args))]
+            )
+        )
+        r._init_capture_attn_metadata(backend, "fb")
+        r._run_capture_tail_hooks("out", "fb", 6)
+        self.assertEqual(calls, [("metadata", "fb", True), ("tail", r, "out", "fb", 6)])
+
+
+class TestInstalledRunnerClass(CustomTestCase):
+    def test_an_installed_runner_class_wins(self):
+        from sglang.srt.model_executor.model_runner import ModelRunner
+
+        class Installed(DecodeCudaGraphRunner):
+            pass
+
+        runner = SimpleNamespace(
+            decode_graph_runner_cls=None,
+            spec_algorithm=SimpleNamespace(is_uno=lambda: False),
+        )
+        with mock.patch(
+            "sglang.srt.beam_search.beam_decode_cuda_graph_runner."
+            "BeamDecodeCudaGraphRunner.enabled",
+            return_value=False,
+        ):
+            self.assertIs(
+                ModelRunner._decode_cuda_graph_runner_cls(runner),
+                DecodeCudaGraphRunner,
+            )
+        runner.decode_graph_runner_cls = Installed
+        self.assertIs(ModelRunner._decode_cuda_graph_runner_cls(runner), Installed)
 
 
 if __name__ == "__main__":

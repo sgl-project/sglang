@@ -40,7 +40,7 @@ from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.srt.utils.serialization import safe_pickle_load  # noqa: E402
 from sglang.srt.utils.watchdog import WatchdogRaw  # noqa: E402
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=7, suite="base-a-test-cpu")
 
 _SGLANG_DIR = os.path.join(os.path.dirname(__file__), *[os.pardir] * 4)
 
@@ -53,6 +53,16 @@ def _load_script(*path: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def _load_incident_tool():
+    return _load_script(
+        ".agents",
+        "skills",
+        "sglang-prod-incident-triage",
+        "scripts",
+        "incident_artifact_tool.py",
+    )
 
 
 def _request(rid: str) -> GenerateReqInput:
@@ -291,17 +301,20 @@ class TestRustServerCrashDump(CustomTestCase):
                 self._dump(server, folder, argv=_SECRET_ARGV)
             _assert_secrets_redacted(self, *_load_only_dump(folder))
 
+    def test_incident_reader_rejects_unregistered_metadata(self):
+        """An unknown object inside a valid dump must not be reconstructed."""
+        triage = _load_incident_tool()
+        with tempfile.TemporaryDirectory() as folder:
+            path = triage.Path(folder) / "dump.pkl"
+            path.write_bytes(pickle.dumps({"requests": [], "metadata": object()}))
+            with self.assertRaisesRegex(RuntimeError, "Blocked unsafe global"):
+                triage.load_dump_payload(path)
+
     def test_dump_loads_with_the_readers(self):
         """`safe_pickle_load`, the replay script and the incident triage tool
         all read the file."""
         replay = _load_script("scripts", "playground", "replay_request_dump.py")
-        triage = _load_script(
-            ".agents",
-            "skills",
-            "sglang-prod-incident-triage",
-            "scripts",
-            "incident_artifact_tool.py",
-        )
+        triage = _load_incident_tool()
         with tempfile.TemporaryDirectory() as folder:
             self._dump(_rust_server(_SNAPSHOT), folder)
             path, _ = _load_only_dump(folder)

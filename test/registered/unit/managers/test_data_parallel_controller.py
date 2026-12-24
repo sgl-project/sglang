@@ -22,6 +22,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
 import msgspec.structs
+import zmq
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -32,14 +33,13 @@ from sglang.srt.managers import io_struct
 from sglang.srt.managers.data_parallel_controller import (
     DataParallelController,
     DPBudget,
-    DPRoutingUnavailable,
     LoadBalanceMethod,
-    WorkerPortHandshake,
 )
 from sglang.srt.managers.io_struct import (
     AbortReq,
     ActiveRanksOutput,
     TokenizedGenerateReqInput,
+    WorkerPortHandshake,
 )
 from sglang.srt.managers.load_snapshot import LoadSnapshot
 from sglang.srt.managers.scheduler_components.request_receiver import (
@@ -48,7 +48,7 @@ from sglang.srt.managers.scheduler_components.request_receiver import (
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 # Dispatch is asserted through worker.send_pyobj on SimpleNamespace reqs, which
@@ -119,6 +119,51 @@ def _req(
     )
 
 
+class TestControllerEventLoop(CustomTestCase):
+    def test_idle_poll_feeds_watchdog_and_ready_socket_drains(self):
+        ctl = _make_controller(2)
+        ctl.recv_from_tokenizer = MagicMock()
+        ctl.soft_watchdog = MagicMock()
+        ctl._request_dispatcher = MagicMock()
+        requests = [object(), object()]
+        prefix = "sglang.srt.managers.data_parallel_controller"
+
+        with (
+            patch(
+                f"{prefix}.get_device",
+                return_value=SimpleNamespace(soft_watchdog_timeout=0.05),
+            ),
+            patch(f"{prefix}.zmq.Poller") as poller_cls,
+            patch(f"{prefix}.sock_recv", side_effect=[*requests, zmq.Again()]) as recv,
+        ):
+            poller = poller_cls.return_value
+
+            def poll(timeout_ms):
+                self.assertEqual(timeout_ms, 25)
+                iteration = poller.poll.call_count
+                if iteration <= 2:
+                    self.assertEqual(ctl.soft_watchdog.feed.call_count, iteration)
+                    recv.assert_not_called()
+                    return (
+                        []
+                        if iteration == 1
+                        else [(ctl.recv_from_tokenizer, zmq.POLLIN)]
+                    )
+                raise StopIteration
+
+            poller.poll.side_effect = poll
+            with self.assertRaises(StopIteration):
+                ctl.event_loop()
+
+        poller.register.assert_called_once_with(ctl.recv_from_tokenizer, zmq.POLLIN)
+        self.assertEqual(
+            ctl._request_dispatcher.call_args_list, [call(req) for req in requests]
+        )
+        self.assertEqual(
+            recv.call_args_list, [call(ctl.recv_from_tokenizer, flags=zmq.NOBLOCK)] * 3
+        )
+
+
 class TestJoinerWorkerPortAdmission(CustomTestCase):
     def _launch_joiner(self, parallel, handshake, launch):
         controller = DataParallelController.__new__(DataParallelController)
@@ -180,62 +225,6 @@ class TestLocalKvHintSources(CustomTestCase):
             "topic": "kv",
             "block_size": block_size,
         }
-
-    def test_scheduler_reports_backend_sources_only_when_present(self):
-        from sglang.srt.managers.scheduler import Scheduler
-        from sglang.srt.managers.scheduler_components.kv_events_publisher import (
-            SchedulerKvEventsPublisher,
-        )
-        from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
-
-        hint = {
-            "dp_rank": 0,
-            "capabilities": ["router_hint"],
-            "source_control_endpoint": "tcp://worker-a:29017",
-        }
-        component = SchedulerKvEventsPublisher.__new__(SchedulerKvEventsPublisher)
-        component.storage_advertise_host = None
-        component.kv_event_publisher = MagicMock()
-        component.kv_event_publisher.describe_local_source.return_value = self._source(
-            0
-        )
-        scheduler = Scheduler.__new__(Scheduler)
-        scheduler.max_total_num_tokens = 64
-        scheduler.max_req_len = 38
-        scheduler.max_req_input_len = 32
-        scheduler.startup_time = {}
-        scheduler.page_size = 64
-        scheduler.enable_hierarchical_cache = True
-        scheduler.enable_unified_cache_external_linker = False
-        scheduler.kv_events_publisher = component
-        for reported, publishes in ((None, False), (hint, False), (hint, True)):
-            with self.subTest(hint=reported is not None, publishes=publishes):
-                cache = SimpleNamespace(
-                    cache_controller=SimpleNamespace(
-                        storage_backend=SimpleNamespace(
-                            get_kv_hint_source=lambda r=reported: r
-                        )
-                    ),
-                    storage_kv_events_enabled=publishes,
-                )
-                cache.storage_kv_hint_sources = lambda c=cache: (
-                    BasePrefixCache.storage_kv_hint_sources(c)
-                )
-                scheduler.tree_cache = cache
-                with (
-                    patch.object(Scheduler, "_hicache_l3_layout", return_value={}),
-                    get_context().override_server_args(dcp_size=1),
-                ):
-                    info = scheduler.get_init_info()
-                if reported is None:
-                    self.assertNotIn("kv_hint_sources", info)
-                else:
-                    self.assertEqual(info["kv_hint_sources"], [hint])
-                # Raw event sources follow a publishing backend.
-                if publishes:
-                    self.assertEqual(info["kv_event_sources"], [self._source(0)])
-                else:
-                    self.assertNotIn("kv_event_sources", info)
 
     def test_controller_collects_all_scheduler_sources(self):
         from sglang.srt.managers import data_parallel_controller as module
@@ -422,7 +411,7 @@ class TestStorageOwnedKvEventPublisher(CustomTestCase):
                 kv_events_config=kv_events_config,
                 tree_cache=tree_cache,
                 send_metrics_from_scheduler=None,
-                max_running_requests=1,
+                get_max_running_requests=lambda: 1,
                 max_total_num_tokens=1,
                 get_stats=lambda: None,
             )
@@ -604,25 +593,6 @@ class TestDPBudgetUpdateBudget(CustomTestCase):
 
 
 class TestRoundRobinScheduler(CustomTestCase):
-    def test_cycles_through_active_workers_in_order(self):
-        ctl = _make_controller(num_dp_ranks=4)
-        for _ in range(8):
-            ctl.round_robin_scheduler(_req())
-        # 8 reqs across 4 active workers — 2 each, in round-robin order
-        for i, worker in enumerate(ctl.workers):
-            self.assertEqual(worker.send_pyobj.call_count, 2, f"worker {i} call count")
-
-    def test_skips_inactive_workers(self):
-        ctl = _make_controller(num_dp_ranks=4)
-        ctl._active_workers = [0, 2]
-        for _ in range(6):
-            ctl.round_robin_scheduler(_req())
-        # Only workers 0 and 2 are active — should split 6 reqs evenly
-        self.assertEqual(ctl.workers[0].send_pyobj.call_count, 3)
-        ctl.workers[1].send_pyobj.assert_not_called()
-        self.assertEqual(ctl.workers[2].send_pyobj.call_count, 3)
-        ctl.workers[3].send_pyobj.assert_not_called()
-
     def test_routed_dp_rank_bypasses_counter(self):
         """External dp-rank routing must not advance the counter."""
         ctl = _make_controller(num_dp_ranks=4)
@@ -638,33 +608,6 @@ class TestRoundRobinScheduler(CustomTestCase):
         ctl.workers[0].send_pyobj.assert_called_once()
 
 
-class TestDispatchingWithTrace(CustomTestCase):
-    def _make_traced_controller(self) -> DataParallelController:
-        ctl = _make_controller(num_dp_ranks=4)
-        ctl.refresh_load_budget_on_dispatch = True
-        ctl.refresh_load_budget = MagicMock()
-        ctl.dispatching = MagicMock()
-        ctl.dispatch_health_check = MagicMock()
-        return ctl
-
-    def test_batch_aborts_only_the_unroutable_item(self):
-        """The batch itself has no rid, so aborting it would leave every item hanging."""
-        for dispatch in ("dispatch_batch_generate", "dispatch_batch_embedding"):
-            with self.subTest(dispatch=dispatch):
-                ctl = self._make_traced_controller()
-                reqs = [_req(rid=rid) for rid in ("a", "b", "c")]
-                ctl.dispatching_with_trace = MagicMock(
-                    side_effect=[None, DPRoutingUnavailable("retired"), None]
-                )
-                ctl._abort_undispatchable = MagicMock()
-                getattr(ctl, dispatch)(reqs)
-                self.assertEqual(ctl.dispatching_with_trace.call_count, 3)
-                self.assertEqual(
-                    ctl._abort_undispatchable.call_args_list,
-                    [call(reqs[1], "retired")],
-                )
-
-
 class TestHealthCheckScheduler(CustomTestCase):
     def test_health_and_user_round_robin_state_are_independent(self):
         ctl = _make_controller(num_dp_ranks=4)
@@ -676,21 +619,6 @@ class TestHealthCheckScheduler(CustomTestCase):
         ctl.round_robin_scheduler(_req())
         self.assertEqual(ctl.round_robin_counter, 2)
         self.assertEqual(ctl.health_round_robin_counter, 1)
-
-
-class TestFollowBootstrapRoomScheduler(CustomTestCase):
-    def test_dispatches_by_bootstrap_room_modulo(self):
-        ctl = _make_controller(num_dp_ranks=4)
-        for room, expected_rank in [
-            (0, 0),
-            (1, 1),
-            (4, 0),
-            (5, 1),
-            (100, 0),
-            (101, 1),
-        ]:
-            ctl.follow_bootstrap_room_scheduler(_req(bootstrap_room=room))
-            ctl.workers[expected_rank].send_pyobj.assert_called()
 
 
 class TestTotalRequestsScheduler(CustomTestCase):

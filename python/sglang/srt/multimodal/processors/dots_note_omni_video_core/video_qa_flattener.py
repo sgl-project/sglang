@@ -9,9 +9,6 @@ import wave
 
 import numpy as np
 
-_VIDEO_KEY_RE = re.compile(r"video_(\d+)")
-_VIDEO_MARKER_RE = re.compile(r"<video_(\d+)>")
-
 
 def _format_timestamp(sec: float, fmt: str = "hms", seconds_decimals: int = 1) -> str:
     """Format a non-negative timestamp in the model's training format."""
