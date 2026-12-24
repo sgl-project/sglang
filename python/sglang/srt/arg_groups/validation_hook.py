@@ -538,6 +538,9 @@ def check_server_args(server_args: Any):
     assert cfg.mm_processor_worker_num >= 0, "Multimodal processor worker num must >= 0"
     assert cfg.mm_io_worker_num >= 0, "Multimodal I/O worker num must >= 0"
     assert cfg.mm_decode_slots >= 0, "Multimodal decode slots must >= 0"
+    assert cfg.mm_feature_shm_budget_mb >= -1, (
+        "Multimodal /dev/shm feature budget must >= -1 (-1 disables, 0 is auto)"
+    )
     validate_mm_preprocessing_device(cfg)
     validate_buckets_rule("--prompt-tokens-buckets", cfg.prompt_tokens_buckets)
     validate_buckets_rule("--generation-tokens-buckets", cfg.generation_tokens_buckets)
@@ -627,8 +630,7 @@ def check_server_args(server_args: Any):
 
         if check_mooncake_custom_mem_pool_enabled()[0]:
             raise ValueError(
-                "SGLANG_MOONCAKE_CUSTOM_MEM_POOL is not supported on --device xpu; "
-                "unset it."
+                "SGLANG_CUSTOM_MEM_POOL is not supported on --device xpu; unset it."
             )
 
     # Check metrics labels
@@ -858,6 +860,7 @@ def check_load_publish_args(server_args: Any):
     _, reason = resolve_load_pub_range(
         kv_endpoint=cfg.endpoint,
         replay_endpoint=cfg.replay_endpoint,
+        snapshot_endpoint=cfg.snapshot_endpoint,
         dp_size=num_dp_ranks_of(server_cfg),
         load_publish_endpoint=mode,
     )
