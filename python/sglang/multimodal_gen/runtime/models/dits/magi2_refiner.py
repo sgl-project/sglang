@@ -27,7 +27,7 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
     Magi2RefinerConfig,
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -100,6 +100,10 @@ class Magi2RefinerDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.post_adapter = Magi2PostAdapter(arch)
 
         self.__post_init__()
+
+    def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
+        """The rope projection is memoized per coords tensor."""
+        self.pre_adapter.rope.clear_cache()
 
     def forward(self, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
         unexpected = set(kwargs) - MAGI2_REFINER_FORWARD_KWARGS

@@ -24,6 +24,7 @@ from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
+    FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
@@ -128,13 +129,13 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-    is_fsdp_managed_module,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
     streams_layers_every_forward,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    is_fsdp_managed_module,
 )
 from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
     maybe_nvtx_range,
@@ -208,6 +209,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # quantizes FC2's input before the reference BF16 intermediate exists
     ("high", FLUX2_NVFP4_SWIGLU_QUANT),
     ("lossless", FUSED_LINEAR_GELU),
+    ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
     ("lossless", FUSED_LN_MODULATE),
@@ -2237,7 +2239,7 @@ class DenoisingStage(PipelineStage):
         Run the denoising loop.
         """
         ctx = self._prepare_denoising_loop(batch, server_args)
-        init_rollout_env_if_enabled(
+        rollout_env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs=ctx.image_kwargs,
             pos_cond_kwargs=ctx.pos_cond_kwargs,
@@ -2249,6 +2251,12 @@ class DenoisingStage(PipelineStage):
         # collect rollout outputs before finalization gathers or replaces latents
         finalize_rollout_if_enabled(
             batch=batch,
+            env=rollout_env,
+            rotary_emb=(
+                self._get_transformer_attr("rotary_emb")
+                if rollout_env is not None
+                else None
+            ),
             latents=ctx.latents,
             num_inference_steps=len(timesteps_cpu),
             final_timestep=ctx.timesteps.new_zeros(()),

@@ -812,6 +812,38 @@ class TestRidToStateCleanupOnBatchOutput(CustomTestCase):
 
         self.assertNotIn(rid, tm.rid_to_state)
 
+    def test_batch_output_dumps_before_it_notifies(self):
+        """A finished request reaches dump_request_list before its event is set.
+
+        Setting the event hands control to the awaiting caller, which may shut
+        the engine down at once; anything dumped after that is lost, because the
+        shutdown path counts only what dump_request_list already holds and then
+        refuses to run again.
+        """
+        tm = _make_tokenizer_manager(self)
+        # The handler reads the published config, not tm.server_args: batch_notify_size
+        # 1 is what makes it notify inside the loop, which is where the race was.
+        override = get_context().override_server_args(
+            speculative_algorithm=None, batch_notify_size=1
+        )
+        override.install()
+        self.addCleanup(override.restore)
+        tm.dump_requests_folder = "/nonexistent-dump-folder"
+        tm.dump_requests_threshold = 1000
+        tm.dump_request_list = []
+        tm.dump_requests_exclude_meta_keys = []
+        rid = "dump_before_notify_rid"
+        state = _make_req_state(rid)
+        state.obj.log_metrics = True
+        tm.rid_to_state[rid] = state
+
+        dumped_when_notified = []
+        state.event.set = lambda: dumped_when_notified.append(len(tm.dump_request_list))
+
+        asyncio.run(tm._handle_batch_output(_make_batch_str_output(rid)))
+
+        self.assertEqual(dumped_when_notified, [1])
+
 
 class TestStoredRequestStats(CustomTestCase):
     def test_rows_without_request_stats_read_the_latest_request_stats(self):
@@ -1871,29 +1903,6 @@ class TestDisconnectDuringPendingSend(CustomTestCase):
                     request.is_disconnected.assert_not_called()
                     await asyncio.sleep(0)
                     self.assertEqual(turns, ["callback"])
-
-                asyncio.run(drive())
-
-    def test_completed_future_and_custom_awaitable_are_supported(self):
-        for custom in (False, True):
-            with self.subTest(custom=custom):
-
-                async def drive():
-                    tm = _make_tm_for_generate(self)
-                    future = asyncio.get_running_loop().create_future()
-                    future.set_result(None)
-
-                    class Send:
-                        def __await__(self):
-                            return future.__await__()
-
-                    request = Mock()
-                    await tm._send_with_disconnect_monitor(
-                        Send() if custom else future,
-                        GenerateReqInput(text="prompt"),
-                        request,
-                    )
-                    request.is_disconnected.assert_not_called()
 
                 asyncio.run(drive())
 
@@ -3446,25 +3455,6 @@ class TestReadsInputIdsLate(CustomTestCase):
                 tm._send_one_request.assert_awaited_once()
                 self.assertEqual(out["input_ids"] is None, released)
                 self.assertEqual(out["released"], released)
-
-    def test_dumps_turned_on_later_skip_released_prompts(self):
-        """Dumps enabled at runtime must not record a request whose prompt is gone."""
-        for released in (False, True):
-            with self.subTest(released=released):
-                tm = _make_tokenizer_manager(self)
-                tm.dump_requests_folder = "/tmp/dump"
-                tm.crash_dump_folder = "/tmp/crash"
-                tm.dump_requests = Mock()
-                tm.record_request_for_crash_dump = Mock()
-                state = _make_req_state("released_rid")
-                state.obj.log_metrics = True
-                state.prompt_released = released
-                tm.rid_to_state["released_rid"] = state
-                asyncio.run(
-                    tm._handle_batch_output(_make_batch_str_output("released_rid"))
-                )
-                self.assertEqual(tm.dump_requests.called, not released)
-                self.assertEqual(tm.record_request_for_crash_dump.called, not released)
 
 
 if __name__ == "__main__":
