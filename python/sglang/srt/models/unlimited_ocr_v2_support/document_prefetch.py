@@ -226,8 +226,6 @@ class DocPrefetch:
         if after in self._finished:
             _apply_budget(req, self._finished.pop(after))
             return False
-        if not envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.get():
-            return False
         move([req], self._parked)
         mm = req.multimodal_inputs
         if self._encode_ahead and mm is not None and mm.mm_items:

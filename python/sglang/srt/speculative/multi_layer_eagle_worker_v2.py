@@ -74,7 +74,6 @@ from sglang.srt.speculative.multi_layer_eagle_draft_extend_cuda_graph_runner imp
     OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner,
 )
 from sglang.srt.speculative.multi_layer_eagle_utils import (
-    boundary_kv_fix_enabled,
     compute_widened_draft_extend_locs_positions,
     fill_widened_draft_extend_inputs_triton,
     rotate_input_ids,
@@ -296,8 +295,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         self.boundary_kv_stash_hiddens = None
         self.boundary_kv_stash_valid_lens = None
         if not (
-            boundary_kv_fix_enabled()
-            and self.topk == 1
+            self.topk == 1
             and self.speculative_num_steps > 1
             # The fix stashes the mamba/sconv boundary state, so it only applies
             # to hybrid models; non-hybrid MTP drafts (e.g. MiMoV2) must skip it.
@@ -309,16 +307,15 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         target_hidden_size = self.target_worker.model_runner.model_config.hidden_size
         if draft_hidden_size != target_hidden_size:
             logger.warning(
-                "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX disabled: draft hidden size %d != "
+                "Skipping boundary KV repair: draft hidden size %d != "
                 "target hidden size %d (the stash holds verify hiddens).",
                 draft_hidden_size,
                 target_hidden_size,
             )
             return
-        if self.req_to_token_pool.holds_state_slots:
-            target_pool = self.target_worker.model_runner.token_to_kv_pool
-            conv_state = target_pool.layer_router.part_view(STATE_PART).mamba_cache.conv
-            self.draft_extend_num_warmup_tokens = min(conv_state[0].shape[2:])
+        target_pool = self.target_worker.model_runner.token_to_kv_pool
+        conv_state = target_pool.layer_router.part_view(STATE_PART).mamba_cache.conv
+        self.draft_extend_num_warmup_tokens = min(conv_state[0].shape[2:])
         self.draft_extend_num_front_tokens = (
             self.speculative_num_steps - 1 + self.draft_extend_num_warmup_tokens
         )
@@ -336,7 +333,7 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
                 (req_pool_size,), dtype=torch.int32
             )
         logger.info(
-            "SGLANG_ENABLE_MTP_BOUNDARY_KV_FIX on: draft-extend windows widened by "
+            "Boundary KV repair widens draft-extend windows by "
             "%d front rows (%d conv warm-up).",
             front,
             self.draft_extend_num_warmup_tokens,
@@ -474,32 +471,23 @@ class MultiLayerEagleDraftWorker(EagleDraftWorkerBase):
         tic = time.perf_counter()
         before_mem = get_available_gpu_memory(self.device, self.gpu_id)
 
-        if not _is_npu:
-            # Every step must refresh metadata in-graph or stage it before replay.
-            draft_backend = self.draft_runner_list[0].attn_backend
-            backend_supports_single_cg = all(
-                runner.attn_backend.draft_extend_metadata_captured_in_graph()
-                or runner.attn_backend.supports_draft_extend_metadata_staging
-                for runner in self.draft_runner_list
+        # NPU updates lengths in the backend. A combined CUDA graph needs
+        # every step to refresh metadata in-graph or stage it before replay.
+        use_single_graph = not _is_npu and all(
+            runner.attn_backend.draft_extend_metadata_captured_in_graph()
+            or runner.attn_backend.supports_draft_extend_metadata_staging
+            for runner in self.draft_runner_list
+        )
+        if use_single_graph:
+            self.cuda_graph_runner_for_draft_extend = (
+                OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
             )
-            if envs.SGLANG_ENABLE_SINGLE_CG_DRAFT.get() and backend_supports_single_cg:
-                self.cuda_graph_runner_for_draft_extend = (
-                    OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-                )
-            else:
-                if envs.SGLANG_ENABLE_SINGLE_CG_DRAFT.get():
-                    logger.warning(
-                        "SGLANG_ENABLE_SINGLE_CG_DRAFT is on but %s cannot refresh "
-                        "its draft-extend metadata for a combined graph; falling back "
-                        "to per-step draft graphs.",
-                        type(draft_backend).__name__,
-                    )
-                self.cuda_graph_runner_for_draft_extend = (
-                    MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
-                )
         else:
-            # NPU length updates live in the backend. Keep one graph per step;
-            # combined multi-step NPU capture is not enabled here.
+            if not _is_npu:
+                logger.warning(
+                    "A draft backend cannot refresh metadata for a combined graph. "
+                    "Falling back to per-step draft graphs."
+                )
             self.cuda_graph_runner_for_draft_extend = (
                 MultiLayerEagleMultiStepDraftExtendCudaGraphRunner(self)
             )

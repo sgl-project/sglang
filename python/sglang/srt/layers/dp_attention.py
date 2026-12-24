@@ -798,7 +798,6 @@ def _dp_gather_via_all_reduce(
 def _dp_gather_via_all_gather(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
     is_partial: bool,
 ):
     use_world = world_dp_gather_enabled()
@@ -1075,8 +1074,6 @@ def _dp_gatherv_sizes(forward_batch) -> Optional[List[int]]:
 def _dp_gather_via_all_gatherv(
     global_tokens: torch.Tensor,
     local_tokens: torch.Tensor,
-    forward_batch: ForwardBatch,
-    is_partial: bool,
     sizes: List[int],
 ):
     # attn_tp_size == 1: each DP rank contributes exactly `sizes[rank]` rows.
@@ -1175,17 +1172,13 @@ def _dp_gather(
         if _gatherv_sizes is None or sum(_gatherv_sizes) != global_tokens.shape[0]:
             _gatherv_sizes = _dp_gatherv_sizes(forward_batch)
         if _gatherv_sizes is not None and sum(_gatherv_sizes) == global_tokens.shape[0]:
-            _dp_gather_via_all_gatherv(
-                global_tokens, local_tokens, forward_batch, is_partial, _gatherv_sizes
-            )
+            _dp_gather_via_all_gatherv(global_tokens, local_tokens, _gatherv_sizes)
             return
     if (
         forward_batch.dp_padding_mode is not None
         and forward_batch.dp_padding_mode.is_max_len()
     ):
-        _dp_gather_via_all_gather(
-            global_tokens, local_tokens, forward_batch, is_partial
-        )
+        _dp_gather_via_all_gather(global_tokens, local_tokens, is_partial)
     else:
         _dp_gather_via_all_reduce(
             global_tokens, local_tokens, forward_batch, is_partial
