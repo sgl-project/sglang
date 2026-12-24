@@ -36,6 +36,7 @@ _TRITON_KERNELS = [
     ("dsa.kpool_metadata.decode", "fused_dsa_decode_metadata_kpool"),
     ("dsa.kpool_metadata.verify", "fused_dsa_target_verify_metadata_kpool"),
     ("dsa.kpool_metadata.draft_extend", "fused_dsa_draft_extend_metadata_kpool"),
+    ("dsa.trivial_topk", "trivial_topk_transform"),
     ("rocm_mla_decode_rope", "decode_attention_fwd_grouped_rope"),
     ("verify_splitkv", "verify_splitkv_fwd"),
     ("unified_attention_3d_mtp", "unified_attention_3d_mtp_func"),
@@ -275,7 +276,6 @@ register_op(
     spec.CUDA_SM100_OR_SM103,
     module="linear.gdn_replayssm_verify_cuda",
 )
-register_op("attention.fast_topk", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op(
     "attention.deep_select_topk",
     KernelBackend.JIT,
@@ -490,6 +490,12 @@ register_op(
     spec.CUDA_ONLY,
     module="topk_page_table",
 )
+register_op(
+    "attention.topk_page_table_transform_",
+    KernelBackend.TRITON,
+    frozenset({CapabilityRequirement.MLU}),
+    module="topk_page_table_mlu",
+)
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only. The optional
 # HALOps wheel serves the same ops for shapes the in-repo kernels do not take.
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
@@ -539,6 +545,24 @@ for _mod, _fn in (
 ):
     register_op(f"attention.{_fn}", KernelBackend.TRITON, spec.HIP_ONLY, module=_mod)
 del _mod, _fn
+
+# Muse Spark on gfx950 (MI355X): TLX kernels of the same backends, each under the op of the
+# Triton kernel whose arguments and results it shares.
+for _op, _target in (
+    (
+        "qkv_proj_qk_norm_rope_cache",
+        "qkv_proj_qk_norm_rope_cache_fused:qkv_proj_qk_norm_rope_cache_fused_tlx",
+    ),
+    ("gqa_verify_splitkv_2kv", "muse_verify_tlx:muse_verify_tlx"),
+    ("muse_extend_attention", "muse_extend_tlx:muse_extend_attention_tlx"),
+):
+    register_op(
+        f"attention.{_op}",
+        KernelBackend.TLX,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.attention.{_target}",
+    )
+del _op, _target
 
 # Muse Spark on gfx950 (MI355X): FlyDSL kernels of the same backends.
 for _mod, _fn in (
