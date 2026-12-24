@@ -2,10 +2,12 @@
 settings read from the checkpoint's config, tensor-parallel GDP sharding, GDP
 state snapshots for the radix cache, and the processor's image-token rows."""
 
+import math
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -30,6 +32,7 @@ from sglang.srt.layers.attention.linear.gdp_backend import (  # noqa: E402
     build_gdp_track_plan,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend  # noqa: E402
+from sglang.srt.managers.req_types import MultimodalDataItem  # noqa: E402
 from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutGDPMixer,
     NemotronShortcutWideResidualConnection,
@@ -41,8 +44,18 @@ from sglang.srt.models.nemotron_shortcut import (  # noqa: E402
 from sglang.srt.models.nemotron_shortcut_mtp import (  # noqa: E402
     NemotronShortcutMTPLayer,
 )
+from sglang.srt.models.nemotron_shortcut_vision import (  # noqa: E402
+    evs_video_embeddings,
+)
+from sglang.srt.multimodal.modality import Modality  # noqa: E402
 from sglang.srt.multimodal.processors.nemotron_shortcut import (  # noqa: E402
     NemotronShortcutMMProcessor,
+    VideoLayout,
+    VideoSampling,
+    evs_video_prompt,
+    sample_training_frames,
+    splice_videos,
+    video_prompt_ids,
 )
 
 _MODEL = "sglang.srt.models.nemotron_shortcut"
@@ -444,6 +457,196 @@ class TestImageRows(CustomTestCase):
         self.assertEqual(
             processor._get_image_nrows(images), list(CHECKPOINT_ROWS.values())
         )
+
+
+class _Video:
+    """Stand-in for the decoder: frame i is filled with the value i. Frames are
+    already at the video side, so no resize (and no OpenCV) is needed."""
+
+    def __init__(self, num_frames, fps, side):
+        self.num_frames, self.avg_fps, self.side = num_frames, fps, side
+
+    def __len__(self):
+        return self.num_frames
+
+    def get_frames_at(self, indices):
+        return np.stack(
+            [np.full((self.side, self.side, 3), i, np.uint8) for i in indices]
+        )
+
+
+class _Tokenizer:
+    """One token per text segment, so spans are easy to count."""
+
+    def encode(self, text, add_special_tokens=False):
+        return [1000 + len(text)]
+
+
+class TestVideo(CustomTestCase):
+    def test_frames_follow_the_training_rule(self):
+        # Values of the checkpoint's sample_video_frames.
+        indices, times = sample_training_frames(
+            num_frames=300, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(len(indices), 20)
+        self.assertEqual(indices[:3], [6, 20, 33])
+        self.assertEqual([f"{t:.2f}" for t in times[:3]], ["0.22", "0.67", "1.12"])
+        short, _ = sample_training_frames(
+            num_frames=3, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(len(short), 3)
+        long, _ = sample_training_frames(
+            num_frames=18000, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(len(long), 64)
+        # Under 1 s the training times are negative, so every index clamps to
+        # frame 0 and the labels stay negative, as in the checkpoint's rule.
+        sub_second, sub_second_times = sample_training_frames(
+            num_frames=20, fps=30.0, sampling=VideoSampling()
+        )
+        self.assertEqual(sub_second, [0] * 8)
+        self.assertEqual(
+            [f"{t:.2f}" for t in sub_second_times[::7]], ["-0.02", "-0.31"]
+        )
+
+    def test_prompt_has_one_grid_per_frame(self):
+        ids, rows = video_prompt_ids(
+            encode=_Tokenizer().encode,
+            times=[0.25, 0.75],
+            grid_rows=2,
+            grid_cols=3,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+        )
+        grid = [18, 18, 18, 20, 18, 18, 18, 19]
+        header = 1000 + len("This is a video:\nFrame 1 sampled at 0.25 seconds: ")
+        middle = 1000 + len("\nFrame 2 sampled at 0.75 seconds: ")
+        self.assertEqual(ids, [header, *grid, middle, *grid, 1001])
+        self.assertEqual(rows, [(1, 3), (5, 7), (10, 12), (14, 16)])
+
+    def test_videos_are_spliced_and_images_move(self):
+        layout = VideoLayout(
+            video_token_id=30,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+            side=56,
+            grid=2,
+            sampling=VideoSampling(),
+            pruning_rate=0.0,
+            rescale_factor=1 / 255,
+            image_mean=(0.5,) * 3,
+            image_std=(0.5,) * 3,
+        )
+        image = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 5)])
+        items = [image]
+        # 3 frames at 30 fps: fewer than min_frames, so every frame is kept.
+        out = splice_videos(
+            input_ids=[1, 30, 2, 3, 18, 18, 4],
+            videos=[_Video(3, 30.0, side=56)],
+            mm_items=items,
+            tokenizer=_Tokenizer(),
+            layout=layout,
+        )
+        video = items[1]
+        self.assertEqual(video.modality, Modality.VIDEO)
+        self.assertEqual(tuple(video.feature.shape), (3, 3, 56, 56))
+        self.assertEqual(len(video.offsets), 3 * 2)
+        for start, end in video.offsets:
+            self.assertEqual(out[start : end + 1], [18, 18])
+        self.assertEqual(out[image.offsets[0][0] : image.offsets[0][1] + 1], [18, 18])
+        self.assertEqual(out[:1], [1])
+        self.assertEqual(out[-1], 4)
+        self.assertEqual(sum(t == 18 for t in out), 3 * 4 + 2)
+
+    def test_evs_splice_hands_the_model_one_span(self):
+        layout = VideoLayout(
+            video_token_id=30,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+            side=56,
+            grid=2,
+            sampling=VideoSampling(),
+            pruning_rate=0.5,
+            rescale_factor=1 / 255,
+            image_mean=(0.5,) * 3,
+            image_std=(0.5,) * 3,
+        )
+        image = MultimodalDataItem(modality=Modality.IMAGE, offsets=[(4, 5)])
+        items = [image]
+        out = splice_videos(
+            input_ids=[1, 30, 2, 3, 18, 18, 4],
+            videos=[_Video(3, 30.0, side=56)],
+            mm_items=items,
+            tokenizer=_Tokenizer(),
+            layout=layout,
+        )
+        video = items[1]
+        self.assertEqual(len(video.offsets), 1)
+        start, end = video.offsets[0]
+        self.assertEqual(out[start : end + 1], [18] * (end - start + 1))
+        self.assertEqual(out[image.offsets[0][0] : image.offsets[0][1] + 1], [18, 18])
+
+        data = video.model_specific_data
+        features = torch.randn(3 * 2 * 2, 8)
+        table = torch.randn(2000, 8)
+        rows = evs_video_embeddings(
+            features=features,
+            grid=math.isqrt(features.shape[0] // len(data["image_sizes"])),
+            pruning_rate=layout.pruning_rate,
+            labels=data["evs_labels"],
+            break_id=data["image_break_id"],
+            end_id=data["image_end_id"],
+            embed_tokens=lambda t: F.embedding(t, table),
+        )
+        self.assertEqual(rows.shape[0], end - start + 1)
+
+    def test_evs_keeps_changed_tokens_and_rebuilds_rows(self):
+        # 3 frames of a 2 x 2 grid at rate 0.5 keep 6 of 12 tokens: all of
+        # frame 1, plus the one token that changes in each later frame.
+        ids, rows = video_prompt_ids(
+            encode=_Tokenizer().encode,
+            times=[0.25, 0.75, 1.25],
+            grid_rows=2,
+            grid_cols=2,
+            image_token_id=18,
+            break_token_id=20,
+            end_token_id=19,
+        )
+        prompt = evs_video_prompt(
+            ids=ids, rows=rows, grid_rows=2, num_kept=6, image_token_id=18
+        )
+        start, end = prompt.span
+        self.assertEqual(prompt.ids[:start], ids[:1])
+        self.assertEqual(prompt.ids[end + 1 :], ids[-1:])
+        self.assertEqual(prompt.ids[start : end + 1], [18] * (end - start + 1))
+        label = 1000 + len("\nFrame 2 sampled at 0.75 seconds: ")
+        self.assertEqual(prompt.labels, [[label], [label]])
+
+        features = torch.randn(12, 8)
+        features[4:8] = features[0:4]
+        features[6] = torch.randn(8)
+        features[8:12] = features[4:8]
+        features[9] = torch.randn(8)
+        table = torch.randn(2000, 8)
+        out = evs_video_embeddings(
+            features=features,
+            grid=2,
+            pruning_rate=0.5,
+            labels=prompt.labels,
+            break_id=20,
+            end_id=19,
+            embed_tokens=lambda t: F.embedding(t, table),
+        )
+        self.assertEqual(out.shape[0], end - start + 1)
+        f, b, e, x = "f", 20, 19, label
+        layout = [f, f, b, f, f, e, x, b, f, e, x, f, b, e]
+        frames = iter([0, 1, 2, 3, 6, 9])
+        for position, slot in enumerate(layout):
+            expected = features[next(frames)] if slot == f else table[slot]
+            torch.testing.assert_close(out[position], expected)
 
 
 if __name__ == "__main__":
