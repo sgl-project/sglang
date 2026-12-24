@@ -611,8 +611,10 @@ class TestSchedulerFlatAssembly(CustomTestCase):
         )
 
     def test_prompt_ids_keep_the_last_vocab_id(self):
+        """Prompt logprobs report each vocabulary id as itself, the last one
+        included, and multimodal pad values beyond the vocabulary as 0."""
         req = self._make_req(flat=False)
-        # The stub vocabulary ends at 999_999, so larger ids stand for multimodal pads.
+        # The stub vocabulary ends at 999_999.
         req.origin_input_ids = array("q", [1, 999_999, 1_000_000, 1 << 40, 2])
         self._run_prefill(req, [3, 2])
         self.assertEqual(req.logprob.input_token_logprobs_idx, [1, 999_999, 0, 0, 2])
