@@ -31,12 +31,21 @@ import triton.language as tl
 
 from sglang.kernels.ops.attention.decode_attention import (
     _GROUPED_BLOCK_H,
+    _MAX_SPLIT_PROGRAMS,
     _MIN_BLOCK_KV,
     _decode_softmax_reducev_fwd,
+    _device_core_count,
     _grouped_head_tiles,
+    _split_programs,
     tanh,
 )
 from sglang.kernels.ops.attention.score_mod import unpack_aux_tensors
+
+_TORCH_TO_TL_DTYPE = {
+    torch.bfloat16: tl.bfloat16,
+    torch.float16: tl.float16,
+    torch.float32: tl.float32,
+}
 
 
 @triton.jit
@@ -110,6 +119,8 @@ def _gather_dequant_fp4_block16_kv_kernel(
     out_k_ptr,
     out_v_ptr,
     live_end_idx,
+    stride_idx,
+    stride_indptr,
     stride_k_bs,
     stride_k_h,
     stride_ks_bs,
@@ -131,10 +142,10 @@ def _gather_dequant_fp4_block16_kv_kernel(
     tok_idx = tl.program_id(0).to(tl.int64)
     head_idx = tl.program_id(1).to(tl.int64)
     if HAS_LIVE_END:
-        live_end = tl.load(kv_indptr_ptr + live_end_idx).to(tl.int64)
+        live_end = tl.load(kv_indptr_ptr + live_end_idx * stride_indptr).to(tl.int64)
         if tok_idx >= live_end:
             return
-    slot = tl.load(kv_indices_ptr + tok_idx).to(tl.int64)
+    slot = tl.load(kv_indices_ptr + tok_idx * stride_idx).to(tl.int64)
 
     BLOCK_HALF_DK: tl.constexpr = BLOCK_DK // 2
     BLOCK_GRP_K: tl.constexpr = BLOCK_DK // 16
@@ -213,6 +224,7 @@ def gather_dequant_fp4_block16_kv(
     dk = half_dk * 2
     dv = half_dv * 2
     assert dk % 16 == 0 and dv % 16 == 0
+    assert kv_indices.ndim == 1
     num_tokens = kv_indices.numel()
 
     out_k = torch.empty(
@@ -230,6 +242,8 @@ def gather_dequant_fp4_block16_kv(
     assert k_scale_3d.stride(2) == 1 and v_scale_3d.stride(2) == 1
 
     has_live_end = kv_indptr is not None and kv_indptr.numel() > 0
+    if has_live_end:
+        assert kv_indptr.ndim == 1
     live_end_idx = kv_indptr.numel() - 1 if has_live_end else 0
 
     _gather_dequant_fp4_block16_kv_kernel[(num_tokens, head_num)](
@@ -242,6 +256,8 @@ def gather_dequant_fp4_block16_kv(
         out_k,
         out_v,
         live_end_idx,
+        kv_indices.stride(0),
+        kv_indptr.stride(0) if has_live_end else 1,
         k_fp4.stride(0),
         k_fp4.stride(1),
         k_scale_3d.stride(0),
@@ -299,6 +315,7 @@ def _fwd_kernel_fp4_block16_stage1(
     Lk: tl.constexpr,
     Lv: tl.constexpr,
     xai_temperature_len: tl.constexpr,
+    KV_DTYPE: tl.constexpr = tl.bfloat16,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
@@ -351,7 +368,7 @@ def _fwd_kernel_fp4_block16_stage1(
     acc = tl.zeros([BLOCK_DV], dtype=tl.float32)
 
     if split_kv_end > split_kv_start:
-        q = tl.load(Q + off_q, mask=mask_d, other=0.0).to(tl.float32)
+        q = tl.load(Q + off_q, mask=mask_d, other=0.0)
         base_k = cur_kv_head * stride_k_h + offs_hdk[None, :]
         base_ks = cur_kv_head * stride_ks_h + offs_gk[None, :]
         base_v = cur_kv_head * stride_v_h + offs_hdv[None, :]
@@ -376,8 +393,11 @@ def _fwd_kernel_fp4_block16_stage1(
                 mask=mask_n[:, None] & mask_gk[None, :],
                 other=0,
             )
-            k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL)
-            qk = tl.sum(q[None, :] * k, 1) * sm_scale_withk
+            k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL).to(
+                KV_DTYPE
+            )
+            # Match decode_attention._fwd_kernel_stage1 rounding (product cast to fp32).
+            qk = tl.sum((q[None, :] * k).to(tl.float32), 1) * sm_scale_withk
 
             if logit_cap > 0:
                 qk = logit_cap * tanh(qk / logit_cap)
@@ -411,7 +431,7 @@ def _fwd_kernel_fp4_block16_stage1(
                 mask=mask_n[:, None] & mask_gv[None, :],
                 other=0,
             )
-            v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV)
+            v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV).to(KV_DTYPE)
 
             n_e_max = tl.maximum(tl.max(qk, 0), e_max)
             re_scale = tl.exp(e_max - n_e_max)
@@ -475,12 +495,14 @@ def _fwd_grouped_kernel_fp4_block16_stage1(
     Lk: tl.constexpr,
     Lv: tl.constexpr,
     xai_temperature_len: tl.constexpr,
+    KV_DTYPE: tl.constexpr = tl.bfloat16,
     USE_PDL: tl.constexpr = False,
     SCORE_MOD: tl.constexpr = None,
     Aux0=None,
     aux0_stride_t=0,
     aux0_stride_h=0,
     aux0_len=0,
+    SPLIT_STRIDE: tl.constexpr = 0,
 ):
     cur_batch = tl.program_id(0).to(tl.int64)
     cur_head_id = tl.program_id(1)
@@ -533,105 +555,129 @@ def _fwd_grouped_kernel_fp4_block16_stage1(
     kv_len_per_split = (
         tl.cdiv(tl.cdiv(cur_batch_seq_len, kv_splits), MIN_BLOCK_KV) * MIN_BLOCK_KV
     )
-    split_kv_start = kv_len_per_split * split_kv_id
-    split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
-    e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
-    e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
-    acc = tl.zeros([BLOCK_H, BLOCK_DV], dtype=tl.float32)
+    base_k = cur_kv_head * stride_k_h + offs_hdk[None, :]
+    base_ks = cur_kv_head * stride_ks_h + offs_gk[None, :]
+    base_v = cur_kv_head * stride_v_h + offs_hdv[None, :]
+    base_vs = cur_kv_head * stride_vs_h + offs_gv[None, :]
 
-    if split_kv_end > split_kv_start:
-        q = tl.load(Q + offs_q, mask=mask_h[:, None] & mask_d[None, :], other=0.0)
-        base_k = cur_kv_head * stride_k_h + offs_hdk[None, :]
-        base_ks = cur_kv_head * stride_ks_h + offs_gk[None, :]
-        base_v = cur_kv_head * stride_v_h + offs_hdv[None, :]
-        base_vs = cur_kv_head * stride_vs_h + offs_gv[None, :]
+    # Cap gridDim.z for large split budgets (matching decode_attention._fwd_grouped_kernel_stage1);
+    # folds away completely when SPLIT_STRIDE == 0.
+    if SPLIT_STRIDE > 0:
+        split_first = split_kv_id
+        split_last = kv_splits
+        split_step: tl.constexpr = SPLIT_STRIDE
+    else:
+        split_first: tl.constexpr = 0
+        split_last: tl.constexpr = 1
+        split_step: tl.constexpr = 1
 
-        for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
-            offs_n = start_n + tl.arange(0, BLOCK_N)
-            mask_n = offs_n < split_kv_end
-            kv_loc = tl.load(
-                kv_indices + cur_batch_kv_start_idx + offs_n,
-                mask=mask_n,
-                other=0,
-            ).to(tl.int64)
+    for split_iter in tl.range(split_first, split_last, split_step):
+        if SPLIT_STRIDE > 0:
+            split_id = split_iter
+        else:
+            split_id = split_kv_id
+        split_kv_start = kv_len_per_split * split_id
+        split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
-            k_packed = tl.load(
-                K_FP4 + kv_loc[:, None] * stride_k_bs + base_k,
-                mask=mask_n[:, None] & mask_hdk[None, :],
-                other=0,
-            )
-            k_sb = tl.load(
-                K_Scale + kv_loc[:, None] * stride_ks_bs + base_ks,
-                mask=mask_n[:, None] & mask_gk[None, :],
-                other=0,
-            )
-            k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL).to(
-                q.dtype
-            )
-            qk = tl.dot(q, tl.trans(k)) * sm_scale_withk
+        e_max = tl.zeros([BLOCK_H], dtype=tl.float32) - float("inf")
+        e_sum = tl.zeros([BLOCK_H], dtype=tl.float32)
+        acc = tl.zeros([BLOCK_H, BLOCK_DV], dtype=tl.float32)
 
-            if logit_cap > 0:
-                qk = logit_cap * tanh(qk / logit_cap)
+        if split_kv_end > split_kv_start:
+            # Match decode_attention._fwd_grouped_kernel_stage1: compute QK and PV in KV_DTYPE
+            # (BF16 for FP4-MX) so FP16 queries never overflow ±65536 dequantized values.
+            q_k = tl.load(
+                Q + offs_q, mask=mask_h[:, None] & mask_d[None, :], other=0.0
+            ).to(KV_DTYPE)
 
-            if xai_temperature_len > 0:
-                qk *= xai_temperature_reg
+            for start_n in tl.range(split_kv_start, split_kv_end, BLOCK_N):
+                offs_n = start_n + tl.arange(0, BLOCK_N)
+                mask_n = offs_n < split_kv_end
+                kv_loc = tl.load(
+                    kv_indices + cur_batch_kv_start_idx + offs_n,
+                    mask=mask_n,
+                    other=0,
+                ).to(tl.int64)
 
-            if SCORE_MOD is not None:
-                qk = SCORE_MOD(
-                    qk,
-                    cur_batch_seq_len - 1,
-                    offs_n[None, :],
-                    cur_batch,
-                    cur_head[:, None],
-                    mask_h[:, None] & mask_n[None, :],
-                    Aux0,
-                    aux0_stride_t,
-                    aux0_stride_h,
-                    aux0_len,
+                k_packed = tl.load(
+                    K_FP4 + kv_loc[:, None] * stride_k_bs + base_k,
+                    mask=mask_n[:, None] & mask_hdk[None, :],
+                    other=0,
+                )
+                k_sb = tl.load(
+                    K_Scale + kv_loc[:, None] * stride_ks_bs + base_ks,
+                    mask=mask_n[:, None] & mask_gk[None, :],
+                    other=0,
+                )
+                k = _dequant_fp4_mx_tile_2d(k_packed, k_sb, BLOCK_N, BLOCK_DMODEL).to(
+                    KV_DTYPE
+                )
+                qk = tl.dot(q_k, tl.trans(k)) * sm_scale_withk
+
+                if logit_cap > 0:
+                    qk = logit_cap * tanh(qk / logit_cap)
+
+                if xai_temperature_len > 0:
+                    qk *= xai_temperature_reg
+
+                if SCORE_MOD is not None:
+                    qk = SCORE_MOD(
+                        qk,
+                        cur_batch_seq_len - 1,
+                        offs_n[None, :],
+                        cur_batch,
+                        cur_head[:, None],
+                        mask_h[:, None] & mask_n[None, :],
+                        Aux0,
+                        aux0_stride_t,
+                        aux0_stride_h,
+                        aux0_len,
+                    )
+
+                qk = tl.where(mask_h[:, None] & mask_n[None, :], qk, float("-inf"))
+
+                v_packed = tl.load(
+                    V_FP4 + kv_loc[:, None] * stride_v_bs + base_v,
+                    mask=mask_n[:, None] & mask_hdv[None, :],
+                    other=0,
+                )
+                v_sb = tl.load(
+                    V_Scale + kv_loc[:, None] * stride_vs_bs + base_vs,
+                    mask=mask_n[:, None] & mask_gv[None, :],
+                    other=0,
+                )
+                v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV).to(
+                    KV_DTYPE
                 )
 
-            qk = tl.where(mask_h[:, None] & mask_n[None, :], qk, float("-inf"))
+                n_e_max = tl.maximum(tl.max(qk, 1), e_max)
+                re_scale = tl.exp(e_max - n_e_max)
+                p = tl.exp(qk - n_e_max[:, None])
+                acc *= re_scale[:, None]
+                acc += tl.dot(p.to(KV_DTYPE), v)
 
-            v_packed = tl.load(
-                V_FP4 + kv_loc[:, None] * stride_v_bs + base_v,
-                mask=mask_n[:, None] & mask_hdv[None, :],
-                other=0,
+                e_sum = e_sum * re_scale + tl.sum(p, 1)
+                e_max = n_e_max
+
+            offs_mid_o = (
+                cur_batch * stride_mid_ob
+                + cur_head[:, None] * stride_mid_oh
+                + split_id * stride_mid_os
+                + offs_dv[None, :]
             )
-            v_sb = tl.load(
-                V_Scale + kv_loc[:, None] * stride_vs_bs + base_vs,
-                mask=mask_n[:, None] & mask_gv[None, :],
-                other=0,
+            tl.store(
+                Att_Out + offs_mid_o,
+                acc / e_sum[:, None],
+                mask=mask_h[:, None] & mask_dv[None, :],
             )
-            v = _dequant_fp4_mx_tile_2d(v_packed, v_sb, BLOCK_N, BLOCK_DV).to(q.dtype)
 
-            n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max[:, None])
-            acc *= re_scale[:, None]
-            acc += tl.dot(p.to(q.dtype), v)
-
-            e_sum = e_sum * re_scale + tl.sum(p, 1)
-            e_max = n_e_max
-
-        offs_mid_o = (
-            cur_batch * stride_mid_ob
-            + cur_head[:, None] * stride_mid_oh
-            + split_kv_id * stride_mid_os
-            + offs_dv[None, :]
-        )
-        tl.store(
-            Att_Out + offs_mid_o,
-            acc / e_sum[:, None],
-            mask=mask_h[:, None] & mask_dv[None, :],
-        )
-
-        offs_mid_o_1 = (
-            cur_batch * stride_mid_ob
-            + cur_head * stride_mid_oh
-            + split_kv_id * stride_mid_os
-        ) // Lv
-        tl.store(Att_Lse + offs_mid_o_1, e_max + tl.log(e_sum), mask=mask_h)
+            offs_mid_o_1 = (
+                cur_batch * stride_mid_ob
+                + cur_head * stride_mid_oh
+                + split_id * stride_mid_os
+            ) // Lv
+            tl.store(Att_Lse + offs_mid_o_1, e_max + tl.log(e_sum), mask=mask_h)
 
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
@@ -655,6 +701,7 @@ def decode_attention_fp4_block16_fwd(
     k_scale_factor: float = 1.0,
     v_scale_factor: float = 1.0,
     *,
+    kv_dtype: torch.dtype = torch.bfloat16,
     logit_cap: float = 0.0,
     sinks: Optional[torch.Tensor] = None,
     xai_temperature_len: int = -1,
@@ -672,6 +719,16 @@ def decode_attention_fp4_block16_fwd(
     assert max_kv_splits == attn_logits.shape[2]
     assert q.shape[0] <= kv_indptr.shape[0] - 1
     assert q.shape[0] <= attn_logits.shape[0]
+    if kv_dtype not in _TORCH_TO_TL_DTYPE:
+        raise ValueError(f"Unsupported kv_dtype for FP4 block-16 decode: {kv_dtype}")
+    tl_kv_dtype = _TORCH_TO_TL_DTYPE[kv_dtype]
+
+    if not kv_indptr.is_contiguous():
+        kv_indptr = kv_indptr.contiguous()
+    if not kv_indices.is_contiguous():
+        kv_indices = kv_indices.contiguous()
+    if not num_kv_splits.is_contiguous():
+        num_kv_splits = num_kv_splits.contiguous()
 
     batch, head_num, Lk = q.shape
     pool_size, kv_head_num, half_dk = k_fp4.shape
@@ -695,7 +752,15 @@ def decode_attention_fp4_block16_fwd(
 
     if kv_group_num > 1:
         head_tiles = _grouped_head_tiles(head_num, kv_group_num)
-        grid = (batch, head_tiles, max_kv_splits)
+        split_stride = 0
+        if max_kv_splits > _MAX_SPLIT_PROGRAMS:
+            split_stride = _split_programs(
+                batch,
+                head_tiles,
+                max_kv_splits,
+                _device_core_count(q.device.index or 0),
+            )
+        grid = (batch, head_tiles, split_stride or max_kv_splits)
         # Stage 1 is the PDL primary kernel (matching decode_attention._decode_grouped_att_m_fwd):
         # do not pass launch_pdl=True here, because Stage 1 reads upstream Q/KV without gdc_wait()
         # and only signals Stage 2 via gdc_launch_dependents().
@@ -735,12 +800,14 @@ def decode_attention_fp4_block16_fwd(
             Lk=Lk,
             Lv=Lv,
             xai_temperature_len=xai_temperature_len,
+            KV_DTYPE=tl_kv_dtype,
             USE_PDL=use_pdl,
             SCORE_MOD=score_mod,
             Aux0=aux0,
             aux0_stride_t=aux0_stride_t,
             aux0_stride_h=aux0_stride_h,
             aux0_len=aux0_len,
+            SPLIT_STRIDE=split_stride,
             num_warps=4,
             num_stages=2,
         )
@@ -780,6 +847,7 @@ def decode_attention_fp4_block16_fwd(
             Lk=Lk,
             Lv=Lv,
             xai_temperature_len=xai_temperature_len,
+            KV_DTYPE=tl_kv_dtype,
             SCORE_MOD=score_mod,
             Aux0=aux0,
             aux0_stride_t=aux0_stride_t,

@@ -106,6 +106,30 @@ def test_gather_dequant_fp4_block16_matches_reference(head_dim):
     assert ek.shape == (0, kv_heads, head_dim)
     assert ev.shape == (0, kv_heads, head_dim)
 
+    # Non-contiguous / strided 1D kv_indices and kv_indptr views must read logical entries.
+    strided_slots = active_slots[::2]
+    assert strided_slots.stride(0) == 2
+    strided_indptr = torch.tensor(
+        [0, 999, strided_slots.numel() - 3, 999], dtype=torch.int32, device="cuda"
+    )[::2]
+    assert strided_indptr.stride(0) == 2
+    sk_got, sv_got = gather_dequant_fp4_block16_kv(
+        k_fp4,
+        k_scale,
+        v_fp4,
+        v_scale,
+        strided_slots,
+        kv_indptr=strided_indptr,
+        out_dtype=torch.bfloat16,
+    )
+    live = int(strided_indptr[-1].item())
+    torch.testing.assert_close(
+        sk_got[:live], ref_k[strided_slots[:live]], rtol=0, atol=0
+    )
+    torch.testing.assert_close(
+        sv_got[:live], ref_v[strided_slots[:live]], rtol=0, atol=0
+    )
+
 
 def test_gather_dequant_fp4_block16_guards_uninitialized_tail_with_kv_indptr():
     """Over-allocated kv_indices (e.g. deterministic tile-aligned SWA prefill)
@@ -567,6 +591,88 @@ def test_decode_attention_fp4_block16_pdl_matches_reference(
             use_pdl=True,
         )
         torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2)
+
+
+def test_decode_attention_fp4_block16_fp16_range_and_bf16_rounding_parity():
+    """FP16 queries must compute QK/PV in BF16 (avoiding ±65536 FP16 overflow -> NaN),
+    and BF16 MHA must match decode_attention_fwd product rounding even near cancellation."""
+
+    def _pair(a: float, b: float, dtype: torch.dtype):
+        return torch.tensor([a, b], device="cuda", dtype=dtype).repeat(32)
+
+    def _opposite(row: torch.Tensor):
+        return torch.stack([row, -row]).reshape(2, 1, 64)
+
+    cases = [
+        # MHA BF16 near-cancellation product rounding
+        (
+            "mha_bf16_product",
+            _pair(171 / 128, -1.0, torch.bfloat16).reshape(1, 1, 64),
+            _opposite(_pair(3.0, 4.0, torch.bfloat16)),
+            _opposite(_pair(1.0, 1.0, torch.bfloat16)),
+        ),
+        # GQA FP16 normal magnitude rounding
+        (
+            "gqa_fp16_round",
+            _pair(1.0 + 1 / 256, -1.0, torch.float16).repeat(1, 2, 1),
+            _opposite(_pair(2.0, 2.0, torch.float16)),
+            _opposite(_pair(1.0, 1.0, torch.float16)),
+        ),
+        # GQA FP16 range: ±60000 quantizes/dequantizes to ±65536 (valid BF16, overflows FP16)
+        (
+            "gqa_fp16_range",
+            torch.zeros((1, 2, 64), dtype=torch.float16, device="cuda"),
+            torch.ones((2, 1, 64), dtype=torch.float16, device="cuda"),
+            _opposite(_pair(60000.0, 60000.0, torch.float16)),
+        ),
+    ]
+
+    kv_indptr = torch.tensor([0, 2], device="cuda", dtype=torch.int32)
+    kv_indices = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    num_kv_splits = torch.ones(1, device="cuda", dtype=torch.int32)
+
+    for name, q, k, v in cases:
+        kp, ks = FP4MXBlock16KVQuantizeUtil.batched_quantize(k)
+        vp, vs = FP4MXBlock16KVQuantizeUtil.batched_quantize(v)
+        kb = FP4MXBlock16KVQuantizeUtil.batched_dequantize(kp, ks, dtype=torch.bfloat16)
+        vb = FP4MXBlock16KVQuantizeUtil.batched_dequantize(vp, vs, dtype=torch.bfloat16)
+        o_ref = torch.empty_like(q)
+        o_got = torch.empty_like(q)
+        decode_attention_fwd(
+            q,
+            kb,
+            vb,
+            o_ref,
+            kv_indptr,
+            kv_indices,
+            torch.empty((1, q.size(1), 1, 64), device="cuda", dtype=torch.float32),
+            torch.empty((1, q.size(1), 1), device="cuda", dtype=torch.float32),
+            num_kv_splits,
+            1,
+            0.125,
+            1.0,
+            1.0,
+            use_pdl=False,
+        )
+        decode_attention_fp4_block16_fwd(
+            q,
+            kp,
+            ks,
+            vp,
+            vs,
+            o_got,
+            kv_indptr,
+            kv_indices,
+            torch.empty((1, q.size(1), 1, 64), device="cuda", dtype=torch.float32),
+            torch.empty((1, q.size(1), 1), device="cuda", dtype=torch.float32),
+            num_kv_splits,
+            1,
+            0.125,
+            kv_dtype=torch.bfloat16,
+            use_pdl=False,
+        )
+        assert torch.isfinite(o_got).all(), f"{name} produced non-finite output"
+        torch.testing.assert_close(o_got, o_ref, rtol=1e-2, atol=1e-2, msg=name)
 
 
 if __name__ == "__main__":

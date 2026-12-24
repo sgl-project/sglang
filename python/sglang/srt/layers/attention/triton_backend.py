@@ -3198,7 +3198,7 @@ class TritonAttnBackend(AttentionBackend):
             attn_lse = attn_lse[:, :, :max_kv_splits]
         raw_fp4 = self._get_fp4_block16_raw_kv(layer.layer_id)
         if raw_fp4 is not None and not self.use_mla:
-            k_fp4, v_fp4, k_scale_buf, v_scale_buf, _ = raw_fp4
+            k_fp4, v_fp4, k_scale_buf, v_scale_buf, out_dtype = raw_fp4
             self.decode_attention_fp4_block16_fwd(
                 q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
                 k_fp4,
@@ -3215,6 +3215,7 @@ class TritonAttnBackend(AttentionBackend):
                 layer.scaling,
                 k_descale,
                 v_descale,
+                kv_dtype=out_dtype,
                 logit_cap=logits_soft_cap,
                 sinks=sinks,
                 xai_temperature_len=layer.xai_temperature_len,

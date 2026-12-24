@@ -525,5 +525,69 @@ def test_decode_attention_fp4_block16_pdl_launch_contract(
         assert "USE_PDL" not in mha_calls[0]
 
 
+def test_decode_attention_fp4_block16_caps_large_split_grid():
+    """Large deterministic split budgets (e.g. max_kv_splits=65536) must cap gridDim.z
+    via SPLIT_STRIDE (matching decode_attention._decode_grouped_att_m_fwd)."""
+    import sglang.kernels.ops.attention.fp4_block16_attention as fp4_attn
+
+    batch, q_heads, kv_heads, head_dim = 1, 16, 8, 64
+    max_kv_splits = 65536
+    q = torch.zeros((batch, q_heads, head_dim), dtype=torch.float16)
+    k_fp4 = torch.zeros((8, kv_heads, head_dim // 2), dtype=torch.uint8)
+    v_fp4 = torch.zeros((8, kv_heads, head_dim // 2), dtype=torch.uint8)
+    k_scale = torch.zeros((8, (kv_heads * head_dim) // 16), dtype=torch.uint8)
+    v_scale = torch.zeros((8, (kv_heads * head_dim) // 16), dtype=torch.uint8)
+    o = torch.zeros_like(q)
+    kv_indptr = torch.tensor([0, 4], dtype=torch.int32)
+    kv_indices = torch.arange(4, dtype=torch.int32)
+    attn_logits = torch.empty((batch, q_heads, max_kv_splits, head_dim)).as_strided(
+        (batch, q_heads, max_kv_splits, head_dim), (0, 0, 0, 1)
+    )
+    attn_lse = torch.empty((batch, q_heads, max_kv_splits)).as_strided(
+        (batch, q_heads, max_kv_splits), (0, 0, 1)
+    )
+    num_kv_splits = torch.tensor([4], dtype=torch.int32)
+
+    recorded: list[tuple[tuple[int, int, int], dict]] = []
+
+    class _GridRecorder:
+        def __getitem__(self, grid):
+            def _launch(*_args, **kwargs):
+                recorded.append((grid, kwargs))
+
+            return _launch
+
+    with (
+        patch.object(
+            fp4_attn, "_fwd_grouped_kernel_fp4_block16_stage1", _GridRecorder()
+        ),
+        patch.object(fp4_attn, "_decode_softmax_reducev_fwd"),
+        patch.object(fp4_attn, "_device_core_count", return_value=132),
+    ):
+        fp4_attn.decode_attention_fp4_block16_fwd(
+            q,
+            k_fp4,
+            k_scale,
+            v_fp4,
+            v_scale,
+            o,
+            kv_indptr,
+            kv_indices,
+            attn_logits,
+            attn_lse,
+            num_kv_splits,
+            max_kv_splits,
+            head_dim**-0.5,
+            kv_dtype=torch.bfloat16,
+        )
+
+    assert len(recorded) == 1
+    grid, kwargs = recorded[0]
+    assert grid[2] < 65536
+    assert kwargs["SPLIT_STRIDE"] == grid[2]
+    assert kwargs["SPLIT_STRIDE"] > 0
+    assert kwargs["KV_DTYPE"] == fp4_attn.tl.bfloat16
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
