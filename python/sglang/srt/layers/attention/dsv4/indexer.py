@@ -28,6 +28,8 @@ from sglang.kernels.ops.attention.dsv4.fp4_indexer_hip import (
     aiter_fp4_paged_mqa_logits,
     aiter_q_indexer_fp4,
     logits_rows_per_chunk,
+    pooled_logits,
+    pooled_logits_rows,
 )
 from sglang.kernels.ops.quantization.fp8_kernel import is_fp8_fnuz
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
@@ -174,11 +176,10 @@ def _aiter_fp8_paged_mqa_logits(
     total_tokens = batch_size * next_n
     _sl = seq_lens.squeeze(-1) if seq_lens.dim() == 2 else seq_lens
     kv_block_size = kvcache_fp8.shape[1]
-    logits = torch.empty(
-        total_tokens,
-        max_seq_len,
-        dtype=torch.float32,
-        device=q_fp8.device,
+    # Dead once the caller's top-k returns, so it is a view of the pooled block
+    # the next call reuses: the kernel and the top-k touch only [0, seq_len).
+    logits = pooled_logits(
+        num_rows=total_tokens, width=max_seq_len, device=q_fp8.device
     )
     deepgemm_fp8_paged_mqa_logits(
         q_fp8,
@@ -1065,8 +1066,25 @@ class C4IndexerBackendMixin:
                         deep_gemm_metadata[chunk_idx],
                         topk_plans[chunk_idx] if topk_plans is not None else None,
                     )
-            else:
+            elif fn is not _aiter_fp8_paged_mqa_logits:
                 run_paged_indexer(all_rows, deep_gemm_metadata)
+            else:
+                # As on the FP4 path, the scores come from the pooled logits
+                # block and their width tracks context length, so a forward too
+                # large for the block scores its rows in chunks that fit it, each
+                # reduced to top-k before the next reuses the block. Rows are
+                # independent, so this matches one pass. A captured forward stays
+                # whole: its shapes are bounded by the capture sizes and its
+                # scores come from the graph pool, not the block.
+                rows_per_chunk = (
+                    None
+                    if torch.cuda.is_current_stream_capturing()
+                    else pooled_logits_rows(indexer_metadata.max_compressed_seq_len)
+                )
+                for rows in iter_row_chunks(
+                    num_rows=_c4sl.shape[0], rows_per_chunk=rows_per_chunk
+                ):
+                    run_paged_indexer(rows, deep_gemm_metadata)
 
         if hisparse_coordinator is not None:
             if hisparse_decode:
