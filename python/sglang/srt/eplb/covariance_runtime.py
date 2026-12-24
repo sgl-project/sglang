@@ -25,11 +25,45 @@ from sglang.srt.eplb.covariance import (
 from sglang.srt.eplb.covariance_transfer import (
     SymmMemPackedCommunicator,
     plan_all_packed_transfers,
+    source_slots_for_dst,
 )
 
 logger = logging.getLogger(__name__)
 MAX_SWAPS = 4
-PLAN_LEAD = 8
+PLAN_LEAD = 3
+_SWAP_WARMED = False
+
+
+def _prewarm_swap_experts():
+    global _SWAP_WARMED
+    if _SWAP_WARMED:
+        return
+    from sglang.srt.eplb.covariance_swap import swap_experts
+
+    swap_experts(
+        np.zeros((4, 4), dtype=np.float32),
+        np.zeros((4, 2), dtype=np.float32),
+        np.array([0, 0, 1, 1], dtype=np.int64),
+        np.ones(4, dtype=np.bool_),
+        1,
+        -1e-7,
+    )
+    _SWAP_WARMED = True
+
+
+def _old_slots_for_layers(layer_ids, old_map_np, new_map_np):
+    """Build ``[len(layer_ids), E]`` gather indices mapping new slots to old slots."""
+    perms = []
+    num_experts = old_map_np.shape[1]
+    for lid in layer_ids:
+        old_row = old_map_np[lid]
+        new_row = new_map_np[lid]
+        perm = np.arange(num_experts, dtype=np.int64)
+        dst = np.flatnonzero(old_row != new_row)
+        if dst.size:
+            perm[dst] = source_slots_for_dst(old_row, new_row, dst)
+        perms.append(perm)
+    return torch.from_numpy(np.stack(perms))
 
 
 _ERROR = -2
@@ -133,6 +167,7 @@ def _plan(
     cross_node_cost,
     transfer="auto",
     routed_layers=None,
+    max_plan_layer=None,
 ):
     if ready is not None:
         ready.synchronize()
@@ -150,9 +185,12 @@ def _plan(
         for i in range(len(layouts)):
             old_row = layouts[i]
             result[i] = torch.from_numpy(old_row.astype(np.int32, copy=False))
-            if rank * n_shard + i not in weights:
+            layer_id = rank * n_shard + i
+            if layer_id not in weights:
                 if active_np[i] > 0:
                     raise ValueError("Unexpected routing counts for a dense layer")
+                continue
+            if max_plan_layer is not None and layer_id >= max_plan_layer:
                 continue
             new_row = plan_placement_from_gram(
                 grams_np[i], float(active_np[i]), world, old_row
@@ -163,9 +201,12 @@ def _plan(
     for i, layer in enumerate(host.numpy()[: len(layouts)]):
         old_row = layouts[i]
         result[i] = torch.from_numpy(old_row.astype(np.int32, copy=False))
-        if rank * n_shard + i not in weights:
+        layer_id = rank * n_shard + i
+        if layer_id not in weights:
             if layer.any():
                 raise ValueError("Unexpected routing counts for a dense layer")
+            continue
+        if max_plan_layer is not None and layer_id >= max_plan_layer:
             continue
         if payback == 0 and cross_node_cost == 0:
             new_row = plan_placement(
@@ -305,8 +346,7 @@ def _perm_transfer_layout(ids, old_map, new_map, weights, capacity, rank, world)
         dst = np.flatnonzero(old_row != new_row)
         if not dst.size:
             continue
-        inv_old = np.argsort(old_row)
-        src = inv_old[new_row[dst]]
+        src = source_slots_for_dst(old_row, new_row, dst)
         for s_slot, d_slot in zip(src.tolist(), dst.tolist()):
             src_rank, src_local = divmod(s_slot, capacity)
             dst_rank, dst_local = divmod(d_slot, capacity)
@@ -374,8 +414,7 @@ def _perm_layer_groups(changed_layers, old_map, new_map, world, capacity, chunk)
     pseudo_plan = {}
     for lid in changed_layers:
         dst = np.flatnonzero(old_map[lid] != new_map[lid])
-        inv_old = np.argsort(old_map[lid])
-        src = inv_old[new_map[lid, dst]]
+        src = source_slots_for_dst(old_map[lid], new_map[lid], dst)
         pseudo_plan[lid] = list(zip(src.tolist(), dst.tolist()))
     return transfer_groups(pseudo_plan, world, capacity, chunk)
 
@@ -384,13 +423,13 @@ class CovarianceRuntime:
     @classmethod
     def from_config(cls, model_config, moe, parallel):
         from sglang.srt.configs.moe_model_registry import model_supports_deepep_v2
-        from sglang.srt.runtime_context import get_disagg
+        from sglang.srt.runtime_context import get_disagg, get_exec
         from sglang.srt.weight_cache.utils import assert_weight_cache_inactive
 
+        role = get_disagg()
         prefill = moe.moe_a2a_backend == "deepep_v2"
         routed_layers = None
         if prefill:
-            role = get_disagg()
             if not (
                 role.disaggregation_mode == "prefill"
                 and not role.enable_pd_role_switch
@@ -452,12 +491,30 @@ class CovarianceRuntime:
         if block_m < 0:
             raise ValueError("SGLANG_EPLB_COV_BLOCK_M must be non-negative")
         if block_m == 0:
-            if prefill:
+            if prefill or model_config.hf_config.model_type == "inkling_mm_model":
                 block_m = 128
             elif moe.moe_a2a_backend == "megamoe":
                 block_m = 16
             else:
                 block_m = 32
+        # Without all-to-all scatter before routing (moe_a2a_backend == "none"),
+        # every TP rank records the full batch, so reduced counts are attn_tp_size×.
+        count_scale = (
+            parallel.attn_tp_size
+            if (moe.moe_a2a_backend == "none" and parallel.attn_tp_size > 1)
+            else 1
+        )
+        max_plan_layer = None
+        if (
+            role.disaggregation_mode == "prefill"
+            and model_config.hf_config.model_type == "deepseek_v41"
+            and getattr(get_exec().features, "enable_decoder_swa_bounded_replay", False)
+        ):
+            kv_sources = getattr(
+                model_config.hf_text_config, "kv_source_layer_ids", None
+            )
+            if kv_sources:
+                max_plan_layer = max(kv_sources)
         cross_node_cost = envs.SGLANG_EPLB_COV_CROSS_NODE_COST.get()
         if cross_node_cost and (
             parallel.nnodes < 1 or parallel.tp_size % parallel.nnodes
@@ -480,6 +537,8 @@ class CovarianceRuntime:
             prefill=prefill,
             include_prefill=include_prefill,
             routed_layers=routed_layers,
+            count_scale=count_scale,
+            max_plan_layer=max_plan_layer,
         )
 
     def __init__(
@@ -496,10 +555,14 @@ class CovarianceRuntime:
         prefill=False,
         include_prefill=False,
         routed_layers=None,
+        count_scale=1,
+        max_plan_layer=None,
     ):
         self.prefill = prefill
         self.include_prefill = include_prefill
         self.routed_layers = routed_layers
+        self.count_scale = count_scale
+        self.max_plan_layer = max_plan_layer
         if transfer not in ("auto", "symm_mem", "default", "batched", "peer"):
             raise ValueError(f"Unknown Cov-EPLB transfer mode {transfer!r}")
         self.transfer = transfer
@@ -523,6 +586,7 @@ class CovarianceRuntime:
         self.pending = []
         self._symm_comm = None
         self._symm_checked = False
+        _prewarm_swap_experts()
 
     def _get_symm_comm(self, weights, device):
         if device.type != "cuda" or self.transfer not in ("auto", "symm_mem"):
@@ -584,10 +648,11 @@ class CovarianceRuntime:
         yield
         if counts.is_cuda:
             done.synchronize()
+        effective_block_m = self.block_m * self.count_scale
         with self._side(device):
             start = self._stamp(device)
             gpu_gram_block_m = (
-                self.block_m
+                effective_block_m
                 if (self.payback == 0 and self.cross_node_cost == 0 and not self.recent)
                 else None
             )
@@ -602,7 +667,7 @@ class CovarianceRuntime:
             ready,
             rank,
             world,
-            self.block_m,
+            effective_block_m,
             self.interval,
             self.payback,
             metadata,
@@ -612,6 +677,7 @@ class CovarianceRuntime:
             self.cross_node_cost,
             self.transfer,
             self.routed_layers,
+            self.max_plan_layer,
         )
         for _ in range(PLAN_LEAD - 2):
             yield
@@ -680,6 +746,11 @@ class CovarianceRuntime:
                 start = self._stamp(device)
                 batch.commit(weights, symm_comm.buffer)
                 metadata.install_permutation(batch.layer_ids, new_map)
+                if hasattr(recorder, "permute_physical_counts"):
+                    recorder.permute_physical_counts(
+                        batch.layer_ids,
+                        _old_slots_for_layers(batch.layer_ids, old_map_np, new_map_np),
+                    )
                 commit_bytes = sum(
                     len(item.dst_rows) for item in batch.packed_layers
                 ) * sum(symm_comm.row_bytes)
@@ -783,6 +854,10 @@ class CovarianceRuntime:
                 for tensor, pos in recv_fallback:
                     tensor.copy_(_packed_view(recv, pos, tensor))
                 metadata.install_permutation(ids, new_map)
+                if hasattr(recorder, "permute_physical_counts"):
+                    recorder.permute_physical_counts(
+                        ids, _old_slots_for_layers(ids, old_map_np, new_map_np)
+                    )
                 self.pending.append(
                     ("install", start, self._stamp(device), recv.nbytes)
                 )
@@ -794,8 +869,7 @@ class CovarianceRuntime:
             cross_node = 0
             for lid in changed_layers:
                 dst = np.flatnonzero(old_map_np[lid] != new_map_np[lid])
-                inv_old = np.argsort(old_map_np[lid])
-                src = inv_old[new_map_np[lid, dst]]
+                src = source_slots_for_dst(old_map_np[lid], new_map_np[lid], dst)
                 cross_node += int(
                     np.count_nonzero(src // node_slots != dst // node_slots)
                 )
@@ -804,5 +878,6 @@ class CovarianceRuntime:
                 moved_total,
                 cross_node,
             )
-        recorder.reset_physical_counts()
+        if not hasattr(recorder, "permute_physical_counts"):
+            recorder.reset_physical_counts()
         self.report_ready()

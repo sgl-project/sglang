@@ -228,6 +228,9 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
     def snapshot_physical_counts(self):
         return self._accumulator.snapshot_physical_counts()
 
+    def permute_physical_counts(self, layer_ids: List[int], old_slots: torch.Tensor):
+        self._accumulator.permute_physical_counts(layer_ids, old_slots)
+
     def reset_physical_counts(self):
         self._accumulator.reset()
 
@@ -1062,6 +1065,11 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
     def snapshot_physical_counts(self):
         return self._global_physical_count_of_buffered_step.snapshot_by_layer()
 
+    def permute_physical_counts(self, layer_ids: List[int], old_slots: torch.Tensor):
+        self._global_physical_count_of_buffered_step.permute_layers(
+            layer_ids, old_slots
+        )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._global_physical_count_of_buffered_step = _Buffer.init_new(
@@ -1209,6 +1217,16 @@ class _CircularBuffer(_Buffer):
         if cursor:
             dst[:, split:].copy_(src[:, :cursor])
         return dst
+
+    def permute_layers(self, layer_ids: List[int], old_slots: torch.Tensor):
+        if not layer_ids:
+            return
+        idx = torch.tensor(layer_ids, device=self._buffer.device, dtype=torch.long)
+        gather_idx = old_slots.to(
+            self._buffer.device, dtype=torch.long, non_blocking=True
+        )
+        sub = self._buffer[:, idx]  # [W, K, E]
+        self._buffer[:, idx] = sub.gather(2, gather_idx.unsqueeze(0).expand_as(sub))
 
     def reset(self):
         self._buffer[...] = 0

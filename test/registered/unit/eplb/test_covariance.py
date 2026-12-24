@@ -26,13 +26,20 @@ from sglang.srt.eplb.covariance_runtime import (
     PLAN_LEAD,
     CovarianceRuntime,
     _count_stats,
+    _old_slots_for_layers,
+    _perm_layer_groups,
+    _perm_transfer_layout,
     _plan,
     _shard_counts,
     _shard_gram_gpu,
     _signature,
     _transfer_layout,
 )
-from sglang.srt.eplb.covariance_transfer import plan_all_packed_transfers
+from sglang.srt.eplb.covariance_transfer import (
+    plan_all_packed_transfers,
+    source_slots_for_dst,
+)
+from sglang.srt.eplb.expert_distribution import _CircularBuffer
 from sglang.srt.eplb.expert_location import ExpertLocationMetadata
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -542,6 +549,153 @@ class TestCovariance(unittest.TestCase):
             new_home[perm] = np.arange(32) // 8
             new_obj = g[new_home[:, None] == new_home[None, :]].sum()
             self.assertLess(new_obj, lin_obj)
+
+    def test_source_slots_with_pinned_replicas(self):
+        old_map = np.array([[0, 1, 2, 3, 0, 4]], dtype=np.int64)
+        new_map = np.array([[0, 3, 2, 1, 0, 4]], dtype=np.int64)
+        dst = np.flatnonzero(old_map[0] != new_map[0])
+        self.assertEqual(dst.tolist(), [1, 3])
+        src = source_slots_for_dst(old_map[0], new_map[0], dst)
+        self.assertEqual(src.tolist(), [3, 1])
+
+        batches_r0 = plan_all_packed_transfers(old_map, new_map, rank=0, num_local=3)
+        batches_r1 = plan_all_packed_transfers(old_map, new_map, rank=1, num_local=3)
+        self.assertEqual(batches_r0[0].sends, [(0, 1, 1, 0)])
+        self.assertEqual(batches_r1[0].sends, [(0, 0, 0, 0)])
+
+        weights = {0: [torch.arange(3, dtype=torch.int32).unsqueeze(1)]}
+        s_sizes, _, r_sizes, _ = _perm_transfer_layout(
+            [0], old_map, new_map, weights, capacity=3, rank=0, world=2
+        )
+        self.assertEqual(s_sizes, [0, 16])
+        self.assertEqual(r_sizes, [0, 16])
+        self.assertEqual(
+            _perm_layer_groups([0], old_map, new_map, world=2, capacity=3, chunk=2),
+            [[0]],
+        )
+
+    def test_prepare_indices_isolated_per_batch(self):
+        # Two consecutive batches with discontiguous local rows must not alias
+        # the same pinned host indices buffer.
+        old_map = np.tile(np.arange(6, dtype=np.int64), (2, 1))
+        new_map = np.array(
+            [
+                [3, 1, 5, 0, 4, 2],  # rank 0 receives into rows [0, 2] (discontiguous)
+                [4, 1, 3, 2, 0, 5],  # rank 0 receives into rows [0, 2] (discontiguous)
+            ],
+            dtype=np.int64,
+        )
+        batches = plan_all_packed_transfers(old_map, new_map, rank=0, num_local=3)
+        self.assertEqual(len(batches), 2)
+        weights = {
+            0: [torch.zeros(3, 4, dtype=torch.int32)],
+            1: [torch.zeros(3, 4, dtype=torch.int32)],
+        }
+        comm = SimpleNamespace(scatter=[None])
+        batches[0].prepare_indices(weights, comm)
+        snap0 = batches[0].indices.clone()
+        batches[1].prepare_indices(weights, comm)
+        self.assertIsNot(batches[0].indices, batches[1].indices)
+        self.assertNotEqual(
+            batches[0].indices.data_ptr(), batches[1].indices.data_ptr()
+        )
+        torch.testing.assert_close(batches[0].indices, snap0)
+
+    def test_circular_buffer_sliding_window_permute(self):
+        # Verify in-place permutation preserves exact logical history across
+        # wrap-around and pinned replicas while leaving untouched layers intact.
+        buf = _CircularBuffer(
+            item_shape=(2, 6), buffer_size=4, dtype=torch.int32, device="cpu"
+        )
+        old_map = np.array([[0, 1, 2, 3, 0, 4], [5, 4, 3, 2, 1, 0]], dtype=np.int64)
+        new_map = np.array([[0, 3, 2, 1, 0, 4], [5, 4, 3, 2, 1, 0]], dtype=np.int64)
+        for step in range(5):  # wrap cursor once (cursor == 1)
+            row0 = torch.tensor(
+                [10 + step, 20 + step, 30 + step, 40 + step, 50 + step, 60 + step],
+                dtype=torch.int32,
+            )
+            row1 = row0 + 100
+            buf.append(torch.stack([row0, row1]))
+        before = buf.snapshot_by_layer().clone()
+        old_slots = _old_slots_for_layers([0], old_map, new_map)
+        buf.permute_layers([0], old_slots)
+        after = buf.snapshot_by_layer()
+        # Layer 0 swapped slot 1 <-> 3; replicas (0, 4) and others stay put.
+        expected_l0 = before[0][:, [0, 3, 2, 1, 4, 5]]
+        torch.testing.assert_close(after[0], expected_l0)
+        torch.testing.assert_close(after[1], before[1])
+
+    def test_max_plan_layer_skips_pruned_tail(self):
+        rows = torch.arange(4).repeat(2, 1)
+        meta = SimpleNamespace(
+            num_local_physical_experts=2,
+            num_logical_experts=4,
+            physical_to_logical_map_cpu=rows,
+            physical_to_logical_map=rows,
+            logical_to_rank_dispatch_physical_map=rows.clone(),
+            ep_size=2,
+        )
+        weights = {
+            0: [torch.ones(2, 3, dtype=torch.uint8)],
+            1: [torch.ones(2, 3, dtype=torch.uint8)],
+        }
+        skewed = torch.tensor([[100, 100, 0, 0], [0, 0, 100, 100]], dtype=torch.int32)
+        counts = skewed.repeat(16, 1).repeat(2, 1, 1)
+        plan, _, _ = _plan(
+            counts,
+            None,
+            0,
+            2,
+            0,
+            32,
+            0,
+            meta,
+            weights,
+            False,
+            None,
+            0,
+            max_plan_layer=1,
+        )
+        self.assertFalse(torch.equal(plan[0], rows[0].int()))
+        torch.testing.assert_close(plan[1], rows[1].int())
+
+    def test_inkling_tp_count_scale_and_block_m(self):
+        model = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="inkling_mm_model"),
+            hf_text_config=SimpleNamespace(num_hidden_layers=66),
+        )
+        moe = SimpleNamespace(
+            moe_a2a_backend="none",
+            ep_dispatch_algorithm="dynamic",
+            expert_distribution_recorder_mode="stat",
+            expert_distribution_recorder_buffer_size=256,
+            elastic_ep_backend=None,
+            eplb_algorithm="covariance",
+            eplb_rebalance_num_iterations=64,
+            eplb_rebalance_layers_per_chunk=None,
+        )
+        parallel = SimpleNamespace(
+            nnodes=1,
+            tp_size=8,
+            attn_dp_size=1,
+            attn_tp_size=8,
+            moe_ep_size=8,
+            moe_ep_rank=0,
+        )
+        role = SimpleNamespace(disaggregation_mode="null", enable_pd_role_switch=False)
+        with (
+            patch("sglang.srt.runtime_context.get_disagg", return_value=role),
+            patch("sglang.srt.weight_cache.utils.assert_weight_cache_inactive"),
+            patch.object(dist, "get_world_size", return_value=8),
+            patch.object(dist, "get_rank", return_value=0),
+            envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.override(False),
+            envs.SGLANG_EPLB_COV_BLOCK_M.override(0),
+        ):
+            runtime = CovarianceRuntime.from_config(model, moe, parallel)
+            self.addCleanup(runtime.worker.shutdown)
+            self.assertEqual(runtime.block_m, 128)
+            self.assertEqual(runtime.count_scale, 8)
+            self.assertTrue(runtime.include_prefill)
 
     @unittest.skipUnless(dist.is_gloo_available(), "Gloo required")
     def test_three_ranks(self):

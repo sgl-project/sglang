@@ -143,8 +143,15 @@ class PackedTransfer:
                 rows.extend(item.dst_rows)
                 rows.extend(item.buf_rows)
         if rows:
-            self.indices = comm.packed_indices[: len(rows)]
-            self.indices.numpy()[:] = rows
+            # Allocate a tiny per-batch pinned buffer (~384 B) so back-to-back
+            # batches cannot overwrite indices while an earlier async H2D copy
+            # is still in flight on the compute stream.
+            pin = any(
+                w.is_cuda
+                for item in self.packed_layers
+                for w in weights[item.layer_idx]
+            )
+            self.indices = torch.tensor(rows, dtype=torch.int32, pin_memory=pin)
             self.scatter = comm.scatter
         return pointers
 
@@ -194,6 +201,22 @@ class PackedTransfer:
                         scatter_rows(_as_flat_rows(d), _as_flat_rows(s), indices, n)
 
 
+def source_slots_for_dst(
+    old_row: np.ndarray, new_row: np.ndarray, dst: np.ndarray
+) -> np.ndarray:
+    """Map changed destination slots to their pre-swap source slots.
+
+    Exact even when replicated logical experts exist, because replicated slots
+    are pinned (``old_row[s] == new_row[s]``) and moved slots are unique
+    singletons.
+    """
+    if not dst.size:
+        return np.empty(0, dtype=np.int64)
+    inv_old = np.empty(int(old_row.max()) + 1, dtype=np.int64)
+    inv_old[old_row[dst]] = dst
+    return inv_old[new_row[dst]]
+
+
 def plan_packed_transfer(
     old_map: np.ndarray,
     new_map: np.ndarray,
@@ -213,7 +236,7 @@ def plan_packed_transfer(
             counts = np.bincount(dst // num_local, minlength=num_ranks)
             if (counts + slots > num_local).any():
                 break
-            src = np.argsort(old_map[end])[new_map[end, dst]]
+            src = source_slots_for_dst(old_map[end], new_map[end], dst)
             rows: list[int] = []
             first = slots[rank]
             for i, j in zip(src.tolist(), dst.tolist()):
@@ -265,9 +288,6 @@ class SymmMemPackedCommunicator:
         self._peer_ptrs = peer_ptrs
         self.row_bytes = row_bytes
         self.scatter = scatter
-        self.packed_indices = torch.empty(
-            2 * slots, dtype=torch.int32, device="cpu", pin_memory=True
-        )
 
     @classmethod
     def try_create(

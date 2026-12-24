@@ -59,13 +59,15 @@ class EPLBManager:
         self._rebalance_disabled_reason = None
         self._rebalance_disabled_logged = False
 
-        # Otherwise, the circular buffer will contain stale data. If the case is needed, it can be implemented.
-        assert (
-            get_exec().moe.eplb_rebalance_num_iterations
-            >= get_exec().moe.expert_distribution_recorder_buffer_size
-        ), (
-            "eplb_rebalance_num_iterations must be greater than expert_distribution_recorder_buffer_size"
-        )
+        # Otherwise, the circular buffer will contain stale data. Cov-EPLB
+        # permutes historical physical counts in place on commit, so I < W is safe.
+        if get_exec().moe.eplb_algorithm not in COVARIANCE_ALGORITHMS:
+            assert (
+                get_exec().moe.eplb_rebalance_num_iterations
+                >= get_exec().moe.expert_distribution_recorder_buffer_size
+            ), (
+                "eplb_rebalance_num_iterations must be greater than expert_distribution_recorder_buffer_size"
+            )
 
         if not get_global_expert_distribution_recorder().recording:
             get_global_expert_distribution_recorder().start_record()
@@ -111,8 +113,18 @@ class EPLBManager:
 
     # can be more complex if needed
     def _entrypoint(self):
+        first = True
         while True:
-            for _ in range(self._rebalance_num_iterations):
+            wait = (
+                min(
+                    self._rebalance_num_iterations,
+                    max(16, self._rebalance_num_iterations // 4),
+                )
+                if (first and self._covariance is not None)
+                else self._rebalance_num_iterations
+            )
+            first = False
+            for _ in range(wait):
                 yield
 
             yield from self.rebalance()
