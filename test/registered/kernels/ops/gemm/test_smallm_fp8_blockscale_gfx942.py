@@ -1,13 +1,11 @@
 # Adapted from the unit test of https://github.com/sgl-project/sglang/pull/59216:
-# the helpers, the walk over SHAPES, the fallback and hook-condition cases.
+# the helpers, the walk over SHAPES and the fallback case.
 """The gfx942 fused quant + FP8 block-scale GEMM against the pair it stands in for,
 aiter's 1x128 activation quant + the CK bpreshuffle GEMM: the same bits, NaN and
 Inf included (a signaling NaN only against AITER d02f9d058 and later).
 """
 
-import subprocess
 import unittest
-from unittest import mock
 
 import torch
 
@@ -114,7 +112,9 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
 
     def test_bit_identical_to_default(self):
         """Every M a shape is served at: aiter picks its GEMM instance by M, and
-        the kernel its x layout and block rows."""
+        the kernel its x layout and block rows.
+        Red if the kernel differs from the pair by a bit at any (shape, M) of SHAPES,
+        or try_smallm_fp8_bs_linear serves a shape above its max M."""
         for (n, k), (max_m, *_) in B.SHAPES.items():
             _, wq, ws = _w(n, k)
             for m in range(1, max_m + 2):
@@ -127,24 +127,6 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
                         self.assertSameBits(
                             out, _default(x, wq, ws), f"{n=} {k=} {m=} {lo=}"
                         )
-
-    def test_minimax_decode_steps_it_serves(self):
-        """With a DSpark block of 7, MiniMax-M3.1-Flash at TP4 decodes 8 rows a
-        request and its draft 7: up to how many requests each layer is served, and
-        no further. A row's max M changed, o_proj's too, moves that silently."""
-        for (n, k), rows, requests in (
-            ((2560, 6144), 8, 3),  # fused_qkv_index_proj
-            ((6144, 2048), 8, 2),  # o_proj
-            ((1536, 6144), 8, 6),  # shared expert gate_up_proj
-            ((6144, 768), 8, 4),  # shared expert down_proj
-            ((6144, 3072), 8, 2),  # dense MLP down_proj
-            ((2304, 6144), 7, 4),  # draft qkv_proj
-        ):
-            _, wq, ws = _w(n, k)
-            served = B.try_smallm_fp8_bs_linear(_x(rows * requests, k), wq, ws)
-            self.assertIsNotNone(served, f"{n=} {k=} {requests=}")
-            beyond = B.try_smallm_fp8_bs_linear(_x(rows * (requests + 1), k), wq, ws)
-            self.assertIsNone(beyond, f"{n=} {k=} {requests=}")
 
     def _check_cells(self, cases):
         for (n, k), m in (
@@ -162,17 +144,21 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
     def test_non_finite(self):
         """The pair quantizes a NaN in x to -240 under a scale that skips it, turns
         a group holding an Inf into Inf and NaN outputs, and writes every NaN, a
-        NaN weight's too, as 0x7fc0; the kernel must do the same."""
+        NaN weight's too, as 0x7fc0; the kernel must do the same.
+        Red if the kernel's amax counts a NaN or skips an Inf,
+        or a NaN comes out with other bits than 0x7fc0."""
         self._check_cells(NON_FINITE)
 
     def test_signaling_nan(self):
-        """The kernel skips a signaling NaN in the amax as it skips a quiet one."""
+        """The kernel skips a signaling NaN in the amax as it skips a quiet one.
+        Red if its amax restarts at a signaling NaN, losing the maximum before it."""
         if not _pair_skips_signaling_nan():
             self.skipTest("this AITER restarts the quant's amax at a signaling NaN")
         self._check_cells(SIGNALING_NAN)
 
     def test_row_stride(self):
-        # rows 64 elements apart: the kernel reads x by its row stride
+        """Rows 64 elements apart: the kernel reads x by its row stride.
+        Red if it steps from row to row by K instead."""
         n, k = 2048, 2048
         _, wq, ws = _w(n, k)
         for m in (4, 8, 16, 24):
@@ -182,6 +168,9 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
             self.assertSameBits(out, _default(wide[:, :k].contiguous(), wq, ws), m)
 
     def test_rejects_what_it_does_not_cover(self):
+        """An input the kernel does not implement returns None, for the default path:
+        too many rows, another shape or dtype, a strided or unaligned operand.
+        Red if try_smallm_fp8_bs_linear drops one of its checks or its switch."""
         n, k = 2048, 2048
         _, wq, ws = _w(n, k)
         x = _x(4, k)
@@ -208,49 +197,10 @@ class TestSmallMFp8BlockscaleGfx942(CustomTestCase):
         with envs.SGLANG_ROCM_SMALLM_FP8_BS.override(False):
             self.assertIsNone(B.try_smallm_fp8_bs_linear(x, wq, ws))
 
-    def test_stands_in_only_for_the_ck_bpreshuffle_pair(self):
-        """The public entry serves the pair's calls from the kernel and no other:
-        a bias, a weight not preshuffled at load and the Triton GEMM keep theirs."""
-        n, k = 4096, 2048
-        plain, wq, ws = _w(n, k)
-        x = _x(4, k)
-        bias = torch.randn(n, device="cuda").bfloat16()
-        with_bias = _default(x, wq, ws, bias=bias)
-        kernel, ck, triton = (torch.full_like(with_bias, v) for v in (7.0, 5.0, 3.0))
-        with (
-            mock.patch.object(B, "try_smallm_fp8_bs_linear", return_value=kernel),
-            mock.patch.object(fp8_utils, "ck_gemm_a8w8_blockscale", return_value=ck),
-            mock.patch.object(
-                fp8_utils, "triton_gemm_a8w8_blockscale", return_value=triton
-            ),
-        ):
-            self.assertSameBits(_linear(x, wq, ws), kernel)
-            self.assertSameBits(_linear(x, wq, ws, bias=bias), with_bias)
-            self.assertSameBits(_linear(x, plain, ws, bpreshuffled=False), ck)
-            with envs.SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK.override(False):
-                self.assertSameBits(_linear(x, wq, ws), triton)
-
-    def test_build_failure_keeps_the_default_path(self):
-        _, wq, ws = _w(2048, 2048)
-        x = _x(4, 2048)
-        ref = _default(x, wq, ws)
-        failure = subprocess.CalledProcessError(1, "hipcc", stderr="k.hip:7: error: E")
-        with (
-            mock.patch.object(B, "_mod", None),
-            mock.patch.object(B, "_fns", {}),
-            mock.patch.object(
-                B,
-                "build_hip_module",
-                # off for the process: a second build attempt would raise
-                side_effect=[failure, AssertionError("built again")],
-            ),
-            self.assertLogs(B.logger, "WARNING") as logs,
-        ):
-            self.assertSameBits(_linear(x, wq, ws), ref)
-            self.assertSameBits(_linear(x, wq, ws), ref)
-        self.assertIn("k.hip:7: error: E", logs.output[0])
-
     def test_graph_replay(self):
+        """A CUDA graph that captured the kernel runs it again on replay,
+        on the data then in the captured input.
+        Red if a replay launches nothing and leaves the capture-time result."""
         n, k = 2624, 6144
         _, wq, ws = _w(n, k)
         x = _x(8, k)

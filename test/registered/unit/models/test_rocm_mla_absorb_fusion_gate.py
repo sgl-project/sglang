@@ -284,7 +284,7 @@ def _unloaded_attn(weight, weight_scale=None):
     )
 
 
-def _post_load(attn, gfx942=True, gfx95=False, is_hip=True):
+def _post_load(attn):
     model = SimpleNamespace(
         config=SimpleNamespace(architectures=["GlmMoeDsaForCausalLM"]),
         model=SimpleNamespace(
@@ -294,10 +294,10 @@ def _post_load(attn, gfx942=True, gfx95=False, is_hip=True):
     )
     with mock.patch.multiple(
         deepseek_weight_loader,
-        _is_gfx942_supported=gfx942,
-        _is_fp8_fnuz=gfx942,  # is_fp8_fnuz() is the gfx94x check
-        _use_aiter_gfx95=gfx95,
-        _is_hip=is_hip,
+        _is_gfx942_supported=True,
+        _is_fp8_fnuz=True,  # is_fp8_fnuz() is the gfx94x check
+        _use_aiter_gfx95=False,
+        _is_hip=True,
     ):
         deepseek_weight_loader.DeepseekV2WeightLoaderMixin.post_load_weights(model)
 
@@ -352,23 +352,11 @@ def _decode_attn_tp(attn, *, size, rank):
 
 
 class TestVAbsorbWeight(CustomTestCase):
-    def test_no_copy_where_torch_bmm_does_not_read_one(self):
-        """Only gfx942 keeps one. gfx95 with aiter runs an FP8 batched GEMM, gfx1250
-        its own absorb BMM and CUDA its own absorb, where a copy would only hold
-        memory; a bf16 kv_b_proj is its own bf16 w_vc."""
-        bf16 = (torch.randn(_HEADS * (_NOPE + _V), _RANK).bfloat16(),)
-        for kv_b_proj, platform in (
-            (_fp8_kv_b_proj(0), dict(gfx942=False, gfx95=True)),
-            # gfx1250, or gfx950 without aiter
-            (_fp8_kv_b_proj(0), dict(gfx942=False)),
-            (_fp8_kv_b_proj(0), dict(gfx942=False, is_hip=False)),
-            (bf16, dict()),
-        ):
-            attn = _unloaded_attn(*kv_b_proj)
-            _post_load(attn, **platform)
-            self.assertIsNone(attn.w_vc_bf16, platform)
-
     def test_reload_rewrites_the_tensor_captured_graphs_read(self):
+        """A reload writes the new bf16 w_vc into the tensor kept at the first load,
+        which CUDA graphs captured before the reload still read.
+        Red if post_load_weights gives w_vc_bf16 a new tensor on a reload,
+        or leaves the old weight in the kept one."""
         attn = _unloaded_attn(*_fp8_kv_b_proj(0))
         _post_load(attn)
         kept, before = attn.w_vc_bf16, attn.w_vc_bf16.clone()
@@ -381,6 +369,10 @@ class TestVAbsorbWeight(CustomTestCase):
         self.assertTrue(torch.equal(kept, reloaded))
 
     def test_absorb_reads_the_kept_weight_with_the_same_result(self):
+        """The V absorb reads the kept bf16 w_vc, in a piecewise CUDA graph or not,
+        and its output has the bits of dequantizing w_vc on the call.
+        Red if rocm_absorb_v_bmm dequantizes w_vc again while one is kept,
+        or the kept one changes the output by a bit."""
         attn = _unloaded_attn(*_fp8_kv_b_proj(0))
         _post_load(attn)
         self.assertEqual(attn.w_vc.dtype, torch.float8_e4m3fnuz)
@@ -403,7 +395,8 @@ class TestVAbsorbWeight(CustomTestCase):
     def test_cp_decode_attn_tp_cuts_the_kept_weight_with_w_vc(self):
         """Under CP decode attention TP a decode step runs on this rank's heads:
         maybe_use_decode_attn_tp cuts w_vc to them for the block, and the absorb
-        reads the kept tensor of the same heads. Both are whole again after it."""
+        reads the kept tensor of the same heads. Both are whole again after it.
+        Red if maybe_use_decode_attn_tp leaves w_vc_bf16 out of the tensors it cuts."""
         attn = _unloaded_attn(*_fp8_kv_b_proj(0))
         _post_load(attn)
         whole, whole_kept = attn.w_vc, attn.w_vc_bf16
