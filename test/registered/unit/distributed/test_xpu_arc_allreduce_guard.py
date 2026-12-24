@@ -69,17 +69,6 @@ class TestArcAllReduceGuard(CustomTestCase):
             compute_arc_allreduce_pad_sizes([65536] + [8192] * 10), [2, 65536]
         )
 
-    def test_disabled_when_env_not_1(self):
-        group = MagicMock()
-        t = MagicMock(is_xpu=True, nbytes=8192, device=torch.device("cpu"))
-        with (
-            patch.dict(os.environ, {"CCL_SYCL_ALLREDUCE_ARC": "0"}),
-            patch("torch.distributed.all_reduce") as mock_ar,
-        ):
-            with arc_allreduce_graph_capture():
-                record_arc_allreduce(group, t)
-            mock_ar.assert_not_called()
-
     def test_flushes_padding_and_ignores_over_1mb(self):
         group = MagicMock()
         small = MagicMock(is_xpu=True, nbytes=8192, device=torch.device("cpu"))

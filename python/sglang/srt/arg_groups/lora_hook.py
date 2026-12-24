@@ -39,7 +39,7 @@ def _check_v2_lora_modes(cfg: Any, option: str):
 def check_lora_server_args(server_args: Any):
     cfg = resolving_view(server_args)
 
-    assert cfg.max_loras_per_batch > 0, "max_loras_per_batch must be positive"
+    assert cfg.max_device_loras > 0, "max_device_loras must be positive"
 
     # Enable LoRA if any LoRA paths are provided for backward compatibility.
     if cfg.lora_paths:
@@ -66,19 +66,17 @@ def check_lora_server_args(server_args: Any):
 
         if cfg.enable_lora_overlap_loading:
             # TODO (glenliu21): use some sort of buffer with eviction instead of enforcing a limit
-            max_loaded_loras_limit = cfg.max_loras_per_batch * 2
+            max_host_loras_limit = cfg.max_device_loras * 2
             assert (
-                cfg.max_loaded_loras is not None
-                and cfg.max_loaded_loras <= max_loaded_loras_limit
+                cfg.max_host_loras is not None
+                and cfg.max_host_loras <= max_host_loras_limit
             ), (
                 "Enabling LoRA overlap loading requires pinning LoRA adapter weights in CPU memory, "
-                f"so --max-loaded-loras must be less than or equal to double --max-loras-per-batch: {max_loaded_loras_limit}"
+                f"so --max-host-loras must be less than or equal to double --max-device-loras: {max_host_loras_limit}"
             )
 
-        # Validate compatibility with speculative decoding
         check_lora_speculative_compatibility(server_args)
 
-        # Parse lora_paths
         if isinstance(cfg.lora_paths, list):
             parsed_lora_paths = []
             for lora_path in cfg.lora_paths:
@@ -154,20 +152,18 @@ def check_lora_server_args(server_args: Any):
                     "If 'all' is specified in --lora-target-modules, it should be the only module specified."
                 )
 
-        # Ensure sufficient information is provided for LoRA initialization.
         assert cfg.lora_paths or (cfg.max_lora_rank and cfg.lora_target_modules), (
             "When no initial --lora-paths is provided, you need to specify both --max-lora-rank and --lora-target-modules for LoRA initialization."
         )
 
-        # Validate max_loaded_loras
-        if cfg.max_loaded_loras is not None:
-            assert cfg.max_loaded_loras >= cfg.max_loras_per_batch, (
-                "max_loaded_loras should be greater than or equal to max_loras_per_batch. "
-                f"max_loaded_loras={cfg.max_loaded_loras}, max_loras_per_batch={cfg.max_loras_per_batch}"
+        if cfg.max_host_loras is not None:
+            assert cfg.max_host_loras >= cfg.max_device_loras, (
+                "max_host_loras should be greater than or equal to max_device_loras. "
+                f"max_host_loras={cfg.max_host_loras}, max_device_loras={cfg.max_device_loras}"
             )
-            assert len(cfg.lora_paths) <= cfg.max_loaded_loras, (
-                "The number of LoRA paths should not exceed max_loaded_loras. "
-                f"max_loaded_loras={cfg.max_loaded_loras}, lora_paths={len(cfg.lora_paths)}"
+            assert len(cfg.lora_paths) <= cfg.max_host_loras, (
+                "The number of LoRA paths should not exceed max_host_loras. "
+                f"max_host_loras={cfg.max_host_loras}, lora_paths={len(cfg.lora_paths)}"
             )
 
         if cfg.max_lora_chunk_size is not None:
@@ -201,16 +197,21 @@ def _adapter_paths(lora_paths: Any) -> list[str]:
     return [path for path in paths if path]
 
 
-def _targets_routed_experts(cfg: Any) -> bool:
+def resolve_lora_targets(cfg: Any, base_hf_config=None) -> set[str]:
+    """Use the server target list (including hot loads), or the preload union."""
     if cfg.lora_target_modules:
-        names = get_normalized_target_modules(cfg.lora_target_modules)
-    else:
-        names = set()
-        for path in _adapter_paths(cfg.lora_paths):
-            # The LoRA manager reports an adapter without a target list.
-            names |= get_normalized_target_modules(
-                load_adapter_config(path).get("target_modules") or []
-            )
+        return get_normalized_target_modules(cfg.lora_target_modules, base_hf_config)
+    names = set()
+    for path in _adapter_paths(cfg.lora_paths):
+        # The LoRA manager reports an adapter without a target list.
+        names |= get_normalized_target_modules(
+            load_adapter_config(path).get("target_modules") or [], base_hf_config
+        )
+    return names
+
+
+def _targets_routed_experts(cfg: Any) -> bool:
+    names = resolve_lora_targets(cfg)
     return "all" in names or {"gate_up_proj", "down_proj"} <= names
 
 
