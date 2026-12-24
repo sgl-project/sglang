@@ -201,3 +201,25 @@ def test_linear_gelu_static_guard_reads_the_wrapped_layer():
     # the epilogue adds the bias the layer hands back to its caller
     linear.skip_bias_add = True
     assert not can_use_linear_gelu_static(wrapper)
+
+
+@requires_cuda
+@pytest.mark.usefixtures("single_process_model_parallel")
+@torch.no_grad()
+def test_linear_gelu_sm120_production_shape_lora_guard():
+    linear = ColumnParallelLinear(
+        4096, 16384, bias=True, gather_output=False, params_dtype=torch.bfloat16
+    ).to(device="cuda")
+    wrapper = wrap_with_lora_layer(linear, lora_rank=LORA_RANK, lora_alpha=LORA_RANK)
+    wrapper.set_lora_weights(
+        torch.randn(LORA_RANK, 4096, device="cuda", dtype=torch.bfloat16) * 0.01,
+        torch.randn(16384, LORA_RANK, device="cuda", dtype=torch.bfloat16) * 0.01,
+        merge_weights=False,
+    )
+    x = torch.empty((2, 6144, 4096), device="cuda", dtype=torch.bfloat16)
+    assert not can_use_linear_gelu(wrapper, x)
+    wrapper.disable_lora = True
+    assert can_use_linear_gelu(wrapper, x)
+    wrapper.disable_lora = False
+    wrapper.merge_lora_weights()
+    assert can_use_linear_gelu(wrapper, x)

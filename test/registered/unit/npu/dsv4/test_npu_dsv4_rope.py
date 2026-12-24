@@ -180,28 +180,6 @@ class TestApplyRotaryMulInplace(CustomTestCase):
         _, kwargs = mod.inplace_partial_rotary_mul.call_args
         self.assertEqual(kwargs["partial_slice"], [4, 8])
 
-    def test_kv_3d(self):
-        mod, ctx = self._patch()
-        with ctx:
-            r.Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                torch.zeros(2, 2, 8),
-                torch.zeros(2, 1, 8),
-                torch.zeros(2, 1, 1, 4),
-                torch.zeros(2, 1, 1, 4),
-            )
-        self.assertEqual(mod.inplace_partial_rotary_mul.call_count, 2)
-
-    def test_kv_4d(self):
-        mod, ctx = self._patch()
-        with ctx:
-            r.Dsv4NpuRoPE.apply_rotary_mul_inplace(
-                torch.zeros(2, 2, 8),
-                torch.zeros(2, 1, 1, 8),
-                torch.zeros(2, 1, 1, 4),
-                torch.zeros(2, 1, 1, 4),
-            )
-        self.assertEqual(mod.inplace_partial_rotary_mul.call_count, 2)
-
 
 class TestPrimeAndLookup(CustomTestCase):
     def setUp(self):

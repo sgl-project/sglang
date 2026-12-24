@@ -7,14 +7,13 @@ from typing import Any
 import torch
 
 from sglang.multimodal_gen import envs
-from sglang.multimodal_gen.configs.attention_roles import AttentionRole
 from sglang.multimodal_gen.runtime.distributed import get_local_torch_device
 from sglang.multimodal_gen.runtime.layers.attention.selector import (
     component_attn_backend_context_manager,
     get_component_forced_attn_backend,
     get_global_forced_attn_backend,
 )
-from sglang.multimodal_gen.runtime.layers.quantization.comfy_fp8 import (
+from sglang.multimodal_gen.runtime.layers.quantization.comfy.fp8 import (
     comfy_legacy_fp8_weights,
 )
 from sglang.multimodal_gen.runtime.layers.quantization.configs.convrot_int8_config import (
@@ -310,36 +309,8 @@ class TransformerLoader(OnlineQuantizationComponentLoader):
         "video_dit",
     ]
     expected_library = "diffusers"
-
-    def component_attention_backend_context(
-        self,
-        attn_backend,
-        component_attn_name: str | None,
-        require_backend_selection: bool,
-        backend_by_role: dict[AttentionRole, AttentionBackendEnum] | None = None,
-    ):
-        return component_attn_backend_context_manager(
-            attn_backend,
-            component_name=component_attn_name,
-            backend_by_role=backend_by_role,
-            allow_global_backend_fallback=False,
-            require_backend_selection=require_backend_selection,
-        )
-
-    def customized_load_kwargs_for_component(
-        self, server_args: ServerArgs, component_name: str
-    ) -> dict[str, bool]:
-        if (
-            current_platform.is_mps()
-            and server_args.should_configure_layerwise_offload_for_lazy_component(
-                component_name
-            )
-        ):
-            logger.info(
-                "Loading %s on CPU first for MPS layerwise offload", component_name
-            )
-            return {"cpu_offload_flag": True}
-        return {}
+    allow_global_backend_fallback = False
+    cpu_first_for_mps_layerwise_offload = True
 
     def should_raise_customized_load_error(
         self, server_args: ServerArgs, component_name: str
