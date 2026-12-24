@@ -766,11 +766,10 @@ def _learnable_sink_dsa_backends(
     # Only TRT-LLM returns the LSE that DCP merges the sink through, and it is the
     # only sink backend that reads FP8 KV; flashmla_sparse and Triton read bf16.
     trtllm_only = dcp or fp8_kv
-    # FlashMLA ships no SM12x kernels, so on SM120/SM121 only the Triton
-    # sparse-MLA backends serve the sink. Prefill defaults to the triton decode
-    # kernel, as decode and verify do; triton_sparse_mla stays selectable.
+    # FlashMLA ships no SM12x kernels, so SM120/SM121 serve the sink with the
+    # Triton backends; prefill, verify and decode default to the decode kernel.
     sm12x = not get_platform().is_hip and capability[0] == 12
-    # The first allowed backend of each field is its default.
+    backend = "trtllm" if trtllm_only else "triton" if sm12x else "flashmla_sparse"
     if trtllm_only:
         allowed_by_field = {
             "dsa_prefill_backend": ("trtllm",),
@@ -797,7 +796,7 @@ def _learnable_sink_dsa_backends(
         condition = " with --kv-cache-dtype fp8_e4m3"
     elif sm12x:
         condition = (
-            f" on SM{capability[0]}{capability[1]}, where FlashMLA has no kernels"
+            f" on SM{capability[0]}{capability[1]}, where only Triton backends run"
         )
     else:
         condition = ""
@@ -809,11 +808,11 @@ def _learnable_sink_dsa_backends(
                 f"{model_arch} uses learnable attention sinks and requires "
                 f"{option} in {allowed!r}{condition}; got {value!r}"
             )
-    declared: Dict[str, Any] = {
-        field: allowed[0]
-        for field, allowed in allowed_by_field.items()
-        if getattr(view, field) is None
-    }
+    declared: Dict[str, Any] = {}
+    if view.dsa_prefill_backend is None:
+        declared["dsa_prefill_backend"] = backend
+    if view.dsa_decode_backend is None:
+        declared["dsa_decode_backend"] = backend
     prefill = declared.get("dsa_prefill_backend", view.dsa_prefill_backend)
     decode = declared.get("dsa_decode_backend", view.dsa_decode_backend)
     if "trtllm" in (prefill, decode) and capability not in _TRTLLM_GEN_CAPABILITIES:

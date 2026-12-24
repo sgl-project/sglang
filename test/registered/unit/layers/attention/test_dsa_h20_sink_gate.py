@@ -179,9 +179,9 @@ def test_learnable_sink_cli_backends_and_dfly_guard():
     assert resolve(prefill="triton_sparse_mla", cap=(12, 1)) == {
         "dsa_decode_backend": "triton"
     }
-    with pytest.raises(ValueError, match="SM121, where FlashMLA has no kernels"):
+    with pytest.raises(ValueError, match="SM121, where only Triton backends run"):
         resolve(prefill="flashmla_sparse", cap=(12, 1))
-    with pytest.raises(ValueError, match="SM120, where FlashMLA has no kernels"):
+    with pytest.raises(ValueError, match="SM120, where only Triton backends run"):
         resolve(decode="flashmla_sparse", cap=(12, 0))
     assert resolve(cap=(12, 0), hip=True) == {
         "dsa_prefill_backend": "flashmla_sparse",
