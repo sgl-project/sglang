@@ -1711,6 +1711,17 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
         )
         return {"attention_backend": backend}
+    elif view.attention_backend == "dsa":
+        if not _deterministic_dsa_accepted(view):
+            raise ValueError(
+                "The dsa attention backend is supported for deterministic inference only "
+                "on CUDA with --dsa-topk-backend sgl-kernel and FlashMLA DSA backends "
+                "(prefill: flashmla_sparse/flashmla_kv/flashmla_auto, decode: "
+                "flashmla_sparse/flashmla_kv), or for models with a pooled DSA indexer "
+                "(index_kpool > 1, e.g. GLM-5.3-Flash) on gfx950 with "
+                "--dsa-prefill-backend tilelang and --dsa-decode-backend tilelang, "
+                "without speculative decoding."
+            )
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
         raise ValueError(
@@ -1718,6 +1729,38 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"but you explicitly specified '{view.attention_backend}'."
         )
     return {}
+
+
+def _deterministic_dsa_accepted(view: Any) -> bool:
+    if is_gfx95_supported():
+        # Verified on gfx950 with GLM-5.3-Flash (MXFP4 checkpoint; DSA k-pool indexer) with
+        # the TileLang prefill and decode kernels, with the radix cache off. The check is
+        # about attention only; DSA models without the pooled indexer take another top-k
+        # path, not verified.
+        return (
+            _dsa_index_kpool(view) > 1
+            and view.dsa_prefill_backend == "tilelang"
+            and view.dsa_decode_backend == "tilelang"
+            and view.speculative_algorithm is None
+        )
+    if get_platform().is_cuda:
+        return (
+            view.dsa_prefill_backend
+            in ("flashmla_sparse", "flashmla_kv", "flashmla_auto")
+            and view.dsa_decode_backend in ("flashmla_sparse", "flashmla_kv")
+            and view.dsa_topk_backend == "sgl-kernel"
+            and (
+                view.speculative_algorithm is None
+                or view.speculative_dsa_topk_backend == "sgl-kernel"
+            )
+        )
+    return False
+
+
+def _dsa_index_kpool(view: Any) -> int:
+    from sglang.srt.configs.model_config import get_dsa_index_kpool
+
+    return get_dsa_index_kpool(model_config_of(view).hf_config)
 
 
 @register_post_process
@@ -2286,6 +2329,10 @@ def _a2a_fusion_adjustments(view: Any) -> dict:
     if view.moe_a2a_backend == "deepep_v2":
         # Fused shared experts are not validated with DeepEP v2.
         return {"disable_shared_experts_fusion": True}
+    if view.moe_a2a_backend == "mscclpp":
+        # The combine output is complete, so shared experts stay unfused and
+        # replicated; every rank adds the full shared output after combine.
+        return {"disable_shared_experts_fusion": True}
     return {}
 
 
@@ -2301,6 +2348,7 @@ _A2A_EP_SPANNING_BACKENDS = frozenset(
         "flashinfer_nvlink_one_sided",
         "flashinfer_megamoe",
         "mori",
+        "mscclpp",
         "pplx",
         "ascend_ops",
         "deepep_v2",
