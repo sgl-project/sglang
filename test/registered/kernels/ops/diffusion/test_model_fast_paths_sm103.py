@@ -16,6 +16,7 @@ from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import VaeFastPath
 from sglang.multimodal_gen.runtime.models.vaes.qwen_image21_vae_cuda_opt import (
     FusedUpsample2xConv,
 )
+from sglang.multimodal_gen.runtime.models.vaes.weight_fold import register_weight_fold
 from sglang.test.ci.ci_register import register_cuda_ci
 
 # These tests import diffusion extras and only need a single B300.
@@ -295,18 +296,59 @@ def test_qwen21_high_upsample_view_and_weight_lifetime():
 
 @torch.inference_mode()
 def test_flux2_high_vae_softmax_workspace():
-    from sglang.kernels.ops.diffusion.attention.flux2_vae import _scaled_softmax_bf16
+    from sglang.kernels.ops.diffusion.attention.flux2_vae import (
+        _tile_online_softmax_bf16,
+    )
 
-    cols = 65536
-    scores = torch.randn(3, cols, device="cuda", dtype=torch.float32)
-    original = scores.clone()
-    probs = scores.view(torch.bfloat16)[:, :cols]
+    cols = 4096
+    rows = 3
+    logits_0 = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
+    logits_1 = torch.randn(rows, cols, device="cuda", dtype=torch.float32)
+    probs_0 = torch.empty((rows, cols), device="cuda", dtype=torch.bfloat16)
+    probs_1 = torch.empty((rows, cols), device="cuda", dtype=torch.bfloat16)
+    m_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
+    l_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
+    alpha_buf = torch.empty((rows,), device="cuda", dtype=torch.float32)
     scale = 512**-0.5
-    _scaled_softmax_bf16[(len(scores),)](scores, probs, cols, scale, num_warps=8)
-    expected = (original * scale).softmax(-1).to(torch.bfloat16)
-    torch.testing.assert_close(probs, expected, rtol=0.008, atol=0)
-    # Each row retains the unused half, including the final row in a short tile.
-    assert torch.equal(scores[:, cols // 2 :], original[:, cols // 2 :])
+
+    _tile_online_softmax_bf16[(rows,)](
+        logits_0,
+        probs_0,
+        m_buf,
+        l_buf,
+        alpha_buf,
+        cols,
+        logits_0.stride(0),
+        probs_0.stride(0),
+        scale=scale,
+        BLOCK_N=cols,
+        FIRST_TILE=True,
+        num_warps=8,
+    )
+    _tile_online_softmax_bf16[(rows,)](
+        logits_1,
+        probs_1,
+        m_buf,
+        l_buf,
+        alpha_buf,
+        cols,
+        logits_1.stride(0),
+        probs_1.stride(0),
+        scale=scale,
+        BLOCK_N=cols,
+        FIRST_TILE=False,
+        num_warps=8,
+    )
+    combined = torch.cat([logits_0, logits_1], dim=-1)
+    expected = (combined * scale).softmax(-1)
+    actual = (
+        torch.cat(
+            [probs_0.float() * alpha_buf[:, None], probs_1.float()],
+            dim=-1,
+        )
+        / l_buf[:, None]
+    )
+    torch.testing.assert_close(actual, expected, rtol=1e-2, atol=1e-4)
 
 
 @torch.inference_mode()
@@ -328,8 +370,8 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
     attention = attention.to(device="cuda", dtype=torch.bfloat16).eval()
     gate = VaeFastPathGate()
     attention._sgl_gate = gate
-    attention._sgl_folded_v = None
-    attention._sgl_wide_attention = True
+    register_weight_fold(attention)
+    attention._sgl_wide_attention = False
     register_vae_fast_path_gate(attention, gate)
     kernel = Mock(wraps=flux2_vae.try_flux2_vae_attention)
     monkeypatch.setattr(flux2_vae, "try_flux2_vae_attention", kernel)
@@ -337,8 +379,11 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
     x = x.contiguous(memory_format=torch.channels_last)
     with use_vae_fast_path(attention, True):
         reference = _attn_fast_forward(attention, x)
+    kernel.assert_not_called()
+    attention._sgl_wide_attention = True
     with use_vae_fast_path(attention, True, high=True):
-        _attn_fast_forward(attention, x[:, :, :128, :128])
+        # 32x32 = 1024 tokens is below _MIN_TOKENS=4096 and stays on SDPA.
+        _attn_fast_forward(attention, x[:, :, :32, :32])
         kernel.assert_not_called()
         actual = _attn_fast_forward(attention, x)
         kernel.assert_called_once()
@@ -349,7 +394,7 @@ def test_flux2_high_vae_full_context_attention(monkeypatch):
         empty = torch.empty
 
         def limited_empty(shape, *args, **kwargs):
-            if shape == (768, 65536) and kwargs.get("dtype") == torch.float32:
+            if shape == (4096, 4096) and kwargs.get("dtype") == torch.float32:
                 raise torch.OutOfMemoryError("insufficient score workspace")
             return empty(shape, *args, **kwargs)
 
