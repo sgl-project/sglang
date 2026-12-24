@@ -115,6 +115,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 FULL_ATTENTION_WINDOW = 2147483647
+QLENS_BLOCK_SIZE = 128
 
 
 def _is_dflash_verify(spec_info: Optional[SpecInput]) -> bool:
@@ -168,6 +169,7 @@ class ForwardMetadata:
     # seq len inputs
     extend_seq_lens_cpu_int: Optional[torch.Tensor] = None
     seq_lens_cpu_int: Optional[torch.Tensor] = None
+    qlens_pages_supported: bool = False
     # FIA Host KV lengths: global for ordinary MLA, rank-local for MLA DCP.
     # DCP refreshes this list with the live local Host bounds for replay.
     seq_lens_cpu_list: Optional[List[int]] = None
@@ -1101,6 +1103,27 @@ class AscendAttnBackend(AttentionBackend):
 
         if forward_batch.seq_lens_cpu is not None:
             self.forward_metadata.seq_lens_cpu_int = forward_batch.seq_lens_cpu.int()
+            if (
+                not self.use_mla
+                and forward_batch.forward_mode.is_extend_without_speculative()
+                and not self.use_fia
+                and not self.use_fa
+                and not self.use_alibi
+                and self.page_size == QLENS_BLOCK_SIZE
+                and self.forward_metadata.extend_seq_lens_cpu_int is not None
+            ):
+                # ATB PREFIX_ENCODER requires 128-token blocks and a 128-aligned
+                # prefix in every row. A single partial prefix (e.g. a mixed
+                # decode row) can leave the entire output buffer unwritten.
+                metadata = self.forward_metadata
+                metadata.qlens_pages_supported = all(
+                    (kv_len - q_len) % QLENS_BLOCK_SIZE == 0
+                    for kv_len, q_len in zip(
+                        metadata.seq_lens_cpu_int.tolist(),
+                        metadata.extend_seq_lens_cpu_int.tolist(),
+                        strict=True,
+                    )
+                )
 
         if (
             not forward_batch.forward_mode.is_draft_extend_v2()
@@ -3141,8 +3164,43 @@ class AscendAttnBackend(AttentionBackend):
                     )
                 return attn_output
 
-            if self.use_fia:
-                if self._can_use_tnd(layer):
+            causal = not (
+                layer.is_cross_attention
+                or layer.attn_type == AttentionType.ENCODER_ONLY
+            )
+            # Keep cross attention, logit capping and models that require
+            # native SDPA out of the automatic paged prefill paths.
+            use_paged_prefill = (
+                not self.use_fia
+                and not self.use_fa
+                and layer.qk_head_dim <= 128
+                and causal
+                and forward_batch.encoder_lens is None
+                and layer.logit_cap == 0
+                and not getattr(self, "use_native_sdpa", False)
+            )
+            qlens_supported = (
+                use_paged_prefill
+                and self.forward_metadata.qlens_pages_supported
+                and layer.qk_head_dim % 16 == 0
+                and layer.qk_head_dim == layer.v_head_dim
+            )
+            # ALiBi uses a separate operator. For unsupported qlens inputs,
+            # prefer paged TND over padding Q to the full KV length in SDPA.
+            # BSND with a one-token query can misread the causal mask.
+            fallback_to_tnd = (
+                use_paged_prefill
+                and not self.use_alibi
+                and not qlens_supported
+                and layer.sliding_window_size == -1
+                and self.page_size in (16, 32, 64, 128, 256)
+                and self._can_use_tnd(layer)
+                and self.forward_metadata.seq_lens_cpu_int is not None
+                and forward_batch.extend_seq_lens_cpu is not None
+                and forward_batch.global_num_token_non_padded_cpu is not None
+            )
+            if self.use_fia or fallback_to_tnd:
+                if fallback_to_tnd or self._can_use_tnd(layer):
                     """FIA supports multi-bs in the current version of CANN"""
                     q = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
                     num_token_padding = q.shape[0]
@@ -3150,10 +3208,7 @@ class AscendAttnBackend(AttentionBackend):
                         num_token_padding
                         > forward_batch.global_num_token_non_padded_cpu
                     ):
-                        q, k, v = [
-                            data[: forward_batch.global_num_token_non_padded_cpu]
-                            for data in [q, k, v]
-                        ]
+                        q = q[: forward_batch.global_num_token_non_padded_cpu]
                     attn_output, _ = fused_infer_attention_score(
                         query=q,
                         key=k_cache.view(
@@ -3276,22 +3331,7 @@ class AscendAttnBackend(AttentionBackend):
                     -1, layer.tp_q_head_num * layer.v_head_dim
                 )
             else:
-                causal = True
-                if (
-                    layer.is_cross_attention
-                    or layer.attn_type == AttentionType.ENCODER_ONLY
-                ):
-                    causal = False
-                # there are some accuracy issues in cross attention scene to use torch_npu._npu_flash_attention_qlens
-                # forward_batch.encoder_lens is not None in cross attention scend, we add native attn to solve accuracy issues
-                # Model skywork-reward-gemma2-2-27B also suffers from precision anomalies, thus the torch native backend becomes beneficial approach.
-                if (
-                    layer.qk_head_dim <= 128
-                    and causal
-                    and forward_batch.encoder_lens is None
-                    and layer.logit_cap == 0
-                    and not getattr(self, "use_native_sdpa", False)
-                ):
+                if use_paged_prefill and (self.use_alibi or qlens_supported):
                     if not self.use_alibi:
                         query = q.reshape(-1, layer.tp_q_head_num * layer.qk_head_dim)
                         attn_output = torch.empty(
