@@ -343,20 +343,23 @@ class FusedMoeWeightScaleSupported(Enum):
 
 def _validate_hpc_ops_quant_method(quant_method) -> None:
     """--moe-runner-backend hpc_ops makes the standard dispatcher keep global
-    expert ids for every MoE layer, so the resolved quant method must be the
-    FP8 one the hpc_ops runner supports. Quant methods that never construct a
+    expert ids for every MoE layer, so the resolved quant method must be one
+    the hpc_ops runner supports. Quant methods that never construct a
     MoeRunner (e.g. W4AFp8 calls its kernel directly from apply()) bypass the
     MoeRunner-level guard, so validate here at layer init.
     """
-    if get_moe_runner_backend().is_hpc_ops() and not isinstance(
-        quant_method, Fp8MoEMethod
-    ):
-        raise ValueError(
-            "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
-            "(FP8 blockwise or per-tensor MoE), but this layer selected "
-            f"{type(quant_method).__name__}. Remove --moe-runner-backend "
-            "hpc_ops for this model."
-        )
+    if not get_moe_runner_backend().is_hpc_ops():
+        return
+    from sglang.srt.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    if isinstance(quant_method, (Fp8MoEMethod, Mxfp4MoEMethod)):
+        return
+    raise ValueError(
+        "--moe-runner-backend hpc_ops only supports Fp8MoEMethod "
+        "(SM90 FP8 or SM120 W8A8) and Mxfp4MoEMethod (SM120 W4A8), but this "
+        f"layer selected {type(quant_method).__name__}. Remove "
+        "--moe-runner-backend hpc_ops for this model."
+    )
 
 
 def _deepep_v2_experts_are_fp8(quant_method) -> bool:
@@ -1033,6 +1036,11 @@ class FusedMoE(torch.nn.Module):
             expert_data = expert_data.narrow(shard_dim, start, shard_size)
 
         loaded_weight = _maybe_copy_weight_view_before_h2d(loaded_weight)
+        if _is_npu:
+            from sglang.srt.hardware_backend.npu.utils import load_moe_w13
+
+            return load_moe_w13(expert_data, loaded_weight, shard_dim)
+
         # loaded_weight may be smaller than expert_data along shard_dim when
         # the buffer is padded. Initialize padding even if a runner fallback
         # disabled use_padded_loading. Rank-mismatched tensors (bias / scalar
@@ -1098,10 +1106,18 @@ class FusedMoE(torch.nn.Module):
             shard_size = expert_data.shape[shard_dim]
 
         if not load_full:
+            if is_bias and not _is_cpu and self.moe_tp_rank != 0:
+                # w2 is row-parallel: the bias is added once after the all-reduce, so only
+                # TP rank 0 keeps it; enforced here rather than trusting each caller.
+                loaded_weight = torch.zeros_like(loaded_weight)
             if self.use_padded_loading:
-                if _is_cpu and is_bias:
-                    shard_dim = 1
+                if is_bias:
+                    # w2 bias is [experts, hidden]: narrow its last dim, not the weight's shard_dim.
+                    shard_dim = expert_data.dim() - 1
                 weight_start = shard_size * self.moe_tp_rank
+                # The w2 bias is not TP-sharded on GPU, so every rank reads it from offset 0.
+                if is_bias and not _is_cpu:
+                    weight_start = 0
                 # Pre-sharded CPU weights are rank-local; do not apply the TP offset again.
                 if _is_cpu and self.use_presharded_weights:
                     weight_start = 0
@@ -1939,6 +1955,19 @@ class FusedMoE(torch.nn.Module):
             if not is_transposed
             else SHARD_ID_TO_SHARDED_DIM_TRANSPOSE[shard_id]
         )
+
+        # Fused checkpoints (gpt-oss HF format) hold every global expert in one tensor;
+        # under EP keep only the experts stored on this rank.
+        if (
+            self.moe_ep_size > 1
+            and loaded_weight.shape[0] == self._num_global_routed
+            and expert_data.shape[0] == self._num_local_routed
+        ):
+            loaded_weight = loaded_weight.narrow(
+                0,
+                self._expert_storage_rank * self._num_local_routed,
+                self._num_local_routed,
+            )
 
         # Case model weights
         if "weight" in weight_name:
