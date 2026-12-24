@@ -3330,12 +3330,22 @@ def _triton_scaled_mm_deterministic(
     output_dtype: torch.dtype,
     bias: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Use the same FP8 GEMM schedule for every batch size."""
+    """Fixed K-reduction and N-tiling FP8 GEMM for batch-invariant outputs."""
     qinput_2d = qinput.view(-1, qinput.shape[-1])
     if not qinput_2d.is_contiguous():
         qinput_2d = qinput_2d.contiguous()
-    # Even changing just the row tile can switch Triton from FP16 MMA to
-    # FP8 WGMMA on Hopper, changing the result for the same input row.
+    m = qinput_2d.shape[0]
+    block_m = 16 if m <= 16 else 32 if m < 128 else 128
+    swap_ab = False
+    if block_m < 64 and get_platform().is_sm90:
+        # A 16/32-row dot can fall back to FP16 MMA. Compute (B.T @ A.T).T
+        # so the 64-column tile supplies the rows required by FP8 WGMMA.
+        # Cap the small-M path at two row tiles to limit repeated weight loads.
+        swap_ab = (
+            m <= 64 and qinput.dtype == torch.float8_e4m3fn and weight.stride(0) == 1
+        )
+        if not swap_ab:
+            block_m = 128
     return triton_scaled_mm(
         qinput_2d,
         weight,
@@ -3343,12 +3353,13 @@ def _triton_scaled_mm_deterministic(
         weight_scale,
         output_dtype,
         bias,
-        block_size_m=128,
+        block_size_m=block_m,
         block_size_n=64,
         block_size_k=128,
         use_heuristic=False,
         num_warps=4,
         num_stages=3,
+        swap_ab=swap_ab,
     )
 
 

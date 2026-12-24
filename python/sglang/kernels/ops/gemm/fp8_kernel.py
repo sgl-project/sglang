@@ -764,6 +764,7 @@ def scaled_mm_kernel(
     BLOCK_SIZE_K: tl.constexpr,
     BLOCK_SIZE_SCALE_A: tl.constexpr,
     BLOCK_SIZE_SCALE_B: tl.constexpr,
+    SWAP_AB: tl.constexpr = False,
 ):
     pid = tl.program_id(axis=0)
 
@@ -774,6 +775,8 @@ def scaled_mm_kernel(
 
     accumulator_dtype = ACCUMULATOR_DTYPE
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=accumulator_dtype)
+    if SWAP_AB:
+        accumulator = tl.trans(accumulator)
 
     # NOTE: Some tensor inputs are so large, they will cause int32 overflow
     # so it is necessary to use tl.int64 for all the offsets, else SEGV will
@@ -819,12 +822,17 @@ def scaled_mm_kernel(
         masks_b = masks_k[:, None] & masks_bn[None, :]
         b = tl.load(b_ptrs, mask=masks_b, other=0.0)
 
-        # Accumulate results.
+        if SWAP_AB:
+            a, b = tl.trans(b), tl.trans(a)
         accumulator = tl.dot(a, b, accumulator, out_dtype=accumulator_dtype)
 
         offsets_k += BLOCK_SIZE_K
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
+
+    if SWAP_AB:
+        # Restore [M, N] before applying the row and column scales.
+        accumulator = tl.trans(accumulator)
 
     # Apply scale at end.
     masks_scale_a = masks_scale_am[:, None] & (tl.arange(0, 1) < 1)[:, None]
@@ -875,6 +883,7 @@ def triton_scaled_mm(
     use_heuristic=True,
     num_warps: Optional[int] = None,
     num_stages: Optional[int] = None,
+    swap_ab: bool = False,
 ) -> torch.Tensor:
     M, K = input.shape
     N = weight.shape[1]
@@ -955,6 +964,7 @@ def triton_scaled_mm(
         BLOCK_SIZE_K=block_size_k,
         BLOCK_SIZE_SCALE_A=block_size_sa,
         BLOCK_SIZE_SCALE_B=block_size_sb,
+        SWAP_AB=swap_ab,
         **launch_kwargs,
     )
 
