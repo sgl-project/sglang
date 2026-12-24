@@ -788,6 +788,7 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     layout=_STATE_LAYOUT,
                     runs=dst_runs,
                     allow_expansion=False,
+                    optional=True,
                 )
             except Exception:
                 self.transport.discard_prepared(remote=None, layout=src_layout)
@@ -2167,12 +2168,13 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
                     )
                     # Every room with this peer has the same peer set and shards to
                     # this worker, so none writes to it while reload() rebuilds.
-                    # State is planned again after the load: a state dlist that
-                    # fails to rebuild leaves state generic, not the peer dropped.
-                    self._prepared_state_plans.pop(peer, None)
-                    self.transport.discard_prepared(remote=remote, layout=_STATE_LAYOUT)
+                    # Optional state dlists that fail to rebuild are dropped by
+                    # reload() so state falls back to generic without unloading.
                     self.transport.reload(remote)
-                    self._prepare_state_xfer(peer)
+                    if not self.transport.is_prepared(
+                        remote=remote, layout=_STATE_LAYOUT
+                    ):
+                        self._prepared_state_plans.pop(peer, None)
             except Exception:
                 logger.exception(
                     "Failed to reload NIXL metadata for remote agent %s",
@@ -3337,6 +3339,11 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
         dst_state_layer_ids = layout.state_layer_ids
 
         plan = self._prepared_state_plans.get(peer)
+        if plan is not None and not self.transport.is_prepared(
+            remote=peer.remote, layout=_STATE_LAYOUT
+        ):
+            self._prepared_state_plans.pop(peer, None)
+            plan = None
         if plan is not None:
             yield from self._send_prepared_states(
                 peer=peer,

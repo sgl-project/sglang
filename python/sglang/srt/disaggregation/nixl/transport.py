@@ -110,6 +110,7 @@ class _Layout(msgspec.Struct, frozen=True):
     runs: Tuple[StridedRun, ...]
     allow_expansion: bool
     dlist: Any
+    optional: bool = False
 
 
 class NixlTransport(Transport):
@@ -342,8 +343,9 @@ class NixlTransport(Transport):
                     self._layouts[r] = layouts
             raise
         try:
-            rebuilt = {
-                r: {
+            rebuilt: Dict[NixlRemoteBuffers, Dict[str, _Layout]] = {}
+            for r, layouts in stale.items():
+                required = {
                     name: msgspec.structs.replace(
                         layout,
                         dlist=self._prepare_dlist(
@@ -353,10 +355,10 @@ class NixlTransport(Transport):
                         ),
                     )
                     for name, layout in layouts.items()
+                    if not layout.optional
                 }
-                for r, layouts in stale.items()
-                if layouts
-            }
+                if required:
+                    rebuilt[r] = required
         except Exception:
             self.unload(remote)
             # The peer is dropped again, so a stale dlist can only fail to post.
@@ -364,6 +366,26 @@ class NixlTransport(Transport):
                 if layouts:
                     self._layouts[r] = layouts
             raise
+        for r, layouts in stale.items():
+            for name, layout in layouts.items():
+                if not layout.optional:
+                    continue
+                try:
+                    rebuilt.setdefault(r, {})[name] = msgspec.structs.replace(
+                        layout,
+                        dlist=self._prepare_dlist(
+                            remote=r,
+                            runs=layout.runs,
+                            allow_expansion=layout.allow_expansion,
+                        ),
+                    )
+                except Exception as e:
+                    logger.warning(
+                        "NIXL reload dropped optional layout %s for %s: %s",
+                        name,
+                        r.agent_name,
+                        e,
+                    )
         self._layouts.update(rebuilt)
 
     def discard_registration(self, remote: NixlRemoteBuffers) -> None:
@@ -458,19 +480,24 @@ class NixlTransport(Transport):
         runs: Sequence[StridedRun],
         *,
         allow_expansion: bool = True,
+        optional: bool = False,
     ) -> None:
         """Prepare and keep the NIXL dlist `layout` from runs over local buffers
         (remote None) or a peer's, replacing one of that name.
 
         Tries the strided API first and falls back to expanding one descriptor
         per block when the installed NIXL rejects the Nx5 layout; with
-        allow_expansion False that raises TypeError instead.
+        allow_expansion False that raises TypeError instead. An optional layout
+        is dropped rather than unloading the peer if reload() cannot rebuild it.
         """
         dlist = self._prepare_dlist(
             remote=remote, runs=runs, allow_expansion=allow_expansion
         )
         self._layouts.setdefault(remote, {})[layout] = _Layout(
-            runs=tuple(runs), allow_expansion=allow_expansion, dlist=dlist
+            runs=tuple(runs),
+            allow_expansion=allow_expansion,
+            dlist=dlist,
+            optional=optional,
         )
 
     def _prepare_dlist(
