@@ -7,6 +7,8 @@ import triton.language as tl
 
 from sglang.kernels.ops.activation import silu_and_mul, situ_and_mul
 from sglang.kernels.ops.activation.silu_mul_quant import (
+    can_fuse_silu_mul_int8,
+    silu_and_mul_post_per_token_quant_int8,
     silu_and_mul_post_quant_mxfp4,
 )
 from sglang.kernels.ops.moe.ep_moe_kernels import ep_gather, ep_scatter_sail
@@ -54,6 +56,37 @@ def sail_deepgemm_moe_unsupported_reason(
         f"activation={config.activation!r} with is_gated={config.is_gated}; the "
         "SAIL DeepGEMM MoE kernels only implement gated SiLU and SiTU"
     )
+
+
+def select_unquantized_deepgemm_routes(
+    config: MoeRunnerConfig,
+    with_bias: bool,
+    explicit_deepgemm: bool,
+    runner_backend,
+    a2a_backend,
+    warn,
+) -> Tuple[bool, bool]:
+    """Validate SAIL's expert contract before selecting automatic or A2A engines."""
+    reason = (
+        "expert biases are not supported"
+        if with_bias
+        else sail_deepgemm_moe_unsupported_reason(config)
+    )
+    if reason is None:
+        return deepgemm_moe_selected_for_a2a(), deepgemm_moe_selected_for_auto()
+    message = f"SAIL DeepGEMM MoE cannot run this layer: {reason}"
+    if (
+        explicit_deepgemm
+        or runner_backend.is_deep_gemm()
+        or a2a_backend.is_deepep()
+        or a2a_backend.is_mooncake()
+    ):
+        raise ValueError(
+            f"{message}; use --moe-runner-backend triton or a "
+            "bias-free gated SiLU/SiTU checkpoint."
+        )
+    warn(f"{message}; using the triton MoE runner.")
+    return False, False
 
 
 def deepgemm_moe_selected_for_a2a() -> bool:
@@ -595,13 +628,13 @@ def deep_moe_impl_fused(
     if use_w4a16 and not use_fused_path:
         del a
 
-    if (
-        activation != "situ"
-        and gemm1_alpha is None
-        and gemm1_limit is None
-        and use_mxfp4
-    ):
+    plain_silu = activation != "situ" and gemm1_alpha is None and gemm1_limit is None
+    if plain_silu and use_mxfp4:
         a, a_scale = silu_and_mul_post_quant_mxfp4(out1, swiglu_limit=swiglu_limit)
+    elif plain_silu and use_int8 and can_fuse_silu_mul_int8(N // 2):
+        a, a_scale = silu_and_mul_post_per_token_quant_int8(
+            out1, swiglu_limit=swiglu_limit
+        )
     else:
         if activation == "situ":
             out2 = situ_and_mul(
@@ -634,6 +667,8 @@ def deep_moe_impl_fused(
             silu_and_mul(out1, out2)
 
         if use_int8:
+            # Two-step fallback: BF16 intermediate, half-away-from-zero rounding;
+            # the fused path is FP32 + RNE.
             a, a_scale = per_token_quant_int8(out2)
         elif use_fp8:
             if per_channel_quant:
