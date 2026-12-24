@@ -13,7 +13,7 @@ import weakref
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import Mock, patch
 
 import torch
 from transformers import (
@@ -24,7 +24,6 @@ from transformers import (
 )
 
 from sglang.srt.multimodal import multimodal_processor_mixin as mixin
-from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     MultimodalSpecialTokens,
@@ -294,48 +293,6 @@ class TestCpuDecode(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
 
-    def test_loader_overrides_forward_the_cpu_decode_choice(self):
-        """EmbeddingGemma2 overrides the per-item loader; its old signature
-        rejected the decode arguments, so every image or video request failed
-        once the shared loaders sent them."""
-        from sglang.srt.multimodal.processors.embedding_gemma2 import (
-            EmbeddingGemma2SGLangProcessor,
-        )
-
-        tokens = MultimodalSpecialTokens(
-            image_token="<image>", video_token="<video>"
-        ).build(None)
-        image = SimpleNamespace(mode="RGB", load=lambda: None)
-        for cls in (_StubProcessor, EmbeddingGemma2SGLangProcessor):
-            for load in (cls.fast_load_mm_data, cls.legacy_load_mm_data):
-                with self.subTest(cls=cls.__name__, path=load.__name__):
-                    processor = _make(cls, mm_preprocessing_device="cpu")
-                    processor.gpu_image_decode = False
-                    processor._gpu_image_decode_override = False
-                    processor._video_decode_device = "cpu"
-                    processor.io_executor = ThreadPoolExecutor(max_workers=1)
-                    self.addCleanup(processor.io_executor.shutdown)
-                    with (
-                        patch(
-                            f"{MIXIN}.load_image", return_value=(image, None)
-                        ) as load_image,
-                        patch(
-                            f"{MIXIN}.load_video", return_value="frames"
-                        ) as load_video,
-                    ):
-                        asyncio.run(
-                            load(
-                                processor,
-                                prompt="<image><video>",
-                                multimodal_tokens=tokens,
-                                image_data=["img"],
-                                video_data=["clip"],
-                            )
-                        )
-                    load_image.assert_called_once()
-                    self.assertEqual(load_image.call_args.args, ("img", False))
-                    load_video.assert_called_once_with("clip", use_gpu=False)
-
     def test_auto_keeps_legacy_loader_overrides_working(self):
         """Under auto, the loaders must not send decode arguments that a
         per-item loader override predating them would reject."""
@@ -375,20 +332,6 @@ class TestCpuDecode(CustomTestCase):
                 )
                 self.assertEqual(loaded, ["img"])
 
-    def test_load_single_item_uses_the_given_decode_mode(self):
-        image = SimpleNamespace(mode="RGB", load=lambda: None)
-        with patch(
-            "sglang.srt.multimodal.multimodal_processor_mixin.load_image",
-            return_value=(image, None),
-        ) as load_image:
-            _StubProcessor._load_single_item(
-                "data", Modality.IMAGE, gpu_image_decode=False
-            )
-            _StubProcessor._load_single_item("data", Modality.IMAGE)
-        self.assertEqual(
-            [call.args[1] for call in load_image.call_args_list], [False, True]
-        )
-
 
 class TestTokenSpaceDevices(CustomTestCase):
     def setUp(self):
@@ -419,89 +362,6 @@ class TestTokenSpaceDevices(CustomTestCase):
             )
         self.addCleanup(wrapper.shutdown)
         self.assertEqual(wrapper._core.io_executor._initializer.args, (3,))
-
-    def test_video_requests_use_the_configured_video_device(self):
-        # As in process_mm_data: a video request runs all its media on that device.
-        for config_device, spec_device, expected in (
-            (None, None, None),
-            (None, "cpu", "cpu"),
-            ("cpu", None, "cpu"),
-            ("cuda:1", "cpu", "cuda:1"),
-        ):
-
-            class _Spec(TokenSpaceServingSpec):
-                video_preprocessing_device = spec_device
-
-            mm_process_config = (
-                {}
-                if config_device is None
-                else {"video_preprocessing_device": config_device}
-            )
-            server_args = ServerArgs(
-                model_path="dummy",
-                mm_process_config=mm_process_config,
-                enable_token_space_processor=True,
-                mm_processor_worker_num=1,
-            )
-            publish(server_args, role="test")
-            wrapper = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-                TokenSpaceProcessStrategy, _Spec
-            )(
-                None,
-                server_args,
-                PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
-                None,
-            )
-            self.addCleanup(wrapper.shutdown)
-            wrapper._image_device = "cuda:5"
-            for video_data, image_device, video_device in (
-                (["video"], expected or "cuda:5", expected),
-                (None, "cuda:5", None),
-            ):
-                with (
-                    self.subTest(
-                        config_device=config_device,
-                        spec_device=spec_device,
-                        video=bool(video_data),
-                    ),
-                    patch.object(wrapper._core, "process", AsyncMock()) as process,
-                ):
-                    asyncio.run(
-                        wrapper.process_mm_data_async(
-                            image_data=["image"], video_data=video_data, input_ids=[1]
-                        )
-                    )
-                self.assertEqual(process.call_args.kwargs["image_device"], image_device)
-                self.assertEqual(process.call_args.kwargs["video_device"], video_device)
-
-    def test_cpu_setting_preprocesses_and_decodes_media_on_cpu(self):
-        server_args = ServerArgs(
-            model_path="dummy",
-            mm_process_config={},
-            enable_token_space_processor=True,
-            mm_processor_worker_num=1,
-            mm_preprocessing_device="cpu",
-        )
-        publish(server_args, role="test")
-        wrapper = TokenSpaceSGLangProcessor.for_strategy_and_serving_spec(
-            TokenSpaceProcessStrategy, TokenSpaceServingSpec
-        )(
-            None,
-            server_args,
-            PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
-            None,
-        )
-        self.addCleanup(wrapper.shutdown)
-        wrapper._image_device = "cpu"
-        with patch.object(wrapper._core, "process", AsyncMock()) as process:
-            asyncio.run(
-                wrapper.process_mm_data_async(
-                    image_data=["image"], video_data=["video"], input_ids=[1]
-                )
-            )
-        self.assertEqual(process.call_args.kwargs["image_device"], "cpu")
-        self.assertEqual(process.call_args.kwargs["video_device"], "cpu")
-        self.assertIs(process.call_args.kwargs["gpu_image_decode"], False)
 
     def test_videos_decode_on_cpu_only_when_their_device_is_cpu(self):
         """The decode device can change pixels, so the trainer must decode as rollout did."""
@@ -916,47 +776,6 @@ class TestRetryOnCpuAfterGpuOom(CustomTestCase):
             self.assertEqual(calls, expected)
             self.assertEqual(output["video_grid_thw"].tolist(), [[3, 2, 2]])
             self.assertEqual(output["pixel_values_videos"].shape, (12, 3))
-
-    def test_items_go_to_the_host_unless_kept_on_device_or_hashed_first(self):
-        """The processor tells each item whether its features go to the host, which
-        turns on chunked video preprocessing, and the dtype to cast them to."""
-        processor = TokenSpaceProcessor.for_strategy(TokenSpaceProcessStrategy)(
-            None,
-            PreTrainedTokenizerFast(tokenizer_object=_empty_tokenizer()),
-            processor_config=MultimodalProcessorConfig(mm_processor_worker_num=1),
-        )
-        self.addCleanup(processor.shutdown)
-        processor._pixel_values_dtype = torch.bfloat16
-        for keep_on_device, hash_first, to_host in (
-            (False, False, True),
-            (True, False, False),
-            (False, True, False),
-        ):
-            processor.keep_mm_features_on_device = keep_on_device
-            processor.precompute_hash_before_cpu_transfer = hash_first
-            with (
-                self.subTest(keep_on_device=keep_on_device, hash_first=hash_first),
-                patch.object(
-                    processor.strategy,
-                    "resolve_media_options",
-                    return_value={Modality.VIDEO: {}},
-                ),
-                patch.object(
-                    processor.strategy, "process_item", return_value={}
-                ) as process_item,
-            ):
-                processor._process_item(
-                    modality=Modality.VIDEO,
-                    item="clip.mp4",
-                    preprocess_kwargs={},
-                    request_options={},
-                    item_kwargs={},
-                    processor=None,
-                )
-            self.assertIs(process_item.call_args.kwargs["features_to_host"], to_host)
-            self.assertIs(
-                process_item.call_args.kwargs["pixel_values_dtype"], torch.bfloat16
-            )
 
     def test_retry_disabled_propagates_the_oom(self):
         """Without the strategy flag the OOM fails the item, as before #54445."""

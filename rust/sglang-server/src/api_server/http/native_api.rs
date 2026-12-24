@@ -229,7 +229,7 @@ impl RequestState {
         {
             stats.insert("decode_throughput".into(), throughput.into());
         }
-        let logprob_keys = self
+        let mut logprob_keys = self
             .top_logprobs
             .as_ref()
             .and_then(|keys| keys.frame(&mut output, finished));
@@ -265,6 +265,18 @@ impl RequestState {
             }
             !repeated
         });
+        if let Some(logprobs) = &mut logprob_keys {
+            logprobs.retain_prompt_columns(|key| {
+                !SCHEMA_META_INFO_KEYS.contains(&key)
+                    && !stats_keys.is_some_and(|stats| stats.contains_key(key))
+                    && !hook_keys.is_some_and(|keys| keys.contains_key(key))
+                    && !self
+                        .customized_info
+                        .0
+                        .iter()
+                        .any(|state| state.key.as_ref() == key)
+            });
+        }
         if finished
             && let (Some(RequestHook { frames, .. }), Some(meta_info)) =
                 (&mut self.hook, frame.meta_info.as_ref())
@@ -4042,6 +4054,48 @@ mod tests {
         assert_eq!(meta["top_p"], 1.0);
         assert_eq!(meta["queue_time"], 0.5);
         assert_eq!(meta["kept"], json!([3]));
+    }
+
+    /// Selector fields give way to existing model and scheduler metadata across frames.
+    #[tokio::test]
+    async fn prompt_columns_respect_existing_meta_fields_across_frames() {
+        use crate::message::response::{CustomizedInfo, RequestStats};
+        use serde_json::json;
+        let (_tx, rx) = mpsc::channel(1);
+        let (_call, mut state) = timed_call(1, rx);
+        state.top_logprobs = TopLogprobKeys::new(true, 2, Default::default());
+        let (_, events) = crate::api_server::core::frame_metadata_case("prompt_columns");
+        let mut first = CoreOutput::from(
+            events
+                .into_iter()
+                .find(|e| e.rid.as_str() == "other")
+                .unwrap(),
+        );
+        first.extras.as_mut().unwrap().customized_info = CustomizedInfo(vec![(
+            Arc::from("input_entropy"),
+            vec![json!("model value")],
+        )]);
+        state.observe(&mut first);
+        let first = json_string(&state.frame(first, FrameMode::Incremental, "other", None, None));
+        assert_eq!(first.matches(r#""input_entropy":"#).count(), 1);
+        assert_eq!(
+            parse(&first)["meta_info"]["input_entropy"],
+            json!(["model value"])
+        );
+        let mut terminal = CoreOutput::default();
+        terminal
+            .extras
+            .get_or_insert_with(Default::default)
+            .request_stats = Some(RequestStats(
+            [("input_group".into(), json!(42))].into_iter().collect(),
+        ));
+        state.finish(&mut terminal);
+        let last = json_string(&state.frame(terminal, FrameMode::Incremental, "other", None, None));
+        let meta = &parse(&last)["meta_info"];
+        assert!(meta.get("input_entropy").is_none());
+        assert_eq!(last.matches(r#""input_group":"#).count(), 1);
+        assert_eq!(meta["input_group"], 42);
+        assert!(meta.get("input_vector").is_some());
     }
 
     /// As Python's `get_time_per_output_token`, a request reports no decode
