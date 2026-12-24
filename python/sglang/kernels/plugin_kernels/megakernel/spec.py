@@ -470,6 +470,19 @@ def find_spec_with_path(
     allow_default: bool = True,
 ) -> tuple[Optional[MegakernelSpec], Optional[str], str]:
     """Resolve a spec and the registration path that supplied it."""
+    spec, registration, why = find_spec_with_registration(
+        architectures=architectures, isa=isa, allow_default=allow_default
+    )
+    return spec, registration[1] if registration is not None else None, why
+
+
+def find_spec_with_registration(
+    *,
+    architectures: Optional[Sequence[str]],
+    isa: Optional[str],
+    allow_default: bool = True,
+) -> tuple[Optional[MegakernelSpec], Optional[tuple[str, str]], str]:
+    """Resolve a spec and the (architecture, path) that actually matched."""
     why = []
     for arch in architectures or ():
         path = _REGISTRY.get((arch, isa)) if isa is not None else None
@@ -498,7 +511,7 @@ def find_spec_with_path(
                     f"{label} supports {sorted(spec.requires.device_targets)}, not {isa}"
                 )
             else:
-                return spec, path, ""
+                return spec, (arch, path), ""
         if exact:
             break
     return (

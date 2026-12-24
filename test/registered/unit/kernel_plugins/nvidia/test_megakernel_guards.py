@@ -30,6 +30,7 @@ from _fakes import (  # noqa: E402
     ARCH,
     FORWARD,
     ISA,
+    REPLICATED,
     REPLICATION,
     SPEC,
     server_args,
@@ -203,9 +204,9 @@ class TestFlagSetsEnv(CustomTestCase):
             patch.object(FORWARD, "get_device_target", return_value=ISA),
             patch.object(binding, "model_config_of", return_value=model_config),
         ):
-            lifecycle.resolve_megakernel(
-                server_args(**{"enable_megakernel": True, **kw})
-            )
+            args = server_args(**{"enable_megakernel": True, **kw})
+            lifecycle.resolve_megakernel(args)
+            return args
 
     def test_an_unset_variable_is_set_and_logged(self):
         with self.assertLogs(binding.logger, "INFO") as logs:
@@ -213,10 +214,33 @@ class TestFlagSetsEnv(CustomTestCase):
         self.assertTrue(envs.SGLANG_ENABLE_EMBED_REPLICATION.get())
         self.assertIn(f"set {REPLICATION}=True for fake", "\n".join(logs.output))
 
+    def test_tokenizer_skips_provider_import_without_request_validation(self):
+        args = self.resolve("_fakes:SPEC")
+        with patch.object(lifecycle, "load_selected_megakernel") as load:
+            self.assertIsNone(lifecycle.make_megakernel_request_validator(args))
+        load.assert_not_called()
+
+    def test_tokenizer_can_use_a_forward_provider_request_validator(self):
+        spec = replace(
+            SPEC, request_disable_reasons=lambda request: ["invalid request"]
+        )
+        with patch("_fakes.SPEC", spec):
+            args = self.resolve("_fakes:SPEC")
+            validate = lifecycle.make_megakernel_request_validator(args)
+            with self.assertRaisesRegex(ValueError, "invalid request"):
+                validate(SimpleNamespace())
+
+    def test_child_reloads_architecture_default_and_refuses_a_changed_provider(self):
+        args = pickle.loads(pickle.dumps(self.resolve("_fakes:SPEC")))
+        self.assertIs(lifecycle.load_selected_megakernel(args), SPEC)
+        registry.register(architecture=ARCH, target=ISA, path="_fakes:REPLICATED")
+        with self.assertRaisesRegex(ValueError, "the launcher selected"):
+            lifecycle.load_selected_megakernel(args)
+
     def test_validation_probes_the_assigned_gpu_and_records_the_exact_provider(self):
         registry.register(architecture=ARCH, path="_fakes:SPEC")
         registry.register(architecture=ARCH, target=ISA, path="_fakes:REPLICATED")
-        hf_config = SimpleNamespace(architectures=[ARCH])
+        hf_config = SimpleNamespace(architectures=["Unregistered", ARCH])
         model_config = SimpleNamespace(hf_config=hf_config, dtype="bfloat16")
         args = server_args(enable_megakernel=True, base_gpu_id=1)
 
@@ -235,15 +259,27 @@ class TestFlagSetsEnv(CustomTestCase):
         target.assert_called_once_with(1)
         self.assertTrue(envs.SGLANG_ENABLE_EMBED_REPLICATION.get())
         child_args = pickle.loads(pickle.dumps(args))
-        provider = child_args._megakernel_provider
-        self.assertEqual(provider, ("_fakes:REPLICATED", SPEC.name, SPEC.api_version))
+        selection = lifecycle.get_megakernel_selection(child_args)
+        self.assertEqual(
+            selection,
+            lifecycle.MegakernelSelection(
+                ARCH,
+                ISA,
+                "_fakes:REPLICATED",
+                SPEC.api_version,
+                name=SPEC.name,
+                allow_default=True,
+                has_request_validator=False,
+            ),
+        )
+        self.assertIs(lifecycle.load_selected_megakernel(child_args), REPLICATED)
         with (
             patch.object(binding, "get_device", return_value=SimpleNamespace(gpu_id=0)),
             patch.object(FORWARD, "get_device_target", return_value=ISA),
             patch.object(binding, "_gather_tp", side_effect=lambda value: [value]),
         ):
             selected = FORWARD.find_spec_on_every_rank(
-                hf_config=hf_config, is_draft=False, launch_provider=provider
+                hf_config=hf_config, is_draft=False, selection=selection
             )
             self.assertEqual(selected.requires.env, {REPLICATION: True})
 
@@ -251,7 +287,7 @@ class TestFlagSetsEnv(CustomTestCase):
             del registry._REGISTRY[ARCH, ISA]
             with self.assertRaisesRegex(ValueError, "rank 0:.*but launch validated"):
                 FORWARD.find_spec_on_every_rank(
-                    hf_config=hf_config, is_draft=False, launch_provider=provider
+                    hf_config=hf_config, is_draft=False, selection=selection
                 )
 
     def test_a_set_value_is_kept_and_checked(self):
