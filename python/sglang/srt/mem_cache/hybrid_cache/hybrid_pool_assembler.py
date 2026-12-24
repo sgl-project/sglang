@@ -272,9 +272,19 @@ def build_kv_host_pool(
             try:
                 owner.destroy()
             except BaseException:
+                logger.exception(
+                    "Failed to destroy host pool %s while handling host-wrapper "
+                    "construction failure",
+                    type(owner).__name__,
+                )
                 if owner is not host_pool:
-                    host_pool.destroy()
-                raise
+                    try:
+                        host_pool.destroy()
+                    except BaseException:
+                        logger.exception(
+                            "Failed to destroy native host pool %s during cleanup",
+                            type(host_pool).__name__,
+                        )
             raise
     return host_pool
 
@@ -416,7 +426,13 @@ def build_hybrid_swa_group(
             pool_label="swa",
         )
     except BaseException:
-        kv_host_pool.destroy()
+        try:
+            kv_host_pool.destroy()
+        except BaseException:
+            logger.exception(
+                "Failed to destroy the full host pool after the SWA host pool "
+                "build failed"
+            )
         raise
     if mtp_full_device_pools:
         full_layer_mapping = with_packed_draft_layer_mapping(

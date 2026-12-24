@@ -48,7 +48,6 @@ from sglang.srt.mem_cache.page_interleave import (
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.pool_host import HostPoolGroup, PoolEntry
 from sglang.srt.mem_cache.pool_host import dsa as pool_host_dsa
-from sglang.srt.mem_cache.pool_host import page_interleave as host_page_interleave
 from sglang.srt.mem_cache.pool_host.base import HostKVCache
 from sglang.srt.mem_cache.pool_host.page_interleave import PageInterleaveHostPool
 from sglang.srt.mem_cache.pool_host.qsa import QSAIndexerPoolHost
@@ -1465,15 +1464,11 @@ class TestHostPoolWrapperHook(CustomTestCase):
         self.assertIs(built, native)
 
     def test_returned_wrapper_replaces_the_native_pool(self):
-        seen = {}
-
         class _WrappingPool(_WrapperDevicePool):
             def get_host_pool_wrapper(self, native_pool):
-                seen["native"] = native_pool
                 return _DelegatingHostPoolWrapper(native_pool)
 
         built, native = self._build(_WrappingPool())
-        self.assertIs(seen["native"], native)
         self.assertIsInstance(built, HostKVCache)
         self.assertIs(built.host_pool, native)
         self.assertEqual(built.layout, native.layout)
@@ -1493,20 +1488,33 @@ class TestHostPoolWrapperHook(CustomTestCase):
         self.assertIs(built, native)
 
     def test_a_wrapper_that_does_not_answer_the_contract_is_rejected(self):
-        seen = {}
-
         class _BrokenPool(_WrapperDevicePool):
             def get_host_pool_wrapper(self, native_pool):
-                seen["native"] = native_pool
+                self.native_pool = native_pool
                 return object()
 
+        pool = _BrokenPool()
         with self.assertRaisesRegex(TypeError, "expected HostKVCache"):
-            self._build(_BrokenPool())
-        self.assertTrue(seen["native"].destroyed)
+            self._build(pool)
+        self.assertTrue(pool.native_pool.destroyed)
 
-    def test_a_same_named_method_without_kvcache_is_not_called(self):
-        calls = []
+    def test_a_wrapper_that_changes_the_page_geometry_is_rejected(self):
+        class _ChangedGeometryWrapper(_DelegatingHostPoolWrapper):
+            @property
+            def page_num(self):
+                return self.host_pool.page_num + 1
 
+        class _ChangedGeometryPool(_WrapperDevicePool):
+            def get_host_pool_wrapper(self, native_pool):
+                self.native_pool = native_pool
+                return _ChangedGeometryWrapper(native_pool)
+
+        pool = _ChangedGeometryPool()
+        with self.assertRaisesRegex(ValueError, "page_num"):
+            self._build(pool)
+        self.assertTrue(pool.native_pool.destroyed)
+
+    def test_a_non_kvcache_pool_ignores_a_same_named_hook(self):
         class _LookalikePool:
             def __init__(self):
                 pool = _WrapperDevicePool()
@@ -1517,12 +1525,10 @@ class TestHostPoolWrapperHook(CustomTestCase):
                 return self._pool.get_device_pool_infos()
 
             def get_host_pool_wrapper(self, native_pool):
-                calls.append(native_pool)
-                return object()
+                return _DelegatingHostPoolWrapper(native_pool)
 
         built, native = self._build(_LookalikePool())
         self.assertIs(built, native)
-        self.assertEqual(calls, [])
 
     def test_page_interleave_pool_composes_the_sharded_facade(self):
         placement = PageInterleavePlacement(
@@ -1540,13 +1546,7 @@ class TestHostPoolWrapperHook(CustomTestCase):
                 super().__init__()
                 self.placement = placement
 
-        with patch.object(
-            host_page_interleave,
-            "PageInterleaveHostPool",
-            wraps=PageInterleaveHostPool,
-        ) as facade:
-            built, native = self._build(_PageInterleavePool())
-        facade.assert_called_once_with(native, placement)
+        built, native = self._build(_PageInterleavePool())
         self.assertIsInstance(built, PageInterleaveHostPool)
         self.assertIs(built.host_pool, native)
         self.assertIs(built.placement, placement)
