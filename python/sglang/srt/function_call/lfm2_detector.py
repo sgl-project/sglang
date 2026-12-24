@@ -51,7 +51,7 @@ _QUOTE_FOLLOWERS = {",", ")", "]", "}", ":"}
 _RESERVED_KW_SUFFIX = "_pyreservedkw_"
 
 
-def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool]:
+def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool, str]:
     """Make hyphenated LFM2 tool/keyword identifiers valid Python identifiers.
 
     Only call targets and keyword names are rewritten, and only outside
@@ -69,7 +69,7 @@ def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool]:
         char = text[index]
         if quote is not None:
             out.append(char)
-            if char == "\\\\" and index + 1 < len(text):
+            if char == "\\" and index + 1 < len(text):
                 out.append(text[index + 1])
                 index += 2
                 continue
@@ -113,12 +113,12 @@ def _rename_hyphenated_identifiers(text: str) -> Tuple[str, bool]:
         if not char.isspace():
             last_sig = char
         index += 1
-    return "".join(out), changed
+    return "".join(out), changed, marker
 
 
-def _restore_hyphenated_identifier(name: str) -> str:
+def _restore_hyphenated_identifier(name: str, marker: str) -> str:
     """Restore the private marker introduced by _rename_hyphenated_identifiers."""
-    return name.replace("__sglang_hyphen_", "-")
+    return name.replace(marker, "-")
 
 
 def _rename_reserved_kwargs(text: str) -> Tuple[str, bool]:
@@ -603,7 +603,7 @@ class Lfm2Detector(BaseFormatDetector):
         tool_indices: Dict[str, int],
         *,
         restore_reserved_kwarg: bool = False,
-        restore_hyphenated_identifier: bool = False,
+        hyphen_marker: Optional[str] = None,
     ) -> Optional[ToolCallItem]:
         """
         Parse a single AST Call node into a ToolCallItem.
@@ -619,8 +619,8 @@ class Lfm2Detector(BaseFormatDetector):
             ToolCallItem if successful, None if the call should be skipped
         """
         function_name = self._get_function_name(call.func)
-        if function_name is not None and restore_hyphenated_identifier:
-            function_name = _restore_hyphenated_identifier(function_name)
+        if function_name is not None and hyphen_marker is not None:
+            function_name = _restore_hyphenated_identifier(function_name, hyphen_marker)
         if function_name is None:
             logger.warning(
                 f"Tool call function must be a name or dotted name, got: {type(call.func).__name__}"
@@ -663,8 +663,8 @@ class Lfm2Detector(BaseFormatDetector):
                 continue
             try:
                 argument_name = keyword.arg
-                if restore_hyphenated_identifier:
-                    argument_name = _restore_hyphenated_identifier(argument_name)
+                if hyphen_marker is not None:
+                    argument_name = _restore_hyphenated_identifier(argument_name, hyphen_marker)
                 arguments[argument_name] = self._get_parameter_value(keyword.value)
             except ValueError as e:
                 logger.warning(f"Failed to parse argument {keyword.arg}: {e}")
@@ -704,7 +704,7 @@ class Lfm2Detector(BaseFormatDetector):
             Tuple of (list of parsed calls, error message if any)
         """
         content = content.strip()
-        content, hyphen_renamed = _rename_hyphenated_identifiers(content)
+        content, hyphen_renamed, hyphen_marker = _rename_hyphenated_identifiers(content)
         tool_indices = self._get_tool_indices(tools)
 
         try:
@@ -735,7 +735,7 @@ class Lfm2Detector(BaseFormatDetector):
                             call_index,
                             tool_indices,
                             restore_reserved_kwarg=segment_kw_renamed,
-                            restore_hyphenated_identifier=hyphen_renamed,
+                            hyphen_marker=hyphen_marker if hyphen_renamed else None,
                         )
                         if item is not None:
                             calls.append(item)
