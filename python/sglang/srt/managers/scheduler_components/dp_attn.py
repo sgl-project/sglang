@@ -10,7 +10,9 @@ from sglang.srt.batch_overlap.two_batch_overlap import TboDPAttentionPreparer
 from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.megakernel import megakernel_needs_mlp_sync_cohort
+from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+    megakernel_needs_mlp_sync_cohort,
+)
 from sglang.srt.layers.cp.utils import get_cp_strategy
 from sglang.srt.layers.dp_attention import (
     dp_gather_width,

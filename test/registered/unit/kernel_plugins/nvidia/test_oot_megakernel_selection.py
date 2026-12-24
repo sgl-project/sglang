@@ -15,9 +15,8 @@ from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins import megakernel
 from sglang.srt.kernel_plugins.amd.binding import selected_monokernel
-from sglang.srt.kernel_plugins.megakernel import binding
+from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
 from sglang.srt.kernel_plugins.nvidia import settings
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner import eager_runner
@@ -71,7 +70,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         stack = self.enterContext(ExitStack())
         stack.enter_context(patch.object(platforms, "_current_platform", self.platform))
         stack.enter_context(
-            patch.object(megakernel, "model_config_of", return_value=self.model)
+            patch.object(lifecycle, "model_config_of", return_value=self.model)
         )
         stack.enter_context(patch.dict(registry._REGISTRY, clear=True))
         stack.enter_context(
@@ -103,22 +102,22 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
 
     def select(self, *, enabled=True, **options):
         args = server_args(enable_megakernel=enabled, **options)
-        megakernel.select_megakernel(args)
+        lifecycle.select_megakernel(args)
         return args
 
     def test_active_platform_supplies_each_lifecycle_phase(self):
-        provider = Mock(spec=megakernel.ProviderBinding)
+        provider = Mock(spec=lifecycle.ProviderBinding)
         provider.plan.return_value = None
         args = server_args(enable_megakernel=True)
         runner = SimpleNamespace(server_args=args)
         with patch.object(
             self.platform, "get_megakernel_binding", return_value=provider
         ):
-            megakernel.select_megakernel(args)
-            megakernel.resolve_megakernel(args)
-            megakernel.validate_megakernel(args)
-            megakernel.install_megakernel_hooks(args, gpu_id=3)
-            megakernel.install_megakernel(runner)
+            lifecycle.select_megakernel(args)
+            lifecycle.resolve_megakernel(args)
+            lifecycle.validate_megakernel(args)
+            lifecycle.install_megakernel_hooks(args, gpu_id=3)
+            lifecycle.install_megakernel(runner)
         provider.select.assert_called_once_with(args)
         provider.resolve.assert_called_once_with(args)
         provider.validate.assert_called_once_with(args)
@@ -128,11 +127,11 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
     def test_disabled_flag_never_loads_platform_binding(self):
         args = server_args(enable_megakernel=False)
         with patch.object(self.platform, "get_megakernel_binding") as get_binding:
-            megakernel.select_megakernel(args)
-            megakernel.resolve_megakernel(args)
-            megakernel.validate_megakernel(args)
-            megakernel.install_megakernel_hooks(args, gpu_id=0)
-            megakernel.install_megakernel(SimpleNamespace(server_args=args))
+            lifecycle.select_megakernel(args)
+            lifecycle.resolve_megakernel(args)
+            lifecycle.validate_megakernel(args)
+            lifecycle.install_megakernel_hooks(args, gpu_id=0)
+            lifecycle.install_megakernel(SimpleNamespace(server_args=args))
         get_binding.assert_not_called()
 
     def test_explicit_selection_records_a_lazy_picklable_identity(self):
@@ -142,15 +141,15 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             args = self.select()
             import_module.assert_not_called()
         self.assertEqual(
-            megakernel.get_oot_megakernel_selection(args),
-            megakernel.MegakernelSelection(
+            lifecycle.get_oot_megakernel_selection(args),
+            lifecycle.MegakernelSelection(
                 ARCH, TARGET, PATH, registry.MEGAKERNEL_API_VERSION
             ),
         )
-        megakernel.validate_megakernel(args)
+        lifecycle.validate_megakernel(args)
         child_args = pickle.loads(pickle.dumps(args))
         self.assertIs(
-            megakernel.load_selected_oot_megakernel(child_args), self.provider.SPEC
+            lifecycle.load_selected_oot_megakernel(child_args), self.provider.SPEC
         )
 
     def test_disabled_flag_skips_selection_even_with_an_exact_registration(self):
@@ -158,8 +157,8 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with patch.object(self.platform, "get_megakernel_target") as get_target:
             args = self.select(enabled=False)
         get_target.assert_not_called()
-        self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
-        megakernel.validate_megakernel(args)
+        self.assertIsNone(lifecycle.get_oot_megakernel_selection(args))
+        lifecycle.validate_megakernel(args)
 
     def test_explicit_request_requires_an_exact_registration(self):
         registry.register(architecture=ARCH, path="unused_cuda_provider:SPEC")
@@ -176,7 +175,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         args = self.select()
         cfg = resolving_view(args)
         self.assertTrue(cfg.enable_megakernel)
-        megakernel.resolve_megakernel(args)
+        lifecycle.resolve_megakernel(args)
         self.assertIsNone(selected_monokernel(cfg))
 
     def test_platform_without_megakernel_support_rejects_explicit_flag(self):
@@ -200,7 +199,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             ),
         ):
             args = self.select()
-        self.assertIsNone(megakernel.get_oot_megakernel_selection(args))
+        self.assertIsNone(lifecycle.get_oot_megakernel_selection(args))
         self.assertTrue(resolving_view(args).enable_megakernel)
 
     def test_non_cuda_in_tree_platform_rejects_an_explicit_flag(self):
@@ -216,12 +215,12 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, f"provider_does_not_exist.*{TARGET}.*does not import"
         ):
-            megakernel.validate_megakernel(self.select())
+            lifecycle.validate_megakernel(self.select())
 
     def test_launch_validation_reports_incompatible_config(self):
         self.register_provider()
         with self.assertRaisesRegex(ValueError, "tp_size 8"):
-            megakernel.validate_megakernel(self.select(tp_size=8))
+            lifecycle.validate_megakernel(self.select(tp_size=8))
 
     def test_invalid_provider_api_refuses_before_worker_startup(self):
         self.register_provider()
@@ -229,7 +228,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         with self.assertRaisesRegex(
             ValueError, "uses megakernel API version 5.*requires version 6"
         ):
-            megakernel.validate_megakernel(self.select())
+            lifecycle.validate_megakernel(self.select())
 
     def test_tokenizer_uses_the_selected_normalized_request_validator(self):
         self.register_provider()
@@ -241,7 +240,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
                 else []
             ),
         )
-        validate = megakernel.make_oot_megakernel_request_validator(self.select())
+        validate = lifecycle.make_oot_megakernel_request_validator(self.select())
         validate(SimpleNamespace(return_logprob=False))
         with self.assertRaisesRegex(ValueError, "greedy sampling only") as caught:
             validate(SimpleNamespace(return_logprob=True))
@@ -252,15 +251,15 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         args = self.select()
         registry._REGISTRY.clear()
         with self.assertRaisesRegex(ValueError, "the launcher selected"):
-            megakernel.load_selected_oot_megakernel(args)
+            lifecycle.load_selected_oot_megakernel(args)
         self.register_provider("different_provider:SPEC")
         with self.assertRaisesRegex(
             ValueError, f"different_provider.*the launcher selected"
         ):
-            megakernel.load_selected_oot_megakernel(args)
+            lifecycle.load_selected_oot_megakernel(args)
         self.platform.target = "different"
         with self.assertRaisesRegex(ValueError, "this process cannot serve"):
-            megakernel.load_selected_oot_megakernel(args)
+            lifecycle.load_selected_oot_megakernel(args)
 
     def runner(self):
         self.register_provider()
@@ -269,16 +268,16 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         )
         self.graph = SimpleNamespace(cuda_graph_config=None)
         self.enterContext(
-            patch.object(megakernel, "get_parallel", return_value=self.parallel)
+            patch.object(lifecycle, "get_parallel", return_value=self.parallel)
         )
         self.enterContext(
             patch.object(
-                megakernel, "get_exec", return_value=SimpleNamespace(graph=self.graph)
+                lifecycle, "get_exec", return_value=SimpleNamespace(graph=self.graph)
             )
         )
         self.enterContext(
             patch.object(
-                megakernel,
+                lifecycle,
                 "get_device",
                 return_value=SimpleNamespace(watchdog_timeout=None),
             )
@@ -319,7 +318,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             )
 
         self.provider.SPEC = replace(self.provider.SPEC, register_hooks=register_hooks)
-        megakernel.install_megakernel_hooks(args, gpu_id=0)
+        lifecycle.install_megakernel_hooks(args, gpu_id=0)
         self.assertEqual(self.provider.forward(), "original hooked")
         self.assertEqual(HookRegistry._hooks[target][0][2].plugin_name, PATH)
         self.provider.SPEC.build.assert_not_called()
@@ -336,7 +335,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             ),
         )
         with getattr(envs, REPLICATION).override(True):
-            megakernel.validate_megakernel(runner.server_args)
+            lifecycle.validate_megakernel(runner.server_args)
         self.model.hf_config.model_type = "changed"
         self.parallel.tp_size = 8
         self.graph.cuda_graph_config = SimpleNamespace(
@@ -346,7 +345,7 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             getattr(envs, REPLICATION).override(False),
             self.assertRaises(ValueError) as caught,
         ):
-            megakernel.install_megakernel(runner)
+            lifecycle.install_megakernel(runner)
         for reason in (
             "tp_size 8",
             "decode CUDA graphs",
@@ -365,12 +364,12 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         ):
             with (
                 self.subTest(reason=reason),
-                patch.object(megakernel, "_gather_tp", side_effect=reports),
+                patch.object(lifecycle, "_gather_tp", side_effect=reports),
                 self.assertRaisesRegex(ValueError, reason),
             ):
-                megakernel.install_megakernel(runner)
+                lifecycle.install_megakernel(runner)
             self.platform.install_megakernel_dispatch.assert_not_called()
-            self.assertIsNone(megakernel.oot_built_megakernel(runner.model))
+            self.assertIsNone(lifecycle.oot_built_megakernel(runner.model))
 
     def test_cohort_opt_in_requires_rank_agreement_before_dispatch(self):
         runner = self.runner()
@@ -382,21 +381,21 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
             return [value, value]
 
         with (
-            patch.object(megakernel, "_gather_tp", side_effect=disagree),
+            patch.object(lifecycle, "_gather_tp", side_effect=disagree),
             self.assertRaisesRegex(ValueError, "ranks disagree.*cohort"),
         ):
-            megakernel.install_megakernel(runner)
+            lifecycle.install_megakernel(runner)
         self.platform.install_megakernel_dispatch.assert_not_called()
-        self.assertFalse(megakernel.megakernel_needs_mlp_sync_cohort(runner.model))
-        megakernel.install_megakernel(runner)
-        self.assertTrue(megakernel.megakernel_needs_mlp_sync_cohort(runner.model))
+        self.assertFalse(lifecycle.megakernel_needs_mlp_sync_cohort(runner.model))
+        lifecycle.install_megakernel(runner)
+        self.assertTrue(lifecycle.megakernel_needs_mlp_sync_cohort(runner.model))
 
     def test_dispatch_failure_is_not_published(self):
         runner = self.runner()
         self.platform.install_megakernel_dispatch.return_value = None
         with self.assertRaisesRegex(ValueError, "dispatch installation failed"):
-            megakernel.install_megakernel(runner)
-        self.assertIsNone(megakernel.oot_megakernel_dispatch(runner.model))
+            lifecycle.install_megakernel(runner)
+        self.assertIsNone(lifecycle.oot_megakernel_dispatch(runner.model))
 
     def test_install_and_prepare_platform_delegate_once(self):
         runner = self.runner()
@@ -406,15 +405,15 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
         self.provider.SPEC = replace(
             self.provider.SPEC, prepare=lambda built, view: calls.append((built, view))
         )
-        megakernel.install_megakernel(runner)
+        lifecycle.install_megakernel(runner)
         built = self.provider.SPEC.build.return_value
-        self.assertIs(megakernel.installed_megakernel(runner.model).built, built)
+        self.assertIs(lifecycle.installed_megakernel(runner.model).built, built)
         self.assertIsNone(binding.built_megakernel(runner.model))
-        self.assertIs(megakernel.oot_built_megakernel(runner.model), built)
-        self.assertIs(megakernel.oot_megakernel_dispatch(runner.model), dispatch)
+        self.assertIs(lifecycle.oot_built_megakernel(runner.model), built)
+        self.assertIs(lifecycle.oot_megakernel_dispatch(runner.model), dispatch)
         self.assertEqual(calls, [])
-        megakernel.prepare_megakernel(runner)
-        megakernel.prepare_megakernel(runner)
+        lifecycle.prepare_megakernel(runner)
+        lifecycle.prepare_megakernel(runner)
         self.assertEqual(
             calls,
             [
@@ -481,12 +480,12 @@ class TestOutOfTreeMegakernelSelection(unittest.TestCase):
 
     def test_local_phase_reports_remote_failure_before_the_next_phase(self):
         with patch.object(
-            megakernel, "_gather_tp", return_value=[None, "ValueError: invalid layout"]
+            lifecycle, "_gather_tp", return_value=[None, "ValueError: invalid layout"]
         ):
             with self.assertRaisesRegex(
                 ValueError, "rank 1: ValueError: invalid layout"
             ):
-                megakernel._local_phase("build", lambda: None)
+                lifecycle._local_phase("build", lambda: None)
 
 
 if __name__ == "__main__":

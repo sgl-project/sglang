@@ -2092,7 +2092,9 @@ class KVCacheConfigurator:
         return req_to_token_pool
 
     def _megakernel_state_pool_cls(self) -> type | None:
-        from sglang.srt.kernel_plugins.megakernel import oot_megakernel_pool_layout
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+            oot_megakernel_pool_layout,
+        )
         from sglang.srt.mem_cache.memory_pool import MambaPool
 
         layout = oot_megakernel_pool_layout(self.model)
@@ -2586,7 +2588,9 @@ class KVCacheConfigurator:
     def _resolve_kv_pool_class(
         self, *, kind: KVPoolKind, default: type, used: bool = True
     ) -> type:
-        from sglang.srt.kernel_plugins.megakernel import oot_megakernel_pool_layout
+        from sglang.srt.kernel_plugins.megakernel.lifecycle import (
+            oot_megakernel_pool_layout,
+        )
 
         layout = oot_megakernel_pool_layout(self.model)
         if layout is not None:

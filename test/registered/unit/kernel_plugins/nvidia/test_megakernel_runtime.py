@@ -11,8 +11,7 @@ import torch
 from msgspec.structs import replace
 
 from sglang.kernels.plugin_kernels.megakernel import spec as registry
-from sglang.srt.kernel_plugins import megakernel
-from sglang.srt.kernel_plugins.megakernel import binding
+from sglang.srt.kernel_plugins.megakernel import binding, lifecycle
 from sglang.srt.kernel_plugins.megakernel.binding import MegakernelBinding
 from sglang.srt.kernel_plugins.nvidia import (
     dspark_runtime_binding,
@@ -67,7 +66,7 @@ def install(
             "_gather_tp",
             side_effect=gathered or (lambda x, group=None: [x]),
         ),
-        patch.object(megakernel, "_gather_tp", side_effect=gathered or (lambda x: [x])),
+        patch.object(lifecycle, "_gather_tp", side_effect=gathered or (lambda x: [x])),
         patch.object(binding, "_tokens_per_request", return_value=tokens),
         patch.object(binding, "_decode_graphs_enabled", return_value=True),
         patch.object(torch.cuda, "current_device", return_value=0),
@@ -83,7 +82,7 @@ def install(
             capture_tail_hooks=hooks,
             is_draft_worker=is_draft,
         )
-        megakernel.install_megakernel(runner)
+        lifecycle.install_megakernel(runner)
     return lm
 
 
@@ -147,7 +146,7 @@ class TestMegakernelRuntime(CustomTestCase):
                     replace(SPEC, build=build), gathered=gather, hooks=hooks
                 )
             self.assertEqual(staged.called, phase != "build")
-            self.assertIsNone(megakernel.installed_megakernel(models[0]))
+            self.assertIsNone(lifecycle.installed_megakernel(models[0]))
             self.assertNotIn("forward", models[0].__dict__)
             self.assertNotIn("_derived_weight_cache_error", models[0].__dict__)
             self.assertEqual(hooks, [])
@@ -160,13 +159,13 @@ class TestMegakernelRuntime(CustomTestCase):
         runner = SimpleNamespace(model=model)
         built = binding.built_megakernel(model)
         self.assertIsNotNone(built)
-        self.assertIsNone(megakernel.oot_megakernel_dispatch(model))
-        self.assertIsNone(megakernel.oot_built_megakernel(model))
+        self.assertIsNone(lifecycle.oot_megakernel_dispatch(model))
+        self.assertIsNone(lifecycle.oot_built_megakernel(model))
         with patch.object(
             MegakernelBinding, "preparation_view", side_effect=["first", "again"]
         ):
-            megakernel.prepare_megakernel(runner)
-            megakernel.prepare_megakernel(runner)
+            lifecycle.prepare_megakernel(runner)
+            lifecycle.prepare_megakernel(runner)
         self.assertEqual(calls, [(built, "first"), (built, "again")])
 
     def test_a_target_without_a_usable_spec_is_refused_and_a_draft_keeps_its_forward(

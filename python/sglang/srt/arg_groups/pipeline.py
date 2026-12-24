@@ -281,7 +281,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     run_hook(handle_model_specific_adjustments, server_args)
 
-    from sglang.srt.kernel_plugins.megakernel import (
+    from sglang.srt.kernel_plugins.megakernel.lifecycle import (
         resolve_megakernel,
         select_megakernel,
         validate_megakernel,

@@ -17,7 +17,7 @@ from sglang.kernels.plugin_kernels.megakernel import spec
 from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.megakernel import binding as runtime
-from sglang.srt.kernel_plugins.megakernel import install_megakernel
+from sglang.srt.kernel_plugins.megakernel.lifecycle import install_megakernel
 from sglang.srt.kernel_plugins.nvidia import adapters
 from sglang.srt.kernel_plugins.nvidia import eagle_binding as eb
 from sglang.srt.kernel_plugins.nvidia import speculative_runtime
@@ -719,7 +719,7 @@ class TestEagleEntries(CustomTestCase):
             patch.object(runtime, "_decode_graphs_enabled", return_value=True),
             patch.object(runtime, "_gather_tp", side_effect=lambda x, group=None: [x]),
             patch(
-                "sglang.srt.kernel_plugins.megakernel._gather_tp",
+                "sglang.srt.kernel_plugins.megakernel.lifecycle._gather_tp",
                 side_effect=lambda x: [x],
             ),
             patch.object(torch.cuda, "mem_get_info", return_value=(0, 0)),
