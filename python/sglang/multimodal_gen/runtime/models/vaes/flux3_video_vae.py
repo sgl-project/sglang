@@ -43,7 +43,7 @@ from sglang.multimodal_gen.configs.models.vaes.flux3_video import (
     Flux3VideoVAEArchConfig,
     Flux3VideoVAEConfig,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.flux3_neighborhood_attention import (

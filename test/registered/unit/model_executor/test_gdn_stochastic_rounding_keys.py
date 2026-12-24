@@ -43,6 +43,7 @@ def _req(rid, seed=None):
         sampling_params=SimpleNamespace(sampling_seed=seed),
         kv=SimpleNamespace(kv_committed_len=0),
         extend_is_final=True,
+        eviction_request=None,
     )
 
 
