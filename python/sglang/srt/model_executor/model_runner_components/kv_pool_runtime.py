@@ -92,21 +92,12 @@ def _mla_kv_cast_reserve_bytes(model_runner: ModelRunner, kv_budget_bytes: int) 
     transient probe, ``backed_prefix_view`` shrinks the view to one page so
     that full-pool allocation is not seen until serving.
     """
-    if kv_budget_bytes <= 0 or not getattr(model_runner, "use_mla_backend", False):
+    if kv_budget_bytes <= 0 or not model_runner.use_mla_backend:
         return 0
     pool = model_runner.token_to_kv_pool
-    kv_dtype = getattr(pool, "dtype", None)
-    q_dtype = getattr(model_runner, "dtype", None)
-    layer_num = getattr(pool, "layer_num", 0)
-    if (
-        kv_dtype is None
-        or q_dtype is None
-        or kv_dtype == q_dtype
-        or not isinstance(layer_num, int)
-        or layer_num <= 0
-    ):
+    if pool.dtype == model_runner.dtype or pool.layer_num <= 0:
         return 0
-    ratio = q_dtype.itemsize / kv_dtype.itemsize / layer_num
+    ratio = model_runner.dtype.itemsize / pool.dtype.itemsize / pool.layer_num
     return int(kv_budget_bytes * (ratio / (1.0 + ratio)))
 
 

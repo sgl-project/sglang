@@ -47,6 +47,7 @@ class TestPostCaptureHeadroom(CustomTestCase):
         pool = Mock(post_capture_backed_bytes=_BACKED_GB * _GIB, dtype="bfloat16")
         runner = SimpleNamespace(
             token_to_kv_pool=pool,
+            use_mla_backend=False,
             device="cuda",
             gpu_id=0,
             pre_model_load_memory=32,
