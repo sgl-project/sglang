@@ -63,6 +63,11 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.auto_loader import AutoWeightsLoader, WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.multimodal.packed_pixels import (
+    PACKED_PIXEL_PATCHES_KEY,
+    get_packed_pixel_spec,
+    unpack_pixel_patches,
+)
 from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 from sglang.srt.utils import get_device
 from sglang.srt.utils.custom_op import direct_register_custom_op
@@ -1471,16 +1476,26 @@ class MultiModalMixin:
         target_dtype, target_device = self._get_modality_dtype_device(modality_name)
         outputs = []
         for item in items:
+            kwargs_data = dict(item.model_specific_data)
+            packed_spec = kwargs_data.pop(PACKED_PIXEL_PATCHES_KEY, None)
             kwargs = self._cast_mm_value(
-                dict(item.model_specific_data),
+                kwargs_data,
                 dtype=target_dtype,
                 device=target_device,
             )
-            feature = self._cast_mm_value(
-                item.feature,
-                dtype=target_dtype,
-                device=target_device,
-            )
+            if packed_spec is not None:
+                feature = unpack_pixel_patches(
+                    item.feature,
+                    packed_spec,
+                    device=target_device,
+                    dtype=target_dtype,
+                )
+            else:
+                feature = self._cast_mm_value(
+                    item.feature,
+                    dtype=target_dtype,
+                    device=target_device,
+                )
             if _encoder_accepts_feature_kwarg(encoder, feature_kwarg):
                 kwargs[feature_kwarg] = feature
                 result = encoder(**kwargs)
@@ -1536,6 +1551,8 @@ class MultiModalMixin:
                     continue
                 for item in mm_input.mm_items or []:
                     for key, value in (item.model_specific_data or {}).items():
+                        if key == PACKED_PIXEL_PATCHES_KEY:
+                            continue
                         if isinstance(value, torch.Tensor):
                             value = value.to(device=target_device)
                         if key not in kwargs:
@@ -1548,9 +1565,18 @@ class MultiModalMixin:
                         feature_key = self._mm_feature_kwarg.get(
                             item.modality.name.lower(), "pixel_values"
                         )
-                        feature = item.feature
+                        packed_spec = get_packed_pixel_spec(item)
+                        if packed_spec is not None:
+                            feature = unpack_pixel_patches(
+                                item.feature,
+                                packed_spec,
+                                device=target_device,
+                            )
+                        else:
+                            feature = item.feature
                         if isinstance(feature, torch.Tensor):
-                            feature = feature.to(device=target_device)
+                            if feature.device != target_device:
+                                feature = feature.to(device=target_device)
                             if feature.dim() == 5:
                                 pending_5d_features.setdefault(feature_key, []).append(
                                     feature
