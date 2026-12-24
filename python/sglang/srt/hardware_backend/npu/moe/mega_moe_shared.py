@@ -1,41 +1,9 @@
 """Ascend 950 MegaMoE inputs for a replicated MXFP8 shared MLP."""
 
-from dataclasses import dataclass
-
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.runtime_context import get_buffer, get_forward
-
-
-@dataclass
-class MegaMoEForward:
-    # None keeps the separate shared MLP when only fast preparation is enabled.
-    shared_args: dict | None
-    fast_prep: bool
-    padding: torch.Tensor | None = None
-    valid_ids: torch.Tensor | None = None
-
-    def mask_weights(self, weights, count):
-        size, device = weights.shape[0], weights.device
-        # Bucket by powers of two so variable prefill lengths cannot retain
-        # an arange for every distinct batch size.
-        capacity = 1 << (max(1, size) - 1).bit_length()
-        rows = get_buffer(
-            f"npu_mega_moe_rows_{device}_{capacity}",
-            lambda: torch.arange(capacity, dtype=torch.int32, device=device),
-        )
-        self.padding = (rows[:size] >= count)[:, None]
-        weights.masked_fill_(self.padding, 0)
-        return self.padding
-
-    def prepare_inputs(self, x, ids, weights):
-        # Built-in NPU TopK returns distinct valid IDs even on padding. Keep
-        # those IDs distributed instead of directing all padding to experts 0..K.
-        # Zero routing weights alone cannot suppress the unweighted shared MLP.
-        if self.padding is not None:
-            x = x.masked_fill(self.padding, 0)
-        return x.contiguous(), ids.int().contiguous(), weights.float().contiguous(), None
+from sglang.srt.runtime_context import get_forward
 
 
 def shared_expert_args(shared, config, format_cast):
@@ -90,10 +58,8 @@ def try_mega_moe_forward(moe, hidden_states, forward_batch) -> torch.Tensor | No
     """Return None to use the model's normal dispatch and shared MLP."""
     if torch.compiler.is_compiling():
         return None
-    shared_enabled = envs.SGLANG_ENABLE_NPU_MEGA_MOE_SHARED.get()
-    fast_prep = envs.SGLANG_NPU_MEGA_MOE_FAST_PREP.get()
     if (
-        not (shared_enabled or fast_prep)
+        not envs.SGLANG_ENABLE_NPU_MEGA_MOE_SHARED.get()
         or getattr(moe.config, "model_type", None) != "glm5_next_text"
         or moe.is_nextn
         or moe.is_hash
@@ -140,22 +106,17 @@ def try_mega_moe_forward(moe, hidden_states, forward_batch) -> torch.Tensor | No
     ):
         return None
 
-    args = None
-    if shared_enabled:
-        config = layer.moe_runner_config
-        shared = moe.shared_experts
-        if (
-            config.activation != "silu"
-            or config.gemm1_clamp_limit is not None
-            or shared.swiglu_limit != config.swiglu_limit
-        ):
-            raise ValueError("MegaMoE requires matching routed and shared SwiGLU")
-        args = shared_expert_args(shared, config, npu_format_cast)
+    config = layer.moe_runner_config
+    shared = moe.shared_experts
+    if (
+        config.activation != "silu"
+        or config.gemm1_clamp_limit is not None
+        or shared.swiglu_limit != config.swiglu_limit
+    ):
+        raise ValueError("MegaMoE requires matching routed and shared SwiGLU")
+    args = shared_expert_args(shared, config, npu_format_cast)
 
-    with get_forward().scoped(npu_mega_moe_forward=MegaMoEForward(args, fast_prep)):
-        if not shared_enabled:
-            return moe.forward_deepep(hidden_states, forward_batch)
-
+    with get_forward().scoped(npu_mega_moe_shared_args=args):
         # Native combine includes the shared MLP. Do not launch its side stream
         # or scale the combined output a second time.
         if hidden_states.shape[0]:

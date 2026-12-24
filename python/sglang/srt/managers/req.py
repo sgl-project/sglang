@@ -71,7 +71,13 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
     TreeLock,
 )
-from sglang.srt.mem_cache.common import RetractionBackup, match_kv_cache
+from sglang.srt.mem_cache.common import (
+    RetractionBackup,
+    backup_to_cpu,
+    match_kv_cache,
+    restore_from_cpu,
+)
+from sglang.srt.mem_cache.prefill_match import MatchScope, PrefixMatchMode
 from sglang.srt.multimodal.cache.digest import structured_digest
 from sglang.srt.multimodal.cache.prefix_identity import EMPTY_MEDIA_PREFIX
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
@@ -98,6 +104,7 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
+    from sglang.srt.session.streaming_session import SessionCut
 
 logger = logging.getLogger(__name__)
 
@@ -134,6 +141,7 @@ class ReqLogprob:
     # float32 [rows, k] weights of an input candidate selector's candidates:
     # one row per non-null entry of input_top_logprobs_val.
     input_top_logprobs_weights: Optional[np.ndarray] = None
+    input_logprob_columns: Optional[dict[str, np.ndarray]] = None
     input_token_ids_logprobs_val: Optional[List[List[float]]] = None
     input_token_ids_logprobs_idx: Optional[List[List[int]]] = None
     output_token_logprobs_val: Optional[list] = None
@@ -225,6 +233,13 @@ class ReqKvInfo:
         return self.req_pool_idx is not None
 
     @property
+    def can_reuse_row(self) -> bool:
+        """Attention eviction may leave an empty tail with live recurrent state."""
+        return self.kv_allocated_len > 0 or (
+            self.holds_mamba and not self.mamba_needs_clear
+        )
+
+    @property
     def holds_mamba(self) -> bool:
         return self.mamba_pool_idx is not None
 
@@ -288,9 +303,17 @@ class ReqKvInfo:
         capped at what the row holds."""
         self.kv_committed_len = min(end, self.kv_allocated_len)
 
-    def truncate_committed(self, end: int) -> None:
-        """Committed drops to end if it is past it; nothing else changes."""
-        self.kv_committed_len = min(self.kv_committed_len, end)
+    def for_admission(self) -> ReqKvInfo:
+        """An independent length and window view. Slot ids stay read-only."""
+        return dataclasses.replace(
+            self,
+            window_evicted_seqlens=self.window_evicted_seqlens.copy(),
+            mamba_ping_pong_empty=(
+                None
+                if self.mamba_ping_pong_empty is None
+                else self.mamba_ping_pong_empty.copy()
+            ),
+        )
 
     def truncate(self, end: int) -> None:
         """The row keeps at most [0, end): every length past end drops to it."""
@@ -416,7 +439,6 @@ class Req(ReqDllmMixin):
         self.full_untruncated_fill_ids = array("q")
         # This round extends fill ids [prefix_len, extend_end).
         self.extend_end: Optional[int] = None
-        self.dllm_initialized: bool = False
 
         self.session = session
         # SessionParams.share_history, unless the turn left its session's key
@@ -511,11 +533,6 @@ class Req(ReqDllmMixin):
         self.lora_id = lora_id
         self.routing_key = routing_key
 
-        # Lazy extra buffer + spec: False when the finishing verify wrote the
-        # keep slot or had no plan, so the keep slot may not hold the state at
-        # mamba_last_track_seqlen and the radix insert is skipped.
-        self.mamba_lazy_checkpoint: bool = True
-
         # Check finish
         self.tokenizer = None
         self._cached_stop_token_ids: Optional[frozenset[int]] = None
@@ -555,6 +572,7 @@ class Req(ReqDllmMixin):
         self.prefix_len: int = 0
         # TODO(ispobock): rename to last_device_node
         self.last_node: Any = None
+        self.session_cut: Optional[SessionCut] = None
         self.last_host_node: Any = None
         self.best_match_node: Any = None
         # Per-component host hit lengths split off from host_hit_length:
@@ -653,6 +671,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_val: Optional[List[torch.Tensor]] = None
         self.temp_input_top_logprobs_idx: Optional[List[int]] = None
         self.temp_input_top_logprobs_weights: Optional[List] = None
+        self.temp_input_logprob_columns: Optional[dict[str, list]] = None
         self.temp_input_token_ids_logprobs_val: Optional[List[float]] = None
         self.temp_input_token_ids_logprobs_idx: Optional[List[int]] = None
 
@@ -1171,9 +1190,9 @@ class Req(ReqDllmMixin):
     def init_next_round_input(
         self,
         tree_cache: Optional[BasePrefixCache] = None,
-        cow_mamba: Optional[bool] = None,
         *,
-        defer_cow_slot: bool = False,
+        match_mode: PrefixMatchMode = PrefixMatchMode.PREFILL,
+        match_scope: MatchScope | None = None,
     ):
         self._save_grammar_for_retry()
 
@@ -1216,24 +1235,22 @@ class Req(ReqDllmMixin):
             key_limit = None
 
         if tree_cache is not None:
-            if cow_mamba is None:
-                cow_mamba = tree_cache.supports_mamba()
-            match_result = match_kv_cache(
+            result = match_kv_cache(
                 self,
                 tree_cache,
                 token_ids_to_match,
-                cow_mamba=cow_mamba,
-                defer_cow_slot=defer_cow_slot,
                 max_prefix_len=key_limit,
+                match_mode=match_mode,
+                match_scope=match_scope,
             )
-            self.mamba_branching_seqlen = match_result.mamba_branching_seqlen
-            if match_result.cache_protected_len is None:
+            # Starting a new round also resets hints a ranking probe can leave intact.
+            self.mamba_branching_seqlen = result.mamba_branching_seqlen
+            if result.cache_protected_len is None:
                 self.kv.protect_prefix(self.prefix_len)
 
-            if self.is_dllm():
-                self._update_block_offset_for_dllm()
-
-        if self.is_dllm():
+        elif self.is_dllm():
+            # A continuing block already owns its KV. A fresh match can still
+            # be rejected, so incoming requests advance only on admission.
             self.determine_dllm_phase()
 
         if (
@@ -1259,26 +1276,19 @@ class Req(ReqDllmMixin):
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
         max_prefix_len = input_len - 1
-        if (
-            self.dllm_config is not None
-            and self.dllm_config.requires_separate_context_encoding
-        ):
-            max_prefix_len = min(max_prefix_len, self.dllm_block_offset)
         if self.return_logprob and self.logprob_start_len >= 0:
             max_prefix_len = min(max_prefix_len, self.logprob_start_len)
         if self.bidir_prefix_len >= 0:
             # Question tokens attend to each other; only the state block is reusable.
             max_prefix_len = min(max_prefix_len, self.bidir_prefix_len)
         if self.is_dllm():
-            # Appended masks and a partial prompt/output block are not reusable
-            # KV: bidirectional attention depends on the rest of that block.
-            # Bound the lookup by real tokens, even if another cached prompt
-            # happens to contain the same token IDs as our synthetic masks.
-            block_size = self.dllm_config.block_size
-            committed_len = len(self.origin_input_ids) + len(self.output_ids)
-            max_prefix_len = min(max_prefix_len, committed_len)
-            max_prefix_len = max_prefix_len // block_size * block_size
+            max_prefix_len = self.dllm_match_limit(max_prefix_len)
         return max(max_prefix_len, 0)
+
+    @property
+    def prefix_match_alignment(self) -> int:
+        """Granularity of a reusable hit when a session ends before the key."""
+        return self.dllm_config.block_size if self.is_dllm() else 1
 
     def take_detokenize_header_due(self) -> bool:
         """Whether this output carries the DetokenizeHeader: only the first does."""
@@ -1789,6 +1799,7 @@ class Req(ReqDllmMixin):
         self.routed_experts = None
         self.indexer_topk = None
         self.last_node = None
+        self.session_cut = None
         self.kv_rotation_base = None
         self.num_matched_prefix_tokens = 0
         self.external_hit_end = None
@@ -1801,6 +1812,7 @@ class Req(ReqDllmMixin):
         self.temp_input_top_logprobs_val = None
         self.temp_input_top_logprobs_idx = None
         self.temp_input_top_logprobs_weights = None
+        self.temp_input_logprob_columns = None
         self.temp_input_token_ids_logprobs_val = None
         self.temp_input_token_ids_logprobs_idx = None
         self.mamba_branching_seqlen = None
@@ -1817,77 +1829,11 @@ class Req(ReqDllmMixin):
         # dLLM selects its phase from the retained output length.
         self.reset_dllm_progress()
 
-    def _mamba_pool_needing_backup(self, req_to_token_pool, allocator):
-        if allocator.cpu_copy_carries_mamba:
-            return None
-        if not req_to_token_pool.holds_state_slots:
-            return None
-        return allocator.state.pool
-
     def offload_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
-        token_indices = req_to_token_pool.req_to_token[
-            self.kv.req_pool_idx, : self.seqlen - 1
-        ]
-        # Copies over both the kv cache and mamba state if available
-        mamba_pool = self._mamba_pool_needing_backup(
-            req_to_token_pool, token_to_kv_pool_allocator
-        )
-        self.kv.retraction_backup = RetractionBackup(
-            cpu_tensors=token_to_kv_pool_allocator.get_cpu_copy(
-                token_indices,
-                mamba_indices=self.kv.mamba_pool_idx,
-                req_pool_index=self.kv.req_pool_idx,
-                kv=self.kv,
-            ),
-            mamba_cpu=(
-                mamba_pool.get_cpu_copy(self.kv.mamba_pool_idx.unsqueeze(0))
-                if mamba_pool is not None and self.kv.holds_mamba
-                else None
-            ),
-            draft_cpu_tensors=tuple(
-                pool.get_cpu_copy(
-                    token_indices,
-                    mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
-                    req_pool_index=self.kv.req_pool_idx,
-                )
-                for pool, owns_state in zip(
-                    token_to_kv_pool_allocator.cpu_retraction_draft_pools,
-                    token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
-                    strict=True,
-                )
-            ),
-        )
+        backup_to_cpu(self, req_to_token_pool, token_to_kv_pool_allocator)
 
     def load_kv_cache(self, req_to_token_pool, token_to_kv_pool_allocator):
-        assert self.kv.retraction_backup is not None
-        token_indices = req_to_token_pool.req_to_token[
-            self.kv.req_pool_idx, : self.seqlen - 1
-        ]
-        # Loads both the kv cache and mamba state if exists
-        mamba_cpu = self.kv.retraction_backup.mamba_cpu
-        if mamba_cpu is not None and self.kv.holds_mamba:
-            token_to_kv_pool_allocator.state.pool.load_cpu_copy(
-                mamba_cpu, self.kv.mamba_pool_idx.unsqueeze(0)
-            )
-        token_to_kv_pool_allocator.load_cpu_copy(
-            self.kv.retraction_backup.cpu_tensors,
-            token_indices,
-            mamba_indices=self.kv.mamba_pool_idx,
-            req_pool_index=self.kv.req_pool_idx,
-        )
-        for pool, owns_state, cpu_tensors in zip(
-            token_to_kv_pool_allocator.cpu_retraction_draft_pools,
-            token_to_kv_pool_allocator.cpu_retraction_draft_owns_state,
-            self.kv.retraction_backup.draft_cpu_tensors,
-            strict=True,
-        ):
-            pool.load_cpu_copy(
-                cpu_tensors,
-                token_indices,
-                mamba_indices=self.kv.mamba_pool_idx if owns_state else None,
-                req_pool_index=self.kv.req_pool_idx,
-            )
-        self.kv.retraction_backup = None
+        restore_from_cpu(self, req_to_token_pool, token_to_kv_pool_allocator)
 
     def build_rebootstrap_payload(self) -> dict:
         """Build the prefill ``/generate`` payload that asks the original prefill

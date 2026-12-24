@@ -152,6 +152,8 @@ class _MegaMoEState:
     # registers peermem per process group, so a second buffer on the same group
     # makes the MegaMoE tiling fail with "Failed to get peermem base".
     buffer_capacity: int
+    valid_topk_ids: bool = False
+    ep_size: int = 0
 
 
 AscendOpsForwardState = _MC2State | _AllGatherState | _AllToAllVState | _MegaMoEState
@@ -191,9 +193,6 @@ class AscendOpsDispatcher(BaseDispatcher):
             self._mc2_mask = (
                 torch.arange(2 * self._mc2_capacity, device="npu") < self._mc2_capacity
             )
-        # Resolved once per layer: the symmetric EP buffer identity is the
-        # process group and the model geometry is fixed at load time.
-        self._mega_moe_symm_buffer: Any = None
         if self.moe_ascend_ops_config.uses_fused_op:
             self._init_fused_op(moe_runner_config)
         if self.moe_ascend_ops_config.prefill == "allgather":
@@ -232,18 +231,16 @@ class AscendOpsDispatcher(BaseDispatcher):
                 max_prefill_buffer_tokens() or get_schedule().max_prefill_tokens
             )
             if is_arch35:
-                # CANN sizes its workspace from the maximum rows on one rank.
-                # CP can shard a much larger global prefill chunk across ranks.
                 limit = envs.SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK.get()
                 if limit < 0:
                     raise ValueError(
                         "SGLANG_NPU_MEGA_MOE_PREFILL_TOKENS_PER_RANK must be >= 0"
                     )
-                if limit:
-                    prefill_capacity = min(prefill_capacity, limit)
+                self._fused_prefill_limit = limit
             self._fused_prefill_capacity = (
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
+            self._fused_full_prefill_capacity = self._fused_prefill_capacity
         if self.moe_ascend_ops_config.decode == "fused_op":
             decode_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
             if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
@@ -257,6 +254,14 @@ class AscendOpsDispatcher(BaseDispatcher):
         # One shared EP buffer for both phases. The provider registers peermem
         # per process group, so creating a second buffer on the same group makes
         # the MegaMoE tiling fail with "Failed to get peermem base".
+        self._update_fused_buffer_capacity()
+
+    def _update_fused_buffer_capacity(self) -> None:
+        # Apply the per-rank limit after any automatic TP slicing. Never
+        # divide the explicit limit by the parallel width a second time.
+        limit = getattr(self, "_fused_prefill_limit", 0)
+        if limit:
+            self._fused_prefill_capacity = min(self._fused_prefill_capacity, limit)
         self._fused_buffer_capacity = max(
             capacity
             for capacity in (
@@ -265,6 +270,14 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
             if capacity
         )
+
+    def use_rank_local_prefill_capacity(self, width: int) -> None:
+        # The boundary pads to attention TP before splitting; compact rows may
+        # be uneven or empty, but cannot exceed the padded slice.
+        self._fused_prefill_capacity = (
+            self._fused_full_prefill_capacity + width - 1
+        ) // width
+        self._update_fused_buffer_capacity()
 
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""
@@ -328,6 +341,10 @@ class AscendOpsDispatcher(BaseDispatcher):
                 f"ascend_ops fused_op {phase} received up to {max_rows} tokens "
                 f"per rank, exceeding the MegaMoE capacity of {capacity}"
             )
+        forward = get_forward()
+        valid_topk_ids = bool(forward.npu_moe_valid_topk_ids)
+        if valid_topk_ids:
+            forward.set("npu_moe_valid_topk_ids", False)
         return AscendOpsDispatchOutput(
             hidden_states=hidden_states,
             hidden_states_scale=None,
@@ -341,6 +358,8 @@ class AscendOpsDispatcher(BaseDispatcher):
                 topk_ids,
                 topk_weights,
                 buffer_capacity=self._fused_buffer_capacity,
+                valid_topk_ids=valid_topk_ids,
+                ep_size=self.ep_size,
             ),
         )
 

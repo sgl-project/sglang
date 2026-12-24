@@ -35,7 +35,6 @@ def fused_topk_npu(
     expert_location_dispatch_info: Optional["ExpertLocationDispatchInfo"] = None,
     layer_id: Optional[int] = None,
 ) -> "TopKOutput":
-    mega = get_forward().npu_mega_moe_forward
     use_grouped_topk = topk_config.use_grouped_topk
     renormalize = topk_config.renormalize
     correction_bias = topk_config.correction_bias
@@ -112,7 +111,7 @@ def fused_topk_npu(
             routed_scaling_factor=(
                 topk_config.routed_scaling_factor
                 if topk_config.apply_routed_scaling_factor_on_output
-                or (mega is not None and mega.shared_args is not None)
+                or get_forward().npu_mega_moe_shared_args is not None
                 else 1
             ),
             eps=float(1e-20),
@@ -221,14 +220,7 @@ def _finalize_topk_npu(
         topk_ids = routed_ids
     # NPU dispatch retains valid IDs; duplicating a padded row's routes onto
     # expert zero can exceed per-expert capacity in fused dispatch backends.
-    mega = get_forward().npu_mega_moe_forward
-    padding = None
-    if mega is not None and mega.fast_prep:
-        mega.valid_ids = topk_ids
-        if num_token_non_padded is not None:
-            padding = mega.mask_weights(topk_weights, num_token_non_padded)
-    else:
-        _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
+    _zero_topk_weights_padded_region(topk_weights, num_token_non_padded)
     recorder_ids = routed_ids
     if (
         num_token_non_padded is not None
@@ -236,9 +228,9 @@ def _finalize_topk_npu(
         # The graph must already mask padded expert IDs with -1 for the recorder.
         and get_exec().moe.expert_distribution_recorder_mode is not None
     ):
-        if padding is None:
-            rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
-            padding = (rows >= num_token_non_padded)[:, None]
-        recorder_ids = routed_ids.masked_fill(padding, -1)
+        rows = torch.arange(topk_ids.shape[0], device=topk_ids.device)
+        recorder_ids = routed_ids.masked_fill(
+            (rows >= num_token_non_padded)[:, None], -1
+        )
     get_global_expert_distribution_recorder().on_select_experts(topk_ids=recorder_ids)
     return StandardTopKOutput(topk_weights, topk_ids, router_logits)
