@@ -137,6 +137,12 @@ def _layer_norm_fwd_1pass_kernel(
     Q=None,
     S=None,
     QUANT: tl.constexpr = False,
+    STATIC_FP8_QUANT: tl.constexpr = False,
+    FP8_SCALE=None,
+    IS_INV_SCALE: tl.constexpr = False,
+    FP8_MIN: tl.constexpr = -448.0,
+    FP8_MAX: tl.constexpr = 448.0,
+    STORE_RSTD: tl.constexpr = True,
 ):
     if USE_GDC:
         tl.extra.cuda.gdc_wait()
@@ -198,9 +204,10 @@ def _layer_norm_fwd_1pass_kernel(
     rstd = tl.rsqrt(var + eps)  # Shape: [ROWS_PER_BLOCK]
 
     # Store rstd for each row
-    rstd_offsets = group * M + rows
-    rstd_mask = rows < M
-    tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
+    if STORE_RSTD:
+        rstd_offsets = group * M + rows
+        rstd_mask = rows < M
+        tl.store(Rstd + rstd_offsets, rstd, mask=rstd_mask)
 
     # Load weights and biases (broadcast across rows)
     w_offsets = cols + group * N
@@ -238,12 +245,152 @@ def _layer_norm_fwd_1pass_kernel(
         y_q = tl.clamp(y * (1.0 / y_s), -448.0, 448.0).to(Q.dtype.element_ty)
         tl.store(Q + rows[:, None] * N + col_offsets, y_q, mask=mask)
         tl.store(S + tl.program_id(0), y_s)
+    elif STATIC_FP8_QUANT:
+        y = y.to(X.dtype.element_ty).to(tl.float32)
+        y_s = tl.load(FP8_SCALE).to(tl.float32)
+        y_s_inv = y_s if IS_INV_SCALE else (1.0 / y_s)
+        y_q = tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX).to(Q.dtype.element_ty)
+        tl.store(Q + rows[:, None] * stride_y_row + col_offsets, y_q, mask=mask)
     else:
         # Write output
         tl.store(Y_base, y, mask=mask)
 
     if USE_GDC:
         tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _rms_norm_gated_static_fp8_3d_kernel(
+    X,
+    Q,
+    W,
+    Z,
+    FP8_SCALE,
+    stride_x_row,
+    stride_q_row,
+    stride_z_token,
+    stride_z_head,
+    H: tl.constexpr,
+    N: tl.constexpr,
+    eps,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    X_ROW_CONTIG: tl.constexpr,
+    Q_ROW_CONTIG: tl.constexpr,
+    Z_HEAD_CONTIG: tl.constexpr,
+    NORM_BEFORE_GATE: tl.constexpr,
+    ACTIVATION: tl.constexpr,
+    IS_INV_SCALE: tl.constexpr = False,
+    FP8_MIN: tl.constexpr = -448.0,
+    FP8_MAX: tl.constexpr = 448.0,
+    USE_GDC: tl.constexpr = False,
+):
+    if USE_GDC:
+        tl.extra.cuda.gdc_wait()
+
+    tok = tl.program_id(0).to(tl.int64)
+    hs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
+    cols = tl.arange(0, BLOCK_N)
+
+    row_mask = hs[:, None] < H
+    col_mask = cols[None, :] < N
+    mask = row_mask & col_mask
+
+    if X_ROW_CONTIG:
+        x_off = (tok * H * N) + (hs[:, None] * N + cols[None, :])
+    else:
+        x_off = (tok * H + hs[:, None]) * stride_x_row + cols[None, :]
+    x = tl.load(X + x_off, mask=mask, other=0.0).to(tl.float32)
+
+    if Z_HEAD_CONTIG:
+        z_off = tok * stride_z_token + (hs[:, None] * N + cols[None, :])
+    else:
+        z_off = tok * stride_z_token + hs[:, None] * stride_z_head + cols[None, :]
+
+    if not NORM_BEFORE_GATE:
+        z = tl.load(Z + z_off, mask=mask, other=0.0).to(tl.float32)
+        if ACTIVATION == "swish" or ACTIVATION == "silu":
+            x *= z * tl.sigmoid(z)
+        elif ACTIVATION == "sigmoid":
+            x *= tl.sigmoid(z)
+
+    xbar = tl.where(mask, x, 0.0)
+    var = tl.sum(xbar * xbar, axis=1) / N
+    rstd = tl.rsqrt(var + eps)
+
+    w = tl.load(W + cols, mask=cols < N, other=0.0).to(tl.float32)
+    y = (x * rstd[:, None]) * w[None, :]
+
+    if NORM_BEFORE_GATE:
+        z = tl.load(Z + z_off, mask=mask, other=0.0).to(tl.float32)
+        if ACTIVATION == "swish" or ACTIVATION == "silu":
+            y *= z * tl.sigmoid(z)
+        elif ACTIVATION == "sigmoid":
+            y *= tl.sigmoid(z)
+
+    # Round to the activation dtype (BF16/FP16) first to preserve exact
+    # two-step norm -> static_quant_fp8 semantics.
+    y = y.to(X.dtype.element_ty).to(tl.float32)
+    y_s = tl.load(FP8_SCALE).to(tl.float32)
+    y_s_inv = y_s if IS_INV_SCALE else (1.0 / y_s)
+    y_q = tl.clamp(y * y_s_inv, FP8_MIN, FP8_MAX).to(Q.dtype.element_ty)
+
+    if Q_ROW_CONTIG:
+        q_off = (tok * H * N) + (hs[:, None] * N + cols[None, :])
+    else:
+        q_off = (tok * H + hs[:, None]) * stride_q_row + cols[None, :]
+    tl.store(Q + q_off, y_q, mask=mask)
+
+    if USE_GDC:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+def _calc_static_fp8_launch_config(
+    M: int,
+    block_n: int,
+    elem_size: int,
+    device: torch.device,
+    *,
+    z_heads: int = 0,
+    num_tokens: int = 0,
+) -> tuple[int, int]:
+    """Select (rows_per_block, num_warps) preserving baseline reduction tree."""
+    num_warps_ref = min(max(block_n // 256, 1), 8)
+    rpb_ref = calc_rows_per_block(M, device)
+    # Match the baseline BF16/FP16 per-thread reduction width so the warp
+    # reduction tree produces bit-identical results to the two-step path.
+    max_vec = max(1, 16 // elem_size)
+    cols_per_thread = min(max_vec, max(1, (rpb_ref * block_n) // (num_warps_ref * 32)))
+    threads_per_row = max(1, block_n // cols_per_thread)
+    min_rpb = max(1, 32 // threads_per_row)
+    max_rpb = min(16, (8 * 32) // threads_per_row)
+
+    if rpb_ref == 1:
+        rpb = min_rpb
+    elif z_heads > 0:
+        # Prefer the largest power-of-two head tile <= max_rpb that evenly
+        # divides z_heads (e.g. 16 for 48 heads, 8 for 24 heads, 4 for 12).
+        rpb = min(max_rpb, z_heads & -z_heads)
+        rpb = max(min_rpb, rpb)
+        if not (
+            is_batch_invariant_mode_enabled()
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+        ):
+            sm_count = _get_sm_count(device)
+            while rpb > min_rpb and num_tokens * cdiv(z_heads, rpb) < sm_count:
+                rpb //= 2
+    else:
+        rpb = max(min_rpb, max_rpb)
+        if not (
+            is_batch_invariant_mode_enabled()
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+        ):
+            sm_count = _get_sm_count(device)
+            while rpb > min_rpb and cdiv(M, rpb) < 2 * sm_count:
+                rpb //= 2
+
+    num_warps = max(1, min(8, (rpb * threads_per_row) // 32))
+    return rpb, num_warps
 
 
 @lru_cache
@@ -280,6 +427,8 @@ def _layer_norm_fwd(
     is_rms_norm=False,
     activation: str = "swish",
     quant_heads: int = 0,
+    fp8_scale=None,
+    inv_scale: bool = False,
 ):
     M, N = x.shape
     if group_size is None:
@@ -300,23 +449,101 @@ def _layer_norm_fwd(
     if bias is not None:
         assert bias.stride(-1) == 1
         assert bias.shape == (N,)
-    # allocate output
-    if out is not None:
-        assert out.shape == x.shape
+    static_fp8 = fp8_scale is not None
+    if static_fp8:
+        assert not quant_heads, "quant_heads and fp8_scale are mutually exclusive"
+        assert fp8_scale.numel() == 1, "fp8_scale must be a per-tensor scalar"
+        assert fp8_scale.device == x.device
+        fp8_out_dtype = torch.float8_e4m3fn
+        fp8_finfo = torch.finfo(fp8_out_dtype)
+        if out is not None:
+            assert out.shape == x.shape and out.dtype == fp8_out_dtype
+            q = out
+        else:
+            q = torch.empty(x.shape, dtype=fp8_out_dtype, device=x.device)
+        assert q.stride(-1) == 1
+        if M == 0:
+            mean = (
+                torch.empty((0,), dtype=torch.float32, device=x.device)
+                if not is_rms_norm
+                else None
+            )
+            return q, mean, None
+        out = x
+        rstd = None
     else:
-        out = torch.empty_like(x)
-    assert out.stride(-1) == 1
+        # allocate output
+        if out is not None:
+            assert out.shape == x.shape
+        else:
+            out = torch.empty_like(x)
+        assert out.stride(-1) == 1
+        rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
     mean = (
         torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
         if not is_rms_norm
         else None
     )
-    rstd = torch.empty((ngroups * M,), dtype=torch.float32, device=x.device)
     # Less than 64KB per feature: enqueue fused kernel
     MAX_FUSED_SIZE = 65536 // x.element_size()
     BLOCK_N = min(MAX_FUSED_SIZE, triton.next_power_of_2(group_size))
     if group_size > BLOCK_N:
         raise RuntimeError("This layer norm doesn't support feature dim >= 64KB.")
+    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
+    # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
+    # in that release — it creates a DynamoConfigPatchProxy that
+    # SourcelessBuilder cannot wrap, causing a hard error under
+    # torch.compile(fullgraph=True).  The device context is a functional no-op
+    # for Triton kernel launches (device is determined by the tensor, not the
+    # surrounding context), so we simply skip it when Dynamo is tracing.
+    # PyTorch main already has the proper fix (XPUDeviceVariable registered in
+    # torch/_dynamo/variables/ctx_manager.py analogous to CUDADeviceVariable).
+    # TODO: remove this branch once we upgrade from PyTorch 2.12.
+    device_ctx = (
+        nullcontext()
+        if x.device.type == "xpu" and torch.compiler.is_compiling()
+        else device_context(x.device)
+    )
+    if static_fp8 and is_rms_norm and bias is None and ngroups == 1 and z_is_3d:
+        num_tokens, z_heads, _ = z.shape
+        block_h, num_warps = _calc_static_fp8_launch_config(
+            M,
+            BLOCK_N,
+            x.element_size(),
+            x.device,
+            z_heads=z_heads,
+            num_tokens=num_tokens,
+        )
+        grid = (num_tokens, cdiv(z_heads, block_h))
+        with device_ctx:
+            _rms_norm_gated_static_fp8_3d_kernel[grid](
+                x,
+                q,
+                weight,
+                z,
+                fp8_scale,
+                x.stride(0),
+                q.stride(0),
+                z.stride(0),
+                z.stride(1),
+                H=z_heads,
+                N=N,
+                eps=eps,
+                BLOCK_H=block_h,
+                BLOCK_N=BLOCK_N,
+                X_ROW_CONTIG=(x.stride(0) == N),
+                Q_ROW_CONTIG=(q.stride(0) == N),
+                Z_HEAD_CONTIG=(z.stride(1) == N),
+                NORM_BEFORE_GATE=norm_before_gate,
+                ACTIVATION=activation,
+                IS_INV_SCALE=inv_scale,
+                FP8_MIN=fp8_finfo.min,
+                FP8_MAX=fp8_finfo.max,
+                num_warps=num_warps,
+                **pdl_kwargs,
+            )
+        return q, None, None
+
     # heuristics for number of warps
     num_warps = min(max(BLOCK_N // 256, 1), 8)
     # Calculate rows per block based on SM count
@@ -335,23 +562,21 @@ def _layer_norm_fwd(
         )
         s = torch.empty((M // quant_heads, 1), dtype=torch.float32, device=x.device)
         quant = {"Q": q, "S": s, "QUANT": True}
+    elif static_fp8:
+        rows_per_block, num_warps = _calc_static_fp8_launch_config(
+            M, BLOCK_N, x.element_size(), x.device
+        )
+        quant = {
+            "Q": q,
+            "STATIC_FP8_QUANT": True,
+            "FP8_SCALE": fp8_scale,
+            "IS_INV_SCALE": inv_scale,
+            "FP8_MIN": fp8_finfo.min,
+            "FP8_MAX": fp8_finfo.max,
+            "STORE_RSTD": False,
+        }
     # Update grid to use rows_per_block
     grid = (cdiv(M, rows_per_block), ngroups)
-    pdl_kwargs = {"USE_GDC": True, "launch_pdl": True} if is_arch_support_pdl() else {}
-    # Workaround for PyTorch <= 2.12: torch.xpu.device is not Dynamo-compatible
-    # in that release — it creates a DynamoConfigPatchProxy that
-    # SourcelessBuilder cannot wrap, causing a hard error under
-    # torch.compile(fullgraph=True).  The device context is a functional no-op
-    # for Triton kernel launches (device is determined by the tensor, not the
-    # surrounding context), so we simply skip it when Dynamo is tracing.
-    # PyTorch main already has the proper fix (XPUDeviceVariable registered in
-    # torch/_dynamo/variables/ctx_manager.py analogous to CUDADeviceVariable).
-    # TODO: remove this branch once we upgrade from PyTorch 2.12.
-    device_ctx = (
-        nullcontext()
-        if x.device.type == "xpu" and torch.compiler.is_compiling()
-        else device_context(x.device)
-    )
     with device_ctx:
         _layer_norm_fwd_1pass_kernel[grid](
             x,
@@ -362,7 +587,7 @@ def _layer_norm_fwd(
             mean,
             rstd,
             x.stride(0),
-            out.stride(0),
+            q.stride(0) if static_fp8 else out.stride(0),
             z.stride(0) if z is not None and not z_is_3d else 0,
             z.stride(0) if z_is_3d else 0,
             z.stride(1) if z_is_3d else 0,
@@ -382,7 +607,11 @@ def _layer_norm_fwd(
             **pdl_kwargs,
             **quant,
         )
-    return ((q, s) if quant_heads else out), mean, rstd
+    if quant_heads:
+        return (q, s), mean, rstd
+    if static_fp8:
+        return q, mean, rstd
+    return out, mean, rstd
 
 
 if _is_npu:
@@ -400,6 +629,8 @@ def rms_norm_gated(
     norm_before_gate=True,
     is_rms_norm=False,
     activation: str = "swish",
+    fp8_scale=None,
+    inv_scale: bool = False,
 ):
     """If z is None, return norm(x). Otherwise, return norm(x) * gate(z)
     if norm_before_gate is True, or norm(x * gate(z)) if False,
@@ -426,6 +657,10 @@ def rms_norm_gated(
     if bias is not None:
         bias = bias.contiguous()
     if _is_npu:
+        if fp8_scale is not None:
+            raise NotImplementedError(
+                "Static FP8 gated RMSNorm is not supported on NPU"
+            )
         assert activation in ("swish", "sigmoid")
         # TODO: Drop this check and its marker once SGLang requires a kernel version
         # with sigmoid gating.
@@ -451,7 +686,11 @@ def rms_norm_gated(
         norm_before_gate=norm_before_gate,
         is_rms_norm=is_rms_norm,
         activation=activation,
-        **({"return_stats": False} if _is_npu else {}),
+        **(
+            {"return_stats": False}
+            if _is_npu
+            else {"fp8_scale": fp8_scale, "inv_scale": inv_scale}
+        ),
     )
     return y.reshape(x_shape_og)
 
