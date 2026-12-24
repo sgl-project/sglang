@@ -208,11 +208,13 @@ class EagerRunner(BaseRunner):
                 and not is_mlu()
                 and not is_npu()
                 and get_cp_strategy() is None
+                and not get_exec().kernel.enable_flashinfer_pod_attention
             )
             if mixed_as_extend:
                 # A mixed batch is extend-shaped (decode tails are 1-token
-                # extends); run it as EXTEND. MLU and NPU keep MIXED for their
-                # dedicated paths; CP keeps it to skip the zigzag split.
+                # extends); run it as EXTEND. MLU, NPU, and FlashInfer
+                # POD-Attention keep MIXED for their dedicated paths; CP keeps
+                # it to skip the zigzag split.
                 forward_batch.eager_mixed_as_extend = True
                 forward_batch.forward_mode = ForwardMode.EXTEND
                 mode = ForwardMode.EXTEND

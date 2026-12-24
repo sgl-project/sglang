@@ -124,12 +124,17 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # Reject an explicitly enabled but incompatible hardware runtime before
     # model path resolution, downloads, or the dummy-model short circuit.
+    from sglang.srt.arg_groups.attention_hook import (
+        validate_flashinfer_pod_attention,
+        validate_flashinfer_pod_attention_platform,
+    )
     from sglang.srt.arg_groups.parallel_hook import validate_prefill_cp_platform
     from sglang.srt.arg_groups.platform_hook import (
         handle_hardware_runtime_validation,
     )
 
     run_hook(validate_prefill_cp_platform, server_args)
+    run_hook(validate_flashinfer_pod_attention_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
     if cfg.model_path.lower() in ["none", "dummy"]:
         from sglang.srt.arg_groups.boundary_reduction import resolve_boundary_reduction
@@ -462,5 +467,6 @@ def run_resolution_pipeline(server_args: Any) -> None:
     from sglang.srt.arg_groups.validation_hook import validate_training_free_loop
 
     run_hook(validate_training_free_loop, server_args)
+    run_hook(validate_flashinfer_pod_attention, server_args)
 
     server_args._resolution_finished = True

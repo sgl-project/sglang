@@ -31,6 +31,8 @@ _OVERRIDABLE_HOOKS: FrozenSet[str] = frozenset(
         "validate_metrics_server_port",
         "handle_aux_hidden_state_capture",
         "validate_prefill_cp_platform",
+        "validate_flashinfer_pod_attention_platform",
+        "validate_flashinfer_pod_attention",
         "handle_hardware_runtime_validation",
         "handle_model_source_paths",
         "handle_multimodal",

@@ -499,6 +499,12 @@ class ExecKernel(msgspec.Struct):
     flashinfer_mla_disable_ragged: A[
         bool, "Not using ragged prefill wrapper when running flashinfer mla"
     ] = False
+    enable_flashinfer_pod_attention: A[
+        bool,
+        "Enable FlashInfer POD-Attention (BatchPODWithPagedKVCacheWrapper) to fuse "
+        "prefill and decode attention into a single SM-partitioned kernel under "
+        "--enable-mixed-chunk with the FlashInfer attention backend on SM80/SM89/SM90.",
+    ] = False
     enable_fused_qk_norm_rope: A[
         Optional[bool],
         Arg(
