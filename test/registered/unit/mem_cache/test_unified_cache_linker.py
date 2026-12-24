@@ -17,6 +17,7 @@ from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestHandle,
+    CacheRequestOutcome,
     EvictParams,
     InitLoadBackParams,
     InsertParams,
@@ -584,6 +585,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
             },
         ):
             cache.init_cache_linker(backend)
+        # The whole pool, for tests that race several prefetches.
+        cache.linker.max_prefetching_tokens = cfg.kv_size
         self.addCleanup(cache.linker.close)
         self.addCleanup(
             lambda: [
@@ -662,6 +665,138 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         assert len(backend.prefetch_futures) == 1
         assert allocator.available_size() == available - 6
 
+    def _fill_prefetch_room(self, cache, backend, allocator):
+        """Load until the 32-token pool turns the next 6-token prefetch away."""
+        loading = []
+        while not cache.linker.deferred_prefetches:
+            loading.append(self._request(f"r{len(loading)}", 1 + 10 * len(loading)))
+            self._enqueue(cache, loading[-1])
+        return loading[:-1], loading[-1]
+
+    def test_prefetch_without_room_waits_and_holds_nothing(self):
+        cache, backend, _, allocator = self._fixture()
+        loading, waiting = self._fill_prefetch_room(cache, backend, allocator)
+
+        assert len(loading) == len(backend.prefetch_futures) == 4
+        assert allocator.available_size() == 32 - 4 * 6
+        assert len(backend.lookup_futures) == 4
+        assert not cache.check_prefetch_progress(waiting.cache_request_handle)
+
+        # KV that landed for a queued request is not room for another load.
+        backend.prefetch_futures[0].set_result(True)
+        cache.linker.check_prefetch_events()
+        assert cache.full_evictable_size() == 6
+        assert len(backend.lookup_futures) == 4
+
+        # Admitting that request releases its claim.
+        assert cache.pop_prefetch_loaded_span(loading[0].cache_request_handle)[0] == 6
+        cache.linker.check_prefetch_events()
+        assert not cache.linker.deferred_prefetches
+        backend.lookup_futures[4].set_result(list(backend.restorable))
+        cache.linker.check_prefetch_events()
+        assert len(backend.prefetch_futures) == 5
+        self._assert_balanced(cache, allocator)
+
+    def test_deferred_prefetches_start_in_order_once_nothing_is_in_flight(self):
+        cache, backend, _, allocator = self._fixture()
+        loading, waiting = self._fill_prefetch_room(cache, backend, allocator)
+        later = self._request("later", 91)
+        self._enqueue(cache, later)
+        dropped = self._request("dropped", 101)
+        self._enqueue(cache, dropped)
+        cache.finish(dropped.cache_request_handle, CacheRequestOutcome.ABORT)
+        assert list(cache.linker.deferred_prefetches) == [
+            waiting.cache_request_handle,
+            later.cache_request_handle,
+        ]
+
+        for future in backend.prefetch_futures:
+            future.set_result(False)
+        cache.linker.check_prefetch_events()
+
+        assert not cache.linker.deferred_prefetches
+        assert list(cache.linker.prefetches) == [
+            waiting.cache_request_handle,
+            later.cache_request_handle,
+        ]
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetches_in_flight_hold_a_bounded_part_of_the_pool(self):
+        cache, backend, _, allocator = self._fixture()
+        cache.linker.max_prefetching_tokens = 12
+        reqs = [self._request(f"r{i}", 1 + 10 * i) for i in range(3)]
+        for req in reqs:
+            self._enqueue(cache, req)
+        assert len(backend.prefetch_futures) == 2
+        assert list(cache.linker.deferred_prefetches) == [reqs[2].cache_request_handle]
+
+        backend.prefetch_futures[0].set_result(False)
+        cache.linker.check_prefetch_events()
+        assert not cache.linker.deferred_prefetches
+        self._assert_balanced(cache, allocator)
+
+    def test_prefetch_waits_for_one_that_brings_the_same_prefix(self):
+        cache, backend, req, allocator = self._fixture()
+        self._enqueue(cache, req)
+        twin = self._request("twin", 1)
+        self._enqueue(cache, twin)
+        other = self._request("other", 11)
+        self._enqueue(cache, other)
+        assert list(cache.linker.deferred_prefetches) == [
+            twin.cache_request_handle,
+            other.cache_request_handle,
+        ]
+
+        # Only the twin has to wait.
+        cache.linker.check_prefetch_events()
+        assert list(cache.linker.deferred_prefetches) == [twin.cache_request_handle]
+        assert not cache.check_prefetch_progress(twin.cache_request_handle)
+
+        # Once the prefix lands, the twin finds it on the device.
+        backend.prefetch_futures[0].set_result(True)
+        cache.linker.check_prefetch_events()
+        assert not cache.linker.deferred_prefetches
+        assert twin.cache_request_handle not in cache.linker.prefetches
+        assert cache.check_prefetch_progress(twin.cache_request_handle)
+        assert twin.prefix_len == 6
+        self._assert_balanced(cache, allocator)
+
+    def test_expired_prefetch_starts_no_load_inside_the_admission_pass(self):
+        cache, backend, req, allocator = self._fixture(policy="timeout")
+        self._enqueue(cache, req)
+        other = self._request("other", 11)
+        self._enqueue(cache, other, complete_lookup=False)
+        backend.lookup_futures[1].set_result(list(backend.restorable))
+        available = allocator.available_size()
+
+        assert not cache.check_prefetch_progress(req.cache_request_handle)
+        cache.linker.prefetches[req.cache_request_handle].wait_started -= 1000
+        assert cache.check_prefetch_progress(req.cache_request_handle)
+        assert allocator.available_size() == available
+        assert len(backend.prefetch_futures) == 1
+
+        cache.linker.check_prefetch_events()
+        assert len(backend.prefetch_futures) == 2
+
+    def test_prefetch_waits_again_when_admission_took_its_room(self):
+        cache, backend, req, allocator = self._fixture()
+        self._enqueue(cache, req)
+        other = self._request("other", 11)
+        self._enqueue(cache, other, complete_lookup=False)
+        admitted = allocator.alloc(22)
+        backend.lookup_futures[1].set_result(list(backend.restorable))
+        cache.linker.check_prefetch_events()
+        assert list(cache.linker.deferred_prefetches) == [other.cache_request_handle]
+        assert len(backend.prefetch_futures) == 1
+
+        allocator.free(admitted)
+        cache.linker.check_prefetch_events()
+        assert list(cache.linker.prefetches) == [
+            req.cache_request_handle,
+            other.cache_request_handle,
+        ]
+        self._assert_balanced(cache, allocator)
+
     def test_layer_wise_hit_needs_this_rank_to_hold_the_agreed_prefix(self):
         """A layer-wise hit agreed below this rank's longest hit is kept only if this rank can lease it; agreeing ranks pay no extra collective."""
         for peer_pages, relookup, hit_tokens, reduced_sizes in (
@@ -719,6 +854,8 @@ class TestLinkerDevicePrefetch(CustomTestCase):
         for mamba in (False, True):
             with self.subTest(mamba=mamba):
                 cache, backend, req, allocator = self._fixture(swa=True, mamba=mamba)
+                # Prefetches of one prefix still race when they start at different pages.
+                cache.linker._is_prefetching = lambda first_hash: False
                 requests = (req, self._request("duplicate"))
                 for request in requests:
                     self._enqueue(cache, request)
