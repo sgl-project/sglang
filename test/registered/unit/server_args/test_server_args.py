@@ -6922,5 +6922,288 @@ class TestPagedExpertsNumResident(unittest.TestCase):
                 _paged_experts_num_resident(bad)
 
 
+class TestModelSpecificAttentionBackendValidation(CustomTestCase):
+    """DeepSeek-only attention backends (`dsa` and `dsv4`) must be rejected
+    with ValueError during ServerArgs resolution when configured on an
+    incompatible model, across unified, split prefill/decode, and speculative
+    draft fields."""
+
+    _HOPPER_PLATFORM = dict(
+        is_cuda=True,
+        is_mps=False,
+        is_npu=False,
+        is_hip=False,
+        is_xpu=False,
+        is_mlu=False,
+        is_sail=False,
+        is_sm90=True,
+        is_sm100=False,
+        is_sm120=False,
+        is_blackwell=False,
+        is_hopper_with_cuda_12_3=False,
+        has_flashinfer=False,
+        device_sm=90,
+    )
+
+    @staticmethod
+    def _qwen_config_dict():
+        return {
+            "architectures": ["Qwen2ForCausalLM"],
+            "model_type": "qwen2",
+            "hidden_size": 128,
+            "intermediate_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "vocab_size": 1000,
+            "max_position_embeddings": 2048,
+            "torch_dtype": "bfloat16",
+        }
+
+    def test_incompatible_model_rejected_during_resolution(self):
+        with (
+            override_platform(**self._HOPPER_PLATFORM),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            (Path(tmpdir) / "config.json").write_text(
+                json.dumps(self._qwen_config_dict())
+            )
+            cases = [
+                ({"attention_backend": "dsa"}, "dsa"),
+                ({"prefill_attention_backend": "dsa"}, "dsa"),
+                (
+                    {"attention_backend": "triton", "prefill_attention_backend": "dsa"},
+                    "dsa",
+                ),
+                (
+                    {"attention_backend": "triton", "decode_attention_backend": "dsa"},
+                    "dsa",
+                ),
+                ({"attention_backend": "dsv4"}, "dsv4"),
+                ({"decode_attention_backend": "dsv4"}, "dsv4"),
+                (
+                    {
+                        "attention_backend": "triton",
+                        "prefill_attention_backend": "dsv4",
+                    },
+                    "dsv4",
+                ),
+                (
+                    {"attention_backend": "triton", "decode_attention_backend": "dsv4"},
+                    "dsv4",
+                ),
+            ]
+            for overrides, backend in cases:
+                with self.subTest(overrides=overrides):
+                    args = ServerArgs(
+                        model_path=tmpdir,
+                        device="cuda",
+                        disable_cuda_graph=True,
+                        mem_fraction_static=0.5,
+                        **overrides,
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, f"{backend}.*Qwen2ForCausalLM"
+                    ):
+                        args.resolve_once()
+
+    def test_incompatible_draft_backend_rejected_and_compatible_accepted(self):
+        with (
+            override_platform(**self._HOPPER_PLATFORM),
+            tempfile.TemporaryDirectory() as tmpdir,
+        ):
+            qwen_dir = Path(tmpdir) / "qwen"
+            qwen_dir.mkdir()
+            (qwen_dir / "config.json").write_text(json.dumps(self._qwen_config_dict()))
+
+            dsa_dir = Path(tmpdir) / "dsa_draft"
+            dsa_dir.mkdir()
+            (dsa_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        **self._qwen_config_dict(),
+                        "architectures": ["DeepseekV32ForCausalLM"],
+                        "index_topk": 2048,
+                    }
+                )
+            )
+
+            dsv4_dir = Path(tmpdir) / "dsv4_draft"
+            dsv4_dir.mkdir()
+            (dsv4_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        **self._qwen_config_dict(),
+                        "architectures": ["DeepseekV4ForCausalLMNextN"],
+                        "index_topk": 512,
+                    }
+                )
+            )
+
+            # Bundled non-DSA/non-DSV4 target with speculative_draft_attention_backend.
+            for backend in ("dsa", "dsv4"):
+                with self.subTest(bundled=backend):
+                    args = ServerArgs(
+                        model_path=str(qwen_dir),
+                        device="cuda",
+                        attention_backend="triton",
+                        disable_cuda_graph=True,
+                        mem_fraction_static=0.5,
+                        speculative_algorithm="NEXTN",
+                        speculative_draft_attention_backend=backend,
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"{backend}.*Qwen2ForCausalLM.*speculative_draft_attention_backend",
+                    ):
+                        args.resolve_once()
+
+            # External non-DSA draft paired with a DSA target must still be rejected.
+            for backend in ("dsa", "dsv4"):
+                with self.subTest(external_mismatch=backend):
+                    args = ServerArgs(
+                        model_path=str(dsa_dir),
+                        device="cuda",
+                        attention_backend="dsa",
+                        disable_cuda_graph=True,
+                        mem_fraction_static=0.5,
+                        speculative_algorithm="EAGLE",
+                        speculative_draft_model_path=str(qwen_dir),
+                        speculative_draft_attention_backend=backend,
+                    )
+                    args._model_config = SimpleNamespace(
+                        hf_config=SimpleNamespace(
+                            architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+                        ),
+                        is_encoder_decoder=False,
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError,
+                        f"{backend}.*Qwen2ForCausalLM.*speculative_draft_attention_backend",
+                    ):
+                        handle_speculative_decoding(args)
+
+            # Compatible external DSA and DSV4 drafts are accepted.
+            for draft_dir, backend in ((dsa_dir, "dsa"), (dsv4_dir, "dsv4")):
+                with self.subTest(external_ok=backend):
+                    args = ServerArgs(
+                        model_path=str(qwen_dir),
+                        device="cuda",
+                        attention_backend="triton",
+                        disable_cuda_graph=True,
+                        mem_fraction_static=0.5,
+                        speculative_algorithm="EAGLE",
+                        speculative_draft_model_path=str(draft_dir),
+                        speculative_draft_attention_backend=backend,
+                    )
+                    args._model_config = SimpleNamespace(
+                        hf_config=SimpleNamespace(architectures=["Qwen2ForCausalLM"]),
+                        is_encoder_decoder=False,
+                    )
+                    handle_speculative_decoding(args)
+
+    def test_model_family_boundaries(self):
+        def _run(hf_config, **overrides):
+            args = ServerArgs(model_path="dummy", device="cuda", **overrides)
+            args._model_config = SimpleNamespace(
+                hf_config=hf_config,
+                hf_text_config=hf_config,
+                is_encoder_decoder=False,
+            )
+            handle_attention_backend_compatibility(args)
+
+        rejected = [
+            (
+                SimpleNamespace(architectures=["DeepseekV3ForCausalLM"]),
+                {"attention_backend": "dsa"},
+                "dsa.*DeepseekV3ForCausalLM",
+            ),
+            (
+                SimpleNamespace(
+                    architectures=["DeepseekV4ForCausalLM"], index_topk=512
+                ),
+                {"attention_backend": "dsa"},
+                "dsa.*DeepseekV4ForCausalLM",
+            ),
+            (
+                SimpleNamespace(
+                    architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+                ),
+                {"attention_backend": "dsv4"},
+                "dsv4.*DeepseekV32ForCausalLM",
+            ),
+            (
+                SimpleNamespace(
+                    architectures=["Ernie5_5_MoeForCausalLM"], index_topk=2048
+                ),
+                {"attention_backend": "dsv4"},
+                "dsv4.*Ernie5_5_MoeForCausalLM",
+            ),
+            (
+                SimpleNamespace(architectures=None, model_type="qwen2"),
+                {"attention_backend": "dsa"},
+                "dsa.*qwen2",
+            ),
+        ]
+        accepted = [
+            (
+                SimpleNamespace(
+                    architectures=["DeepseekV32ForCausalLM"], index_topk=2048
+                ),
+                {"attention_backend": "dsa"},
+            ),
+            (
+                SimpleNamespace(
+                    architectures=["GlmMoeDsaForCausalLM"], index_topk=2048
+                ),
+                {"attention_backend": "dsa"},
+            ),
+            (
+                SimpleNamespace(
+                    architectures=["PixtralForConditionalGeneration"],
+                    text_config=SimpleNamespace(
+                        architectures=["MistralLarge4ForCausalLM"], index_topk=2048
+                    ),
+                ),
+                {"attention_backend": "dsa"},
+            ),
+            (
+                SimpleNamespace(architectures=["DeepseekV4ForCausalLM"]),
+                {"attention_backend": "dsv4"},
+            ),
+            (
+                SimpleNamespace(architectures=["DeepseekV4ForCausalLMNextN"]),
+                {"attention_backend": "triton", "decode_attention_backend": "dsv4"},
+            ),
+            (
+                SimpleNamespace(architectures=["DeepseekV4ForCausalLMDSpark"]),
+                {"attention_backend": "dsv4"},
+            ),
+            # Distinct non-DSA split phases leave `attention_backend="dsa"` intact
+            # while neither phase actually runs DSA.
+            (
+                SimpleNamespace(architectures=["Qwen2ForCausalLM"]),
+                {
+                    "attention_backend": "dsa",
+                    "prefill_attention_backend": "triton",
+                    "decode_attention_backend": "flashinfer",
+                },
+            ),
+        ]
+        with override_platform(**self._HOPPER_PLATFORM):
+            for hf_config, overrides, pattern in rejected:
+                with (
+                    self.subTest(rejected=pattern, overrides=overrides),
+                    self.assertRaisesRegex(ValueError, pattern),
+                ):
+                    _run(hf_config, **overrides)
+
+            for hf_config, overrides in accepted:
+                with self.subTest(
+                    accepted=hf_config.architectures[0], overrides=overrides
+                ):
+                    _run(hf_config, **overrides)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -114,6 +114,41 @@ def _check_xpu_dcp(server_args: Any, model_config: Any) -> None:
         )
 
 
+def validate_model_specific_attention_backends(
+    *,
+    hf_config: Any,
+    prefill_backend: str | None = None,
+    decode_backend: str | None = None,
+    draft_backend: str | None = None,
+) -> None:
+    from sglang.srt.configs.model_config import (
+        _hf_arch,
+        _hf_attr,
+        is_deepseek_dsa,
+        is_deepseek_v4,
+    )
+
+    if draft_backend is not None:
+        backends: tuple[str | None, ...] = (draft_backend,)
+        detail = f"speculative_draft_attention_backend={draft_backend!r}"
+    else:
+        backends = (prefill_backend, decode_backend)
+        detail = f"prefill={prefill_backend!r}, decode={decode_backend!r}"
+
+    if "dsa" in backends and not is_deepseek_dsa(hf_config):
+        model_arch = _hf_arch(hf_config) or _hf_attr(hf_config, "model_type")
+        raise ValueError(
+            "The 'dsa' attention backend requires a DeepSeek Sparse Attention "
+            f"(DSA) model, got {model_arch!r} ({detail})."
+        )
+    if "dsv4" in backends and not is_deepseek_v4(hf_config):
+        model_arch = _hf_arch(hf_config) or _hf_attr(hf_config, "model_type")
+        raise ValueError(
+            "The 'dsv4' attention backend requires a DeepSeek-V4 model, "
+            f"got {model_arch!r} ({detail})."
+        )
+
+
 def handle_attention_backend_compatibility(server_args: Any):
 
     cfg = resolving_view(server_args)
@@ -129,6 +164,13 @@ def handle_attention_backend_compatibility(server_args: Any):
     handle_mlu_attention_backend_compatibility(server_args)
     handle_mlu_graph_backend_compatibility(server_args)
     handle_sail_attention_backend_compatibility(server_args)
+
+    prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
+    validate_model_specific_attention_backends(
+        prefill_backend=prefill_backend,
+        decode_backend=decode_backend,
+        hf_config=model_config.hf_config,
+    )
 
     # Torch native and flex attention backends
     attention_backend = resolved_view(server_args).attention_backend

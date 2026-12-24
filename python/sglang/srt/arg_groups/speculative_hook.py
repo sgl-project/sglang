@@ -358,6 +358,44 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
             # itself: handed the stand-in, its `declare_resolution` calls would
             # stash on that instead.
             algo.handle_server_args(server_args)
+        _validate_draft_model_specific_attention_backend(server_args)
+
+
+def _validate_draft_model_specific_attention_backend(server_args: ServerArgs) -> None:
+    resolved = resolved_view(server_args)
+    draft_backend = resolved.speculative_draft_attention_backend
+    if draft_backend not in ("dsa", "dsv4"):
+        return
+    from sglang.srt.arg_groups.attention_hook import (
+        validate_model_specific_attention_backends,
+    )
+
+    draft_path = resolved.speculative_draft_model_path
+    if draft_path in (None, resolved.model_path):
+        draft_hf_config = model_config_of(server_args).hf_config
+    elif resolved.speculative_algorithm == "DSPARK" and not (
+        resolved.decrypted_draft_config_file
+        and resolved.decrypted_draft_config_file.strip()
+    ):
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            load_dspark_hf_config,
+        )
+
+        draft_hf_config = load_dspark_hf_config(
+            draft_path,
+            trust_remote_code=resolved.trust_remote_code,
+            revision=resolved.speculative_draft_model_revision,
+            model_override_args=json.loads(resolved.json_model_override_args),
+            model_config_parser=resolved.model_config_parser,
+            target_model_path=resolved.model_path,
+            target_revision=resolved.revision,
+        )
+    else:
+        draft_hf_config = _load_draft_hf_config(resolved)
+    validate_model_specific_attention_backends(
+        hf_config=draft_hf_config,
+        draft_backend=draft_backend,
+    )
 
 
 def _handle_dflash(server_args: ServerArgs) -> None:
