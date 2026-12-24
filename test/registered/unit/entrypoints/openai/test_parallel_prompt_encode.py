@@ -18,6 +18,8 @@ comparisons do not depend on it.
 
 import random
 import sys
+import threading
+import time
 import unittest
 import unittest.mock
 import weakref
@@ -173,6 +175,7 @@ class _EncodeCase(CustomTestCase):
         self.addCleanup(setattr, ppe, "_plans", ppe._plans)
         ppe._plans = weakref.WeakKeyDictionary()
         self.addCleanup(setattr, ppe, "_parallel_ok", ppe._parallel_ok)
+        self.addCleanup(setattr, ppe, "_threads", ppe._threads)
         ppe._parallel_ok = True
 
     def _set_min_chars(self, value):
@@ -232,6 +235,33 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         ):
             ppe.parallel_prompt_encode(self.tokenizer, text, {})
         return ppe._parallel_ok
+
+    def test_without_rayon_a_long_prompt_is_shared_among_threads(self):
+        ppe._parallel_ok = False
+        backend, seen = self.tokenizer._tokenizer, set()
+
+        class Backend:
+            def encode_batch(self, chunks, **kwargs):
+                seen.add(threading.current_thread().name)
+                time.sleep(0.01)
+                return backend.encode_batch(chunks, **kwargs)
+
+        chunks = [f"hello world {i} " * 300 for i in range(40)] + ["", "tail"]
+        self.assertEqual(
+            ppe._encode_batch_ids(Backend(), chunks),
+            [e.ids for e in backend.encode_batch(chunks, add_special_tokens=False)],
+        )
+        self.assertGreater(len(seen), 1)
+        self.assertNotIn(threading.current_thread().name, seen)
+        self._assert_matches_encode(self.tokenizer, "<think>".join(chunks))
+
+    def test_a_fork_drops_the_threads_and_the_measurement(self):
+        ppe._parallel_ok, ppe._threads = False, object()
+        self.addCleanup(setattr, ppe, "_parallel_pid", ppe._parallel_pid)
+        ppe._parallel_pid = -1
+        self._assert_matches_encode(self.tokenizer, "hello world " * 900, ({},))
+        self.assertIsNone(ppe._threads)
+        self.assertIsNot(ppe._parallel_ok, False)
 
 
 def _o200k_backend(backend, **kwargs):
