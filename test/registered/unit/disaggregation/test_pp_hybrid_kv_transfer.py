@@ -29,7 +29,12 @@ from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
+from sglang.test.mooncake_utils import (
+    attach_mooncake_transport,
+    engine_writes,
+    mooncake_peer,
+    peer_layout,
+)
 from sglang.test.mori_stub import mori_stub
 from sglang.test.test_utils import CustomTestCase
 
@@ -296,16 +301,25 @@ def _tp2_hybrid_sender(*, hybrid: bool) -> _RecordingKVManager:
     return manager
 
 
-def _decode_tp8_rank2_kwargs(executor) -> dict:
+def _decode_tp8_rank2(manager, **layout):
+    """The decode TP8 rank 2 peer, with `layout` overriding its PeerLayout."""
+    fields = dict(
+        tp_rank=2, attn_tp_size=8, kv_item_len=64, kv_layer_ids=_HYBRID_LAYER_IDS
+    )
+    peer = mooncake_peer(
+        manager.transport,
+        "session",
+        kv=_DECODE_TP8_PTRS,
+        layout=peer_layout(**{**fields, **layout}),
+    )
+    manager._peers["session"] = peer
+    return peer
+
+
+def _send_args(executor) -> dict:
     return dict(
-        mooncake_session_id="session",
         prefill_kv_indices=np.array([1], dtype=np.int32),
-        dst_kv_ptrs=_DECODE_TP8_PTRS,
         dst_kv_indices=np.array([3], dtype=np.int32),
-        dst_tp_rank=2,
-        dst_attn_tp_size=8,
-        dst_kv_item_len=64,
-        dst_layer_ids=_HYBRID_LAYER_IDS,
         executor=executor,
     )
 
@@ -316,31 +330,28 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         manager.attn_tp_size = 8
         manager.kv_args.engine_rank = 1
         manager._should_skip_cp_replicated_state_transfer = lambda: False
-        peer = SimpleNamespace(dst_attn_tp_size=2)
         for num_draft, draft_heads in ((0, 8), (2, 0)):
             with self.subTest(num_draft=num_draft, draft_heads=draft_heads):
                 manager.kv_args.num_draft_entries = num_draft
                 manager.kv_args.draft_total_kv_head_num = draft_heads
                 self.assertEqual(
-                    MooncakeKVManager._get_dsa_cache_transfer_skip_flags(manager, peer),
+                    MooncakeKVManager._get_dsa_cache_transfer_skip_flags(
+                        manager, peer_layout(attn_tp_size=2)
+                    ),
                     (True, False),
                 )
 
     def test_old_decode_layout_fails_the_request(self):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.addCleanup(reset_context)
-        for item_lens in (None, []):
-            with self.subTest(item_lens=item_lens):
-                manager = _tp2_hybrid_sender(hybrid=True)
-                manager._validate_envelope_kv_layout = lambda *args: None
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                    rc = MooncakeKVManager.send_kvcache(
-                        manager,
-                        **_decode_tp8_rank2_kwargs(executor),
-                        dst_kv_item_lens=item_lens,
-                    )
-                self.assertEqual(rc, -1)
-                self.assertEqual(manager.blocks, [])
+        manager = _tp2_hybrid_sender(hybrid=True)
+        manager._validate_envelope_kv_layout = lambda *args: None
+        # Older decode peers publish no per-entry item lengths.
+        peer = _decode_tp8_rank2(manager, kv_item_lens=[])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            rc = MooncakeKVManager.send_kvcache(manager, peer, **_send_args(executor))
+        self.assertEqual(rc, -1)
+        self.assertEqual(manager.blocks, [])
 
     def test_sliced_draft_requires_layer_ids_before_any_transfer(self):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
@@ -353,8 +364,6 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                 MooncakeKVManager._send_kvcache_generic.__get__(manager)
             )
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                kwargs = _decode_tp8_rank2_kwargs(executor)
-                kwargs["dst_kv_item_lens"] = [64] * 4
                 for src_ids, dst_ids in (
                     (_HYBRID_LAYER_IDS, []),
                     ([], _HYBRID_LAYER_IDS),
@@ -364,25 +373,23 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                 ):
                     with self.subTest(pp=pp_size, src=src_ids, dst=dst_ids):
                         manager.kv_args.kv_layer_ids = src_ids
-                        info = SimpleNamespace(
-                            mooncake_session_id="session",
-                            requires_dcp_relayout=False,
-                            dst_attn_tp_size=8,
-                            dst_kv_ptrs=_DECODE_TP8_PTRS,
-                            dst_kv_item_lens=kwargs["dst_kv_item_lens"],
-                            dst_kv_layer_ids=dst_ids,
+                        peer = _decode_tp8_rank2(
+                            manager, kv_item_lens=[64] * 4, kv_layer_ids=dst_ids
                         )
-                        reason = MooncakeKVManager._kv_layout_mismatch(manager, info)
+                        reason = MooncakeKVManager._kv_layout_mismatch(manager, peer)
                         self.assertIn("layer IDs on both peers", reason)
-                        kwargs["dst_layer_ids"] = dst_ids
                         self.assertEqual(
-                            MooncakeKVManager.send_kvcache(manager, **kwargs), -1
+                            MooncakeKVManager.send_kvcache(
+                                manager, peer, **_send_args(executor)
+                            ),
+                            -1,
                         )
-                        if not dst_ids:
-                            del kwargs["dst_layer_ids"]
                         self.assertEqual(
                             manager.send_kvcache_slice(
-                                **kwargs, src_entry_start=2, total_kv_heads=8
+                                peer,
+                                **_send_args(executor),
+                                src_entry_start=2,
+                                total_kv_heads=8,
                             ),
                             -1,
                         )
@@ -392,12 +399,14 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.addCleanup(reset_context)
         manager = _tp2_hybrid_sender(hybrid=True)
+        peer = _decode_tp8_rank2(manager)
         for item_lens in ([64] * 3, [64, 64, 66, 66]):
             with self.subTest(item_lens=item_lens):
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
                     rc = MooncakeKVManager.send_kvcache_slice(
                         manager,
-                        **_decode_tp8_rank2_kwargs(executor),
+                        peer,
+                        **_send_args(executor),
                         src_entry_start=2,
                         dst_kv_item_lens=item_lens,
                         total_kv_heads=8,
@@ -424,10 +433,15 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                     manager._send_kvcache_generic = (
                         MooncakeKVManager._send_kvcache_generic.__get__(manager)
                     )
-                    peer = SimpleNamespace(dst_attn_tp_size=dst_tp)
+                    peer = _decode_tp8_rank2(
+                        manager,
+                        attn_tp_size=dst_tp,
+                        tp_rank=rank // ranks_per_decode,
+                        kv_item_lens=[64, 64, dst_page_bytes, dst_page_bytes],
+                    )
                     skip_kv, skip_state = (
                         MooncakeKVManager._get_dsa_cache_transfer_skip_flags(
-                            manager, peer
+                            manager, peer.layout
                         )
                     )
                     self.assertFalse(skip_kv)
@@ -435,15 +449,8 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                     with concurrent.futures.ThreadPoolExecutor(
                         max_workers=1
                     ) as executor:
-                        kwargs = _decode_tp8_rank2_kwargs(executor)
-                        kwargs.update(
-                            dst_attn_tp_size=dst_tp,
-                            dst_tp_rank=rank // ranks_per_decode,
-                        )
                         rc = MooncakeKVManager.send_kvcache(
-                            manager,
-                            **kwargs,
-                            dst_kv_item_lens=[64, 64, dst_page_bytes, dst_page_bytes],
+                            manager, peer, **_send_args(executor)
                         )
                     self.assertEqual(rc, 0)
                     copy_bytes = src_page_bytes // 2
@@ -475,12 +482,9 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
             manager
         )
+        peer = _decode_tp8_rank2(manager, kv_item_lens=[64, 64, 256, 256])
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            rc = MooncakeKVManager.send_kvcache(
-                manager,
-                **_decode_tp8_rank2_kwargs(executor),
-                dst_kv_item_lens=[64, 64, 256, 256],
-            )
+            rc = MooncakeKVManager.send_kvcache(manager, peer, **_send_args(executor))
         self.assertEqual(rc, 0)
         self.assertEqual(manager.blocks, _TARGET_BLOCKS + _MLA_DRAFT_BLOCKS)
 
@@ -492,12 +496,9 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
             manager
         )
+        peer = _decode_tp8_rank2(manager, kv_item_lens=[64] * 4)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            rc = MooncakeKVManager.send_kvcache(
-                manager,
-                **_decode_tp8_rank2_kwargs(executor),
-                dst_kv_item_lens=[64] * 4,
-            )
+            rc = MooncakeKVManager.send_kvcache(manager, peer, **_send_args(executor))
         self.assertEqual(rc, 0)
         # Replicated target pages keep the page transfer; the draft tail is head-sliced.
         self.assertEqual(manager.blocks, _TARGET_BLOCKS + _DRAFT_BLOCKS)
@@ -511,12 +512,9 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
             manager
         )
+        peer = _decode_tp8_rank2(manager, kv_item_lens=[64, 64, 64, 128])
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            rc = MooncakeKVManager.send_kvcache(
-                manager,
-                **_decode_tp8_rank2_kwargs(executor),
-                dst_kv_item_lens=[64, 64, 64, 128],
-            )
+            rc = MooncakeKVManager.send_kvcache(manager, peer, **_send_args(executor))
         self.assertEqual(rc, 0)
         self.assertEqual(
             manager.blocks,
@@ -538,11 +536,12 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         manager._send_kvcache_generic = MooncakeKVManager._send_kvcache_generic.__get__(
             manager
         )
+        peer = _decode_tp8_rank2(manager, kv_item_lens=[64] * 4)
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
             rc = MooncakeKVManager.send_kvcache(
                 manager,
-                **_decode_tp8_rank2_kwargs(executor),
-                dst_kv_item_lens=[64] * 4,
+                peer,
+                **_send_args(executor),
                 dst_device_kv_indices=np.array([7], dtype=np.int32),
             )
         self.assertEqual(rc, 0)
@@ -575,22 +574,22 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         )
         manager.attach(kv=[3000, 4000], peer_kv=[7000, 8000])
         with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-            args = (
-                manager,
-                "session",
-                np.array([1], dtype=np.int32),
-                [7000, 8000],
-                np.array([3], dtype=np.int32),
-                2,
-                8,
-                64,
-                executor,
-            )
-            for dst_ids in (None, [93, 93]):
+            for dst_ids in ([], [93, 93]):
                 with self.subTest(dst_ids=dst_ids):
                     manager.blocks.clear()
+                    peer = mooncake_peer(
+                        manager.transport,
+                        "session",
+                        kv=[7000, 8000],
+                        layout=peer_layout(
+                            tp_rank=2,
+                            attn_tp_size=8,
+                            kv_item_len=64,
+                            kv_layer_ids=dst_ids,
+                        ),
+                    )
                     rc = MooncakeKVManager.send_kvcache_slice(
-                        *args, dst_layer_ids=dst_ids
+                        manager, peer, **_send_args(executor)
                     )
                     self.assertEqual(rc, 0)
                     self.assertEqual(manager.blocks, _DRAFT_BLOCKS)
@@ -610,15 +609,10 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                 manager.attn_tp_size = src_tp
                 draft_len = 512 // src_tp
                 manager.kv_args.kv_item_lens = [64, 64, draft_len, draft_len]
-                info = SimpleNamespace(
-                    mooncake_session_id="session",
-                    requires_dcp_relayout=False,
-                    dst_attn_tp_size=dst_tp,
-                    dst_kv_ptrs=_DECODE_TP8_PTRS,
-                    dst_kv_item_lens=dst_lens,
-                    dst_kv_layer_ids=_HYBRID_LAYER_IDS,
+                peer = _decode_tp8_rank2(
+                    manager, attn_tp_size=dst_tp, kv_item_lens=dst_lens
                 )
-                reason = MooncakeKVManager._kv_layout_mismatch(manager, info)
+                reason = MooncakeKVManager._kv_layout_mismatch(manager, peer)
                 if rejection is None:
                     self.assertIsNone(reason)
                 else:
@@ -631,15 +625,8 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         manager._slices_draft_heads = AscendKVManager._slices_draft_heads.__get__(
             manager
         )
-        info = SimpleNamespace(
-            mooncake_session_id="session",
-            requires_dcp_relayout=False,
-            dst_attn_tp_size=8,
-            dst_kv_ptrs=_DECODE_TP8_PTRS,
-            dst_kv_item_lens=[64] * 4,
-            dst_kv_layer_ids=_HYBRID_LAYER_IDS,
-        )
-        reason = MooncakeKVManager._kv_layout_mismatch(manager, info)
+        peer = _decode_tp8_rank2(manager, kv_item_lens=[64] * 4)
+        reason = MooncakeKVManager._kv_layout_mismatch(manager, peer)
         self.assertIn("item length mismatch", reason)
         # TP-down ranks other than sub-rank 0 still send nothing.
         manager.attn_tp_size = 8
@@ -647,7 +634,7 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
         manager._should_skip_cp_replicated_state_transfer = lambda: False
         self.assertEqual(
             MooncakeKVManager._get_dsa_cache_transfer_skip_flags(
-                manager, SimpleNamespace(dst_attn_tp_size=2)
+                manager, peer_layout(attn_tp_size=2)
             ),
             (True, False),
         )
@@ -660,7 +647,7 @@ class TestMambaSlotTransfer(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "Mamba slot size mismatch"):
             MooncakeKVManager._send_mamba_state(
                 manager,
-                req=SimpleNamespace(mooncake_session_id="session"),
+                peer=manager._peers["session"],
                 prefill_mamba_index=[1],
                 src_state_item_lens=[16],
                 dst_mamba_index=[1],
