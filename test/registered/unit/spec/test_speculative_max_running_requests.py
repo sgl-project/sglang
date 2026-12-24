@@ -9,6 +9,7 @@ from sglang.srt.arg_groups.auto_kv_sizing import (
     record_auto_kv_sizing,
     recorded_auto_kv_sizing,
 )
+from sglang.srt.arg_groups.mega_moe_hook import validate_mega_moe_token_budget
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import (
     _handle_dflash,
@@ -17,6 +18,7 @@ from sglang.srt.arg_groups.speculative_hook import (
     _handle_ngram,
     handle_speculative_decoding,
 )
+from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -242,6 +244,26 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                 64,
             )
 
+        # PPLX default capacity=128, TP=DP=2, EAGLE3 D=4 -> 32 reqs/rank -> 64 total
+        cg_64 = CudaGraphConfig(decode=PhaseConfig(backend=Backend.FULL, max_bs=64))
+        for pplx_cap, expected in ((128, 64), (256, 128)):
+            with (
+                self.subTest(backend="pplx", pplx_cap=pplx_cap),
+                envs.SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(pplx_cap),
+            ):
+                self.assertEqual(
+                    self._resolve_eagle(
+                        81559,
+                        speculative_algorithm="EAGLE3",
+                        moe_a2a_backend="pplx",
+                        tp_size=2,
+                        attn_dp_size=2,
+                        chunked_prefill_size=256,
+                        cuda_graph_config=cg_64,
+                    ),
+                    expected,
+                )
+
         # MegaMoE CUDA aligns per-rank cap down to attn_tp_size (300 // 4 = 75 -> 72 for tp=8, dp=1)
         with (
             override_platform(is_hip=False),
@@ -256,6 +278,93 @@ class TestSpeculativeMaxRunningRequests(CustomTestCase):
                 ),
                 72,
             )
+
+    def test_bounded_by_draft_a2a_dispatch_token_budget(self):
+        # TP=DP=2, 256-token DeepEP target + 128-token FlashInfer draft -> 32 reqs/rank -> 64 total
+        with (
+            envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(256),
+            envs.SGLANG_FLASHINFER_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128),
+        ):
+            self.assertEqual(
+                self._resolve_eagle(
+                    143771,
+                    moe_a2a_backend="deepep",
+                    speculative_moe_a2a_backend="flashinfer_nvlink_one_sided",
+                    tp_size=2,
+                    attn_dp_size=2,
+                    chunked_prefill_size=128,
+                ),
+                64,
+            )
+            # explicit draft backend "none" falls back to target budget alone
+            self.assertEqual(
+                self._resolve_eagle(
+                    143771,
+                    moe_a2a_backend="deepep",
+                    speculative_moe_a2a_backend="none",
+                    tp_size=2,
+                    attn_dp_size=2,
+                ),
+                128,
+            )
+
+        # draft-only A2A backend with target="none" still bounds default cap
+        with envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.override(128):
+            self.assertEqual(
+                self._resolve_eagle(
+                    143771,
+                    moe_a2a_backend="none",
+                    speculative_moe_a2a_backend="deepep",
+                    tp_size=2,
+                    attn_dp_size=2,
+                ),
+                64,
+            )
+
+    def test_ernie_megamoe_unsharded_draft_extend_budget(self):
+        cg_64 = CudaGraphConfig(
+            decode=PhaseConfig(
+                backend=Backend.FULL,
+                bs=[2, 4, 8, 16, 32, 64],
+                max_bs=64,
+            )
+        )
+        # TP4/DP2 with 256-token MegaMoE budget + MTP width 4: unsharded draft-extend gathers
+        # both DP groups (32 * 4 * 2 = 256), so default resolves to 64 and passes validation
+        for extra_overrides, disable_draft_extend, expected in (
+            ({}, False, 64),
+            ({"speculative_moe_a2a_backend": "none"}, False, 128),
+            ({}, True, 128),
+        ):
+            with (
+                self.subTest(
+                    extra_overrides=extra_overrides,
+                    disable_draft_extend=disable_draft_extend,
+                ),
+                override_platform(is_cuda=True, is_hip=False, is_sm90=True),
+                envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.override(256),
+                envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH.override(
+                    disable_draft_extend
+                ),
+                patch(
+                    "sglang.srt.arg_groups.speculative_hook.get_device_memory_capacity",
+                    return_value=143771,
+                ),
+            ):
+                args = _eagle_args(
+                    model_arch=ERNIE5_5_MOE_ARCH,
+                    moe_a2a_backend="megamoe",
+                    tp_size=4,
+                    attn_dp_size=2,
+                    chunked_prefill_size=256,
+                    cuda_graph_config=cg_64,
+                    **extra_overrides,
+                )
+                handle_speculative_decoding(args)
+                self.assertEqual(
+                    resolution_result(args, "max_running_requests"), expected
+                )
+                validate_mega_moe_token_budget(args, ERNIE5_5_MOE_ARCH)
 
     def test_other_speculative_algorithms_follow_same_budget(self):
         with patch(

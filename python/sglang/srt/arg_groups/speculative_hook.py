@@ -10,6 +10,9 @@ from sglang.srt.arg_groups.choices import (
     DFLASH_MLA_ONLY_DRAFT_BACKENDS,
     DRAFT_ATTENTION_BACKEND_CHOICES,
 )
+from sglang.srt.arg_groups.mega_moe_hook import (
+    mega_moe_max_running_requests_for_budget,
+)
 from sglang.srt.arg_groups.model_override_base import (
     ResolvingConfig,
     attention_backends_of,
@@ -50,13 +53,33 @@ _LARGE_VRAM_THRESHOLD_MB = 60 * 1024
 _SPECULATIVE_MAX_RUNNING_REQUESTS_ALIGN = 8
 
 
-def _a2a_decode_token_cap_per_rank(server_args: ServerArgs, view: Any) -> Optional[int]:
-    """Per-rank verify/decode token cap of the resolved MoE A2A backend, if bounded."""
-    backend = view.moe_a2a_backend
-    if backend == "deepep":
-        return envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
-    if backend == "deepep_v2":
-        return envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
+_A2A_DISPATCH_TOKEN_ENVS = {
+    "deepep": envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "deepep_v2": envs.SGLANG_DEEPEP_V2_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "pplx": envs.SGLANG_PPLX_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+    "mori": envs.SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK,
+}
+
+
+def _active_a2a_backends(view: Any) -> tuple[str, ...]:
+    """Distinct active MoE A2A backends across target and speculative draft models."""
+    candidates = [view.moe_a2a_backend]
+    if view.speculative_algorithm != "NGRAM":
+        candidates.append(view.speculative_moe_a2a_backend)
+    active: list[str] = []
+    for backend in candidates:
+        if backend not in (None, "none") and backend not in active:
+            active.append(backend)
+    return tuple(active)
+
+
+def _a2a_decode_token_cap_per_rank(
+    server_args: ServerArgs, backend: str
+) -> Optional[int]:
+    """Per-rank verify/decode token cap of an MoE A2A backend, if bounded."""
+    env_var = _A2A_DISPATCH_TOKEN_ENVS.get(backend)
+    if env_var is not None:
+        return env_var.get()
     if backend == "flashinfer_nvlink_one_sided":
         return flashinfer_a2a_max_dispatch_tokens_per_rank(
             max_prefill_buffer_tokens(server_args)
@@ -69,6 +92,33 @@ def _a2a_decode_token_cap_per_rank(server_args: ServerArgs, view: Any) -> Option
             return None
         return envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
     return None
+
+
+def _a2a_max_running_requests(
+    server_args: ServerArgs,
+    view: Any,
+    tokens_per_req: int,
+    attn_dp_size: int,
+) -> Optional[int]:
+    """Tightest global request cap across active target and draft MoE A2A backends."""
+    tightest: Optional[int] = None
+    for backend in _active_a2a_backends(view):
+        a2a_token_cap = _a2a_decode_token_cap_per_rank(server_args, backend)
+        if a2a_token_cap is None:
+            continue
+        if backend == "megamoe" and not get_platform().is_hip:
+            architectures = model_config_of(server_args).hf_config.architectures
+            model_arch = architectures[0] if architectures else None
+            backend_cap = mega_moe_max_running_requests_for_budget(
+                view,
+                tokens_per_req,
+                a2a_token_cap,
+                model_arch=model_arch,
+            )
+        else:
+            backend_cap = (a2a_token_cap // tokens_per_req) * attn_dp_size
+        tightest = backend_cap if tightest is None else min(tightest, backend_cap)
+    return tightest
 
 
 def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
@@ -108,25 +158,23 @@ def _default_speculative_max_running_requests(server_args: ServerArgs) -> int:
 
     attn_dp_size = max(int(view.attn_dp_size or 1), 1)
 
-    # 2. stay inside decode CUDA graph max_bs so default batches never spill to
-    # eager decode or invalidate auto_kv_sizing's recorded graph coverage
-    cg_config = view.cuda_graph_config
-    if (
-        view.disaggregation_mode != "prefill"
-        and cg_config is not None
-        and cg_config.decode.backend != Backend.DISABLED
-        and cg_config.decode.max_bs
-    ):
-        cap = min(cap, int(cg_config.decode.max_bs) * attn_dp_size)
+    if view.disaggregation_mode != "prefill":
+        # 2. stay inside decode CUDA graph max_bs so default batches never spill
+        # to eager decode or invalidate auto_kv_sizing's recorded graph coverage
+        cg_config = view.cuda_graph_config
+        if (
+            cg_config is not None
+            and cg_config.decode.backend != Backend.DISABLED
+            and cg_config.decode.max_bs
+        ):
+            cap = min(cap, int(cg_config.decode.max_bs) * attn_dp_size)
 
-    # 3. stay inside the active MoE A2A per-rank dispatch token budget
-    a2a_token_cap = _a2a_decode_token_cap_per_rank(server_args, view)
-    if a2a_token_cap is not None and view.disaggregation_mode != "prefill":
-        a2a_per_rank = a2a_token_cap // tokens_per_req
-        if view.moe_a2a_backend == "megamoe" and not get_platform().is_hip:
-            attn_tp_size = max(int(view.tp_size or 1) // attn_dp_size, 1)
-            a2a_per_rank = (a2a_per_rank // attn_tp_size) * attn_tp_size
-        cap = min(cap, a2a_per_rank * attn_dp_size)
+        # 3. stay inside every active target and draft MoE A2A per-rank token budget
+        a2a_cap = _a2a_max_running_requests(
+            server_args, view, tokens_per_req, attn_dp_size
+        )
+        if a2a_cap is not None:
+            cap = min(cap, a2a_cap)
 
     return max(_DEFAULT_SPECULATIVE_MAX_RUNNING_REQUESTS, cap)
 
