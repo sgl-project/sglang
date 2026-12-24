@@ -68,6 +68,7 @@ from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
 from sglang.srt.utils import (
+    get_device_sm,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -298,6 +299,28 @@ def _resolve_flash_attn_varlen_func():
 
         return sm121_varlen_func
     return _resolve_default_flash_attn_varlen_func()
+
+
+@lru_cache(maxsize=1)
+def _use_triton_packed_decode() -> bool:
+    """Return whether packed QSA decode should run on Triton instead of FA2/FA4.
+
+    ROCm always uses the Triton packed decode kernel. On pre-Hopper CUDA GPUs
+    (SM < 90, e.g. SM80 A100 / SM86 RTX 3090 / SM89 RTX 4090 / L20 / L40S),
+    use Triton whenever external ``flash_attn`` (FA2) is unavailable rather than
+    falling through to the vendored FA4 CuTe DSL kernels, which fail to compile
+    QSA packed GQA decode layouts (e.g. ``head_dim=256`` with ``pack_gqa``) on
+    SM8x.
+    """
+    if is_hip():
+        return True
+    sm = get_device_sm()
+    if 0 < sm < 90:
+        try:
+            from flash_attn import flash_attn_varlen_func  # noqa: F401
+        except ImportError:
+            return True
+    return False
 
 
 def _gather_cp_kv(
@@ -2898,7 +2921,10 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_scales=None if kv_scales is None else kv_scales[0],
             v_scales=None if kv_scales is None else kv_scales[1],
         )
-        if is_hip():
+        if _use_triton_packed_decode():
+            logger.info_once(
+                "QSA sparse decode runs on the Triton packed decode fallback"
+            )
             relative_indices = torch.arange(
                 topk, dtype=torch.int32, device=q.device
             ).expand(batch, -1)
