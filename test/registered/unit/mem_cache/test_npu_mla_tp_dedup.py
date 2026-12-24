@@ -411,6 +411,38 @@ class TestNpuMlaTpDedup(unittest.TestCase):
                     self.assertIsNone(root._npu_layer_bindings[draft_layer])
                     self.assertIsNone(peer._npu_layer_bindings[draft_layer])
 
+    def test_runtime_storage_attachment_rejected_for_dedup_host_pool(self):
+        from sglang.srt.mem_cache.unified_cache.storage_attachment import (
+            StorageAttachment,
+        )
+
+        info, _ = _make_split_info(with_indexer=False)
+        peer = _build_host_pool(info, rank_in_group=1)
+        self.addCleanup(peer.destroy)
+        self.assertTrue(peer._mla_tp_dedup)
+
+        controller = SimpleNamespace(
+            storage_backend=None,
+            write_policy="write_through",
+            mem_pool_host=SimpleNamespace(entries=(peer,)),
+            attach_storage_backend=mock.MagicMock(),
+        )
+        cache = SimpleNamespace(
+            cache_controller=controller,
+            host_memory_mode="normal",
+            prefetch_stop_policy="best_effort",
+            write_through_threshold=1,
+            is_write_back=False,
+        )
+        attachment = StorageAttachment(cache)
+        ok, msg = attachment.attach(
+            storage_backend="mooncake",
+            served_model_name="test-model",
+        )
+        self.assertFalse(ok)
+        self.assertIn("TP-deduplicated", msg)
+        controller.attach_storage_backend.assert_not_called()
+
     def test_l2_transfer_record_stream_tracks_npu_indices(self):
         fake_stream = object()
         fake_idx = mock.MagicMock()
