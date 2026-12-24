@@ -22,6 +22,11 @@ from sglang.multimodal_gen.configs.sample.sampling_params import (
     generate_request_id,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    merge_image_input_list,
+    save_first_input_image,
+    save_image_to_path,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.protocol import (
     MeshGenerationsRequest,
     MeshListResponse,
@@ -31,10 +36,7 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.storage import cloud_stora
 from sglang.multimodal_gen.runtime.entrypoints.openai.stores import MESH_STORE
 from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     add_common_data_to_response,
-    merge_image_input_list,
     process_generation_batch,
-    save_first_input_image,
-    save_image_to_path,
     temp_dir_if_disabled,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request

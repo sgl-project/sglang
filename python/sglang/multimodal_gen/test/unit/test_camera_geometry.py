@@ -2,7 +2,7 @@
 
 import torch
 
-from sglang.multimodal_gen.runtime.utils.camera_geometry import get_plucker_embeddings
+from sglang.multimodal_gen.runtime.geometry.camera import get_plucker_embeddings
 
 
 def test_plucker_rays_for_bf16_poses_match_float32():

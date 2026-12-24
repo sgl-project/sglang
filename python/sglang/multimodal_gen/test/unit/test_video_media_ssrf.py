@@ -20,8 +20,10 @@ import pytest
 import requests
 from fastapi import HTTPException
 
-from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
     _save_url_image_to_path,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     _validate_remote_media_paths,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3 import (
