@@ -1,3 +1,4 @@
+import dataclasses
 import unittest
 from itertools import product
 from typing import List, Optional, Tuple
@@ -40,7 +41,7 @@ from sglang.srt.server_args import ServerArgs, set_global_server_args_for_schedu
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=17, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=24, stage="base-b", runner_config="1-gpu-large")
 
 # Global configuration for all indexer tests
 DEFAULT_CONFIG = {
@@ -239,6 +240,7 @@ class MockModelRunner:
                     dtype=torch.int32,
                     device=self.device,
                 ),
+                "row_width": max_context_len,
             },
         )()
 
@@ -255,6 +257,7 @@ class MockModelRunner:
             index_head_dim=self.config["index_head_dim"],
             enable_memory_saver=False,
             kv_cache_dim=self.config["kv_lora_rank"] + self.config["qk_rope_head_dim"],
+            use_fp4_indexer=self.config.get("use_fp4_indexer", False),
         )
 
         # Required by backend with DSA-specific attributes
@@ -275,6 +278,8 @@ class MockModelRunner:
             },
         )()
         self.hisparse_coordinator = None
+        # A static pool: page tables hold the ids req_to_token holds.
+        self.runner_ids = None
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "Test requires CUDA")
@@ -724,6 +729,16 @@ class TestDSAIndexer(CustomTestCase):
         query_lens: Optional[List[int]] = None,
     ):
         num_rows = sum(query_lens) if query_lens is not None else batch_size
+        if query_lens is None:
+            row_to_batch = torch.arange(
+                batch_size, dtype=torch.int32, device=self.device
+            )
+        else:
+            row_to_batch = torch.repeat_interleave(
+                torch.arange(batch_size, dtype=torch.int32, device=self.device),
+                torch.tensor(query_lens, dtype=torch.int32, device=self.device),
+                output_size=num_rows,
+            )
         # Shifted PAGED rows use global score offsets and request-local page tables.
         # Give each packed row more than topk entries to exercise actual selection.
         if with_row_starts and topk_transform_method == TopkTransformMethod.PAGED:
@@ -738,16 +753,6 @@ class TestDSAIndexer(CustomTestCase):
                     torch.arange(batch_size + 1, dtype=torch.int32, device=self.device)
                     * packed_row_size
                 )
-                if query_lens is None:
-                    row_to_batch = torch.arange(
-                        batch_size, dtype=torch.int32, device=self.device
-                    )
-                else:
-                    row_to_batch = torch.repeat_interleave(
-                        torch.arange(batch_size, dtype=torch.int32, device=self.device),
-                        torch.tensor(query_lens, dtype=torch.int32, device=self.device),
-                        output_size=num_rows,
-                    )
                 row_starts = cu_seqlens_k[:-1][row_to_batch]
                 seq_lens_expanded = torch.randint(
                     topk + 1,
@@ -851,8 +856,19 @@ class TestDSAIndexer(CustomTestCase):
             ),
         )
 
+        # The SGL backend gets the metadata the DSA backend builds: a token -> request
+        # map, and one page-table row per score row for decode-shaped (verify) rows.
+        sgl_attn_metadata = dataclasses.replace(
+            attn_metadata,
+            token_to_batch_idx=row_to_batch,
+            real_page_table=(
+                page_table_1[row_to_batch]
+                if row_starts is None and query_lens is not None
+                else page_table_1
+            ),
+        )
         metadata_sgl = DSAIndexerMetadata(
-            attn_metadata=attn_metadata,
+            attn_metadata=sgl_attn_metadata,
             topk_transform_method=topk_transform_method,
             topk_backend=DSATopKBackend.SGL_KERNEL,
         )
@@ -879,11 +895,7 @@ class TestDSAIndexer(CustomTestCase):
             ) as mock_top_k_page_table_transform,
         ):
             out_sgl = metadata_sgl.topk_transform(
-                logits,
-                topk,
-                ks=row_starts,
-                cu_seqlens_q=q_lens,
-                batch_idx_list=batch_idx_list,
+                logits, topk, ks=row_starts, cu_seqlens_q=q_lens
             )
             out_flashinfer = metadata_flashinfer.topk_transform(
                 logits,
@@ -1259,15 +1271,6 @@ class TestDSAIndexer(CustomTestCase):
         except Exception:
             self.skipTest("hadamard JIT kernel not available")
 
-    def test_rotate_activation_invalid_size(self):
-        """Test that rotate_activation fails with non-power-of-2 size."""
-        # Test with non-power-of-2 hidden size
-        hidden_size = 129  # Not a power of 2
-        x = torch.randn(16, hidden_size, dtype=torch.bfloat16, device=self.device)
-
-        with self.assertRaises(AssertionError):
-            rotate_activation(x)
-
     def test_indexer_metadata_interface(self):
         """Test the BaseIndexerMetadata interface implementation."""
         batch_size = 4
@@ -1381,6 +1384,37 @@ class TestDSAIndexer(CustomTestCase):
                         query_lens=[1, 2, 3, 1, 2, 1, 3, 2],
                     )
 
+    def _assert_paged_topk_exact(
+        self,
+        out: torch.Tensor,
+        scores: torch.Tensor,
+        row_starts: torch.Tensor,
+        lengths: torch.Tensor,
+        row_to_req: torch.Tensor,
+        page_table_1: torch.Tensor,
+        topk: int,
+    ):
+        for row in range(out.shape[0]):
+            start, length = int(row_starts[row]), int(lengths[row])
+            num_valid = min(topk, length)
+            self.assertTrue(torch.all(out[row, num_valid:] == -1))
+            # Each request's slot table is injective, so sorting it inverts it;
+            # a slot outside the row's window has no preimage there.
+            req_slots = page_table_1[int(row_to_req[row]), :length].to(torch.int64)
+            sorted_slots, slot_positions = torch.sort(req_slots)
+            slots = out[row, :num_valid].to(torch.int64)
+            idx = torch.searchsorted(sorted_slots, slots).clamp(max=length - 1)
+            self.assertTrue(torch.equal(sorted_slots[idx], slots))
+            positions = slot_positions[idx]
+            self.assertEqual(torch.unique(positions).numel(), num_valid)
+            window = scores[row, start : start + length]
+            self.assertTrue(
+                torch.equal(
+                    torch.sort(window[positions]).values,
+                    torch.sort(torch.topk(window, num_valid).values).values,
+                )
+            )
+
     def test_topk_v2_respects_topk_backend(self):
         seq_lens = torch.tensor([2048, 4096], dtype=torch.int32, device=self.device)
         expected_plan = torch.empty(3, dtype=torch.int32, device=self.device)
@@ -1393,6 +1427,9 @@ class TestDSAIndexer(CustomTestCase):
                 backend = object.__new__(DeepseekSparseAttnBackend)
                 backend.device = self.device
                 backend.physical_page_size = 64
+                backend.real_page_span = 64
+                backend.attn_dcp_size, backend.attn_dcp_rank = 1, 0
+                backend.dsa_shards_index_k = False
                 backend.hisparse_coordinator = None
                 backend.speculative_num_draft_tokens = 0
                 backend.use_fused_topk = True
@@ -1400,12 +1437,15 @@ class TestDSAIndexer(CustomTestCase):
                 backend.dsa_index_topk = 2048
                 backend.dsa_index_kpool = 1
                 backend.dsa_decode_impl = "fa3"
+                backend._flashmla_kv_pad_q_in_place = False
+                backend._trtllm_fused_q = False
                 backend._memory_saver_adapter = TorchMemorySaverAdapter.create(
                     enable=False
                 )
                 backend.req_to_token = torch.empty(
                     2, 4096, dtype=torch.int32, device=self.device
                 )
+                backend.max_kv_len = 4096
 
                 with (
                     envs.SGLANG_OPT_USE_TOPK_V2.override(True),

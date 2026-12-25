@@ -1,6 +1,7 @@
 //! Test fixtures shared by the handler modules' unit tests.
 
 use super::handle::{CoreConfig, CoreHandle, CoreMetadata};
+use crate::message::config::DisaggregationMode;
 use crate::message::request::{GenerateRequest, Request, RequestKind};
 use crate::message::response::ResponseItem;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
@@ -55,13 +56,24 @@ pub(super) fn configured_handle(
         CoreConfig {
             response_capacity,
             response_activity,
+            thread_panics: Default::default(),
             startup_ready,
             is_disaggregation,
             mm_limits,
             multimodal: false,
             metrics: None,
             peer_endpoints: Vec::new(),
-            metadata: CoreMetadata::default(),
+            metadata: CoreMetadata {
+                disaggregation_mode: if is_disaggregation {
+                    DisaggregationMode::Prefill
+                } else {
+                    DisaggregationMode::Null
+                },
+                ..CoreMetadata::default()
+            },
+            request_log: None,
+            generate_validator: None,
+            abort_hook: None,
         },
     )
 }

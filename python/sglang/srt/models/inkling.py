@@ -47,6 +47,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
+from sglang.srt.layers.utils.common import add_prefix
+from sglang.srt.layers.utils.layer_list import make_layers
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -86,7 +88,7 @@ from sglang.srt.models.inkling_common.kernels.comm import (
     symm_mem_all_reduce,
     take_ar_shared,
 )
-from sglang.srt.models.inkling_common.moe import InklingMoE
+from sglang.srt.models.inkling_common.moe import InklingMoE, InklingSharedFusedMoE
 from sglang.srt.models.inkling_common.sconv import SconvType, ShortConvolution
 from sglang.srt.models.inkling_common.util import (
     bf16_routed_uses_stock_fused_moe,
@@ -94,8 +96,8 @@ from sglang.srt.models.inkling_common.util import (
     lora_compatible_layout_enabled,
     shared_sink_uses_trtllm_bf16,
     trtllm_bf16_weight_prep_enabled,
-    use_inkling_shared_fused_moe,
 )
+from sglang.srt.models.utils import keeps_no_quant_config
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
@@ -106,7 +108,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_schedule,
 )
-from sglang.srt.utils import add_prefix, is_cuda, make_layers
+from sglang.srt.utils import is_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -683,7 +685,6 @@ class InklingCausalLLM(nn.Module):
         if (
             is_cuda()
             and envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
-            and envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV_NORM.get()
             and sconv0 is not None
             and world in (4, 8)  # symm-mem multimem worlds, power-of-two
         ):
@@ -707,7 +708,7 @@ class InklingCausalLLM(nn.Module):
         # distinct eligible signature -- not just layer 0, which may be a
         # local/SWA layer (head_dim != 128) that never uses the prologue while
         # later full-attention layers do.
-        if is_cuda() and envs.SGLANG_OPT_USE_INKLING_FUSED_ATTN_PROLOGUE.get():
+        if is_cuda():
             from sglang.kernels.ops.attention.inkling_attn_prologue import (
                 compile_inkling_attn_prologue,
             )
@@ -1601,10 +1602,9 @@ class InklingForConditionalGeneration(nn.Module):
                 # Per-rank blocks are sized by the FULL tp group (InklingSharedFusedMoE always
                 # shards over it at EP=1), NOT moe_tp (= tp/ep, wrong under --ep-size > 1).
                 if (
-                    experts is not None
+                    isinstance(experts, InklingSharedFusedMoE)
                     and loaded_weight.dtype != torch.uint8
                     and self.text_config.inference_moe_w13_interleaved
-                    and use_inkling_shared_fused_moe()
                 ):
                     tp = experts.moe_tp_size
                     n_e, two_f, hid = loaded_weight.shape
@@ -1662,7 +1662,7 @@ class InklingForConditionalGeneration(nn.Module):
 
 
 class InklingMTPLayer(nn.Module):
-    """Single MTP layer following torchtitan's MultiTokenPredictorModule structure."""
+    """Single prediction-depth layer of the MTP draft."""
 
     def __init__(
         self,
@@ -1775,6 +1775,9 @@ class InklingForConditionalGenerationMTP(nn.Module):
 
     fall_back_to_pt_during_load = False
     mtp_layer_id_is_depth = True
+    # The MTP block is bf16 in the checkpoint (no mtp.* quant excludes), so the
+    # draft is built unquantized and keeps no quant config.
+    own_quant_config = staticmethod(keeps_no_quant_config)
 
     def __init__(
         self,
@@ -1800,9 +1803,7 @@ class InklingForConditionalGenerationMTP(nn.Module):
             config.text_config.chain_hidden_post_norm = config.mtp_config.get(
                 "chain_hidden_post_norm", config.text_config.chain_hidden_post_norm
             )
-        # The MTP block is bf16 in the checkpoint (no mtp.* quant excludes), so build
-        # the draft unquantized.
-        quant_config = None
+        quant_config = self.own_quant_config(config, quant_config)
         # Without an alt_stream the InklingAttention fused-prologue gate can
         # never pass in the draft, leaving every draft forward on the unfused
         # {2x causal_conv1d + qk-norm + KV-store scatter (+ tau scale)} chain.
@@ -1842,6 +1843,12 @@ class InklingForConditionalGenerationMTP(nn.Module):
             hidden_states_before_norm=hidden_states_before_norm,
         )
 
+    @staticmethod
+    def sliding_layer_window_size(config) -> Optional[int]:
+        """A banded depth's window, one less than its extent; only banded depths
+        (``mtp_local_layer_ids``) have window layers."""
+        return config.text_config.mtp_local_extent - 1
+
     def get_attention_sliding_window_size(self) -> Optional[int]:
         """The trunk's convention (`InklingForConditionalGeneration`): the
         backend window is one less than the extent, so the head reads back
@@ -1849,7 +1856,7 @@ class InklingForConditionalGenerationMTP(nn.Module):
         its own extent, every other depth at the trunk's window."""
         text_config = self.text_config
         if self.draft_model_idx in text_config.mtp_local_layer_ids:
-            return text_config.mtp_local_extent - 1
+            return self.sliding_layer_window_size(self.config)
         return text_config.sliding_window_size - 1
 
     def get_embed_and_head(self):

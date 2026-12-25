@@ -40,8 +40,8 @@ from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=15, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=14, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=34, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=34, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(not torch.cuda.is_available(), "CUDA is required")
@@ -512,11 +512,75 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         backend = object.__new__(DeepseekV4AttnBackend)
         backend.hisparse_coordinator = hisparse_coordinator
         backend.dsv4_prefill_backend = "auto"
+        backend._prefer_sparse_prefill = True
         backend.forward_metadata = DSV4Metadata(
             self._make_core_metadata(0), indexer_metadata=None
         )
         backend._build_sparse_prefill_chunk_cache = mock.Mock(return_value=object())
         return backend
+
+    def test_tbo_attention_metadata_tracks_padded_model_inputs(self):
+        """An odd TBO child must exclude its extra model row from attention.
+
+        The model pads the child's hidden states and positions separately from
+        ForwardBatch. Metadata built from only the batch's positions misses
+        that row, so sparse prefill combines more query rows than the indexer.
+        """
+        from sglang.srt.batch_overlap.two_batch_overlap import (
+            _model_forward_filter_inputs,
+        )
+        from sglang.srt.layers.attention import graph_utils
+        from sglang.srt.layers.attention.deepseek_v4_backend import DSV4Metadata
+
+        for real_rows, padded_rows in ((3, 4), (4, 4)):
+            with self.subTest(real_rows=real_rows):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    positions=torch.arange(real_rows),
+                    out_cache_loc=torch.arange(real_rows),
+                    global_num_token_non_padded_cpu=real_rows,
+                    tbo_parent_token_range=(0, real_rows),
+                    tbo_padded_len=padded_rows,
+                )
+                model_inputs = _model_forward_filter_inputs(
+                    hidden_states=torch.ones(real_rows, 2),
+                    residual=None,
+                    positions=batch.positions,
+                    output_forward_batch=batch,
+                    tbo_subbatch_index=0,
+                )
+                self.assertEqual(model_inputs["hidden_states"].shape[0], padded_rows)
+                self.assertEqual(batch.positions.shape[0], real_rows)
+                backend = self._make_prefill_backend()
+                backend.mtp_enabled = False
+                backend.enable_decoder_swa_bounded_replay = False
+
+                # Replace GPU metadata construction, preserving the real-row
+                # contract consumed by the model's attention forward.
+                def build_metadata(batch, *, real_num_tokens):
+                    return DSV4Metadata(
+                        self._make_core_metadata(0),
+                        indexer_metadata=None,
+                        real_num_tokens=real_num_tokens,
+                    )
+
+                backend._build_forward_metadata = build_metadata
+                with (
+                    mock.patch.object(backend, "init_forward_metadata_in_graph"),
+                    mock.patch.object(backend, "_activate_request_window"),
+                    mock.patch.object(
+                        graph_utils, "get_attn_backend", return_value=backend
+                    ),
+                ):
+                    backend.init_forward_metadata(batch)
+                metadata = backend.forward_metadata
+                query_rows = (
+                    metadata.real_num_tokens
+                    if metadata.real_num_tokens is not None
+                    else model_inputs["hidden_states"].shape[0]
+                )
+                self.assertEqual(query_rows, real_rows)
+                self.assertEqual(batch.positions.shape[0], real_rows)
 
     def test_static_extend_read_end_stays_unknown(self):
         from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
@@ -528,40 +592,41 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         )
 
     def test_snapshot_builds_cache_only_for_sparse_prefill(self):
-        from sglang.srt.environ import envs
         from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
         from sglang.srt.layers.attention.dsv4.metadata import (
             _LARGE_INDEXER_QUERY_THRESHOLD,
         )
 
-        batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            _original_forward_mode=None,
-            tbo_parent_token_range=None,
-        )
-        for backend_choice, num_qo_tokens, builds in (
-            ("auto", _LARGE_INDEXER_QUERY_THRESHOLD, False),
-            ("auto", _LARGE_INDEXER_QUERY_THRESHOLD + 1, True),
-            ("cutedsl_h16", 1, False),
-            ("cutedsl_h16", _LARGE_INDEXER_QUERY_THRESHOLD, False),
-            ("cutedsl_h16", _LARGE_INDEXER_QUERY_THRESHOLD + 1, True),
+        # MLP sync padding: the batch carries 4 rows past the metadata's real rows.
+        for backend_choice, num_qo_tokens, padded, builds in (
+            ("auto", _LARGE_INDEXER_QUERY_THRESHOLD, False, False),
+            ("auto", _LARGE_INDEXER_QUERY_THRESHOLD + 1, False, True),
+            ("auto", _LARGE_INDEXER_QUERY_THRESHOLD, True, False),
+            ("cutedsl_h16", 1, False, False),
+            ("cutedsl_h16", _LARGE_INDEXER_QUERY_THRESHOLD, False, False),
+            ("cutedsl_h16", _LARGE_INDEXER_QUERY_THRESHOLD + 1, False, True),
         ):
-            with self.subTest(backend=backend_choice, num_qo_tokens=num_qo_tokens):
+            with self.subTest(
+                backend=backend_choice, num_qo_tokens=num_qo_tokens, padded=padded
+            ):
+                batch = SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    _original_forward_mode=None,
+                    tbo_parent_token_range=None,
+                    positions=torch.zeros(num_qo_tokens + (4 if padded else 0)),
+                )
                 backend = self._make_prefill_backend()
+                if padded:
+                    backend.forward_metadata.real_num_tokens = num_qo_tokens
                 backend.dsv4_prefill_backend = backend_choice
                 build = backend._build_sparse_prefill_chunk_cache
 
-                with (
-                    envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.override(False),
-                    mock.patch(
-                        "sglang.srt.layers.attention.deepseek_v4_backend.get_platform",
-                        return_value=SimpleNamespace(is_sm120=False),
-                    ),
+                backend._prefer_sparse_prefill = False
+                with mock.patch(
+                    "sglang.srt.layers.attention.deepseek_v4_backend.get_platform",
+                    return_value=SimpleNamespace(is_sm120=False),
                 ):
-                    shared_read_ends = backend.resolve_prefill_shared_read_ends(
-                        batch,
-                        num_qo_tokens=num_qo_tokens,
-                    )
+                    shared_read_ends = backend.resolve_prefill_shared_read_ends(batch)
 
                 metadata = backend.forward_metadata
                 if builds:
@@ -577,16 +642,11 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
 
     def test_prefill_snapshot_skips_layers_reading_live_tables(self):
         from sglang.srt.layers.attention.base_attn_backend import SharedReadEnds
-        from sglang.srt.layers.attention.dsv4.metadata import (
-            _LARGE_INDEXER_QUERY_THRESHOLD,
-        )
 
         batch = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
         backend = self._make_prefill_backend(hisparse_coordinator=object())
 
-        shared_read_ends = backend.resolve_prefill_shared_read_ends(
-            batch, num_qo_tokens=_LARGE_INDEXER_QUERY_THRESHOLD + 1
-        )
+        shared_read_ends = backend.resolve_prefill_shared_read_ends(batch)
 
         self.assertIs(shared_read_ends, SharedReadEnds.UNKNOWN)
         backend._build_sparse_prefill_chunk_cache.assert_not_called()
@@ -668,7 +728,7 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
             self._make_core_metadata(1000), indexer_metadata=None
         )
         backend = object.__new__(DeepseekV4AttnBackend)
-        backend.MAX_SEQ_LEN_FOR_CAPTURE = 4096
+        backend.max_kv_len = 4096
         backend.prefill_candidates = object.__new__(DenseBlocksBackend)
         backend.token_to_kv_pool = SimpleNamespace(
             request_window=None,
@@ -700,7 +760,7 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         )
 
         self.assertIs(calls[0][0], static_forward_batch)
-        self.assertEqual(calls[0][1], backend.MAX_SEQ_LEN_FOR_CAPTURE)
+        self.assertEqual(calls[0][1], backend.max_kv_len)
         self.assertTrue(calls[0][2])
         self.assertIs(backend.forward_metadata, capture_metadata)
         self.assertIsNone(capture_metadata.sparse_prefill_cache)
@@ -723,17 +783,16 @@ class TestDSV4BreakableCudaGraphMetadataContract(CustomTestCase):
         spec = SimpleNamespace(
             speculative_algorithm="EAGLE", speculative_num_draft_tokens=4
         )
-        model_runner = SimpleNamespace()
         with (
             mock.patch.object(trtllm, "get_schedule", return_value=schedule),
             mock.patch.object(trtllm, "get_spec", return_value=spec),
             mock.patch.object(trtllm, "max_prefill_buffer_tokens", return_value=4096),
         ):
             # Prefill chunk / max_prefill_tokens dominates.
-            self.assertEqual(trtllm._trtllm_query_row_capacity(model_runner), 16384)
+            self.assertEqual(trtllm._trtllm_query_row_capacity(), 16384)
             # Decode rows = requests x draft tokens dominate.
             schedule.max_running_requests = 8192
-            self.assertEqual(trtllm._trtllm_query_row_capacity(model_runner), 32768)
+            self.assertEqual(trtllm._trtllm_query_row_capacity(), 32768)
 
         with mock.patch.object(trtllm, "_trtllm_semaphore_rows", 64):
             trtllm._check_trtllm_query_rows(64)

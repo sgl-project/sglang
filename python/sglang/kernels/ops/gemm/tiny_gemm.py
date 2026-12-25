@@ -75,8 +75,13 @@ _NEVER: int = 1 << 30
 # _simt_schedule.
 # K <= 512 leaves MMA little K to split, outside the cost model.
 _TUNED_MMA_MIN_M = {
-    (1536, 128): 8,
     (128, 512): _NEVER,
+    # Kimi-K3's KDA gate and router projections (kimi_k3_tiny_gemm) stay on SIMT at
+    # every m: a decode row and a speculative-verify row of the same token must round
+    # alike, or the drafts are verified against different gates.
+    (144, 7168): _NEVER,
+    (896, 7168): _NEVER,
+    (1536, 128): _NEVER,
 }
 # 128x512 never takes MMA, and its 128 KB weight is cheap to copy: 4 rows of x per CTA
 # beat the default 16 at every m (up to 2x at m = 16).
@@ -273,6 +278,18 @@ def can_use_tiny_gemm(n: int, k: int) -> bool:
     """Whether :func:`tiny_gemm_bf16` can serve ``[m, k] @ [n, k].T`` (any m).
     Callers fall back to a general GEMM when this is False."""
     return _supports_simt(n, k) or _supports_mma(n, k, torch.bfloat16)
+
+
+def tiny_router_gemm_max_tokens(
+    *, num_experts: int, hidden_size: int, weight_dtype: torch.dtype
+) -> int:
+    """Max rows where the tiny GEMM beats cuBLAS for a MoE router; -1 if unusable."""
+    cuda = current_arch().cuda
+    if cuda is None or cuda.sm_version < 90 or weight_dtype != torch.bfloat16:
+        return -1
+    if not can_use_tiny_gemm(num_experts, hidden_size):
+        return -1
+    return 16
 
 
 @debug_kernel_api
