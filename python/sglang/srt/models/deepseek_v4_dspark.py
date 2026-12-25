@@ -29,10 +29,7 @@ from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecutio
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
-from sglang.srt.hardware_backend.npu.dsv4.gemm import (
-    apply_fp8_projection,
-    can_use_bf16_head,
-)
+from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
 from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
     is_unified_kv_triton,
 )
@@ -416,7 +413,6 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
         self.vocab_size = int(vocab_size)
         self.markov_rank = int(markov_rank)
         self._is_dsv41 = bool(is_dsv41)
-        self._use_npu_bf16_lm_head = False
         if self.markov_rank <= 0:
             raise ValueError(
                 f"DSparkV4MarkovHead requires markov_rank > 0, got {self.markov_rank}."
@@ -498,18 +494,9 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
     def project_bias(
         self, latent_states: torch.Tensor, *, weight: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
-        # Preserve the upstream dtype contract: an explicitly sliced (TP-sharded)
-        # weight keeps BF16 bias, while the whole-vocab path keeps FP32.
-        sharded = weight is not None
         weight = self.markov_w2.weight if weight is None else weight
         if self._opt_markov_w2_bf16:
-            if self._use_npu_bf16_lm_head:
-                latent_bf16 = latent_states.to(weight.dtype)
-                if can_use_bf16_head(latent_bf16, weight):
-                    out_dtype = torch.bfloat16 if sharded else torch.float32
-                    return npu_bf16_gemm(latent_bf16, weight, out_dtype=out_dtype)
-            out = F.linear(latent_states.to(weight.dtype), weight)
-            return out if sharded else out.float()
+            return F.linear(latent_states.to(weight.dtype), weight).float()
         return F.linear(latent_states.float(), weight)
 
     def step_bias(
@@ -528,14 +515,12 @@ class DSparkV4MarkovHead(BaseDSparkMarkovHead):
             shard.org_vocab_start : shard.org_vocab_end
         ]
         if self._opt_markov_w2_bf16:
-            if self._use_npu_bf16_lm_head:
-                return self.project_bias(latent, weight=weight_local), state
             # Keep the bias in BF16; the step add upcasts it to FP32.
             return F.linear(latent.to(weight_local.dtype), weight_local), state
         return F.linear(latent.float(), weight_local), state
 
     def step_logits_dtype(self, base_dtype: torch.dtype) -> torch.dtype:
-        # The step add upcasts bf16 base logits / bias and keeps FP32 logits.
+        # The bias is FP32 or upcast into an FP32 add, sharded or not.
         del base_dtype
         return torch.float32
 
@@ -855,7 +840,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.lm_head: Optional[nn.Module] = None
         self._use_fp32_lm_head = envs.SGLANG_DSPARK_FP32_LM_HEAD.get()
         self._use_npu_bf16_lm_head = False
-        self._use_npu_fp8_main_proj = False
         if _is_npu:
             from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
 
@@ -864,13 +848,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                 and not self._use_fp32_lm_head
                 and not batch_invariant_or_deterministic()
             )
-            self._use_npu_fp8_main_proj = projection_enabled(
-                config, projection="dspark_main"
-            )
-        self.markov_head._use_npu_bf16_lm_head = (
-            self._use_npu_bf16_lm_head
-            and envs.SGLANG_NPU_DSV41_BF16_MARKOV_W2.get()
-        )
         self._opt_markov_w2_tp_shard = envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.get()
         if self.lm_head is not None:
             self.markov_head.configure_tp_shard(lm_head=self.lm_head)
@@ -897,40 +874,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             )
 
             precompile_dsv41_projections(self)
-
-    def setup_npu_main_proj(self) -> None:
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import (
-            mark_derived_weight_cache,
-            prepare_fp8_projection,
-        )
-
-        layer = self.stages[0].main_proj
-        prepared = (
-            prepare_fp8_projection(
-                layer, input_size=layer.input_size, output_size=layer.output_size
-            )
-            if self._use_npu_fp8_main_proj
-            else None
-        )
-        layer._npu_deepgemm_weight = prepared
-        mark_derived_weight_cache(layer, prepared is not None)
-        if self._use_npu_fp8_main_proj:
-            if prepared is None:
-                if torch.is_tensor(getattr(layer, "weight", None)) and (
-                    layer.weight.dtype == torch.float8_e4m3fn
-                ):
-                    logger.warning(
-                        "DSpark main_proj DeepGEMM unsupported weight layout: "
-                        "shape=%s dtype=%s",
-                        tuple(layer.weight.shape),
-                        layer.weight.dtype,
-                    )
-            else:
-                logger.info(
-                    "DSpark main_proj DeepGEMM enabled: N=%s K=%s",
-                    layer.output_size,
-                    layer.input_size,
-                )
 
     def write_target_hidden_kv(
         self,
@@ -974,9 +917,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 
         proj = self.stages[0].main_proj
-        if _is_npu:
-            projected, _ = apply_fp8_projection(proj, main_hidden)
-            return projected
         method = proj.quant_method
         if (
             use_low_latency
@@ -1268,8 +1208,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
         self.post_load_weights()
 
     def post_load_weights(self, is_nextn=False, weight_names=None):
-        if _is_npu:
-            self.setup_npu_main_proj()
         for stage in self.stages:
             if _is_npu:
                 stage.self_attn.setup_npu_wq_b()

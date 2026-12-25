@@ -60,9 +60,6 @@ class TestDSV41DeepGemm(CustomTestCase):
         vendor.bf16_gemm_nt = bf16
         vendor.fp8_gemm_nt = fp8
         vendor.transform_sf_into_required_layout = transform
-        vendor.fp8_einsum = lambda *a, **k: None
-        vendor.experimental = SimpleNamespace(v41f_wv_o_proj=lambda *a, **k: None)
-        vendor.get_num_sms = lambda: 32
         # Replace only ``deep_gemm``. ``patch.dict(sys.modules, ...)`` would
         # restore the whole mapping and evict modules imported by the test
         # (e.g. tvm_ffi -> ml_dtypes), whose extension cannot re-register
@@ -315,28 +312,6 @@ class TestDSV41DeepGemm(CustomTestCase):
                 with envs.SGLANG_NPU_DSV41_FP8_ENGRAM.override(False):
                     self.assertFalse(projection_enabled(config, projection="engram"))
 
-    def test_dspark_main_projection_switch_and_model_gate(self):
-        from sglang.srt.environ import envs
-        from sglang.srt.hardware_backend.npu.dsv4.gemm import projection_enabled
-
-        hardware = ModuleType("sglang.srt.hardware_backend.npu.utils")
-        hardware.is_npu_arch35 = lambda: True
-        config = SimpleNamespace(model_type="deepseek_v41", hidden_size=5120)
-        with patch.dict(sys.modules, {hardware.__name__: hardware}):
-            with envs.SGLANG_NPU_DSV41_FP8_WQ_B.override(False):
-                with envs.SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ.override(True):
-                    self.assertTrue(
-                        projection_enabled(config, projection="dspark_main")
-                    )
-                    config.hidden_size = 7168
-                    self.assertFalse(
-                        projection_enabled(config, projection="dspark_main")
-                    )
-                    config.hidden_size = 5120
-                with envs.SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ.override(False):
-                    self.assertFalse(
-                        projection_enabled(config, projection="dspark_main")
-                    )
 
     def test_bf16_head_gate_keeps_other_formats_on_original_path(self):
         from sglang.srt.hardware_backend.npu.dsv4.gemm import can_use_bf16_head
@@ -495,204 +470,6 @@ class TestDSV41DeepGemm(CustomTestCase):
         x2 = torch.randn(2, 64, dtype=torch.bfloat16)
         torch.testing.assert_close(apply_fp8_projection(sharded, x2), sharded(x2))
 
-    @staticmethod
-    def _make_v41f_layer(*, raw=True, scale_fmt="ue8m0", block=(32, 32)):
-        from sglang.srt.models.deepseek_v4 import V41FWvOProjMixin
-
-        class _V41FModule(torch.nn.Module, V41FWvOProjMixin):
-            pass
-
-        layer = _V41FModule()
-        layer.is_dsv41 = True
-        layer.use_npu_arch35_mxfp8_wo_a = True
-        layer.attn_tp_size = 1
-        layer.attn_tp_rank = 0
-        layer.enable_decode_dp_for_prefill_cp = False
-        layer.use_mega_attention = False
-        layer.mega_wo_a = None
-        layer.mega_wq_b_permuted = False
-        layer.n_local_groups = 8
-        layer.n_local_heads = 64
-        layer.n_heads = 64
-        layer.n_groups = 8
-        layer.qk_nope_head_dim = 448
-        layer.qk_rope_head_dim = 64
-        layer.o_lora_rank = 1024
-        layer.hidden_size = 5120
-        qcfg = SimpleNamespace(weight_block_size=block, scale_fmt=scale_fmt)
-        if raw:
-            layer.wo_a = SimpleNamespace(
-                weight=torch.empty(8192, 4096, dtype=torch.float8_e4m3fn),
-                weight_scale_inv=torch.ones(256, 128, dtype=torch.uint8),
-                bias=None,
-                quant_method=SimpleNamespace(quant_config=qcfg),
-            )
-            layer.wo_b = SimpleNamespace(
-                weight=torch.empty(5120, 8192, dtype=torch.float8_e4m3fn),
-                weight_scale_inv=torch.ones(160, 256, dtype=torch.uint8),
-                bias=None,
-                quant_method=SimpleNamespace(quant_config=qcfg),
-            )
-        else:
-            layer.wo_a = SimpleNamespace(
-                weight=torch.empty(8, 4096, 1024, dtype=torch.float8_e4m3fn),
-                weight_scale_inv=torch.randint(
-                    0, 255, (8, 64, 1024, 2), dtype=torch.uint8
-                ),
-                bias=None,
-                quant_method=SimpleNamespace(quant_config=qcfg),
-            )
-            layer.wo_b = SimpleNamespace(
-                weight=torch.empty(8192, 5120, dtype=torch.float8_e4m3fn),
-                weight_scale_inv=torch.randint(
-                    0, 255, (128, 5120, 2), dtype=torch.uint8
-                ),
-                bias=None,
-                quant_method=SimpleNamespace(quant_config=qcfg),
-            )
-        return layer
-
-    def test_setup_v41f_raw_processed_and_missing_ops(self):
-        from sglang.srt.environ import envs
-        from sglang.srt.models import deepseek_v4
-
-        with (
-            patch.object(deepseek_v4, "_is_npu", True),
-            envs.SGLANG_NPU_V41F_WV_O_PROJ.override(True),
-        ):
-            layer = self._make_v41f_layer(raw=True)
-            layer.setup_v41f_wv_o_proj()
-            self.assertTrue(layer.use_v41f_wv_o_proj)
-            self.assertTrue(layer.use_v41f_fp8_einsum)
-            self.assertEqual(tuple(layer._v41f_wv[0].shape), (8, 1024, 4096))
-            self.assertEqual(tuple(layer._v41f_wv[1].shape), (8, 1024, 64))
-            self.assertEqual(tuple(layer._v41f_o[0].shape), (5120, 8192))
-            self.assertEqual(tuple(layer._v41f_o[1].shape), (5120, 128))
-            self.assertIsNotNone(
-                getattr(layer.wo_a, "_derived_weight_cache_error", None)
-            )
-            self.assertIsNotNone(
-                getattr(layer.wo_b, "_derived_weight_cache_error", None)
-            )
-
-            # Processed CANN reload layout: no transform call, exact strides.
-            layer = self._make_v41f_layer(raw=False)
-            wv = layer.wo_a.weight
-            o_w = layer.wo_b.weight
-            wv_sf = layer.wo_a.weight_scale_inv
-            o_sf = layer.wo_b.weight_scale_inv
-            layer.setup_v41f_wv_o_proj()
-            self.assertTrue(layer.use_v41f_wv_o_proj)
-            torch.testing.assert_close(
-                layer._v41f_wv[0], wv.transpose(1, 2).contiguous()
-            )
-            torch.testing.assert_close(
-                layer._v41f_wv[1],
-                wv_sf.contiguous().view(torch.int16).squeeze(-1).permute(0, 2, 1),
-            )
-            torch.testing.assert_close(
-                layer._v41f_o[0], o_w.transpose(0, 1).contiguous()
-            )
-            torch.testing.assert_close(
-                layer._v41f_o[1],
-                o_sf.contiguous().view(torch.int16).squeeze(-1).transpose(0, 1),
-            )
-            self.assertEqual(layer._v41f_wv[1].stride(), (64 * 1024, 1, 1024))
-            self.assertEqual(layer._v41f_o[1].stride(), (1, 5120))
-
-            # 32x32 layout with a non-UE8M0 config, a non-power-of-two FP32
-            # scale, or a 128x128 config must fall back cleanly.
-            for sf_fmt, block, bad_shapes in (
-                ("float32", (32, 32), False),
-                ("ue8m0", (128, 128), False),
-                ("ue8m0", (32, 32), True),
-            ):
-                layer = self._make_v41f_layer(raw=True, scale_fmt=sf_fmt, block=block)
-                if bad_shapes:
-                    layer.wo_a.weight_scale_inv = torch.full(
-                        (256, 128), 0.3, dtype=torch.float32
-                    )
-                layer.setup_v41f_wv_o_proj()
-                self.assertFalse(layer.use_v41f_wv_o_proj)
-                self.assertFalse(layer.use_v41f_fp8_einsum)
-
-            # A 128x128 checkpoint has different raw scale shapes; reject cleanly.
-            layer = self._make_v41f_layer(raw=True, block=(128, 128))
-            layer.wo_a.weight_scale_inv = torch.ones(64, 32, dtype=torch.uint8)
-            layer.wo_b.weight_scale_inv = torch.ones(40, 64, dtype=torch.uint8)
-            layer.setup_v41f_wv_o_proj()
-            self.assertFalse(layer.use_v41f_wv_o_proj)
-
-            # Missing fp8_einsum disables only prefill.
-            vendor = sys.modules["deep_gemm"]
-            with patch.object(vendor, "fp8_einsum", None):
-                layer = self._make_v41f_layer(raw=True)
-                layer.setup_v41f_wv_o_proj()
-                self.assertTrue(layer.use_v41f_wv_o_proj)
-                self.assertFalse(layer.use_v41f_fp8_einsum)
-
-            # Missing v41f_wv_o_proj disables only decode.
-            with patch.object(vendor, "experimental", SimpleNamespace()):
-                layer = self._make_v41f_layer(raw=True)
-                layer.setup_v41f_wv_o_proj()
-                self.assertFalse(layer.use_v41f_wv_o_proj)
-                self.assertTrue(layer.use_v41f_fp8_einsum)
-                self.assertIsNone(layer._v41f_o)
-
-            # 28-core budgets and env switches disable both paths.
-            with patch.object(vendor, "get_num_sms", lambda: 28):
-                layer = self._make_v41f_layer(raw=True)
-                layer.setup_v41f_wv_o_proj()
-                self.assertFalse(layer.use_v41f_wv_o_proj)
-                self.assertFalse(layer.use_v41f_fp8_einsum)
-            with envs.SGLANG_NPU_V41F_WV_O_PROJ.override(False):
-                layer = self._make_v41f_layer(raw=True)
-                layer.setup_v41f_wv_o_proj()
-                self.assertFalse(layer.use_v41f_wv_o_proj)
-            with envs.SGLANG_NPU_V41F_FP8_EINSUM.override(False):
-                layer = self._make_v41f_layer(raw=True)
-                layer.setup_v41f_wv_o_proj()
-                self.assertTrue(layer.use_v41f_wv_o_proj)
-                self.assertFalse(layer.use_v41f_fp8_einsum)
-
-    def test_v41f_runtime_gates_lora_and_cp_decode_attn_tp(self):
-        from sglang.srt.model_executor.forward_mode import ForwardMode
-
-        layer = self._make_v41f_layer(raw=False)
-        layer.use_v41f_wv_o_proj = True
-        layer.use_v41f_fp8_einsum = True
-        t = torch.empty(1)
-        layer._v41f_wv = (t, t)
-        layer._v41f_o = (t, t)
-        o = torch.empty(2, 8, 4096, dtype=torch.bfloat16)
-        decode = SimpleNamespace(forward_mode=ForwardMode.DECODE)
-        extend = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
-        self.assertTrue(layer._can_use_v41f_wv_o_proj(o, decode, None, None, False))
-        self.assertFalse(layer._can_use_v41f_wv_o_proj(o, extend, None, None, False))
-        self.assertTrue(layer._can_use_v41f_fp8_einsum(o, extend, None, None, False))
-        self.assertFalse(layer._can_use_v41f_fp8_einsum(o, decode, None, None, False))
-
-        # CP decode attn-TP dynamically shrinks local groups/heads.
-        layer.attn_tp_size = 2
-        layer.n_local_groups = 4
-        layer.n_local_heads = 32
-        self.assertFalse(layer._can_use_v41f_wv_o_proj(o, decode, None, None, False))
-        self.assertFalse(layer._can_use_v41f_fp8_einsum(o, extend, None, None, False))
-        layer.attn_tp_size = 1
-        layer.n_local_groups = 8
-        layer.n_local_heads = 64
-
-        # LoRA wrappers must disable both paths.
-        layer.wo_a = SimpleNamespace(base_layer=object())
-        self.assertFalse(layer._can_use_v41f_wv_o_proj(o, decode, None, None, False))
-        layer.wo_a = SimpleNamespace()
-        layer.wo_b = SimpleNamespace(lora_active=True)
-        self.assertFalse(layer._can_use_v41f_wv_o_proj(o, decode, None, None, False))
-
-        # Runtime gates never import deep_gemm or query SM count per forward.
-        with patch.dict(sys.modules, {"deep_gemm": None}):
-            layer.wo_b = SimpleNamespace()
-            self.assertTrue(layer._can_use_v41f_wv_o_proj(o, decode, None, None, False))
 
     @staticmethod
     def _make_logits_processor(*, rl=None, batch_inv=False, tp_size=1):
@@ -807,71 +584,14 @@ class TestDSV41DeepGemm(CustomTestCase):
         proc = self._make_logits_processor(batch_inv=True, tp_size=1)
         self.assertFalse(proc.use_npu_bf16_lm_head)
 
-    def test_dspark_markov_step_bias_npu_and_fallback(self):
-        from sglang.srt.environ import envs
+
+    def test_dspark_draft_lm_head_uses_npu_bf16_gemm(self):
         from sglang.srt.models import deepseek_v4_dspark
-        from sglang.srt.models.deepseek_v4_dspark import (
-            DSparkV4MarkovHead,
-            _project_dspark_lm_head,
-        )
 
-        def make_head(*, npu=True, shard=None):
-            with (
-                envs.SGLANG_DSPARK_OPT_MARKOV_W2_BF16.override(True),
-                envs.SGLANG_DSPARK_OPT_MARKOV_W2_TP_SHARD.override(False),
-                patch.object(
-                    deepseek_v4_dspark,
-                    "VocabParallelEmbedding",
-                    lambda v, r, **kw: torch.nn.Embedding(v, r),
-                ),
-            ):
-                head = DSparkV4MarkovHead(vocab_size=32, markov_rank=64, is_dsv41=True)
-            head._use_npu_bf16_lm_head = npu
-            head._tp_shard = shard
-            latent = torch.randn(2, 64, dtype=torch.bfloat16)
-            head.get_prev_embeddings = lambda ids: latent
-            return head, latent
-
-        prev = torch.tensor([0, 1], dtype=torch.long)
-        head, latent = make_head(npu=True)
-        bias, state = head.step_bias(prev, hidden_states=None, state=None)
-        self.assertIsNone(state)
-        self.assertEqual(bias.dtype, torch.float32)
-        torch.testing.assert_close(
-            bias, latent.float() @ head.markov_w2.weight.float().T
-        )
-
-        # TP-sharded Markov w2 uses the local vocab slice and stays BF16.
-        shard = SimpleNamespace(org_vocab_start=4, org_vocab_end=20)
-        head, latent = make_head(npu=True, shard=shard)
-        bias, _ = head.step_bias(prev, hidden_states=None, state=None)
-        local_w = head.markov_w2.weight[4:20]
-        self.assertEqual(bias.dtype, torch.bfloat16)
-        torch.testing.assert_close(
-            bias, (latent.float() @ local_w.float().T).bfloat16()
-        )
-
-        # Non-NPU fallback keeps the original BF16/FP32 behavior.
-        head, latent = make_head(npu=False)
-        bias, _ = head.step_bias(prev, hidden_states=None, state=None)
-        self.assertEqual(bias.dtype, torch.float32)
-        torch.testing.assert_close(bias, (latent @ head.markov_w2.weight.T).float())
-        head, latent = make_head(npu=False, shard=shard)
-        bias, _ = head.step_bias(prev, hidden_states=None, state=None)
-        self.assertEqual(bias.dtype, torch.bfloat16)
-
-        # NPU flag set but weight shape ineligible falls back to FP32.
-        head, latent = make_head(npu=True)
-        head.markov_w2 = torch.nn.Linear(64, 15, bias=False).to(torch.bfloat16)
-        bias = head.project_bias(latent)
-        self.assertEqual(bias.dtype, torch.float32)
-        torch.testing.assert_close(bias, (latent @ head.markov_w2.weight.T).float())
-
-        # The DSpark draft LM head uses the native BF16 epilogue too.
         lm_head = torch.nn.Linear(64, 128, bias=False).to(torch.bfloat16)
         x = torch.randn(2, 64, dtype=torch.bfloat16)
         with patch.object(deepseek_v4_dspark, "_is_npu", True):
-            logits = _project_dspark_lm_head(
+            logits = deepseek_v4_dspark._project_dspark_lm_head(
                 x,
                 lm_head,
                 use_fp32_lm_head=False,
@@ -1010,88 +730,7 @@ class TestDSV41DeepGemm(CustomTestCase):
                     rows = torch.empty(m, 6144, device="meta")
                     self.assertEqual(engram.Engram.project_wkv(layer, rows), path)
 
-    def test_v41f_activation_scale_pack_t1_and_batched(self):
-        from sglang.srt.models.deepseek_v4 import _pack_v41f_activation_scale
 
-        raw1 = torch.arange(1 * 8 * 64 * 2, dtype=torch.uint8).reshape(1, 8, 64, 2)
-        packed1 = _pack_v41f_activation_scale(raw1)
-        self.assertEqual(tuple(packed1.shape), (1, 8, 64))
-        self.assertEqual(packed1.dtype, torch.int16)
-        self.assertEqual(packed1.stride(), (1, 64, 1))
-        self.assertEqual(packed1.permute(1, 0, 2).stride(), (64, 1, 1))
-        torch.testing.assert_close(packed1, raw1.view(torch.int16).squeeze(-1))
-
-        raw4 = torch.arange(4 * 8 * 64 * 2, dtype=torch.uint8).reshape(4, 8, 64, 2)
-        packed4 = _pack_v41f_activation_scale(raw4)
-        self.assertEqual(tuple(packed4.shape), (4, 8, 64))
-        self.assertEqual(packed4.stride(), (1, 64 * 4, 4))
-        torch.testing.assert_close(packed4, raw4.view(torch.int16).squeeze(-1))
-
-    def test_v41f_einsum_uses_deepgemm_wo_b_and_falls_back(self):
-        from sglang.srt.models import deepseek_v4
-
-        layer = self._make_v41f_layer(raw=False)
-        layer._get_npu_rope_position_cache = lambda *a, **k: (None, None)
-        layer._v41f_deep_gemm = sys.modules["deep_gemm"]
-        layer._v41f_wv = (torch.empty(1), torch.empty(1))
-        o_w = torch.empty(5120, 8192, dtype=torch.float8_e4m3fn)
-        o_sf = torch.empty_strided((5120, 128), (1, 5120), dtype=torch.int16)
-        layer._v41f_o = (o_w, o_sf)
-
-        einsum_calls = []
-        fp8_calls = []
-        quant_mm_calls = []
-
-        def fake_einsum(expr, a, b, d, **kwargs):
-            einsum_calls.append((expr, a[1].stride(), d[1].stride()))
-            d[0].zero_()
-            d[1].zero_()
-
-        def fake_fp8(a, b, out, **kwargs):
-            fp8_calls.append((tuple(a[0].shape), tuple(a[1].shape), a[1].stride()))
-            out.fill_(1.5)
-
-        fake_quant_ops = SimpleNamespace(
-            dynamic_mx_quant=lambda x, **kw: (
-                torch.zeros(x.shape, dtype=torch.float8_e4m3fn),
-                torch.zeros(
-                    x.shape[0], x.shape[1], x.shape[2] // 64, 2, dtype=torch.uint8
-                ),
-            )
-        )
-        fake_matmul_ops = SimpleNamespace(
-            quant_matmul=lambda *a, **kw: (
-                quant_mm_calls.append(a[0].shape)
-                or torch.full((a[0].shape[0], 5120), 2.5, dtype=torch.bfloat16)
-            )
-        )
-        layer._v41f_fp8_gemm_nt = fake_fp8
-        layer._v41f_deep_gemm.fp8_einsum = fake_einsum
-
-        o_in = torch.zeros(3, 64, 512, dtype=torch.bfloat16)
-        pos = torch.arange(3, dtype=torch.long)
-        with (
-            patch.object(
-                deepseek_v4.Dsv4NpuRoPE,
-                "apply_rotary_mul_inplace",
-                lambda *a, **k: None,
-            ),
-            patch.object(deepseek_v4, "npu_quant_ops", fake_quant_ops, create=True),
-            patch.object(deepseek_v4, "npu_matmul_ops", fake_matmul_ops, create=True),
-            patch.object(torch, "float8_e8m0fnu", torch.uint8, create=True),
-        ):
-            y_dg = layer._project_wv_o_einsum(o_in, pos, SimpleNamespace())
-            self.assertEqual(len(einsum_calls), 1)
-            self.assertEqual(len(fp8_calls), 1)
-            self.assertEqual(len(quant_mm_calls), 0)
-            self.assertEqual(fp8_calls[0], ((3, 8192), (3, 128), (1, 3)))
-            self.assertEqual(y_dg[0, 0].item(), 1.5)
-
-            layer._v41f_o = None
-            layer._v41f_fp8_gemm_nt = None
-            y_fb = layer._project_wv_o_einsum(o_in, pos, SimpleNamespace())
-            self.assertEqual(len(quant_mm_calls), 1)
-            self.assertEqual(y_fb[0, 0].item(), 2.5)
 
     def test_logits_processor_all_gather_uses_native_bf16_epilogue(self):
         vendor = sys.modules["deep_gemm"]
@@ -1137,34 +776,14 @@ class TestDSV41DeepGemm(CustomTestCase):
             weight=torch.empty(128, 64, dtype=torch.bfloat16, device="meta")
         )
         model._use_npu_bf16_lm_head = True
-        markov = torch.nn.Module()
-        markov._use_npu_bf16_lm_head = True
-        markov._opt_markov_w2_bf16 = True
-        markov._tp_shard = SimpleNamespace(org_vocab_start=4, org_vocab_end=20)
-        markov.markov_w2 = SimpleNamespace(
-            weight=torch.empty(32, 64, dtype=torch.bfloat16, device="meta")
-        )
-        model.markov_head = markov
 
         with envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(True):
             with patch.dict(os.environ, {"LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "1"}):
                 precompile_dsv41_projections(model, barrier=False)
         shapes = {(item[0][1], item[1], item[2]) for item in recorded}
-        self.assertEqual(
-            shapes, {(64, (128, 64), torch.bfloat16), (64, (16, 64), torch.bfloat16)}
-        )
+        self.assertEqual(shapes, {(64, (128, 64), torch.bfloat16)})
         self.assertEqual({item[2] for item in recorded}, {torch.bfloat16})
 
-        # Without a TP shard the unsharded Markov path keeps FP32 output.
-        recorded.clear()
-        markov._tp_shard = None
-        with envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(True):
-            with patch.dict(os.environ, {"LOCAL_RANK": "0", "LOCAL_WORLD_SIZE": "1"}):
-                precompile_dsv41_projections(model, barrier=False)
-        shapes = {(item[0][1], item[1], item[2]) for item in recorded}
-        self.assertEqual(
-            shapes, {(64, (128, 64), torch.bfloat16), (64, (32, 64), torch.float32)}
-        )
 
     def test_precompile_dsv41_projections_dry_run_and_sharding(self):
         from sglang.srt.environ import envs
@@ -1190,15 +809,6 @@ class TestDSV41DeepGemm(CustomTestCase):
         vendor.bf16_gemm_nt = lambda a, b, d: recorded.append(
             ("bf16", dry_flag, tuple(a.shape), tuple(b.shape), d.dtype)
         )
-        vendor.fp8_einsum = lambda expr, a, b, d, **kw: recorded.append(
-            ("einsum", dry_flag, tuple(a[0].shape), d[1].stride())
-        )
-        vendor.experimental = SimpleNamespace(
-            v41f_wv_o_proj=lambda x, wv, o, y: recorded.append(
-                ("v41f", dry_flag, tuple(x[0].shape), x[1].stride())
-            )
-        )
-
         model = torch.nn.Module()
         proj = torch.nn.Module()
         proj._npu_deepgemm_weight = (
@@ -1215,12 +825,6 @@ class TestDSV41DeepGemm(CustomTestCase):
             use_fp32_lm_head=False,
             use_fp32_lm_head_output=False,
         )
-        attn = torch.nn.Module()
-        attn.use_v41f_wv_o_proj = True
-        attn.use_v41f_fp8_einsum = True
-        attn._v41f_o = (torch.empty(1), torch.empty(1))
-        model.attn = attn
-
         with envs.SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE.override(False):
             self.assertEqual(precompile_dsv41_projections(model), 0)
             self.assertEqual(dry_states, [])
@@ -1233,8 +837,6 @@ class TestDSV41DeepGemm(CustomTestCase):
             self.assertTrue(all(item[1] for item in recorded))
             self.assertIn("fp8", {item[0] for item in recorded})
             self.assertIn("bf16", {item[0] for item in recorded})
-            self.assertIn("v41f", {item[0] for item in recorded})
-            self.assertIn("einsum", {item[0] for item in recorded})
             bf16_dtypes = {item[4] for item in recorded if item[0] == "bf16"}
             self.assertEqual(bf16_dtypes, {torch.bfloat16})
 

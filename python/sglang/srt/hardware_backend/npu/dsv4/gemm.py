@@ -39,7 +39,7 @@ def mark_derived_weight_cache(module, active: bool) -> None:
 
 
 def projection_enabled(
-    config, *, projection: Literal["lm_head", "wq_b", "engram", "dspark_main"]
+    config, *, projection: Literal["lm_head", "wq_b", "engram"]
 ) -> bool:
     from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 
@@ -47,7 +47,6 @@ def projection_enabled(
         "lm_head": envs.SGLANG_NPU_DSV41_BF16_LM_HEAD,
         "wq_b": envs.SGLANG_NPU_DSV41_FP8_WQ_B,
         "engram": envs.SGLANG_NPU_DSV41_FP8_ENGRAM,
-        "dspark_main": envs.SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ,
     }[projection]
     if not (
         flag.get()
@@ -363,7 +362,6 @@ def can_use_bf16_head(x, weight) -> bool:
     )
 
 
-_V41F_DECODE_MS = tuple(range(16, 273, 16))
 _FP8_GEMM_MS = (
     1,
     16,
@@ -486,29 +484,6 @@ def _collect_bf16_precompile_shapes(model) -> set[tuple[int, int, torch.dtype]]:
             shapes.add(
                 (int(lm_weight.shape[0]), int(lm_weight.shape[1]), torch.bfloat16)
             )
-
-    markov = getattr(model, "markov_head", None)
-    if (
-        markov is not None
-        and getattr(model, "lm_head", None) is not None
-        and getattr(markov, "_use_npu_bf16_lm_head", False)
-        and getattr(markov, "_opt_markov_w2_bf16", False)
-    ):
-        # A shared-vocab DSpark draft configures its lm_head and TP shard in
-        # attach_shared_modules(); skipping until then avoids compiling the
-        # unsharded shape.
-        shard = getattr(markov, "_tp_shard", None)
-        w2 = getattr(getattr(markov, "markov_w2", None), "weight", None)
-        if torch.is_tensor(w2) and w2.dtype == torch.bfloat16 and w2.ndim == 2:
-            n_rows = (
-                int(shard.org_vocab_end - shard.org_vocab_start)
-                if shard is not None
-                else int(w2.shape[0])
-            )
-            k_cols = int(w2.shape[1])
-            out_dtype = torch.bfloat16 if shard is not None else torch.float32
-            if n_rows > 0 and n_rows % 16 == 0 and k_cols % 64 == 0:
-                shapes.add((n_rows, k_cols, out_dtype))
     return shapes
 
 
@@ -531,9 +506,6 @@ def precompile_dsv41_projections(model, *, barrier: bool = True) -> int:
         return 0
 
     fp8_shapes: set[tuple[int, int]] = set()
-    has_v41f_decode = False
-    has_v41f_einsum = False
-    has_v41f_o = False
     for module in model.modules():
         prepared = getattr(module, "_npu_deepgemm_weight", None)
         if (
@@ -543,20 +515,9 @@ def precompile_dsv41_projections(model, *, barrier: bool = True) -> int:
             and prepared[0].ndim == 2
         ):
             fp8_shapes.add((int(prepared[0].shape[0]), int(prepared[0].shape[1])))
-        if getattr(module, "use_v41f_wv_o_proj", False):
-            has_v41f_decode = True
-        if getattr(module, "use_v41f_fp8_einsum", False):
-            has_v41f_einsum = True
-        if getattr(module, "_v41f_o", None) is not None:
-            has_v41f_o = True
 
     fp8_gemm_nt = getattr(deep_gemm, "fp8_gemm_nt", None)
     bf16_gemm_nt = getattr(deep_gemm, "bf16_gemm_nt", None)
-    fp8_einsum = getattr(deep_gemm, "fp8_einsum", None)
-    v41f_op = getattr(getattr(deep_gemm, "experimental", None), "v41f_wv_o_proj", None)
-
-    if has_v41f_einsum and has_v41f_o and callable(fp8_gemm_nt):
-        fp8_shapes.add((5120, 8192))
     bf16_shapes = _collect_bf16_precompile_shapes(model)
 
     graph_bs = _configured_graph_bs()
@@ -599,75 +560,6 @@ def precompile_dsv41_projections(model, *, barrier: bool = True) -> int:
                     bf16_gemm_nt(a, b, d)
 
                 jobs.append(_job_bf16)
-
-    if has_v41f_decode and callable(v41f_op):
-        for m in _V41F_DECODE_MS:
-
-            def _job_v41f(m=m):
-                x = (
-                    torch.empty((m, 8, 4096), dtype=torch.float8_e4m3fn, device="meta"),
-                    torch.empty_strided(
-                        (m, 8, 64), (1, 64 * m, m), dtype=torch.int16, device="meta"
-                    ),
-                )
-                wv = (
-                    torch.empty(
-                        (8, 1024, 4096), dtype=torch.float8_e4m3fn, device="meta"
-                    ),
-                    torch.empty_strided(
-                        (8, 1024, 64),
-                        (64 * 1024, 1, 1024),
-                        dtype=torch.int16,
-                        device="meta",
-                    ),
-                )
-                o_w = (
-                    torch.empty((5120, 8192), dtype=torch.float8_e4m3fn, device="meta"),
-                    torch.empty_strided(
-                        (5120, 128), (1, 5120), dtype=torch.int16, device="meta"
-                    ),
-                )
-                y = torch.empty((m, 5120), dtype=torch.bfloat16, device="meta")
-                v41f_op(x, wv, o_w, y)
-
-            jobs.append(_job_v41f)
-
-    if has_v41f_einsum and callable(fp8_einsum):
-        for m in fp8_ms:
-
-            def _job_einsum(m=m):
-                x = (
-                    torch.empty((m, 8, 4096), dtype=torch.float8_e4m3fn, device="meta"),
-                    torch.empty_strided(
-                        (m, 8, 64), (1, 64 * m, m), dtype=torch.int16, device="meta"
-                    ),
-                )
-                wv = (
-                    torch.empty(
-                        (8, 1024, 4096), dtype=torch.float8_e4m3fn, device="meta"
-                    ),
-                    torch.empty_strided(
-                        (8, 1024, 64),
-                        (64 * 1024, 1, 1024),
-                        dtype=torch.int16,
-                        device="meta",
-                    ),
-                )
-                mid_fp8 = torch.empty(
-                    (m, 8, 1024), dtype=torch.float8_e4m3fn, device="meta"
-                )
-                mid_sf = torch.empty_strided(
-                    (m, 128), (1, m), dtype=torch.int16, device="meta"
-                )
-                fp8_einsum(
-                    "bhr,hdr->bhd",
-                    x,
-                    wv,
-                    (mid_fp8, mid_sf),
-                    recipe=(1, 1, 32),
-                )
-
-            jobs.append(_job_einsum)
 
     shard_rank, shard_world, barrier_group = _resolve_precompile_sharding()
     my_jobs = jobs[shard_rank::shard_world]

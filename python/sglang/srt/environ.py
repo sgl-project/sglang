@@ -1487,26 +1487,12 @@ class Envs:
     # Requantization is lossy (128x128 FP32 scales -> 1x32 UE8M0): enable
     # explicitly for performance after validating workload accuracy.
     SGLANG_NPU_ARCH35_REQUANT_BLOCK_FP8 = EnvBool(False)
-    # V4.1-Flash DeepGEMM attention WV+O master switch for the fixed geometry
-    # (attn_tp == 1, 8 groups, 32-core budget, UE8M0 FP8 weights). Opt in
-    # because the fused intermediate MXFP8 rounding differs from CANN.
-    SGLANG_NPU_V41F_WV_O_PROJ = EnvBool(False)
-    # Prefill sub-switch: use deep_gemm.fp8_einsum for WV in EXTEND mode when
-    # the master switch above is on. Requires a DeepGEMM build that provides
-    # fp8_einsum + transform_sf_into_required_layout.
-    SGLANG_NPU_V41F_FP8_EINSUM = EnvBool(True)
     # DSV4.1-Flash on Ascend 950: BF16 -> FP32 vocabulary projections and
     # standalone MXFP8 WQ-B GEMMs. Set before loading; 0 restores CANN matmul.
     SGLANG_NPU_DSV41_BF16_LM_HEAD = EnvBool(True)
-    # Small-K DSpark Markov W2 projection is slower under DeepGEMM on Ascend
-    # 950; keep CANN by default unless explicitly enabled.
-    SGLANG_NPU_DSV41_BF16_MARKOV_W2 = EnvBool(False)
     SGLANG_NPU_DSV41_FP8_WQ_B = EnvBool(True)
     # Engram WKV projection before attention (Flash layers 1 and 14).
     SGLANG_NPU_DSV41_FP8_ENGRAM = EnvBool(True)
-    # DSpark stage-0 (15360 -> 5120): packing the activation scales
-    # outweighs the GEMM benefit on Ascend 950. Keep an opt-in for tuning.
-    SGLANG_NPU_DSV41_FP8_DSPARK_MAIN_PROJ = EnvBool(False)
     # Parallel dry-run DeepGEMM JIT precompile at model load (meta tensors,
     # sharded across TP ranks) to avoid serving-time bisheng compile stalls.
     SGLANG_NPU_DSV41_DEEPGEMM_PRECOMPILE = EnvBool(True)

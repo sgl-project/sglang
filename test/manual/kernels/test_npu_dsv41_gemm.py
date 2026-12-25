@@ -121,10 +121,7 @@ def check_model_entrypoints():
     from sglang.srt.layers.engram import Engram
     from sglang.srt.layers.logits_processor import LogitsProcessor
     from sglang.srt.models.deepseek_v4 import MqaAttentionBase
-    from sglang.srt.models.deepseek_v4_dspark import (
-        DeepseekV4ForCausalLMDSpark,
-        DSparkV4MarkovHead,
-    )
+    from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
 
     def shell(cls):
         instance = cls.__new__(cls)
@@ -155,12 +152,6 @@ def check_model_entrypoints():
     draft._use_npu_bf16_lm_head = True
     draft._opt_markov_w2_tp_shard = True
     accuracy(draft._logits_from_x_post_hc(x), reference)
-
-    markov = shell(DSparkV4MarkovHead)
-    markov.markov_w2 = head
-    markov._opt_markov_w2_bf16 = True
-    markov._use_npu_bf16_lm_head = True
-    accuracy(markov.project_bias(x), reference)
 
     attention = shell(MqaAttentionBase)
     attention._npu_fp8_wq_b = True
@@ -196,41 +187,6 @@ def check_model_entrypoints():
     graph.replay()
     torch.npu.synchronize()
     torch.testing.assert_close(result, expected)
-    # Exercise stage-0's real main_proj -> main_norm entry, including replay
-    # with changed inputs and rebuilding the prepared weights after a reload.
-    stage.main_proj = SimpleNamespace(
-        weight=qw.T,
-        weight_scale_inv=sf.transpose(0, 1),
-        input_size=256,
-        output_size=128,
-    )
-    stage.main_norm = torch.nn.RMSNorm(128, device="npu", dtype=x.dtype)
-    draft._use_npu_fp8_main_proj = True
-    draft.setup_npu_main_proj()
-    expected = stage.main_norm(apply_fp8_projection(stage.main_proj, x)[0])
-    torch.testing.assert_close(
-        stage.main_norm(draft._project_main_hidden(x, False)), expected
-    )
-    torch.testing.assert_close(
-        stage.main_norm(draft._project_main_hidden(x1, False)),
-        stage.main_norm(apply_fp8_projection(stage.main_proj, x1)[0]),
-    )
-    graph, result = capture(
-        lambda: stage.main_norm(draft._project_main_hidden(x, False))
-    )
-    x.mul_(0.5)
-    expected = stage.main_norm(draft._project_main_hidden(x, False)).clone()
-    graph.replay()
-    torch.npu.synchronize()
-    torch.testing.assert_close(result, expected)
-    draft._use_npu_fp8_main_proj = False
-    draft.setup_npu_main_proj()
-    assert stage.main_proj._npu_deepgemm_weight is None
-    draft._use_npu_fp8_main_proj = True
-    draft.setup_npu_main_proj()
-    torch.testing.assert_close(
-        stage.main_norm(draft._project_main_hidden(x, False)), expected
-    )
     print(json.dumps({"model_entrypoints": "passed"}), flush=True)
 
 
@@ -262,12 +218,10 @@ def main():
         for rows in args.rows:
             for name, n, k, fp8 in (
                 ("target_and_draft_lm_head", 129280, 5120, False),
-                ("draft_markov_w2", 129280, 256, False),
                 ("attention_wq_b", 32768, 1280, True),
                 ("indexer_wq_b", 4096, 1280, True),
                 ("fused_attention_indexer_wq_b", 36864, 1280, True),
                 ("engram_wkv_layers_1_14", 25600, 6144, True),
-                ("dspark_main_proj", 5120, 15360, True),
             ):
                 check_case(name, rows, n, k, args.iters, fp8)
 
