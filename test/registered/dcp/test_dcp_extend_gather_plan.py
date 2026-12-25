@@ -118,7 +118,7 @@ class TestAscendGQADCPValidation(CustomTestCase):
                 self._model_config(),
             )
 
-    def test_comm_backend_default_selects_a2a_for_ascend_gqa_only(self):
+    def test_comm_backend_default_selects_a2a_for_ascend(self):
         platform = SimpleNamespace(
             is_cuda=False, is_hip=False, is_xpu=False, is_npu=True
         )
@@ -126,20 +126,10 @@ class TestAscendGQADCPValidation(CustomTestCase):
         with (
             patch.object(arg_overrides, "get_platform", return_value=platform),
             patch.object(arg_overrides, "is_fi_a2a_supported", return_value=False),
-            patch.object(arg_overrides, "use_mla_backend", return_value=False),
         ):
             self.assertEqual(
                 arg_overrides._dcp_comm_backend_default(view),
                 {"dcp_comm_backend": "a2a"},
-            )
-        with (
-            patch.object(arg_overrides, "get_platform", return_value=platform),
-            patch.object(arg_overrides, "is_fi_a2a_supported", return_value=False),
-            patch.object(arg_overrides, "use_mla_backend", return_value=True),
-        ):
-            self.assertEqual(
-                arg_overrides._dcp_comm_backend_default(view),
-                {"dcp_comm_backend": "ag_rs"},
             )
 
 
