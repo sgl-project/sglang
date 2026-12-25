@@ -7,6 +7,7 @@ import torch
 
 from sglang.kernels.ops.sampling.topk import radix_topk
 from sglang.kernels.ops.speculative.reject_sampling import (
+    chain_speculative_sampling_torch,
     chain_speculative_sampling_triton,
 )
 from sglang.kernels.ops.speculative.top_p_mass import top_p_for_top_k_support
@@ -17,6 +18,7 @@ from sglang.srt.speculative.dflash_utils import (
     build_speculative_verify_target_probs,
 )
 from sglang.srt.speculative.spec_utils import fast_sample
+from sglang.srt.utils import is_cpu
 
 _SPARSE_TOP_K_LIMIT = 128
 _FUSED_TOP_P_MASS = envs.SGLANG_OPT_SPEC_FUSED_TOP_P_MASS.get()
@@ -44,7 +46,7 @@ def _normalize_sparse_topk_probs(
     return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, disable=is_cpu())
 def _sparse_rejection_from_support(
     candidates: torch.Tensor,
     target_ids: torch.Tensor,
@@ -172,7 +174,7 @@ def _build_sparse_target_support_tensors(
     )
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, disable=is_cpu())
 def _sparse_target_support_from_topk(
     *,
     topk_logits: torch.Tensor,
@@ -329,7 +331,15 @@ def _build_dense_probs(
 
 def _sample_from_dense_probs(probs: torch.Tensor) -> torch.Tensor:
     """Sample one token from every dense distribution row."""
-    _, token_ids = fast_sample(probs.flatten(0, 1))
+    rows = probs.flatten(0, 1)
+    if rows.is_cpu:
+        # fast_sample draws a variate per vocabulary entry, serially on CPU.
+        cdf = rows.cumsum(dim=-1)
+        coins = torch.rand(len(rows), 1) * cdf[:, -1:]
+        token_ids = torch.searchsorted(cdf, coins, right=True)
+        token_ids.clamp_(max=rows.size(-1) - 1)
+    else:
+        _, token_ids = fast_sample(rows)
     return token_ids.view(probs.shape[:2])
 
 
@@ -377,7 +387,12 @@ def _run_dense_rejection(
         draft_token_num=forward_width,
         device=next_token_logits.device,
     )
-    chain_speculative_sampling_triton(
+    sample_chain = (
+        chain_speculative_sampling_torch
+        if candidates.is_cpu
+        else chain_speculative_sampling_triton
+    )
+    sample_chain(
         predicts=predicts,
         accept_index=accept_index,
         accept_token_num=accepted_counts,
@@ -385,7 +400,7 @@ def _run_dense_rejection(
         retrive_index=retrieve_index,
         retrive_next_token=retrieve_next_token,
         retrive_next_sibling=retrieve_next_sibling,
-        uniform_samples=accept_uniforms,
+        uniform_samples=accept_uniforms[:, :-1],
         uniform_samples_for_final_sampling=final_uniforms,
         target_probs=target_probs,
         draft_probs=draft_distribution.probs,

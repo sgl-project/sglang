@@ -1270,7 +1270,7 @@ def compute_dflash_sampling_correct_drafts_and_bonus(
     return correct_len, bonus
 
 
-@torch.compile(dynamic=True)
+@torch.compile(dynamic=True, disable=is_cpu())
 def _adjust_top_p_for_top_k(
     scaled_topk_logits: torch.Tensor,
     full_logits: torch.Tensor,
