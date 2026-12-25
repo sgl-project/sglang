@@ -24,7 +24,9 @@ from transformers.processing_utils import Unpack
 from transformers.utils import TransformersKwargs, can_return_tuple
 from transformers.utils.deprecation import deprecate_kwarg
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.layers.layernorm import RMSNorm
 
 from .generation_graph import (
@@ -51,6 +53,11 @@ except ImportError:  # pragma: no cover - exercised only in CPU-only / no-flash 
     flash_attn_func = None  # type: ignore
     _HAS_FLASH_ATTN = False
 
+
+_logger = init_logger(__name__)
+_SENSENOVA_QKNORM_3D_ROPE_GATE = BitExactFusionGate(
+    "SenseNova QK-Norm 3D RoPE", per_signature=True
+)
 
 # Attention backend dispatch.
 #
@@ -115,35 +122,47 @@ def _sdpa_attn_func(
     softmax_scale=None,
     causal: bool = False,
     attention_mask: Optional[torch.Tensor] = None,
+    input_layout: str = "BSND",
 ):
     """Drop-in SDPA fallback for ``flash_attn_func``.
 
-    ``flash_attn_func`` expects q/k/v in layout ``[B, S, H, D]`` and returns
-    ``[B, S_q, H_q, D]``. ``torch.nn.functional.scaled_dot_product_attention``
-    expects ``[B, H, S, D]``; we transpose in and out.
-
-    ``flash_attn_func`` natively handles Grouped-Query Attention (GQA) where
-    ``H_q > H_kv``. Plain ``scaled_dot_product_attention`` only supports that
-    via the ``enable_gqa=True`` kwarg (torch >= 2.5). For broader compatibility
-    we just materialize the repeat manually when needed.
+    Accepts either ``BSND`` ``[B, S, H, D]`` or zero-copy ``BNSD`` ``[B, H, S, D]``
+    inputs and always returns ``[B, S_q, H_q, D]``. Uses native ``enable_gqa=True``
+    when available (PyTorch >= 2.5) to avoid materializing repeated K/V buffers.
     """
-    q_bhsd = q.transpose(1, 2)
-    k_bhsd = k.transpose(1, 2)
-    v_bhsd = v.transpose(1, 2)
+    if input_layout == "BNSD":
+        q_bhsd, k_bhsd, v_bhsd = q, k, v
+    else:
+        q_bhsd = q.transpose(1, 2)
+        k_bhsd = k.transpose(1, 2)
+        v_bhsd = v.transpose(1, 2)
 
     h_q = q_bhsd.shape[1]
     h_kv = k_bhsd.shape[1]
-    if h_q != h_kv:
-        if h_q % h_kv != 0:
-            raise ValueError(
-                f"Cannot broadcast key/value heads ({h_kv}) to query heads ({h_q}): not divisible."
-            )
-        n_rep = h_q // h_kv
-        k_bhsd = k_bhsd.repeat_interleave(n_rep, dim=1)
-        v_bhsd = v_bhsd.repeat_interleave(n_rep, dim=1)
+    use_gqa = h_q != h_kv
+    if use_gqa and h_q % h_kv != 0:
+        raise ValueError(
+            f"Cannot broadcast key/value heads ({h_kv}) to query heads ({h_q}): not divisible."
+        )
 
-    # SDPA does not support an explicit `scale` argument on older torch
-    # versions; fall back to the manual path in that case.
+    if use_gqa:
+        try:
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q_bhsd,
+                k_bhsd,
+                v_bhsd,
+                attn_mask=attention_mask,
+                dropout_p=dropout_p,
+                is_causal=causal,
+                scale=softmax_scale,
+                enable_gqa=True,
+            )
+            return out.transpose(1, 2).contiguous()
+        except TypeError:
+            n_rep = h_q // h_kv
+            k_bhsd = k_bhsd.repeat_interleave(n_rep, dim=1)
+            v_bhsd = v_bhsd.repeat_interleave(n_rep, dim=1)
+
     try:
         out = torch.nn.functional.scaled_dot_product_attention(
             q_bhsd,
@@ -157,23 +176,14 @@ def _sdpa_attn_func(
     except TypeError:
         if softmax_scale is not None:
             q_bhsd = q_bhsd * softmax_scale
-            out = torch.nn.functional.scaled_dot_product_attention(
-                q_bhsd,
-                k_bhsd,
-                v_bhsd,
-                attn_mask=attention_mask,
-                dropout_p=dropout_p,
-                is_causal=causal,
-            )
-        else:
-            out = torch.nn.functional.scaled_dot_product_attention(
-                q_bhsd,
-                k_bhsd,
-                v_bhsd,
-                attn_mask=attention_mask,
-                dropout_p=dropout_p,
-                is_causal=causal,
-            )
+        out = torch.nn.functional.scaled_dot_product_attention(
+            q_bhsd,
+            k_bhsd,
+            v_bhsd,
+            attn_mask=attention_mask,
+            dropout_p=dropout_p,
+            is_causal=causal,
+        )
     return out.transpose(1, 2).contiguous()
 
 
@@ -223,11 +233,24 @@ def _flash_or_sdpa(
             sparse_mode=0,
         )
         return out.transpose(1, 2).contiguous()
-    if input_layout != "BSND":
-        raise RuntimeError("BNSD attention input requires the NPU FIA path")
+    if input_layout not in ("BSND", "BNSD"):
+        raise ValueError(f"Unsupported attention input layout: {input_layout}")
+    if (
+        input_layout == "BNSD"
+        and backend == "flash"
+        and q.device.type == "cuda"
+        and attention_mask is None
+    ):
+        q = q.transpose(1, 2).contiguous()
+        k = k.transpose(1, 2).contiguous()
+        v = v.transpose(1, 2).contiguous()
+        input_layout = "BSND"
+
+    seq_dim = 2 if input_layout == "BNSD" else 1
     if actual_seq_lengths_kv is not None:
-        batch_size, query_length = q.shape[:2]
-        padded_key_length = k.shape[1]
+        batch_size = q.shape[0]
+        query_length = q.shape[seq_dim]
+        padded_key_length = k.shape[seq_dim]
         prefix_width = padded_key_length - query_length
         if len(actual_seq_lengths_kv) != batch_size:
             raise ValueError(
@@ -242,6 +265,7 @@ def _flash_or_sdpa(
                 softmax_scale=softmax_scale,
                 causal=causal,
                 attention_mask=attention_mask,
+                input_layout=input_layout,
             )
         outputs = []
         for batch_index, total_length in enumerate(actual_seq_lengths_kv):
@@ -254,6 +278,21 @@ def _flash_or_sdpa(
             if total_length == padded_key_length:
                 compact_k = k[batch_index : batch_index + 1]
                 compact_v = v[batch_index : batch_index + 1]
+            elif input_layout == "BNSD":
+                compact_k = torch.cat(
+                    (
+                        k[batch_index : batch_index + 1, :, :prefix_length],
+                        k[batch_index : batch_index + 1, :, prefix_width:],
+                    ),
+                    dim=2,
+                )
+                compact_v = torch.cat(
+                    (
+                        v[batch_index : batch_index + 1, :, :prefix_length],
+                        v[batch_index : batch_index + 1, :, prefix_width:],
+                    ),
+                    dim=2,
+                )
             else:
                 compact_k = torch.cat(
                     (
@@ -278,6 +317,7 @@ def _flash_or_sdpa(
                     softmax_scale=softmax_scale,
                     causal=causal,
                     attention_mask=attention_mask,
+                    input_layout=input_layout,
                 )
             )
         return torch.cat(outputs, dim=0)
@@ -297,6 +337,7 @@ def _flash_or_sdpa(
         softmax_scale=softmax_scale,
         causal=causal,
         attention_mask=attention_mask,
+        input_layout=input_layout,
     )
 
 
@@ -644,6 +685,113 @@ class Qwen3RotaryEmbedding(nn.Module):
         return cos.to(dtype=x.dtype), sin.to(dtype=x.dtype)
 
 
+def _precompute_3d_rope(
+    attn: "Qwen3Attention",
+    hidden_states: torch.Tensor,
+    indexes: Optional[torch.LongTensor],
+):
+    if indexes is None:
+        return None
+    cos_t, sin_t = attn.rotary_emb(hidden_states, position_ids_from_indexes(indexes, 0))
+    cos_h, sin_h = attn.rotary_emb_hw(
+        hidden_states, position_ids_from_indexes(indexes, 1)
+    )
+    cos_w, sin_w = attn.rotary_emb_hw(
+        hidden_states, position_ids_from_indexes(indexes, 2)
+    )
+    return (cos_t, sin_t, cos_h, sin_h, cos_w, sin_w)
+
+
+def _norm_has_no_hooks(norm: nn.Module) -> bool:
+    return not (
+        getattr(norm, "_forward_hooks", None)
+        or getattr(norm, "_forward_pre_hooks", None)
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+    )
+
+
+def _can_use_fused_qknorm_3d_rope(
+    attn: "Qwen3Attention",
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cos_t: torch.Tensor,
+    sin_t: torch.Tensor,
+    cos_h: torch.Tensor,
+    sin_h: torch.Tensor,
+    cos_w: torch.Tensor,
+    sin_w: torch.Tensor,
+) -> bool:
+    if (
+        not q.is_cuda
+        or torch.version.hip is not None
+        or q.dtype is not torch.bfloat16
+        or k.dtype is not torch.bfloat16
+        or v.dtype is not torch.bfloat16
+        or torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
+        or q.ndim != 4
+        or k.ndim != 4
+        or v.ndim != 4
+        or q.shape[-1] != 128
+        or k.shape[-1] != 128
+        or v.shape[-1] != 128
+        or q.shape[:2] != k.shape[:2]
+        or k.shape != v.shape
+        or q.numel() == 0
+    ):
+        return False
+    b, s = q.shape[0], q.shape[1]
+    if not (
+        cos_t.is_cuda
+        and sin_t.is_cuda
+        and cos_h.is_cuda
+        and sin_h.is_cuda
+        and cos_w.is_cuda
+        and sin_w.is_cuda
+        and cos_t.dtype is torch.bfloat16
+        and sin_t.dtype is torch.bfloat16
+        and cos_h.dtype is torch.bfloat16
+        and sin_h.dtype is torch.bfloat16
+        and cos_w.dtype is torch.bfloat16
+        and sin_w.dtype is torch.bfloat16
+        and cos_t.is_contiguous()
+        and sin_t.is_contiguous()
+        and cos_h.is_contiguous()
+        and sin_h.is_contiguous()
+        and cos_w.is_contiguous()
+        and sin_w.is_contiguous()
+        and cos_t.shape == sin_t.shape == (b, s, 64)
+        and cos_h.shape == sin_h.shape == (b, s, 32)
+        and cos_w.shape == sin_w.shape == (b, s, 32)
+    ):
+        return False
+    norms = (
+        attn.q_norm_mot_gen,
+        attn.q_norm_hw_mot_gen,
+        attn.k_norm_mot_gen,
+        attn.k_norm_hw_mot_gen,
+    )
+    eps0 = getattr(norms[0], "variance_epsilon", None)
+    for norm in norms:
+        if (
+            not isinstance(norm, RMSNorm)
+            or not norm.cast_x_before_out_mul
+            or not norm.has_weight
+            or norm.variance_size_override is not None
+            or norm.variance_epsilon != eps0
+            or norm.weight.dtype is not torch.bfloat16
+            or norm.weight.device != q.device
+            or norm.weight.shape != (64,)
+            or not norm.weight.is_contiguous()
+            or not _norm_has_no_hooks(norm)
+        ):
+            return False
+    return True
+
+
 class Qwen3Attention(nn.Module):
     """Multi-headed attention from 'Attention Is All You Need' paper"""
 
@@ -941,58 +1089,86 @@ class Qwen3Attention(nn.Module):
         #   q/k/v: [B, S, H, D]
         # -----------------------------
         paired_cfg = kwargs.get("paired_cfg", False)
-        query_states = _generation_projection(
+        q_raw = _generation_projection(
             self.q_proj_mot_gen, hidden_states, paired_cfg
         ).view(hidden_shape)
-        query_states_t, query_states_hw = query_states.chunk(2, dim=-1)
-        query_states_t = self.q_norm_mot_gen(query_states_t).transpose(
-            1, 2
-        )  # [B,H,S,D/2]
-        query_states_hw = self.q_norm_hw_mot_gen(query_states_hw).transpose(1, 2)
-        query_states_h, query_states_w = query_states_hw.chunk(2, dim=-1)
-
-        key_states = _generation_projection(
+        k_raw = _generation_projection(
             self.k_proj_mot_gen, hidden_states, paired_cfg
         ).view(hidden_shape)
-        key_states_t, key_states_hw = key_states.chunk(2, dim=-1)
-        key_states_t = self.k_norm_mot_gen(key_states_t).transpose(1, 2)  # [B,H,S,D/2]
-        key_states_hw = self.k_norm_hw_mot_gen(key_states_hw).transpose(1, 2)
-        key_states_h, key_states_w = key_states_hw.chunk(2, dim=-1)
+        v_raw = _generation_projection(
+            self.v_proj_mot_gen, hidden_states, paired_cfg
+        ).view(hidden_shape)
 
-        value_states = (
-            _generation_projection(self.v_proj_mot_gen, hidden_states, paired_cfg)
-            .view(hidden_shape)
-            .transpose(1, 2)
-        )  # [B,H,S,D]
+        precomputed_rope = kwargs.get("precomputed_rope")
+        if precomputed_rope is not None:
+            cos_t, sin_t, cos_h, sin_h, cos_w, sin_w = precomputed_rope
+        else:
+            cos_t, sin_t = self.rotary_emb(
+                hidden_states, position_ids_from_indexes(indexes, 0)
+            )
+            cos_h, sin_h = self.rotary_emb_hw(
+                hidden_states, position_ids_from_indexes(indexes, 1)
+            )
+            cos_w, sin_w = self.rotary_emb_hw(
+                hidden_states, position_ids_from_indexes(indexes, 2)
+            )
 
-        # RoPE
-        cos_t, sin_t = self.rotary_emb(
-            hidden_states, position_ids_from_indexes(indexes, 0)
-        )
-        query_states_t, key_states_t = apply_rotary_pos_emb(
-            query_states_t, key_states_t, cos_t, sin_t
-        )
+        def _ref_qknorm_rope():
+            qt, qhw = q_raw.chunk(2, dim=-1)
+            qt = self.q_norm_mot_gen(qt).transpose(1, 2)
+            qhw = self.q_norm_hw_mot_gen(qhw).transpose(1, 2)
+            qh, qw = qhw.chunk(2, dim=-1)
+            kt, khw = k_raw.chunk(2, dim=-1)
+            kt = self.k_norm_mot_gen(kt).transpose(1, 2)
+            khw = self.k_norm_hw_mot_gen(khw).transpose(1, 2)
+            kh, kw = khw.chunk(2, dim=-1)
+            vv = v_raw.transpose(1, 2)
+            qt, kt = apply_rotary_pos_emb(qt, kt, cos_t, sin_t)
+            qh, kh = apply_rotary_pos_emb(qh, kh, cos_h, sin_h)
+            qw, kw = apply_rotary_pos_emb(qw, kw, cos_w, sin_w)
+            return (
+                torch.cat([qt, qh, qw], dim=-1),
+                torch.cat([kt, kh, kw], dim=-1),
+                vv,
+            )
 
-        cos_h, sin_h = self.rotary_emb_hw(
-            hidden_states, position_ids_from_indexes(indexes, 1)
-        )
-        query_states_h, key_states_h = apply_rotary_pos_emb(
-            query_states_h, key_states_h, cos_h, sin_h
-        )
+        if _can_use_fused_qknorm_3d_rope(
+            self, q_raw, k_raw, v_raw, cos_t, sin_t, cos_h, sin_h, cos_w, sin_w
+        ):
+            from sglang.kernels.ops.diffusion.rope.sensenova_qknorm_3d_rope_jit import (
+                fused_sensenova_qknorm_3d_rope,
+            )
 
-        cos_w, sin_w = self.rotary_emb_hw(
-            hidden_states, position_ids_from_indexes(indexes, 2)
-        )
-        query_states_w, key_states_w = apply_rotary_pos_emb(
-            query_states_w, key_states_w, cos_w, sin_w
-        )
-
-        # concat along head_dim
-        # query/key current layout: [B, H, S, D]
-        query_states = torch.cat(
-            [query_states_t, query_states_h, query_states_w], dim=-1
-        )
-        key_states = torch.cat([key_states_t, key_states_h, key_states_w], dim=-1)
+            sig = (tuple(q_raw.shape), tuple(k_raw.shape), q_raw.dtype)
+            query_states, key_states, value_states = _SENSENOVA_QKNORM_3D_ROPE_GATE.run(
+                lambda: fused_sensenova_qknorm_3d_rope(
+                    q_raw,
+                    k_raw,
+                    v_raw,
+                    self.q_norm_mot_gen.weight,
+                    self.q_norm_hw_mot_gen.weight,
+                    self.k_norm_mot_gen.weight,
+                    self.k_norm_hw_mot_gen.weight,
+                    cos_t,
+                    sin_t,
+                    cos_h,
+                    sin_h,
+                    cos_w,
+                    sin_w,
+                    float(self.q_norm_mot_gen.variance_epsilon),
+                    True,
+                ),
+                _ref_qknorm_rope,
+                equal=lambda a, b: (
+                    tensors_equal(a[0], b[0])
+                    and tensors_equal(a[1], b[1])
+                    and tensors_equal(a[2], b[2])
+                ),
+                logger=_logger,
+                sig=sig,
+            )
+        else:
+            query_states, key_states, value_states = _ref_qknorm_rope()
 
         if (attend := kwargs.get("graph_attention")) is not None:
             output = attend(
@@ -1297,6 +1473,86 @@ class Qwen3DecoderLayer(GradientCheckpointingLayer):
         hidden_states = residual + hidden_states
         return hidden_states
 
+    def forward_gen_residual(
+        self,
+        hidden_states: torch.Tensor,
+        residual: Optional[torch.Tensor],
+        indexes: Optional[torch.LongTensor] = None,
+        attention_mask: Optional[torch.Tensor] = None,
+        position_ids: Optional[torch.LongTensor] = None,
+        past_key_values: Optional[Cache] = None,
+        use_cache: Optional[bool] = False,
+        cache_position: Optional[torch.LongTensor] = None,
+        **kwargs: Unpack[TransformersKwargs],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Generation block with bit-exact intra- and cross-layer fused add+RMSNorm.
+
+        When ``residual is None`` (layer 0), ``hidden_states`` may be a CUDA graph
+        input buffer, so we keep it read-only until the first attention residual add
+        allocates an internal buffer; all subsequent layers reuse the fused in-place
+        ``RMSNorm(x, residual)`` path safely.
+        """
+        can_fuse = (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and isinstance(self.input_layernorm_mot_gen, RMSNorm)
+            and isinstance(self.post_attention_layernorm_mot_gen, RMSNorm)
+            and _norm_has_no_hooks(self.input_layernorm_mot_gen)
+            and _norm_has_no_hooks(self.post_attention_layernorm_mot_gen)
+        )
+        if residual is None:
+            residual = hidden_states
+            normed = self.input_layernorm_mot_gen(hidden_states)
+            attn_out, _ = self.self_attn(
+                hidden_states=normed,
+                image_gen_indicators=None,
+                exist_non_image_gen_tokens=False,
+                exist_image_gen_tokens=True,
+                indexes=indexes,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                **kwargs,
+            )
+            residual = residual + attn_out
+            normed = self.post_attention_layernorm_mot_gen(residual)
+        else:
+            if can_fuse:
+                normed, residual = self.input_layernorm_mot_gen(hidden_states, residual)
+            else:
+                residual = residual + hidden_states
+                normed = self.input_layernorm_mot_gen(residual)
+            attn_out, _ = self.self_attn(
+                hidden_states=normed,
+                image_gen_indicators=None,
+                exist_non_image_gen_tokens=False,
+                exist_image_gen_tokens=True,
+                indexes=indexes,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                cache_position=cache_position,
+                **kwargs,
+            )
+            if can_fuse:
+                normed, residual = self.post_attention_layernorm_mot_gen(
+                    attn_out, residual
+                )
+            else:
+                residual = residual + attn_out
+                normed = self.post_attention_layernorm_mot_gen(residual)
+
+        if kwargs.get("paired_cfg"):
+            mlp_out = self.mlp_mot_gen(normed, paired_cfg=True)
+        else:
+            mlp_out = self.mlp_mot_gen(normed)
+        return mlp_out, residual
+
     @deprecate_kwarg("past_key_value", new_name="past_key_values", version="4.58")
     def forward(
         self,
@@ -1520,6 +1776,29 @@ class Qwen3Model(Qwen3PreTrainedModel):
             hidden_states = runner.predict(
                 hidden_states, indexes, past_key_values, warmup
             )
+        elif not exist_non_image_gen_tokens and exist_image_gen_tokens:
+            layers = self.layers[: self.config.num_hidden_layers]
+            precomputed_rope = (
+                _precompute_3d_rope(layers[0].self_attn, hidden_states, indexes)
+                if layers
+                else None
+            )
+            residual = None
+            for decoder_layer in layers:
+                hidden_states, residual = decoder_layer.forward_gen_residual(
+                    hidden_states,
+                    residual,
+                    indexes=indexes,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    position_ids=position_ids,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    cache_position=cache_position,
+                    precomputed_rope=precomputed_rope,
+                    **kwargs,
+                )
+            if residual is not None:
+                hidden_states = residual + hidden_states
         else:
             for decoder_layer in self.layers[: self.config.num_hidden_layers]:
                 hidden_states = decoder_layer(
