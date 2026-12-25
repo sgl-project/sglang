@@ -160,7 +160,7 @@ def _v1_flat_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def _pick_kernel(s: int, num_heads: int) -> Tuple[str, dict]:
+def _pick_kernel(s: int) -> Tuple[str, dict]:
     """Tuned on GB300, DSv3 dims, BF16 -> FP8 e4m3."""
     if s <= 2:
         # Launch-overhead-bound; tighter (BLOCK_S, num_warps) just adds warp
@@ -240,7 +240,7 @@ def mla_kv_pack_quantize_fp8(
         enable_pdl = is_arch_support_pdl()
 
     fp8_tl_dtype = _FP8_DTYPE_MAP[fp8_dtype]
-    kernel_choice, cfg = _pick_kernel(s, num_heads)
+    kernel_choice, cfg = _pick_kernel(s)
     extra = {"launch_pdl": True} if enable_pdl else {}
 
     if kernel_choice == "v0":
