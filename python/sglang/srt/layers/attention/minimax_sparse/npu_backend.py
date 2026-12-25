@@ -811,7 +811,9 @@ class MiniMaxNPUSparseAttnBackend(MiniMaxSparseBaseBackend):
 
         disable_index_value = idx_v_cache is None
 
-        from sgl_kernel_npu.operators.indexer import flash_prefill_bnsd_indexer
+        from sgl_kernel_npu.operators.indexer import (
+            flash_prefill_bnsd_indexer,
+        )
         from sgl_kernel_npu.operators.indexer import (
             flash_prefill_bnsd_with_topk_idx as _flash_prefill_score_topk,
         )

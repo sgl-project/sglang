@@ -122,6 +122,9 @@ def test_verify_crosses_page_in_both_kernels(spec_input_type, cpu, hint):
         draft_token_num=4,
     )
     backend.init_forward_metadata(batch)
+    metadata = backend._verify_meta_cg[(1, 4)]
+    assert metadata.per_query_seq_lens.tolist() == [129, 130, 131, 132]
+
     indexer = Mock(return_value=(None, torch.zeros(4, 1, 3, dtype=torch.int32)))
     attention = Mock()
     q, kv = torch.zeros(4, 1, 8), torch.zeros(3, 128, 1, 8)
@@ -190,6 +193,11 @@ def test_eager_verify_builds_only_required_tables(native):
         backend.init_forward_metadata(batch)
         backend.init_forward_metadata(batch)
     assert build.call_count == (2 if native else 0)
+    native_bt = backend._verify_meta_cg[(2, 3)].native_bt
+    if native:
+        assert native_bt[:, 0].tolist() == [0, 0, 0, 4, 4, 4]
+    else:
+        assert native_bt is None
 
 
 @pytest.mark.skipif(
