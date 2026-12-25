@@ -27,7 +27,7 @@ class TestDeepseekMLAIntelAMX(CustomTestCase):
             role="test",
         )
 
-    def _build_attention(self):
+    def _build_attention(self, kv_lora_rank=LORA):
         from sglang.srt.model_loader.loader import DefaultModelLoader
         from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
             DeepseekV2WeightLoaderMixin,
@@ -40,7 +40,7 @@ class TestDeepseekMLAIntelAMX(CustomTestCase):
             qk_rope_head_dim=ROPE,
             v_head_dim=V,
             q_lora_rank=None,
-            kv_lora_rank=LORA,
+            kv_lora_rank=kv_lora_rank,
         )
         # DeepSeek-V2-Lite's rope scaling
         rope_scaling = {
@@ -62,7 +62,7 @@ class TestDeepseekMLAIntelAMX(CustomTestCase):
             qk_rope_head_dim=ROPE,
             v_head_dim=V,
             q_lora_rank=None,
-            kv_lora_rank=LORA,
+            kv_lora_rank=kv_lora_rank,
             rope_scaling=rope_scaling,
             layer_id=0,
             max_position_embeddings=163840,
@@ -90,6 +90,50 @@ class TestDeepseekMLAIntelAMX(CustomTestCase):
         )
         self.assertTrue(attn.kv_b_proj.use_intel_amx_backend)
         return attn
+
+    def test_choice_of_form(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common import attention_backend_handler
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_methods import (
+            AttnForwardMethod,
+        )
+
+        per_head, latent = AttnForwardMethod.MHA, AttnForwardMethod.MLA
+
+        def form(attn, prefix_len=528, mode=ForwardMode.EXTEND):
+            batch = NS(
+                forward_mode=mode,
+                extend_prefix_lens_cpu=[prefix_len],
+                extend_seq_lens_cpu=[32],
+            )
+            return attention_backend_handler.handle_attention_intel_amx(attn, batch)
+
+        attn = self._build_attention()
+        # 32 new tokens on 528 cached keys: 32 * 528 pairs with those and
+        # 32 * 33 / 2 = 528 among the new ones, exactly 33 per cached key.
+        self.assertEqual(
+            form(attn), per_head, "33 pairs per key, with mla_extend_attention_cpu"
+        )
+        self.assertEqual(form(attn, prefix_len=529), latent, "under 33 pairs per key")
+
+        # The same batch stays latent in each of these cases.
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            self.assertEqual(form(attn, mode=mode), latent, mode.name)
+        with mock.patch.object(
+            attention_backend_handler,
+            "_has_mla_extend_attention_cpu",
+            return_value=False,
+        ):
+            self.assertEqual(form(attn), latent, "without mla_extend_attention_cpu")
+        equal_widths = self._build_attention(kv_lora_rank=NOPE)
+        self.assertEqual(form(equal_widths), latent, "kv_lora_rank == qk_nope_head_dim")
+        with mock.patch.object(attn.kv_b_proj, "use_intel_amx_backend", False):
+            self.assertEqual(form(attn), latent, "kv_b_proj not AMX-packed")
+        attn.kv_b_proj.half()
+        self.assertEqual(form(attn), latent, "kv_b_proj not bf16")
+
+        # Without a prefix even weights that the kernel cannot read go per head.
+        self.assertEqual(form(attn, prefix_len=0), per_head, "no cached prefix")
 
     def test_cached_prefix_per_head_matches_latent(self):
         from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
