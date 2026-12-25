@@ -265,8 +265,53 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
         super().__init__()
         self.tool_call_start_token: str = "<zyphra_tool_call>"
         self.tool_call_end_token: str = "</zyphra_tool_call>"
-        self._stream_scan_pos: int = 0
+        self._stream_scan_state: Optional[tuple[int, bool]] = None
         self._stream_tool_index: int = 0
+
+    def _scan_for_tag_outside_parameter(
+        self,
+        text: str,
+        tag: str,
+        cursor: int,
+        in_parameter: bool = False,
+    ) -> tuple[int, tuple[int, bool]]:
+        """Find ``tag`` outside ``<parameter=key>...</parameter>``, returning ``(match_pos, resume_state)``."""
+        param_prefix = self.parameter_prefix
+        param_end = self.parameter_end_token
+        outside_overlap = max(len(param_prefix), len(tag)) - 1
+        inside_overlap = len(param_end) - 1
+
+        while cursor < len(text):
+            if in_parameter:
+                close_param = text.find(param_end, cursor)
+                if close_param < 0:
+                    safe_cursor = max(cursor, len(text) - inside_overlap)
+                    return -1, (safe_cursor, True)
+                cursor = close_param + len(param_end)
+                in_parameter = False
+            else:
+                param_idx = text.find(param_prefix, cursor)
+                end_idx = text.find(tag, cursor)
+                if end_idx >= 0 and (param_idx < 0 or end_idx < param_idx):
+                    return end_idx, (end_idx, False)
+                if param_idx < 0:
+                    safe_cursor = max(cursor, len(text) - outside_overlap)
+                    return -1, (safe_cursor, False)
+                key_start = param_idx + len(param_prefix)
+                gt_idx = text.find(">", key_start)
+                if gt_idx < 0:
+                    if "<" in text[key_start:]:
+                        cursor = key_start
+                        continue
+                    return -1, (param_idx, False)
+                key = text[key_start:gt_idx]
+                if not key.strip() or "<" in key:
+                    cursor = key_start
+                    continue
+                cursor = gt_idx + 1
+                in_parameter = True
+
+        return -1, (cursor, in_parameter)
 
     def _convert_param_value_for_block(
         self,
@@ -370,12 +415,19 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
             if body[pos:start].strip():
                 return None
             start += len(self.tool_call_prefix)
-            close = body.find(self.function_end_token, start)
+            name_end = body.find(">", start)
+            if name_end < 0:
+                return None
+            name = body[start:name_end]
+            if not name.strip() or "<" in name:
+                return None
+            params_start = name_end + 1
+            close, _ = self._scan_for_tag_outside_parameter(
+                body, self.function_end_token, params_start
+            )
             if close < 0:
                 return None
-            name, sep, params = body[start:close].partition(">")
-            if not sep or not name.strip() or "<" in name:
-                return None
+            params = body[params_start:close]
             pos = close + len(self.function_end_token)
             strict = _is_param_strict(_find_tool(name, tools))
             config, schema = self._get_arguments_config(name, tools)
@@ -441,15 +493,22 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
             normal.append(text[pos:start])
             pos = start
             content = start + len(start_tag)
-            # Resume the end-tag scan even if a delimiter crosses chunks.
+            # Resume the end-tag scan incrementally even if a delimiter crosses chunks.
             search = content
-            if streaming:
-                search = max(search, self._stream_scan_pos - len(end_tag) + 1)
-                self._stream_scan_pos = 0
-            end = text.find(end_tag, search)
+            in_param = False
+            if streaming and self._stream_scan_state is not None:
+                saved_offset, saved_in_param = self._stream_scan_state
+                self._stream_scan_state = None
+                resumed = start + saved_offset
+                if resumed >= content:
+                    search = resumed
+                    in_param = saved_in_param
+            end, (next_cursor, next_in_param) = self._scan_for_tag_outside_parameter(
+                text, end_tag, search, in_param
+            )
             if end < 0:
                 if streaming and len(text) - start <= _MAX_UNCLOSED_TOOL_CALL_CHARS:
-                    self._stream_scan_pos = len(text) - start
+                    self._stream_scan_state = (next_cursor - start, next_in_param)
                 else:
                     normal.append(text[start:])
                     pos = len(text)
@@ -485,7 +544,7 @@ class ZyphraXmlDetector(Qwen3CoderDetector):
 
     def finish(self, tools: List[Tool]) -> StreamingParseResult:
         rem, self._buffer = self._buffer, ""
-        self._stream_scan_pos = 0
+        self._stream_scan_state = None
         result = self._parse(
             rem, tools, streaming=False, next_index=self._stream_tool_index
         )
