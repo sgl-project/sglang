@@ -1,0 +1,107 @@
+---
+title: Qwen3-Reranker
+description: Serve Qwen3-Reranker for decoder-only yes/no reranking with SGLang.
+tag: NEW
+modalities: [text]
+use_cases: [reranking]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=reranking">Reranking</a></div>
+
+## Overview
+
+Qwen3-Reranker is a decoder-only reranker that scores documents with next-token logprob scoring for the labels yes/no. Launch it **without** `--is-embedding`.
+
+## Launch Command
+
+```shell
+sglang serve \
+  --model-path Qwen/Qwen3-Reranker-0.6B \
+  --trust-remote-code \
+  --disable-radix-cache \
+  --host 0.0.0.0 \
+  --port 8001
+```
+
+<Note>
+Qwen3-Reranker uses decoder-only logprob scoring (yes/no). Do NOT launch it with `--is-embedding`.
+</Note>
+
+Current checkpoints ship their own reranker chat template and need no extra flag. For an older revision, or a
+checkpoint whose template is not a reranker prompt, add `--chat-template examples/chat_template/qwen3_reranker.jinja`.
+
+## Example Client Request (supports optional instruct, top_n, and return_documents)
+
+```shell
+curl -X POST http://127.0.0.1:8001/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "Qwen3-Reranker-0.6B",
+    "query": "法国首都是哪里？",
+    "documents": [
+      "法国的首都是巴黎。",
+      "德国的首都是柏林。",
+      "香蕉是黄色的水果。"
+    ],
+    "instruct": "Given a web search query, retrieve relevant passages that answer the query.",
+    "top_n": 2,
+    "return_documents": true
+  }'
+```
+
+**Request Parameters:**
+
+- `query` (required): The query text to rank documents against
+- `documents` (required): List of documents to be ranked
+- `model` (optional): Accepted for client compatibility and ignored; the server reranks with the model it was launched with
+- `instruct` (optional): Instruction text for the reranker
+- `top_n` (optional): Maximum number of documents to return. Defaults to returning all documents. If specified value is greater than the total number of documents, all documents will be returned.
+- `return_documents` (optional): Whether to return documents in the response. Defaults to `True`.
+
+## Response Format
+
+`/v1/rerank` returns a list of objects (sorted by descending score):
+
+- `score`: float, higher means more relevant
+- `document`: the original document, a string or the content parts of a multimodal document (only included when `return_documents` is `true`)
+- `index`: the original index in the input `documents`
+- `meta_info`: optional debug/usage info (may be present for some models)
+
+The number of returned results is controlled by the `top_n` parameter. If `top_n` is not specified or is greater than the total number of documents, all documents are returned.
+
+Example (with `return_documents: true`):
+
+```json
+[
+  {"score": 0.99, "document": "法国的首都是巴黎。", "index": 0},
+  {"score": 0.01, "document": "德国的首都是柏林。", "index": 1},
+  {"score": 0.00, "document": "香蕉是黄色的水果。", "index": 2}
+]
+```
+
+Example (with `return_documents: false`):
+
+```json
+[
+  {"score": 0.99, "index": 0},
+  {"score": 0.01, "index": 1},
+  {"score": 0.00, "index": 2}
+]
+```
+
+Example (with `top_n: 2`):
+
+```json
+[
+  {"score": 0.99, "document": "法国的首都是巴黎。", "index": 0},
+  {"score": 0.01, "document": "德国的首都是柏林。", "index": 1}
+]
+```
+
+## Common Pitfalls
+
+- **HTTP 400 ``"This model does not appear to be an embedding model by default. Please add `--is-embedding`..."``.** The checkpoint's chat template is not a reranker prompt, so the server does not recognize the model as a decoder-only reranker. Add `--chat-template examples/chat_template/qwen3_reranker.jinja`: `--chat-template` is needed only when the checkpoint's template is not a reranker prompt. Do NOT add `--is-embedding`.
+- If you launch Qwen3-Reranker with `--is-embedding`, `/v1/rerank` cannot compute yes/no logprob scores. Relaunch **without** `--is-embedding`.
+- If you see a validation error like "score should be a valid number" and the backend returned a list, upgrade to a version that coerces `embedding[0]` into `score` for rerank responses.
+
+See [reranking models](/docs/supported-models/rerank_models) for the shared reranking API and other supported models.
