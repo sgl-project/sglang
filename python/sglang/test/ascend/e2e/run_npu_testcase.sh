@@ -22,6 +22,7 @@ cd "${sglang_source_path}"
 # CI hosts mount /root/.cache/huggingface read-only, but --trust-remote-code
 # needs a writable transformers dynamic-module cache.
 export HF_MODULES_CACHE="${HF_MODULES_CACHE:-/tmp/hf_modules}"
+echo "HF_MODULES_CACHE=${HF_MODULES_CACHE}"
 
 echo "NPU info:"
 npu-smi info
@@ -149,16 +150,29 @@ unset ASCEND_LAUNCH_BLOCKING
 
 # SGLANG_USE_IMAGE=true keeps importing sglang from the image's site-packages
 # (release data runs against the published image). The checkout's test helpers
-# still have to be visible on top of whatever the image bundled, so they are
-# copied into site-packages before anything imports them.
+# and benchmark scripts still have to be visible on top of whatever the image
+# bundled, so they are copied into site-packages before anything imports them.
 # Every other caller keeps the community behavior and imports the checked-out
 # sglang, so the pod tests the commit under test.
 if [ "${SGLANG_USE_IMAGE:-}" = "true" ] || [ "${SGLANG_USE_IMAGE:-}" = "True" ]; then
     IMAGE_SGLANG_PKG="$(python -c 'import sglang, os; print(os.path.dirname(sglang.__file__))')"
-    if [ -d "${IMAGE_SGLANG_PKG}/test" ] && [ -d "${sglang_source_path}/python/sglang/test" ]; then
-        echo "Syncing PR sglang/test → ${IMAGE_SGLANG_PKG}/test"
-        cp -r "${sglang_source_path}/python/sglang/test/"* "${IMAGE_SGLANG_PKG}/test/"
-    fi
+    for subdir in test benchmark; do
+        src_dir="${sglang_source_path}/python/sglang/${subdir}"
+        if [ -d "${src_dir}" ]; then
+            echo "Syncing PR sglang/${subdir} → ${IMAGE_SGLANG_PKG}/${subdir}"
+            mkdir -p "${IMAGE_SGLANG_PKG}/${subdir}"
+            cp -r "${src_dir}/." "${IMAGE_SGLANG_PKG}/${subdir}/"
+        fi
+    done
+    python - <<'PY'
+import sglang
+import sglang.test
+import sglang.benchmark
+
+print("sglang:", sglang.__file__)
+print("test:", sglang.test.__file__)
+print("benchmark:", sglang.benchmark.__file__)
+PY
 else
     export PYTHONPATH="${sglang_source_path}/python${PYTHONPATH:+:${PYTHONPATH}}"
 fi
@@ -189,12 +203,17 @@ rm -rf "${log_path}"
 mkdir -p "${log_path}"
 echo "Log path: ${log_path}"
 
+test_status=0
 if [ "${TROUBLE_SHOTTING}" = "true" ] || [ "${TROUBLE_SHOTTING}" = "True" ];then
     echo "TROUBLE_SHOTTING=true, the pod will keep alive for four hour."
     ( ${PYTHON_FOR_SGLANG} -u "${sglang_source_path}/${test_case}" "${test_method_args[@]}" 2>&1 || true ) | tee -a "${log_path}/${tc_name}.log"
     sleep 14400
 else
     ${PYTHON_FOR_SGLANG} -u "${sglang_source_path}/${test_case}" "${test_method_args[@]}" 2>&1 | tee -a "${log_path}/${tc_name}.log"
+    # A pipeline reports tee's status, so keep the test's own exit code and
+    # replay it at the end: otherwise a failed pod exits 0, shows up as
+    # Succeeded, and the k8s/Volcano failure semantics never trigger.
+    test_status=${PIPESTATUS[0]}
 fi
 echo "Finished test case ${test_case}"
 
@@ -222,3 +241,5 @@ if [ -d "$source_plog_path" ];then
     mkdir -p "${target_plog_path}"
     cp ${source_plog_path}/* "${target_plog_path}"
 fi
+
+exit "${test_status}"

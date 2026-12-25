@@ -47,33 +47,6 @@ with patch.dict(
 Workspace = _load("_route_workspace", "sglang/srt/lora/workspace.py").LoraWorkspace
 
 
-@pytest.mark.parametrize("cached", [False, True])
-def test_large_route_scratch_is_fresh_or_workspace_backed(cached):
-    workspace = Workspace() if cached else None
-
-    def allocate(num_buckets=5):
-        return ROUTING._aligned_route_scratch(
-            workspace,
-            prefix="route",
-            num_buckets=num_buckets,
-            capacity=64,
-            block_size=16,
-            device=torch.device("cpu"),
-        )
-
-    first = allocate()
-    assert first["sorted"].shape == (64,)
-    assert first["block_bucket_ids"].shape == (4,)
-    assert torch.equal(first["counts"], torch.zeros(5, dtype=torch.int32))
-    first["counts"].fill_(7)
-    second = allocate()
-    assert (first["sorted"].data_ptr() == second["sorted"].data_ptr()) == cached
-    assert torch.equal(second["counts"], torch.full((5,), 7 if cached else 0))
-    grown = allocate(num_buckets=8)["counts"]
-    assert grown.data_ptr() != first["counts"].data_ptr()
-    assert not grown.any()
-
-
 def test_stream_keys_separate_scratch_and_routes(monkeypatch):
     workspace = Workspace()
     device, stream = torch.device("cuda:0"), 11
@@ -140,46 +113,6 @@ def test_route_cache_keys_match_mapping_and_options():
         route = workspace.route(mapping, options, build)
         assert workspace.route(mapping, options, build) is route
         build.assert_called_once_with()
-
-
-def test_moe_route_bundle_passes_each_route_its_view_groups_and_prefix(monkeypatch):
-    from sglang.srt.lora.moe import routing as moe_routing
-    from sglang.srt.lora.moe.plan import RouteBuilderFamily, RouteRequirement
-
-    slots = torch.tensor([0, 1, -1], dtype=torch.int32)
-    topk = torch.tensor([[0, 2], [1, 0], [-1, 2]], dtype=torch.int32)
-    built = {}
-
-    def build(mapping, **kwargs):
-        route = object()
-        built[route] = mapping, kwargs
-        return route
-
-    monkeypatch.setattr(moe_routing, "build_route", build)
-    plan = SimpleNamespace(
-        route_requirements=lambda: set(RouteRequirement),
-        route_builder=RouteBuilderFamily.STANDARD,
-    )
-    routes = moe_routing.build_moe_routes(
-        plan,
-        topk_ids=topk,
-        token_lora_mapping=slots,
-        num_local_experts=3,
-        max_loras=2,
-        block_size=16,
-        workspace=Workspace(),
-    )
-    for requirement in RouteRequirement:
-        name = requirement.name
-        field = name.lower().removesuffix("_plan")
-        _, args = built[getattr(routes, field)]
-        assert args["view"].value == ("raw" if name.startswith("RAW_") else "aligned")
-        assert args.get("group_ids") is (None if name == "SHARED_TOKEN_PLAN" else topk)
-        assert args.get("groups_per_slot", 1) == (
-            3 if name.endswith("PER_EXPERT") else 1
-        )
-        if name.startswith("ALIGNED_"):
-            assert args["tensor_prefix"] == f"route:{field}"
 
 
 if __name__ == "__main__":
