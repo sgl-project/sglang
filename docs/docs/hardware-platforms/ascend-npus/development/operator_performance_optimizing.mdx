@@ -17,12 +17,13 @@ should transfer before interpreting the counters.
   You can read the CSV files directly. To inspect traces graphically, follow the
   [MindStudio Insight installation guide](https://www.hiascend.com/en-sg/document/detail/en/mindstudio/2620/visualization_tool/MindStudioInsight/docs/en/install_guide/mindstudio_insight_install_guide.md).
 
-Activate your Python environment and source the toolkit's `set_env.sh` in the
-same shell you will use for profiling. Adjust the path for your installation.
-Select an available logical NPU with `NPU_DEVICE` (defaults to the first visible device).
+Replace each `/path/to/` prefix with the appropriate local directory.
+Activate your Python environment and source the toolkit's `set_env.sh` in
+the same shell you will use for profiling. The example uses the first
+visible NPU by default. Set `NPU_DEVICE` to select another logical device.
 
 ```bash
-source /usr/local/Ascend/ascend-toolkit/set_env.sh
+source /path/to/ascend-toolkit/set_env.sh
 npu-smi info
 command -v msprof
 msprof op --help
@@ -31,7 +32,7 @@ python3 -c 'import torch, torch_npu, triton; assert torch.npu.is_available()'
 
 ## Profile a vector add
 
-Create `test_add.py` in a writable directory with the following contents.
+Save the following script as `/path/to/test_add.py` in a writable directory.
 It runs one Triton kernel and checks every output element against a CPU
 reference. You do not need a model or a running SGLang server.
 
@@ -76,19 +77,19 @@ matching launch. The kernel name filter keeps setup operations out of the
 report.
 
 ```bash
-python3 test_add.py
+python3 /path/to/test_add.py
 msprof op --kernel-name=triton_add_demo_kernel --launch-count=1 \
-  --aic-metrics=PipeUtilization,Memory --output=./add_profile \
-  python3 test_add.py
+  --aic-metrics=PipeUtilization,Memory --output=/path/to/add_profile \
+  python3 /path/to/test_add.py
 ```
 
-Open the `OPPROF_*` directory printed by msProf under `add_profile`. Verify
+Open the `OPPROF_*` directory that msProf prints under `/path/to/add_profile`. Verify
 the kernel name in `OpBasicInfo.csv`. If the filter matches nothing, remove
 `--kernel-name`, increase `--launch-count` to include setup kernels, and check
 the names in the report.
 
 To profile an SGLang operator, start from its test in
-`sgl-kernel-npu/tests/python/sgl_kernel_npu/`. Keep one representative shape
+`/path/to/sgl-kernel-npu/tests/python/sgl_kernel_npu/`. Keep one representative shape
 and its correctness check, then replace the script and kernel filter above.
 See [Operator Development](/docs/hardware-platforms/ascend-npus/development/operator_development)
 for the build and test instructions.
@@ -183,8 +184,8 @@ programs respectively.
 ```bash
 for block in 1024 2048 4096; do
   msprof op --kernel-name=triton_add_demo_kernel --launch-count=1 \
-    --aic-metrics=PipeUtilization,Memory --output="./add_${block}" \
-    python3 test_add.py --block "$block"
+    --aic-metrics=PipeUtilization,Memory --output="/path/to/add_${block}" \
+    python3 /path/to/test_add.py --block "$block"
 done
 ```
 
@@ -275,14 +276,14 @@ submitted it late, look for blocking calls or CPU contention on the host.
 If the submitting thread is frequently descheduled, test CPU affinity on
 Linux. Choose idle CPUs allowed by your process and local to the NPU's NUMA
 node. For a repeatable test, run the same benchmark with and without
-`taskset`. Replace `8-11` with that CPU list and `python3 bench.py` with
+`taskset`. Replace `8-11` with that CPU list and `python3 /path/to/bench.py` with
 your application benchmark command.
 
 ```bash
 lscpu -e=CPU,NODE
 taskset -pc $$
-python3 bench.py
-taskset -c 8-11 python3 bench.py
+python3 /path/to/bench.py
+taskset -c 8-11 python3 /path/to/bench.py
 ```
 
 Compare dispatch gaps and end-to-end latency. Binding all threads to too
