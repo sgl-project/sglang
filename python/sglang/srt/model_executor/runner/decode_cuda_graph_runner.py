@@ -239,6 +239,7 @@ def build_replay_fb_view(
         ),
         spec_info=forward_batch.spec_info,
         ragged_verify_layout=forward_batch.ragged_verify_layout,
+        staged_ragged_verify_layout=None,
         lora_ids=(
             None
             if forward_batch.lora_ids is None
@@ -899,10 +900,9 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
     def _ragged_capture_slots(self, num_tokens: int) -> int:
         if envs.SGLANG_TEST_RAGGED_VERIFY_FORCE_UNIFORM_CAPTURE.get():
             return num_tokens // self.captured_req_width
-        if (
-            self.attn_backend.resolve(ForwardMode.TARGET_VERIFY)
-            .requires_full_coverage_ragged_padding
-        ):
+        if self.attn_backend.resolve(
+            ForwardMode.TARGET_VERIFY
+        ).requires_full_coverage_ragged_padding:
             from sglang.srt.speculative.ragged_verify import (
                 full_coverage_ragged_capture_slots,
             )
@@ -1697,6 +1697,15 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             capture_forward_mode=self.capture_forward_mode,
             is_encoder_decoder=self.is_encoder_decoder,
         )
+        if (
+            forward_batch.ragged_verify_layout is not None
+            and attn_backend.resolve(
+                self.capture_forward_mode
+            ).requires_full_coverage_ragged_padding
+        ):
+            fb_view.staged_ragged_verify_layout = self._captured_ragged_layouts.get(
+                num_tokens
+            )
         if (
             self._verify_checkpoint_ids is not None
             and fb_view.mamba_track_indices is None

@@ -235,6 +235,186 @@ class TestFlashAttentionDraftWidth(CustomTestCase):
 
 
 class TestFlashAttentionGraphMetadata(CustomTestCase):
+    def test_direct_ragged_verify_dispatch(self):
+        backend = TestFlashAttentionDraftWidth()._make_backend(
+            algorithm=SpeculativeAlgorithm.DSPARK,
+            is_draft_worker=False,
+            sample_from_anchor=False,
+            fa_impl_ver=3,
+        )
+        backend.topk = 1
+        backend.runner_ids = SimpleNamespace(
+            is_translating=False, reads_are_translated=False
+        )
+        batch = SimpleNamespace(
+            forward_mode=ForwardMode.TARGET_VERIFY, encoder_lens=None
+        )
+        layout = object()
+        self.assertTrue(backend._capture_direct_ragged_verify_metadata(batch, layout))
+        self.assertFalse(backend._capture_direct_ragged_verify_metadata(batch, None))
+        backend.runner_ids = SimpleNamespace(is_translating=True)
+        self.assertFalse(backend._capture_direct_ragged_verify_metadata(batch, layout))
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA graph replay requires CUDA")
+    def test_ragged_verify_metadata_replay(self):
+        from itertools import accumulate
+
+        from sglang.srt.model_executor.runner.decode_cuda_graph_runner import (
+            DecodeCudaGraphRunner,
+        )
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyLayout,
+            build_capture_verify_lens,
+            full_coverage_ragged_capture_slots,
+        )
+
+        device = torch.device("cuda")
+        capacity, width, tier, row_width = 4, 8, 16, 128
+        slots = full_coverage_ragged_capture_slots(
+            num_tokens=tier, max_live_bs=capacity, num_draft_tokens=width
+        )
+        for page_size in (1, 16):
+            with self.subTest(page_size=page_size):
+                backend = TestFlashAttentionDraftWidth()._make_backend(
+                    algorithm=SpeculativeAlgorithm.DSPARK,
+                    is_draft_worker=False,
+                    sample_from_anchor=False,
+                    fa_impl_ver=3,
+                )
+                backend.topk = 1
+                backend.device = device
+                backend.page_size = page_size
+                backend.max_kv_len = row_width
+                backend.max_num_pages = row_width // page_size
+                tokens = torch.arange(
+                    8 * row_width, dtype=torch.int32, device=device
+                ).reshape(8, row_width)
+                backend.req_to_token = tokens
+                backend.runner_ids = RunnerIds(
+                    req_to_token=tokens,
+                    token_to_kv_pool_allocator=SimpleNamespace(
+                        hands_out_virtual_ids=False
+                    ),
+                    token_to_kv_pool=SimpleNamespace(id_spaces=_plain_id_spaces),
+                    page_size=page_size,
+                    device=device,
+                )
+                backend.init_cuda_graph_state(max_bs=slots, max_num_tokens=tier)
+                layout = RaggedVerifyLayout.from_verify_lens(
+                    verify_lens_cpu=build_capture_verify_lens(
+                        num_tokens=tier, num_slots=slots, num_draft_tokens=width
+                    ),
+                    device=device,
+                    grid=[tier],
+                )
+                runner = SimpleNamespace(
+                    _captured_ragged_layouts={tier: layout}, captured_req_width=width
+                )
+                reqs = torch.zeros(slots, dtype=torch.int64, device=device)
+                prefixes = torch.ones(slots, dtype=torch.int64, device=device)
+                batch = SimpleNamespace(
+                    batch_size=slots,
+                    forward_mode=ForwardMode.TARGET_VERIFY,
+                    req_pool_indices=reqs,
+                    seq_lens=prefixes,
+                    encoder_lens=None,
+                    spec_info=None,
+                    iteration_ids=None,
+                    out_cache_loc=None,
+                    positions=torch.zeros(tier, dtype=torch.int64, device=device),
+                    ragged_verify_layout=layout,
+                )
+                backend._init_full_cg_decode_metadata(batch, in_capture=True)
+                metadata = backend.forward_metadata
+                tensors = (
+                    layout.verify_lens,
+                    layout.qo_indptr_device,
+                    layout.extend_start_loc,
+                    metadata.cu_seqlens_q,
+                    metadata.cache_seqlens_int32,
+                    metadata.cu_seqlens_k,
+                    metadata.page_table,
+                )
+                addresses = [t.data_ptr() for t in tensors]
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    backend.init_forward_metadata_in_graph(batch)
+                torch.cuda.current_stream().wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    backend.init_forward_metadata_in_graph(batch)
+
+                cases = (
+                    ([4, 2, 1, 3], [1, 2, 3, 4], [15, 32, 8, 45]),
+                    ([1, 3], [4, 2], [30, 14]),
+                    ([2, 1, 4], [3, 1, 4], [2, 47, 16]),
+                    ([4, 2, 1, 3], [1, 2, 3, 4], [15, 32, 8, 45]),
+                )
+                for live, rows, lengths in cases:
+                    with self.subTest(live=live, rows=rows):
+                        n = len(live)
+                        reqs.copy_(
+                            torch.tensor(rows + [0] * (slots - n), device=device)
+                        )
+                        prefixes.copy_(
+                            torch.tensor(lengths + [1] * (slots - n), device=device)
+                        )
+                        live_layout = RaggedVerifyLayout.from_verify_lens_device(
+                            verify_lens=torch.tensor(
+                                live, dtype=torch.int32, device=device
+                            ),
+                            graph_num_tokens=tier,
+                        )
+                        DecodeCudaGraphRunner._stage_ragged_verify_layout(
+                            runner, live_layout, tier
+                        )
+                        view = SimpleNamespace(
+                            **{
+                                **vars(batch),
+                                "ragged_verify_layout": live_layout,
+                                "staged_ragged_verify_layout": layout,
+                            }
+                        )
+                        for tensor in tensors[3:]:
+                            tensor.fill_(-99)
+                        with patch.object(
+                            RaggedVerifyLayout,
+                            "padded_to_bucket",
+                            side_effect=AssertionError("duplicate replay padding"),
+                        ):
+                            backend._init_full_cg_decode_metadata(
+                                view, in_capture=False
+                            )
+                        self.assertTrue(torch.all(metadata.cache_seqlens_int32 == -99))
+                        graph.replay()
+                        base, rem = divmod(tier - sum(live), slots - n)
+                        q = live + [base + (i < rem) for i in range(slots - n)]
+                        k = [a + b for a, b in zip(lengths + [1] * (slots - n), q)]
+                        self.assertEqual(
+                            metadata.cu_seqlens_q.tolist(), [0, *accumulate(q)]
+                        )
+                        self.assertEqual(metadata.cache_seqlens_int32.tolist(), k)
+                        self.assertEqual(
+                            metadata.cu_seqlens_k.tolist(), [0, *accumulate(k)]
+                        )
+                        for i, row in enumerate(rows):
+                            pages = (k[i] + page_size - 1) // page_size
+                            expected = [
+                                (row * row_width + j * page_size) // page_size
+                                for j in range(pages)
+                            ]
+                            self.assertEqual(
+                                metadata.page_table[i, :pages].tolist(), expected
+                            )
+                        self.assertEqual([t.data_ptr() for t in tensors], addresses)
+
+                # A replay without a staged layout must still prepare metadata.
+                view.staged_ragged_verify_layout = None
+                metadata.cache_seqlens_int32.fill_(-99)
+                backend._init_full_cg_decode_metadata(view, in_capture=False)
+                self.assertTrue(torch.all(metadata.cache_seqlens_int32 >= 0))
+
     def test_full_prefill_swa_buffer_uses_capture_token_capacity(self):
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
         backend.full_cg_prefill_metadata = None
