@@ -368,11 +368,22 @@ def prepare_block_verify_forward(
 def block_accept_index(accept_lens: torch.Tensor, block_size: int) -> torch.Tensor:
     """The verify steps each row accepts, [bs, block_size] padded with -1:
     row i's block is steps ``i * block_size`` onwards of the verify forward."""
-    steps = torch.arange(block_size, dtype=torch.int32, device=accept_lens.device)
-    rows = torch.arange(len(accept_lens), dtype=torch.int32, device=accept_lens.device)
-    return torch.where(
-        steps < accept_lens.unsqueeze(1), rows.unsqueeze(1) * block_size + steps, -1
+    device = accept_lens.device
+    steps = _block_steps(block_size, device, torch.int32)
+    row_starts = torch.arange(
+        0, len(accept_lens) * block_size, block_size, dtype=torch.int32, device=device
     )
+    return torch.where(
+        steps < accept_lens.unsqueeze(1), row_starts.unsqueeze(1) + steps, -1
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _block_steps(
+    block_size: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """The offsets of a block's steps, built once: every round reads them."""
+    return torch.arange(block_size, dtype=dtype, device=device)
 
 
 _PREPARE_BUFFERS = (
@@ -436,8 +447,8 @@ class DFlashPPRelayInput(PPSpecRelayInput):
         the committed lengths onwards, and the KV slots reserved for them."""
         bs, block_size = self.tokens.shape
         prefix_lens = batch.seq_lens
-        positions = prefix_lens.unsqueeze(1) + torch.arange(
-            block_size, device=prefix_lens.device
+        positions = prefix_lens.unsqueeze(1) + _block_steps(
+            block_size, prefix_lens.device, torch.int64
         )
         cache_loc = assign_extend_cache_locs_func(
             req_pool_indices=batch.req_pool_indices,
