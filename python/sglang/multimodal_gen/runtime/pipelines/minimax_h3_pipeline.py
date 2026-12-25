@@ -19,6 +19,10 @@ from sglang.multimodal_gen.configs.sample.minimax_h3_image import (
     MiniMaxH3ImageSamplingParams,
 )
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    maybe_download_model,
+    verify_model_config_and_directory,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
 )
@@ -49,10 +53,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    maybe_download_model,
-    verify_model_config_and_directory,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -134,6 +134,14 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
         """The release partition a --model-variant must load."""
         return cls.model_subfolder_for_variant(variant).lower()
 
+    @classmethod
+    def resolve_model_subfolder(
+        cls, server_args: ServerArgs, model_path: str
+    ) -> str | None:
+        if server_args.model_variant is not None:
+            return cls.model_subfolder_for_variant(server_args.model_variant)
+        return super().resolve_model_subfolder(server_args, model_path)
+
     def _load_config(self):
         model_variant = self.server_args.model_variant
         if model_variant is not None:
@@ -182,6 +190,23 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                 partition="hybrid",
                 tasks=tuple(MINIMAX_H3_TASK_PARTITIONS),
             )
+        pipeline_config = getattr(self.server_args, "pipeline_config", None)
+        zero_shot = tuple(
+            task
+            for task in (
+                pipeline_config.zero_shot_tasks(self.server_args)
+                if pipeline_config is not None
+                else ()
+            )
+            if task not in self.release_metadata.tasks
+        )
+        if zero_shot:
+            # one transformer serves tasks across partitions, as with hybrid
+            self.release_metadata = replace(
+                self.release_metadata,
+                partition="hybrid",
+                tasks=self.release_metadata.tasks + zero_shot,
+            )
         if (
             model_variant is not None
             and model_variant.strip().lower() == MINIMAX_H3_DUAL_VARIANT
@@ -194,6 +219,17 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
             self.server_args.lora_path = self._release_lora_adapter_path(
                 adapter, self.model_path
             )
+            if (
+                isinstance(self.server_args, ServerArgs)
+                and self.server_args.minimax_h3_adaln_online_auto
+            ):
+                logger.info(
+                    "Disabling auto-enabled MiniMax H3 online AdaLN because "
+                    "this release bundles a LoRA adapter (%s).",
+                    adapter,
+                )
+                self.server_args.minimax_h3_adaln_online = False
+                self.server_args.minimax_h3_adaln_online_auto = False
         return model_index
 
     def _add_ref2va_transformer(self, model_index: dict) -> None:
@@ -250,6 +286,17 @@ class MiniMaxH3Pipeline(LoRAPipeline, ComposedPipelineBase):
                     metadata.lora_adapter, model_dir
                 )
                 self.dual_variant_lora_adapters.append((nickname, target, adapter_path))
+        if (
+            self.dual_variant_lora_adapters
+            and isinstance(self.server_args, ServerArgs)
+            and self.server_args.minimax_h3_adaln_online_auto
+        ):
+            logger.info(
+                "Disabling auto-enabled MiniMax H3 online AdaLN because this "
+                "dual-variant release bundles LoRA adapters."
+            )
+            self.server_args.minimax_h3_adaln_online = False
+            self.server_args.minimax_h3_adaln_online_auto = False
         logger.info(
             "MiniMax H3 %s: transformer from %s (%s), transformer_2 from %s (%s); "
             "text_encoder, video_vae, audio_vae, tokenizer and processor once, "
@@ -418,7 +465,7 @@ class FastH3Pipeline(MiniMaxH3Pipeline):
     FastH3 Omni Ref2VA PDD student.
 
     The flat single-partition repo is materialized into the base-H3 layout by
-    its registered model overlay (see runtime/utils/model_overlay.py), so every stage, loader,
+    its registered model overlay (see runtime/loader/weights/overlay.py), so every stage, loader,
     and admission path below is exactly the MiniMax-H3 one. There is no
     FL2VA/Ref2VA partition layout to default into.
     """

@@ -25,7 +25,9 @@ use crate::think::ReasoningOptions;
 mod reasoning;
 mod tools;
 
-pub use self::reasoning::{ReasoningStreamSplitter, split_reasoning};
+pub use self::reasoning::{
+    GEMMA4_REASONING_START, ReasoningStreamSplitter, is_gemma4_reasoning_parser, split_reasoning,
+};
 pub use self::tools::{
     ToolConstraint, chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
     parse_tool_calls, tool_call_stream, tool_constraint,
@@ -195,6 +197,7 @@ impl ChatResponseProcessor {
                 if !role_emitted[decoded.choice] {
                     role_emitted[decoded.choice] = true;
                     yield annotated_choices(vec![ChatChoiceStream {
+                        token_ids: None,
                         index: decoded.choice as u32,
                         delta: chat_delta(None, Some(Role::Assistant), None, None),
                         finish_reason: None,
@@ -210,6 +213,7 @@ impl ChatResponseProcessor {
                 let mut emitted = Vec::with_capacity(3);
                 if !reasoning_text.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index,
                         delta: chat_delta(None, None, None, Some(reasoning_text)),
                         finish_reason: None,
@@ -218,6 +222,7 @@ impl ChatResponseProcessor {
                 }
                 if !normal_text.is_empty() {
                     emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index,
                         delta: chat_delta(Some(normal_text), None, None, None),
                         finish_reason: None,
@@ -229,6 +234,7 @@ impl ChatResponseProcessor {
                     let (reasoning_tail, normal_tail) = choice.reasoning.finish();
                     if !reasoning_tail.is_empty() {
                         emitted.push(ChatChoiceStream {
+                            token_ids: None,
                             index,
                             delta: chat_delta(None, None, None, Some(reasoning_tail)),
                             finish_reason: None,
@@ -237,6 +243,7 @@ impl ChatResponseProcessor {
                     }
                     if !normal_tail.is_empty() {
                         emitted.push(ChatChoiceStream {
+                            token_ids: None,
                             index,
                             delta: chat_delta(Some(normal_tail), None, None, None),
                             finish_reason: None,
@@ -249,6 +256,7 @@ impl ChatResponseProcessor {
                 match emitted.last_mut() {
                     Some(last) => last.finish_reason = finish_reason,
                     None => emitted.push(ChatChoiceStream {
+                        token_ids: None,
                         index,
                         delta: chat_delta(None, None, None, None),
                         finish_reason,

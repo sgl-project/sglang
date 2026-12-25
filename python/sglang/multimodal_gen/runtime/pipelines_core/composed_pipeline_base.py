@@ -34,6 +34,13 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     PipelineComponentLoader,
 )
 from sglang.multimodal_gen.runtime.loader.utils import _normalize_component_type
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    external_component_path,
+    maybe_download_model,
+    prepare_diffusers_component_path_for_loading,
+    verify_model_config_and_directory,
+)
+from sglang.multimodal_gen.runtime.loader.weights.overlay import is_model_overlay
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_loading_order import (
     ComponentLoadSpec,
     order_component_load_specs,
@@ -42,7 +49,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager im
     ComponentResidencyManager,
     get_global_component_residency_manager,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
     ComponentResidencyStrategy,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.comfyui_mode import (
@@ -75,17 +82,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    external_component_path,
-    maybe_download_model,
-    prepare_diffusers_component_path_for_loading,
-    verify_model_config_and_directory,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import (
     get_is_main_process,
     init_logger,
 )
-from sglang.multimodal_gen.runtime.utils.model_overlay import is_model_overlay
 
 logger = init_logger(__name__)
 
@@ -203,12 +203,17 @@ class ComposedPipelineBase(ABC):
         self.__post_init__()
 
     def build_executor(self, server_args: ServerArgs):
-        # TODO
+        if server_args.num_gpus == 1:
+            from sglang.multimodal_gen.runtime.pipelines_core.executors.sync_executor import (
+                SyncExecutor,
+            )
+
+            return SyncExecutor(server_args=server_args)
+
         from sglang.multimodal_gen.runtime.pipelines_core.executors.parallel_executor import (
             ParallelExecutor,
         )
 
-        # return SyncExecutor(server_args=server_args)
         return ParallelExecutor(server_args=server_args)
 
     def __post_init__(self) -> None:
@@ -223,6 +228,7 @@ class ComposedPipelineBase(ABC):
 
         logger.info("Creating pipeline stages...")
         self.create_pipeline_stages(self.server_args)
+        self._check_light_decoder_support()
         if self.deployment_plan is not None:
             expected = self.deployment_plan.roles[self.server_args.stage_role].stages
             if tuple(self._stage_name_mapping) != expected:
@@ -230,18 +236,40 @@ class ComposedPipelineBase(ABC):
                     f"Instantiated stages {tuple(self._stage_name_mapping)} do not match placement {expected}"
                 )
 
+    def _check_light_decoder_support(self) -> None:
+        """Refuse a light decoder at startup rather than ignore it per request."""
+        if not self.server_args.pipeline_config.light_decoder_path:
+            return
+        if not any(s.role_affinity == RoleType.DECODER for s in self._stages):
+            return  # a disaggregated role without the decode
+        decoding = [s for s in self._stages if isinstance(s, DecodingStage)]
+        if not decoding or not all(s.supports_light_decoder for s in decoding):
+            raise ValueError(
+                f"--light-decoder-path is set, but {type(self).__name__} "
+                "cannot decode with a light decoder"
+            )
+
     def get_module(self, module_name: str, default_value: Any = None) -> Any:
         return self.modules.get(module_name, default_value)
 
     def add_module(self, module_name: str, module: Any):
         self.modules[module_name] = module
 
-    def _load_config(self) -> dict[str, Any]:
-        model_subfolder = self.server_args.model_subfolder
-        if model_subfolder is None and not os.path.isfile(
-            os.path.join(self.model_path, "model_index.json")
+    @classmethod
+    def resolve_model_subfolder(
+        cls, server_args: ServerArgs, model_path: str
+    ) -> str | None:
+        """The repository subfolder whose model_index.json this pipeline loads."""
+        if server_args.model_subfolder is None and not os.path.isfile(
+            os.path.join(model_path, "model_index.json")
         ):
-            model_subfolder = self.default_model_subfolder
+            return cls.default_model_subfolder
+        return server_args.model_subfolder
+
+    def _load_config(self) -> dict[str, Any]:
+        model_subfolder = self.resolve_model_subfolder(
+            self.server_args, self.model_path
+        )
 
         if model_subfolder is None:
             model_path = maybe_download_model(
@@ -383,7 +411,7 @@ class ComposedPipelineBase(ABC):
         update_model_arch + post_init so pipeline_config is fully
         initialized without loading weights.
         """
-        from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+        from sglang.multimodal_gen.runtime.loader.weights.hub import (
             get_diffusers_component_config,
         )
 

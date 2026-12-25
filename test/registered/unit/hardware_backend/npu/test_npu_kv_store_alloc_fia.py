@@ -337,7 +337,15 @@ class TestNPUKVStoreReshapeAndCache(CustomTestCase):
             _npu_reshape_and_cache=MagicMock(),
             npu_scatter_nd_update_=MagicMock(side_effect=_scatter_nd),
         )
-        with patch.object(memory_pool_npu, "torch_npu", fake_torch_npu, create=True):
+        with (
+            patch.object(memory_pool_npu, "torch_npu", fake_torch_npu, create=True),
+            patch.object(
+                memory_pool_npu,
+                "scatter_nd_update_",
+                fake_torch_npu.npu_scatter_nd_update_,
+                create=True,
+            ),
+        ):
             pool.set_kv_buffer(layer, loc, cache_k, cache_v)
 
         fake_torch_npu._npu_reshape_and_cache.assert_not_called()
@@ -355,7 +363,15 @@ class TestNPUKVStoreReshapeAndCache(CustomTestCase):
             _npu_reshape_and_cache=MagicMock(),
             npu_scatter_nd_update_=MagicMock(),
         )
-        with patch.object(memory_pool_npu, "torch_npu", fake_torch_npu, create=True):
+        with (
+            patch.object(memory_pool_npu, "torch_npu", fake_torch_npu, create=True),
+            patch.object(
+                memory_pool_npu,
+                "scatter_nd_update_",
+                fake_torch_npu.npu_scatter_nd_update_,
+                create=True,
+            ),
+        ):
             pool.set_kv_buffer(layer, loc, cache_k, cache_v)
 
         fake_torch_npu._npu_reshape_and_cache.assert_not_called()
@@ -512,8 +528,14 @@ class TestNPUDynamicLoopAllocExtend(CustomTestCase):
                     "cpu",
                 )
 
-                with patch.object(
-                    allocator_npu, "alloc_extend_kernel", _GridLauncher()
+                with (
+                    patch.object(allocator_npu, "alloc_extend_kernel", _GridLauncher()),
+                    patch.object(
+                        allocator_npu, "_accepts_num_new_pages", return_value=False
+                    ),
+                    patch.dict(
+                        sys.modules, {"sgl_kernel_npu.operators.mem_cache": MagicMock()}
+                    ),
                 ):
                     actual = alloc.alloc_extend(
                         prefix_lens=prefix_lens,
@@ -542,6 +564,8 @@ class TestNPUDynamicLoopAllocExtend(CustomTestCase):
         alloc = self._make_allocator(
             size=128 * 16, page_size=128, use_triton_kernels=False
         )
+        # Page 1 already holds the second request’s prefix.
+        alloc.free_pages = alloc.free_pages[alloc.free_pages != 1]
         prefix_lens = torch.tensor([0, 64], dtype=torch.int64)
         seq_lens = torch.tensor([300, 64 + 128], dtype=torch.int64)
         last_loc = torch.tensor([-1, 128 + 63], dtype=torch.int64)
@@ -591,6 +615,9 @@ class TestAscendFIAPageSizeRouting(CustomTestCase):
                 "sgl_kernel_npu.attention.sinks_attention": MagicMock(),
                 "sgl_kernel_npu.operators": MagicMock(),
                 "sgl_kernel_npu.operators.attention": MagicMock(),
+                "sgl_kernel_npu.operators.rope": MagicMock(),
+                "sgl_kernel_npu.operators.mem_cache": MagicMock(),
+                "sgl_kernel_npu.operators.quant": MagicMock(),
             },
         )
         self._mod_patch.start()
@@ -743,7 +770,7 @@ class TestAscendFIAPageSizeRouting(CustomTestCase):
                 )
 
             with patch(
-                f"{module_name}.torch_npu.npu_fused_infer_attention_score",
+                f"{module_name}.fused_infer_attention_score",
                 side_effect=_fia_hook,
             ):
                 outputs[page_size] = backend.forward_extend(
@@ -814,7 +841,7 @@ class TestAscendFIAPageSizeRouting(CustomTestCase):
                 )
 
             with patch(
-                f"{module_name}.torch_npu.npu_fused_infer_attention_score",
+                f"{module_name}.fused_infer_attention_score",
                 side_effect=_fia_hook,
             ):
                 outputs[page_size] = backend.forward_extend(
@@ -856,6 +883,7 @@ class TestAscendFIAPageSizeRouting(CustomTestCase):
                 v_cache[pages] = pv.view(nblk, page_size, 1, 256)
 
             batch = SimpleNamespace(
+                spec_info=None,
                 out_cache_loc=torch.arange(verify_bs * draft_tokens),
                 global_num_token_non_padded_cpu=verify_bs * draft_tokens,
                 forward_mode=SimpleNamespace(
@@ -868,9 +896,8 @@ class TestAscendFIAPageSizeRouting(CustomTestCase):
                 layouts_seen[page_size] = kwargs["input_layout"]
                 return _reference_paged_fia(query_arg, key_arg, val_arg, **kwargs)
 
-            with patch.object(
-                torch.ops.npu,
-                "npu_fused_infer_attention_score",
+            with patch(
+                "sglang.srt.hardware_backend.npu.attention.ascend_backend.fused_infer_attention_score",
                 side_effect=_ops_fia,
                 create=True,
             ):
@@ -902,9 +929,8 @@ class TestAscendFIAPageSizeRouting(CustomTestCase):
             tnd_calls.append(kwargs["input_layout"])
             return _reference_paged_fia(query_arg, key_arg, val_arg, **kwargs)
 
-        with patch.object(
-            torch.ops.npu,
-            "npu_fused_infer_attention_score",
+        with patch(
+            "sglang.srt.hardware_backend.npu.attention.ascend_backend.fused_infer_attention_score",
             side_effect=_ops_fia_tnd,
             create=True,
         ):
@@ -948,10 +974,10 @@ class TestAscendFIAPageSizeRouting(CustomTestCase):
         fia_mock.out = MagicMock(side_effect=_fia_out)
         with (
             patch(
-                f"{module_name}.torch_npu._npu_fused_infer_attention_score_get_max_workspace",
+                f"{module_name}.fused_infer_attention_score_get_max_workspace",
                 return_value=torch.empty(1),
             ),
-            patch(f"{module_name}.torch_npu.npu_fused_infer_attention_score", fia_mock),
+            patch(f"{module_name}.fused_infer_attention_score_out", fia_mock.out),
         ):
             out_bsh = backend128.forward_decode_graph(
                 q128, k128, v128, layer128, batch, save_kv_cache=False
