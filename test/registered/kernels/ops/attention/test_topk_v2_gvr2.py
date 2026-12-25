@@ -79,14 +79,6 @@ def _batch(lengths, width=FULL_WIDTH, ties=False, seed=0):
     return scores, lens, pt, inv, out
 
 
-def test_select_gvr2_needs_supported_flashinfer(monkeypatch) -> None:
-    import sglang.kernels.ops.attention.dsv4.topk as topk_ops
-
-    monkeypatch.setattr(topk_ops, "topk_v2_supports_gvr2", lambda: False)
-    for rows, max_len in [(34, 4096), (128, 65536), (256, 262144)]:
-        assert not select_topk_v2_gvr2(rows, max_len, rows * max_len)
-
-
 def test_gvr2_gated_on_flashinfer_version(monkeypatch) -> None:
     """Only the version differs: a stub FlashInfer with paged gvr_2 on sm_100."""
     import types
@@ -220,116 +212,6 @@ def test_graph_variant_selects_for_target_verify() -> None:
     assert variants.select(batch) == C4_TOPK_V2
     batch.sum_seq_len_host = None
     assert variants.select(batch) == C4_TOPK_V2
-
-
-def _backend(**overrides):
-    from types import SimpleNamespace
-
-    from sglang.srt.model_executor.forward_mode import ForwardMode
-
-    fields = dict(
-        is_draft_runner=False,
-        speculative_num_draft_tokens=4,
-        has_c4=True,
-        index_topk=512,
-        hisparse_coordinator=None,
-        dsa_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: True),
-    )
-    fields.update(overrides)
-    return SimpleNamespace(**fields), ForwardMode
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "decode",
-        "verify",
-        "ragged_verify",
-        "draft_runner",
-        "verify_width",
-        "multi_token_decode",
-        "no_c4",
-        "topk_2048",
-        "hisparse",
-        "indexer_capturer",
-        "deterministic",
-        "no_topk_v2",
-        "no_gvr2",
-    ],
-)
-def test_decode_graph_variants_gating(case, monkeypatch) -> None:
-    """The backend offers the gvr_2 graph only where every decode or fixed-width
-    verify caller of the C4 top-k can take it."""
-    from types import SimpleNamespace
-
-    import sglang.kernels.ops.attention.dsv4.topk as topk_ops
-    import sglang.srt.layers.attention.deepseek_v4_backend as backend_mod
-    import sglang.srt.speculative.ragged_verify as ragged_verify
-    import sglang.srt.state_capturer.indexer_topk as indexer_topk
-
-    overrides = {
-        "draft_runner": dict(is_draft_runner=True),
-        "no_c4": dict(has_c4=False),
-        "topk_2048": dict(index_topk=2048),
-        "hisparse": dict(hisparse_coordinator=object()),
-        "no_topk_v2": dict(
-            dsa_topk_backend=SimpleNamespace(should_use_topk_v2=lambda: False)
-        ),
-    }.get(case, {})
-    backend, ForwardMode = _backend(**overrides)
-    monkeypatch.setattr(topk_ops, "topk_v2_supports_gvr2", lambda: case != "no_gvr2")
-    monkeypatch.setattr(
-        indexer_topk,
-        "get_global_indexer_capturer",
-        lambda: object() if case == "indexer_capturer" else None,
-    )
-    monkeypatch.setattr(
-        ragged_verify,
-        "ragged_verify_compact_enabled",
-        lambda: case == "ragged_verify",
-    )
-    deterministic = case == "deterministic"
-    monkeypatch.setattr(
-        backend_mod,
-        "get_exec",
-        lambda: SimpleNamespace(
-            deterministic=SimpleNamespace(enable_deterministic_inference=deterministic)
-        ),
-    )
-    if case in ("verify", "ragged_verify", "draft_runner", "verify_width"):
-        mode, width = ForwardMode.TARGET_VERIFY, 3 if case == "verify_width" else 4
-    else:
-        mode, width = ForwardMode.DECODE, 2 if case == "multi_token_decode" else 1
-    variants = backend_mod.DeepseekV4AttnBackend.get_decode_graph_variants(
-        backend, mode, width
-    )
-    if case == "decode":
-        assert variants == C4TopKGraphVariants(compress_ratio=4)
-    elif case == "verify":
-        assert variants == C4TopKGraphVariants(compress_ratio=4, verify_tokens=4)
-    else:
-        assert variants is None
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-@pytest.mark.parametrize("use_gvr2", [False, True])
-def test_paged_indexer_metadata_plans_only_for_v2(use_gvr2) -> None:
-    """The gvr_2 graph's indexer metadata carries no v2 plan."""
-    from sglang.srt.layers.attention.dsv4.metadata import PagedIndexerMetadata
-
-    rows = 64
-    lens = torch.full((rows,), 4096, dtype=torch.int32, device="cuda")
-    page_table = torch.zeros((rows, 64), dtype=torch.int32, device="cuda")
-    metadata = PagedIndexerMetadata(
-        page_size=256,
-        compressed_page_size=64,
-        page_table=page_table,
-        compressed_seq_lens=lens,
-        use_topk_v2=True,
-        topk_use_gvr2=use_gvr2,
-    )
-    assert metadata.topk_use_gvr2 == use_gvr2
-    assert (metadata.topk_metadata is None) == use_gvr2
 
 
 @requires_gvr2

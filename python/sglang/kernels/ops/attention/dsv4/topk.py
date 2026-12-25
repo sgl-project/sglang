@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import inspect
 import logging
 from typing import Optional
 
@@ -367,9 +366,9 @@ _GVR2_MIN_FLASHINFER = "0.8.0"
 def topk_v2_supports_gvr2() -> bool:
     """Whether :func:`select_topk_v2_gvr2` may pick gvr_2 in this process:
     sm_100 (the validated device), a non-deterministic top-k mode, and a
-    FlashInfer whose gvr_2 writes physical slots through a page table and
-    carries the fixes the selection rule was measured with
-    (``_GVR2_MIN_FLASHINFER``). Anything else keeps v2 for every batch."""
+    FlashInfer at ``_GVR2_MIN_FLASHINFER`` or later, whose gvr_2 writes
+    physical slots through a page table and carries the fixes the selection
+    rule was measured with. Anything else keeps v2 for every batch."""
     if is_xpu() or is_hip_runtime() or envs.SGLANG_TOPK_V2_MODE.get() == 2:
         return False
     arch = current_arch()
@@ -394,15 +393,13 @@ def topk_v2_supports_gvr2() -> bool:
             _GVR2_MIN_FLASHINFER,
         )
         return False
-    supported = (
-        top_k_varlen.is_backend_supported("gvr_2", 100)
-        and "page_table" in inspect.signature(top_k_varlen).parameters
-        and is_cute_dsl_available()
+    supported = top_k_varlen.is_backend_supported("gvr_2", 100) and (
+        is_cute_dsl_available()
     )
     if not supported:
         logger.info(
             "DSV4 top-k keeps v2 for every decode batch: this FlashInfer's "
-            "gvr_2 lacks sm_100 page-table output or the CuTe DSL"
+            "gvr_2 lacks sm_100 support or the CuTe DSL"
         )
     return supported
 
