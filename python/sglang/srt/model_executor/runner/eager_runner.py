@@ -43,6 +43,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     get_req_to_token_pool,
     get_token_to_kv_pool,
+    has_forward_context,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
@@ -226,6 +227,13 @@ class EagerRunner(BaseRunner):
                 )
             raise ValueError(f"Invalid forward mode for eager runner: {mode}")
 
+    def _active_attn_backend(self):
+        return (
+            get_forward_context().attn_backend
+            if has_forward_context()
+            else self.model_runner.attn_backend
+        )
+
     def _execute_decode(
         self,
         forward_batch: ForwardBatch,
@@ -238,7 +246,7 @@ class EagerRunner(BaseRunner):
                 # Prepare model-specific attention metadata before planning,
                 # e.g. Moss-VL's prefill cross-attention custom mask.
                 model_runner.model.prepare_forward_batch(forward_batch)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            self._active_attn_backend().init_forward_metadata(forward_batch)
         # FIXME: add pp_proxy_tensors arg to all models
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
 
@@ -460,13 +468,15 @@ class EagerRunner(BaseRunner):
         self, forward_batch: ForwardBatch, pp_proxy_tensors=None
     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
         model_runner = self.model_runner
+        attn_backend = self._active_attn_backend()
         # Padded idle (DP-attn MLP sync) needs metadata reinit; unpadded must
         # drop stale forward_metadata to avoid an SWA use-after-free on req_pool.
         if forward_batch.batch_size > 0:
             forward_batch = self.load_batch(forward_batch, pp_proxy_tensors)
-            model_runner.attn_backend.init_forward_metadata(forward_batch)
+            if forward_batch.needs_forward_metadata_init():
+                attn_backend.init_forward_metadata(forward_batch)
         else:
-            model_runner.attn_backend.forward_metadata = None
+            attn_backend.forward_metadata = None
 
         kwargs = model_runner._pp_kwargs(pp_proxy_tensors)
         with (

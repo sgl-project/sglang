@@ -2002,13 +2002,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             return original
         return self.forward_mode
 
-    def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
-        from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
-
+    def resolve_mlp_sync_padding(self, model_runner: ModelRunner):
         assert self.global_num_tokens_cpu is not None
-        assert self.global_num_tokens_for_logprob_cpu is not None
 
-        self._original_batch_size = self.batch_size
         global_num_tokens = list(self.global_num_tokens_cpu)
         dp_real_rows = list(self.global_num_tokens_cpu)
         sync_group_size = len(global_num_tokens)
@@ -2071,8 +2067,9 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             if envs.SGLANG_ENABLE_PREFILL_GRAPH_IDLE_RANK_EAGER.get()
             else True
         )
+        can_run_dp_prefill_cuda_graph = self.can_run_dp_prefill_cuda_graph
         if (
-            self.can_run_dp_prefill_cuda_graph
+            can_run_dp_prefill_cuda_graph
             and self.is_extend_in_batch
             and prefill_cg.bs
             and max(global_num_tokens) <= max(prefill_cg.bs)
@@ -2092,11 +2089,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 dp_padding_mode = DpPaddingMode.MAX_LEN
                 global_num_tokens = [bucket] * sync_group_size
             else:
-                self.can_run_dp_prefill_cuda_graph = False
+                can_run_dp_prefill_cuda_graph = False
         if self.dp_spec_prefill_coordination_applied:
             # Preserve each rank's forward mode on coordinated steps.
             dp_padding_mode = DpPaddingMode.SUM_LEN
-        self.dp_padding_mode = dp_padding_mode
 
         if dp_padding_mode.is_max_len():
             # when DP gather mode is all gather, we will use
@@ -2110,6 +2106,33 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             buffer_len = sum(global_num_tokens)
 
         num_tokens = global_num_tokens[dp_slot_in(global_num_tokens)]
+        return (
+            dp_padding_mode,
+            global_num_tokens,
+            dp_real_rows,
+            buffer_len,
+            num_tokens,
+            can_run_dp_prefill_cuda_graph,
+        )
+
+    def prepare_mlp_sync_batch(self, model_runner: ModelRunner):
+        from sglang.srt.batch_overlap.two_batch_overlap import TboForwardBatchPreparer
+
+        assert self.global_num_tokens_cpu is not None
+        assert self.global_num_tokens_for_logprob_cpu is not None
+
+        self._original_batch_size = self.batch_size
+        (
+            dp_padding_mode,
+            global_num_tokens,
+            dp_real_rows,
+            buffer_len,
+            num_tokens,
+            can_run_dp_prefill_cuda_graph,
+        ) = self.resolve_mlp_sync_padding(model_runner)
+        sync_group_size = len(global_num_tokens)
+        self.can_run_dp_prefill_cuda_graph = can_run_dp_prefill_cuda_graph
+        self.dp_padding_mode = dp_padding_mode
 
         self.attn_tp_sequence_sharded = model_runner.attn_tp_sequence_sharded(
             num_tokens
