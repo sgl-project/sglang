@@ -403,6 +403,10 @@ class StagingBuffer:
     NVLink/MNNVL transport (requires cuMemCreate-backed memory).
     """
 
+    # Set in __init__; the class default covers a subclass with its own
+    # constructor, such as NPU's pack buffer, which keeps create_stream().
+    high_priority_gather: bool = False
+
     def __init__(
         self,
         size_bytes: int,
