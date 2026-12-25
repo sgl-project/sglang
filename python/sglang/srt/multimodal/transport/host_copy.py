@@ -66,6 +66,16 @@ _shm_mappings = weakref.WeakValueDictionary()
 _copied_ranges = weakref.WeakKeyDictionary()
 
 
+def move_feature_to_cpu(value):
+    if isinstance(value, torch.Tensor):
+        return copy_to_host(value)
+    if isinstance(value, list):
+        return [move_feature_to_cpu(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(move_feature_to_cpu(v) for v in value)
+    return value
+
+
 def copy_to_host(
     tensor: torch.Tensor, *, out: Optional[torch.Tensor] = None
 ) -> torch.Tensor:
@@ -259,6 +269,23 @@ def _pinned_buffers() -> Optional[list[torch.Tensor]]:
             _device_staging.retry_at = time.monotonic() + _CopyWorkers.retry_delay_s
             return None
     return _device_staging.buffers
+
+
+def clone_host_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    """Own the CPU storage, parallelizing large copies over the host copy pool."""
+    if (
+        tensor.device.type != "cpu"
+        or not tensor.is_contiguous()
+        or tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.nbytes < 1 << 20
+    ):
+        return tensor.clone()
+    out = torch.empty_like(tensor)
+    _copy_bytes(
+        dst=out.view(-1).view(torch.uint8), src=tensor.view(-1).view(torch.uint8)
+    )
+    return out
 
 
 def _copy_bytes(*, dst: torch.Tensor, src: torch.Tensor) -> None:

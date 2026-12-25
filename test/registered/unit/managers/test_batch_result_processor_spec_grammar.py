@@ -9,18 +9,23 @@ from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Callable, List, Optional, Tuple
-from unittest.mock import MagicMock, Mock
+from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from llguidance import LLTokenizer, grammar_from
 
+from sglang.srt.constrained.llguidance_backend import GuidanceGrammar
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
+from sglang.srt.disaggregation.decode_schedule_batch_mixin import (
+    ScheduleBatchDisaggregationDecodeMixin,
+)
 from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     TokenCustomizedInfo,
 )
 from sglang.srt.managers.io_struct import row_output_ids, unwrap_from_pickle
 from sglang.srt.managers.req import Req
-from sglang.srt.managers.req_types import FINISH_ABORT
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -34,6 +39,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
 )
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.common import release_kv_cache
+from sglang.srt.mem_cache.decode_tracking import settle_decode_tracking
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionTracker
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import (
@@ -41,6 +47,7 @@ from sglang.srt.sampling.sampling_params import (
     SamplingParams,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.verify_progress import VerifyProgress
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import (
     make_inflight_steps,
@@ -91,7 +98,7 @@ class _FakeBatch:
         self.return_logprob = False
         self.is_prefill_only = False
         self.forward_iter = 1
-        self.mamba_track_mask_cpu = None
+        self.decode_tracking = None
 
     def batch_size(self) -> int:
         return len(self.reqs)
@@ -104,6 +111,9 @@ def _make_processor() -> SchedulerBatchResultProcessor:
             think_end_ids=None,
             think_end_lookahead_id=None,
             self_opened_think_start_ids=None,
+            think_start_ids=None,
+            think_implicit_end_ids=None,
+            request_selectable_think_end_id_sequences=None,
         ),
         token_to_kv_pool_allocator=None,
         tree_cache=None,
@@ -286,6 +296,68 @@ def _commit_disagg_handoff(
     queue._commit_transfer_to_req(decode_req)
 
 
+class TestDisaggHandoffGrammar(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.processor = _make_processor()
+        self.req = Req("handoff", "", [1, 2, 3], SamplingParams())
+        self.tokenizer = LLTokenizer("byte")
+        self.req.grammar = GuidanceGrammar(self.tokenizer, grammar_from("regex", "ab"))
+        self.a, self.b = self.tokenizer.tokenize_str("ab")
+
+    def test_repeated_prebuilt_only_relays_the_committed_token(self):
+        req = self.req
+        _commit_disagg_handoff(req, self.processor, self.a)
+        # A pause can rebootstrap a transferred request before its first PREBUILT.
+        req.reset_for_retract()
+        _commit_disagg_handoff(req, self.processor, self.b, is_rebootstrap=True)
+        batch = SimpleNamespace(
+            reqs=[req],
+            req_pool_indices=torch.tensor([0]),
+            tree_cache=None,
+            device="cpu",
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+        )
+        future_map = Mock()
+        branches = []
+        with patch(
+            "sglang.srt.mem_cache.common.checkpoint_kv_cache",
+            side_effect=lambda row, cache: branches.append(row.swa_branching_seqlen),
+        ):
+            for _ in range(2):
+                req.swa_branching_seqlen = 2
+                ScheduleBatchDisaggregationDecodeMixin.process_prebuilt(
+                    batch, future_map
+                )
+                req.reset_for_retract()
+        self.assertEqual(branches, [None, None])
+        self.assertEqual(
+            [
+                call.args[1].bonus_tokens.item()
+                for call in future_map.stash.call_args_list
+            ],
+            [self.a, self.a],
+        )
+        self.assertIsNone(req.to_finish)
+        self.assertEqual(list(req.output_ids), [self.a])
+        self.assertTrue(req.grammar.try_accept_tokens([self.b]))
+
+    def test_terminal_handoff_preserves_grammar_stop(self):
+        eos = self.tokenizer.eos_tokens[0]
+        self.req.grammar = GuidanceGrammar(
+            self.tokenizer, grammar_from("lark", f"start: <[{eos}]>")
+        )
+        _commit_disagg_handoff(self.req, self.processor, eos)
+        self.assertTrue(self.req.grammar.is_terminated())
+
+    def test_invalid_handoff_defers_abort_to_result_processing(self):
+        _commit_disagg_handoff(self.req, self.processor, self.b)
+        self.assertFalse(self.req.finished())
+        self.req.update_finish_state()
+        self.assertIsInstance(self.req.finished_reason, FINISH_ABORT)
+        self.assertEqual(self.req.finished_reason.status_code, 500)
+
+
 class TestSpecV2GrammarTruncation(CustomTestCase):
     def test_grammar_commit_does_not_relabel_forward_recorded_kv(self) -> None:
         """Grammar commitment leaves forward-recorded provenance unchanged."""
@@ -463,6 +535,28 @@ class TestReasoningTokenAccounting(CustomTestCase):
         self.assertFalse(req._is_reasoning_over)
 
 
+class TestVerifyProgress(CustomTestCase):
+    def test_verify_range_excludes_the_root_and_grammar_suffix(self):
+        # Two correct drafts, the bonus token and a clean root before verify.
+        for retained, expected in (
+            (0, (2, 2, 6)),
+            (1, (3, 3, 6)),
+            (2, (3, 4, 6)),
+            (4, (3, 6, 6)),
+        ):
+            with self.subTest(retained=retained):
+                req = _make_req(1)
+                req.output_ids = [4, 5, 6, 7][:retained]
+                result = _make_result(3, [4], [4, 5, 6, 7])
+                result.num_correct_drafts_per_req_cpu = [2]
+                result.num_non_draft_tokens_per_req = 2
+                result.output_ids = [req.output_ids]
+                self.assertEqual(
+                    VerifyProgress.from_result(req, result, 0),
+                    VerifyProgress(*expected),
+                )
+
+
 class TestFinishedMambaSpecCheckpoint(CustomTestCase):
     def test_finished_checkpoint_boundaries(self):
         processor = replace(
@@ -503,9 +597,47 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
                     req.grammar = None
                 else:
                     result.output_ids = [retained]
-                self.assertEqual(
-                    processor._mamba_can_cache_finished_req(req, result, 0), expected
+                req.finished_reason = FINISH_LENGTH(length=finish_len)
+                batch = _FakeBatch([req])
+                batch.token_to_kv_pool_allocator = SimpleNamespace(
+                    state=SimpleNamespace(tracks_decode_state=False)
                 )
+                checkpoint = settle_decode_tracking(
+                    processor.tree_cache,
+                    req,
+                    batch,
+                    0,
+                    verify=VerifyProgress.from_result(req, result, 0),
+                )
+                self.assertEqual(checkpoint, expected)
+                self.assertEqual(req.skip_radix_cache_insert, not expected)
+
+    def test_stateless_verify_skips_progress_even_on_finish(self):
+        retire = _DecodeRetire(self)
+        finished = _make_running_req("finished", terminate_after=2)
+        live = _make_running_req("live", terminate_after=None)
+        batch = _FakeBatch([finished, live])
+        result = _make_result(4, [3, 2], [101, 102, 103, 0, 201, 202, 0, 0])
+        with patch.object(VerifyProgress, "from_result") as progress:
+            retire.processor.process_batch_result_decode(batch, result)
+            progress.assert_not_called()
+        self.assertTrue(finished.finished())
+        self.assertFalse(live.finished())
+
+    def test_existing_request_veto_is_preserved(self):
+        req = _make_req(1)
+        req.finished_reason = FINISH_ABORT()
+        req.skip_radix_cache_insert = True
+        self.assertFalse(
+            settle_decode_tracking(
+                None,
+                req,
+                _FakeBatch([req]),
+                0,
+                verify=None,
+            )
+        )
+        self.assertTrue(req.skip_radix_cache_insert)
 
     def test_skip_checkpoint_survives_deferred_release(self):
         with get_context().override_server_args(
@@ -521,7 +653,7 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             req.kv.req_pool_idx = 0
             result = _make_result(3, [3], [4, 5, 6])
             batch = _FakeBatch([req])
-            batch.mamba_track_mask_cpu = None
+            batch.decode_tracking = None
             tree = MagicMock()
             tree.supports_mamba.return_value = True
             tree.request_mamba_only = False
@@ -531,18 +663,27 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
             processor = replace(
                 _make_processor(),
                 tree_cache=tree,
-                decode_offload_manager=SimpleNamespace(
-                    offload_kv_cache=lambda req: True,
-                    finalize_release_on_finish=lambda req: None,
-                ),
+                decode_offload_manager=Mock(),
             )
             tokens = _decode_output_ids(processor, result, batch)[0]
             req.output_ids.extend(tokens)
             req.update_finish_state(len(tokens))
             self.assertTrue(req.finished())
 
-            processor._handle_finish_state_updated_req(req, batch, result, 0, None)
+            releases = []
+            processor._handle_finish_state_updated_req(
+                req, batch, result, 0, None, release_ops=releases
+            )
             self.assertTrue(req.skip_radix_cache_insert)
+            processor.decode_offload_manager.offload_kv_cache.assert_not_called()
+            self.assertEqual(len(releases), 1)
+            releases[0]()
+            processor.decode_offload_manager.offload_kv_cache.assert_called_once_with(
+                req
+            )
+            processor.decode_offload_manager.finalize_release_on_finish.assert_called_once_with(
+                req
+            )
             self.assertFalse(req.kv.is_kv_released)
             release_kv_cache(req, tree, checkpoint=True)
             tree.checkpoint.assert_not_called()
@@ -551,6 +692,29 @@ class TestFinishedMambaSpecCheckpoint(CustomTestCase):
 
 class TestEmitDecodeOutput(CustomTestCase):
     """emit_decode_output sends a queued spec result ahead of its retire."""
+
+    def test_only_ongoing_offload_can_be_deferred(self):
+        for emit in (False, True):
+            retire = _DecodeRetire(self)
+            with (
+                self.subTest(emit=emit),
+                get_context().override_server_args(
+                    disaggregation_decode_enable_offload_kvcache=True,
+                ),
+            ):
+                manager = Mock()
+                processor = replace(retire.processor, decode_offload_manager=manager)
+                finished = _make_running_req("finished", terminate_after=2)
+                live = _make_running_req("live", terminate_after=None)
+                batch = _FakeBatch([finished, live])
+                result = _make_result(4, [3, 2], [101, 102, 103, 0, 201, 202, 0, 0])
+                if emit:
+                    processor.emit_decode_output(result, batch)
+                processor.process_batch_result_decode(batch, result)
+                manager.offload_kv_cache.assert_called_once_with(finished)
+                manager.finalize_release_on_finish.assert_called_once_with(finished)
+                manager.offload_incremental.assert_called_once_with(live)
+                self.assertEqual(len(retire.outputs), 1)
 
     def _retire_whole_and_split(
         self, build: Callable[[], Tuple[List[Req], GenerationBatchResult]]
