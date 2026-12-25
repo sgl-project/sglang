@@ -230,6 +230,15 @@ def test_praxis_guards_reject_unsupported_inputs():
     assert not can_use_praxis_rope_rmsnorm(x64.transpose(1, 2), rope64)
     assert not can_use_praxis_rope_rmsnorm(x64.clone().requires_grad_(True), rope64)
 
+    # A recorded launch must not skip the grad check.
+    with torch.no_grad():
+        praxis_qk_rope_rmsnorm(q, k, rope128, w, w)
+        praxis_rope_rmsnorm(x64, rope64)
+    with pytest.raises(ValueError):
+        praxis_qk_rope_rmsnorm(q_grad, k, rope128, w, w)
+    with pytest.raises(ValueError):
+        praxis_rope_rmsnorm(x64.clone().requires_grad_(True), rope64)
+
 
 @torch.inference_mode()
 def test_praxis_replay_launches_and_cuda_graph(monkeypatch):

@@ -15,9 +15,10 @@ Praxis-1 applies split-half FP32 RoPE *before* per-head RMSNorm and transposes
 
 For finite inputs every FP32 product and BF16 rounding boundary matches the
 eager chain bit for bit (``torch.equal``), so callers can mount both fast paths
-unconditionally behind a ``BitExactFusionGate``. NaN inputs are the exception:
-``round_bf16_to_fp32`` turns NaN into -0.0, so a NaN that eager spreads over its
-head comes out as finite values here.
+unconditionally behind a ``BitExactFusionGate``. Non-finite inputs are the
+exception: ``round_bf16_to_fp32`` turns NaN into -0.0, so a NaN that eager spreads
+over its head, including the ``Inf * 0`` of an Inf at a zero sine, comes out as
+finite values here.
 """
 
 from __future__ import annotations
@@ -297,7 +298,6 @@ def _fake_qk_rope_rmsnorm(
     mutates_args=[],
     fake_impl=_fake_qk_rope_rmsnorm,
 )
-@replay_launches
 def praxis_qk_rope_rmsnorm(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -313,6 +313,16 @@ def praxis_qk_rope_rmsnorm(
     bf16 weights. ``can_use_praxis_qk_rope_rmsnorm`` rejects anything else, including
     inputs that need grad while grad mode is on.
     """
+    if torch.is_grad_enabled() and any(
+        t.requires_grad for t in (q, k, rope, q_weight, k_weight)
+    ):
+        raise ValueError("Praxis QK RoPE + Fp32RMSNorm has no backward")
+    return _launch_qk_rope_rmsnorm(q, k, rope, q_weight, k_weight, eps)
+
+
+# Grad mode is not part of a launch signature, so the public op checks it first.
+@replay_launches
+def _launch_qk_rope_rmsnorm(q, k, rope, q_weight, k_weight, eps):
     if not can_use_praxis_qk_rope_rmsnorm(q, k, rope, q_weight, k_weight):
         raise ValueError(
             "unsupported Praxis GatedAttention QK RoPE + Fp32RMSNorm input"
@@ -390,7 +400,6 @@ def _fake_rope_rmsnorm(
     mutates_args=[],
     fake_impl=_fake_rope_rmsnorm,
 )
-@replay_launches
 def praxis_rope_rmsnorm(
     x: torch.Tensor, rope: torch.Tensor, eps: float = 1e-4
 ) -> torch.Tensor:
@@ -402,6 +411,13 @@ def praxis_rope_rmsnorm(
     ``can_use_praxis_rope_rmsnorm`` rejects anything else, including inputs that need
     grad while grad mode is on.
     """
+    if torch.is_grad_enabled() and (x.requires_grad or rope.requires_grad):
+        raise ValueError("Praxis RoPE + RMSNorm has no backward")
+    return _launch_rope_rmsnorm(x, rope, eps)
+
+
+@replay_launches
+def _launch_rope_rmsnorm(x, rope, eps):
     if not can_use_praxis_rope_rmsnorm(x, rope):
         raise ValueError("unsupported Praxis ActionExpert RoPE + RMSNorm input")
     b, s, dim = x.shape
