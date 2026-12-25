@@ -18,7 +18,12 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     zero_match_result,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import available_and_evictable_str, release_kv_cache
+from sglang.srt.mem_cache.common import (
+    available_and_evictable_str,
+    checkpoint_kv_cache,
+    match_kv_cache,
+    release_kv_cache,
+)
 from sglang.srt.mem_cache.hicache_storage import (
     PoolName,
     PoolTransfer,
@@ -2433,6 +2438,52 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                     cache.window_reprefill_tail_tokens(), 128 if bounded_replay else 0
                 )
                 self.assertEqual(self._matched_len(cache, prompt), matched)
+
+    def test_second_request_hits_replay_trimmed_page_on_device_and_host(self):
+        """When prompt_len % page_size < sliding_window_size under bounded replay,
+        the second request must hit the replay-trimmed page on device and host."""
+        self.cfg = CacheConfig(
+            page_size=256,
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=128,
+            decoder_swa_bounded_replay=True,
+            kv_size=2048,
+            max_context_len=1024,
+        )
+        # 836 == 3 * 256 + 68: (836 - 128) // 256 * 256 == 512, one page below 768.
+        tokens = list(range(1, 837))
+        longer = tokens[:768] + list(range(2001, 2129))
+        for pending_bootstrap in (False, True):
+            with self.subTest(pending_bootstrap=pending_bootstrap):
+                if torch.cuda.is_available():
+                    cache, allocator, pool = self._build_hicache_fixture()
+                    cache.write_through_threshold = 1
+                else:
+                    cache, allocator, pool = build_fixture(self.cfg)
+                req1, _ = self._make_inflight_req(
+                    cache, allocator, pool, tokens, [], allocated=True
+                )
+                if pending_bootstrap:
+                    cache.advance_unpublished_req(req1)
+                    req1.prefix_len = req1.extend_end
+                else:
+                    checkpoint_kv_cache(req1, cache)
+                req1.finished_reason = FINISH_LENGTH(length=0)
+                release_kv_cache(req1, cache, checkpoint=True)
+
+                self.assertEqual(self._matched_len(cache, tokens), 512)
+                self.assertEqual(self._matched_len(cache, longer), 768)
+
+                if torch.cuda.is_available():
+                    cache.flush_pending_backups()
+                    cache.writing_check(write_back=True)
+                    cache.evict(EvictParams(num_tokens=768))
+                    req2 = self._make_req(pool)
+                    req2.origin_input_ids = array("q", tokens)
+                    res = match_kv_cache(req2, cache)
+                    self.assertEqual(res.device_prefix_len, 0)
+                    self.assertEqual(res.host_hit_length, 512)
+                cache.sanity_check()
 
 
 if __name__ == "__main__":
