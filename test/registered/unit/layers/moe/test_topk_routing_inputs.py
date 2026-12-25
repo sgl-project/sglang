@@ -252,7 +252,7 @@ class TestTopKRoutingInputs(CustomTestCase):
             ),
         )
         with patch(
-            "sglang.srt.multimodal.dsv41.vl_routing.is_cuda", return_value=False
+            "sglang.srt.multimodal.dsv41.vl_routing.is_cuda_alike", return_value=False
         ):
             with forward_context(
                 ForwardContext(attn_backend=object()), forward_batch=_batch(2)
