@@ -1012,6 +1012,7 @@ def test_kimi_k3_normal_cache_path_connects_real_producer_to_model_consumer():
         mm_processor_worker_num=0,
         tokenizer_worker_num=1,
         mm_preprocess_cache_size_mb=1,
+        mm_preprocess_cache_admission="all",
     )
     publish(server_args, role="tokenizer")
     try:

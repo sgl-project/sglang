@@ -13,8 +13,11 @@ from typing import (
 
 import msgspec
 
+from sglang.srt.model_executor.cuda_graph_config import Backend
+
 if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 logger = logging.getLogger(__name__)
@@ -46,17 +49,17 @@ class DsaGraphVariants:
     capture_labels: ClassVar[tuple[str, ...]] = (DSA_DENSE, DSA_SPARSE)
 
     def select(self, forward_batch: ForwardBatch) -> str:
+        # Only read the host mirror: a device max would stall the host every step.
         seq_lens_cpu = forward_batch.seq_lens_cpu
-        if seq_lens_cpu is not None and seq_lens_cpu.numel() > 0:
-            # Plain decode maintains this host mirror without a D2H sync.
+        if (
+            seq_lens_cpu is not None
+            and seq_lens_cpu.device.type == "cpu"
+            and seq_lens_cpu.numel() > 0
+        ):
             batch_max_kv_len = int(seq_lens_cpu.max().item())
-        elif forward_batch.seq_lens is not None and forward_batch.seq_lens.numel() > 0:
-            # Fallback: a single scalar reduction d2h (cheap, per-step).
-            batch_max_kv_len = int(forward_batch.seq_lens.max().item())
-        else:
-            # No length info: be safe and use the correct-for-all sparse graph.
-            return DSA_SPARSE
-        return DSA_DENSE if batch_max_kv_len <= self.index_topk else DSA_SPARSE
+            return DSA_DENSE if batch_max_kv_len <= self.index_topk else DSA_SPARSE
+        # No host length mirror: stay on the correct-for-all sparse graph without syncing.
+        return DSA_SPARSE
 
 
 class SeqLenBucketGraphVariants(msgspec.Struct, frozen=True):
@@ -148,7 +151,12 @@ class C4TopKGraphVariants(msgspec.Struct, frozen=True):
         return C4_TOPK_GVR2 if use_gvr2 else C4_TOPK_V2
 
 
-def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariants]:
+def create_attention_graph_variants(
+    hf_config,
+    *,
+    capture_forward_mode: ForwardMode,
+    decode_graph_backend: str = Backend.FULL,
+) -> Optional[AttentionGraphVariants]:
     from sglang.srt.configs.model_config import (
         get_dsa_index_kpool,
         get_dsa_index_topk,
@@ -157,9 +165,15 @@ def create_attention_graph_variants(hf_config) -> Optional[AttentionGraphVariant
     from sglang.srt.utils import is_hip
 
     if is_hip() and is_deepseek_dsa(hf_config):
-        # KPool has no dense-skip path: both variants run the full indexer.
-        # Capture it once, keeping the regular DSA dense/sparse split intact.
-        if get_dsa_index_kpool(hf_config) > 1:
+        from sglang.srt.layers.dcp.layout import dsa_shards_index_k
+
+        # Skip dual capture whenever dense-skip is inactive; both graphs would match.
+        if (
+            not capture_forward_mode.is_decode_or_idle()
+            or decode_graph_backend == Backend.BREAKABLE
+            or dsa_shards_index_k()
+            or get_dsa_index_kpool(hf_config) > 1
+        ):
             return None
 
         index_topk = get_dsa_index_topk(hf_config)

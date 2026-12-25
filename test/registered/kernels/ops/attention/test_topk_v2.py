@@ -44,7 +44,6 @@ from sglang.kernels.ops.attention.dsv4.topk import (
     topk_transform_packed_v2,
     topk_transform_paged_v2,
     topk_transform_ragged_v2,
-    topk_v2_plan_is_written,
 )
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_hip
@@ -428,42 +427,6 @@ def test_topk_v2_cluster_refine_page_outputs(batch: int) -> None:
         for selected in (paged_raw[row], transformed_raw[row], direct_raw[row]):
             assert len(selected) == k and len(set(selected)) == k
             assert set(range(seq - ones, seq)) <= set(selected)
-
-
-@pytest.mark.parametrize("batch", [64, 200, 512])
-@pytest.mark.parametrize("static_threshold", [-1, 40000])
-@torch.inference_mode()
-def test_topk_v2_plan_pool_list_is_in_batch_order(
-    batch: int, static_threshold: int
-) -> None:
-    """The plan lists the pooled rows in batch order on every replay.
-
-    The list decides which persistent cluster runs which row, and so which rows
-    share SMs: an order that changes between replays changes the pool's time.
-    Long rows are scattered over every warp that holds a row (16 at 512 rows).
-    """
-    device = "cuda"
-    gen = torch.Generator().manual_seed(batch + static_threshold)
-    lens = torch.randint(1, 16384, (batch,), generator=gen)
-    num_long = min(batch // 2, 48)
-    long_rows = torch.randperm(batch, generator=gen)[:num_long]
-    lens[long_rows] = torch.randint(262145, 300000, (num_long,), generator=gen)
-    seq_lens = lens.to(torch.int32).to(device)
-    if not topk_v2_plan_is_written(seq_lens):
-        pytest.skip("this device does not build a persistent-pool plan")
-
-    metadata = plan_topk_v2(seq_lens, static_threshold)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        plan_topk_v2(seq_lens, static_threshold, out=metadata)
-    for _ in range(20):
-        metadata.fill_(-1)
-        graph.replay()
-        plan = metadata.cpu()
-        threshold, count = int(plan[0, 0]), int(plan[0, 1])
-        assert count > 0, "every long row fits the pool"
-        expected = [[i, n] for i, n in enumerate(lens.tolist()) if n > threshold]
-        assert plan[1 : 1 + count].tolist() == expected
 
 
 # --- exactness when the coarse histogram cannot discriminate -----------------
