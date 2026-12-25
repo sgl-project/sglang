@@ -1837,6 +1837,13 @@ class ModelRunner:
                 tic_total=tic_total, before_avail_memory=before_avail_memory
             )
 
+        if self.startup_weight_load is None:
+            from sglang.srt.layers.layer_boundary.residual.add_norm import (
+                sync_fused_ar_fp8_hook_eligibility,
+            )
+
+            sync_fused_ar_fp8_hook_eligibility(self.model, get_parallel().tp_group)
+
     def _finish_model_load(
         self, *, tic_total: float, before_avail_memory: float
     ) -> None:
@@ -1895,12 +1902,6 @@ class ModelRunner:
             dumper.apply_source_patches()
             dumper.register_non_intrusive_dumper(self.model)
 
-        from sglang.srt.layers.layer_boundary.residual.add_norm import (
-            sync_fused_ar_fp8_hook_eligibility,
-        )
-
-        sync_fused_ar_fp8_hook_eligibility(self.model, get_parallel().tp_group)
-
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 
@@ -1914,6 +1915,12 @@ class ModelRunner:
         with sync_after_load(load_group=self.load_group):
             self.startup_weight_load.finalize()
         self.startup_weight_load = None
+
+        from sglang.srt.layers.layer_boundary.residual.add_norm import (
+            sync_fused_ar_fp8_hook_eligibility,
+        )
+
+        sync_fused_ar_fp8_hook_eligibility(self.model, get_parallel().tp_group)
 
     def maybe_precompile_model_kernels_after_loading(self) -> None:
         maybe_precompile_model_kernels_after_loading(self.model, self.device)

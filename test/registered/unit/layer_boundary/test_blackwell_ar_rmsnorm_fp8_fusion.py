@@ -626,38 +626,39 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
         #    - Rank 0 attaches a module hook on layer 0 only; layer 1 is unhooked on both ranks.
         #    - After sync_fused_ar_fp8_hook_eligibility, layer 0 is disabled on BOTH ranks,
         #      while layer 1 stays enabled on BOTH ranks.
-        def _sync_two_ranks(m0, m1, dumper_r0=False, dumper_r1=False):
-            captured = []
-
-            def fake_all_reduce(tensor, op=None, group=None):
-                captured.append(tensor)
-                if len(captured) == 2:
-                    merged = torch.maximum(captured[0], captured[1])
-                    captured[0].copy_(merged)
-                    captured[1].copy_(merged)
-
+        def _sync_two_ranks(
+            m0, m1, dumper_r0=False, dumper_r1=False, pass_explicit_group=True
+        ):
             tp = SimpleNamespace(world_size=2, cpu_group=object())
-            # Collect rank 0 and rank 1 flags in two passes then replay merged tensor.
             raw = []
 
             def record(tensor, op=None, group=None):
                 raw.append(tensor.clone())
 
             with (
+                mock.patch.object(add_norm, "_is_sm100_supported", True),
                 mock.patch.object(dist, "is_available", return_value=True),
                 mock.patch.object(dist, "is_initialized", return_value=True),
                 mock.patch.object(dist, "all_reduce", side_effect=record),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(tp_group=tp),
+                ),
             ):
                 with mock.patch(
                     "sglang.srt.debug_utils.dumper.dumper",
                     SimpleNamespace(may_enable=dumper_r0),
                 ):
-                    sync_fused_ar_fp8_hook_eligibility(m0, tp)
+                    sync_fused_ar_fp8_hook_eligibility(
+                        m0, tp if pass_explicit_group else None
+                    )
                 with mock.patch(
                     "sglang.srt.debug_utils.dumper.dumper",
                     SimpleNamespace(may_enable=dumper_r1),
                 ):
-                    sync_fused_ar_fp8_hook_eligibility(m1, tp)
+                    sync_fused_ar_fp8_hook_eligibility(
+                        m1, tp if pass_explicit_group else None
+                    )
 
             merged = torch.maximum(raw[0], raw[1])
 
@@ -665,20 +666,29 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
                 tensor.copy_(merged)
 
             with (
+                mock.patch.object(add_norm, "_is_sm100_supported", True),
                 mock.patch.object(dist, "is_available", return_value=True),
                 mock.patch.object(dist, "is_initialized", return_value=True),
                 mock.patch.object(dist, "all_reduce", side_effect=apply_merged),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_parallel",
+                    return_value=SimpleNamespace(tp_group=tp),
+                ),
             ):
                 with mock.patch(
                     "sglang.srt.debug_utils.dumper.dumper",
                     SimpleNamespace(may_enable=dumper_r0),
                 ):
-                    sync_fused_ar_fp8_hook_eligibility(m0, tp)
+                    sync_fused_ar_fp8_hook_eligibility(
+                        m0, tp if pass_explicit_group else None
+                    )
                 with mock.patch(
                     "sglang.srt.debug_utils.dumper.dumper",
                     SimpleNamespace(may_enable=dumper_r1),
                 ):
-                    sync_fused_ar_fp8_hook_eligibility(m1, tp)
+                    sync_fused_ar_fp8_hook_eligibility(
+                        m1, tp if pass_explicit_group else None
+                    )
 
         m0, m1 = nn.Module(), nn.Module()
         m0.layer0, m0.layer1 = (
@@ -689,6 +699,10 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             RMSNorm(5120).to(torch.bfloat16),
             RMSNorm(5120).to(torch.bfloat16),
         )
+        m0.proj, m1.proj = nn.Module(), nn.Module()
+        m0.proj.small_m_w8a16 = True
+        m1.proj.small_m_w8a16 = False
+
         h_layer0 = m0.layer0.register_forward_hook(lambda m, i, o: o)
         try:
             _sync_two_ranks(m0, m1)
@@ -696,6 +710,14 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             self.assertTrue(m1.layer0._fused_ar_fp8_disabled_by_hooks)
             self.assertFalse(m0.layer1._fused_ar_fp8_disabled_by_hooks)
             self.assertFalse(m1.layer1._fused_ar_fp8_disabled_by_hooks)
+            # Asymmetric small_m_w8a16 (True on rank 0, False on rank 1) becomes False on both ranks.
+            self.assertFalse(m0.proj.small_m_w8a16)
+            self.assertFalse(m1.proj.small_m_w8a16)
+
+            # Calling without explicit tp_group auto-resolves get_parallel().tp_group and preserves protection.
+            _sync_two_ranks(m0, m1, pass_explicit_group=False)
+            self.assertTrue(m0.layer0._fused_ar_fp8_disabled_by_hooks)
+            self.assertTrue(m1.layer0._fused_ar_fp8_disabled_by_hooks)
         finally:
             h_layer0.remove()
         # Re-syncing after hook removal re-enables layer 0 on both ranks.
@@ -709,6 +731,15 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
         self.assertTrue(m1.layer0._fused_ar_fp8_disabled_by_hooks)
         self.assertTrue(m0.layer1._fused_ar_fp8_disabled_by_hooks)
         self.assertTrue(m1.layer1._fused_ar_fp8_disabled_by_hooks)
+
+        # Non-SM100 skips sync cleanly with zero collective calls.
+        with (
+            mock.patch.object(add_norm, "_is_sm100_supported", False),
+            mock.patch.object(
+                dist, "all_reduce", side_effect=AssertionError("unexpected collective")
+            ),
+        ):
+            sync_fused_ar_fp8_hook_eligibility(m0)
 
         # 3. End-to-end layer_boundary fallback with real module/global pre+post hooks
         #    and real _NonIntrusiveDumper after sync_fused_ar_fp8_hook_eligibility.
@@ -760,9 +791,12 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
                     nn.modules.module.register_module_forward_hook(_glob_post),
                 ]
             if mode in ("synced_hooks", "synced_dumper"):
-                with mock.patch(
-                    "sglang.srt.debug_utils.dumper.dumper",
-                    SimpleNamespace(may_enable=(mode == "synced_dumper")),
+                with (
+                    mock.patch.object(add_norm, "_is_sm100_supported", True),
+                    mock.patch(
+                        "sglang.srt.debug_utils.dumper.dumper",
+                        SimpleNamespace(may_enable=(mode == "synced_dumper")),
+                    ),
                 ):
                     sync_fused_ar_fp8_hook_eligibility(model)
 

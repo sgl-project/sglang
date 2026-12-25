@@ -358,40 +358,67 @@ def sync_fused_ar_fp8_hook_eligibility(
     model: torch.nn.Module,
     tp_group=None,
 ) -> None:
-    """Synchronize per-RMSNorm hook/dumper disable flags across ``tp_group``.
+    """Synchronize per-RMSNorm hook/dumper disable flags and ``small_m_w8a16``
+    projection eligibility across ``tp_group`` in a single CPU-group reduction.
 
-    Called once during model initialization (after debug/dumper hooks are
-    registered and before CUDA Graph capture), and may be called again at any
-    rank-uniform safepoint after dynamically adding or removing hooks.
+    Called once during model initialization after ``sync_after_load`` succeeds
+    (so per-rank load failures never contend with this collective) and before
+    CUDA Graph capture. May be called again at any rank-uniform safepoint after
+    dynamically adding or removing hooks; if CUDA Graphs are already captured,
+    they must be recaptured for changes to take effect.
 
-    Reducing across ``tp_group.cpu_group`` with ``MAX`` writes the exact same
-    ``_fused_ar_fp8_disabled_by_hooks`` boolean onto each ``RMSNorm`` across all
-    TP ranks:
+    When ``tp_group`` is omitted, resolves ``get_parallel().tp_group`` so callers
+    never accidentally drop multi-rank synchronization. Skips cleanly across all
+    ranks on non-SM100 platforms or when ``SGLANG_DISABLE_FUSED_AR_QUANT=1``.
+
+    Reducing across ``tp_group.cpu_group`` with ``MAX`` writes identical flags on
+    every TP rank:
       - Built-in non-intrusive ``dumper.may_enable`` or any global PyTorch
         pre/post forward hook on any rank disables fusion uniformly on all ranks.
       - A module-level pre/post forward hook on any rank's ``RMSNorm`` disables
         fusion for that layer across all ranks while keeping other layers fused.
-    Hot-path dispatch reads only this synchronized attribute (never mutable
+      - Any linear layer carrying ``small_m_w8a16`` is logically ANDed across
+        ranks (``MAX`` on the negated bit) so rank-local weight storage offsets
+        cannot cause cross-rank quant-format or collective divergence.
+    Hot-path dispatch reads only these synchronized attributes (never mutable
     process-local ``dumper.may_enable`` or rank-local hook dicts), ensuring zero
     per-layer communication and zero collective protocol divergence.
     """
+    from sglang.srt.utils import get_bool_env_var
+
+    if not _is_sm100_supported or get_bool_env_var(
+        "SGLANG_DISABLE_FUSED_AR_QUANT", default="false"
+    ):
+        return
+
     import torch.distributed as dist
 
     from sglang.srt.debug_utils.dumper import dumper
+    from sglang.srt.runtime_context import get_parallel
 
     norms = [m for m in model.modules() if type(m) is RMSNorm]
-    if not norms:
+    w8a16_layers = [m for m in model.modules() if hasattr(m, "small_m_w8a16")]
+    if not norms and not w8a16_layers:
         return
+
+    if tp_group is None:
+        try:
+            tp_group = get_parallel().tp_group
+        except Exception:
+            tp_group = None
 
     global_disable = int(
         dumper.may_enable
         or bool(nn.modules.module._global_forward_hooks)
         or bool(nn.modules.module._global_forward_pre_hooks)
     )
-    flags = torch.empty(1 + len(norms), dtype=torch.int32)
+    n_norms = len(norms)
+    flags = torch.empty(1 + n_norms + len(w8a16_layers), dtype=torch.int32)
     flags[0] = global_disable
     for idx, norm in enumerate(norms):
         flags[1 + idx] = int(bool(norm._forward_hooks) or bool(norm._forward_pre_hooks))
+    for idx, layer in enumerate(w8a16_layers):
+        flags[1 + n_norms + idx] = int(not bool(layer.small_m_w8a16))
 
     cpu_group = getattr(tp_group, "cpu_group", None)
     world_size = getattr(tp_group, "world_size", 1)
@@ -406,6 +433,8 @@ def sync_fused_ar_fp8_hook_eligibility(
     any_global = bool(flags[0].item())
     for idx, norm in enumerate(norms):
         norm._fused_ar_fp8_disabled_by_hooks = any_global or bool(flags[1 + idx].item())
+    for idx, layer in enumerate(w8a16_layers):
+        layer.small_m_w8a16 = not bool(flags[1 + n_norms + idx].item())
 
 
 def try_fused_allreduce_residual_norm_cuda_fp8_group(

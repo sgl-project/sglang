@@ -345,7 +345,7 @@ def test_all_reduce_rmsnorm_fp8_rejects_broadcast_residual():
 
 @pytest.mark.parametrize("mode", ["disjoint", "inplace", "rank0_shifted_overlap"])
 def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(mode):
-    rank, comm = _init()
+    coord, comm = _init()
     hidden = 5120
     cluster_size = get_cluster_size(hidden)
     gamma = _gamma(hidden)
@@ -359,7 +359,12 @@ def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(mode):
     for rows, two_shot in cases:
         partial = _rand(rows, hidden)
         residual_init = _rand(rows, hidden, same=True)
-        if mode == "rank0_shifted_overlap" and rank == 0:
+        is_shifted = mode == "rank0_shifted_overlap" and coord.rank_in_group == 0
+        if mode == "rank0_shifted_overlap":
+            shifted_count = torch.tensor([int(is_shifted)], dtype=torch.int32)
+            dist.all_reduce(shifted_count, group=coord.cpu_group)
+            assert shifted_count.item() == 1
+        if is_shifted:
             buf = torch.empty((rows + 1, hidden), dtype=torch.bfloat16, device="cuda")
             buf[:-1].copy_(residual_init)
             residual = buf[:-1]
