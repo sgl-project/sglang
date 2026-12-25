@@ -1,48 +1,67 @@
 """JIT custom all-reduce (v2) over a decoupled storage plane.
 
-The CUDA side is split into two independent pieces:
+The CUDA side is split into independent pieces:
 
-- ``Communicator``: a thin pointer holder over symmetric-memory workspaces
-  (push buffers, pull buffer, semaphores) plus a local push counter. All
-  storage is allocated and owned here, in Python.
-- the all-reduce kernel: a pure function of ``(input, Communicator, algo,
-  pull_arg)`` with three algorithms (1shot_push / 1shot_pull / 2shot_pull)
-  and three pull data sources (eager workspace / CUDA-graph pointer table /
-  multicast address).
+- ``PushPlane``: the zero-filled symmetric push buffers plus a rank-local
+  phase word shared by every push kernel.
+- ``PullPlane``: the symmetric pull buffers plus the per-block semaphores
+  guarding them. The buffers exist only because this class hands the
+  all-reduce tensors that are not symmetric memory, so it stages them
+  through; the K3 fused collectives bring their own symmetric input and
+  borrow the semaphores alone.
+- ``Communicator``: the two planes above (either may be absent), the handle
+  every kernel takes, plus the pull launch widths.
+- the all-reduce kernel: a pure function of ``(Communicator, input, algo,
+  graph_params, use_multicast)`` with three algorithms (1shot_push /
+  1shot_pull / 2shot_pull) and three pull data sources (eager pull buffer /
+  CUDA-graph pointer table / multicast address).
 
-CUDA-graph inputs are exchanged from Python after capture (cudaIpc handles
-for cudaMalloc-backed pointers, fabric/posix-fd VMM mapping for expandable
-segments) and written into a device-side pointer table (``graph_params``);
-the kernel captured in the graph dereferences its row at replay time.
+The storage lives in the per-group symmetric workspace (``symm_workspace.py``),
+shared with the other push/pull kernels; this class requests its share.
+
+On single-node groups, CUDA-graph inputs are exchanged from Python after
+capture (cudaIpc handles for cudaMalloc-backed pointers, FABRIC/POSIX-fd VMM mapping
+for expandable segments) and written into a device-side pointer table
+(``_peer_ptr_table``); the kernel captured in the graph dereferences its row at
+replay time. Multi-node (MNNVL) groups skip direct graph-input registration
+and use the torch symmetric-memory workspace during capture and replay too.
+Their input tensors therefore do not require a VMM-backed caching allocator.
 """
 
-import enum
 import logging
 from contextlib import contextmanager
-from typing import List, Optional, Tuple
+from functools import cached_property
+from typing import TYPE_CHECKING, Dict, List, NamedTuple, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
+from sglang.kernels.kernel_api_logging import _KERNEL_API_LOG_LEVEL
 from sglang.kernels.ops.communication.all_reduce import (
+    SUPPORTED_DTYPES,
     AllReduceAlgo,
     Communicator,
     IPCManager,
     custom_all_reduce,
-)
-from sglang.srt.cuda_vmm_utils import (
-    VmmGraphInputManager,
-    compute_graph_capture_bases,
-    is_vmm_pointer,
+    custom_all_reduce_rmsnorm,
+    get_all_reduce_module,
+    get_all_reduce_rmsnorm_module,
 )
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
+from sglang.srt.utils import is_gfx1250_supported, is_hip
+from sglang.srt.utils.cuda_vmm_utils import (
+    VmmGraphInputManager,
+    compute_graph_capture_bases,
+    is_vmm_pointer,
+)
 
 from .configs.custom_all_reduce_v2 import (
+    AllReduceConfig,
     get_all_reduce_config,
     get_supported_world_sizes,
 )
@@ -51,14 +70,45 @@ from .custom_all_reduce_utils import (
     is_one_nvlink_clique,
     is_weak_contiguous,
 )
+from .dpx_hier_all_reduce import DpxHierAllReduce
+from .gfx1250_fabric import probe_dpx_pairs, probe_spx
+from .ring_simple_all_reduce import (
+    HIER_RING_SIMPLE_BUFFER_SIZE,
+    RING_SIMPLE_BUFFER_SIZE,
+    HierRingSimpleAllReduce,
+    RingSimpleAllReduce,
+)
+from .symm_workspace import (
+    SymmetricBuffer,
+    WorkspaceRequest,
+    register_v2_push_slot_bytes,
+    request_symm_workspace,
+)
+
+if TYPE_CHECKING:
+    from tvm_ffi import Module
+
+    from .symm_workspace import WorkspaceLease
 
 logger = logging.getLogger(__name__)
 
-MB = 1024 * 1024
+_is_hip = is_hip()
 
 _ALIGN_BYTES = 1024
-_SEMAPHORE_BYTES = 128
 _MAX_GRAPH_INPUTS = 131072
+# Fused all-reduce + add + RMSNorm on gfx1250 TP8 (hidden 7168, CUDA graphs,
+# back to back and with a 5 us late rank): the fused 1shot matches
+# all-reduce + norm back to back and wins by 1.4-2.2 us with the late rank up to
+# 256 KB, then loses by up to 3 us; the fused 2shot wins from 448 KB (7.8 us at
+# 756 KB, where the all-reduce alone still takes 1shot_push), and in between
+# every option is within ~1 us.
+_FUSED_RMSNORM_1SHOT_MAX_BYTES = 256 * 1024
+# At TP2 and TP4 (hidden 4096, CUDA graphs) the fused 2shot is at best even
+# with all-reduce + norm and up to 7 us behind, while the fused 1shot wins up
+# to 2 MB at TP2 (0.9-1.7 us) and 1 MB at TP4 (0.2-2 us); above these the two
+# run apart.
+_FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES = {2: 2 << 20, 4: 1 << 20}
+_FUSED_RMSNORM_PARTIALS = 4096
 # resolved once at import time; explicit constructor sizes take precedence
 _DEFAULT_MAX_SIZE = envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.get() * 1024
 # forced per-direction workspace sizes; highest priority, override both the
@@ -67,32 +117,228 @@ _FORCE_PULL_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB.get()
 _FORCE_PUSH_SIZE_KB = envs.SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB.get()
 
 
-class _PullMode(enum.Enum):
-    EAGER = enum.auto()  # pull_arg = False (also used for 1shot_push)
-    MULTICAST = enum.auto()  # pull_arg = True
-    GRAPH = enum.auto()  # pull_arg = a graph_params row
-
-
 def _ceil_align(nbytes: int, align: int) -> int:
     return (nbytes + align - 1) // align * align
 
 
-def _allocate_symmetric_memory(nbytes: int, device: torch.device, group: ProcessGroup):
-    from torch._C._distributed_c10d import _SymmetricMemory
+# gfx1250 SPX, world size: (inbox one-shot up to, inbox two-shot up to) bytes.
+# Measured graph-mode crossovers against 1shot_push / 2shot_push; above them the
+# push plane and the ring keep the sizes. Re-tune with the kernels.
+_INBOX_RANGES = {2: (6 << 20, 0), 4: (1 << 20, 4 << 20)}
+# kInboxWave and kInboxBuffers in push_inbox.cuh
+_INBOX_PACK = 16
+_INBOX_WAVE = 32
+_INBOX_BUFFERS = 3
+# The largest per-rank all-gather input, in bytes, that takes the gather inbox
+# (gfx1250 SPX TP2/TP4); RCCL is faster above it. Each rank's inbox is 3 x
+# world_size x this, plus a quarter for escape masks.
+_GATHER_MAX = 8 << 20
+# The same for partition pairs over 2-4 accelerators (TP4 / TP6 / TP8)
+_PAIRS_GATHER_MAX = {4: 3 << 20, 6: 3 << 20, 8: 3 << 19}
+# Partition pairs, world size: (inbox one-shot up to, inbox two-shot up to) bytes.
+# Graph-mode crossovers against 1shot_push / 2shot_push_pairs, back to back and
+# with a late rank and a GEMM before the all-reduce alike, and with either
+# HIP_FORCE_DEV_KERNARG. Re-tune with the kernels.
+_PAIRS_INBOX_RANGES = {
+    4: (768 << 10, 3 << 19),
+    6: (384 << 10, 2 << 20),
+    8: (384 << 10, 3 << 20),
+}
+# Partition pairs across nodes (TP12 / TP16), world size: (inbox two-shot above,
+# up to) bytes. Graph-mode crossovers against the table's picks, back to back
+# and with a late rank alike: at TP16 the two-shot is 19-25% faster than
+# 2shot_push_pairs at 320-512 KB; at TP12 8-32% faster from 896 KB to 4 MB
+# (sizes that do not split into whole warp hunks per rank cost the push kernels
+# most), but 1.5 MB (+6%) and 3 MB (level). The one-shot never wins here, and
+# the gather inbox loses to RCCL outside a narrow band.
+_FABRIC_PAIRS_INBOX_RANGES = {12: (768 << 10, 4 << 20), 16: (256 << 10, 512 << 10)}
+# kGatherEmpty in push_inbox.cuh, as an int32
+_GATHER_EMPTY = 0x80000001 - (1 << 32)
 
-    if torch.__version__ < "2.11.0":
-        import torch.distributed._symmetric_memory as torch_symm_mem
 
-        torch_symm_mem.enable_symm_mem_for_group(group.group_name)
-    tensor = _SymmetricMemory.empty_strided_p2p(
-        (nbytes,),
-        [1],
-        torch.uint8,
-        device,
-        group.group_name,
-    )
-    symm_mem = _SymmetricMemory.rendezvous(tensor)
-    return tensor, symm_mem
+def _is_partition_pair_group(group: ProcessGroup, device: torch.device) -> bool:
+    """Whether ranks 2g, 2g + 1 of ``group`` are the two partitions of gfx1250
+    accelerator g, over 2-4 accelerators (TP4 / TP6 / TP8, one node) or 6-8
+    (TP12 / TP16, across nodes). Collective."""
+    world_size = dist.get_world_size(group=group)
+    return world_size in (4, 6, 8, 12, 16) and probe_dpx_pairs(group, device) == [
+        [r, r + 1] for r in range(0, world_size, 2)
+    ]
+
+
+def default_on_gfx1250(group: ProcessGroup, device: torch.device) -> bool:
+    """Whether carv2 is the default for this gfx1250 group: the measured
+    layouts, SPX accelerators with 2 or 4 ranks on a single node, and partition
+    pairs over 2-4 accelerators of a single node or 6-8 accelerators across
+    nodes (the dispatch then admits only a single fabric clique). Collective."""
+    world_size = dist.get_world_size(group=group)
+    if world_size not in (2, 4, 6, 8, 12, 16):
+        return False
+    if not all(in_the_same_node_as(group, source_rank=0)):
+        return world_size in (12, 16) and _is_partition_pair_group(group, device)
+    if world_size in _INBOX_RANGES and probe_spx(group, device):
+        return True
+    return world_size <= 8 and _is_partition_pair_group(group, device)
+
+
+class _Gfx1250Inbox:
+    """The gfx1250 inbox one-shot / two-shot and all-gather (push_inbox.cuh),
+    each on a buffer of its own.
+
+    A rank's all-reduce inbox holds three rotating buffers of one slot per rank,
+    then, with a two-shot range, one all-gather slot per rank. The gather inbox
+    holds three rotating buffers of one slot per rank, armed with the empty
+    marker, then their escape masks; it is not allocated without a gather range
+    or with the custom all-gather off (SGLANG_USE_AITER_AG=0). The two-shot takes
+    the sizes above ``two_shot_min``, up to ``two_shot_max``, that the one-shot
+    does not. Rounds are counted per wave of 32
+    packs on this rank, so calls must run in order on one stream. Decisions depend
+    on the size only, so every rank takes the same kernel.
+    """
+
+    def __init__(
+        self,
+        group: ProcessGroup,
+        device: torch.device,
+        rank: int,
+        world_size: int,
+        one_shot_max: int,
+        two_shot_max: int,
+        gather_max: int = _GATHER_MAX,
+        two_shot_min: int = 0,
+    ) -> None:
+        self.rank = rank
+        self.world_size = world_size
+        self.one_shot_max = one_shot_max
+        self.two_shot_min = two_shot_min
+        self.two_shot_max = two_shot_max
+        slot_bytes = max(one_shot_max, -(-two_shot_max // world_size))
+        self.slot = _ceil_align(slot_bytes // _INBOX_PACK, _INBOX_WAVE)
+        num_slots = _INBOX_BUFFERS * world_size + (world_size if two_shot_max else 0)
+        self._buffer = SymmetricBuffer(
+            group, device, num_slots * self.slot * _INBOX_PACK
+        )
+        self.inbox = [slab.data_ptr() for slab in self._buffer.slabs]
+        self._gather_buffer: Optional[SymmetricBuffer] = None
+        self.gather_max = gather_max
+        self.has_gather = gather_max > 0 and envs.SGLANG_USE_AITER_AG.get()
+        if self.has_gather:
+            self._init_gather(group, device, rank, world_size)
+        self.rounds = torch.zeros(
+            self.slot // _INBOX_WAVE, dtype=torch.int32, device=device
+        )
+
+    def _init_gather(
+        self, group: ProcessGroup, device: torch.device, rank: int, world_size: int
+    ) -> None:
+        self.gather_slot = _ceil_align(self.gather_max // _INBOX_PACK, _INBOX_WAVE)
+        # packs, then a 4-byte escape word a pack
+        gather_slots = _INBOX_BUFFERS * world_size * self.gather_slot
+        self._gather_buffer = SymmetricBuffer(
+            group, device, gather_slots * (_INBOX_PACK + 4)
+        )
+        self.gather_inbox = [slab.data_ptr() for slab in self._gather_buffer.slabs]
+        # arm the packs with kGatherEmpty (push_inbox.cuh); the escape words stay 0
+        own = self._gather_buffer.slabs[rank][: gather_slots * _INBOX_PACK]
+        own.view(torch.int32).fill_(_GATHER_EMPTY)
+        torch.cuda.synchronize(device)
+        dist.barrier(group=group)
+        self.gather_rounds = torch.zeros(
+            self.gather_slot // _INBOX_WAVE, dtype=torch.int32, device=device
+        )
+
+    def choose(self, nbytes: int) -> Optional[bool]:
+        """None to leave the size to the push plane, else whether the two-shot."""
+        if nbytes <= 0 or nbytes % _INBOX_PACK:
+            return None
+        if nbytes <= self.one_shot_max:
+            return False
+        if self.two_shot_min < nbytes <= self.two_shot_max:
+            return True
+        return None
+
+    def all_reduce(self, input: torch.Tensor, two_shot: bool) -> torch.Tensor:
+        # the two-shot writes the all-gather area, allocated only with a range
+        assert not two_shot or self.two_shot_max
+        # the kernels move 16-byte packs; choose() ignored the address, so that
+        # every rank takes the same kernel
+        if input.data_ptr() % _INBOX_PACK:
+            input = input.clone()
+        module = get_all_reduce_module(input.dtype, self.world_size)
+        out = module.all_reduce_inbox(
+            input, self.rounds, self.inbox, self.slot, self.rank, two_shot
+        )
+        return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
+
+    def all_gather(self, inp: torch.Tensor, out: torch.Tensor) -> None:
+        module = get_all_reduce_module(inp.dtype, self.world_size)
+        module.all_gather_inbox(
+            inp, out, self.gather_rounds, self.gather_inbox, self.gather_slot, self.rank
+        )
+
+    def close(self) -> None:
+        if self._gather_buffer is not None:
+            self._gather_buffer.close()
+        self._buffer.close()
+
+
+def _is_gfx1250(device: torch.device) -> bool:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return torch.cuda.get_device_properties(index).gcnArchName.startswith("gfx1250")
+
+
+def _fused_rmsnorm_requested() -> bool:
+    """Whether the server runs all-reduce fusion (--enable-rocm-allreduce-fusion)."""
+    from sglang.srt.runtime_context import get_context, get_exec
+
+    if not get_context().is_config_namespace_published("exec"):
+        return False
+    return get_exec().comm.enable_aiter_allreduce_fusion
+
+
+# (JIT module, algorithm name, multicast) of one eager launch
+_EagerPlan = Tuple["Module", str, bool]
+
+
+class AllReduceChoice(NamedTuple):
+    # None when ``use_ring``: ring_simple is not a kernel algo of the communicator
+    algo: Optional[AllReduceAlgo]
+    use_graph: bool = False
+    use_multicast: bool = False
+    # hier_2shot_push (ROCm gfx1250 DPX): a 2shot_push split into pair and cross
+    # stages; ``algo`` is TWO_SHOT_PUSH
+    use_hier: bool = False
+    # ring_simple (ROCm gfx1250): RingSimpleAllReduce, not a kernel algo of the
+    # shared communicator; ``algo`` is None. With ``use_hier`` too, it is
+    # hier_ring_simple (partition pairs): HierRingSimpleAllReduce
+    use_ring: bool = False
+
+
+def choose_algo(
+    config: AllReduceConfig, nbytes: int, *, can_use_graph: bool
+) -> Optional[AllReduceChoice]:
+    """The tuned algorithm for an all-reduce of ``nbytes``; None leaves it to NCCL."""
+    # TODO: refactor this along with the config file
+    heuristic = config.graph if can_use_graph else config.eager
+    can_use_multicast = config.num_mc_blocks is not None
+    if nbytes <= heuristic.one_shot_push_threshold:
+        return AllReduceChoice(AllReduceAlgo.ONE_SHOT_PUSH)
+    # the pair halves must stay whole 16 B vectors
+    if nbytes % 32 == 0 and heuristic.hier_2shot_push.contains(nbytes):
+        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PUSH, use_hier=True)
+    if heuristic.hier_ring_simple.contains(nbytes):
+        return AllReduceChoice(None, use_hier=True, use_ring=True)
+    if nbytes <= heuristic.two_shot_push_threshold:
+        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PUSH)
+    if nbytes <= heuristic.one_shot_pull_threshold:
+        return AllReduceChoice(AllReduceAlgo.ONE_SHOT_PULL, use_graph=can_use_graph)
+    if can_use_multicast and heuristic.mc.contains(nbytes):
+        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PULL, use_multicast=True)
+    if nbytes <= heuristic.two_shot_pull_threshold:
+        return AllReduceChoice(AllReduceAlgo.TWO_SHOT_PULL, use_graph=can_use_graph)
+    if heuristic.ring_simple.contains(nbytes):
+        return AllReduceChoice(None, use_ring=True)
+    return None
 
 
 class CustomAllReduceV2:
@@ -100,22 +346,41 @@ class CustomAllReduceV2:
         self,
         group: ProcessGroup,
         device: torch.device,
-        max_size: int = _DEFAULT_MAX_SIZE,
+        max_size: Optional[int] = None,
         *,
         max_pull_size: Optional[int] = None,
         max_push_size: Optional[int] = None,
         max_pull_blocks: Optional[int] = None,
         max_push_blocks: Optional[int] = None,
+        ring_simple_buffer_size: Optional[int] = None,
+        hier_ring_simple_buffer_size: int = HIER_RING_SIMPLE_BUFFER_SIZE,
     ) -> None:
         """
         :param max_size: direction-agnostic memory cap. Each workspace is
                          sized to what the tuned config wants, clipped to
                          this bound. Defaults to
-                         ``SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB`` (16 MB).
-        :param max_pull_size: explicit pull workspace size; overrides both
-                              the tuned size and ``max_size``.
-        :param max_push_size: explicit per-buffer push workspace size;
+                         ``SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB`` (16 MB),
+                         or the tuned config's ``default_max_size`` when that
+                         is larger and the variable is unset.
+        :param max_pull_size: explicit pull buffer size; overrides both
+                              the tuned size and ``max_size``. ``0`` builds a
+                              push-only instance.
+        :param max_push_size: explicit per-slot push workspace size;
                               overrides both the tuned size and ``max_size``.
+        :param max_pull_blocks: cap on the pull kernels' default launch width;
+                                ``0`` builds a push-only instance.
+        :param max_push_blocks: the push kernels' default launch width.
+        :param ring_simple_buffer_size: FIFO bytes per channel of the ring
+                                 all-reduce (``ring_simple``, where the tuned
+                                 config enables it: ROCm gfx1250): two
+                                 chunk-sized slices. Defaults to the tuned
+                                 config's ``ring_simple_buffer_size``, else
+                                 ``RING_SIMPLE_BUFFER_SIZE``.
+        :param hier_ring_simple_buffer_size: bytes per FIFO (cross, pair-in,
+                                 pair-out) of each channel of the ring
+                                 all-reduce (``hier_ring_simple``, where the
+                                 tuned config enables it and the group is
+                                 made of partition pairs): two chunk-sized slices.
 
         ``SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PULL_SIZE_KB`` /
         ``SGLANG_FORCE_CUSTOM_ALL_REDUCE_V2_PUSH_SIZE_KB`` take the highest
@@ -129,11 +394,45 @@ class CustomAllReduceV2:
         self.device = device
         self.rank = dist.get_rank(group=self.group)
         self.world_size = dist.get_world_size(group=self.group)
-        base_config = get_all_reduce_config(self.world_size)
+        spx = _is_hip and _is_gfx1250(device) and probe_spx(group, device)
+        # partition pairs over 2-4 accelerators take 2shot_push_pairs, which
+        # derives each rank's accelerator from its rank
+        self._partition_pairs = (
+            _is_hip and _is_gfx1250(device) and _is_partition_pair_group(group, device)
+        )
+        base_config = get_all_reduce_config(self.world_size, spx=spx)
+        if max_size is None:
+            max_size = _DEFAULT_MAX_SIZE
+            if not envs.SGLANG_CUSTOM_ALL_REDUCE_V2_MAX_SIZE_KB.is_set():
+                max_size = max(max_size, base_config.default_max_size)
+        if ring_simple_buffer_size is None:
+            ring_simple_buffer_size = (
+                base_config.ring_simple_buffer_size or RING_SIMPLE_BUFFER_SIZE
+            )
+        dpx_pairs, hier_max_bytes = None, 0
+        hier_ring_pairs, hier_ring_slot_bytes = None, 0
+        if _is_hip:
+            base_config, dpx_pairs, hier_max_bytes = DpxHierAllReduce.plan(
+                group=group,
+                device=device,
+                config=base_config,
+                max_size=max_size,
+                sizes_own_push=max_push_size is not None
+                or max_pull_blocks == 0
+                or _FORCE_PUSH_SIZE_KB is not None,
+            )
+            base_config, hier_ring_pairs, hier_ring_slot_bytes = (
+                HierRingSimpleAllReduce.plan(
+                    group=group,
+                    device=device,
+                    config=base_config,
+                    buffer_size=hier_ring_simple_buffer_size,
+                )
+            )
         if max_pull_size is None:
             max_pull_size = min(base_config.max_pull_bytes, max_size)
         if max_push_size is None:
-            max_push_size = min(base_config.max_push_bytes, max_size)
+            max_push_size = min(base_config.max_push_bytes(self.world_size), max_size)
         if _FORCE_PULL_SIZE_KB is not None:
             max_pull_size = int(_FORCE_PULL_SIZE_KB) * 1024
         if _FORCE_PUSH_SIZE_KB is not None:
@@ -153,128 +452,190 @@ class CustomAllReduceV2:
             graph=force_thresholds(base_config.graph),
             eager=force_thresholds(base_config.eager),
         )
-        # a minimal workspace keeps the Communicator valid even when a caller
-        # only uses one direction (e.g. push-only fused qk-norm instances)
-        self.max_pull_size = _ceil_align(max(max_pull_size, _ALIGN_BYTES), _ALIGN_BYTES)
-        self.max_push_size = _ceil_align(max(max_push_size, _ALIGN_BYTES), _ALIGN_BYTES)
-        self.max_size = max(self.max_pull_size, self.max_push_size)
+        # Zero on either pull knob opts out of the pull half entirely: no
+        # pull plane at all, and every pull algo disabled below by clipping
+        # its threshold to 0. Push-only callers (the fused qk-norm instances)
+        # take this path rather than allocating a placeholder buffer just to
+        # satisfy a constructor.
+        self._has_pull = max_pull_blocks != 0 and max_pull_size > 0
+        self._max_pull_size = (
+            _ceil_align(max(max_pull_size, _ALIGN_BYTES), _ALIGN_BYTES)
+            if self._has_pull
+            else 0
+        )
+        self._max_push_size = _ceil_align(
+            max(max_push_size, _ALIGN_BYTES), _ALIGN_BYTES
+        )
+        self.max_size = max(self._max_pull_size, self._max_push_size)
         num_pull_blocks = base_config.num_pull_blocks
         num_push_blocks = base_config.num_push_blocks
-        if max_pull_blocks is not None:
+        if max_pull_blocks:
             num_pull_blocks = max(min(num_pull_blocks, max_pull_blocks), 1)
         if max_push_blocks is not None:
             num_push_blocks = max(max_push_blocks, 1)
+        self._eager_plan_cache: Dict[Tuple[int, torch.dtype], Optional[_EagerPlan]] = {}
         self.config = base_config.clip(
-            max_push_bytes=self.max_push_size, max_pull_bytes=self.max_pull_size
+            max_push_bytes=self._max_push_size,
+            max_pull_bytes=self._max_pull_size,
+            world_size=self.world_size,
         )._replace(num_pull_blocks=num_pull_blocks, num_push_blocks=num_push_blocks)
-        self.override_algo: Optional[AllReduceAlgo] = None
+        self.config, self._ring_slot_bytes = RingSimpleAllReduce.plan(
+            self.config, ring_simple_buffer_size
+        )
+        self.forced_algo: Optional[AllReduceAlgo] = None
         # On a multi-node (MNNVL) group the symm-mem workspace plane works
         # across nodes, but graph zero-copy input registration (cudaIpc /
         # node-local VMM remap) does not — force eager pull inside graphs.
+        # On ROCm the 2-shot graph path would store into peers' cached input
+        # buffers, which XGMI does not keep coherent; stage through the
+        # uncached workspace inside graphs instead.
         is_multinode = not all(in_the_same_node_as(group, source_rank=0))
         tms_cudagraph = envs.SGLANG_MEMORY_SAVER_CUDA_GRAPH.get()
-        self._is_graph_mode_supported = not tms_cudagraph and not is_multinode
+        self._supports_graph_inputs = not (tms_cudagraph or is_multinode or _is_hip)
         # device-side pointer table: one row of world_size pointers per
         # graph-captured all-reduce input
-        self.graph_params = torch.zeros(
+        self._peer_ptr_table: torch.Tensor = torch.zeros(
             (_MAX_GRAPH_INPUTS, self.world_size),
             dtype=torch.uint64,
             device=self.device,
         )
-        self._init_workspace()
-        self._ipc_manager = IPCManager()
+        # fused 1shot all-reduce + RMSNorm (gfx1250 only): one tagged sum of
+        # squares per 32-vector segment of a row
+        self._rmsnorm_partials: Optional[torch.Tensor] = None
+        if is_gfx1250_supported():
+            self._rmsnorm_partials = torch.zeros(
+                _FUSED_RMSNORM_PARTIALS, dtype=torch.int64, device=self.device
+            )
+        register_v2_push_slot_bytes(group, self._max_push_size)
+        _lease = request_symm_workspace(
+            group,
+            device,
+            WorkspaceRequest(
+                owner="custom_all_reduce_v2",
+                push_slot_bytes=self._max_push_size,
+                pull_bytes=self._max_pull_size,
+                semaphores=num_pull_blocks if self._has_pull else 0,
+            ),
+        )
+        if _lease is None:
+            return
+        self._lease: WorkspaceLease = _lease
+        if not _lease.has_multicast or not self._has_pull:
+            self.config = self.config._replace(num_mc_blocks=None)
+        self._hier: Optional[DpxHierAllReduce] = None
+        if hier_max_bytes:
+            self._hier = DpxHierAllReduce(
+                group=group,
+                device=device,
+                rank=self.rank,
+                world_size=self.world_size,
+                pairs=dpx_pairs,
+                max_bytes=hier_max_bytes,
+                push_blocks=self.config.num_push_blocks,
+            )
+        self._ring: Optional[RingSimpleAllReduce] = None
+        if self._ring_slot_bytes:
+            self._ring = RingSimpleAllReduce(
+                group=group,
+                device=device,
+                rank=self.rank,
+                world_size=self.world_size,
+                num_channels=self.config.num_ring_simple_channels,
+                slot_bytes=self._ring_slot_bytes,
+            )
+        self._hier_ring: Optional[HierRingSimpleAllReduce] = None
+        if hier_ring_slot_bytes:
+            self._hier_ring = HierRingSimpleAllReduce(
+                group=group,
+                device=device,
+                rank=self.rank,
+                world_size=self.world_size,
+                pairs=hier_ring_pairs,
+                num_channels=self.config.num_ring_simple_channels,
+                slot_bytes=hier_ring_slot_bytes,
+            )
+        self._inbox: Optional[_Gfx1250Inbox] = None
+        if spx and not is_multinode and self.world_size in _INBOX_RANGES:
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                *_INBOX_RANGES[self.world_size],
+            )
+        elif (
+            self._partition_pairs
+            and not is_multinode
+            and self.world_size in _PAIRS_INBOX_RANGES
+        ):
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                *_PAIRS_INBOX_RANGES[self.world_size],
+                _PAIRS_GATHER_MAX[self.world_size],
+            )
+        elif (
+            self._partition_pairs
+            and is_multinode
+            and self.world_size in _FABRIC_PAIRS_INBOX_RANGES
+        ):
+            # all-reduce two-shot only: the gather inbox loses to RCCL here
+            # outside a narrow band of sizes
+            two_shot_min, two_shot_max = _FABRIC_PAIRS_INBOX_RANGES[self.world_size]
+            self._inbox = _Gfx1250Inbox(
+                group,
+                device,
+                self.rank,
+                self.world_size,
+                0,
+                two_shot_max,
+                gather_max=0,
+                two_shot_min=two_shot_min,
+            )
+        # only graph-input registration opens IPC handles
+        self._ipc_manager: Optional[IPCManager] = (
+            IPCManager() if self._supports_graph_inputs else None
+        )
         self._vmm_graph_input_manager = VmmGraphInputManager(
             obj=self,
             group=self.group,
             rank=self.rank,
             world_size=self.world_size,
         )
-        self._graph_inputs: List[Tuple[int, int]] = []  # (data_ptr, nbytes)
-        self._graph_counter = 0
-        self._graph_mode_allowed = False
+        self._pending_graph_inputs: List[Tuple[int, int]] = []  # (data_ptr, nbytes)
+        self._num_registered_rows = 0
+        self._in_capture = False  # inside capture()
+        if self._rmsnorm_partials is not None and _fused_rmsnorm_requested():
+            # a build error stops every rank here, not one rank mid-collective
+            for dtype in (torch.bfloat16, torch.float16):
+                get_all_reduce_rmsnorm_module(dtype, self.world_size)
         self.disabled = False
 
-    def _init_workspace(self) -> None:
-        """Slice one symmetric-memory allocation into all shared buffers.
-
-        Layout per rank: ``[2 * world_size push buffers | pull buffer |
-        pull semaphores]``. The push counter is rank-local, so it lives in a
-        plain CUDA tensor instead.
-        """
-        cfg = self.config
-        push_num_bufs = 2 * self.world_size  # 2 phases x world_size peers
-        push_ws_bytes = push_num_bufs * self.max_push_size
-        pull_ws_bytes = self.max_pull_size
-        pull_sem_bytes = _SEMAPHORE_BYTES * cfg.num_pull_blocks
-        total_bytes = push_ws_bytes + pull_ws_bytes + pull_sem_bytes
-        pull_ws_offset = push_ws_bytes
-        pull_sem_offset = push_ws_bytes + pull_ws_bytes
-
-        self._symm_tensor, symm_mem = _allocate_symmetric_memory(
-            total_bytes, device=self.device, group=self.group
-        )
-        workspaces = [
-            symm_mem.get_buffer(i, [total_bytes], torch.uint8)
-            for i in range(self.world_size)
-        ]
-        workspaces[self.rank].zero_()
-        torch.cuda.synchronize()
-        dist.barrier(group=self.group)
-
-        def slice_ws(rank: int, shape: List[int], offset: int) -> torch.Tensor:
-            nbytes = 1
-            for s in shape:
-                nbytes *= s
-            assert offset + nbytes <= total_bytes
-            return workspaces[rank][offset : offset + nbytes].view(shape)
-
-        push_workspaces = [
-            slice_ws(i, [push_num_bufs, self.max_push_size], 0)
-            for i in range(self.world_size)
-        ]
-        pull_workspaces = [
-            slice_ws(i, [pull_ws_bytes], pull_ws_offset) for i in range(self.world_size)
-        ]
-        pull_semaphores = [
-            slice_ws(i, [cfg.num_pull_blocks, _SEMAPHORE_BYTES], pull_sem_offset)
-            for i in range(self.world_size)
-        ]
-        self._push_counter = torch.zeros(
-            (cfg.num_push_blocks,), dtype=torch.uint32, device=self.device
-        )
-
-        multicast_ptr = int(symm_mem.multicast_ptr)
-        can_multicast = multicast_ptr != 0
-        # multicast VA of the slab base (== the push workspace, at offset 0);
-        # consumed by the K3 all_reduce push kernel
-        self.mc_base_ptr = multicast_ptr if can_multicast else 0
-        # multicast VA of the pull-semaphore region; the K3 pull kernels reuse
-        # these semaphores (same reservation protocol, multicast-signaled)
-        self.pull_sem_mc_ptr = multicast_ptr + pull_sem_offset if can_multicast else 0
-        pull_mc_workspace = multicast_ptr + pull_ws_offset if can_multicast else None
-        if not can_multicast or cfg.num_mc_blocks is None:
-            self.config = self.config._replace(num_mc_blocks=None)
-
-        self.obj = Communicator(
-            rank=self.rank,
-            world_size=self.world_size,
-            push_workspaces=push_workspaces,
-            pull_workspaces=pull_workspaces,
-            pull_semaphores=pull_semaphores,
-            push_counter=self._push_counter.view(-1, 1).view(torch.uint8),
-            pull_mc_workspace=pull_mc_workspace,
+    @cached_property
+    def obj(self) -> Communicator:
+        obj = self._lease.get_communicator(
+            push_blocks=self.config.num_push_blocks,
+            pull_blocks=self.config.num_pull_blocks if self._has_pull else None,
         )
         if self.config.num_mc_blocks is not None:
-            self.obj.config(num_multicast_blocks=self.config.num_mc_blocks)
-        if self.rank == 0:
-            logger.info(
-                "All Reduce config: symmetric_memory = %.2f MB, "
-                "local_buffer = %.2f MB, multicast = %s",
-                total_bytes / MB,
-                (self.graph_params.nbytes + self._push_counter.nbytes) / MB,
-                self.config.num_mc_blocks is not None,
-            )
-        dist.barrier(group=self.group)
+            obj.set_pull_multicast_blocks(self.config.num_mc_blocks)
+        return obj
+
+    @property
+    def config(self) -> AllReduceConfig:
+        return self._config
+
+    @config.setter
+    def config(self, config: AllReduceConfig) -> None:
+        # the cached eager launches were chosen under the old table
+        self._config = config
+        self._eager_plan_cache.clear()
+
+    @cached_property
+    def has_multicast(self) -> bool:
+        return self._lease.has_multicast
 
     # ------------------------------------------------------------------
     # Algo selection
@@ -286,46 +647,37 @@ class CustomAllReduceV2:
         The tuned config caps ``2shot_pull`` at the size where NCCL takes
         over; benchmarks and tests that must keep every sweep size on the
         custom-AR path can lift that cap up to ``max_pull_size``.
+
+        NOTE: This is a test-only API
         """
 
+        if not self._has_pull:
+            return
+
         def uncap(heuristic):
-            return heuristic._replace(two_shot_pull_threshold=self.max_pull_size)
+            return heuristic._replace(two_shot_pull_threshold=self._max_pull_size)
 
         self.config = self.config._replace(
             graph=uncap(self.config.graph),
             eager=uncap(self.config.eager),
         )
 
+    def _zero_copy_inputs(self) -> bool:
+        """Inside capture(), on a group whose graph inputs are registered by pointer."""
+        return self._in_capture and self._supports_graph_inputs
+
     def _can_use_graph(self) -> bool:
-        # `_graph_mode_allowed` is only set inside `capture()`, so the eager
-        # hot path never reaches the cudart capture query. During capture,
-        # warm-up runs execute immediately and must not consume a
-        # graph_params row (it would be dereferenced before registration).
         return (
-            self._graph_mode_allowed
+            self._zero_copy_inputs()
             and not is_in_tc_piecewise_cuda_graph()
             and torch.cuda.is_current_stream_capturing()
         )
 
-    def _pick_algo(
-        self, nbytes: int, can_use_graph: bool
-    ) -> Tuple[Optional[AllReduceAlgo], _PullMode]:
-        heuristic = self.config.graph if can_use_graph else self.config.eager
-        default_mode = _PullMode.GRAPH if can_use_graph else _PullMode.EAGER
-        use_multicast = self.config.num_mc_blocks is not None
-        if nbytes <= heuristic.one_shot_push_threshold:
-            return AllReduceAlgo.ONE_SHOT_PUSH, _PullMode.EAGER
-        if nbytes <= heuristic.one_shot_pull_threshold:
-            return AllReduceAlgo.ONE_SHOT_PULL, default_mode
-        if use_multicast and heuristic.mc.contains(nbytes):
-            return AllReduceAlgo.TWO_SHOT_PULL, _PullMode.MULTICAST
-        if nbytes <= heuristic.two_shot_pull_threshold:
-            return AllReduceAlgo.TWO_SHOT_PULL, default_mode
-        return None, _PullMode.EAGER
-
     def should_custom_ar(self, inp: torch.Tensor) -> bool:
         """Check if the input tensor is suitable for custom all-reduce."""
         if self.disabled:
+            return False
+        if inp.dtype not in SUPPORTED_DTYPES:
             return False
         inp_size = inp.numel() * inp.element_size()
         # custom allreduce requires input byte size to be multiples of 16
@@ -333,38 +685,243 @@ class CustomAllReduceV2:
             return False
         if not is_weak_contiguous(inp):
             return False
-        if self.override_algo is not None:
+        if self.forced_algo is not None:
             return inp_size <= self.max_size
-        algo, _ = self._pick_algo(inp_size, can_use_graph=self._can_use_graph())
-        return algo is not None
+        if not self._zero_copy_inputs():
+            return self._eager_plan(inp_size, inp.dtype) is not None
+        return (
+            choose_algo(self.config, inp_size, can_use_graph=self._can_use_graph())
+            is not None
+        )
+
+    def _eager_plan(self, nbytes: int, dtype: torch.dtype):
+        """The launch an eager all-reduce of this size takes, resolved once."""
+        key = (nbytes, dtype)
+        if key not in self._eager_plan_cache:
+            choice = choose_algo(self.config, nbytes, can_use_graph=False)
+            if choice is None:
+                self._eager_plan_cache[key] = None
+            elif choice.use_hier and choice.use_ring:
+                # runs over its own hier ring plane
+                self._eager_plan_cache[key] = (None, "hier_ring_simple", False)
+            elif choice.use_hier:
+                # runs over the pair and cross planes, not one module
+                self._eager_plan_cache[key] = (None, "hier_2shot_push", False)
+            elif choice.use_ring:
+                # runs over its own ring plane
+                self._eager_plan_cache[key] = (None, "ring_simple", False)
+            else:
+                algo_name = choice.algo.algo_name
+                if self._partition_pairs and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH:
+                    algo_name = "2shot_push_pairs"
+                self._eager_plan_cache[key] = (
+                    get_all_reduce_module(dtype, self.world_size),
+                    algo_name,
+                    choice.use_multicast,
+                )
+        return self._eager_plan_cache[key]
 
     # ------------------------------------------------------------------
     # All-reduce
     # ------------------------------------------------------------------
 
+    def uses_one_shot_push(self, nbytes: int) -> bool:
+        """Use the normal algorithm policy, including explicit overrides."""
+        if self.disabled or nbytes <= 0 or nbytes % 16 or nbytes > self._max_push_size:
+            return False
+        if self.forced_algo is not None:
+            return self.forced_algo == AllReduceAlgo.ONE_SHOT_PUSH
+        choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
+        return choice is not None and choice.algo == AllReduceAlgo.ONE_SHOT_PUSH
+
+    def uses_two_shot_push(self, nbytes: int) -> bool:
+        if self.disabled or nbytes <= 0 or nbytes % 16:
+            return False
+        if self.forced_algo is not None:
+            return self.forced_algo == AllReduceAlgo.TWO_SHOT_PUSH
+        choice = choose_algo(self.config, nbytes, can_use_graph=self._can_use_graph())
+        return choice is not None and choice.algo == AllReduceAlgo.TWO_SHOT_PUSH
+
+    # ------------------------------------------------------------------
+    # All-gather (gfx1250 SPX and partition pairs): the hooks
+    # GroupCoordinator._all_gather_into_tensor calls on a communicator that has them
+    # ------------------------------------------------------------------
+
+    def should_custom_ag(self, inp: torch.Tensor) -> bool:
+        # Every rank must decide the same way, so this looks at size and layout
+        # only, never at addresses.
+        if (
+            self.disabled
+            or self._inbox is None
+            or not self._inbox.has_gather
+            or inp.dtype not in SUPPORTED_DTYPES
+        ):
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        return (
+            0 < nbytes <= self._inbox.gather_max
+            and nbytes % _INBOX_PACK == 0
+            and inp.is_contiguous()
+        )
+
+    def all_gather_unreg(
+        self, inp: torch.Tensor, out: torch.Tensor, dim: int = 0
+    ) -> torch.Tensor:
+        assert dim == 0, "carv2 gathers along dim 0"
+        assert out.is_contiguous()
+        assert out.numel() == self.world_size * inp.numel()
+        # the kernels move 16-byte packs
+        if inp.data_ptr() % _INBOX_PACK:
+            inp = inp.clone()
+        dst = out if out.data_ptr() % _INBOX_PACK == 0 else torch.empty_like(out)
+        self._inbox.all_gather(inp, dst)
+        if dst is not out:
+            out.copy_(dst)
+        return out
+
+    # graph inputs are not registered on ROCm: capture takes the same kernel
+    all_gather_reg = all_gather_unreg
+
     def custom_all_reduce(self, input: torch.Tensor) -> torch.Tensor:
         nbytes = input.numel() * input.element_size()
-        can_use_graph = self._can_use_graph()
-        if self.override_algo is not None:
-            algo = self.override_algo
-            use_graph = can_use_graph and not algo.is_push()
-            mode = _PullMode.GRAPH if use_graph else _PullMode.EAGER
+        if self._inbox is not None and self.forced_algo is None:
+            two_shot = self._inbox.choose(nbytes)
+            if two_shot is not None:
+                return self._inbox.all_reduce(input, two_shot)
+        if (
+            self.forced_algo is None
+            and not self._zero_copy_inputs()
+            and not _KERNEL_API_LOG_LEVEL
+        ):
+            plan = self._eager_plan(nbytes, input.dtype)
+            assert plan is not None, f"No config for {nbytes = }"
+            module, algo_name, use_multicast = plan
+            if module is None:
+                staged = {
+                    "ring_simple": self._ring,
+                    "hier_ring_simple": self._hier_ring,
+                }.get(algo_name, self._hier)
+                return staged.all_reduce(input)
+            out = module.all_reduce(self.obj, input, algo_name, None, use_multicast)
+            return out if isinstance(out, torch.Tensor) else torch.from_dlpack(out)
+        if self.forced_algo is not None:
+            # TODO: enhance this override pattern
+            algo = self.forced_algo
+            use_graph = self._can_use_graph() and not algo.is_push()
+            use_multicast = use_hier = use_ring = False
         else:
-            algo, mode = self._pick_algo(nbytes, can_use_graph=can_use_graph)
-            assert algo is not None, f"No algo for {nbytes} bytes"
-        if mode == _PullMode.GRAPH:
-            pull_arg: torch.Tensor | bool = self._allocate_graph_row(input, nbytes)
+            choice = choose_algo(
+                self.config, nbytes, can_use_graph=self._can_use_graph()
+            )
+            assert choice is not None, f"No algorithm for {nbytes = }"
+            algo, use_graph, use_multicast, use_hier, use_ring = choice
+        if use_hier and use_ring:
+            return self._hier_ring.all_reduce(input)
+        if use_hier:
+            return self._hier.all_reduce(input)
+        if use_ring:
+            return self._ring.all_reduce(input)
+        graph_row = self._allocate_graph_row(input, nbytes) if use_graph else None
+        return custom_all_reduce(
+            self.obj,
+            input,
+            algo=algo,
+            graph_params=graph_row,
+            use_multicast=use_multicast,
+        )
+
+    def fused_allreduce_rmsnorm(
+        self,
+        input: torch.Tensor,
+        residual: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """All-reduce ``input``, add ``residual`` and RMSNorm the sum.
+
+        Returns ``(output, residual_out)``, or None outside gfx1250 or when the
+        all-reduce would not take the push plane; the caller then all-reduces
+        and norms separately. Up to ``_FUSED_RMSNORM_1SHOT_MAX_BYTES`` the
+        fused 1shot_push runs, above it the fused 2shot_push, whichever push
+        algorithm the plain all-reduce would take. At the world sizes in
+        ``_FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES`` only the fused 1shot_push
+        runs, up to that size.
+        """
+        # _rmsnorm_partials is allocated on gfx1250 only
+        if self.disabled or self._rmsnorm_partials is None or input.dim() != 2:
+            return None
+        # the kernel is not a registered op, so compiled and piecewise-graph
+        # regions take the unfused all-reduce op
+        if torch.compiler.is_compiling() or is_in_tc_piecewise_cuda_graph():
+            return None
+        if input.dtype not in (torch.bfloat16, torch.float16):
+            return None
+        if residual.shape != input.shape or residual.dtype != input.dtype:
+            return None
+        if weight.dtype != input.dtype or weight.shape != input.shape[1:]:
+            return None
+        if not (
+            input.is_contiguous()
+            and residual.is_contiguous()
+            and weight.is_contiguous()
+        ):
+            return None
+        num_rows, hidden = input.shape
+        row_bytes = hidden * input.element_size()
+        # the kernel holds a row in one 1024-thread block, 4 vectors per thread
+        if num_rows == 0 or row_bytes % 16 or row_bytes > 1024 * 4 * 16:
+            return None
+        # the kernel moves 16-byte vectors; the route ignores addresses, so that
+        # every rank takes the same kernel
+        input, residual, weight = (
+            t if t.data_ptr() % 16 == 0 else t.clone()
+            for t in (input, residual, weight)
+        )
+        nbytes = num_rows * row_bytes
+        if self.forced_algo is not None:
+            algo = self.forced_algo
         else:
-            pull_arg = mode == _PullMode.MULTICAST
-        return torch.from_dlpack(custom_all_reduce(self.obj, input, algo, pull_arg))
+            choice = choose_algo(
+                self.config, nbytes, can_use_graph=self._can_use_graph()
+            )
+            # hier_2shot_push also reports TWO_SHOT_PUSH; on partition pairs its
+            # pair + cross stages beat the flat 2shot_push this kernel runs
+            if choice is None or choice.use_hier or choice.algo is None:
+                return None
+            if not choice.algo.is_push():
+                return None
+            small_tp_max = _FUSED_RMSNORM_SMALL_TP_1SHOT_MAX_BYTES.get(self.world_size)
+            if small_tp_max is not None:
+                if nbytes > small_tp_max:
+                    return None
+                algo = AllReduceAlgo.ONE_SHOT_PUSH
+            elif nbytes <= _FUSED_RMSNORM_1SHOT_MAX_BYTES:
+                algo = AllReduceAlgo.ONE_SHOT_PUSH
+            else:
+                algo = AllReduceAlgo.TWO_SHOT_PUSH
+        if algo == AllReduceAlgo.ONE_SHOT_PUSH:
+            # a slot holds a rank's whole input; a partial per 512-byte segment
+            segments = -(-row_bytes // 512)
+            if nbytes > self._max_push_size:
+                return None
+            if num_rows * segments > self._rmsnorm_partials.numel():
+                return None
+            return custom_all_reduce_rmsnorm(
+                self.obj, input, residual, weight, eps, algo, self._rmsnorm_partials
+            )
+        if algo != AllReduceAlgo.TWO_SHOT_PUSH:
+            return None
+        # a slot holds the partial and the reduced copy of each rank's rows
+        rows_per_rank = -(-num_rows // self.world_size)
+        if 2 * rows_per_rank * row_bytes > self._max_push_size:
+            return None
+        return custom_all_reduce_rmsnorm(self.obj, input, residual, weight, eps, algo)
 
     def _allocate_graph_row(self, input: torch.Tensor, nbytes: int) -> torch.Tensor:
-        index = self._graph_counter + len(self._graph_inputs)
-        assert (
-            index < _MAX_GRAPH_INPUTS
-        ), "Graph input table overflow, increase _MAX_GRAPH_INPUTS!"
-        self._graph_inputs.append((input.data_ptr(), nbytes))
-        return self.graph_params[index]
+        index = self._num_registered_rows + len(self._pending_graph_inputs)
+        assert index < _MAX_GRAPH_INPUTS, "Graph input table overflow"
+        self._pending_graph_inputs.append((input.data_ptr(), nbytes))
+        return self._peer_ptr_table[index]
 
     # ------------------------------------------------------------------
     # CUDA-graph input registration
@@ -375,20 +932,22 @@ class CustomAllReduceV2:
         if self.disabled:
             yield
             return
+        # Build the communicator (a JIT compile) at startup, not mid-serving.
+        self.obj
+        self._in_capture = True
         try:
-            self._graph_mode_allowed = self._is_graph_mode_supported
             yield
         finally:
-            self._graph_mode_allowed = False
-        assert (
-            not torch.cuda.is_current_stream_capturing()
-        ), "Cannot register graph inputs while capturing CUDA graph"
+            self._in_capture = False
+        assert not torch.cuda.is_current_stream_capturing(), (
+            "Cannot register graph inputs while capturing CUDA graph"
+        )
         self._register_graph_inputs()
 
     def _register_graph_inputs(self) -> None:
-        if not self._graph_inputs:
+        if not self._pending_graph_inputs:
             return
-        first_ptr = self._graph_inputs[0][0]
+        first_ptr = self._pending_graph_inputs[0][0]
         if is_vmm_pointer(first_ptr):
             # calls back into get_graph_capture_bases / register_peer_mapped_inputs
             self._vmm_graph_input_manager.register_graph_inputs()
@@ -401,7 +960,8 @@ class CustomAllReduceV2:
         This is the fast path for cudaMalloc-backed allocations. Fails on
         VMM pointers (expandable_segments), which use the VMM path instead.
         """
-        ptrs = [ptr for ptr, _ in self._graph_inputs]
+        assert self._ipc_manager is not None
+        ptrs = [ptr for ptr, _ in self._pending_graph_inputs]
         handles = self._ipc_manager.batch_get_handles(ptrs)
         local = [(list(handle), int(offset)) for handle, offset in handles]
         gathered: List[Optional[list]] = [None] * self.world_size
@@ -420,28 +980,44 @@ class CustomAllReduceV2:
 
     def get_graph_capture_bases(self):
         """VMM base allocations of pending graph inputs (VmmGraphInputManager hook)."""
-        return compute_graph_capture_bases(self._graph_inputs)
+        return compute_graph_capture_bases(self._pending_graph_inputs)
 
+    # NOTE: also used in cuda_vmm_utils.py
     def register_peer_mapped_inputs(self, peer_ptrs: List[List[int]]) -> None:
         """Write per-input peer pointers into the device-side pointer table."""
-        assert len(peer_ptrs) == len(self._graph_inputs)
+        assert len(peer_ptrs) == len(self._pending_graph_inputs)
         count = len(peer_ptrs)
         rows = torch.tensor(peer_ptrs, dtype=torch.uint64, device=self.device)
-        self.graph_params[self._graph_counter : self._graph_counter + count].copy_(rows)
+        self._peer_ptr_table[
+            self._num_registered_rows : self._num_registered_rows + count
+        ].copy_(rows)
         # the rows must be visible before any (PDL-chained) graph replay
         torch.cuda.synchronize()
-        self._graph_counter += count
-        self._graph_inputs.clear()
+        self._num_registered_rows += count
+        self._pending_graph_inputs.clear()
 
     # ------------------------------------------------------------------
     # Teardown
     # ------------------------------------------------------------------
 
-    def close(self):
-        if not self.disabled and hasattr(self, "obj"):
-            self._ipc_manager.destroy()
-            dist.barrier(group=self.group)
+    def close(self) -> None:
+        # the storage belongs to the symmetric workspace, which frees it collectively
+        if not self.disabled and "obj" in self.__dict__:
+            if self._ipc_manager is not None:
+                self._ipc_manager.destroy()
             del self.obj  # drop the pointer holder before the workspace tensors
+        if not self.disabled and self._hier is not None:
+            self._hier.close()
+            self._hier = None
+        if not self.disabled and self._ring is not None:
+            self._ring.close()
+            self._ring = None
+        if not self.disabled and self._hier_ring is not None:
+            self._hier_ring.close()
+            self._hier_ring = None
+        if not self.disabled and self._inbox is not None:
+            self._inbox.close()
+            self._inbox = None
         if hasattr(self, "_vmm_graph_input_manager"):
             self._vmm_graph_input_manager.close()
 
@@ -449,21 +1025,36 @@ class CustomAllReduceV2:
         self.close()
 
 
-def _is_vmm_backed_allocator(device: torch.device) -> bool:
-    """Check whether expandable-segments VMM backs the caching allocator."""
-    probe = torch.empty(1, dtype=torch.uint8, device=device)
-    return is_vmm_pointer(probe.data_ptr())
-
-
 def can_use_custom_all_reduce_v2(
     group: ProcessGroup,
     device: torch.device,
 ) -> bool:
+    if _is_hip:
+        from sglang.srt.utils.hip_vmm_utils import (
+            MIN_HIP_VERSION,
+            hip_runtime_version,
+        )
+
+        version = hip_runtime_version()
+        if version[:2] < MIN_HIP_VERSION:
+            logger.warning(
+                "CustomAllReduceV2 is disabled: HIP runtime %s is older than %s, "
+                "the oldest it is validated on.",
+                ".".join(map(str, version)),
+                ".".join(map(str, MIN_HIP_VERSION)),
+            )
+            return False
     supported = get_supported_world_sizes()
     if dist.get_world_size(group=group) not in supported:
         return False
     if not all(in_the_same_node_as(group, source_rank=0)):
-        return is_one_nvlink_clique(group, device) and _is_vmm_backed_allocator(device)
+        if _is_hip:
+            from .gfx1250_fabric import probe_fabric_clique
+
+            # NVML cliques do not exist on ROCm; only a gfx1250 UALink fabric
+            # clique can host a multi-node workspace
+            return probe_fabric_clique(group, device)
+        return is_one_nvlink_clique(group, device)
     full_nvlink = can_use_custom_all_reduce_with_nvlink(
         group=group,
         device=device,

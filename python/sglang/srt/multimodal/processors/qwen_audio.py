@@ -1,42 +1,25 @@
 import logging
-import re
 
 import numpy as np
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.qwen2_audio import Qwen2AudioForConditionalGeneration
+from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import (
+    AudioTranscriptionMixin,
     BaseMultimodalProcessor,
-    MultimodalSpecialTokens,
+    _init_audio_tokens,
 )
 
 logger = logging.getLogger(__name__)
 
 
-class Qwen2AudioMultimodalProcessor(BaseMultimodalProcessor):
+class Qwen2AudioMultimodalProcessor(AudioTranscriptionMixin, BaseMultimodalProcessor):
     models = [Qwen2AudioForConditionalGeneration]
 
     def __init__(self, hf_config, server_args, _processor, *args, **kwargs):
         super().__init__(hf_config, server_args, _processor, *args, **kwargs)
-        self.AUDIO_TOKEN = "<|audio_bos|><|AUDIO|><|audio_eos|>"
-        self.AUDIO_TOKEN_REGEX = re.compile(
-            r"<\|audio_bos\|>(?:<\|AUDIO\|>)+<\|audio_eos\|>"
-        )
-        # Collect special token ids
-        tokenizer = self._processor.tokenizer
-        self.audio_start_id = tokenizer.convert_tokens_to_ids("<|audio_bos|>")
-        self.audio_token_id = tokenizer.convert_tokens_to_ids("<|AUDIO|>")
-        self.audio_end_id = tokenizer.convert_tokens_to_ids("<|audio_eos|>")
-
-        self.mm_tokens = MultimodalSpecialTokens(
-            audio_token=self.AUDIO_TOKEN,
-            audio_token_regex=self.AUDIO_TOKEN_REGEX,
-            audio_token_id=self.audio_token_id,
-        ).build(_processor)
+        _init_audio_tokens(self, _processor)
 
         self.ATTR_NAME_TO_MODALITY.update({"feature_attention_mask": Modality.AUDIO})
 
@@ -66,26 +49,6 @@ class Qwen2AudioMultimodalProcessor(BaseMultimodalProcessor):
             ],
         }
     ]
-
-    def _build_transcription_prompt(self, input_text) -> str:
-        """Fall back to a default ASR prompt for audio-only requests.
-
-        The ``/v1/audio/transcriptions`` endpoint sends empty text (and hence
-        empty ``input_ids``), which carries no audio placeholder. Render the
-        Qwen2-Audio chat prompt with one audio span so the encoder features have
-        a slot to fill; otherwise the caller-supplied text is used as-is.
-        """
-        if isinstance(input_text, list):
-            input_text = (
-                self._processor.tokenizer.decode(input_text) if input_text else ""
-            )
-        if input_text and input_text.strip():
-            return input_text
-        return self._processor.apply_chat_template(
-            self._TRANSCRIPTION_CONVERSATION,
-            add_generation_prompt=True,
-            tokenize=False,
-        )
 
     def _warn_if_audio_exceeds_window(self, audios) -> None:
         # Qwen2-Audio's encoder is a single fixed 30s window, so
@@ -167,13 +130,13 @@ class Qwen2AudioMultimodalProcessor(BaseMultimodalProcessor):
 
         self._warn_if_audio_exceeds_window(base_output.audios)
 
-        mm_items, input_ids, ret = self.process_and_combine_mm_data(
+        mm_items, input_ids, ret = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens
         )
 
-        assert (
-            "feature_attention_mask" in ret
-        ), "feature_attention_mask not found in processor output"
+        assert "feature_attention_mask" in ret, (
+            "feature_attention_mask not found in processor output"
+        )
         input_lengths = ret["feature_attention_mask"].sum(dim=-1)
         input_lengths = (input_lengths - 1) // 2 + 1
         output_lengths = (input_lengths - 2) // 2 + 1

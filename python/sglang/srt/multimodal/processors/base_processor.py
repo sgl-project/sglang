@@ -1,11 +1,13 @@
-import asyncio
 import concurrent
 import concurrent.futures
+import concurrent.futures.process
 import dataclasses
 import multiprocessing as mp
 import os
 import re
+import threading
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import (
     Any,
     Dict,
@@ -21,41 +23,57 @@ import torch
 from PIL import Image
 from transformers import BaseImageProcessor
 
-from sglang.srt.managers.schedule_batch import (
-    Modality,
-    MultimodalDataItem,
-    MultimodalInputFormat,
-    MultimodalProcessorOutput,
-)
+from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.multimodal.cache import (
     MultimodalPreprocessCache,
     PreprocessFingerprintProvider,
     build_processor_fingerprint,
 )
-from sglang.srt.multimodal.processors.executor import MultimodalProcessorExecutor
-from sglang.srt.multimodal.transport.cuda_ipc import (
-    MM_FEATURE_CACHE_SIZE,
-    MM_ITEM_MEMORY_POOL_RECYCLE_INTERVAL,
-    MmItemMemoryPool,
-    get_mm_feature_pool_size_per_worker,
+from sglang.srt.multimodal.cache.identity import (
+    next_uncached_identity,
+    should_skip_mm_content_hash,
 )
-from sglang.srt.runtime_context import get_mm
-from sglang.srt.utils import (
-    CLIENT_MEDIA_EXCEPTIONS,
+from sglang.srt.multimodal.cache.prefix_identity import (
+    supports_causal_media_architectures,
+)
+from sglang.srt.multimodal.media_budget import (
+    clear_inherited_media_budget,
+    cpu_only_media_tasks,
+    wait_for_all,
+    worker_result,
+)
+from sglang.srt.multimodal.media_io import (
+    GPUImageDecodeMode,
     configure_media_url_security,
-    envs,
-    is_cpu,
-    is_npu,
-    is_xpu,
-    load_audio,
-    load_image,
-    load_video,
-    logger,
+    media_url_security_config,
 )
-
-_is_cpu = is_cpu()
-_is_npu = is_npu()
-_is_xpu = is_xpu()
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
+from sglang.srt.multimodal.multimodal_processor_mixin import (
+    MultimodalProcessorMixin,
+    _tokenizer_of,
+)
+from sglang.srt.multimodal.processors.hash_executor import MultimodalHashExecutor
+from sglang.srt.multimodal.processors.processor_config import MultimodalProcessorConfig
+from sglang.srt.multimodal.serving_preprocessing import (
+    apply_npu_image_preprocess_patches,
+    fast_image_processor_device,
+    preprocessing_competes_with_the_scheduler,
+    resolve_auto_mm_processor_worker_num,
+    resolve_hf_image_token_counts,
+    retry_on_cpu_after_gpu_oom,
+)
+from sglang.srt.multimodal.transport.feature_transport import (
+    MultimodalFeatureTransport,
+)
+from sglang.srt.multimodal.transport.host_copy import move_feature_to_cpu
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_mm,
+    get_serving,
+)
+from sglang.srt.utils import envs, is_cuda_alike, logger
+from sglang.srt.utils.device import get_device_sm, is_cuda
+from sglang.srt.utils.process import kill_itself_when_parent_died
 
 
 @dataclasses.dataclass
@@ -190,168 +208,196 @@ class MultimodalSpecialTokens:
         return self.combined_regex
 
 
-class BaseMultimodalProcessor(ABC):
+def _placeholder_mismatch_error(
+    *,
+    multimodal_tokens: MultimodalSpecialTokens,
+    text_parts: List[str],
+    modality: Modality,
+    data_by_modality: dict[Modality, Optional[list]],
+) -> ValueError:
+    num_placeholders = sum(
+        multimodal_tokens.get_modality_of_token(part) == modality for part in text_parts
+    )
+    num_items = len(data_by_modality[modality] or [])
+    name = modality.name.lower()
+    return ValueError(
+        f"Prompt has {num_placeholders} {name} placeholders "
+        f"but {num_items} {name} inputs were provided"
+    )
+
+
+def _forget_parent_executor_wakeups():
+    # A forked worker inherits the parent's executor wakeups, whose locks a parent
+    # thread may hold at fork time; since Python 3.12.8 / 3.13.1 the worker's exit
+    # hook takes those locks, so the worker would never exit.
+    concurrent.futures.process._threads_wakeups.clear()
+
+
+def _init_cpu_worker(media_url_policy: tuple) -> None:
+    kill_itself_when_parent_died()
+    _forget_parent_executor_wakeups()
+    clear_inherited_media_budget()
+    # A spawned worker starts from the default media policy, not the server's.
+    configure_media_url_security(*media_url_policy)
+
+
+def _pixel_values_transport_dtype(model_dtype: Optional[torch.dtype]):
+    # Every served vision tower casts pixel values to its patch-embed dtype,
+    # the model dtype, before any arithmetic, so casting earlier is bit-identical.
+    if model_dtype == torch.float16:
+        return model_dtype
+    if model_dtype != torch.bfloat16:
+        return None
+    # Below sm80 the runner builds the model in fp16 whatever the config says
+    # (legacy_gpu_dtype). Which visible GPUs run the tower depends on the
+    # deployment (DP replicas, PP stages, Ray, elastic EP), so any pre-sm80 GPU
+    # keeps fp32, the transport dtype before this cast existed.
+    if is_cuda():
+        legacy = [i for i in range(torch.cuda.device_count()) if get_device_sm(i) < 80]
+        if legacy:
+            logger.info(
+                "Sending fp32 pixel values: visible GPU %s is below sm80.", legacy
+            )
+            return None
+    return model_dtype
+
+
+class _PoolThreadState(threading.local):
+    gpu_selected = False
+
+
+class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
+    causal_media_prefix_models = ()
+    causal_media_prefix_modalities = (Modality.IMAGE,)
     models = []
-    gpu_image_decode = True  # Enable GPU decoding by default
+    # Redo preprocessing on CPU when the GPU runs out of memory (the tokenizer
+    # process shares its GPU with the scheduler); the other outcome is a 500.
+    retry_on_cpu_after_gpu_oom = True
     prefer_tokenized_input = False
-    precompute_hash_before_cpu_transfer = False
+    generates_input_ids_from_raw_prompt = False
     # Set by processors that already build input_ids from the request's own
     # tokens, so the retokenize-avoidance rebuild below has nothing to add.
     preserve_processor_input_ids = False
-    auto_mm_processor_worker_num = 1
-    auto_mm_io_worker_num = 4
+    # None lets the worker count follow where preprocessing actually runs; a
+    # model that measured its own optimum assigns a number instead. See
+    # `_resolve_auto_mm_processor_worker_num`.
+    auto_mm_processor_worker_num = None
     # Models opt in by assigning a non-zero default. A user-provided server
     # argument overrides this value; zero disables storage and cache-key work.
     auto_mm_preprocess_cache_size_mb = 0
-    supports_mm_processor_concurrency = False
+    # Set by processors whose requests go through the preprocess cache; others
+    # get no cache, whatever its size argument says.
+    uses_preprocess_cache = False
+    mm_preprocess_cache: Optional[MultimodalPreprocessCache] = None
+    processor_fingerprint: Optional[str] = None
+    # Artifact-based processors may keep their prompt/M-RoPE fast path even
+    # when artifact retention is disabled.
+    uses_media_artifacts_without_cache = False
+    # Modality -> placeholder text inserted where a 'string'-format chat template
+    # would drop media parts; None keeps the text-only flattening.
+    string_content_media_placeholders: Optional[Dict[str, str]] = None
+    # Placeholder tokens that the loader matches per modality; a processor without
+    # them reads media its own way, so callers cannot tell which media it reads.
+    mm_tokens: Optional[MultimodalSpecialTokens] = None
+    # Video decode device for the loaders; None keeps the class's video placement.
+    _video_decode_device: Optional[str] = None
+    # Image decode mode for the loaders; None keeps the class's decode mode.
+    _gpu_image_decode_override: Optional[GPUImageDecodeMode] = None
+    # Set only where the vision tower casts pixel values to the model dtype
+    # before any arithmetic; the processor then sends them in that dtype.
+    pixel_values_in_model_dtype = False
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs
     ):
-        self.hf_config = hf_config
-        self._processor = _processor
         self.server_args = server_args
         self.transport_mode = transport_mode
-        configure_media_url_security(
-            get_mm().allowed_media_domains,
-            server_args.media_url_max_file_size_mb,
+        self._feature_transport = MultimodalFeatureTransport(
+            get_mm().mm_feature_transport,
+            base_gpu_id=server_args.base_gpu_id,
+            skip_mm_pool=kwargs.get("skip_mm_pool", False),
         )
-        configured_mm_feature_transport = get_mm().mm_feature_transport
-        self.mm_feature_transport = (
-            configured_mm_feature_transport
-            if configured_mm_feature_transport in ("cpu", "cuda_ipc", "cuda_vmm")
-            else "cpu"
-        )
-        self.use_cuda_ipc = self.mm_feature_transport == "cuda_ipc"
-        self.use_ipc_pool_handle_cache = (
-            self.use_cuda_ipc and envs.SGLANG_USE_IPC_POOL_HANDLE_CACHE.get()
-        )
-        self.image_processor_backend = server_args.image_processor_backend
-        if server_args.disable_fast_image_processor:
-            self.image_processor_backend = "pil"
-        self.disable_fast_image_processor = self.image_processor_backend == "pil"
-        self.skip_tokenizer_init = server_args.skip_tokenizer_init
+        self.skip_tokenizer_init = get_serving().skip_tokenizer_init
 
-        mm_process_config = get_mm().mm_process_config
-        self.image_config = mm_process_config.get("image", {})
-        self.video_config = mm_process_config.get("video", {})
-        self.audio_config = mm_process_config.get("audio", {})
+        processor_config = MultimodalProcessorConfig(
+            image_processor_backend=get_mm().image_processor_backend,
+            mm_process_config=get_mm().mm_process_config,
+            # A processor built without the feature pool runs its calls synchronously.
+            mm_processor_worker_num=(
+                1
+                if kwargs.get("skip_mm_pool", False)
+                else get_mm().mm_processor_worker_num
+            ),
+            mm_io_worker_num=get_mm().mm_io_worker_num
+            or int(os.environ.get("SGLANG_IO_WORKERS", 0)),
+            mm_decode_slots=get_mm().mm_decode_slots,
+            allowed_media_domains=get_mm().allowed_media_domains,
+            media_url_max_file_size_mb=get_mm().media_url_max_file_size_mb,
+            media_url_timeout=get_mm().media_url_timeout,
+            allow_local_media_files=get_mm().allow_local_media_files,
+            allow_private_media_hosts=get_mm().allow_private_media_hosts,
+            allowed_local_media_paths=get_mm().allowed_local_media_paths,
+        )
+        MultimodalProcessorMixin._initialize_processor(
+            self, hf_config, _processor, processor_config=processor_config
+        )
+        # nvJPEG and GPU video decode would allocate on the GPU that CPU
+        # preprocessing keeps free.
+        if get_mm().mm_preprocessing_device == "cpu":
+            self.gpu_image_decode = False
+            self._gpu_image_decode_override = False
+            self._video_decode_device = "cpu"
+        self._cpu_executor_lock = threading.Lock()
+        self.cpu_executor = self._create_cpu_executor()
 
         # Each tokenizer worker is a separate process with its own CPU cache.
         # Split the requested service-wide budget so increasing worker count
         # does not silently multiply host-memory usage.
-        requested_cache_mb = self.server_args.mm_preprocess_cache_size_mb
+        requested_cache_mb = get_mm().mm_preprocess_cache_size_mb
         total_cache_mb = (
             self.auto_mm_preprocess_cache_size_mb
             if requested_cache_mb is None
             else requested_cache_mb
         )
-        tokenizer_worker_num = max(int(self.server_args.tokenizer_worker_num), 1)
+        if not self.uses_preprocess_cache:
+            if requested_cache_mb:
+                logger.warning(
+                    "%s does not use the multimodal preprocess cache; "
+                    "--mm-preprocess-cache-size-mb=%d is ignored.",
+                    type(self).__name__,
+                    requested_cache_mb,
+                )
+            total_cache_mb = 0
+        tokenizer_worker_num = max(int(get_serving().tokenizer_worker_num), 1)
         worker_cache_bytes = total_cache_mb * 1024 * 1024 // tokenizer_worker_num
         self.mm_preprocess_cache = MultimodalPreprocessCache(
             max_size_bytes=worker_cache_bytes,
             max_entries=8192,
+            admission=get_mm().mm_preprocess_cache_admission,
         )
-        self.trust_mm_content_hashes = bool(self.server_args.trust_mm_content_hashes)
-        # The fingerprint is needed only to build artifact keys. Avoid inspecting
-        # processor state when this processor will never retain artifacts.
+        self.trust_mm_content_hashes = bool(get_mm().trust_mm_content_hashes)
+        # Compute lazily once for both preprocess and encoder-cache identities.
         self.processor_fingerprint = (
             build_processor_fingerprint(self, hf_config)
             if self.mm_preprocess_cache.enabled
+            or self.uses_media_artifacts_without_cache
             else None
         )
         if self.mm_preprocess_cache.enabled:
             logger.info(
                 "Multimodal preprocess cache enabled for %s: %d MiB total "
-                "(%d MiB per tokenizer worker), at most 8192 entries; "
-                "caller content hashes are %s.",
+                "(%d MiB per tokenizer worker), at most 8192 entries, "
+                "admission %r; caller content hashes are %s.",
                 type(self).__name__,
                 total_cache_mb,
                 worker_cache_bytes // (1024 * 1024),
+                self.mm_preprocess_cache.admission,
                 "trusted" if self.trust_mm_content_hashes else "verified",
             )
-
-        # Resolve tokenizer: some processors (e.g. InternVL) pass a tokenizer
-        # directly as _processor rather than a processor that wraps a tokenizer.
-        if hasattr(self._processor, "tokenizer"):
-            self._tokenizer = self._processor.tokenizer
-        else:
-            self._tokenizer = self._processor
-
-        # Same guard as in serving_chat.py against double BOS.
-        try:
-            self._tokenizer_auto_adds_specials = len(self._tokenizer.encode("")) > 0
-        except Exception:
-            self._tokenizer_auto_adds_specials = False
+        self.hash_executor = MultimodalHashExecutor()
 
         # FIXME: not accurate, model and image specific
         self.NUM_TOKEN_PER_FRAME = 330
-
-        requested_mm_io_worker_num = self.server_args.mm_io_worker_num
-        env_mm_io_worker_num = os.environ.get("SGLANG_IO_WORKERS")
-        if requested_mm_io_worker_num:
-            self.mm_io_worker_num = requested_mm_io_worker_num
-            io_worker_source = "explicit"
-        elif env_mm_io_worker_num is not None:
-            self.mm_io_worker_num = int(env_mm_io_worker_num)
-            io_worker_source = "environment"
-        else:
-            self.mm_io_worker_num = self.auto_mm_io_worker_num
-            io_worker_source = "auto"
-        self.io_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=self.mm_io_worker_num,
-            thread_name_prefix="sglang-mm-io",
-        )
-        if self.mm_io_worker_num > 4:
-            logger.info(
-                "Multimodal data loading enabled with %d worker threads (%s).",
-                self.mm_io_worker_num,
-                io_worker_source,
-            )
-        skip_mm_pool = kwargs.get("skip_mm_pool", False)
-        requested_mm_processor_worker_num = self.server_args.mm_processor_worker_num
-        self.mm_processor_worker_num = (
-            1
-            if skip_mm_pool
-            else requested_mm_processor_worker_num or self.auto_mm_processor_worker_num
-        )
-        if (
-            self.mm_processor_worker_num > 1
-            and not self.supports_mm_processor_concurrency
-        ):
-            logger.warning(
-                "Concurrent multimodal processing is not supported by %s; "
-                "using synchronous processing.",
-                type(self).__name__,
-            )
-            self.mm_processor_worker_num = 1
-        self.mm_processor_executor = None
-        if self.mm_processor_worker_num > 1:
-            try:
-                self.mm_processor_executor = MultimodalProcessorExecutor(
-                    self._processor, self.mm_processor_worker_num
-                )
-            except Exception:
-                logger.warning(
-                    "Unable to clone the multimodal processor for concurrent "
-                    "workers; falling back to synchronous processing.",
-                    exc_info=True,
-                )
-                self.mm_processor_worker_num = 1
-        if self.mm_processor_executor is not None:
-            logger.info(
-                "Multimodal processor concurrency enabled with %d isolated "
-                "worker threads (%s).",
-                self.mm_processor_worker_num,
-                "auto" if requested_mm_processor_worker_num == 0 else "explicit",
-            )
-        cpu_worker_start_method = (
-            "spawn" if self.mm_feature_transport == "cuda_vmm" else "fork"
-        )
-        self.cpu_executor = concurrent.futures.ProcessPoolExecutor(
-            mp_context=mp.get_context(cpu_worker_start_method),
-            max_workers=int(os.environ.get("SGLANG_CPU_WORKERS", os.cpu_count())),
-        )
 
         # Mapping from attribute names to modality types
         self.ATTR_NAME_TO_MODALITY = {
@@ -388,45 +434,30 @@ class BaseMultimodalProcessor(ABC):
             # "precomputed_embeddings" - handled specially as it can be any modality
         }
 
-        # name of the feature filed
-        # TODO: pass from processors
-        self.FEATURE_NAMES = [
-            "pixel_values",
-            "pixel_values_videos",
-            "audio_features",
-            "input_features",
-        ]
+    def normalize_chat_messages(
+        self, messages: list[dict[str, Any]], template_kwargs: dict[str, Any]
+    ) -> Optional[list[dict[str, Any]]]:
+        """Return messages in native prompt order, or None to defer to the template."""
+        return None
 
-        if self.use_cuda_ipc and not skip_mm_pool:
-            # SGLANG_MM_FEATURE_CACHE_MB is the total pool budget across all
-            # tokenizer workers. Each worker gets an equal share so that adding
-            # workers doesn't multiply the GPU-side footprint.
-            worker_num = self.server_args.tokenizer_worker_num
-            per_worker_pool_size = get_mm_feature_pool_size_per_worker(
-                MM_FEATURE_CACHE_SIZE, worker_num
-            )
-            total_pool_size = per_worker_pool_size * worker_num
-            logger.info(
-                "CUDA IPC multimodal feature pools reserve %.0f MiB total on "
-                "GPU %d (%.0f MiB per tokenizer worker × %d; configured "
-                "budget %.0f MiB).",
-                total_pool_size / (1024 * 1024),
-                self.server_args.base_gpu_id,
-                per_worker_pool_size / (1024 * 1024),
-                worker_num,
-                MM_FEATURE_CACHE_SIZE / (1024 * 1024),
-            )
-            self.cudaipc_mmfeature_pool = MmItemMemoryPool(
-                per_worker_pool_size,
-                MM_ITEM_MEMORY_POOL_RECYCLE_INTERVAL,
-                self.server_args.base_gpu_id,
-                self.server_args.tp_size,
-            )
+    def bind_model_dtype(self, model_dtype: Optional[torch.dtype]) -> None:
+        """Send pixel values in the model dtype where this processor opts in."""
+        if self.pixel_values_in_model_dtype:
+            self._pixel_values_dtype = _pixel_values_transport_dtype(model_dtype)
 
     @property
     def keep_mm_features_on_device(self) -> bool:
         """Whether feature transport expects processor outputs to stay on GPU."""
-        return self.mm_feature_transport in ("cuda_ipc", "cuda_vmm")
+        return self._feature_transport.keep_mm_features_on_device
+
+    @property
+    def cudaipc_mmfeature_pool(self):
+        # None until a feature or an embedding override has allocated the pool.
+        return self._feature_transport.cudaipc_mmfeature_pool
+
+    def get_cuda_ipc_pool(self):
+        # Shared with PositionalEmbedsTransport; the first call allocates the pool.
+        return self._feature_transport.get_cuda_ipc_pool()
 
     def preprocess_fingerprint_payload(self) -> dict[str, Any]:
         """Return every stable setting that can change a media artifact.
@@ -447,8 +478,10 @@ class BaseMultimodalProcessor(ABC):
                 f"{type(self._processor).__qualname__}"
             ),
             "gpu_image_decode": self.gpu_image_decode,
+            "apply_exif_orientation": self.apply_exif_orientation,
             "image_processor_backend": self.image_processor_backend,
-            "feature_transport": self.mm_feature_transport,
+            "mm_preprocessing_device": get_mm().mm_preprocessing_device,
+            "feature_transport": self._feature_transport.mm_feature_transport,
             "image_config": self.image_config,
             "video_config": self.video_config,
             "audio_config": self.audio_config,
@@ -466,10 +499,92 @@ class BaseMultimodalProcessor(ABC):
     def shutdown(self) -> None:
         """Drop cached artifacts and stop every processor-side executor."""
         self.clear_preprocess_cache()
-        self.io_executor.shutdown(wait=False, cancel_futures=True)
+        self.hash_executor.shutdown()
         self.cpu_executor.shutdown(wait=False, cancel_futures=True)
-        if self.mm_processor_executor is not None:
-            self.mm_processor_executor.shutdown()
+        super().shutdown()
+
+    def _worker_task_setup(self):
+        if not is_cuda_alike():
+            return None
+        thread = _PoolThreadState()
+
+        def select_base_gpu_once():
+            # Pool tasks restore any device they enter, so a thread keeps its first selection.
+            if not thread.gpu_selected:
+                self._select_base_gpu()
+                thread.gpu_selected = True
+
+        return select_base_gpu_once
+
+    def _select_base_gpu(self):
+        # nvJPEG, GPU video decode and preprocessing use bare "cuda", cuda:0 on a
+        # pool thread. set_device opens a CUDA context, so tasks submitted CPU-only
+        # and processors that decode nothing on the GPU skip it.
+        if self._decodes_media_on_gpu():
+            torch.cuda.set_device(self.server_args.base_gpu_id)
+
+    def _decodes_media_on_gpu(self) -> bool:
+        # A custom processor (MiMo-V2) may have no HF image or video processor
+        # but still declare its media tokens.
+        processor, tokens = self._processor, self.mm_tokens
+        takes_images = hasattr(processor, "image_processor") or (
+            tokens is not None and tokens.image_token is not None
+        )
+        takes_video = hasattr(processor, "video_processor") or (
+            tokens is not None and tokens.video_token is not None
+        )
+        return (takes_images and bool(self.gpu_image_decode)) or (
+            takes_video
+            and self.gpu_video_decode
+            and self.video_preprocessing_device != "cpu"
+        )
+
+    def _on_base_gpu(self):
+        """Run media work on the GPU this processor's worker threads use."""
+        if not is_cuda_alike() or not self._decodes_media_on_gpu():
+            return nullcontext()
+        return torch.cuda.device(self.server_args.base_gpu_id)
+
+    def _create_cpu_executor(self) -> concurrent.futures.ProcessPoolExecutor:
+        start_method = (
+            "spawn"
+            if self._feature_transport.mm_feature_transport == "cuda_vmm"
+            else "fork"
+        )
+        return concurrent.futures.ProcessPoolExecutor(
+            mp_context=mp.get_context(start_method),
+            max_workers=int(os.environ.get("SGLANG_CPU_WORKERS", os.cpu_count())),
+            initializer=_init_cpu_worker,
+            initargs=(media_url_security_config(),),
+        )
+
+    def _replace_broken_cpu_executor(
+        self, failed_executor: concurrent.futures.ProcessPoolExecutor
+    ) -> None:
+        """Replace a failed preprocess pool once across concurrent requests."""
+        with self._cpu_executor_lock:
+            if self.cpu_executor is not failed_executor:
+                return
+            self.cpu_executor = self._create_cpu_executor()
+        logger.warning("Replaced a broken multimodal CPU preprocess pool")
+        threading.Thread(
+            target=self._shutdown_broken_cpu_executor,
+            args=(failed_executor,),
+            name="sglang-mm-cpu-pool-cleanup",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _shutdown_broken_cpu_executor(
+        failed_executor: concurrent.futures.ProcessPoolExecutor,
+    ) -> None:
+        try:
+            failed_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            logger.warning(
+                "Failed to shut down a broken multimodal CPU preprocess pool",
+                exc_info=True,
+            )
 
     def compute_mrope_positions(self, input_ids, mm_items):
         """Compute M-RoPE positions from expanded input_ids and multimodal items.
@@ -590,57 +705,115 @@ class BaseMultimodalProcessor(ABC):
             video_token_id=getattr(self, "VIDEO_TOKEN_ID", None),
         )
 
+    def get_validated_mm_data(
+        self,
+        prompt,
+        embeddings: Dict[Modality, torch.Tensor],
+        **kwargs,
+    ) -> MultimodalProcessorOutput:
+        """Build EPD multimodal inputs and validate the embedding layout.
+
+        Model processors may override ``get_mm_data`` to rebuild their prompt
+        layout. This shared wrapper ensures every override consumes exactly the
+        encoder rows it received before the result reaches the scheduler.
+        """
+        output = self.get_mm_data(prompt, embeddings, **kwargs)
+        self._validate_precomputed_embedding_layout(output, embeddings)
+        return output
+
+    @staticmethod
+    def _validate_precomputed_embedding_layout(
+        output: MultimodalProcessorOutput,
+        embeddings: Dict[Modality, torch.Tensor],
+    ) -> None:
+        consumed_per_modality = {modality: 0 for modality in embeddings}
+
+        for item in output.mm_items:
+            embedding = item.precomputed_embeddings
+            if not isinstance(embedding, torch.Tensor):
+                raise RuntimeError(
+                    "EPD multimodal items must contain tensor embeddings; "
+                    f"got {type(embedding).__name__} for "
+                    f"{item.modality.name.lower()}"
+                )
+
+            num_rows = embedding.shape[0]
+            if item.offsets is not None:
+                expected_rows = sum(end - start + 1 for start, end in item.offsets)
+                if num_rows != expected_rows:
+                    raise RuntimeError(
+                        "Precomputed multimodal embedding length mismatch for "
+                        f"{item.modality.name.lower()}: expected {expected_rows} "
+                        f"rows from prompt offsets, got {num_rows}"
+                    )
+
+            if item.modality not in consumed_per_modality:
+                raise RuntimeError(
+                    "EPD processor returned an unexpected embedding modality: "
+                    f"{item.modality.name.lower()}"
+                )
+            consumed_per_modality[item.modality] += num_rows
+
+        for modality, embedding in embeddings.items():
+            if not isinstance(embedding, torch.Tensor):
+                raise RuntimeError(
+                    "EPD encoder output must contain tensor embeddings; "
+                    f"got {type(embedding).__name__} for {modality.name.lower()}"
+                )
+            consumed_rows = consumed_per_modality[modality]
+            if consumed_rows != embedding.shape[0]:
+                raise RuntimeError(
+                    "Precomputed multimodal embedding consumption mismatch for "
+                    f"{modality.name.lower()}: received {embedding.shape[0]} rows, "
+                    f"consumed {consumed_rows}"
+                )
+
     def _resolve_processor(self, processor=None):
         if processor is None:
             return self._processor, self._tokenizer
-        return processor, processor.tokenizer
+        return processor, _tokenizer_of(processor)
+
+    def _preprocessing_competes_with_the_scheduler(self) -> bool:
+        return preprocessing_competes_with_the_scheduler(
+            self._processor,
+            disable_fast_image_processor=self.disable_fast_image_processor,
+            rl_on_policy_target=get_exec().deterministic.rl_on_policy_target,
+            mm_preprocessing_device=get_mm().mm_preprocessing_device,
+        )
+
+    def _resolve_auto_mm_processor_worker_num(self) -> int:
+        return resolve_auto_mm_processor_worker_num(
+            competes_with_the_scheduler=self._preprocessing_competes_with_the_scheduler(),
+            declared=self.auto_mm_processor_worker_num,
+        )
 
     def _fast_image_processor_device(self, processor) -> Optional[str]:
-        """The device for the fast image processor, or None to leave it unset.
+        # Engines sharing a tokenizer process each carry their own base_gpu_id.
+        device = fast_image_processor_device(
+            processor,
+            base_gpu_id=self.server_args.base_gpu_id,
+            rl_on_policy_target=get_exec().deterministic.rl_on_policy_target,
+            mm_preprocessing_device=get_mm().mm_preprocessing_device,
+        )
+        if device == "npu":
+            apply_npu_image_preprocess_patches(processor)
+        return device
 
-        Resolved from this processor's own ``server_args``: engines sharing a
-        tokenizer process each carry their own ``base_gpu_id``.
-        """
-        server_args = self.server_args
-        if _is_cpu or server_args.rl_on_policy_target is not None:
-            return "cpu"
-        if _is_xpu:
-            return "xpu"
-        if not _is_npu:
-            return f"cuda:{server_args.base_gpu_id}"
-        if processor.__class__.__name__ == "MiniMaxVLProcessor":
-            # MiniMax's image/video processors create 10-dim tensors during
-            # patch extraction, exceeding the Ascend 8-dim limit; patch them
-            # (same pattern as qwen-vl / GLM-4.6V) and run on NPU.
-            from sglang.srt.hardware_backend.npu.modules.minimax_m3_processor import (
-                npu_apply_minimax_m3_image_preprocess_patch,
-                npu_apply_minimax_m3_video_preprocess_patch,
-            )
+    def _processor_call_device(self, processor, has_videos: bool) -> Optional[str]:
+        device = None
+        if (
+            hasattr(processor, "image_processor")
+            and isinstance(processor.image_processor, BaseImageProcessor)
+            and not self.disable_fast_image_processor
+        ):
+            device = self._fast_image_processor_device(processor)
+        # Long-video preprocessing stays on CPU to avoid competing with scheduler GPU pools.
+        if has_videos and self.video_preprocessing_device is not None:
+            device = self.video_preprocessing_device
+        return device
 
-            npu_apply_minimax_m3_image_preprocess_patch(processor.image_processor)
-            if (
-                hasattr(processor, "video_processor")
-                and processor.video_processor is not None
-            ):
-                npu_apply_minimax_m3_video_preprocess_patch(processor.video_processor)
-            return "npu"
-        if processor.__class__.__name__ not in {"Glm4vProcessor", "Glm46VProcessor"}:
-            # For qwen-vl, the processor hits a reshape issue from the Ascend
-            # dims restriction.
-            from sglang.srt.hardware_backend.npu.modules.qwen_vl_processor import (
-                npu_apply_qwen_image_preprocess_patch,
-            )
-
-            npu_apply_qwen_image_preprocess_patch()
-            return "npu"
-        if processor.__class__.__name__ == "Glm46VProcessor":
-            from sglang.srt.hardware_backend.npu.modules.glm46v_processor import (
-                npu_apply_glm46v_image_preprocess_patch,
-            )
-
-            npu_apply_glm46v_image_preprocess_patch()
-            return "npu"
-        return None
+    def _video_processor_device(self) -> Optional[str]:
+        return self._processor_call_device(self._processor, True)
 
     def process_mm_data(
         self,
@@ -690,39 +863,43 @@ class BaseMultimodalProcessor(ABC):
             if self.audio_config:
                 kwargs.setdefault("audio_kwargs", {}).update(self.audio_config)
 
-        if (
-            hasattr(processor, "image_processor")
-            and isinstance(processor.image_processor, BaseImageProcessor)
-            and not self.disable_fast_image_processor
+        # The CUDA pool follows the device the call runs on.
+        processor_device = self._processor_call_device(processor, bool(videos))
+        if processor_device is not None:
+            kwargs["device"] = processor_device
+
+        if self._prompt_starts_with_added_bos(
+            tokenizer=tokenizer, input_text=input_text
         ):
-            device = self._fast_image_processor_device(processor)
-            if device is not None:
-                kwargs["device"] = device
+            kwargs.setdefault("add_special_tokens", False)
 
-        # Avoid double BOS when the chat template already wrote one.
-        if self._tokenizer_auto_adds_specials and isinstance(input_text, str):
-            bos = getattr(tokenizer, "bos_token", None)
-            if bos and input_text.startswith(bos):
-                kwargs.setdefault("add_special_tokens", False)
-
-        result = processor.__call__(
-            text=[input_text],
-            padding=True,
-            return_tensors="pt",
-            **kwargs,
+        return retry_on_cpu_after_gpu_oom(
+            lambda: self._call_processor(
+                processor, input_text, processor_device, kwargs
+            ),
+            lambda: self._call_processor(
+                processor, input_text, "cpu", {**kwargs, "device": "cpu"}
+            ),
+            device=kwargs.get("device") if self.retry_on_cpu_after_gpu_oom else None,
+            what=f"Multimodal preprocessing of {len(images) if images else 0} image(s)",
         )
-        # Deferred: the hash is computed on the GPU tensor first, and
-        # _precompute_hashes_before_cpu_transfer moves it down afterwards.
-        if (
-            not self.keep_mm_features_on_device
-            and not self.precompute_hash_before_cpu_transfer
-        ):
-            # move feature tensors to cpu
-            for feature_name in self.FEATURE_NAMES:
-                if feature_name in result and isinstance(
-                    result[feature_name], torch.Tensor
-                ):
-                    result[feature_name] = result[feature_name].to("cpu")
+
+    def _prompt_starts_with_added_bos(self, tokenizer, input_text) -> bool:
+        # Avoid double BOS when the chat template already wrote one.
+        if not (self._tokenizer_auto_adds_specials and isinstance(input_text, str)):
+            return False
+        bos = getattr(tokenizer, "bos_token", None)
+        return bool(bos) and input_text.startswith(bos)
+
+    def _call_processor(self, processor, input_text, processor_device, kwargs) -> dict:
+        with self._temporary_fast_processor_cuda_pool(processor_device):
+            result = processor.__call__(
+                text=[input_text],
+                padding=True,
+                return_tensors="pt",
+                **kwargs,
+            )
+            self._move_processor_output_to_cpu(result)
 
         return result
 
@@ -736,100 +913,6 @@ class BaseMultimodalProcessor(ABC):
         **kwargs,
     ) -> Optional[Dict[str, Any]]:
         pass
-
-    def get_estimated_frames_list(self, image_data):
-        """
-        estimate the total frame count from all visual input
-        """
-        from sglang.srt.utils.video_decoder import VideoDecoderWrapper
-
-        # Before processing inputs
-        if not image_data or len(image_data) == 0:
-            return []
-        estimated_frames_list = []
-        for image in image_data:
-            if isinstance(image, str) and image.startswith("video:"):
-                path = image[len("video:") :]
-                decoder = VideoDecoderWrapper(path)
-                num_frames = len(decoder)
-            else:
-                # For images, each contributes one frame
-                num_frames = 1
-            estimated_frames_list.append(num_frames)
-
-        return estimated_frames_list
-
-    @classmethod
-    def _load_single_item(
-        cls,
-        data,
-        modality: Modality,
-        frame_count_limit=None,
-        audio_sample_rate: Optional[int] = None,
-        discard_alpha_channel=True,
-    ):
-        """
-        Load a single multimodal data.
-
-        If data is processor_output or precomputed embedding, return directly.
-
-        Class method that can be pickled for multiprocessing
-        """
-        if cls._is_preprocessed_input(data):
-            return data
-        try:
-            if modality == Modality.IMAGE:
-                img, _ = load_image(data, cls.gpu_image_decode)
-                if isinstance(img, torch.Tensor):
-                    return img  # JPEG already decoded on GPU by nvJPEG
-                # PIL decodes lazily; do it here in the io worker so the decode
-                # doesn't run later on the event-loop thread.
-                if discard_alpha_channel and img.mode != "RGB":
-                    return img.convert("RGB")
-                img.load()
-                return img
-            elif modality == Modality.VIDEO:
-                return load_video(data, frame_count_limit)
-            elif modality == Modality.AUDIO:
-                return load_audio(data, audio_sample_rate)
-
-        except CLIENT_MEDIA_EXCEPTIONS as e:
-            data_str = str(data)
-            if len(data_str) > 100:
-                data_str = data_str[:100] + "..."
-            raise ValueError(f"Error while loading data {data_str}: {e}") from e
-        except Exception as e:
-            data_str = str(data)
-            if len(data_str) > 100:
-                data_str = data_str[:100] + "..."
-            raise RuntimeError(f"Error while loading data {data_str}: {e}") from e
-
-    @staticmethod
-    def _get_preprocessed_input_format(data):
-        """returns the detailed format if the provided data is already preprocessed.
-        returns none if the provided data is not preprocessed
-        """
-        if not isinstance(data, dict):
-            return None
-        data_format = data.get("format")
-        if isinstance(data_format, MultimodalInputFormat):
-            return data_format
-        if data_format in (
-            MultimodalInputFormat.PROCESSOR_OUTPUT.name,
-            "processor_output",
-        ):
-            return MultimodalInputFormat.PROCESSOR_OUTPUT
-        if data_format in (
-            MultimodalInputFormat.PRECOMPUTED_EMBEDDING.name,
-            "precomputed_embedding",
-        ):
-            return MultimodalInputFormat.PRECOMPUTED_EMBEDDING
-        return None
-
-    @classmethod
-    def _is_preprocessed_input(cls, data):
-        """returns if the data is already preprocessed (by the vlm processor)"""
-        return cls._get_preprocessed_input_format(data) is not None
 
     @classmethod
     def _all_mm_data_is_preprocessed(cls, *data_lists):
@@ -846,47 +929,6 @@ class BaseMultimodalProcessor(ABC):
                 if not cls._is_preprocessed_input(item):
                     return False
         return has_mm_data
-
-    def _submit_mm_data_loading_tasks_simple(
-        self,
-        data_list: Optional[list],
-        modality: Modality,
-        audio_sample_rate: Optional[int],
-        discard_alpha_channel: bool,
-    ) -> List[Tuple[Modality, int, concurrent.futures.Future]]:
-        """
-        Simple version: For one modal data submit IO load task.
-        Return:
-            List[(modality, index_in_that_modality, future)]
-        """
-        futures: List[Tuple[Modality, int, concurrent.futures.Future]] = []
-
-        if not data_list:
-            logger.debug(
-                "[_submit_mm_data_loading_tasks_simple] no data for modality=%s",
-                modality.name,
-            )
-            return futures
-
-        for idx, data in enumerate(data_list):
-            logger.debug(
-                "[_submit_mm_data_loading_tasks_simple] submit load task: "
-                "modality=%s, index=%d, data_type=%s",
-                modality.name,
-                idx,
-                type(data),
-            )
-            future = self.io_executor.submit(
-                self.__class__._load_single_item,
-                data,
-                modality,
-                None,  # frame_count_limit: no consider for fast path
-                audio_sample_rate,
-                discard_alpha_channel,
-            )
-            futures.append((modality, idx, future))
-
-        return futures
 
     def submit_data_loading_tasks(
         self,
@@ -935,16 +977,21 @@ class BaseMultimodalProcessor(ABC):
                             "Mismatch between image tokens and estimated frame counts."
                         )
 
-                futures.append(
-                    self.io_executor.submit(
-                        self.__class__._load_single_item,
-                        data,
-                        modality,
-                        frame_count_limit,
-                        audio_sample_rate,
-                        discard_alpha_channel,
+                with cpu_only_media_tasks(self._loads_on_cpu(data, modality)):
+                    futures.append(
+                        self.io_executor.submit(
+                            self.__class__._load_single_item,
+                            data,
+                            modality,
+                            frame_count_limit,
+                            audio_sample_rate,
+                            discard_alpha_channel,
+                            **self._chosen_load_kwargs(
+                                video_decode_device=self._video_decode_device,
+                                gpu_image_decode=self._gpu_image_decode_override,
+                            ),
+                        )
                     )
-                )
                 task_info.append((modality, data, frame_count_limit))
 
         for modality, iterator in data_iterators.items():
@@ -959,50 +1006,6 @@ class BaseMultimodalProcessor(ABC):
                 pass
 
         return futures, task_info
-
-    @staticmethod
-    def _validate_one_modality(modality: Modality, data_list: Optional[list]):
-        if data_list is None:
-            return
-        if not isinstance(data_list, list):
-            raise TypeError(
-                f"{modality.name} must be a list or None, got {type(data_list)}"
-            )
-
-        formatted_indices = []
-        for idx, item in enumerate(data_list):
-            if BaseMultimodalProcessor._is_preprocessed_input(item):
-                formatted_indices.append(idx)
-
-        if formatted_indices:
-            if len(data_list) != 1:
-                raise ValueError(
-                    f"For {modality}, when providing a 'processor_output' or "
-                    f"'precomputed_embedding', you must pass exactly one item; "
-                    f"received {len(data_list)} items (formatted at indices {formatted_indices})."
-                )
-
-    @staticmethod
-    def validate_mm_data(
-        image_data: Optional[list] = None,
-        video_data: Optional[list] = None,
-        audio_data: Optional[list] = None,
-    ):
-        """
-        Validate multimodal input lists per modality.
-
-        Rule per modality (image/video/audio):
-        - Either the list has exactly one item and that single item is a dict with
-          format in {"processor_output", "precomputed_embedding"};
-        - Or, the list contains only "normal" items (i.e., does not include any
-          item whose format is one of the two above).
-
-        Empty or None lists are considered valid.
-        """
-
-        BaseMultimodalProcessor._validate_one_modality(Modality.IMAGE, image_data)
-        BaseMultimodalProcessor._validate_one_modality(Modality.VIDEO, video_data)
-        BaseMultimodalProcessor._validate_one_modality(Modality.AUDIO, audio_data)
 
     def _process_loaded_mm_data(self, modality, raw_data, result):
         images, videos, audios = [], [], []
@@ -1134,63 +1137,14 @@ class BaseMultimodalProcessor(ABC):
             assert isinstance(prompt, str)
             prompt_str = prompt
 
-        futures: List[Tuple[Modality, int, concurrent.futures.Future]] = []
-
-        modalities_data = [
-            (image_data, Modality.IMAGE),
-            (video_data, Modality.VIDEO),
-            (audio_data, Modality.AUDIO),
-        ]
-
-        for data_list, modality in modalities_data:
-            futures.extend(
-                self._submit_mm_data_loading_tasks_simple(
-                    data_list, modality, audio_sample_rate, discard_alpha_channel
-                )
-            )
-
-        logger.debug("[load_mm_data(simple)] total futures submitted: %d", len(futures))
-
-        images: List[Any] = [None] * len(image_data) if image_data else []
-        videos: List[Any] = [None] * len(video_data) if video_data else []
-        audios: List[Any] = [None] * len(audio_data) if audio_data else []
-
-        for modality, idx, future in futures:
-            try:
-                result = await asyncio.wrap_future(future)
-            except ValueError as e:
-                logger.info(
-                    "[load_mm_data(simple)] invalid %s data at index=%d: %s",
-                    modality.name,
-                    idx,
-                    e,
-                )
-                raise ValueError(
-                    f"An exception occurred while loading {modality.name} data "
-                    f"at index {idx}: {e}"
-                ) from e
-            except Exception as e:
-                logger.exception(
-                    "[load_mm_data(simple)] error loading %s data at index=%d",
-                    modality.name,
-                    idx,
-                )
-                raise RuntimeError(
-                    f"An exception occurred while loading {modality.name} data at index {idx}: {e}"
-                )
-
-            if modality == Modality.IMAGE:
-                images[idx] = result
-            elif modality == Modality.VIDEO:
-                videos[idx] = result
-            elif modality == Modality.AUDIO:
-                audios[idx] = result
-
-        logger.debug(
-            "[load_mm_data(simple)] loaded counts: images=%d, videos=%d, audios=%d",
-            len(images),
-            len(videos),
-            len(audios),
+        images, videos, audios = await self._load_media_lists(
+            image_data,
+            video_data,
+            audio_data,
+            audio_sample_rate=audio_sample_rate,
+            discard_alpha_channel=discard_alpha_channel,
+            video_decode_device=self._video_decode_device,
+            gpu_image_decode=self._gpu_image_decode_override,
         )
 
         return BaseMultiModalProcessorOutput(
@@ -1251,6 +1205,7 @@ class BaseMultimodalProcessor(ABC):
             discard_alpha_channel=discard_alpha_channel,
             audio_sample_rate=audio_sample_rate,
         )
+        await wait_for_all(futures)
         task_info_iter = iter(task_info)
         futures_iter = iter(futures)
 
@@ -1262,7 +1217,7 @@ class BaseMultimodalProcessor(ABC):
             try:
                 if multimodal_tokens_pattern.match(text_part):
                     modality, raw_data, frame_limit = next(task_info_iter)
-                    result = await asyncio.wrap_future(next(futures_iter))
+                    result = await worker_result(next(futures_iter), futures)
 
                     is_precomputed, new_imgs, new_vids, new_auds = (
                         self._process_loaded_mm_data(modality, raw_data, result)
@@ -1302,14 +1257,21 @@ class BaseMultimodalProcessor(ABC):
                     # normal text
                     new_text_parts += [text_part]
 
-            except StopIteration as e:
+            except StopIteration:
                 # when precomputed_input is presented with multi-images, StopIteration is expected
                 if has_precomputed_input:
                     new_text_parts += [text_part]
                     continue
-                raise RuntimeError(
-                    f"An exception occurred while loading multimodal data: {e}"
-                )
+                raise _placeholder_mismatch_error(
+                    multimodal_tokens=multimodal_tokens,
+                    text_parts=text_parts,
+                    modality=multimodal_tokens.get_modality_of_token(text_part),
+                    data_by_modality={
+                        Modality.IMAGE: image_data,
+                        Modality.VIDEO: video_data,
+                        Modality.AUDIO: audio_data,
+                    },
+                ) from None
             except ValueError as e:
                 raise ValueError(
                     f"An exception occurred while loading multimodal data: {e}"
@@ -1351,6 +1313,22 @@ class BaseMultimodalProcessor(ABC):
 
         return list(zip(indices_start.tolist(), indices_end.tolist()))
 
+    def get_mm_item_offsets(
+        self,
+        input_ids: torch.Tensor,
+        mm_tokens: MultimodalSpecialTokens,
+        modality: Modality,
+    ) -> List[Tuple[int, int]]:
+        """Return placeholder offsets belonging to one modality.
+
+        Processors that reuse one token ID for multiple modalities can override
+        this method and use surrounding boundary tokens to disambiguate spans.
+        """
+        mm_token_id = mm_tokens.get_token_id_by_modality(modality)
+        if mm_token_id is None:
+            raise ValueError(f"No token id found for modality: {modality}")
+        return self.get_mm_items_offset(input_ids, mm_token_id)
+
     def collect_mm_items_from_processor_output(
         self, data_dict: dict, modality: Modality = None
     ) -> List[MultimodalDataItem]:
@@ -1390,6 +1368,9 @@ class BaseMultimodalProcessor(ABC):
                 "modality",
                 "hash",
                 "pad_value",
+                "pad_values",
+                "identity",
+                "processor_fingerprint",
                 "offsets",
             ):
                 # metadata fields need explicit handling, skip generic item.set
@@ -1480,40 +1461,16 @@ class BaseMultimodalProcessor(ABC):
             return input_ids.flatten().to(dtype=torch.long)
         return torch.tensor(input_ids, dtype=torch.long).flatten()
 
-    def _wrap_tensor_for_cuda_ipc(self, tensor: torch.Tensor):
-        """helper function to turn a tensor into a cuda-ipc tensor"""
-        if not tensor.is_cuda:
-            return tensor
-
-        proxy = self.cudaipc_mmfeature_pool.wrap_tensor(
-            tensor,
-            use_pool_handle_cache=self.use_ipc_pool_handle_cache,
-        )
-        return proxy if proxy is not None else tensor.cpu()
-
     @staticmethod
     def _move_feature_to_cpu(value):
-        if isinstance(value, torch.Tensor):
-            return value.cpu()
-        if isinstance(value, list):
-            return [BaseMultimodalProcessor._move_feature_to_cpu(v) for v in value]
-        if isinstance(value, tuple):
-            return tuple(BaseMultimodalProcessor._move_feature_to_cpu(v) for v in value)
-        return value
+        return move_feature_to_cpu(value)
 
     def _precompute_hashes_before_cpu_transfer(
         self, mm_items: List[MultimodalDataItem]
     ) -> None:
         if not self.precompute_hash_before_cpu_transfer:
             return
-
-        for item in mm_items:
-            item.set_pad_value()
-            if not self.keep_mm_features_on_device:
-                item.feature = self._move_feature_to_cpu(item.feature)
-                item.precomputed_embeddings = self._move_feature_to_cpu(
-                    item.precomputed_embeddings
-                )
+        self._feature_transport.precompute_hashes_before_cpu_transfer(mm_items)
 
     def resolve_image_token_counts(self, images: List) -> List[int]:
         """Per-image expanded token counts, computed without re-tokenizing.
@@ -1524,12 +1481,7 @@ class BaseMultimodalProcessor(ABC):
         does not implement it (e.g. Kimi) override this method.
 
         """
-        assert images is not None
-        image_sizes = [(image.height, image.width) for image in images]
-        num_image_tokens = self._processor._get_num_multimodal_tokens(
-            image_sizes=image_sizes
-        ).num_image_tokens
-        return [int(count) for count in num_image_tokens]
+        return resolve_hf_image_token_counts(self._processor, images, self.image_config)
 
     @staticmethod
     def _expand_input_ids(
@@ -1591,7 +1543,7 @@ class BaseMultimodalProcessor(ABC):
             input_ids = tokenizer(
                 base_output.input_text,
                 return_tensors="pt",
-                add_special_tokens=True,
+                add_special_tokens=kwargs.get("add_special_tokens", True),
             ).input_ids.flatten()
             return [], input_ids, {}
 
@@ -1634,9 +1586,9 @@ class BaseMultimodalProcessor(ABC):
                 and not raw_audios
                 and not raw_videos
             ):
-                assert isinstance(
-                    base_output.input_ids, list
-                ), f"expected list[int] input_ids, got {type(base_output.input_ids)}"
+                assert isinstance(base_output.input_ids, list), (
+                    f"expected list[int] input_ids, got {type(base_output.input_ids)}"
+                )
                 try:
                     counts = self.resolve_image_token_counts(raw_images)
                     image_placeholder_token_id = mm_tokens.image_token_id
@@ -1687,6 +1639,9 @@ class BaseMultimodalProcessor(ABC):
                         modality=modality,
                         feature=feature,
                         format=MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
+                        offsets=dict_item.pop("offsets", None),
+                        # Legacy hint; actual tensor contents determine cache identity.
+                        hash=dict_item.pop("hash", None),
                         model_specific_data=dict_item,
                     )
                 )
@@ -1707,48 +1662,119 @@ class BaseMultimodalProcessor(ABC):
             input_ids = tokenizer(
                 base_output.input_text,
                 return_tensors="pt",
-                add_special_tokens=True,
+                add_special_tokens=kwargs.get("add_special_tokens", True),
             ).input_ids.flatten()
 
         # Add offsets to all items
         for mm_item in all_collected_items:
             if mm_item.offsets is not None:
                 continue
-            mm_token_id = mm_tokens.get_token_id_by_modality(mm_item.modality)
-            if mm_token_id is None:
-                raise ValueError(f"No token id found for modality: {mm_item.modality}")
-            mm_item.offsets = self.get_mm_items_offset(
+            mm_item.offsets = self.get_mm_item_offsets(
                 input_ids=input_ids,
-                mm_token_id=mm_token_id,
+                mm_tokens=mm_tokens,
+                modality=mm_item.modality,
             )
 
         # Split bundled items into per-image/video items for better cache granularity
         from sglang.srt.managers.mm_utils import get_new_expanded_mm_items
 
         all_collected_items = get_new_expanded_mm_items(all_collected_items)
+        all_collected_items = self._finalize_mm_items(
+            all_collected_items,
+            images=base_output.images,
+        )
 
-        for item in all_collected_items:
+        return all_collected_items, input_ids, ret
+
+    def _finalize_mm_items(
+        self,
+        mm_items: List[MultimodalDataItem],
+        *,
+        images: Optional[List[Any]],
+    ) -> List[MultimodalDataItem]:
+        mm_items = self._postprocess_mm_items_before_transport(
+            mm_items,
+            images=images,
+        )
+
+        for item in mm_items:
             if item.format in (
                 MultimodalInputFormat.PROCESSOR_OUTPUT,
                 MultimodalInputFormat.PRECOMPUTED_EMBEDDING,
             ):
                 item.set_pad_value()
 
-        self._precompute_hashes_before_cpu_transfer(all_collected_items)
+        self._precompute_hashes_before_cpu_transfer(mm_items)
+        return self._prepare_mm_items_for_transport(mm_items)
 
-        # Wrap GPU features in the bounded IPC pool; pool misses fall back to a
-        # plain CPU tensor. The scheduler copies out and releases each slice.
-        if self.use_cuda_ipc:
-            # post-process, prepare for cuda-ipc transfer
-            for item in all_collected_items:
-                if isinstance(item.feature, torch.Tensor):
-                    item.feature = self._wrap_tensor_for_cuda_ipc(item.feature)
-                if isinstance(item.precomputed_embeddings, torch.Tensor):
-                    item.precomputed_embeddings = self._wrap_tensor_for_cuda_ipc(
-                        item.precomputed_embeddings
-                    )
+    def _postprocess_mm_items_before_transport(
+        self,
+        mm_items: List[MultimodalDataItem],
+        *,
+        images: Optional[List[Any]],
+    ) -> List[MultimodalDataItem]:
+        """Bind model configuration before optional model-specific reshaping."""
+        for item in mm_items:
+            if item.modality in (Modality.IMAGE, Modality.VIDEO):
+                item.feature = self._cast_pixel_values(item.feature)
+        self._bind_cache_namespaces(mm_items)
+        return mm_items
 
-        return all_collected_items, input_ids, ret
+    def _bind_cache_namespaces(self, mm_items: List[MultimodalDataItem]) -> bool:
+        if self.processor_fingerprint is None:
+            self.processor_fingerprint = build_processor_fingerprint(
+                self, self.hf_config
+            )
+        changed = False
+        for item in mm_items:
+            changed |= item.bind_processor_fingerprint(self.processor_fingerprint)
+        return changed
+
+    @property
+    def supports_causal_media_prefix(self) -> bool:
+        if not self.causal_media_prefix_models:
+            return False
+        return supports_causal_media_architectures(
+            getattr(self.hf_config, "architectures", None),
+            processor_models=self.causal_media_prefix_models,
+        )
+
+    def finalize_cache_identities(self, output: MultimodalProcessorOutput) -> None:
+        """Common frontend boundary, including model-specific processor paths."""
+        output.causal_media_prefix = self.supports_causal_media_prefix and all(
+            item.modality in self.causal_media_prefix_modalities
+            for item in output.mm_items
+        )
+        preprocess_cache_enabled = (
+            self.mm_preprocess_cache.enabled
+            if self.mm_preprocess_cache is not None
+            else None
+        )
+        if should_skip_mm_content_hash(
+            preprocess_cache_enabled=preprocess_cache_enabled
+        ):
+            # assign unique ids on the frontend so all TP/PP ranks share identical pad values
+            if self.processor_fingerprint is None:
+                self.processor_fingerprint = build_processor_fingerprint(
+                    self, self.hf_config
+                )
+            for item in output.mm_items:
+                if item.identity is None:
+                    if item.processor_fingerprint is None:
+                        item.processor_fingerprint = self.processor_fingerprint
+                    item.set_identity(next_uncached_identity())
+        if (
+            self._bind_cache_namespaces(output.mm_items)
+            and output.padded_input_ids is not None
+        ):
+            output.padded_input_ids = output.build_padded_input_ids(
+                output.input_ids, output.mm_items
+            )
+
+    def _prepare_mm_items_for_transport(
+        self, mm_items: List[MultimodalDataItem]
+    ) -> List[MultimodalDataItem]:
+        return self._feature_transport.prepare_mm_items_for_transport(mm_items)
 
     async def process_and_combine_mm_data_async(
         self,
@@ -1757,12 +1783,66 @@ class BaseMultimodalProcessor(ABC):
         **kwargs,
     ) -> Tuple[List[MultimodalDataItem], torch.Tensor, dict]:
         """Run multimodal preprocessing without blocking the event loop."""
+        # Precomputed inputs skip the processor; selecting a GPU would open a context.
+        on_cpu = self._inputs_are_preprocessed(base_output)
         if self.mm_processor_executor is None:
-            return self.process_and_combine_mm_data(base_output, mm_tokens, **kwargs)
+            # Inline, this runs on the event-loop thread, which stays on cuda:0.
+            with nullcontext() if on_cpu else self._on_base_gpu():
+                return self.process_and_combine_mm_data(
+                    base_output, mm_tokens, **kwargs
+                )
 
-        return await self.mm_processor_executor.run(
-            self.process_and_combine_mm_data,
-            base_output,
-            mm_tokens,
-            **kwargs,
+        with cpu_only_media_tasks(on_cpu):
+            return await self.mm_processor_executor.run(
+                self.process_and_combine_mm_data,
+                base_output,
+                mm_tokens,
+                **kwargs,
+            )
+
+    @classmethod
+    def _inputs_are_preprocessed(cls, base_output: BaseMultiModalProcessorOutput):
+        items = [
+            *(base_output.images or []),
+            *(base_output.videos or []),
+            *(base_output.audios or []),
+        ]
+        return bool(items) and all(cls._is_preprocessed_input(item) for item in items)
+
+
+def _init_audio_tokens(
+    processor,
+    hf_processor,
+    *,
+    start_token: str = "<|audio_bos|>",
+    audio_token: str = "<|AUDIO|>",
+    end_token: str = "<|audio_eos|>",
+    token_regex: str = r"<\|audio_bos\|>(?:<\|AUDIO\|>)+<\|audio_eos\|>",
+) -> None:
+    processor.AUDIO_TOKEN = start_token + audio_token + end_token
+    processor.AUDIO_TOKEN_REGEX = re.compile(token_regex)
+    tokenizer = processor._processor.tokenizer
+    processor.audio_start_id = tokenizer.convert_tokens_to_ids(start_token)
+    processor.audio_token_id = tokenizer.convert_tokens_to_ids(audio_token)
+    processor.audio_end_id = tokenizer.convert_tokens_to_ids(end_token)
+    processor.mm_tokens = MultimodalSpecialTokens(
+        audio_token=processor.AUDIO_TOKEN,
+        audio_token_regex=processor.AUDIO_TOKEN_REGEX,
+        audio_token_id=processor.audio_token_id,
+    ).build(hf_processor)
+
+
+class AudioTranscriptionMixin:
+    def _build_transcription_prompt(self, input_text) -> str:
+        """Render one audio span when /v1/audio/transcriptions supplies no prompt."""
+        if isinstance(input_text, list):
+            input_text = (
+                self._processor.tokenizer.decode(input_text) if input_text else ""
+            )
+        if input_text and input_text.strip():
+            return input_text
+        return self._processor.apply_chat_template(
+            self._TRANSCRIPTION_CONVERSATION,
+            add_generation_prompt=True,
+            tokenize=False,
         )

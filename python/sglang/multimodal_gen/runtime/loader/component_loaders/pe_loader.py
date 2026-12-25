@@ -12,7 +12,7 @@ from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader imp
     ComponentLoader,
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.encoders.mistral_3 import (
@@ -92,7 +92,6 @@ class PEModelWrapper(nn.Module, LayerwiseOffloadableModuleMixin):
 
 
 class SGLangPEModelWrapper:
-
     def __init__(self, model_url):
         self.model_url = model_url.rstrip("/")
         # Tokenizer is initialized separately during pipeline setup

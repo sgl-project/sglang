@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from sgl_kernel_npu.operators import matmul as npu_matmul_ops
 
 if TYPE_CHECKING:
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
-
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -25,12 +25,12 @@ def unpack_from_int32(
     :param packed_dim: Dimension along which weights are packed (0 or 1), defaults to 1
     :return: Unpacked tensor with int8 dtype after applying offset correction
     """
-    assert (
-        weight.dtype == torch.int32
-    ), f"Expecting `weight.dtype` is torch.int32 but got {weight.dtype}."
-    assert (
-        num_bits <= 8
-    ), f"Expecting `num_bits` should not be larger than 8 but got {num_bits}."
+    assert weight.dtype == torch.int32, (
+        f"Expecting `weight.dtype` is torch.int32 but got {weight.dtype}."
+    )
+    assert num_bits <= 8, (
+        f"Expecting `num_bits` should not be larger than 8 but got {num_bits}."
+    )
 
     pack_factor = 32 // num_bits
     mask = (1 << num_bits) - 1
@@ -112,7 +112,7 @@ class GPTQLinearAscendKernel:
         else:
             out_shape = x.shape[:-1] + (qweight.shape[-1],)
 
-        out = torch.ops.npu.npu_weight_quant_batchmatmul(
+        out = npu_matmul_ops.weight_quant_batchmatmul(
             reshaped_x,
             qweight,
             antiquant_scale=scales,

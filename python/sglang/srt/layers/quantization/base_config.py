@@ -10,11 +10,15 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Type
 import torch
 from torch import nn
 
+from sglang.srt.layers.modelopt_utils import canonicalize_modelopt_quant_algo
+
 if TYPE_CHECKING:
-    from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
+    from sglang.srt.layers.moe.moe_runner import MoeRunner, MoeRunnerConfig
+    from sglang.srt.layers.moe.moe_runner.base import MoeQuantInfo
     from sglang.srt.layers.moe.moe_runner.triton import TritonMoeQuantInfo
     from sglang.srt.layers.moe.token_dispatcher import CombineInput, DispatchOutput
-    from sglang.srt.models.utils import WeightsMapper
+    from sglang.srt.layers.moe.utils import MoeRunnerBackendLike, RoutingMethodType
+    from sglang.srt.model_loader.auto_loader import WeightsMapper
 
 
 class QuantizeMethodBase(ABC):
@@ -39,6 +43,13 @@ class QuantizeMethodBase(ABC):
         """Process the weight after loading.
 
         This can be used for example, to transpose weights for computation.
+        """
+        return
+
+    def restore_weights_before_loading(self, layer: nn.Module) -> None:
+        """Undo an in-place repack so checkpoint-format weights can be loaded again.
+
+        Needed only when `process_weights_after_loading` changes parameter shapes.
         """
         return
 
@@ -83,7 +94,47 @@ class LinearMethodBase(QuantizeMethodBase):
         raise NotImplementedError()
 
 
+class SchemeLinearMethodMixin:
+    """Linear methods whose quantization scheme is attached to each layer."""
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        layer.scheme.process_weights_after_loading(layer)
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: List[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        weight_loader = extra_weight_attrs.get("weight_loader")
+        layer.scheme.create_weights(
+            layer=layer,
+            input_size=input_size,
+            input_size_per_partition=input_size_per_partition,
+            output_partition_sizes=output_partition_sizes,
+            output_size=output_size,
+            params_dtype=params_dtype,
+            weight_loader=weight_loader,
+        )
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ):
+        scheme = layer.scheme
+        if scheme is None:
+            raise ValueError("A scheme must be defined for each layer")
+        return scheme.apply_weights(layer, x, bias=bias)
+
+
 class FusedMoEMethodBase(QuantizeMethodBase):
+    runner: MoeRunner | None = None
 
     def create_weights(
         self,
@@ -100,6 +151,22 @@ class FusedMoEMethodBase(QuantizeMethodBase):
         self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
     ):
         raise NotImplementedError
+
+    def get_moe_runner_backend(
+        self, layer: torch.nn.Module
+    ) -> MoeRunnerBackendLike | None:
+        """Return the execution contract after create_moe_runner.
+
+        None declares a direct kernel consuming standard TopK with local IDs.
+        Override when apply uses a different path from the owned runner.
+        """
+        return self.runner.runner_backend if self.runner is not None else None
+
+    def get_moe_routing_method_type(
+        self, layer: torch.nn.Module, requested_method: RoutingMethodType | None
+    ) -> RoutingMethodType | None:
+        """Return the routing policy consumed by the selected execution path."""
+        return requested_method
 
     @abstractmethod
     def apply(
@@ -122,9 +189,23 @@ class FusedMoEMethodBase(QuantizeMethodBase):
             f"{type(self).__name__} must implement get_triton_quant_info()"
         )
 
+    def get_moe_quant_info(
+        self, layer: torch.nn.Module, runner_backend: MoeRunnerBackendLike
+    ) -> MoeQuantInfo:
+        if runner_backend.is_triton():
+            return self.get_triton_quant_info(layer)
+        raise NotImplementedError(
+            f"{type(self).__name__} does not expose quant info for {runner_backend.value!r}"
+        )
+
 
 class QuantizationConfig(ABC):
     """Base class for quantization configs."""
+
+    weight_block_size: Optional[List[int]] = None
+    # None means the global default applies; a config sets it to decide for
+    # itself whether its MXFP8 weights are converted to block-FP8 at load.
+    convert_mxfp8_to_block_fp8: Optional[bool] = None
 
     def __init__(self):
         super().__init__()
@@ -133,6 +214,10 @@ class QuantizationConfig(ABC):
 
     def update_packed_modules_mapping(self, mapping: Dict[str, List[str]]) -> None:
         self.packed_modules_mapping = mapping
+
+    def can_fuse_shared_expert(self) -> bool:
+        """Whether shared experts can fuse into the routed-expert FusedMoE."""
+        return True
 
     @abstractmethod
     def get_name(self) -> str:
@@ -198,12 +283,9 @@ class QuantizationConfig(ABC):
 
         # If user specified generic "modelopt", auto-detect the specific method
         if user_quant == "modelopt":
-            if quant_algo == "MXFP8":
-                return "mxfp8"
-            elif quant_algo == "FP8":
-                return "modelopt_fp8"
-            elif "NVFP4" in quant_algo or "FP4" in quant_algo:
-                return "modelopt_fp4"
+            canonical_method = canonicalize_modelopt_quant_algo(quant_algo)
+            if canonical_method is not None:
+                return canonical_method
 
         # The hf_quant_config may be a parsed quant config, so we need to check the
         # quant_method.
@@ -221,7 +303,7 @@ class QuantizationConfig(ABC):
             if key in config:
                 return config[key]
         raise ValueError(
-            f"Cannot find any of {keys} in the model's " "quantization config."
+            f"Cannot find any of {keys} in the model's quantization config."
         )
 
     @staticmethod
@@ -247,6 +329,20 @@ class QuantizationConfig(ABC):
         """
         raise NotImplementedError()
 
+    def is_linear_unquantized(self, prefix: str) -> bool:
+        """Whether a linear layer at ``prefix`` keeps its checkpoint precision.
+
+        A query for deciding module layouts before layers are built, so an
+        override must not register ``prefix`` as a quantized layer.
+        """
+        from sglang.srt.layers.linear import LinearBase
+        from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+        return isinstance(
+            self.get_quant_method(LinearBase(1, 1), prefix=prefix),
+            UnquantizedLinearMethod,
+        )
+
     @abstractmethod
     def get_scaled_act_names(self) -> List[str]:
         """Returns the activation function names that should be post-scaled.
@@ -255,9 +351,7 @@ class QuantizationConfig(ABC):
         """
         raise NotImplementedError()
 
-    def apply_weight_name_mapper(
-        self, hf_to_sglang_mapper: WeightsMapper
-    ):  # noqa: B027
+    def apply_weight_name_mapper(self, hf_to_sglang_mapper: WeightsMapper):  # noqa: B027
         """
         Interface for models to update module names referenced in
         quantization configs in order to reflect the sglang model structure

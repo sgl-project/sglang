@@ -6,6 +6,11 @@ from typing import Callable
 import torch
 import torch.distributed as dist
 
+from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGPolicy,
+    _apply_cfg_postprocess,
+)
 from sglang.multimodal_gen.configs.models import DiTConfig, EncoderConfig, VAEConfig
 from sglang.multimodal_gen.configs.models.dits.zimage import ZImageDitConfig
 from sglang.multimodal_gen.configs.models.encoders import BaseEncoderOutput
@@ -13,21 +18,35 @@ from sglang.multimodal_gen.configs.models.encoders.qwen3 import Qwen3TextConfig
 from sglang.multimodal_gen.configs.models.vaes.flux import FluxVAEConfig
 from sglang.multimodal_gen.configs.pipeline_configs.base import (
     ImagePipelineConfig,
-    ModelTaskType,
     TextConditioningOutput,
     pad_text_embeddings_with_mask,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
-from sglang.multimodal_gen.configs.post_training.pipeline_configs import (
-    ZImageRolloutPipelineMixin,
-)
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_sp_group,
     get_sp_parallel_rank,
     get_sp_world_size,
+    get_ulysses_parallel_world_size,
 )
+
+
+@dataclass
+class ZImageCFGPolicy(CFGPolicy):
+    parallel_uses_serial_arithmetic: bool = True
+
+    def combine(
+        self, predictions, batch, cfg_scale, pipeline_config, *, cfg_parallel=False
+    ):
+        if len(predictions) == 1:
+            return predictions[0]
+        # the DiT already negates its output; match diffusers' fp32 CFG arithmetic
+        pos = predictions[0].float()
+        neg = predictions[1].float()
+        noise_pred = pos + cfg_scale * (pos - neg)
+        return _apply_cfg_postprocess(noise_pred, pos, batch, pipeline_config)
 
 
 def zimage_preprocess_text(prompt: str):
@@ -58,7 +77,8 @@ def zimage_postprocess_text(
 
 
 @dataclass
-class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
+class ZImagePipelineConfig(ImagePipelineConfig):
+    cfg_policy: CFGPolicy = field(default_factory=ZImageCFGPolicy)
     should_use_guidance: bool = False
     task_type: ModelTaskType = ModelTaskType.T2I
     dit_config: DiTConfig = field(default_factory=ZImageDitConfig)
@@ -80,6 +100,57 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
     SEQ_LEN_MULTIPLE: int = 32
     PATCH_SIZE: int = 2
     F_PATCH_SIZE: int = 1
+    _allow_unpadded_sp: bool = field(default=False, init=False, repr=False)
+
+    def validate_server_args(self, server_args) -> None:
+        super().validate_server_args(server_args)
+        self._allow_unpadded_sp = not (
+            server_args.enable_torch_compile or server_args.enable_breakable_cuda_graph
+        )
+
+    def _can_use_unpadded_sp(self, batch, *, local_seq_lens, sp_size) -> bool:
+        if (
+            not self._allow_unpadded_sp
+            or sp_size <= 1
+            or sp_size != get_ulysses_parallel_world_size()
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            # A trainer replays the saved denoising env with gradients enabled,
+            # where the model keeps the padded layout.
+            or (batch.rollout and batch.rollout_return_denoising_env)
+            or batch.enable_teacache
+            or batch.enable_spectrum
+            or (
+                batch.enable_cache_dit
+                if batch.enable_cache_dit is not None
+                else envs.SGLANG_CACHE_DIT_ENABLED
+            )
+            or len(set(local_seq_lens)) != 1
+            or min(local_seq_lens) <= 0
+            or sum(local_seq_lens) % self.SEQ_LEN_MULTIPLE
+        ):
+            return False
+        caption_lens = batch.prompt_seq_lens
+        if caption_lens is None:
+            return False
+        lengths = list(caption_lens[0])
+        if batch.do_classifier_free_guidance:
+            if batch.negative_prompt_seq_lens is None:
+                return False
+            lengths.extend(batch.negative_prompt_seq_lens[0])
+        padded_lengths = {
+            self._ceil_to_multiple(length, self.SEQ_LEN_MULTIPLE) for length in lengths
+        }
+        return (
+            bool(lengths)
+            and min(lengths) > 0
+            and len(padded_lengths) == 1
+            and (sum(local_seq_lens) + next(iter(padded_lengths))) % sp_size == 0
+        )
+
+    def supports_sequential_multi_output_inference(self):
+        # The DiT pairs one caption with each latent; n > 1 runs the outputs one by one.
+        return True
 
     def get_model_deployment_config(self) -> ModelDeploymentConfig:
         return ModelDeploymentConfig(
@@ -121,7 +192,7 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
         base, remainder = divmod(total, parts)
         return [base + int(rank < remainder) for rank in range(parts)]
 
-    def _build_zimage_sp_plan(self, batch) -> dict:
+    def _get_zimage_sp_plan(self, batch) -> dict:
         """Build an SP plan that preserves native spatial layout for Z-Image."""
         sp_size = get_sp_world_size()
         rank = get_sp_parallel_rank()
@@ -153,6 +224,11 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
             img_seq_target = self._ceil_to_multiple(
                 max(local_seq_lens), self.SEQ_LEN_MULTIPLE
             )
+            image_sp_unpadded = self._can_use_unpadded_sp(
+                batch, local_seq_lens=local_seq_lens, sp_size=sp_size
+            )
+            if image_sp_unpadded:
+                img_seq_target = local_seq_lens[rank]
             total_pad_tokens = img_seq_target * sp_size - (H_tok * W_tok)
             shard_options.append(
                 (
@@ -162,10 +238,13 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
                     shard_axis,
                     axis_sizes,
                     img_seq_target,
+                    image_sp_unpadded,
                 )
             )
 
-        _, _, _, shard_axis, axis_sizes, img_seq_target = min(shard_options)
+        _, _, _, shard_axis, axis_sizes, img_seq_target, image_sp_unpadded = min(
+            shard_options
+        )
         axis_start_tok = sum(axis_sizes[:rank])
         axis_local_tok = axis_sizes[rank]
 
@@ -194,15 +273,8 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
             "local_h_tok": local_h_tok,
             "local_w_tok": local_w_tok,
             "img_seq_target": img_seq_target,
+            "image_sp_unpadded": image_sp_unpadded,
         }
-        batch._zimage_sp_plan = plan
-        return plan
-
-    def _get_zimage_sp_plan(self, batch) -> dict:
-        plan = getattr(batch, "_zimage_sp_plan", None)
-        sp_size = get_sp_world_size()
-        if plan is None or plan.get("sp_size") != sp_size:
-            plan = self._build_zimage_sp_plan(batch)
         return plan
 
     def _pad_text_embed_for_dit(self, embed: torch.Tensor) -> torch.Tensor:
@@ -351,167 +423,147 @@ class ZImagePipelineConfig(ZImageRolloutPipelineMixin, ImagePipelineConfig):
             return latents[:, :, 0, :, :]
         return latents.view(bs, channels, height, width)
 
-    def get_freqs_cis(
-        self,
-        prompt_embeds,
-        width,
-        height,
-        device,
-        rotary_emb,
-        batch,
-        *,
-        negative: bool = False,
-    ):
-        """Build caption and image RoPE caches for Z-Image conditioning.
+    @staticmethod
+    def _rope_positions(size, start, device):
+        axes = [
+            torch.arange(x0, x0 + span, dtype=torch.int32, device=device)
+            for x0, span in zip(start, size)
+        ]
+        return torch.stack(torch.meshgrid(axes, indexing="ij"), dim=-1).flatten(0, 2)
 
-        Batched prompts use stored text lengths. SP mode builds image caches for
-        the local spatial shard.
-        """
+    def _image_rope(self, batch, cap_len, device, rotary_emb, plan):
+        """Use the same token coordinates for local shards and full trainer replay."""
+        if plan is None:
+            scale = (
+                self.vae_config.arch_config.spatial_compression_ratio * self.PATCH_SIZE
+            )
+            h, w = batch.height // scale, batch.width // scale
+            h0 = w0 = 0
+            frames = 1 // self.F_PATCH_SIZE
+            target = self._ceil_to_multiple(frames * h * w, self.SEQ_LEN_MULTIPLE)
+        else:
+            frames = 1
+            h, w = plan["local_h_tok"], plan["local_w_tok"]
+            h0, w0 = plan["h0_tok"], plan["w0_tok"]
+            target = plan["img_seq_target"]
+
+        ids = self._rope_positions((frames, h, w), (cap_len + 1, h0, w0), device)
+        padding = target - ids.shape[0]
+        if padding:
+            ids = torch.nn.functional.pad(ids, (0, 0, 0, padding))
+        return rotary_emb(ids)
+
+    def _prepare_cond_kwargs(self, batch, device, rotary_emb, *, negative):
         if rotary_emb is None:
             raise ValueError(
                 "Z-Image transformer has no `rotary_emb`. It likely loaded via the "
                 "native diffusers fallback; check the load logs for the real error."
             )
-
-        def create_coordinate_grid(size, start=None, device=None):
-            if start is None:
-                start = (0 for _ in size)
-
-            axes = [
-                torch.arange(x0, x0 + span, dtype=torch.int32, device=device)
-                for x0, span in zip(start, size)
-            ]
-            grids = torch.meshgrid(axes, indexing="ij")
-            return torch.stack(grids, dim=-1)
-
-        sp_size = get_sp_world_size()
-        if sp_size > 1:
-            # SP path: keep caption replicated on every rank and build local-only
-            # image freqs_cis matching the spatial shard.
-            plan = self._get_zimage_sp_plan(batch)
-            cap_ori_len = self._caption_rope_length(
-                prompt_embeds, batch, negative=negative
-            )
-            cap_padding_len = (-cap_ori_len) % self.SEQ_LEN_MULTIPLE
-
-            # caption (replicated prefix)
-            cap_pos_ids = create_coordinate_grid(
-                size=(cap_ori_len + cap_padding_len, 1, 1),
-                start=(1, 0, 0),
+        negative = negative and batch.negative_prompt_embeds is not None
+        embeds = batch.negative_prompt_embeds if negative else batch.prompt_embeds
+        cap_len = self._caption_rope_length(embeds[0], batch, negative=negative)
+        cap_len = self._ceil_to_multiple(cap_len, self.SEQ_LEN_MULTIPLE)
+        cap_ids = self._rope_positions((cap_len, 1, 1), (1, 0, 0), device)
+        plan = self._get_zimage_sp_plan(batch) if get_sp_world_size() > 1 else None
+        return {
+            "freqs_cis": (
+                rotary_emb(cap_ids),
+                self._image_rope(batch, cap_len, device, rotary_emb, plan),
+            ),
+            "image_seq_len_target": plan["img_seq_target"] if plan else None,
+            "image_sp_unpadded": plan["image_sp_unpadded"] if plan else False,
+            "caption_valid_lens": torch.tensor(
+                self.require_text_seq_lens(batch, 0, negative=negative),
                 device=device,
-            ).flatten(0, 2)
-            cap_freqs_cis = rotary_emb(cap_pos_ids)
-
-            # Build image positions for the local native shard.
-            F_tokens = 1
-            H_tokens_local = plan["local_h_tok"]
-            W_tokens_local = plan["local_w_tok"]
-            img_pos_ids = create_coordinate_grid(
-                size=(F_tokens, H_tokens_local, W_tokens_local),
-                start=(
-                    cap_ori_len + cap_padding_len + 1,
-                    plan["h0_tok"],
-                    plan["w0_tok"],
-                ),
-                device=device,
-            ).flatten(0, 2)
-            img_pad_len = plan["img_seq_target"] - img_pos_ids.shape[0]
-            if img_pad_len:
-                pad_ids = create_coordinate_grid(
-                    size=(1, 1, 1), start=(0, 0, 0), device=device
-                ).flatten(0, 2)
-                img_pos_ids = torch.cat(
-                    [img_pos_ids, pad_ids.repeat(img_pad_len, 1)], dim=0
-                )
-            x_freqs_cis = rotary_emb(img_pos_ids)
-            return (cap_freqs_cis, x_freqs_cis)
-
-        cap_ori_len = self._caption_rope_length(prompt_embeds, batch, negative=negative)
-        cap_padding_len = (-cap_ori_len) % self.SEQ_LEN_MULTIPLE
-        cap_padded_pos_ids = create_coordinate_grid(
-            size=(cap_ori_len + cap_padding_len, 1, 1),
-            start=(1, 0, 0),
-            device=device,
-        ).flatten(0, 2)
-
-        F = 1
-        H = height // self.vae_config.arch_config.spatial_compression_ratio
-        W = width // self.vae_config.arch_config.spatial_compression_ratio
-
-        pH, pW = self.PATCH_SIZE, self.PATCH_SIZE
-        pF = self.F_PATCH_SIZE
-        F_tokens, H_tokens, W_tokens = F // pF, H // pH, W // pW
-        image_ori_len = F_tokens * H_tokens * W_tokens
-        image_padding_len = (-image_ori_len) % self.SEQ_LEN_MULTIPLE
-
-        image_ori_pos_ids = create_coordinate_grid(
-            size=(F_tokens, H_tokens, W_tokens),
-            start=(cap_ori_len + cap_padding_len + 1, 0, 0),
-            device=device,
-        ).flatten(0, 2)
-        image_padding_pos_ids = (
-            create_coordinate_grid(
-                size=(1, 1, 1),
-                start=(0, 0, 0),
-                device=device,
-            )
-            .flatten(0, 2)
-            .repeat(image_padding_len, 1)
-        )
-        image_padded_pos_ids = torch.cat(
-            [image_ori_pos_ids, image_padding_pos_ids], dim=0
-        )
-        cap_freqs_cis = rotary_emb(cap_padded_pos_ids)
-        x_freqs_cis = rotary_emb(image_padded_pos_ids)
-        return (cap_freqs_cis, x_freqs_cis)
+                dtype=torch.long,
+            ),
+        }
 
     def prepare_pos_cond_kwargs(self, batch, device, rotary_emb, dtype):
-        return {
-            "freqs_cis": self.get_freqs_cis(
-                batch.prompt_embeds[0],
-                batch.width,
-                batch.height,
-                device,
-                rotary_emb,
-                batch,
-            ),
-            "image_seq_len_target": (
-                self._get_zimage_sp_plan(batch)["img_seq_target"]
-                if get_sp_world_size() > 1
-                else None
-            ),
-            "caption_valid_lens": torch.tensor(
-                self.require_text_seq_lens(batch, 0),
-                device=device,
-                dtype=torch.long,
-            ),
-        }
+        return self._prepare_cond_kwargs(batch, device, rotary_emb, negative=False)
 
     def prepare_neg_cond_kwargs(self, batch, device, rotary_emb, dtype):
-        use_negative_embeds = batch.negative_prompt_embeds is not None
-        prompt_embeds = (
-            batch.negative_prompt_embeds[0]
-            if use_negative_embeds
-            else batch.prompt_embeds[0]
+        return self._prepare_cond_kwargs(batch, device, rotary_emb, negative=True)
+
+    def prepare_rollout_cond_kwargs(self, batch, cond_kwargs, rotary_emb):
+        if cond_kwargs.get("freqs_cis") is None:
+            return cond_kwargs
+        caption, image = cond_kwargs["freqs_cis"]
+        device = caption[0].device
+        shared_cap_len = caption[0].shape[0]
+        sharded = getattr(batch, "did_sp_shard_latents", True)
+        valid_lens = cond_kwargs.get("caption_valid_lens")
+        cap_lens = (
+            [
+                self._ceil_to_multiple(int(length), self.SEQ_LEN_MULTIPLE)
+                for length in valid_lens.tolist()
+            ]
+            if isinstance(valid_lens, torch.Tensor) and valid_lens.ndim == 1
+            else []
         )
-        return {
-            "freqs_cis": self.get_freqs_cis(
-                prompt_embeds,
-                batch.width,
-                batch.height,
-                device,
-                rotary_emb,
-                batch,
-                negative=use_negative_embeds,
-            ),
-            "image_seq_len_target": (
-                self._get_zimage_sp_plan(batch)["img_seq_target"]
-                if get_sp_world_size() > 1
-                else None
-            ),
-            "caption_valid_lens": torch.tensor(
-                self.require_text_seq_lens(batch, 0, negative=use_negative_embeds),
-                device=device,
-                dtype=torch.long,
-            ),
-        }
+        mixed_caps = len(set(cap_lens)) > 1
+        if not mixed_caps and not sharded:
+            return cond_kwargs
+        # At SP=1 the DiT replaces the shared max-length table with per-row
+        # offsets; at SP>1 it keeps the shared image offset while each split
+        # sample still replays with its own padded caption prefix.
+        per_sample_offsets = mixed_caps and get_sp_world_size() == 1
+        if not per_sample_offsets and sharded:
+            # Captions are replicated. Concatenating image shards would
+            # interleave rows incorrectly on width splits and keep per-rank
+            # padding.
+            image = self._image_rope(
+                batch, shared_cap_len, device, rotary_emb, plan=None
+            )
+        if mixed_caps:
+            tables: dict[int, tuple] = {}
+            freqs_cis = []
+            for cap_len in cap_lens:
+                if cap_len not in tables:
+                    cap_rope = (
+                        caption
+                        if cap_len == shared_cap_len
+                        else tuple(tensor[:cap_len] for tensor in caption)
+                    )
+                    img_rope = (
+                        self._image_rope(batch, cap_len, device, rotary_emb, plan=None)
+                        if per_sample_offsets
+                        else image
+                    )
+                    tables[cap_len] = (cap_rope, img_rope)
+                freqs_cis.append(tables[cap_len])
+        else:
+            freqs_cis = (caption, image)
+        return dict(
+            cond_kwargs,
+            freqs_cis=freqs_cis,
+            image_seq_len_target=None,
+            image_sp_unpadded=False,
+        )
+
+
+def register():
+    from sglang.multimodal_gen.configs.sample.zimage import (
+        ZImageSamplingParams,
+        ZImageTurboSamplingParams,
+    )
+    from sglang.multimodal_gen.registry import register_configs
+
+    register_configs(
+        sampling_param_cls=ZImageTurboSamplingParams,
+        pipeline_config_cls=ZImagePipelineConfig,
+        hf_model_paths=[
+            "Tongyi-MAI/Z-Image-Turbo",
+        ],
+        model_detectors=[lambda hf_id: "z-image-turbo" in hf_id.lower()],
+    )
+    register_configs(
+        sampling_param_cls=ZImageSamplingParams,
+        pipeline_config_cls=ZImagePipelineConfig,
+        hf_model_paths=[
+            "Tongyi-MAI/Z-Image",
+        ],
+        model_detectors=[
+            lambda hf_id: "z-image" in hf_id.lower() and "turbo" not in hf_id.lower()
+        ],
+    )

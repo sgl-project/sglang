@@ -11,12 +11,13 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import inspect
+import ipaddress
 import json
 import logging
-import pickle
 import queue
 import threading
 import time
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -24,12 +25,17 @@ import torch
 import zmq
 
 from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.runtime.disaggregation.extra_tensors import (
+    extract_extra_tensors,
+    restore_extra_tensors,
+)
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
 from sglang.multimodal_gen.runtime.disaggregation.transport.buffer import (
     TransferTensorBuffer,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import (
     send_tensors,
+    unpack_tensors,
 )
 from sglang.multimodal_gen.runtime.disaggregation.transport.engine import (
     create_transfer_engine,
@@ -49,21 +55,67 @@ from sglang.multimodal_gen.runtime.disaggregation.transport.protocol import (
     encode_transfer_msg,
     is_transfer_message,
 )
+from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+    RequestUnpickler,
+    request_pickle_globals,
+)
+from sglang.multimodal_gen.runtime.distributed.utils import broadcast_pyobj
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    attach_cuda_tensors,
+    detach_cuda_tensors,
+)
+from sglang.multimodal_gen.runtime.observability.trace_wrapper import (
+    DiffStage,
+    trace_slice,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import Req
 from sglang.multimodal_gen.runtime.pipelines_core.diffusion_scheduler_utils import (
     clone_scheduler_runtime,
 )
+from sglang.multimodal_gen.runtime.pipelines_core.request_utils import (
+    expand_request_outputs,
+)
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.common import get_zmq_socket
-from sglang.multimodal_gen.runtime.utils.distributed import broadcast_pyobj
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.trace_wrapper import DiffStage, trace_slice
 from sglang.srt.observability.trace import TraceReqContext
+from sglang.srt.utils.network import NetworkAddress
 
 if TYPE_CHECKING:
     from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
 
 logger = init_logger(__name__)
+
+
+def _expand_glm_distributed_outputs(req: Req) -> list[Req]:
+    """Split external-AR tokens into requests for sequential denoising."""
+    output_count = max(1, int(req.num_outputs_per_prompt or 1))
+    if output_count == 1:
+        return [req]
+
+    prior_token_ids = req.prior_token_id
+    if not isinstance(prior_token_ids, torch.Tensor) or (
+        prior_token_ids.shape[0] != output_count
+    ):
+        actual_count = (
+            prior_token_ids.shape[0]
+            if isinstance(prior_token_ids, torch.Tensor)
+            else type(prior_token_ids).__name__
+        )
+        raise RuntimeError(
+            "Cannot split GLM-Image AR output for distributed inference: "
+            f"expected {output_count} token rows, got {actual_count}."
+        )
+
+    usage_by_output = req.extra.get("usage_by_output")
+    output_reqs = expand_request_outputs(req)
+    for output_index, output_req in enumerate(output_reqs):
+        output_req.prior_token_id = prior_token_ids[output_index : output_index + 1]
+        output_req.extra.pop("usage_by_output", None)
+        if usage_by_output is not None and output_index < len(usage_by_output):
+            output_req.usage = usage_by_output[output_index]
+    return output_reqs
+
 
 # ---------------------------------------------------------------------------
 # Field extraction: split Req into tensors (transfer buffer) and scalars (JSON)
@@ -126,20 +178,16 @@ def _is_tensor_like(value) -> bool:
 
 
 def _to_json_serializable(value):
+    if isinstance(value, Enum):
+        return value.name
     if isinstance(value, (torch.Tensor, np.ndarray)):
         return value.tolist()
     if isinstance(value, np.generic):
         return value.item()
+    if isinstance(value, dict):
+        return {key: _to_json_serializable(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        converted = []
-        for item in value:
-            if isinstance(item, (torch.Tensor, np.ndarray)):
-                converted.append(item.tolist())
-            elif isinstance(item, np.generic):
-                converted.append(item.item())
-            else:
-                converted.append(item)
-        return converted
+        return [_to_json_serializable(item) for item in value]
     return value
 
 
@@ -160,18 +208,6 @@ def _is_default(value, field_info) -> bool:
         if isinstance(value, (list, dict)) and len(value) == 0:
             return True
     return False
-
-
-def _extract_extra_fields(extra: dict, scalar_fields: dict) -> None:
-    """Extract JSON-serializable entries from Req.extra into scalar_fields."""
-    for key, value in extra.items():
-        if key.startswith("_"):
-            continue
-        try:
-            json.dumps(value)
-            scalar_fields[f"_extra_{key}"] = value
-        except (TypeError, ValueError, OverflowError):
-            pass
 
 
 def _init_request_scheduler(scheduler: Any, req: Req, device: torch.device) -> None:
@@ -257,16 +293,12 @@ def extract_transfer_fields(req) -> tuple[dict, dict]:
 
     extra = getattr(req, "extra", None)
     if extra:
-        _extract_extra_fields(extra, scalar_fields)
+        extract_extra_tensors(extra, tensor_fields, scalar_fields)
 
     sp = getattr(req, "sampling_params", None)
     if sp is not None:
-        # Forward every non-default, JSON-safe SamplingParams field, not a
-        # narrow whitelist. Previously only a handful of fields were carried
-        # across roles, which silently dropped per-request config like
-        # Qwen-Image's true_cfg_scale (and any future feature added to
-        # SamplingParams). Using a field-walk keeps the disagg boundary
-        # feature-complete without needing to edit this list.
+        # Preserve request values even when they equal a base-class default:
+        # receivers use the model's sampling subclass, whose defaults can differ.
         for f in dataclasses.fields(sp):
             name = f.name
             if name in _SAMPLING_PARAMS_EXCLUDE_FIELDS:
@@ -277,8 +309,6 @@ def extract_transfer_fields(req) -> tuple[dict, dict]:
                 continue
             value = getattr(sp, name, None)
             if value is None:
-                continue
-            if _is_default(value, f):
                 continue
             try:
                 scalar_fields[name] = _to_json_serializable(value)
@@ -390,9 +420,8 @@ class SchedulerDisaggMixin:
         from sglang.multimodal_gen.runtime.disaggregation.metrics import DisaggMetrics
 
         self._disagg_role = server_args.disagg_role
-        self._disagg_timeout_s = float(getattr(server_args, "disagg_timeout", 600))
+        self._disagg_sampling_params_cls = SamplingParams
         self._disagg_metrics = None
-        self._disagg_mode = getattr(server_args, "disagg_mode", False)
         self._pool_work_pull = None
         self._pool_result_push = None
         self._transfer_manager = None
@@ -404,6 +433,15 @@ class SchedulerDisaggMixin:
         self._recv_prefetch_thread = None
 
         if self._disagg_role != RoleType.MONOLITHIC:
+            from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
+                resolve_sampling_params_cls,
+            )
+
+            self._disagg_sampling_params_cls = resolve_sampling_params_cls(server_args)
+            if self._disagg_role.is_input_encoder:
+                self._request_pickle_globals = request_pickle_globals(
+                    self._disagg_sampling_params_cls
+                )
             self._disagg_metrics = DisaggMetrics(role=self._disagg_role.value)
             device = torch.device(f"{current_platform.device_type}:{local_rank}")
             self._transfer_stream = torch.get_device_module().Stream(device=device)
@@ -426,18 +464,35 @@ class SchedulerDisaggMixin:
 
         sa = self.server_args
 
+        # ZMQ binds a numeric address. Keep the configured hostname for
+        # registration so the head can match it to the worker URL.
+        work_address = NetworkAddress.parse(
+            sa.pool_work_endpoint.removeprefix("tcp://")
+        )
+        if work_address.host == "*":
+            raise ValueError("--disagg-p2p-hostname must specify a concrete address")
+        work_address = work_address.resolved()
+        ip = ipaddress.ip_address(work_address.host)
+        if (getattr(ip, "ipv4_mapped", None) or ip).is_unspecified:
+            raise ValueError("--disagg-p2p-hostname must specify a concrete address")
+
         # PULL: receive work from DiffusionServer
         self._pool_work_pull, _ = get_zmq_socket(
             self.context,
             zmq.PULL,
-            sa.pool_work_endpoint,
+            work_address.to_tcp(),
             bind=True,
+            use_peer_policy=True,
             max_bind_retries=5,
             same_port=True,
         )
         # PUSH: send results to DiffusionServer
         self._pool_result_push, _ = get_zmq_socket(
-            self.context, zmq.PUSH, sa.pool_result_endpoint, bind=False
+            self.context,
+            zmq.PUSH,
+            sa.pool_result_endpoint,
+            bind=False,
+            use_peer_policy=True,
         )
         logger.info(
             "Disagg %s rank 0: work_pull=%s, result_push=%s",
@@ -457,6 +512,23 @@ class SchedulerDisaggMixin:
             return
 
         sa = self.server_args
+
+        if self._is_glm_distributed_mode():
+            self._preallocated_slots = {}
+            register_msg = TransferRegisterMsg(
+                role=self._disagg_role.value,
+                work_endpoint=sa.pool_work_endpoint,
+            )
+            self._pool_result_push.send_multipart(encode_transfer_msg(register_msg))
+            self._compute_ready_queue = queue.Queue(maxsize=4)
+            self._recv_prefetch_thread = threading.Thread(
+                target=self._recv_prefetch_loop,
+                daemon=True,
+                name="recv-prefetch-glm-distributed-denoiser",
+            )
+            self._recv_prefetch_thread.start()
+            logger.info("GLM distributed denoiser registered")
+            return
 
         # Pool size: configurable, default 256 MiB
         pool_size = getattr(sa, "disagg_transfer_pool_size", 256 * 1024 * 1024)
@@ -491,8 +563,8 @@ class SchedulerDisaggMixin:
         # Pre-allocate receive slots for receivers (denoiser/decoder)
         self._preallocated_slots: dict[int, object] = {}
         preallocated_slot_info = []
-        if self._disagg_role in (RoleType.DENOISER, RoleType.DECODER):
-            capacity = getattr(sa, "disagg_prealloc_slots", 2)
+        if self._disagg_role.is_transfer_receiver:
+            capacity = 2
             typical_size = 64 * 1024 * 1024  # 64 MiB per slot
             for i in range(capacity):
                 slot = buffer.allocate(typical_size, f"prealloc_{i}")
@@ -535,13 +607,14 @@ class SchedulerDisaggMixin:
         )
 
         # RDMA push thread for sender roles (encoder/denoiser)
-        if self._disagg_role in (RoleType.ENCODER, RoleType.DENOISER):
+        if self._disagg_role != RoleType.DECODER:
             self._rdma_push_queue = queue.Queue(maxsize=4)
             self._rdma_push_zmq, _ = get_zmq_socket(
                 self.context,
                 zmq.PUSH,
                 sa.pool_result_endpoint,
                 bind=False,
+                use_peer_policy=True,
             )
             self._rdma_push_thread = threading.Thread(
                 target=self._rdma_push_loop,
@@ -557,7 +630,7 @@ class SchedulerDisaggMixin:
         # Recv prefetch thread for receiver roles (denoiser/decoder)
         # Rank 0 only (bg thread does ZMQ recv + load; multi-rank gets
         # scalar fields via broadcast_pyobj from the main thread).
-        if self._disagg_role in (RoleType.DENOISER, RoleType.DECODER):
+        if self._disagg_role.is_transfer_receiver:
             self._compute_ready_queue = queue.Queue(maxsize=4)
             self._recv_prefetch_thread = threading.Thread(
                 target=self._recv_prefetch_loop,
@@ -622,6 +695,10 @@ class SchedulerDisaggMixin:
             try:
                 raw_frames = self._pool_work_pull.recv_multipart()
                 frames = [bytes(f) for f in raw_frames]
+
+                if not is_transfer_message(frames):
+                    self._compute_ready_queue.put(("relay_compute", frames))
+                    continue
 
                 msg = decode_transfer_msg(frames)
                 msg_type = msg.get("msg_type", "")
@@ -735,6 +812,31 @@ class SchedulerDisaggMixin:
             )
 
         return data
+
+    def _broadcast_recv_reqs(self: Scheduler, recv_reqs):
+        """ComfyUI multi-rank recv: pickle the Req skeleton, NCCL the CUDA tensors.
+
+        The general SP/CFG/TP path stays in ``Scheduler.recv_reqs`` as the
+        original whole-list ``broadcast_pyobj``. This helper is only the
+        ComfyUI overlay and does not use disagg extract.
+        """
+        is_rank0 = self.gpu_id == 0
+        if is_rank0:
+            assert recv_reqs is not None, "rank 0 must pass the ZMQ poll result"
+            skeleton, tensors = detach_cuda_tensors(recv_reqs)
+        else:
+            skeleton, tensors = None, None
+
+        skeleton = self._broadcast_to_all_ranks(skeleton)
+        tensors = self._broadcast_tensor_dict_to_all_ranks(tensors)
+        if is_rank0:
+            return recv_reqs
+        if not skeleton:
+            return []
+        local_device = torch.device(
+            f"{current_platform.device_type}:{self.worker.local_rank}"
+        )
+        return attach_cuda_tensors(skeleton, tensors or {}, device=local_device)
 
     def _is_multi_rank(self: Scheduler) -> bool:
         sa = self.server_args
@@ -892,8 +994,8 @@ class SchedulerDisaggMixin:
                     if self._disagg_role == RoleType.DENOISER:
                         _init_disagg_request_scheduler(self, req)
                     # Run compute
-                    if self._disagg_role == RoleType.DENOISER:
-                        self._disagg_denoiser_compute(req, request_id)
+                    if self._disagg_role in (RoleType.DENOISER, RoleType.IMAGE_ENCODER):
+                        self._disagg_forward_and_stage(req, request_id)
                     elif self._disagg_role == RoleType.DECODER:
                         self._disagg_decoder_compute(req, request_id)
 
@@ -902,6 +1004,18 @@ class SchedulerDisaggMixin:
                     if is_multi_rank:
                         self._broadcast_to_all_ranks(("skip",))
                     self._handle_transfer_msg(data)
+
+                elif msg_type == "relay_compute":
+                    local_device = (
+                        f"{current_platform.device_type}:{self.worker.local_rank}"
+                    )
+                    tensors, scalar_fields = unpack_tensors(data, device=local_device)
+                    request_id = scalar_fields.get("request_id", "unknown")
+                    req = self._build_disagg_req(scalar_fields, tensors)
+                    if is_multi_rank:
+                        self._broadcast_to_all_ranks(("compute",))
+                        self._broadcast_req_to_all_ranks(req)
+                    self._execute_glm_distributed_denoiser_request(req, request_id)
 
                 self._consecutive_error_count = 0
 
@@ -1006,7 +1120,7 @@ class SchedulerDisaggMixin:
         )
         use_prefetch = self._compute_ready_queue is not None
         logger.info(
-            "Pool mode %s rank %d event loop started " "(multi_rank=%s, prefetch=%s)",
+            "Pool mode %s rank %d event loop started (multi_rank=%s, prefetch=%s)",
             role_name,
             self.gpu_id,
             is_multi_rank,
@@ -1019,11 +1133,7 @@ class SchedulerDisaggMixin:
             return
 
         # Non-rank-0 receiver in multi-rank → broadcast-based loop
-        if (
-            not is_rank0
-            and is_multi_rank
-            and self._disagg_role in (RoleType.DENOISER, RoleType.DECODER)
-        ):
+        if not is_rank0 and is_multi_rank and self._disagg_role.is_transfer_receiver:
             self._disagg_non_rank0_event_loop()
             return
 
@@ -1033,18 +1143,15 @@ class SchedulerDisaggMixin:
                 frames = self._disagg_recv_work()
 
                 # Transfer dispatch: check on ALL ranks (frames are broadcast)
-                if self._is_transfer_frames(frames):
+                if is_transfer_message(frames):
                     if is_rank0:
                         # Rank 0: handle all transfer messages
                         self._handle_transfer_msg(frames)
                     else:
                         # Non-rank-0: only participate in transfer_ready compute
                         self._handle_transfer_non_rank0(frames)
-                elif self._disagg_role == RoleType.ENCODER:
-                    self._disagg_encoder_step(
-                        send_tensors,
-                        frames=frames,
-                    )
+                elif self._disagg_role.is_input_encoder:
+                    self._disagg_encoder_step(frames)
 
                 self._consecutive_error_count = 0
 
@@ -1089,11 +1196,6 @@ class SchedulerDisaggMixin:
     # ------------------------------------------------------------------
     # Transfer message handling
     # ------------------------------------------------------------------
-
-    @staticmethod
-    def _is_transfer_frames(frames: list) -> bool:
-        """Check if ZMQ multipart frames carry a transfer control message."""
-        return is_transfer_message(frames)
 
     def _handle_transfer_msg(self: Scheduler, frames: list) -> None:
         """Dispatch a transfer control message to the appropriate handler (rank 0)."""
@@ -1276,8 +1378,8 @@ class SchedulerDisaggMixin:
             self._broadcast_req_to_all_ranks(req)
 
         # 7. Run compute
-        if self._disagg_role == RoleType.DENOISER:
-            self._disagg_denoiser_compute(req, request_id)
+        if self._disagg_role in (RoleType.DENOISER, RoleType.IMAGE_ENCODER):
+            self._disagg_forward_and_stage(req, request_id)
         elif self._disagg_role == RoleType.DECODER:
             self._disagg_decoder_compute(req, request_id)
 
@@ -1297,12 +1399,20 @@ class SchedulerDisaggMixin:
         and the prefetch non-rank-0 loop
         (:meth:`_disagg_non_rank0_event_loop`).
         """
-        if self._disagg_role == RoleType.DENOISER:
-            # Initialize scheduler timesteps (same as rank 0)
-            _init_disagg_request_scheduler(self, req)
+        if self._disagg_role in (RoleType.DENOISER, RoleType.IMAGE_ENCODER):
+            if (
+                self._disagg_role == RoleType.DENOISER
+                and not self._is_glm_distributed_mode()
+            ):
+                _init_disagg_request_scheduler(self, req)
 
             with self._disagg_trace_dispatch(req):
-                self.worker.execute_forward([req], return_req=True)
+                if self._is_glm_distributed_mode():
+                    req.save_output = False
+                    req.return_file_paths_only = False
+                    self.worker.execute_forward([req])
+                else:
+                    self.worker.execute_forward([req], return_req=True)
 
         elif self._disagg_role == RoleType.DECODER:
             req.save_output = False
@@ -1327,12 +1437,17 @@ class SchedulerDisaggMixin:
                 object.__setattr__(req, f.name, f.default)
             elif f.default_factory is not dataclasses.MISSING:
                 object.__setattr__(req, f.name, f.default_factory())
-        # Ensure sampling_params is not None so __getattr__ delegation works
-        object.__setattr__(req, "sampling_params", SamplingParams())
+        # Keep model-specific defaults and request hooks on every role.
+        params_cls = (
+            self._disagg_sampling_params_cls if self is not None else SamplingParams
+        )
+        object.__setattr__(req, "sampling_params", params_cls())
+        restore_extra_tensors(req.extra, tensors, scalar_fields)
         # Restore _extra_* prefixed fields into req.extra dict
         extra_keys = [k for k in scalar_fields if k.startswith("_extra_")]
         for key in extra_keys:
             req.extra[key[len("_extra_") :]] = scalar_fields.pop(key)
+        req.sampling_params._explicit_fields = set(req.extra.get("explicit_fields", ()))
         for key, value in scalar_fields.items():
             setattr(req, key, value)
         # Set tensor fields
@@ -1385,13 +1500,13 @@ class SchedulerDisaggMixin:
         with trace_slice(ctx, DiffStage.SCHEDULER_DISPATCH, thread_finish_flag=True):
             yield
 
-    def _disagg_denoiser_compute(self: Scheduler, req: Req, request_id: str) -> None:
-        """Run denoiser compute in transfer mode, then stage output for decoder.
+    def _disagg_forward_and_stage(self: Scheduler, req: Req, request_id: str) -> None:
+        """Run an intermediate role and stage its output for the next worker.
 
         Note: Scheduler timestep init is done in _handle_transfer_ready
         to overlap with tensor loading.
         """
-        # Run denoising
+        # Run this role's stages.
         start_time = time.monotonic()
         with self._disagg_trace_dispatch(req):
             result = self.worker.execute_forward([req], return_req=True)
@@ -1419,7 +1534,7 @@ class SchedulerDisaggMixin:
         if staged is None:
             done_msg = TransferDoneMsg(
                 request_id=request_id,
-                error="Failed to stage denoiser output for decoder",
+                error=f"Failed to stage {self._disagg_role.value} output",
             )
             self._pool_result_push.send_multipart(encode_transfer_msg(done_msg))
             if self._disagg_metrics:
@@ -1428,9 +1543,11 @@ class SchedulerDisaggMixin:
 
         # 2. Build done_data dict while staging runs (CPU work, overlapped)
         done_data = {
-            "msg_type": "transfer_done",
+            "msg_type": "transfer_staged"
+            if self._disagg_role == RoleType.IMAGE_ENCODER
+            else "transfer_done",
             "request_id": request_id,
-            "staged_for_decoder": True,
+            "staged_for_decoder": self._disagg_role == RoleType.DENOISER,
             "session_id": self._transfer_manager.session_id,
             "pool_ptr": self._transfer_manager.pool_data_ptr,
             "slot_offset": staged.slot.offset if staged.slot else 0,
@@ -1451,32 +1568,79 @@ class SchedulerDisaggMixin:
             self._disagg_metrics.record_request_complete(request_id)
 
         logger.debug(
-            "Transfer DENOISER: processed %s in %.2f s, staged for decoder",
+            "Transfer %s: processed %s in %.2f s, staged for the next role",
+            self._disagg_role.value,
             request_id,
             duration_s,
+        )
+
+    def _is_glm_distributed_mode(self: Scheduler) -> bool:
+        """Return whether this scheduler is a GLM distributed denoiser."""
+        return (
+            self._disagg_role == RoleType.DENOISER
+            and self.worker.pipeline.pipeline_name == "GlmImagePipeline"
+            and self.server_args.srt_encoder_url is not None
+        )
+
+    def _execute_glm_distributed_denoiser_request(
+        self: Scheduler, req: Req, request_id: str
+    ) -> None:
+        """Run local preparation, DiT, and VAE, then return decoded pixels."""
+        # the head owns image encoding and persistence; this hop carries tensors
+        req.save_output = False
+        req.return_file_paths_only = False
+        start_time = time.monotonic()
+        with self._disagg_trace_dispatch(req):
+            if (
+                self.server_args.pipeline_config.supports_sequential_multi_output_inference()
+                and max(1, int(req.num_outputs_per_prompt or 1)) > 1
+            ):
+                output_reqs = _expand_glm_distributed_outputs(req)
+                output_batches = list(
+                    self.worker.execute_forward_sequentially(output_reqs)
+                )
+                output_batch = self.worker._merge_expanded_output_batches(
+                    output_batches
+                )
+            else:
+                output_batch = self.worker.execute_forward([req])
+
+        tensor_fields = {}
+        scalar_fields = {"request_id": request_id}
+        if output_batch.output is not None:
+            tensor_fields["output"] = output_batch.output
+        if output_batch.error is not None:
+            scalar_fields["error"] = output_batch.error
+        if output_batch.usage is not None:
+            scalar_fields["usage"] = output_batch.usage
+        if output_batch.metrics is not None:
+            scalar_fields["metrics"] = output_batch.metrics.to_dict()
+        if output_batch.metrics_list is not None:
+            scalar_fields["metrics_list"] = [
+                metrics.to_dict() if metrics is not None else None
+                for metrics in output_batch.metrics_list
+            ]
+        scalar_fields["peak_memory_mb"] = output_batch.peak_memory_mb
+        send_tensors(self._pool_result_push, tensor_fields, scalar_fields)
+
+        if self._disagg_metrics:
+            if output_batch.error:
+                self._disagg_metrics.record_request_failed(request_id)
+            else:
+                self._disagg_metrics.record_request_complete(request_id)
+        logger.debug(
+            "GLM distributed denoiser: processed %s in %.2f s",
+            request_id,
+            time.monotonic() - start_time,
         )
 
     def _disagg_decoder_compute(self: Scheduler, req: Req, request_id: str) -> None:
         """Run decoder compute in transfer mode, send result to DS.
 
         Decoder result is sent as raw ZMQ multipart frames (same format as
-        relay mode) so DiffusionServer handles it via _handle_decoder_result_frames
+        relay mode) so DiffusionServer uses its decoder result handler
         without hex/JSON overhead.
         """
-
-        # Check for upstream error
-        disagg_error = getattr(req, "_disagg_error", None)
-        if disagg_error:
-            if self._pool_result_push is not None:
-                send_tensors(
-                    self._pool_result_push,
-                    {},
-                    {
-                        "request_id": request_id,
-                        "error": f"Upstream error: {disagg_error}",
-                    },
-                )
-            return
 
         req.save_output = False
         req.return_file_paths_only = False
@@ -1487,7 +1651,7 @@ class SchedulerDisaggMixin:
         duration_s = time.monotonic() - start_time
 
         # Send result as raw ZMQ frames (no TRANSFER_MAGIC prefix).
-        # DiffusionServer will route it through _handle_decoder_result_frames,
+        # DiffusionServer will route it through its decoder result handler,
         # the same path as relay mode.
         tensor_fields = {}
         scalar_fields = {"request_id": request_id}
@@ -1511,35 +1675,39 @@ class SchedulerDisaggMixin:
 
         logger.debug("Transfer DECODER: processed %s in %.2f s", request_id, duration_s)
 
-    def _disagg_encoder_step(
-        self: Scheduler,
-        send_tensors_fn,
-        frames=None,
-    ):
+    def _disagg_encoder_step(self: Scheduler, frames: list):
         """Single encoder step in pool mode."""
-        # Receive: [request_id_bytes, pickled_req_bytes]
-        if frames is None:
-            frames = self._pool_work_pull.recv_multipart()
-        pickled_req = frames[-1]
-        reqs = pickle.loads(pickled_req)
-        if not isinstance(reqs, list):
-            reqs = [reqs]
-
-        req = reqs[0]
-        request_id = getattr(req, "request_id", "unknown")
+        # The work socket is a separate trust boundary from the head. All
+        # ranks receive the original bytes, so each must enforce the contract.
+        try:
+            envelope_id, payload = frames
+            req = RequestUnpickler(payload, self._request_pickle_globals).load_single()
+            if not isinstance(req, Req):
+                raise ValueError("Expected an encoder request")
+            request_id = req.request_id
+            if (
+                not isinstance(request_id, str)
+                or not request_id
+                or request_id.encode("utf-8") != envelope_id
+            ):
+                raise ValueError("Invalid encoder request ID")
+        except Exception:
+            # Never fail a pending request by echoing an unverified envelope ID.
+            logger.warning("Discarding invalid encoder work message")
+            return
 
         if self._disagg_metrics:
             self._disagg_metrics.record_request_start(request_id)
 
         # Run encoder stages
         with self._disagg_trace_dispatch(req):
-            req_result = self.worker.execute_forward(reqs, return_req=True)
+            req_result = self.worker.execute_forward([req], return_req=True)
 
         if not isinstance(req_result, Req):
             # Error — send error via scalar fields (rank 0 only)
             if self._pool_result_push is not None:
                 error_msg = getattr(req_result, "error", "encoder error")
-                send_tensors_fn(
+                send_tensors(
                     self._pool_result_push,
                     {},
                     {"request_id": request_id, "_disagg_error": str(error_msg)},
@@ -1559,7 +1727,7 @@ class SchedulerDisaggMixin:
                 )
             else:
                 # Fallback: send error (transfer manager not initialized)
-                send_tensors_fn(
+                send_tensors(
                     self._pool_result_push,
                     {},
                     {"request_id": request_id, "_disagg_error": "No transfer manager"},

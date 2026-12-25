@@ -15,11 +15,12 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Iterator, Literal
+from typing import Iterator, Literal, Mapping
 
 try:
     import tomllib
@@ -52,8 +53,10 @@ class _CrateSpec:
     package: str
     library: str
     python_module: str
+    manifest: Path
     workspace: Path
     features: tuple[str, ...]
+    source_inputs: tuple[Path, ...]
 
 
 @dataclass(frozen=True)
@@ -69,17 +72,26 @@ def load_rust_extension(
     mode: RustBuildMode | None = None,
     cache_dir: Path | None = None,
     workspace: Path | None = None,
+    additional_features: tuple[str, ...] = (),
+    extension_module: str | None = None,
+    build_environment: Mapping[str, str] | None = None,
+    build_fingerprint: Mapping[str, object] | None = None,
 ) -> ModuleType:
     """Import a PyO3 extension, compiling it locally when permitted and needed.
 
     The crate is discovered from the workspace under ``rust/``: the one whose
     Cargo manifest declares ``[package.metadata.sglang] python-module`` equal
     to ``python_module`` (the same metadata setup.py uses for wheel builds), so
-    new crates need no registration here.
+    new crates need no registration here. Crates may declare ``source-inputs``
+    relative to their manifest for build inputs outside the Rust workspace.
 
-    ``auto`` prefers a module bundled in the installed wheel, then a cached
-    local build, and finally Cargo. ``never`` permits the first two but never
-    invokes Cargo. ``force`` rebuilds from source and replaces the cache entry.
+    ``auto`` prefers a module bundled in an installed wheel. In a source tree,
+    it ignores unverified in-package artifacts and uses the fingerprinted cache
+    before invoking Cargo. ``never`` explicitly trusts a bundled module, then
+    permits the cache but never invokes Cargo. ``force`` rebuilds from source.
+    A same-name feature variant is always sourced from the fingerprinted cache.
+    A distinctly named variant may be supplied by test infrastructure and is
+    otherwise built into that cache after its bundled import misses.
     ``mode`` defaults to ``SGLANG_RUST_BUILD_MODE``.
     """
     if mode is None:
@@ -89,29 +101,46 @@ def load_rust_extension(
             f"invalid Rust extension build mode {mode!r}; expected auto, never, or force"
         )
 
-    if mode != "force":
-        module = _import_bundled_extension(python_module)
-        if module is not None:
-            return module
-    elif python_module in sys.modules:
+    load_module = extension_module or python_module
+    same_name_feature_variant = (
+        bool(additional_features) and load_module == python_module
+    )
+    if loaded := sys.modules.get(load_module):
+        if mode != "force":
+            return loaded
         raise RuntimeError(
-            f"cannot force-build {python_module} after it has been imported; "
+            f"cannot force-build {load_module} after it has been imported; "
             "start a new Python process"
         )
-
     if workspace is None:
         workspace = _RUST_WORKSPACE
+    source_checkout = (Path(workspace) / "Cargo.toml").is_file()
+    trust_bundled = mode == "never" or not source_checkout
+    if mode != "force" and trust_bundled and not same_name_feature_variant:
+        module = _import_bundled_extension(load_module)
+        if module is not None:
+            return module
+
     crate = _discover_crate(workspace, python_module)
-    context = _build_context(crate)
+    features = tuple(dict.fromkeys((*crate.features, *additional_features)))
     cache_root = _cache_root(cache_dir)
-    extension_path = _cached_extension_path(cache_root, crate, context.fingerprint)
+    context = _build_context(
+        crate,
+        features=features,
+        build_fingerprint=build_fingerprint,
+        extension_module=load_module,
+        cache_dir=cache_root,
+    )
+    extension_path = _cached_extension_path(
+        cache_root, crate, context.fingerprint, load_module
+    )
     lock_path = (
         cache_root / "locks" / f"{crate.package}-{context.target_fingerprint}.lock"
     )
 
     with _filesystem_lock(lock_path):
         if mode != "force" and extension_path.is_file():
-            return _load_extension_from_path(crate.python_module, extension_path)
+            return _load_extension_from_path(load_module, extension_path)
 
         if mode == "never":
             raise ModuleNotFoundError(
@@ -121,14 +150,22 @@ def load_rust_extension(
             )
 
         target_dir = cache_root / "targets" / context.target_fingerprint
-        artifact = _cargo_build(crate, target_dir)
-        if _source_digest(crate.workspace) != context.source_digest:
+        artifact = _cargo_build(
+            crate,
+            target_dir,
+            features=features,
+            build_environment=build_environment,
+        )
+        if (
+            _source_digest(crate.workspace, crate.source_inputs)
+            != context.source_digest
+        ):
             raise RuntimeError(
-                f"Rust sources under {crate.workspace} changed during the build; "
+                f"Rust extension sources for {crate.package} changed during the build; "
                 "the result was not cached"
             )
         _stage_atomically(artifact, extension_path)
-        return _load_extension_from_path(crate.python_module, extension_path)
+        return _load_extension_from_path(load_module, extension_path)
 
 
 def _import_bundled_extension(module_name: str) -> ModuleType | None:
@@ -143,16 +180,10 @@ def _import_bundled_extension(module_name: str) -> ModuleType | None:
 def _discover_crate(workspace: Path, python_module: str) -> _CrateSpec:
     workspace = Path(workspace).resolve()
     workspace_manifest = workspace / "Cargo.toml"
-    lockfile = workspace / "Cargo.lock"
     if not workspace_manifest.is_file():
         raise FileNotFoundError(
             f"Rust workspace for {python_module} was not found at {workspace}"
         )
-    if not lockfile.is_file():
-        raise FileNotFoundError(
-            f"{lockfile} is required for reproducible `cargo build --locked` builds"
-        )
-
     matches: list[_CrateSpec] = []
     declared_modules: list[str] = []
     for manifest in _source_files(workspace):
@@ -178,13 +209,24 @@ def _discover_crate(workspace: Path, python_module: str) -> _CrateSpec:
                 f"{manifest} declares python-module {python_module!r} but must "
                 "also set `package.name` and `lib.name`"
             )
+        crate_workspace = manifest.parent if "workspace" in document else workspace
+        lockfile = crate_workspace / "Cargo.lock"
+        if not lockfile.is_file():
+            raise FileNotFoundError(
+                f"{lockfile} is required for reproducible `cargo build --locked` builds"
+            )
         matches.append(
             _CrateSpec(
                 package=package_name,
                 library=library,
                 python_module=python_module,
-                workspace=workspace,
+                manifest=manifest,
+                workspace=crate_workspace,
                 features=tuple(sglang_metadata.get("features", ())),
+                source_inputs=tuple(
+                    (manifest.parent / path).resolve()
+                    for path in sglang_metadata.get("source-inputs", ())
+                ),
             )
         )
 
@@ -203,14 +245,20 @@ def _discover_crate(workspace: Path, python_module: str) -> _CrateSpec:
     return matches[0]
 
 
-def _build_context(crate: _CrateSpec) -> _BuildContext:
-    source_digest = _source_digest(crate.workspace)
-    toolchain = {
-        "cargo": _command_version(
-            "cargo", "--version", "--verbose", cwd=crate.workspace
-        ),
-        "rustc": _command_version("rustc", "-vV", cwd=crate.workspace),
-    }
+def _build_context(
+    crate: _CrateSpec,
+    *,
+    features: tuple[str, ...] | None = None,
+    build_fingerprint: Mapping[str, object] | None = None,
+    extension_module: str | None = None,
+    cache_dir: Path | None = None,
+) -> _BuildContext:
+    if features is None:
+        features = crate.features
+    if extension_module is None:
+        extension_module = crate.python_module
+    source_digest = _source_digest(crate.workspace, crate.source_inputs)
+    toolchain = query_rust_toolchain(crate.workspace, cache_dir)
     python_abi = {
         "cache_tag": sys.implementation.cache_tag,
         "ext_suffix": sysconfig.get_config_var("EXT_SUFFIX"),
@@ -224,6 +272,7 @@ def _build_context(crate: _CrateSpec) -> _BuildContext:
     }
     target_inputs = {
         "build_environment": build_environment,
+        "extension_build": dict(build_fingerprint or {}),
         "python_abi": python_abi,
         "toolchain": toolchain,
     }
@@ -234,6 +283,8 @@ def _build_context(crate: _CrateSpec) -> _BuildContext:
             "package": crate.package,
             "library": crate.library,
             "python_module": crate.python_module,
+            "extension_module": extension_module,
+            "features": features,
             "source_digest": source_digest,
             **target_inputs,
         }
@@ -245,10 +296,16 @@ def _build_context(crate: _CrateSpec) -> _BuildContext:
     )
 
 
-def _source_digest(workspace: Path) -> str:
+def _source_digest(workspace: Path, source_inputs: tuple[Path, ...] = ()) -> str:
     digest = hashlib.sha256()
-    for path in _source_files(workspace):
-        relative_path = path.relative_to(workspace).as_posix().encode()
+    paths = set(_source_files(workspace))
+    for source_input in source_inputs:
+        if source_input.is_dir():
+            paths.update(_source_files(source_input))
+        else:
+            paths.add(source_input)
+    for path in sorted(paths, key=lambda item: os.path.relpath(item, workspace)):
+        relative_path = Path(os.path.relpath(path, workspace)).as_posix().encode()
         digest.update(len(relative_path).to_bytes(8, "big"))
         digest.update(relative_path)
         if path.is_symlink():
@@ -270,7 +327,31 @@ def _source_files(workspace: Path) -> Iterator[Path]:
             yield root_path / filename
 
 
-def _command_version(command: str, *arguments: str, cwd: Path) -> str:
+def query_rust_toolchain(
+    workspace: Path,
+    cache_dir: Path | None = None,
+    timeout: float | None = None,
+) -> dict[str, str]:
+    """The cargo and rustc versions that key cached builds of ``workspace``.
+
+    Queried under a cache lock: rustup may install the pinned toolchain on first
+    use, and concurrent installs fail.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    lock_path = _cache_root(cache_dir) / "locks" / "rust-toolchain.lock"
+    with _filesystem_lock(path=lock_path, deadline=deadline):
+        return {
+            "cargo": _command_version(
+                "cargo", "--version", "--verbose", cwd=workspace, deadline=deadline
+            ),
+            "rustc": _command_version("rustc", "-vV", cwd=workspace, deadline=deadline),
+        }
+
+
+def _command_version(
+    command: str, *arguments: str, cwd: Path, deadline: float | None
+) -> str:
+    command_line = f"{command} {' '.join(arguments)}"
     try:
         result = subprocess.run(
             [command, *arguments],
@@ -278,10 +359,21 @@ def _command_version(command: str, *arguments: str, cwd: Path) -> str:
             capture_output=True,
             text=True,
             cwd=cwd,
+            timeout=None if deadline is None else max(0.0, deadline - time.monotonic()),
         )
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except subprocess.TimeoutExpired as exc:
         raise RuntimeError(
-            f"failed to query the Rust toolchain with `{command} {' '.join(arguments)}`"
+            f"querying the Rust toolchain with `{command_line}` timed out"
+        ) from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        stderr = (
+            (exc.stderr or "").strip()
+            if isinstance(exc, subprocess.CalledProcessError)
+            else ""
+        )
+        raise RuntimeError(
+            f"failed to query the Rust toolchain with `{command_line}`"
+            + (f": {stderr}" if stderr else "")
         ) from exc
     return result.stdout.strip()
 
@@ -301,12 +393,15 @@ def _cache_root(cache_dir: Path | None) -> Path:
 
 
 def _cached_extension_path(
-    cache_root: Path, crate: _CrateSpec, fingerprint: str
+    cache_root: Path,
+    crate: _CrateSpec,
+    fingerprint: str,
+    extension_module: str | None = None,
 ) -> Path:
     extension_suffix = sysconfig.get_config_var("EXT_SUFFIX")
     if not extension_suffix:
         raise RuntimeError("Python did not report an EXT_SUFFIX for native extensions")
-    module_leaf = crate.python_module.rsplit(".", 1)[-1]
+    module_leaf = (extension_module or crate.python_module).rsplit(".", 1)[-1]
     return (
         cache_root
         / "artifacts"
@@ -317,17 +412,35 @@ def _cached_extension_path(
 
 
 @contextmanager
-def _filesystem_lock(path: Path) -> Iterator[None]:
+def _filesystem_lock(path: Path, deadline: float | None = None) -> Iterator[None]:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        if deadline is None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        else:
+            while True:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError(f"timed out waiting for {path}") from None
+                    time.sleep(0.1)
         try:
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def _cargo_build(crate: _CrateSpec, target_dir: Path) -> Path:
+def _cargo_build(
+    crate: _CrateSpec,
+    target_dir: Path,
+    *,
+    features: tuple[str, ...] | None = None,
+    build_environment: Mapping[str, str] | None = None,
+) -> Path:
+    if features is None:
+        features = crate.features
     target_dir.mkdir(parents=True, exist_ok=True)
     command = [
         "cargo",
@@ -337,10 +450,10 @@ def _cargo_build(crate: _CrateSpec, target_dir: Path) -> Path:
         "--package",
         crate.package,
     ]
-    if crate.features:
-        command.extend(("--features", ",".join(crate.features)))
+    if features:
+        command.extend(("--features", ",".join(features)))
 
-    environment = os.environ.copy()
+    environment = dict(os.environ if build_environment is None else build_environment)
     environment["CARGO_TARGET_DIR"] = os.fspath(target_dir)
     environment["PYO3_PYTHON"] = sys.executable
     logger.info("Building %s with `%s`", crate.python_module, " ".join(command))

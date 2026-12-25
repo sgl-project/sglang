@@ -30,7 +30,7 @@ import uuid
 from typing import TYPE_CHECKING, AsyncGenerator, List, Optional, Union
 
 from fastapi import Request, WebSocket
-from fastapi.responses import ORJSONResponse, Response, StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 
 from sglang.srt.entrypoints.openai.audio_chunking import split_audio_energy_aware
 from sglang.srt.entrypoints.openai.protocol import (
@@ -55,6 +55,8 @@ from sglang.srt.entrypoints.openai.streaming_asr import (
 )
 from sglang.srt.entrypoints.openai.transcription_adapters import resolve_adapter
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.runtime_context import get_serving
+from sglang.srt.utils.json_response import ORJSONResponse
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -74,7 +76,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         # Cap concurrent /v1/realtime sessions. The Semaphore is bound to the
         # event loop on first acquire (uvicorn's loop in normal serving).
         self._session_semaphore = asyncio.Semaphore(
-            tokenizer_manager.server_args.asr_max_concurrent_sessions
+            get_serving().asr_max_concurrent_sessions
         )
 
     def _request_id_prefix(self) -> str:
@@ -96,7 +98,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         else:
             sampling_params = self._adapter.build_sampling_params(request)
         adapted_request = GenerateReqInput(
-            text="",  # Empty text — the multimodal processor sets proper decoder/prompt tokens
+            text=self._adapter.build_prompt(request, self.tokenizer_manager.tokenizer),
             audio_data=request.audio_data,
             sampling_params=sampling_params,
             stream=request.stream,
@@ -118,7 +120,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
             # soundfile can't parse some containers (e.g. mp3 on older
             # libsndfile builds); fall back to a full decode.
             try:
-                from sglang.srt.utils import load_audio
+                from sglang.srt.multimodal.media_io import load_audio
 
                 audio = load_audio(audio_data, sr=16000, mono=True)
                 return audio.shape[-1] / 16000.0
@@ -335,7 +337,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         sampling_params = adapted_request.sampling_params
         assert isinstance(sampling_params, dict)
         chunk_request = GenerateReqInput(
-            text="",
+            text=adapted_request.text,
             audio_data=chunk_audio,
             sampling_params=dict(sampling_params),
             stream=stream,
@@ -498,11 +500,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         # the cumulative text. Always reconstruct cumulative text locally
         # so the rest of the loop (prefix parse + visible-buffer slice)
         # works uniformly under either mode.
-        incremental = getattr(
-            self.tokenizer_manager.server_args,
-            "incremental_streaming_output",
-            False,
-        )
+        incremental = get_serving().incremental_streaming_output
         cumulative_text = ""
 
         try:
@@ -613,11 +611,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
         model = request.model
         fused_mode = getattr(request, "_fused_autodetect", False)
         ts_variant = getattr(request, "_fused_ts_variant", False)
-        incremental = getattr(
-            self.tokenizer_manager.server_args,
-            "incremental_streaming_output",
-            False,
-        )
+        incremental = get_serving().incremental_streaming_output
 
         def _frame(delta: Optional[str], finish_reason: Optional[str] = None) -> str:
             chunk = TranscriptionStreamResponse(
@@ -762,6 +756,7 @@ class OpenAIServingTranscription(OpenAIServingBase):
                     is_last=is_last,
                     raw_request=raw_request,
                     routing_key=self.extract_routing_key(raw_request),
+                    rendered_text=adapted_request.text,
                 )
 
                 if delta:
@@ -811,6 +806,5 @@ class OpenAIServingTranscription(OpenAIServingBase):
             websocket,
             tokenizer_manager=self.tokenizer_manager,
             adapter=self._adapter,
-            server_args=self.tokenizer_manager.server_args,
             session_semaphore=self._session_semaphore,
         )

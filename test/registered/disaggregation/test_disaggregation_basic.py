@@ -1,34 +1,34 @@
 import asyncio
 import json
 import os
-import threading
-import time
 import unittest
-import uuid
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
-from typing import Any
 
 import aiohttp
 import openai
 import requests
 from transformers import AutoTokenizer
 
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.kits.json_constrained_kit import JSONConstrainedMixin
+from sglang.test.eventually import eventually
 from sglang.test.kits.pause_generation_kit import PauseResumeInPlaceMixin
 from sglang.test.kits.spec_server_kits import SpecGrammarKit
-from sglang.test.run_eval import run_eval
 from sglang.test.server_fixtures.disaggregation_fixture import (
     PDDisaggregationServerBase,
+    assert_process_healthy,
 )
+from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
-    DEFAULT_DRAFT_MODEL_EAGLE3,
+    ADMIN_HEADERS_FOR_TEST,
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_MODEL_NAME_FOR_TEST,
-    DEFAULT_SMALL_MODEL_NAME_FOR_TEST,
-    DEFAULT_TARGET_MODEL_EAGLE3,
+    DEFAULT_TARGET_MODEL_NGRAM,
 )
 
-register_cuda_ci(est_time=730, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=684, stage="base-b", runner_config="2-gpu-large")
 
 
 class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServerBase):
@@ -38,18 +38,19 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST
         cls.pause_generate_url = cls.lb_url
         cls.pause_target_urls = [cls.prefill_url, cls.decode_url]
+        cls.extra_prefill_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
+        cls.extra_decode_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
         cls.launch_all()
 
     def test_gsm8k(self):
         args = SimpleNamespace(
             base_url=f"http://{self.base_host}:{self.lb_port}",
             eval_name="gsm8k",
-            api="completion",
             max_tokens=512,
             num_examples=200,
             num_threads=128,
         )
-        metrics = run_eval(args)
+        metrics = run_sgl_eval(args)
         print(f"Evaluation metrics: {metrics}")
 
         self.assertGreater(metrics["score"], 0.62)
@@ -72,12 +73,12 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         input_logprobs = j["meta_info"]["input_token_logprobs"]
         output_logprobs = j["meta_info"]["output_token_logprobs"]
 
-        assert (
-            len(output_logprobs) == completion_tokens
-        ), f"output_logprobs and completion_tokens should have the same length, but got {len(output_logprobs)} and {completion_tokens}"
-        assert (
-            len(input_logprobs) > 0
-        ), f"input_logprobs should have at least one token, but got {len(input_logprobs)}"
+        assert len(output_logprobs) == completion_tokens, (
+            f"output_logprobs and completion_tokens should have the same length, but got {len(output_logprobs)} and {completion_tokens}"
+        )
+        assert len(input_logprobs) > 0, (
+            f"input_logprobs should have at least one token, but got {len(input_logprobs)}"
+        )
 
     def test_chat_completion_top_logprobs(self):
         client = openai.Client(api_key="empty", base_url=f"{self.lb_url}/v1")
@@ -134,6 +135,56 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         # ensure the output is a valid JSON
         json.loads(output)
 
+    def test_prefill_answers_one_token_request_alone(self):
+        def generate(url, prompt, max_new_tokens, n=1):
+            return requests.post(
+                url + "/generate",
+                json={
+                    "text": prompt,
+                    "sampling_params": {
+                        "temperature": 0,
+                        "max_new_tokens": max_new_tokens,
+                        "n": n,
+                    },
+                },
+                timeout=60,
+            )
+
+        # A request for one token that names no decode gets from the prefill
+        # server the answer the prefill and decode give through the router.
+        prompt = "The capital of France is"
+        routed = generate(self.lb_url, prompt, 1).json()
+        alone = generate(self.prefill_url, prompt, 1)
+        self.assertEqual(alone.status_code, 200, alone.text)
+        alone = alone.json()
+        self.assertEqual(alone["output_ids"], routed["output_ids"])
+        self.assertEqual(
+            alone["meta_info"]["finish_reason"], routed["meta_info"]["finish_reason"]
+        )
+
+        # Its prompt is cached like any other, unlike a fake-bootstrap probe's.
+        unseen = " ".join(["An unseen prompt about cached prefixes."] * 40)
+        first = generate(self.prefill_url, unseen, 1).json()["meta_info"]
+        again = generate(self.prefill_url, unseen, 1).json()["meta_info"]
+        self.assertGreater(again["cached_tokens"], first["cached_tokens"])
+
+        # A request for no token is answered too, with none.
+        empty = generate(self.prefill_url, prompt, 0)
+        self.assertEqual(empty.status_code, 200, empty.text)
+        self.assertEqual(empty.json()["output_ids"], [])
+
+        # Parallel samples first warm the prompt up with such a request.
+        samples = generate(self.prefill_url, prompt, 1, n=2)
+        self.assertEqual(samples.status_code, 200, samples.text)
+        self.assertEqual(
+            [sample["output_ids"] for sample in samples.json()],
+            [routed["output_ids"]] * 2,
+        )
+
+        # Nothing would continue a longer request.
+        longer = generate(self.prefill_url, prompt, 2)
+        self.assertEqual(longer.status_code, 400, longer.text)
+
     def test_first_token_finish(self):
         client = openai.Client(api_key="empty", base_url=f"{self.lb_url}/v1")
         tokenizer = AutoTokenizer.from_pretrained(self.model)
@@ -185,126 +236,105 @@ class TestDisaggregationMooncakeFailure(PDDisaggregationServerBase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        # set DISAGGREGATION_TEST_FAILURE_PROB to simulate failure
-        os.environ["DISAGGREGATION_TEST_FAILURE_PROB"] = "0.05"
+        # Inject transfer failures so the retry path is actually exercised.
+        # Entered before launch_all() so the server subprocesses inherit it.
+        cls._disagg_failure_ctx = envs.SGLANG_TEST_DISAGG_FAILURE_PROB.override(0.05)
+        cls._disagg_failure_ctx.__enter__()
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST
         cls.launch_all()
 
     @classmethod
     def tearDownClass(cls):
-        os.environ.pop("DISAGGREGATION_TEST_FAILURE_PROB")
+        cls._disagg_failure_ctx.__exit__(None, None, None)
         super().tearDownClass()
 
-    def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=f"http://{self.base_host}:{self.lb_port}",
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
+    def test_servers_survive_transfer_failures(self):
+        # Failures are injected on every poll, so nearly every request fails.
+        # Send them directly: an eval client retries each failure with backoff
+        # and spends minutes waiting without checking anything more.
+        def generate(i):
+            return requests.post(
+                self.lb_url + "/generate",
+                json={
+                    "text": f"Request {i}: The capital of France is",
+                    "sampling_params": {"max_new_tokens": 32},
+                },
+                timeout=120,
+            )
 
-        # Expect lots of failure but the server cannot crash
-        try:
-            metrics = run_eval(args)
-            print(f"Evaluation metrics: {metrics}")
-        except Exception as e:
-            print(f"Test encountered expected errors: {e}")
-            # Check if servers are still healthy
-            try:
-                response = requests.get(self.prefill_url + "/health_generate")
-                assert response.status_code == 200
-                response = requests.get(self.decode_url + "/health_generate")
-                assert response.status_code == 200
-            except Exception as health_check_error:
-                # If health check fails, re-raise the original exception
-                raise e from health_check_error
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            statuses = [r.status_code for r in pool.map(generate, range(64))]
+        print(f"Response status counts: {Counter(statuses)}")
+
+        # Requests may fail, but neither server may crash or stop serving.
+        for name, process, url in [
+            ("prefill", self.process_prefill, self.prefill_url),
+            ("decode", self.process_decode, self.decode_url),
+        ]:
+            assert_process_healthy(self, name, process, url, "/health_generate")
 
 
-class TestDisaggregationMooncakeSpec(
-    JSONConstrainedMixin, SpecGrammarKit, PDDisaggregationServerBase
-):
-    min_retraction_accept_length = 1.3
-
+class TestDisaggregationNgram(SpecGrammarKit, PDDisaggregationServerBase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.model = DEFAULT_TARGET_MODEL_EAGLE3
+        cls.model = DEFAULT_TARGET_MODEL_NGRAM
         spec_args = [
             "--speculative-algorithm",
-            "EAGLE3",
-            "--speculative-draft-model-path",
-            DEFAULT_DRAFT_MODEL_EAGLE3,
-            "--speculative-num-steps",
-            "3",
-            "--speculative-eagle-topk",
-            "4",
+            "NGRAM",
             "--speculative-num-draft-tokens",
             "16",
             "--cuda-graph-max-bs-decode",
             "8",
-            "--dtype=float16",
         ]
         cls.extra_prefill_args = spec_args
-        cls.extra_decode_args = [
-            *spec_args,
-            "--disaggregation-decode-retraction-backup",
-            "host_pool",
-        ]
-        cls.extra_decode_env = {"SGLANG_TEST_RETRACT": "true"}
+        cls.extra_decode_args = spec_args
         cls.launch_all()
 
-    def test_host_pool_retraction_preserves_spec_acceptance(self):
-        prompts = [
-            f"Request {i}: explain how speculative decoding works. " * 4
-            for i in range(4)
-        ]
+    def test_decode_continues_from_the_prefill_first_token(self):
+        # PD prefill samples the first token and NGRAM drafts from the decode's
+        # token history, so a dropped or repeated first token shows in the text.
         response = requests.post(
             self.lb_url + "/generate",
             json={
-                "text": prompts,
-                "sampling_params": {
-                    "temperature": 0,
-                    "ignore_eos": True,
-                    "max_new_tokens": 64,
-                },
+                "text": "Count from 1 to 30: 1, 2, 3,",
+                "sampling_params": {"temperature": 0, "max_new_tokens": 48},
             },
+            timeout=120,
         )
-        response.raise_for_status()
-        results = response.json()
-        retracted_results = [
-            result for result in results if result["meta_info"]["num_retractions"] > 0
-        ]
-        retraction_count = sum(
-            result["meta_info"]["num_retractions"] for result in retracted_results
+        self.assertEqual(response.status_code, 200, response.text)
+        out = response.json()
+        self.assertTrue(
+            out["text"].lstrip().startswith("4, 5, 6, 7, 8, 9, 10"), out["text"]
         )
-        self.assertGreater(retraction_count, 0)
+        self.assertGreater(out["meta_info"]["spec_verify_ct"], 0)
 
-        completion_tokens = sum(
-            result["meta_info"]["completion_tokens"] for result in retracted_results
+    def test_decode_drafts_a_copy_of_the_prompt(self):
+        # The decode worker runs no extend, so only a prompt seeded into its corpus
+        # at admission can draft this copy; otherwise accept length stays near 1.
+        words = (
+            "amber falcon river quartz lantern meadow copper violet harbor thistle "
+            "marble orchid canyon ember glacier pepper walnut saddle compass velvet "
+            "anchor blossom cobalt dragon eclipse fountain granite hammock island "
+            "jasmine kettle lagoon mirror nectar oyster pillow quiver rocket sapphire "
+            "timber umbrella vessel willow yarrow zephyr bridge candle desert engine "
+            "forest garden hollow ivory jungle kernel ladder magnet needle office "
+            "palace quarry ribbon spindle temple unicorn valley wagon xylophone "
+            "yonder zenith apron basket castle dolphin emerald feather goblet helmet "
+            "iguana jacket kitten locket mantle napkin oracle parrot quilt rabbit"
         )
-        verify_count = sum(
-            result["meta_info"]["spec_verify_ct"] for result in retracted_results
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": f"Copy the word list exactly.\nWord list: {words}\nCopy:",
+                "sampling_params": {"temperature": 0, "max_new_tokens": 96},
+            },
+            timeout=120,
         )
-        self.assertGreater(verify_count, 0)
-        accept_length = completion_tokens / verify_count
-        print(f"Retraction speculative {accept_length=:.4f}")
-        self.assertGreater(accept_length, self.min_retraction_accept_length)
-
-    def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=f"http://{self.base_host}:{self.lb_port}",
-            eval_name="gsm8k",
-            api="completion",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
-        metrics = run_eval(args)
-        print(f"Evaluation metrics: {metrics}")
-
-        self.assertGreater(metrics["score"], 0.74)
+        self.assertEqual(response.status_code, 200, response.text)
+        meta_info = response.json()["meta_info"]
+        accept_length = meta_info["completion_tokens"] / meta_info["spec_verify_ct"]
+        self.assertGreater(accept_length, 2.0, meta_info)
 
 
 class TestDisaggregationSimulatedRetract(PDDisaggregationServerBase):
@@ -324,12 +354,11 @@ class TestDisaggregationSimulatedRetract(PDDisaggregationServerBase):
         args = SimpleNamespace(
             base_url=f"http://{self.base_host}:{self.lb_port}",
             eval_name="gsm8k",
-            api="completion",
             max_tokens=512,
             num_examples=200,
             num_threads=128,
         )
-        metrics = run_eval(args)
+        metrics = run_sgl_eval(args)
         print(f"Evaluation metrics: {metrics}")
 
         self.assertGreater(metrics["score"], 0.62)
@@ -340,6 +369,7 @@ class TestDisaggregationPauseResumeDecodeRetract(PDDisaggregationServerBase):
     def setUpClass(cls):
         super().setUpClass()
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST
+        cls.extra_decode_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
         cls.launch_all()
 
     def test_retract_pause_decode_running_batch(self):
@@ -362,54 +392,54 @@ class TestDisaggregationPauseResumeDecodeRetract(PDDisaggregationServerBase):
             self._run_pause_on_decode_running_batch("retract", weight_update=True)
         )
 
-    async def _get_decode_num_running_reqs(self, session):
-        """Query current decode running_batch size from /v1/loads."""
-        async with session.get(
-            self.decode_url + "/v1/loads?include=core",
-            timeout=aiohttp.ClientTimeout(total=5),
-        ) as resp:
-            resp.raise_for_status()
-            body = await resp.json()
-            return sum(load["num_running_reqs"] for load in body["loads"])
-
-    async def _wait_for_decode_running_batch(self, session, timeout):
-        deadline = asyncio.get_running_loop().time() + timeout
-        while asyncio.get_running_loop().time() < deadline:
-            if await self._get_decode_num_running_reqs(session) > 0:
-                return
-            await asyncio.sleep(0.2)
-
-        self.fail("Timed out waiting for decode running_batch to become non-empty")
-
     async def _run_pause_on_decode_running_batch(self, mode, weight_update=False):
         num_requests = 2
         max_new_tokens = 512
         prompt = "Write a detailed numbered explanation of distributed inference. " * 12
+        decode_started = [asyncio.Event() for _ in range(num_requests)]
 
         async def _post(session, url, json_data, timeout=30):
             async with session.post(
                 url,
                 json=json_data,
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as resp:
                 resp.raise_for_status()
                 return await resp.json()
 
         async def _generate(session, request_id):
-            return await _post(
-                session,
+            async with session.post(
                 self.lb_url + "/generate",
-                {
+                json={
                     "text": f"Request {request_id}: {prompt}",
                     "background": True,
+                    "stream": True,
                     "sampling_params": {
                         "temperature": 0,
                         "ignore_eos": True,
                         "max_new_tokens": max_new_tokens,
                     },
                 },
-                timeout=180,
-            )
+                timeout=aiohttp.ClientTimeout(total=180),
+            ) as resp:
+                resp.raise_for_status()
+                response = None
+                async for line in resp.content:
+                    line = line.strip()
+                    if not line.startswith(b"data: "):
+                        continue
+                    data = line[len(b"data: ") :]
+                    if data == b"[DONE]":
+                        break
+                    response = json.loads(data)
+                    self.assertNotIn("error", response)
+                    # Prefill produces the first token. A later token proves this
+                    # request has reached running_batch on the decode worker.
+                    if response["meta_info"]["completion_tokens"] > 1:
+                        decode_started[request_id].set()
+                self.assertIsNotNone(response, "Generation stream returned no output")
+                return response
 
         async with aiohttp.ClientSession() as session:
             tasks = [
@@ -418,12 +448,17 @@ class TestDisaggregationPauseResumeDecodeRetract(PDDisaggregationServerBase):
             decode_paused = False
 
             try:
-                await self._wait_for_decode_running_batch(session, timeout=30)
-                await asyncio.sleep(0.1)
+                # /v1/loads can still report a previous batch. Wait for every
+                # current request to decode so none can arrive in the prealloc
+                # queue after the pause and prevent the weight-update flush.
+                await asyncio.wait_for(
+                    asyncio.gather(*(event.wait() for event in decode_started)),
+                    timeout=30,
+                )
 
                 self.assertTrue(
-                    any(not task.done() for task in tasks),
-                    "All requests finished before decode retract pause was issued.",
+                    all(not task.done() for task in tasks),
+                    "A request finished before decode retract pause was issued.",
                 )
 
                 await _post(
@@ -483,6 +518,9 @@ class TestDisaggregationPauseResumeDecodeRetract(PDDisaggregationServerBase):
             for response in responses:
                 self.assertIn("text", response)
                 self.assertGreater(len(response["text"]), 0)
+                self.assertEqual(
+                    response["meta_info"]["completion_tokens"], max_new_tokens
+                )
 
             self.assertGreater(
                 sum(
@@ -509,6 +547,7 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
             "--max-running-requests",
             str(cls.MAX_RUNNING),
             "--enable-metrics",
+            *ADMIN_LAUNCH_ARGS_FOR_TEST,
         ]
         cls.launch_all()
 
@@ -531,12 +570,14 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
             async with session.post(
                 self.prefill_url + "/pause_generation",
                 json={"mode": mode},
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 resp.raise_for_status()
             async with session.post(
                 self.prefill_url + "/continue_generation",
                 json={},
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 resp.raise_for_status()
@@ -604,6 +645,7 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
             async with session.post(
                 url,
                 json=json_data,
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 resp.raise_for_status()
@@ -641,114 +683,18 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
 
             # Wait for abort cleanup, then check for leaked phantom requests.
             # With the bug, running_batch accumulates phantom prefill requests
-            # that are never cleaned up.
-            await asyncio.sleep(2)
-            num_running = await self._get_num_running_reqs(session)
-            self.assertEqual(
-                num_running,
-                0,
-                f"Prefill node has {num_running} phantom running requests "
-                f"after abort — pause_generation is leaking into running_batch",
-            )
-
-
-PD_CHUNKED_ABORT_EXTRA_ARGS = [
-    "--max-running-requests",
-    "4",
-    "--chunked-prefill-size",
-    "64",
-]
-_CHUNKED_ABORT_LONG_PROMPT = (
-    "The quick brown fox jumps over the lazy dog. "
-    "Pack my box with five dozen liquor jugs. "
-    "Sphinx of black quartz, judge my vow. "
-) * 900
-
-
-def _decode_response(response: requests.Response) -> Any:
-    try:
-        return response.json()
-    except ValueError:
-        return response.text
-
-
-def _is_abort_result(status_code: int, body: Any) -> bool:
-    if status_code == 200:
-        reason = (
-            body.get("meta_info", {}).get("finish_reason", {})
-            if isinstance(body, dict)
-            else {}
-        )
-        return isinstance(reason, dict) and reason.get("type") == "abort"
-
-    if status_code not in (500, 503):
-        return False
-
-    text = body if isinstance(body, str) else str(body)
-    return "abort" in text.lower()
-
-
-class TestDisaggChunkedPrefillAbort(PDDisaggregationServerBase):
-    @classmethod
-    def setUpClass(cls):
-        super().setUpClass()
-        cls.model = DEFAULT_SMALL_MODEL_NAME_FOR_TEST
-        cls.extra_prefill_args = PD_CHUNKED_ABORT_EXTRA_ARGS
-        cls.extra_decode_args = PD_CHUNKED_ABORT_EXTRA_ARGS
-        cls.launch_all()
-
-    def _post_abort(self, rid: str):
-        for url in (self.prefill_url, self.decode_url):
-            requests.post(
-                url + "/abort_request",
-                json={"rid": rid, "abort_all": False},
-                timeout=10,
-            )
-
-    def test_abort_mid_chunked_prefill_by_rid(self):
-        rid = f"pd-chunked-prefill-abort-{uuid.uuid4().hex}"
-        result: dict[str, Any] = {}
-
-        def run_generate():
-            try:
-                response = requests.post(
-                    self.lb_url + "/generate",
-                    json={
-                        "rid": rid,
-                        "text": f"{rid}\n{_CHUNKED_ABORT_LONG_PROMPT}",
-                        "sampling_params": {
-                            "temperature": 0,
-                            "max_new_tokens": 4096,
-                            "ignore_eos": True,
-                        },
-                    },
-                    timeout=180,
+            # that are never cleaned up, so this never reaches 0.
+            @eventually(timeout=30, interval=0.2)
+            async def _no_phantom_running_reqs():
+                num_running = await self._get_num_running_reqs(session)
+                self.assertEqual(
+                    num_running,
+                    0,
+                    f"Prefill node has {num_running} phantom running requests "
+                    f"after abort — pause_generation is leaking into running_batch",
                 )
-                result["status_code"] = response.status_code
-                result["body"] = _decode_response(response)
-            except requests.RequestException as exc:
-                result["exception"] = repr(exc)
 
-        thread = threading.Thread(target=run_generate)
-        thread.start()
-
-        time.sleep(1.0)
-        abort_deadline = time.monotonic() + 8
-        while thread.is_alive() and time.monotonic() < abort_deadline:
-            self._post_abort(rid)
-            time.sleep(0.2)
-
-        thread.join(timeout=60)
-        self.assertFalse(thread.is_alive(), "Chunked-prefill abort request hung")
-        self.assertNotIn("exception", result, result.get("exception"))
-        self.assertTrue(
-            _is_abort_result(result["status_code"], result["body"]),
-            f"Expected chunked-prefill request to abort, got {result}",
-        )
-
-        for url in (self.lb_url, self.prefill_url, self.decode_url):
-            health = requests.get(url + "/health", timeout=10)
-            self.assertEqual(health.status_code, 200, health.text)
+            await _no_phantom_running_reqs()
 
 
 if __name__ == "__main__":

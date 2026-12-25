@@ -28,10 +28,11 @@ import torch
 from sglang.kernels.ops.mamba.mamba_state_indices_triton import (
     fused_replay_state_indices,
 )
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-a-jit-kernel-unit", runner_config="amd")
 
 # Guard tail appended to every buffer; must stay untouched by both paths.
 _GUARD = 8
@@ -49,13 +50,51 @@ def _reference_chain(
     out_buf: torch.Tensor,
     valid_bs: int,
     total_bs: int,
+    v2p: torch.Tensor = None,
 ) -> None:
     """Replicates the _replay_metadata reference ops, in order, in place."""
     req_pool_indices[valid_bs:total_bs] = 0
     mamba_indices = mapping[req_pool_indices[:total_bs]]
-    # static pool: _translate_mamba_indices is the identity
+    if v2p is not None:
+        # Unified pool: virtual->physical slot translate, and it runs BEFORE
+        # the padding sentinel -- captured kernels read physical ids.
+        mamba_indices = v2p[mamba_indices].to(torch.int32)
     mamba_indices[valid_bs:] = -1
     out_buf[: len(mamba_indices)].copy_(mamba_indices)
+
+
+def _make_requests(total_bs, gen):
+    # Production dtypes: req_pool_indices int64 (static replay buffer),
+    # req_index_to_mamba_index_mapping int32, state_indices_list int32.
+    req_pool = torch.randint(
+        0, _REQ_POOL_SIZE, (total_bs + _GUARD,), generator=gen, dtype=torch.int64
+    )
+    req_pool[total_bs:] = _GUARD_SENTINEL
+    mapping = torch.randint(
+        0, _MAMBA_POOL_SIZE, (_REQ_POOL_SIZE,), generator=gen, dtype=torch.int32
+    )
+    return req_pool, mapping
+
+
+def _run_pair(
+    req_ref, req_fused, out_ref, out_fused, mapping, valid_bs, total_bs, **options
+):
+    _reference_chain(
+        req_pool_indices=req_ref,
+        mapping=mapping,
+        out_buf=out_ref,
+        valid_bs=valid_bs,
+        total_bs=total_bs,
+        **options,
+    )
+    return fused_replay_state_indices(
+        req_pool_indices=req_fused,
+        mamba_index_mapping=mapping,
+        out_state_indices=out_fused,
+        valid_bs=valid_bs,
+        total_bs=total_bs,
+        **options,
+    )
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA (triton kernel)")
@@ -65,15 +104,7 @@ class TestFusedReplayStateIndices(CustomTestCase):
         gen = torch.Generator(device="cpu").manual_seed(seed)
         valid_bs = total_bs - num_padding
 
-        # Production dtypes: req_pool_indices int64 (static replay buffer),
-        # req_index_to_mamba_index_mapping int32, state_indices_list int32.
-        req_pool = torch.randint(
-            0, _REQ_POOL_SIZE, (total_bs + _GUARD,), generator=gen, dtype=torch.int64
-        )
-        req_pool[total_bs:] = _GUARD_SENTINEL
-        mapping = torch.randint(
-            0, _MAMBA_POOL_SIZE, (_REQ_POOL_SIZE,), generator=gen, dtype=torch.int32
-        )
+        req_pool, mapping = _make_requests(total_bs, gen)
         out = torch.full((total_bs + _GUARD,), _OUT_POISON, dtype=torch.int32)
 
         req_pool_ref = req_pool.to(device)
@@ -82,19 +113,14 @@ class TestFusedReplayStateIndices(CustomTestCase):
         out_ref = out.to(device)
         out_fused = out.to(device)
 
-        _reference_chain(
-            req_pool_indices=req_pool_ref,
-            mapping=mapping_dev,
-            out_buf=out_ref,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
-        )
-        returned = fused_replay_state_indices(
-            req_pool_indices=req_pool_fused,
-            mamba_index_mapping=mapping_dev,
-            out_state_indices=out_fused,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
+        returned = _run_pair(
+            req_pool_ref,
+            req_pool_fused,
+            out_ref,
+            out_fused,
+            mapping_dev,
+            valid_bs,
+            total_bs,
         )
         torch.cuda.synchronize()
 
@@ -139,21 +165,70 @@ class TestFusedReplayStateIndices(CustomTestCase):
                 f"{name} guard tail clobbered ({case}): {buf[total_bs:].tolist()}",
             )
 
-    def test_matrix(self):
-        # Non-power-of-two sizes (7, 33) exercise the BS_UPPER in_range mask;
-        # num_padding sweeps none / one / half / all-but-one padded rows.
-        for total_bs in (1, 2, 7, 32, 33):
-            paddings = sorted(
-                {0, 1, total_bs // 2, total_bs - 1} & set(range(total_bs))
-            )
+    def _run_v2p_case(self, total_bs: int, num_padding: int, seed: int) -> None:
+        """Same equivalence, with the unified pool's virtual slot ids.
+
+        The mapping yields VIRTUAL slots there and the kernel folds the v2p
+        gather in, so the two must still agree element for element.
+        """
+        device = torch.device("cuda")
+        gen = torch.Generator(device="cpu").manual_seed(seed + 1000)
+        valid_bs = total_bs - num_padding
+
+        req_pool, mapping = _make_requests(total_bs, gen)
+        # Scrambled table with a tombstone, so a skipped gather cannot pass.
+        v2p = torch.randperm(_MAMBA_POOL_SIZE + 1, generator=gen).to(torch.int64)
+        v2p[7] = -1
+        out = torch.full((total_bs + _GUARD,), _OUT_POISON, dtype=torch.int32)
+
+        req_ref, req_fused = req_pool.clone().to(device), req_pool.clone().to(device)
+        out_ref, out_fused = out.clone().to(device), out.clone().to(device)
+        mapping_d, v2p_d = mapping.to(device), v2p.to(device)
+
+        returned = _run_pair(
+            req_ref,
+            req_fused,
+            out_ref,
+            out_fused,
+            mapping_d,
+            valid_bs,
+            total_bs,
+            v2p=v2p_d,
+        )
+        case = f"v2p {total_bs=} {num_padding=} {seed=}"
+        self.assertTrue(
+            torch.equal(out_ref[:total_bs], out_fused[:total_bs]),
+            f"state indices mismatch ({case}):\n"
+            f"  ref   {out_ref[:total_bs].tolist()}\n"
+            f"  fused {out_fused[:total_bs].tolist()}",
+        )
+        self.assertTrue(torch.equal(returned, out_fused[:total_bs]), case)
+        self.assertTrue(
+            torch.equal(req_pool_ref_tail := req_ref[total_bs:], req_fused[total_bs:]),
+            f"guard tail diverged ({case}): {req_pool_ref_tail.tolist()}",
+        )
+        self.assertTrue(
+            (out_fused[total_bs:] == _OUT_POISON).all(),
+            f"out guard tail clobbered ({case})",
+        )
+
+    def _run_matrix(self, run_case, sizes, seeds):
+        for total_bs in sizes:
+            paddings = sorted({0, 1, total_bs // 2, total_bs - 1, total_bs})
             for num_padding in paddings:
-                for seed in (0, 1, 2):
+                for seed in seeds:
                     with self.subTest(
                         total_bs=total_bs, num_padding=num_padding, seed=seed
                     ):
-                        self._run_case(
-                            total_bs=total_bs, num_padding=num_padding, seed=seed
-                        )
+                        run_case(total_bs=total_bs, num_padding=num_padding, seed=seed)
+
+    def test_v2p_matrix(self):
+        self._run_matrix(self._run_v2p_case, (1, 7, 32, 33, 63, 64, 65, 129), (0, 1))
+
+    def test_matrix(self):
+        # Non-power-of-two sizes (7, 33) exercise the BS_UPPER in_range mask;
+        # num_padding also covers fully padded batches and both sides of the 64-row floor.
+        self._run_matrix(self._run_case, (1, 2, 7, 32, 33, 63, 64, 65, 129), (0, 1, 2))
 
     def test_shared_mamba_slots(self):
         # Multiple requests mapping to the same mamba slot (mapping is not
@@ -169,19 +244,8 @@ class TestFusedReplayStateIndices(CustomTestCase):
         out_ref, out_fused = out.to(device), out.to(device)
         mapping_dev = mapping_const.to(device)
 
-        _reference_chain(
-            req_pool_indices=req_ref,
-            mapping=mapping_dev,
-            out_buf=out_ref,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
-        )
-        fused_replay_state_indices(
-            req_pool_indices=req_fused,
-            mamba_index_mapping=mapping_dev,
-            out_state_indices=out_fused,
-            valid_bs=valid_bs,
-            total_bs=total_bs,
+        _run_pair(
+            req_ref, req_fused, out_ref, out_fused, mapping_dev, valid_bs, total_bs
         )
         torch.cuda.synchronize()
         self.assertTrue(torch.equal(out_ref, out_fused))

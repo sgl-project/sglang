@@ -1,5 +1,8 @@
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from itertools import pairwise
+from numbers import Integral
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
 
@@ -8,33 +11,213 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.attention_backend i
     AttentionImpl,
     AttentionMetadata,
     AttentionMetadataBuilder,
+    trailing_padding_used_len,
 )
-from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+)
+from sglang.multimodal_gen.runtime.platforms import (
+    AttentionBackendEnum,
+    current_platform,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+if current_platform.is_npu():
+    from sgl_kernel_npu.operators.attention import fused_infer_attention_score
 
 logger = init_logger(__name__)
 
+if TYPE_CHECKING:
+    from sglang.multimodal_gen.runtime.server_args.server_args import ServerArgs
 
-@dataclass
+
+def load_mindiesd_quant_attention() -> Callable[..., torch.Tensor]:
+    """Load the optional SDK and check its public quantized attention API."""
+    try:
+        from mindiesd import quant_attention
+    except ImportError as error:
+        raise ImportError(
+            "Quantized Ascend FA requires a MindIE-SD build exposing the public "
+            "quant_attention API and its native operators. Install a "
+            "compatible MindIE-SD, torch_npu and CANN build."
+        ) from error
+    if not callable(quant_attention):
+        raise ImportError("mindiesd.quant_attention must be callable")
+    return quant_attention
+
+
+def _packed_boundaries(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: Sequence[int] | None,
+    total_tokens: int,
+    name: str,
+) -> tuple[int, ...]:
+    if cu_seqlens is None:
+        raise ValueError(f"{name} is required for NPU packed attention")
+    if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (
+        torch.int32,
+        torch.int64,
+    ):
+        raise ValueError(f"{name} must be a 1D int32 or int64 tensor")
+    if cu_seqlens_host is not None and len(cu_seqlens_host) != cu_seqlens.numel():
+        raise ValueError(f"{name} and its host copy must have the same length")
+
+    boundaries = tuple(
+        int(value)
+        for value in (
+            cu_seqlens.tolist() if cu_seqlens_host is None else cu_seqlens_host
+        )
+    )
+    if len(boundaries) < 2 or boundaries[0] != 0:
+        raise ValueError(f"{name} must start with 0 and contain at least one sequence")
+    if boundaries[-1] != total_tokens:
+        raise ValueError(
+            f"{name} must end at the packed token count {total_tokens}, "
+            f"got {boundaries[-1]}"
+        )
+    if any(stop < start for start, stop in pairwise(boundaries)):
+        raise ValueError(f"{name} must be non-decreasing")
+    return boundaries
+
+
+def fused_infer_attention_varlen(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    *,
+    cu_seqlens_q_host: Sequence[int] | None = None,
+    cu_seqlens_k_host: Sequence[int] | None = None,
+    softmax_scale: float | None = None,
+    return_softmax_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    tensors = {"q": q, "k": k, "v": v}
+    invalid_layouts = [name for name, tensor in tensors.items() if tensor.ndim != 3]
+    if invalid_layouts:
+        raise ValueError(
+            "NPU packed attention requires q, k, and v in [T, N, D] layout; "
+            f"invalid tensors: {', '.join(invalid_layouts)}"
+        )
+    invalid_devices = [
+        name
+        for name, tensor in tensors.items()
+        if tensor.device.type != "npu" or tensor.device != q.device
+    ]
+    if invalid_devices:
+        raise ValueError(
+            "NPU packed attention requires q, k, and v on the same NPU; "
+            f"invalid tensors: {', '.join(invalid_devices)}"
+        )
+    if not (q.dtype == k.dtype == v.dtype):
+        raise ValueError(
+            "NPU packed attention requires q, k, and v with the same dtype"
+        )
+    if k.shape[:2] != v.shape[:2]:
+        raise ValueError(
+            "NPU packed attention requires matching K/V token and head counts"
+        )
+    if q.shape[-1] != k.shape[-1]:
+        raise ValueError("NPU packed attention requires matching Q/K head dimensions")
+
+    q_boundaries = _packed_boundaries(
+        cu_seqlens_q, cu_seqlens_q_host, q.shape[0], "cu_seqlens_q"
+    )
+    k_boundaries = _packed_boundaries(
+        cu_seqlens_k, cu_seqlens_k_host, k.shape[0], "cu_seqlens_k"
+    )
+    if len(q_boundaries) != len(k_boundaries):
+        raise ValueError("cu_seqlens_q and cu_seqlens_k must describe the same batch")
+
+    q_nonempty = [stop > start for start, stop in pairwise(q_boundaries)]
+    k_nonempty = [stop > start for start, stop in pairwise(k_boundaries)]
+    if q_nonempty != k_nonempty:
+        raise NotImplementedError(
+            "NPU packed attention does not support a sequence that is empty only "
+            "on the query or key/value side"
+        )
+    actual_seq_lengths = [
+        stop for stop, nonempty in zip(q_boundaries[1:], q_nonempty) if nonempty
+    ]
+    actual_seq_lengths_kv = [
+        stop for stop, nonempty in zip(k_boundaries[1:], k_nonempty) if nonempty
+    ]
+    if not actual_seq_lengths:
+        output = torch.empty_like(q)
+        if return_softmax_lse:
+            lse = torch.empty(
+                (q.shape[1], q.shape[0]), dtype=torch.float32, device=q.device
+            )
+            return output, lse
+        return output
+
+    if not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous()):
+        if q.shape == k.shape == v.shape:
+            q, k, v = torch.stack((q, k, v), dim=0).unbind(0)
+        else:
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+
+    output, lse = fused_infer_attention_score(
+        q,
+        k,
+        v,
+        num_heads=q.shape[1],
+        num_key_value_heads=k.shape[1],
+        scale=q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale,
+        input_layout="TND",
+        actual_seq_lengths=actual_seq_lengths,
+        actual_seq_lengths_kv=actual_seq_lengths_kv,
+        softmax_lse_flag=return_softmax_lse,
+    )
+    if not return_softmax_lse:
+        return output
+    if lse.shape != (q.shape[0], q.shape[1], 1):
+        raise RuntimeError(
+            "Unexpected Ascend TND softmax LSE shape: "
+            f"expected {(q.shape[0], q.shape[1], 1)}, got {tuple(lse.shape)}"
+        )
+    return output, lse.squeeze(-1).transpose(0, 1).contiguous()
+
+
+@dataclass(frozen=True)
 class AscendFAMetadata:
-    pass
+    precision: str | None = None
+    fp8_fa_mode: str | None = "HIGH_PRECISION"
+    head_chunk_size: int = 4
+    qk_rotation: bool | None = None
 
 
 class AscendFAMetadataBuilder(AttentionMetadataBuilder):
-    def __init__(self) -> None:
-        pass
-
-    def prepare(self) -> None:
-        pass
-
     def build(
         self,
+        attention_backend_config: dict | None = None,
+        ring_degree: int = 1,
         **kwargs: dict[str, Any],
-    ) -> AttentionMetadata:
-        return AscendFAMetadata()
+    ) -> AscendFAMetadata:
+        config = attention_backend_config or {}
+        precision = config.get("precision")
+        if "precision" in config and (not isinstance(precision, str) or not precision):
+            raise ValueError("precision must be a non-empty string")
+        if "fp8_fa_mode" in config and precision != "fp8":
+            raise ValueError("fp8_fa_mode is only supported with precision=fp8")
+        if "qk_rotation" in config and not isinstance(config["qk_rotation"], bool):
+            raise ValueError("qk_rotation must be a boolean")
+        if precision not in (None, "bf16") and ring_degree > 1:
+            raise ValueError("Quantized Ascend FA does not support Ring/LSE")
+        return AscendFAMetadata(
+            precision=precision,
+            fp8_fa_mode=config.get("fp8_fa_mode", "HIGH_PRECISION"),
+            head_chunk_size=config.get("head_chunk_size", 4),
+            qk_rotation=config.get("qk_rotation"),
+        )
 
 
 class AscendFABackend(AttentionBackend):
+    @staticmethod
+    def prepare_for_server_args(server_args: "ServerArgs") -> None:
+        config = server_args.attention_backend_config or {}
+        if config.get("precision") not in (None, "bf16"):
+            load_mindiesd_quant_attention()
 
     @staticmethod
     def get_enum() -> AttentionBackendEnum:
@@ -45,11 +228,11 @@ class AscendFABackend(AttentionBackend):
         return AscendFAImpl
 
     @staticmethod
-    def get_metadata_cls() -> type["AttentionMetadata"]:
-        raise NotImplementedError
+    def get_metadata_cls() -> type["AscendFAMetadata"]:
+        return AscendFAMetadata
 
     @staticmethod
-    def get_builder_cls() -> type["AttentionMetadataBuilder"]:
+    def get_builder_cls() -> type["AscendFAMetadataBuilder"]:
         return AscendFAMetadataBuilder
 
     @classmethod
@@ -60,6 +243,7 @@ class AscendFABackend(AttentionBackend):
 
 
 class AscendFAImpl(AttentionImpl):
+    """Ascend FA with an optional MindIE-SD quantized attention delegate."""
 
     def __init__(
         self,
@@ -73,6 +257,51 @@ class AscendFAImpl(AttentionImpl):
     ) -> None:
         self.causal = causal
         self.softmax_scale = softmax_scale
+        self._head_size = head_size
+        self._extra_impl_args = extra_impl_args
+        self._sd_metadata = None
+        self._sd_executor = None
+        self._is_cross_attention = bool(
+            extra_impl_args.get("is_cross_attention", False)
+        )
+
+    def _resolve_metadata(self, attn_metadata) -> AscendFAMetadata | None:
+        if self._is_cross_attention:
+            return None
+        if attn_metadata is None:
+            context = get_forward_context_or_none()
+            attn_metadata = context.attn_metadata if context is not None else None
+        return attn_metadata if isinstance(attn_metadata, AscendFAMetadata) else None
+
+    def _get_sd_executor(self, metadata: AscendFAMetadata | None):
+        if metadata is None or metadata.precision in (None, "bf16"):
+            return None
+        if metadata != self._sd_metadata:
+            config = {
+                "precision": metadata.precision,
+                "head_chunk_size": metadata.head_chunk_size,
+            }
+            if metadata.precision == "fp8":
+                config["fp8_fa_mode"] = metadata.fp8_fa_mode
+            if metadata.qk_rotation is not None:
+                config["qk_rotation"] = metadata.qk_rotation
+            executor = AscendQuantAttention(
+                config,
+                head_size=self._head_size,
+                softmax_scale=self.softmax_scale,
+                causal=self.causal,
+                **self._extra_impl_args,
+            )
+            self._sd_executor = executor
+            self._sd_metadata = metadata
+        return self._sd_executor
+
+    def supports_graph_capture(
+        self, attn_metadata: AttentionMetadata | None = None
+    ) -> bool:
+        """Capture native dense FA in NPUGraph and keep MindIE-SD attention eager."""
+        metadata = self._resolve_metadata(attn_metadata)
+        return self._get_sd_executor(metadata) is None
 
     def forward(
         self,
@@ -82,18 +311,27 @@ class AscendFAImpl(AttentionImpl):
         attn_metadata: AttentionMetadata,
         return_softmax_lse: bool = False,
     ) -> torch.Tensor:
+        metadata = self._resolve_metadata(attn_metadata)
+        executor = self._get_sd_executor(metadata)
+        if executor is not None:
+            if return_softmax_lse:
+                raise NotImplementedError(
+                    "MindIE-SD attention does not return softmax LSE"
+                )
+            return executor.forward(query, key, value)
+
         mask = None
         num_heads, num_key_value_heads = query.shape[2], key.shape[2]
         if self.causal:
             seq_len = query.shape[1]
             mask = torch.triu(
                 torch.ones(seq_len, seq_len, device=query.device), diagonal=1
-            ).bool()
+            ).bool()[None]
         # transpose to bs, heads, seq_len, head_dim
         query = query.transpose(1, 2)
-        key = key.transpose(1, 2)
-        value = value.transpose(1, 2)
-        output, lse = torch.ops.npu.npu_fused_infer_attention_score(
+        key = key.transpose(1, 2).contiguous()
+        value = value.transpose(1, 2).contiguous()
+        output, lse = fused_infer_attention_score(
             query,
             key,
             value,
@@ -106,5 +344,310 @@ class AscendFAImpl(AttentionImpl):
         )
         output = output.transpose(1, 2)
         if return_softmax_lse:
-            return output, lse
+            return output, lse.squeeze(-1)
         return output
+
+    def forward_varlen(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
+        attn_metadata: AscendFAMetadata | None = None,
+    ) -> torch.Tensor:
+        metadata = self._resolve_metadata(attn_metadata)
+        executor = self._get_sd_executor(metadata)
+        if executor is not None:
+            return executor.forward_varlen(
+                query,
+                key,
+                value,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                cu_seqlens_host=cu_seqlens_host,
+            )
+
+        del max_seqlen
+        if self.causal:
+            bounds = (
+                cu_seqlens_host
+                if cu_seqlens_host is not None
+                else tuple(int(item) for item in cu_seqlens.tolist())
+            )
+            output = torch.empty_like(query)
+            for start, stop in pairwise(bounds):
+                if start == stop:
+                    continue
+                segment = self.forward(
+                    query[start:stop].unsqueeze(0),
+                    key[start:stop].unsqueeze(0),
+                    value[start:stop].unsqueeze(0),
+                    attn_metadata,
+                )
+                output[start:stop].copy_(segment[0])
+            return output
+
+        return fused_infer_attention_varlen(
+            query,
+            key,
+            value,
+            cu_seqlens,
+            cu_seqlens,
+            cu_seqlens_q_host=cu_seqlens_host,
+            cu_seqlens_k_host=cu_seqlens_host,
+            softmax_scale=self.softmax_scale,
+        )
+
+    def forward_ring_kv_chunk(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run one Ascend TND ring chunk and return LSE in ``[H, Tq]``."""
+        metadata = self._resolve_metadata(None)
+        if metadata is not None and metadata.precision not in (None, "bf16"):
+            raise NotImplementedError("MindIE-SD attention does not support Ring/LSE")
+        cu_seqlens_q = torch.tensor(
+            [0, query.shape[0]], dtype=torch.int32, device=query.device
+        )
+        cu_seqlens_k = torch.tensor(
+            [0, key.shape[0]], dtype=torch.int32, device=key.device
+        )
+        return fused_infer_attention_varlen(
+            query,
+            key,
+            value,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            cu_seqlens_q_host=(0, query.shape[0]),
+            cu_seqlens_k_host=(0, key.shape[0]),
+            softmax_scale=self.softmax_scale,
+            return_softmax_lse=True,
+        )
+
+
+class AscendQuantAttention:
+    """Internal MindIE-SD FP8/MXFP8/MXFP4 implementation for Ascend FA."""
+
+    _rot_matrices: ClassVar[dict[int, torch.Tensor]] = {}
+
+    def __init__(
+        self,
+        config: dict,
+        *,
+        head_size: int,
+        causal: bool,
+        softmax_scale: float | None,
+        **extra_impl_args,
+    ) -> None:
+        if causal:
+            raise ValueError("Quantized Ascend FA does not support causal attention")
+        if extra_impl_args.get("dropout_p", 0.0):
+            raise ValueError("Quantized Ascend FA does not support attention dropout")
+        self.precision = config["precision"]
+        if not isinstance(self.precision, str) or not self.precision:
+            raise ValueError("precision must be a non-empty string")
+        # SD owns supported precisions, mode normalization and mode/head-size
+        # constraints. Only reject options that this adapter would not forward.
+        self.fp8_fa_mode = None
+        if self.precision == "fp8":
+            self.fp8_fa_mode = config.get("fp8_fa_mode", "HIGH_PRECISION")
+        elif "fp8_fa_mode" in config:
+            raise ValueError("fp8_fa_mode is only supported with precision=fp8")
+        self.head_chunk_size = config.get("head_chunk_size", 4)
+        if (
+            isinstance(self.head_chunk_size, bool)
+            or not isinstance(self.head_chunk_size, Integral)
+            or self.head_chunk_size < 0
+        ):
+            raise ValueError("head_chunk_size must be a non-negative integer")
+        # Resolve checkpoint buffers at execution time, after loading and offload.
+        self._get_rotation_buffer = extra_impl_args.get("get_rotation_buffer")
+        self.qk_rotation = config.get("qk_rotation", self._get_rotation_buffer is None)
+        if not isinstance(self.qk_rotation, bool):
+            raise ValueError("qk_rotation must be a boolean")
+        if self._get_rotation_buffer is not None and self.qk_rotation:
+            raise ValueError("qk_rotation=true conflicts with offline Q/K rotation")
+
+        self.head_size = head_size
+        self.softmax_scale = head_size**-0.5 if softmax_scale is None else softmax_scale
+        self.packed_trailing_padding = bool(
+            extra_impl_args.get("packed_trailing_padding", False)
+        )
+        self._rot_device: torch.Tensor | None = None
+        if self.qk_rotation:
+            self._ensure_rot_matrix(head_size)
+        self._quant_attention = load_mindiesd_quant_attention()
+        logger.info_once(
+            f"Using Ascend FA: provider=mindiesd, precision={self.precision}, "
+            f"fp8_fa_mode={self.fp8_fa_mode}, qk_rotation={self.qk_rotation}, "
+            f"head_chunk_size={self.head_chunk_size}"
+        )
+
+    @classmethod
+    def _ensure_rot_matrix(cls, head_size: int) -> None:
+        if head_size not in cls._rot_matrices:
+            # Build a deterministic orthogonal rotation without changing the global RNG.
+            generator = torch.Generator(device="cpu").manual_seed(42)
+            rotation, _ = torch.linalg.qr(
+                torch.randn(
+                    head_size,
+                    head_size,
+                    generator=generator,
+                    device="cpu",
+                    dtype=torch.float32,
+                )
+            )
+            cls._rot_matrices[head_size] = rotation
+
+    def _get_rotation(self, query: torch.Tensor) -> torch.Tensor | None:
+        if not self.qk_rotation:
+            return None
+        if (
+            self._rot_device is None
+            or self._rot_device.device != query.device
+            or self._rot_device.dtype != query.dtype
+        ):
+            self._rot_device = self._rot_matrices[self.head_size].to(
+                device=query.device, dtype=query.dtype
+            )
+        return self._rot_device
+
+    def _validate_adapter_inputs(self, query, key, value, *, ndim: int) -> None:
+        # Validate only the adapter's layout/configuration and slicing contract.
+        # SD owns dtype, device, GQA and K/V shape validation for each native call.
+        layout = "BSND" if ndim == 4 else "TND"
+        if any(t.ndim != ndim for t in (query, key, value)):
+            raise ValueError(f"MindIE-SD attention requires {layout} Q/K/V")
+        if query.shape[-1] != self.head_size:
+            raise ValueError("Query head dimension must match configured head_size")
+        # Check before slicing: extra K/V batches or tokens would otherwise be
+        # discarded, hiding the mismatch from the public SD entry point.
+        if any(t.shape[0] != query.shape[0] for t in (key, value)):
+            raise ValueError("Q/K/V batch sizes or packed token counts must match")
+
+    def _forward_dense(self, query, key, value) -> torch.Tensor:
+        # Match native Ascend FA's MHA head chunking. Preserve SDK handling of
+        # GQA and invalid K/V head counts instead of slicing away mismatches.
+        if (
+            0 < self.head_chunk_size < query.shape[2]
+            and query.shape[2] == key.shape[2] == value.shape[2]
+        ):
+            return torch.cat(
+                [
+                    self._run_attention(q, k, v)
+                    for q, k, v in zip(
+                        query.split(self.head_chunk_size, dim=2),
+                        key.split(self.head_chunk_size, dim=2),
+                        value.split(self.head_chunk_size, dim=2),
+                    )
+                ],
+                dim=2,
+            )
+        return self._run_attention(query, key, value)
+
+    def _run_attention(self, query, key, value) -> torch.Tensor:
+        if self._get_rotation_buffer is not None:
+            q_rot = self._get_rotation_buffer("q_rot").to(query)
+            k_rot = self._get_rotation_buffer("k_rot").to(key)
+        else:
+            q_rot = k_rot = self._get_rotation(query)
+        options = {}
+        if self.precision == "fp8":
+            options["fp8_fa_mode"] = self.fp8_fa_mode
+        # SD applies rotation exactly once, before quantization. Preserve its
+        # output dtype, including the current MXFP4 kernel's BF16 output.
+        return self._quant_attention(
+            query,
+            key,
+            value,
+            precision=self.precision,
+            layout="BSND",
+            scale=self.softmax_scale,
+            q_rot=q_rot,
+            k_rot=k_rot,
+            pre_tokens=2147483647,
+            next_tokens=2147483647,
+            **options,
+        )
+
+    def forward(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+    ) -> torch.Tensor:
+        self._validate_adapter_inputs(query, key, value, ndim=4)
+        # FP8 requires B=1. MXFP8 groups V over flattened B*S, so isolate
+        # batches unless their sequence boundaries are aligned to 64 tokens.
+        split_batch = self.precision == "fp8" or (
+            self.precision == "mxfp8" and key.shape[1] % 64 != 0
+        )
+        # Send zero-batch inputs to SD validation instead of torch.cat([]).
+        if not split_batch or query.shape[0] <= 1:
+            return self._forward_dense(query, key, value)
+        return torch.cat(
+            [
+                self._forward_dense(query[i : i + 1], key[i : i + 1], value[i : i + 1])
+                for i in range(query.shape[0])
+            ],
+            dim=0,
+        )
+
+    def forward_varlen(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor,
+        max_seqlen: int,
+        cu_seqlens_host: tuple[int, ...] | None = None,
+    ) -> torch.Tensor:
+        self._validate_adapter_inputs(query, key, value, ndim=3)
+        if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64):
+            raise ValueError("cu_seqlens must be a 1D int32 or int64 tensor")
+        bounds = (
+            tuple(cu_seqlens.tolist()) if cu_seqlens_host is None else cu_seqlens_host
+        )
+        if (
+            len(bounds) < 2
+            or len(bounds) != cu_seqlens.numel()
+            or any(isinstance(x, bool) or not isinstance(x, Integral) for x in bounds)
+            or bounds[0] != 0
+            or bounds[-1] != query.shape[0]
+            or any(start > stop for start, stop in zip(bounds[:-1], bounds[1:]))
+        ):
+            raise ValueError("cu_seqlens must monotonically cover all packed tokens")
+        if (
+            isinstance(max_seqlen, bool)
+            or not isinstance(max_seqlen, Integral)
+            or max_seqlen < 0
+        ):
+            raise ValueError("max_seqlen must be a non-negative integer")
+        if self.packed_trailing_padding:
+            used = trailing_padding_used_len(query.shape[0], max_seqlen, bounds)
+            if used is not None:
+                bounds = (0, used)
+        if any(
+            stop - start > max_seqlen for start, stop in zip(bounds[:-1], bounds[1:])
+        ):
+            raise ValueError("Packed sequence length exceeds max_seqlen")
+
+        output = None
+        for start, stop in zip(bounds[:-1], bounds[1:]):
+            if start == stop:
+                continue
+            segment = self._forward_dense(
+                query[start:stop].unsqueeze(0),
+                key[start:stop].unsqueeze(0),
+                value[start:stop].unsqueeze(0),
+            )
+            if output is None:
+                output = segment.new_zeros(query.shape)
+            output[start:stop].copy_(segment[0])
+        return torch.zeros_like(query) if output is None else output

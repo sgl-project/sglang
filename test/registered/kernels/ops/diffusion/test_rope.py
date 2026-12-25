@@ -7,12 +7,12 @@ Two families with different oracles:
   sgl_kernel RoPE).  In the default mode the two differ by about one bf16
   rounding step, so those cases use a tolerance; with
   ``round_norm_before_rope=True`` the fused kernel reproduces the split
-  rounding exactly and ``torch.equal`` applies.
-The LTX-2 split-RoPE kernel lives in ``test_rope_ltx2.py``: it is validated on
-B200 and registered on that lane alone, which the cases here cannot share --
-their oracle is the *split* baseline (a separate qknorm kernel plus sgl_kernel
-or FlashInfer RoPE), whose dispatch differs on Blackwell, so the bit-exact
-assertions below do not hold there.
+  rounding exactly and ``torch.equal`` applies. Full-width interleaved caches
+  use the Diffusers float32 RoPE chain as their oracle.
+The LTX-2 split-RoPE kernel lives in ``test_rope_ltx2.py``.
+
+Anima split-half RoPE is compared against its FP32 eager expression, with
+exact equality after the final FP16/BF16 cast.
 """
 
 import itertools
@@ -24,13 +24,17 @@ import triton
 
 from sglang.kernels.jit.utils import get_ci_test_range
 from sglang.kernels.ops.diffusion import (
+    apply_ltx2_split_rotary_emb,
     can_use_fused_inplace_qknorm_rope,
+    can_use_fused_rope_rotate_half_fp32,
     fused_inplace_qknorm_rope,
     fused_qknorm_rope_pack_kv,
+    fused_rope_rotate_half_fp32,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=44, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=18, stage="base-b-kernel-unit", runner_config="1-gpu-small")
+register_cuda_ci(est_time=18, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 # Nightly is not redundant: it sets SGLANG_JIT_KERNEL_RUN_FULL_TESTS=1, which
 # expands the get_ci_test_range sweeps below.
 register_cuda_ci(est_time=220, stage="nightly", runner_config="1-gpu-large")
@@ -114,11 +118,10 @@ def test_qknorm_rope_rejects_unsupported_dtypes() -> None:
     )
 
 
-BS_LIST = [2**n for n in range(13)]
-BS_LIST += [x + 1 for x in BS_LIST]
-BS_LIST = get_ci_test_range(BS_LIST, [1, 9, 129, 257, 2049, 4097])
-HEADS_LIST = get_ci_test_range([8, 16, 24, 32], [8, 24])
-HEAD_DIM_LIST = get_ci_test_range([64, 128, 256], [64, 128, 256])
+_FULL_BS_LIST = [2**n for n in range(13)]
+_FULL_BS_LIST += [x + 1 for x in _FULL_BS_LIST]
+_FULL_HEADS_LIST = [8, 16, 24, 32]
+_FULL_HEAD_DIM_LIST = [64, 128, 256]
 IS_NEOX_LIST = [False, True]
 POSITION_DTYPES = [torch.int32, torch.int64]
 ROPE_DIM_CHOICES = {
@@ -126,19 +129,34 @@ ROPE_DIM_CHOICES = {
     128: [64, 128],
     256: [64, 128, 256],
 }
-
-
-@pytest.mark.parametrize(
-    "batch_size,num_heads,head_dim,is_neox,position_dtype",
+QKNORM_ROPE_CASES = get_ci_test_range(
     list(
         itertools.product(
-            BS_LIST,
-            HEADS_LIST,
-            HEAD_DIM_LIST,
+            _FULL_BS_LIST,
+            _FULL_HEADS_LIST,
+            _FULL_HEAD_DIM_LIST,
             IS_NEOX_LIST,
             POSITION_DTYPES,
         )
     ),
+    [
+        (1, 8, 64, False, torch.int32),
+        (9, 24, 128, True, torch.int64),
+        (129, 8, 256, True, torch.int32),
+        (257, 24, 64, False, torch.int64),
+        (2049, 8, 128, True, torch.int32),
+        (4097, 24, 256, False, torch.int64),
+        (1, 24, 64, True, torch.int64),
+        (129, 8, 128, False, torch.int32),
+        (2049, 24, 256, True, torch.int64),
+        (4097, 8, 64, False, torch.int32),
+    ],
+)
+
+
+@pytest.mark.parametrize(
+    "batch_size,num_heads,head_dim,is_neox,position_dtype",
+    QKNORM_ROPE_CASES,
 )
 def test_qknorm_rope(
     batch_size: int,
@@ -270,6 +288,51 @@ def test_qknorm_rope_preserves_full_width_neox_cache() -> None:
     assert torch.equal(k, k_ref)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_qknorm_rope_preserves_full_width_interleaved_cache(
+    dtype: torch.dtype,
+) -> None:
+    from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
+
+    num_tokens, num_heads, head_dim = 257, 24, 128
+    q = torch.randn(num_tokens, num_heads, head_dim, device=DEVICE, dtype=dtype)
+    k = torch.randn_like(q)
+    q_weight = torch.randn(head_dim, device=DEVICE, dtype=dtype)
+    k_weight = torch.randn(head_dim, device=DEVICE, dtype=dtype)
+    positions = torch.randperm(num_tokens, device=DEVICE, dtype=torch.int64)
+    cos = torch.randn(num_tokens, head_dim, device=DEVICE)
+    sin = torch.randn_like(cos)
+    cache = torch.cat((cos, sin), dim=-1).contiguous()
+
+    def apply_interleaved_rope(x: torch.Tensor) -> torch.Tensor:
+        x_real, x_imag = x.float().reshape(*x.shape[:-1], -1, 2).unbind(-1)
+        x_rotated = torch.stack((-x_imag, x_real), dim=-1).flatten(-2)
+        selected_cos = cos[positions, None]
+        selected_sin = sin[positions, None]
+        return (x.float() * selected_cos + x_rotated * selected_sin).to(dtype)
+
+    q_ref, k_ref = q.clone(), k.clone()
+    fused_inplace_qknorm(q_ref, k_ref, q_weight, k_weight, eps=1e-6)
+    q_ref = apply_interleaved_rope(q_ref)
+    k_ref = apply_interleaved_rope(k_ref)
+
+    fused_inplace_qknorm_rope(
+        q,
+        k,
+        q_weight,
+        k_weight,
+        cache,
+        positions,
+        is_neox=False,
+        eps=1e-6,
+        round_norm_before_rope=True,
+        cache_has_full_width=True,
+    )
+
+    assert torch.equal(q, q_ref)
+    assert torch.equal(k, k_ref)
+
+
 def test_qknorm_rope_requires_opt_in_for_strided_packed_gqa() -> None:
     from sglang.multimodal_gen.runtime.layers.layernorm import (
         RMSNorm,
@@ -340,11 +403,20 @@ def test_qknorm_rope_requires_opt_in_for_strided_packed_gqa() -> None:
     assert torch.equal(v_before, qkv_fused[:, :, num_q_heads + num_kv_heads :])
 
 
-def test_qknorm_rope_pack_kv_matches_separate_ops() -> None:
+def _check_qknorm_rope_pack_kv(
+    *,
+    batch_size: int,
+    suffix_tokens: int,
+    head_dim: int,
+    round_norm_before_rope: bool = False,
+) -> None:
+    if round_norm_before_rope:
+        from sgl_kernel import rotary_embedding
 
-    batch_size = 2
-    prefix_tokens, suffix_tokens = 17, 257
-    num_q_heads, num_kv_heads, head_dim = 32, 8, 128
+        from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
+
+    prefix_tokens = 17
+    num_q_heads, num_kv_heads = 32, 8
     num_heads = num_q_heads + 2 * num_kv_heads
     qkv = torch.randn(
         batch_size,
@@ -370,21 +442,43 @@ def test_qknorm_rope_pack_kv_matches_separate_ops() -> None:
         batch_size * suffix_tokens, device=DEVICE, dtype=torch.int64
     )
     cos_sin_cache = create_cos_sin_cache(head_dim, batch_size * suffix_tokens)
+    # Exercise the kernel default in the separate-ops case.
+    pack_kwargs = {}
+    if round_norm_before_rope:
+        cos_sin_cache = cos_sin_cache.to(DTYPE)
+        pack_kwargs["round_norm_before_rope"] = True
 
     qkv_ref = qkv.clone()
     q_ref = qkv_ref[:, :, :num_q_heads]
     k_ref = qkv_ref[:, :, num_q_heads : num_q_heads + num_kv_heads]
     v_ref = qkv_ref[:, :, num_q_heads + num_kv_heads :]
-    fused_inplace_qknorm_rope(
-        q_ref.view(-1, num_q_heads, head_dim),
-        k_ref.view(-1, num_kv_heads, head_dim),
-        q_weight,
-        k_weight,
-        cos_sin_cache,
-        positions,
-        is_neox=True,
-        rope_dim=head_dim,
-    )
+    if round_norm_before_rope:
+        fused_inplace_qknorm(
+            q_ref.view(-1, num_q_heads, head_dim),
+            k_ref.view(-1, num_kv_heads, head_dim),
+            q_weight,
+            k_weight,
+            eps=1e-6,
+        )
+        rotary_embedding(
+            positions,
+            q_ref.view(-1, num_q_heads * head_dim),
+            k_ref.view(-1, num_kv_heads * head_dim),
+            head_dim,
+            cos_sin_cache,
+            True,
+        )
+    else:
+        fused_inplace_qknorm_rope(
+            q_ref.view(-1, num_q_heads, head_dim),
+            k_ref.view(-1, num_kv_heads, head_dim),
+            q_weight,
+            k_weight,
+            cos_sin_cache,
+            positions,
+            is_neox=True,
+            rope_dim=head_dim,
+        )
     packed_k_ref = torch.cat([k_prefix, k_ref], dim=1)
     packed_v_ref = torch.cat([v_prefix, v_ref], dim=1)
 
@@ -414,105 +508,25 @@ def test_qknorm_rope_pack_kv_matches_separate_ops() -> None:
         positions,
         is_neox=True,
         rope_dim=head_dim,
+        **pack_kwargs,
     )
 
     assert torch.equal(q_ref, q_fused)
     assert torch.equal(packed_k_ref, packed_kv[0])
     assert torch.equal(packed_v_ref, packed_kv[1])
+
+
+def test_qknorm_rope_pack_kv_matches_separate_ops() -> None:
+    _check_qknorm_rope_pack_kv(batch_size=2, suffix_tokens=257, head_dim=128)
 
 
 def test_qknorm_rope_pack_kv_preserves_split_bf16_rounding() -> None:
-    from sgl_kernel import rotary_embedding
-
-    from sglang.kernels.ops.layernorm.norm import fused_inplace_qknorm
-
-    batch_size = 1
-    prefix_tokens, suffix_tokens = 17, 1024
-    num_q_heads, num_kv_heads, head_dim = 32, 8, 64
-    num_heads = num_q_heads + 2 * num_kv_heads
-    qkv = torch.randn(
-        batch_size,
-        suffix_tokens,
-        num_heads,
-        head_dim,
-        device=DEVICE,
-        dtype=DTYPE,
+    _check_qknorm_rope_pack_kv(
+        batch_size=1, suffix_tokens=1024, head_dim=64, round_norm_before_rope=True
     )
-    prefix_qkv = torch.randn(
-        batch_size,
-        prefix_tokens,
-        num_heads,
-        head_dim,
-        device=DEVICE,
-        dtype=DTYPE,
-    )
-    k_prefix = prefix_qkv[:, :, num_q_heads : num_q_heads + num_kv_heads]
-    v_prefix = prefix_qkv[:, :, num_q_heads + num_kv_heads :]
-    q_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
-    k_weight = torch.randn(head_dim, device=DEVICE, dtype=DTYPE)
-    positions = torch.arange(
-        batch_size * suffix_tokens, device=DEVICE, dtype=torch.int64
-    )
-    cos_sin_cache = create_cos_sin_cache(head_dim, batch_size * suffix_tokens).to(DTYPE)
-
-    qkv_ref = qkv.clone()
-    q_ref = qkv_ref[:, :, :num_q_heads]
-    k_ref = qkv_ref[:, :, num_q_heads : num_q_heads + num_kv_heads]
-    v_ref = qkv_ref[:, :, num_q_heads + num_kv_heads :]
-    fused_inplace_qknorm(
-        q_ref.view(-1, num_q_heads, head_dim),
-        k_ref.view(-1, num_kv_heads, head_dim),
-        q_weight,
-        k_weight,
-        eps=1e-6,
-    )
-    rotary_embedding(
-        positions,
-        q_ref.view(-1, num_q_heads * head_dim),
-        k_ref.view(-1, num_kv_heads * head_dim),
-        head_dim,
-        cos_sin_cache,
-        True,
-    )
-    packed_k_ref = torch.cat([k_prefix, k_ref], dim=1)
-    packed_v_ref = torch.cat([v_prefix, v_ref], dim=1)
-
-    qkv_fused = qkv.clone()
-    q_fused = qkv_fused[:, :, :num_q_heads]
-    k_fused = qkv_fused[:, :, num_q_heads : num_q_heads + num_kv_heads]
-    v_fused = qkv_fused[:, :, num_q_heads + num_kv_heads :]
-    packed_kv = torch.empty(
-        2,
-        batch_size,
-        prefix_tokens + suffix_tokens,
-        num_kv_heads,
-        head_dim,
-        device=DEVICE,
-        dtype=DTYPE,
-    )
-    fused_qknorm_rope_pack_kv(
-        q_fused,
-        k_fused,
-        v_fused,
-        k_prefix,
-        v_prefix,
-        packed_kv,
-        q_weight,
-        k_weight,
-        cos_sin_cache,
-        positions,
-        is_neox=True,
-        rope_dim=head_dim,
-        round_norm_before_rope=True,
-    )
-
-    assert torch.equal(q_ref, q_fused)
-    assert torch.equal(packed_k_ref, packed_kv[0])
-    assert torch.equal(packed_v_ref, packed_kv[1])
 
 
 def test_qknorm_rope_accepts_empty_token_dimension() -> None:
-
     num_heads, head_dim = 8, 128
     q = torch.empty(0, num_heads, head_dim, device=DEVICE, dtype=DTYPE)
     k = torch.empty_like(q)
@@ -531,6 +545,92 @@ def test_qknorm_rope_accepts_empty_token_dimension() -> None:
         rope_dim=head_dim,
     )
     assert q.numel() == k.numel() == 0
+
+
+def _anima_rope_inputs(shape=(2, 17, 3, 128), dtype=torch.bfloat16):
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    q, k = [
+        torch.randn(shape, device="cuda", dtype=dtype, generator=generator)
+        for _ in range(2)
+    ]
+    angles = torch.randn(shape[1], shape[-1], device="cuda", generator=generator)
+    return q, k, angles.cos(), angles.sin()
+
+
+def _anima_rope_reference(x, cos, sin):
+    x1, x2 = x.chunk(2, dim=-1)
+    rotated = torch.cat((-x2, x1), dim=-1)
+    return (
+        x.float() * cos[None, :, None, :] + rotated.float() * sin[None, :, None, :]
+    ).to(x.dtype)
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA required")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape", [(1, 1, 1, 128), (2, 17, 3, 128), (1, 4096, 16, 128)])
+def test_anima_rope_bit_exact(shape, dtype):
+    q, k, cos, sin = args = _anima_rope_inputs(shape, dtype)
+    saved = [t.clone() for t in args]
+    outputs = fused_rope_rotate_half_fp32(*args)
+    for output, x in zip(outputs, (q, k)):
+        assert output.dtype == x.dtype and output.shape == x.shape
+        assert torch.equal(output, _anima_rope_reference(x, cos, sin))
+        assert output.data_ptr() not in (q.data_ptr(), k.data_ptr())
+    assert all(torch.equal(t, original) for t, original in zip(args, saved))
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA required")
+def test_anima_rope_input_guards():
+    q, k, cos, sin = args = _anima_rope_inputs()
+    assert can_use_fused_rope_rotate_half_fp32(*args)
+    unsupported = [
+        (q.float(), k.float(), cos, sin),
+        (q[:, :, ::2], k[:, :, ::2], cos, sin),
+        _anima_rope_inputs((1, 17, 3, 64)),
+        (q, k, cos.bfloat16(), sin.bfloat16()),
+        (q, k, cos[:-1], sin[:-1]),
+        tuple(t.cpu() for t in args),
+    ]
+    for inputs in unsupported:
+        assert not can_use_fused_rope_rotate_half_fp32(*inputs)
+
+
+def _ltx2_split_rope_inputs(batch, seq_len, layout, heads=4, half=64):
+    generator = torch.Generator(device="cuda").manual_seed(0)
+
+    def randn(*shape):
+        return torch.randn(
+            shape, device="cuda", dtype=torch.bfloat16, generator=generator
+        )
+
+    def table():
+        if layout == "batch_broadcast":
+            return randn(1, heads, seq_len, half).expand(batch, -1, -1, -1)
+        if layout == "tokens_major":
+            return randn(batch, seq_len, heads, half).permute(0, 2, 1, 3)
+        return randn(batch, heads, seq_len, half)
+
+    return randn(batch, seq_len, heads * 2 * half), table(), table()
+
+
+def _ltx2_split_rope_reference(x, cos, sin):
+    """The eager path of ``apply_split_rotary_emb`` in ``dits/ltx_2.py``."""
+    batch, seq_len, _ = x.shape
+    heads, half = cos.shape[1], cos.shape[-1]
+    split_x = x.reshape(batch, seq_len, heads, 2, half).swapaxes(1, 2)
+    out = split_x * cos.unsqueeze(-2)
+    out[..., :1, :].addcmul_(-sin.unsqueeze(-2), split_x[..., 1:, :])
+    out[..., 1:, :].addcmul_(sin.unsqueeze(-2), split_x[..., :1, :])
+    return out.swapaxes(1, 2).reshape(batch, seq_len, -1)
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "batch_broadcast", "tokens_major"])
+@pytest.mark.parametrize("seq_len", [1, 57, 64])
+def test_ltx2_split_rotary_matches_eager(seq_len, layout):
+    """Sequence lengths and cos/sin strides are runtime arguments of the kernel."""
+    x, cos, sin = _ltx2_split_rope_inputs(2, seq_len, layout)
+    out = apply_ltx2_split_rotary_emb(x, cos, sin)
+    torch.testing.assert_close(out, _ltx2_split_rope_reference(x, cos, sin))
 
 
 if __name__ == "__main__":

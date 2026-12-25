@@ -13,11 +13,19 @@
 # ==============================================================================
 """Sampling parameters for text generation."""
 
+import copy
 import logging
 import math
-from typing import Dict, List, Optional, Set, Union
+from typing import Any, Dict, List, Optional, Sequence, Set, Union
 
 import msgspec
+
+from sglang.srt.environ import envs
+from sglang.srt.sampling.stop_regex import validate_stop_regex
+from sglang.srt.sampling.watermarking.config import (
+    WatermarkRequestConfig,
+    normalize_watermark_request,
+)
 
 # sre_parse is deprecated in Python 3.11+, use re._parser instead
 try:
@@ -25,10 +33,8 @@ try:
 except ImportError:
     import sre_parse  # Python < 3.11
 
-# JSON-safe value types for custom_params.  Must survive msgpack IPC
-# without PickleWrapper.  After deserialization on the scheduler side,
-# Req.__init__ injects "__req__" (a Req object) into the dict in-process;
-# that augmented dict is never re-serialized.
+# JSON-safe value types for custom_params. Must survive msgpack IPC
+# without PickleWrapper.
 _JsonScalar = Union[None, bool, int, float, str]
 CustomParamValue = Union[
     _JsonScalar,
@@ -38,8 +44,186 @@ CustomParamValue = Union[
 
 _SAMPLING_EPS = 1e-6
 TOP_K_ALL = 1 << 30
+# 2**64 / golden ratio: a request's samples get seeds far from each other and from
+# the small seeds clients pick by hand.
+_SAMPLE_SEED_STRIDE = 0x9E3779B97F4A7C15
+# The float32 bias is divided by a temperature of at least _SAMPLING_EPS; larger
+# values overflow to inf and NaN the softmax.
+LOGIT_BIAS_ABS_MAX = 1e30
+MAX_STOP_COUNT = 32
+MAX_STOP_REGEX_LEN = 256
+MAX_STOP_REGEX_COUNT = 32
 
 logger = logging.getLogger(__name__)
+
+
+# Private transport from the OpenAI request renderer to scheduler-side
+# reasoning grammar/accounting.  It lives in custom_params so the selected
+# delimiter follows every existing tokenizer/session/disaggregation path
+# without changing the public SamplingParams wire layout.
+REQUEST_REASONING_END_TOKEN_IDS_KEY = "__sglang_reasoning_end_token_ids"
+# custom_params key the engine sets on speculative verify and overlap decode
+# rows (see custom_logit_processor.output_ids_with_uncommitted). Clients must
+# not send it.
+UNCOMMITTED_OUTPUT_IDS_KEY = "__uncommitted_output_ids__"
+MAX_REQUEST_REASONING_END_TOKEN_IDS = 32
+
+
+def get_request_reasoning_end_token_ids(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+    *,
+    allowed_sequences: Optional[Sequence[Sequence[int]]] = None,
+    vocab_size: Optional[int] = None,
+    strict: bool = False,
+) -> Optional[List[int]]:
+    """Return a validated request-selected reasoning terminator, if present."""
+    if not isinstance(custom_params, dict):
+        return None
+    if REQUEST_REASONING_END_TOKEN_IDS_KEY not in custom_params:
+        return None
+    token_ids = custom_params.get(REQUEST_REASONING_END_TOKEN_IDS_KEY)
+    invalid = (
+        not isinstance(token_ids, list)
+        or not token_ids
+        or len(token_ids) > MAX_REQUEST_REASONING_END_TOKEN_IDS
+        or any(type(token_id) is not int or token_id < 0 for token_id in token_ids)
+        or (
+            vocab_size is not None
+            and isinstance(token_ids, list)
+            and any(
+                type(token_id) is int and token_id >= vocab_size
+                for token_id in token_ids
+            )
+        )
+    )
+    if invalid:
+        if strict:
+            raise ValueError(
+                "request reasoning end token IDs must be a non-empty, "
+                f"vocabulary-bounded list of at most "
+                f"{MAX_REQUEST_REASONING_END_TOKEN_IDS} integers"
+            )
+        return None
+    if allowed_sequences is None or tuple(token_ids) not in {
+        tuple(sequence) for sequence in allowed_sequences
+    }:
+        return None
+    return list(token_ids)
+
+
+def set_request_reasoning_end_token_ids(
+    sampling_params: Dict,
+    token_ids: Optional[List[int]],
+) -> None:
+    """Attach the renderer-selected reasoning terminator to a request."""
+    if token_ids is None:
+        return
+    if not token_ids or any(
+        type(token_id) is not int or token_id < 0 for token_id in token_ids
+    ):
+        raise ValueError("reasoning end token IDs must be non-empty integers")
+    _set_custom_param(
+        sampling_params, REQUEST_REASONING_END_TOKEN_IDS_KEY, list(token_ids)
+    )
+
+
+def _set_custom_param(sampling_params: Dict, key: str, value: CustomParamValue) -> None:
+    custom_params = dict(sampling_params.get("custom_params") or {})
+    custom_params[key] = value
+    sampling_params["custom_params"] = custom_params
+
+
+def _get_request_flag(
+    custom_params: Optional[Dict[str, CustomParamValue]], key: str
+) -> bool:
+    return isinstance(custom_params, dict) and custom_params.get(key) is True
+
+
+# Private transport, like the reasoning terminator above: the request's grammar
+# also describes the reasoning, so it applies from the first output token.
+REQUEST_REASONING_IN_GRAMMAR_KEY = "__sglang_reasoning_in_grammar"
+
+
+def get_request_reasoning_in_grammar(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return _get_request_flag(custom_params, REQUEST_REASONING_IN_GRAMMAR_KEY)
+
+
+def set_request_reasoning_in_grammar(sampling_params: Dict, enabled: bool) -> None:
+    """Mark a request whose grammar also describes the reasoning."""
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_IN_GRAMMAR_KEY, True)
+
+
+# Private transport: the prompt ends inside a reasoning block, as a continued
+# assistant message can, so output continues the reasoning rather than opening it.
+REQUEST_REASONING_OPEN_KEY = "__sglang_reasoning_open"
+
+
+def get_request_reasoning_open(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> bool:
+    return _get_request_flag(custom_params, REQUEST_REASONING_OPEN_KEY)
+
+
+def set_request_reasoning_open(sampling_params: Dict, enabled: bool) -> None:
+    if enabled:
+        _set_custom_param(sampling_params, REQUEST_REASONING_OPEN_KEY, True)
+
+
+# Private transport: how the reasoning format's answer frame (see
+# ``sglang.srt.parser.answer_frame``) shapes this request's grammar. Unset, the
+# frame constrains the answer alone.
+REQUEST_ANSWER_FRAME_KEY = "__sglang_answer_frame"
+# The request offers tools, so the framed turn may end in tool calls instead.
+ANSWER_FRAME_ALLOWS_TOOLS = "allows_tools"
+# The chat template does not tell the model the requested format, which a frame
+# that constrains only the answer relies on, so the grammar is left unframed.
+ANSWER_FRAME_OFF = "off"
+
+
+def get_request_answer_frame(
+    custom_params: Optional[Dict[str, CustomParamValue]],
+) -> Optional[str]:
+    if not isinstance(custom_params, dict):
+        return None
+    mode = custom_params.get(REQUEST_ANSWER_FRAME_KEY)
+    return mode if mode in (ANSWER_FRAME_ALLOWS_TOOLS, ANSWER_FRAME_OFF) else None
+
+
+def set_request_answer_frame(sampling_params: Dict, mode: Optional[str]) -> None:
+    if mode is not None:
+        _set_custom_param(sampling_params, REQUEST_ANSWER_FRAME_KEY, mode)
+
+
+def validate_custom_params(custom_params: Any) -> None:
+    if custom_params is None:
+        return
+    # The scheduler decodes this field against its declared type under
+    # msgpack IPC, and custom logit processors read it as a dict.
+    try:
+        msgspec.convert(custom_params, Dict[str, CustomParamValue])
+        # convert accepts arbitrary Python ints, but scheduler IPC cannot.
+        msgspec.msgpack.encode(custom_params)
+    except OverflowError:
+        raise ValueError(
+            "custom_params integers must be in the MessagePack range [-2**63, 2**64 - 1]"
+        ) from None
+    except msgspec.ValidationError as e:
+        raise ValueError(
+            "custom_params must be an object whose values are scalars, "
+            f"lists of scalars, or objects of scalars: {e}"
+        ) from None
+
+
+def validate_n(n: Any) -> int:
+    # A negative limit disables the cap, matching the Rust server.
+    max_n = envs.SGLANG_MAX_BATCH_REQS_PER_HTTP_REQ.get()
+    if type(n) is not int or n < 1 or 0 <= max_n < n:
+        bound = f"in [1, {max_n}]" if max_n >= 0 else ">= 1"
+        raise ValueError(f"n must be an integer {bound}, got {n!r}.")
+    return n
 
 
 class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
@@ -68,6 +252,9 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     repetition_penalty: float = 1.0
     min_new_tokens: int = 0
     n: int = 1
+    # beam_width > 1 turns the request into a beam search request; n then means
+    # "number of returned sequences" rather than parallel samples (n <= beam_width).
+    beam_width: Optional[int] = None
     json_schema: Optional[str] = None
     regex: Optional[str] = None
     ebnf: Optional[str] = None
@@ -76,10 +263,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     skip_special_tokens: bool = True
     spaces_between_special_tokens: bool = True
     no_stop_trim: bool = False
+    ignore_stop_in_reasoning: bool = False
     stream_interval: Optional[int] = None
     logit_bias: Optional[Dict[str, float]] = None
     sampling_seed: Optional[int] = None
     custom_params: Optional[Dict[str, CustomParamValue]] = None
+    watermark: Optional[WatermarkRequestConfig] = None
+    stop_token_ids_only: bool = False
 
     # --- Internal fields (populated by __post_init__ or normalize(), not API-facing) ---
     stop_strs: Optional[Union[str, List[str]]] = None  # from stop
@@ -87,6 +277,7 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
     stop_str_max_len: int = 0  # set by normalize()
     stop_regex_max_len: int = 0  # set by normalize()
     is_normalized: bool = False  # set by normalize()
+    ebnf_full_assistant: bool = False
 
     def __post_init__(self):
         # For non-optional params, treat None as "use default" so that callers
@@ -122,6 +313,13 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         )
         self.n = self.n if self.n is not None else 1
         self.ignore_eos = self.ignore_eos if self.ignore_eos is not None else False
+        self.stop_token_ids_only = (
+            self.stop_token_ids_only if self.stop_token_ids_only is not None else False
+        )
+        if self.stop_token_ids_only and (self.ignore_eos or not self.stop_token_ids):
+            raise ValueError(
+                "stop_token_ids_only requires explicit stop_token_ids and ignore_eos=False."
+            )
         self.skip_special_tokens = (
             self.skip_special_tokens if self.skip_special_tokens is not None else True
         )
@@ -133,6 +331,12 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         self.no_stop_trim = (
             self.no_stop_trim if self.no_stop_trim is not None else False
         )
+        self.ignore_stop_in_reasoning = (
+            self.ignore_stop_in_reasoning
+            if self.ignore_stop_in_reasoning is not None
+            else False
+        )
+        self.watermark = normalize_watermark_request(self.watermark)
 
         # An empty grammar constraint means "unset", not "constrain to nothing".
         self.json_schema = self.json_schema or None
@@ -145,10 +349,15 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             # top_k = 1 means greedy sampling
             self.temperature = 1.0
             self.top_k = 1
-        if self.top_k == -1:
-            self.top_k = TOP_K_ALL  # whole vocabulary
+        if self.top_k == -1 or self.top_k > TOP_K_ALL:
+            # Whole vocabulary. Any top_k above the vocab size means the same
+            # thing, and the sampling table stores top_k as int32.
+            self.top_k = TOP_K_ALL
 
     def verify(self, vocab_size):
+        validate_n(self.n)
+        if self.beam_width is not None and self.beam_width < 1:
+            raise ValueError(f"beam_width must be at least 1, got {self.beam_width}.")
         if not math.isfinite(self.temperature) or self.temperature < 0.0:
             raise ValueError(
                 f"temperature must be a non-negative finite number, got {self.temperature}."
@@ -163,12 +372,11 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
             )
         if not -2.0 <= self.frequency_penalty <= 2.0:
             raise ValueError(
-                "frequency_penalty must be in [-2, 2], got "
-                f"{self.frequency_penalty}."
+                f"frequency_penalty must be in [-2, 2], got {self.frequency_penalty}."
             )
         if not -2.0 <= self.presence_penalty <= 2.0:
             raise ValueError(
-                "presence_penalty must be in [-2, 2], got " f"{self.presence_penalty}."
+                f"presence_penalty must be in [-2, 2], got {self.presence_penalty}."
             )
         if not 0.0 < self.repetition_penalty <= 2.0:
             raise ValueError(
@@ -191,12 +399,51 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
                     f"{self.min_new_tokens}."
                 )
         if self.logit_bias is not None:
-            for token_id in self.logit_bias:
+            for token_id, bias in self.logit_bias.items():
                 if not 0 <= int(token_id) < vocab_size:
                     raise ValueError(
                         f"logit_bias must has keys in [0, {vocab_size - 1}], got "
                         f"{token_id}."
                     )
+                if type(bias) not in (int, float):
+                    finite = False
+                else:
+                    try:
+                        finite = math.isfinite(bias) and abs(bias) <= LOGIT_BIAS_ABS_MAX
+                    except OverflowError:  # int beyond float64
+                        finite = False
+                if not finite:
+                    raise ValueError(
+                        "logit_bias values must be finite numbers with magnitude <= 1e30, "
+                        f"got {bias!r} for token {token_id}."
+                    )
+        if self.sampling_seed is not None:
+            if not isinstance(self.sampling_seed, int):
+                raise ValueError(
+                    "sampling_seed must be an integer, got "
+                    f"{type(self.sampling_seed).__name__}."
+                )
+            if not -(2**63) <= self.sampling_seed <= 2**63 - 1:
+                raise ValueError(
+                    "sampling_seed must be in [-2**63, 2**63 - 1], got "
+                    f"{self.sampling_seed}."
+                )
+        validate_custom_params(self.custom_params)
+
+        if (
+            isinstance(self.custom_params, dict)
+            and UNCOMMITTED_OUTPUT_IDS_KEY in self.custom_params
+        ):
+            raise ValueError(
+                f"custom_params key {UNCOMMITTED_OUTPUT_IDS_KEY!r} is reserved for "
+                "the engine."
+            )
+
+        get_request_reasoning_end_token_ids(
+            self.custom_params,
+            vocab_size=vocab_size,
+            strict=True,
+        )
 
         grammars = [
             self.json_schema,
@@ -217,6 +464,11 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         else:
             if isinstance(self.stop_strs, str):
                 self.stop_strs = [self.stop_strs]
+            if len(self.stop_strs) > MAX_STOP_COUNT:
+                raise ValueError(
+                    f"at most {MAX_STOP_COUNT} stop strings are allowed, "
+                    f"got {len(self.stop_strs)}"
+                )
 
             stop_str_max_len = 0
             for stop_str in self.stop_strs:
@@ -234,11 +486,23 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         else:
             if isinstance(self.stop_regex_strs, str):
                 self.stop_regex_strs = [self.stop_regex_strs]
+            if len(self.stop_regex_strs) > MAX_STOP_REGEX_COUNT:
+                raise ValueError(
+                    f"at most {MAX_STOP_REGEX_COUNT} stop_regex patterns are allowed, "
+                    f"got {len(self.stop_regex_strs)}"
+                )
 
             stop_regex_max_len = 0
             for stop_regex in self.stop_regex_strs:
+                stop_regex_len = len(stop_regex.encode("utf-8"))
+                if stop_regex_len > MAX_STOP_REGEX_LEN:
+                    raise ValueError(
+                        f"stop_regex is {stop_regex_len} bytes, over the "
+                        f"{MAX_STOP_REGEX_LEN}-byte limit"
+                    )
+                parsed_stop_regex = validate_stop_regex(stop_regex)
                 stop_regex_max_len = max(
-                    stop_regex_max_len, get_max_seq_length(stop_regex)
+                    stop_regex_max_len, _max_length_from_subpattern(parsed_stop_regex)
                 )
 
             self.stop_regex_max_len = stop_regex_max_len
@@ -252,6 +516,22 @@ class SamplingParams(msgspec.Struct, kw_only=True, array_like=True):
         self.stop = None
         self.stop_regex = None
         self.is_normalized = True
+
+    def for_sample(self, sample_index: int) -> "SamplingParams":
+        """These params for sample `sample_index` of the request's n samples.
+
+        Sample 0 keeps the request's seed, so n=1 is unchanged; the others get seeds
+        of their own, or n samples sharing a seed and prompt would be n copies. The
+        Rust server's `SamplingParams::for_sample` derives the same seeds.
+        """
+        if self.sampling_seed is None or sample_index == 0:
+            return self
+        seed = (self.sampling_seed + sample_index * _SAMPLE_SEED_STRIDE) % (1 << 64)
+        if seed >= 1 << 63:
+            seed -= 1 << 64
+        params = copy.copy(self)
+        params.sampling_seed = seed
+        return params
 
 
 # This function gets a strict upperbound on the maximum number of tokens that would need
