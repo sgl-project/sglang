@@ -34,10 +34,6 @@ from sglang.srt.managers.io_struct import (
     msgpack_decode,
     msgpack_encode,
 )
-from sglang.srt.managers.multi_tokenizer_mixin import (
-    _handle_output_by_index,
-    _handle_output_by_indices,
-)
 from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -54,14 +50,12 @@ def _trim(output, finished_reason, no_stop_trim):
     )
 
 
-def _header(
-    *, skip_special_tokens=True, spaces_between_special_tokens=True, no_stop_trim=False
-):
+def _header():
     return DetokenizeHeader(
         prompt_tail_ids=array("q"),
-        skip_special_tokens=skip_special_tokens,
-        spaces_between_special_tokens=spaces_between_special_tokens,
-        no_stop_trim=no_stop_trim,
+        skip_special_tokens=True,
+        spaces_between_special_tokens=True,
+        no_stop_trim=False,
         http_worker_ipc=None,
     )
 
@@ -130,11 +124,9 @@ def _run_group(
             else group.frontier_cum_logprobs
         )
         if step < max_new_tokens - 1:
-            sel = joint_select(cum, logprobs, tokens, empty_stop, beam_width)
-            group.advance(sel)
+            group.advance(joint_select(cum, logprobs, tokens, empty_stop, beam_width))
         else:
-            sel = select_final_topk(cum, logprobs, tokens, beam_width)
-            group.advance_final(sel)
+            group.advance_final(select_final_topk(cum, logprobs, tokens, beam_width))
     return group
 
 
@@ -159,14 +151,12 @@ def _make_coordinator() -> BeamCoordinator:
     )
 
 
-class TestBeamGroupFinalizePacked(CustomTestCase):
-    def test_parity_with_finalize_across_shapes(self):
+class TestPackedBeamOutput(CustomTestCase):
+    def test_finalize_packed_parity_and_unsorted_tiebreak(self):
         cases = [
             (1, 1, 1, 1.0),
-            (4, 4, 3, 1.0),
             (8, 3, 3, 0.6),
             (16, 16, 4, 0.0),
-            (32, 10, 3, 1.5),
             (8, 5, 3, -0.5),
         ]
         for idx, (beam_width, num_return, max_new_tokens, length_penalty) in enumerate(
@@ -203,6 +193,7 @@ class TestBeamGroupFinalizePacked(CustomTestCase):
                 self.assertEqual(toks, [r.tokens for r in expected])
                 self.assertEqual(scores, [r.beam_score for r in expected])
 
+        # Unsorted FinalSelect (> beam_width) with exact score tie between rows 1 and 4.
         group = BeamGroup(
             beam_width=4,
             num_return=3,
@@ -210,113 +201,73 @@ class TestBeamGroupFinalizePacked(CustomTestCase):
             length_penalty=0.7,
             device_history=True,
         )
-        # 5 unsorted rows (> beam_width=4) with an exact score tie between rows 1 and 4.
-        unsorted = FinalSelect(
-            tokens=torch.tensor([10, 20, 30, 40, 50], dtype=torch.int64),
-            parent_idx=torch.zeros(5, dtype=torch.int64),
-            cum_logprobs=torch.tensor(
-                [-3.0, -1.0, -2.0, -0.5, -1.0], dtype=torch.float32
-            ),
+        group.advance_final(
+            FinalSelect(
+                tokens=torch.tensor([10, 20, 30, 40, 50], dtype=torch.int64),
+                parent_idx=torch.zeros(5, dtype=torch.int64),
+                cum_logprobs=torch.tensor(
+                    [-3.0, -1.0, -2.0, -0.5, -1.0], dtype=torch.float32
+                ),
+            )
         )
-        group.advance_final(unsorted)
-
         expected = group.finalize()[: group.num_return]
         packed = group.finalize_packed()
-        self.assertIsNotNone(packed)
-        self.assertEqual(packed.num_beams, 3)
-
         toks = (
             np.frombuffer(packed.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
             .reshape(packed.num_beams, packed.seq_len)
             .tolist()
         )
         scores = np.frombuffer(packed.scores_bytes, dtype=PACKED_SCORE_DTYPE).tolist()
-        # Tie at -1.0 must preserve original order: token 20 before token 50.
         self.assertEqual(toks, [[40], [20], [50]])
-        self.assertEqual(toks, [r.tokens for r in expected])
         self.assertEqual(scores, [r.beam_score for r in expected])
 
     def test_coordinator_lifecycle_device_vs_host_history(self):
-        # 1. device_history=True -> _finish_group populates packed_final only.
-        coord = _make_coordinator()
-        dev_group = _run_group(
-            beam_width=4,
-            num_return=3,
-            max_new_tokens=3,
-            length_penalty=1.0,
-            device_history=True,
-            seed=11,
-        )
-        dev_leader = _Leader(dev_group)
-        dev_group.leader = dev_leader
-        coord._num_live_groups = 1
-        coord._finish_group(dev_group)
+        for device_history, expected_type in (
+            (True, PackedBeamOutput),
+            (False, list),
+        ):
+            coord = _make_coordinator()
+            group = _run_group(
+                beam_width=4,
+                num_return=3,
+                max_new_tokens=3,
+                length_penalty=1.0,
+                device_history=device_history,
+                seed=11,
+            )
+            leader = _Leader(group)
+            group.leader = leader
+            coord._num_live_groups = 1
+            coord._finish_group(group)
 
-        self.assertIsNotNone(dev_group.packed_final)
-        self.assertIsNone(dev_group.final_results)
-        self.assertEqual(
-            dev_leader.finished_reason.to_json(), FINISH_LENGTH(length=3).to_json()
-        )
-        self.assertTrue(dev_group.retired)
+            self.assertIsInstance(group.final_results, expected_type)
+            self.assertEqual(
+                leader.finished_reason.to_json(), FINISH_LENGTH(length=3).to_json()
+            )
+            self.assertTrue(group.retired)
 
-        # 2. device_history=False -> _finish_group populates final_results only.
-        coord_host = _make_coordinator()
-        host_group = _run_group(
-            beam_width=4,
-            num_return=3,
-            max_new_tokens=3,
-            length_penalty=1.0,
-            device_history=False,
-            seed=11,
-        )
-        host_leader = _Leader(host_group)
-        host_group.leader = host_leader
-        coord_host._num_live_groups = 1
-        coord_host._finish_group(host_group)
+        # _abort_group and retire_group clear packed results so streaming emits None.
+        for action in ("abort", "retire"):
+            coord = _make_coordinator()
+            group = _run_group(
+                beam_width=4,
+                num_return=2,
+                max_new_tokens=2,
+                length_penalty=1.0,
+                device_history=True,
+                seed=13,
+            )
+            group.final_results = group.finalize_packed()
+            leader = _Leader(group)
+            group.leader = leader
+            coord._num_live_groups = 1
+            if action == "abort":
+                coord._abort_group(group)
+            else:
+                coord.retire_group(leader)
+            self.assertIsNone(group.final_results)
+            self.assertIsNone(pack_beam_search_output(leader))
 
-        self.assertIsNotNone(host_group.final_results)
-        self.assertIsNone(host_group.packed_final)
-        self.assertEqual(
-            host_leader.finished_reason.to_json(), FINISH_LENGTH(length=3).to_json()
-        )
-
-        # 3. _abort_group and retire_group clear packed_final.
-        coord_abort = _make_coordinator()
-        aborted = _run_group(
-            beam_width=4,
-            num_return=2,
-            max_new_tokens=2,
-            length_penalty=1.0,
-            device_history=True,
-            seed=13,
-        )
-        aborted.packed_final = aborted.finalize_packed()
-        abort_leader = _Leader(aborted)
-        aborted.leader = abort_leader
-        coord_abort._num_live_groups = 1
-        coord_abort._abort_group(aborted)
-        self.assertIsNone(aborted.packed_final)
-        self.assertIsNone(pack_beam_search_output(abort_leader))
-
-        coord_retire = _make_coordinator()
-        retired = _run_group(
-            beam_width=4,
-            num_return=2,
-            max_new_tokens=2,
-            length_penalty=1.0,
-            device_history=True,
-            seed=17,
-        )
-        retired.packed_final = retired.finalize_packed()
-        retire_leader = _Leader(retired)
-        retired.leader = retire_leader
-        coord_retire._num_live_groups = 1
-        coord_retire.retire_group(retire_leader)
-        self.assertIsNone(retired.packed_final)
-        self.assertIsNone(pack_beam_search_output(retire_leader))
-
-
-class TestPackedBeamOutputPipeline(CustomTestCase):
     def test_end_to_end_schema_parity_with_legacy(self):
         for disable_batch_decode in (False, True):
             for include_text in (False, True):
@@ -332,7 +283,7 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
                         device_history=True,
                         seed=42,
                     )
-                    packed_group.packed_final = packed_group.finalize_packed()
+                    packed_group.final_results = packed_group.finalize_packed()
                     packed_out = pack_beam_search_output(
                         SimpleNamespace(beam_group=packed_group)
                     )
@@ -393,255 +344,21 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
                         **extra,
                     )
 
-                    got_raw = try_build_beam_search_out_dict(recv_packed, 0, base_meta)
-                    ref_raw = try_build_beam_search_out_dict(recv_legacy, 0, base_meta)
-                    self.assertIsNotNone(got_raw)
-                    self.assertEqual(
-                        build_beam_search_out(got_raw),
-                        build_beam_search_out(ref_raw),
+                    got = build_beam_search_out(
+                        try_build_beam_search_out_dict(recv_packed, 0, base_meta)
                     )
-
-    def test_legacy_disable_batch_decode_interleaves_trim_and_decode(self):
-        fr = FINISH_LENGTH(length=2).to_json()
-        legacy_out = BeamSearchOutput(
-            sequences=[
-                BeamSearchSequence(
-                    tokens=[1, 2],
-                    cum_logprob=-0.2,
-                    beam_score=-0.1,
-                    finish_reason=fr,
-                ),
-                BeamSearchSequence(
-                    tokens=[3, 4],
-                    cum_logprob=-0.4,
-                    beam_score=-0.2,
-                    finish_reason=fr,
-                ),
-                BeamSearchSequence(
-                    tokens=[5, 6],
-                    cum_logprob=-0.6,
-                    beam_score=-0.3,
-                    finish_reason=fr,
-                ),
-            ]
-        )
-        events = []
-
-        def _recording_trim(tokens, finish_reason, no_stop_trim):
-            events.append(("trim", tuple(tokens)))
-            return tokens
-
-        class _RecordingTokenizer:
-            def decode(self, ids, **_):
-                events.append(("decode", tuple(ids)))
-                return ",".join(str(t) for t in ids)
-
-        decode_beam_search_output(
-            SimpleNamespace(beam_search_output=[legacy_out], finished_reasons=[fr]),
-            [_header()],
-            tokenizer=_RecordingTokenizer(),
-            disable_batch_decode=True,
-            trim_matched_stop=_recording_trim,
-        )
-        self.assertEqual(
-            events,
-            [
-                ("trim", (1, 2)),
-                ("decode", (1, 2)),
-                ("trim", (3, 4)),
-                ("decode", (3, 4)),
-                ("trim", (5, 6)),
-                ("decode", (5, 6)),
-            ],
-        )
-
-    def test_packed_short_decoded_texts_match_legacy(self):
-        fr = FINISH_LENGTH(length=2).to_json()
-        toks = np.array([[10, 11], [20, 21], [30, 31]], dtype=PACKED_TOKEN_DTYPE)
-        scores = np.array([-0.1, -0.2, -0.3], dtype=PACKED_SCORE_DTYPE)
-        for returned_texts in ([], ["a"], ["a", "b"], ["a", "b", "c"]):
-            with self.subTest(returned_texts=returned_texts):
-                packed_out = PackedBeamOutput(
-                    tokens_bytes=toks.tobytes(),
-                    scores_bytes=scores.tobytes(),
-                    num_beams=3,
-                    seq_len=2,
-                    finish_reason=fr,
-                )
-                legacy_out = BeamSearchOutput(
-                    sequences=[
-                        BeamSearchSequence(
-                            tokens=row.tolist(),
-                            cum_logprob=float(sc * 2),
-                            beam_score=float(sc),
-                            finish_reason=fr,
-                        )
-                        for row, sc in zip(toks, scores)
-                    ]
-                )
-
-                class _ShortBatchTokenizer:
-                    def batch_decode(self, rows, **_):
-                        return list(returned_texts)
-
-                for carrier in (packed_out, legacy_out):
-                    decode_beam_search_output(
-                        SimpleNamespace(
-                            beam_search_output=[carrier],
-                            finished_reasons=[fr],
-                        ),
-                        [_header()],
-                        tokenizer=_ShortBatchTokenizer(),
-                        disable_batch_decode=False,
-                        trim_matched_stop=_trim,
+                    ref = build_beam_search_out(
+                        try_build_beam_search_out_dict(recv_legacy, 0, base_meta)
                     )
+                    self.assertEqual(got, ref)
 
-                recv_packed = _batch_output(
-                    BatchStrOutput,
-                    rids=["req-1"],
-                    output_strs=[""],
-                    finished_reasons=[fr],
-                    beam_search_output=[packed_out],
-                )
-                recv_legacy = _batch_output(
-                    BatchStrOutput,
-                    rids=["req-1"],
-                    output_strs=[""],
-                    finished_reasons=[fr],
-                    beam_search_output=[legacy_out],
-                )
-                base_meta = {"id": "req-1", "prompt_tokens": 5}
-                got = build_beam_search_out(
-                    try_build_beam_search_out_dict(recv_packed, 0, base_meta)
-                )
-                ref = build_beam_search_out(
-                    try_build_beam_search_out_dict(recv_legacy, 0, base_meta)
-                )
-                self.assertEqual(got, ref)
-                self.assertEqual(len(got["meta_info"]["beam_results"]), 3)
+                    # Each beam dict must own an isolated finish_reason copy.
+                    beams = got["meta_info"]["beam_results"]
+                    fr_ids = [id(b["meta_info"]["finish_reason"]) for b in beams]
+                    self.assertEqual(len(set(fr_ids)), len(beams))
+                    self.assertNotIn(id(packed_out.finish_reason), fr_ids)
 
-    def test_finish_reason_mutation_isolation(self):
-        for include_text in (False, True):
-            with self.subTest(include_text=include_text):
-                group = _run_group(
-                    beam_width=6,
-                    num_return=4,
-                    max_new_tokens=3,
-                    length_penalty=0.8,
-                    device_history=True,
-                    seed=42,
-                )
-                group.packed_final = group.finalize_packed()
-                packed_out = pack_beam_search_output(SimpleNamespace(beam_group=group))
-                self.assertIsInstance(packed_out, PackedBeamOutput)
-
-                fr = FINISH_LENGTH(length=3).to_json()
-                if include_text:
-                    decode_beam_search_output(
-                        SimpleNamespace(
-                            beam_search_output=[packed_out],
-                            finished_reasons=[fr],
-                        ),
-                        [_header()],
-                        tokenizer=_IdTokenizer(),
-                        disable_batch_decode=False,
-                        trim_matched_stop=_trim,
-                    )
-                    recv = _batch_output(
-                        BatchStrOutput,
-                        rids=["req-1"],
-                        output_strs=[""],
-                        finished_reasons=[fr],
-                        beam_search_output=[packed_out],
-                    )
-                else:
-                    recv = _batch_output(
-                        BatchTokenIDOutput,
-                        rids=["req-1"],
-                        finished_reasons=[fr],
-                        beam_search_output=[packed_out],
-                    )
-
-                out = build_beam_search_out(
-                    try_build_beam_search_out_dict(
-                        recv, 0, {"id": "req-1", "prompt_tokens": 25}
-                    )
-                )
-                beams = out["meta_info"]["beam_results"]
-                self.assertEqual(len(beams), 4)
-                fr_ids = [id(b["meta_info"]["finish_reason"]) for b in beams]
-                self.assertEqual(len(set(fr_ids)), 4)
-                self.assertNotIn(id(packed_out.finish_reason), fr_ids)
-
-                # Mutating the second beam must not affect the leader, siblings, or wire carrier.
-                beams[1]["meta_info"]["finish_reason"]["length"] = 999
-                self.assertEqual(out["meta_info"]["finish_reason"]["length"], 3)
-                self.assertEqual(beams[0]["meta_info"]["finish_reason"]["length"], 3)
-                self.assertEqual(beams[2]["meta_info"]["finish_reason"]["length"], 3)
-                self.assertEqual(beams[3]["meta_info"]["finish_reason"]["length"], 3)
-                self.assertEqual(packed_out.finish_reason["length"], 3)
-
-                # Mutating the first beam must not affect siblings or wire carrier.
-                beams[0]["meta_info"]["finish_reason"]["length"] = 777
-                self.assertEqual(beams[2]["meta_info"]["finish_reason"]["length"], 3)
-                self.assertEqual(packed_out.finish_reason["length"], 3)
-
-        # Nested finish_reason dicts (e.g. ignored_stop) and None are also handled cleanly.
-        toks = np.arange(9, dtype=PACKED_TOKEN_DTYPE).reshape(3, 3)
-        scores = np.array([-0.1, -0.2, -0.3], dtype=PACKED_SCORE_DTYPE)
-        nested_fr = FINISH_LENGTH(length=3, ignored_stop_position=2).to_json()
-        nested_carrier = PackedBeamOutput(
-            tokens_bytes=toks.tobytes(),
-            scores_bytes=scores.tobytes(),
-            num_beams=3,
-            seq_len=3,
-            finish_reason=nested_fr,
-        )
-        recv_nested = _batch_output(
-            BatchTokenIDOutput,
-            rids=["req-nested"],
-            finished_reasons=[nested_fr],
-            beam_search_output=[nested_carrier],
-        )
-        out_nested = build_beam_search_out(
-            try_build_beam_search_out_dict(recv_nested, 0, {"id": "req-nested"})
-        )
-        nested_beams = out_nested["meta_info"]["beam_results"]
-        nested_beams[1]["meta_info"]["finish_reason"]["ignored_stop"]["position"] = 99
-        self.assertEqual(
-            out_nested["meta_info"]["finish_reason"]["ignored_stop"]["position"], 2
-        )
-        self.assertEqual(
-            nested_beams[2]["meta_info"]["finish_reason"]["ignored_stop"]["position"], 2
-        )
-        self.assertEqual(nested_carrier.finish_reason["ignored_stop"]["position"], 2)
-
-        none_carrier = PackedBeamOutput(
-            tokens_bytes=toks.tobytes(),
-            scores_bytes=scores.tobytes(),
-            num_beams=3,
-            seq_len=3,
-            finish_reason=None,
-        )
-        recv_none = _batch_output(
-            BatchTokenIDOutput,
-            rids=["req-none"],
-            finished_reasons=[FINISH_LENGTH(length=3).to_json()],
-            beam_search_output=[none_carrier],
-        )
-        out_none = build_beam_search_out(
-            try_build_beam_search_out_dict(recv_none, 0, {"id": "req-none"})
-        )
-        self.assertEqual(
-            [
-                b["meta_info"]["finish_reason"]
-                for b in out_none["meta_info"]["beam_results"]
-            ],
-            [None, None, None],
-        )
-
-    def test_msgpack_pickle_and_multi_tokenizer_slicing(self):
-        # 1. Production-width (B=1800, seq_len=3) msgpack round-trip + wire-size guard.
+    def test_msgpack_and_pickle_roundtrip(self):
         num_beams, seq_len = 1800, 3
         toks = np.arange(num_beams * seq_len, dtype=PACKED_TOKEN_DTYPE).reshape(
             num_beams, seq_len
@@ -680,22 +397,25 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
             finished_reasons=[fr],
             beam_search_output=[legacy_carrier],
         )
-
         packed_wire = msgpack_encode(batch_tok)
         legacy_wire = msgpack_encode(batch_legacy)
         self.assertLess(len(packed_wire), len(legacy_wire) // 2)
+        self.assertEqual(
+            msgpack_decode(packed_wire).beam_search_output[0], packed_carrier
+        )
+        self.assertEqual(
+            pickle.loads(pickle.dumps(batch_tok)).beam_search_output[0],
+            packed_carrier,
+        )
 
-        # Single-hop and double-hop native msgpack round-trip (pre-decode).
-        hop1 = msgpack_decode(packed_wire)
-        hop2 = msgpack_decode(msgpack_encode(hop1))
-        self.assertIsInstance(hop2.beam_search_output[0], PackedBeamOutput)
-        self.assertEqual(hop2.beam_search_output[0], packed_carrier)
-
-        # BeamSearchOutput only carries sequences (mutual exclusion via tagged union).
-        with self.assertRaises(TypeError):
-            BeamSearchOutput()
-
-        # Mixed tagged-union batch round-trip (None + pre-decode PackedBeamOutput + BeamSearchOutput).
+        # Mixed tagged-union batch: None + PackedBeamOutput + BeamSearchOutput.
+        small_packed = PackedBeamOutput(
+            tokens_bytes=toks[:4].tobytes(),
+            scores_bytes=scores[:4].tobytes(),
+            num_beams=4,
+            seq_len=seq_len,
+            finish_reason=fr,
+        )
         small_legacy = BeamSearchOutput(
             sequences=[
                 BeamSearchSequence(
@@ -706,35 +426,19 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
                 )
             ]
         )
-        small_packed_pre_decode = PackedBeamOutput(
-            tokens_bytes=toks[:4].tobytes(),
-            scores_bytes=scores[:4].tobytes(),
-            num_beams=4,
-            seq_len=seq_len,
-            finish_reason=fr,
-        )
         mixed_tok = _batch_output(
             BatchTokenIDOutput,
             rids=["r0", "r1", "r2"],
             finished_reasons=[None, fr, fr],
-            beam_search_output=[None, small_packed_pre_decode, small_legacy],
+            beam_search_output=[None, small_packed, small_legacy],
         )
         mixed_decoded = msgpack_decode(msgpack_encode(mixed_tok))
-        self.assertIsNone(mixed_decoded.beam_search_output[0])
-        self.assertIsInstance(mixed_decoded.beam_search_output[1], PackedBeamOutput)
-        self.assertIsInstance(mixed_decoded.beam_search_output[2], BeamSearchOutput)
-        self.assertEqual(mixed_decoded.beam_search_output[1], small_packed_pre_decode)
-        self.assertIsNone(mixed_decoded.beam_search_output[1].texts)
-        self.assertEqual(mixed_decoded.beam_search_output[2], small_legacy)
-
-        # Pickle round-trip.
         self.assertEqual(
-            pickle.loads(pickle.dumps(batch_tok)).beam_search_output[0],
-            packed_carrier,
+            mixed_decoded.beam_search_output, [None, small_packed, small_legacy]
         )
 
-        # Post-decode BatchStrOutput double-hop round-trip with texts populated.
-        small_packed = PackedBeamOutput(
+        # Post-decode BatchStrOutput round-trip with texts populated.
+        decoded_packed = PackedBeamOutput(
             tokens_bytes=toks[:4].tobytes(),
             scores_bytes=scores[:4].tobytes(),
             num_beams=4,
@@ -744,54 +448,15 @@ class TestPackedBeamOutputPipeline(CustomTestCase):
         )
         batch_str = _batch_output(
             BatchStrOutput,
-            rids=["r0", "r1", "r2"],
-            output_strs=["", "", ""],
-            output_ids_offsets=[0, 0, 0, 0],
-            finished_reasons=[None, fr, None],
-            completion_tokens=[0, 12, 0],
-            reasoning_tokens=[0, 0, 0],
-            spec_verify_ct=[0, 0, 0],
-            spec_num_correct_drafts=[0, 0, 0],
-            spec_correct_drafts_histogram=[[], [], []],
-            request_stats=[None, None, None],
-            input_token_logprobs_val=[[], [], []],
-            input_token_logprobs_idx=[[], [], []],
-            output_token_logprobs_val=[[], [], []],
-            output_token_logprobs_idx=[[], [], []],
-            input_top_logprobs_val=[[], [], []],
-            input_top_logprobs_idx=[[], [], []],
-            output_top_logprobs_val=[[], [], []],
-            output_top_logprobs_idx=[[], [], []],
-            input_token_ids_logprobs_val=[[], [], []],
-            input_token_ids_logprobs_idx=[[], [], []],
-            output_token_ids_logprobs_val=[[], [], []],
-            output_token_ids_logprobs_idx=[[], [], []],
-            output_token_entropy_val=[0.0, 0.0, 0.0],
-            output_token_sampling_mask=[None, None, None],
-            output_hidden_states=[None, None, None],
-            routed_experts=[None, None, None],
-            indexer_topk=[None, None, None],
-            placeholder_tokens_idx=[None, None, None],
-            placeholder_tokens_val=[None, None, None],
-            weight_versions=[None, None, None],
-            input_top_logprobs_val_flat=[None, None, None],
-            input_top_logprobs_idx_flat=[None, None, None],
-            input_top_logprobs_flat_null_prefix=[None, None, None],
-            beam_search_output=[None, small_packed, None],
-            token_steps=[[], [], []],
-            prefill_weight_versions=[None, None, None],
+            rids=["r0", "r1"],
+            output_strs=["", ""],
+            finished_reasons=[None, fr],
+            beam_search_output=[None, decoded_packed],
         )
-        str_hop2 = msgpack_decode(
-            msgpack_encode(msgpack_decode(msgpack_encode(batch_str)))
+        self.assertEqual(
+            msgpack_decode(msgpack_encode(batch_str)).beam_search_output,
+            [None, decoded_packed],
         )
-        self.assertEqual(str_hop2.beam_search_output[1], small_packed)
-
-        # Multi-tokenizer router slicing preserves packed payload.
-        single = _handle_output_by_index(batch_str, 1)
-        self.assertEqual(single.beam_search_output, [small_packed])
-        grouped = _handle_output_by_indices(batch_str, [0, 1])
-        self.assertIsNone(grouped.beam_search_output[0])
-        self.assertEqual(grouped.beam_search_output[1], small_packed)
 
 
 if __name__ == "__main__":

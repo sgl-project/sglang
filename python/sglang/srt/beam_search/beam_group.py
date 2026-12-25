@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import enum
 import weakref
-from typing import TYPE_CHECKING, List, Optional, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence, Union
 
 import msgspec
 import numpy as np
@@ -99,8 +99,7 @@ class BeamGroup:
         self.num_generated = 0
         self.num_committed = 0
         self.completed: List[CompletedBeam] = []
-        self.final_results: Optional[List[BeamResult]] = None
-        self.packed_final: Optional[PackedBeamOutput] = None
+        self.final_results: Optional[Union[List[BeamResult], PackedBeamOutput]] = None
         self.state = BeamGroupState.DECODING
         self.device_history = device_history
         self._device_tokens: List[torch.Tensor] = []

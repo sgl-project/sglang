@@ -21,7 +21,6 @@ tokenizer processes can import this without pulling the scheduler graph.
 
 from __future__ import annotations
 
-import copy
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 
 import numpy as np
@@ -45,6 +44,14 @@ if TYPE_CHECKING:
     from sglang.srt.managers.req import Req
 
 
+def _unpack_packed_tokens(packed: PackedBeamOutput) -> List[List[int]]:
+    return (
+        np.frombuffer(packed.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
+        .reshape(packed.num_beams, packed.seq_len)
+        .tolist()
+    )
+
+
 def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutputItem]:
     """Top num_return sequences, best score first; None for a group that ended
     without results. Finish reasons are JSON: the carrier crosses IPC."""
@@ -52,13 +59,12 @@ def pack_beam_search_output(req: Req) -> Optional[BeamSearchOutputItem]:
     from sglang.srt.managers.req_types import FINISH_LENGTH, FINISH_MATCHED_TOKEN
 
     group = req.beam_group
-    packed = getattr(group, "packed_final", None)
-    if packed is not None:
-        if packed.num_beams <= 0:
+    results = group.final_results
+    if isinstance(results, PackedBeamOutput):
+        if results.num_beams <= 0:
             return None
-        packed.finish_reason = FINISH_LENGTH(length=packed.seq_len).to_json()
-        return packed
-    results = getattr(group, "final_results", None)
+        results.finish_reason = FINISH_LENGTH(length=results.seq_len).to_json()
+        return results
     if not results:
         return None
     results = results[: group.num_return]
@@ -113,11 +119,7 @@ def decode_beam_search_output(
             if beam_output.num_beams <= 0:
                 beam_output.texts = []
                 continue
-            rows = (
-                np.frombuffer(beam_output.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
-                .reshape(beam_output.num_beams, beam_output.seq_len)
-                .tolist()
-            )
+            rows = _unpack_packed_tokens(beam_output)
             if disable_batch_decode:
                 beam_output.texts = [
                     tokenizer.decode(
@@ -204,29 +206,12 @@ def try_build_beam_search_out_dict(
     has_beam_search = beam_search_output is not None and (
         beam_search_output.num_beams > 0
         if isinstance(beam_search_output, PackedBeamOutput)
-        else bool(getattr(beam_search_output, "sequences", None))
+        else bool(beam_search_output.sequences)
     )
     if not has_beam_search or recv_obj.finished_reasons[i] is None:
         return None
 
     return _build_beam_search_out_dict(beam_search_output, meta_info, recv_obj)
-
-
-def _finish_reason_copier(finish_reason: Any) -> Callable[[], Any]:
-    """Return a per-beam copier so public beam dicts never alias on finish_reason."""
-    if isinstance(finish_reason, dict):
-        if any(isinstance(v, (dict, list)) for v in finish_reason.values()):
-
-            def _deepcopy_fr() -> Any:
-                return copy.deepcopy(finish_reason)
-
-            return _deepcopy_fr
-        return finish_reason.copy
-
-    def _identity() -> Any:
-        return finish_reason
-
-    return _identity
 
 
 def _build_beam_search_out_dict(
@@ -237,55 +222,33 @@ def _build_beam_search_out_dict(
     include_text = isinstance(recv_obj, BatchStrOutput)
     total_completion_tokens = beam_completion_tokens(beam_search_output)
     if isinstance(beam_search_output, PackedBeamOutput):
-        k, seq_len = beam_search_output.num_beams, beam_search_output.seq_len
-        if k <= 0:
-            return {"beam_results": []}
-        tokens = (
-            np.frombuffer(beam_search_output.tokens_bytes, dtype=PACKED_TOKEN_DTYPE)
-            .reshape(k, seq_len)
-            .tolist()
-        )
+        k = beam_search_output.num_beams
+        tokens = _unpack_packed_tokens(beam_search_output)
         scores = np.frombuffer(
             beam_search_output.scores_bytes, dtype=PACKED_SCORE_DTYPE
         ).tolist()
-        copy_fr = _finish_reason_copier(beam_search_output.finish_reason)
-        first_meta = meta_info.copy()
-        first_meta["completion_tokens"] = total_completion_tokens
-        first_meta["finish_reason"] = copy_fr()
-        first_meta["sequence_score"] = scores[0]
+        fr = beam_search_output.finish_reason
+        is_fr_dict = isinstance(fr, dict)
+        beam_results = [
+            {
+                "output_ids": tokens[idx],
+                "meta_info": {
+                    "finish_reason": fr.copy() if is_fr_dict else fr,
+                    "sequence_score": scores[idx],
+                },
+            }
+            for idx in range(k)
+        ]
         if include_text:
             texts = beam_search_output.texts or ()
             num_texts = len(texts)
-            beam_results = [
-                {
-                    "output_ids": tokens[idx],
-                    "text": (texts[idx] or "") if idx < num_texts else "",
-                    "meta_info": (
-                        first_meta
-                        if idx == 0
-                        else {
-                            "finish_reason": copy_fr(),
-                            "sequence_score": scores[idx],
-                        }
-                    ),
-                }
-                for idx in range(k)
-            ]
-        else:
-            beam_results = [
-                {
-                    "output_ids": tokens[idx],
-                    "meta_info": (
-                        first_meta
-                        if idx == 0
-                        else {
-                            "finish_reason": copy_fr(),
-                            "sequence_score": scores[idx],
-                        }
-                    ),
-                }
-                for idx in range(k)
-            ]
+            for idx, item in enumerate(beam_results):
+                item["text"] = (texts[idx] or "") if idx < num_texts else ""
+        first_meta = meta_info.copy()
+        first_meta["completion_tokens"] = total_completion_tokens
+        first_meta["finish_reason"] = fr.copy() if is_fr_dict else fr
+        first_meta["sequence_score"] = scores[0]
+        beam_results[0]["meta_info"] = first_meta
         return {"beam_results": beam_results}
 
     beam_results = []
