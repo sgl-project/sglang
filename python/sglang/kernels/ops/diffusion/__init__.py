@@ -102,6 +102,9 @@ _EXPORTS: dict[str, str] = {
     "try_fused_bias_mul_add": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "try_fused_bias_scale_residual_norm_scale_shift": "sglang.kernels.kda_kernels.norm_scale_shift_jit",
     "triton_one_pass_rms_norm": "norm.rmsnorm_onepass_triton",
+    "build_flow_unipc_coefficients": "scheduler.flowunipc_step_triton",
+    "can_use_flow_unipc_step": "scheduler.flowunipc_step_triton",
+    "flow_unipc_step": "scheduler.flowunipc_step_triton",
     "can_use_flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
     "flux2_strided_qknorm_rope": "rope.flux2_qknorm_rope_triton",
     "can_use_channel_rmsnorm_finish_silu": "norm.channel_rmsnorm_finish_silu_jit",
@@ -471,6 +474,7 @@ register_op(
     target="sglang.kernels.kda_kernels.norm_scale_shift_jit:kda_norm_scale_shift",
 )
 _register("fused_norm_scale_shift", KernelBackend.CUTE_DSL, op="norm_scale_shift")
+_register("flow_unipc_step", KernelBackend.TRITON)
 _register(
     "flydsl_norm_scale_shift",
     KernelBackend.FLYDSL,
