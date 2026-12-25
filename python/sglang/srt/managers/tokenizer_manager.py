@@ -374,6 +374,8 @@ class ReqState:
     last_completion_tokens: int = 1
     # The latest stats the scheduler sent; see RequestOutputStats for when.
     request_stats: Optional[RequestOutputStats] = None
+    # to_meta_info() of request_stats' scheduler timings, or None if not built yet.
+    scheduler_meta_info: Optional[Dict[str, float]] = None
     ttft_observed: bool = False
 
     dispatched: bool = False
@@ -427,7 +429,16 @@ class ReqState:
             and (new_request_stats := request_stats[i]) is not None
         ):
             self.request_stats = new_request_stats
+            self.scheduler_meta_info = None
         return self.request_stats
+
+    def get_scheduler_meta_info(self) -> Dict[str, float]:
+        """The scheduler timings for meta_info, built once per request stats."""
+        if self.scheduler_meta_info is None:
+            self.scheduler_meta_info = _scheduler_time_stats(
+                self.request_stats
+            ).to_meta_info()
+        return self.scheduler_meta_info
 
     def get_crash_dump_output(self) -> Dict[Any, Any]:
         out = {}
@@ -4755,6 +4766,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             BatchTokenIDOutput,
         ],
     ):
+        weight_version = self.config_value("weight_version")
         if isinstance(recv_obj, (BatchStrOutput, BatchTokenIDOutput)):
             customized_info = unwrap_from_pickle(recv_obj.customized_info)
         else:
@@ -4803,7 +4815,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 "id": rid,
                 "finish_reason": recv_obj.finished_reasons[i],
                 "prompt_tokens": request_stats.prompt_tokens,
-                "weight_version": self.config_value("weight_version"),
+                "weight_version": weight_version,
                 "num_retractions": request_stats.retraction_count,
             }
 
@@ -4817,7 +4829,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 recv_obj.finished_reasons[i] is not None
                 and request_stats.time_stats is not None
             ):
-                meta_info.update(_scheduler_time_stats(request_stats).to_meta_info())
+                meta_info.update(state.get_scheduler_meta_info())
 
             if getattr(state.obj, "return_logprob", False):
                 self.convert_logprob_style(

@@ -4223,6 +4223,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     i: _InlineThinkSplitter(end_token, True) for i in range(request.n)
                 }
             stop_token_ids = request.stop_token_ids
+            # Private pydantic fields are slow to read; once per stream is enough.
+            settles_template_stop = (
+                request._response_parser_grammar_start is not None
+                or request._response_parser_tool_grammar
+            )
 
             async for content in stream:
                 index = content.get("index", 0)
@@ -4354,10 +4359,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
                 # Settle the stop token here, where the whole generated text is
                 # known even when chunks carry only increments.
-                if (
-                    request._response_parser_grammar_start is not None
-                    or request._response_parser_tool_grammar
-                ):
+                if settles_template_stop:
                     incremental = get_serving().incremental_streaming_output
                     if incremental:
                         generated_parts.setdefault(index, []).append(content["text"])
