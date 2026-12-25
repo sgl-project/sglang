@@ -19,7 +19,7 @@ Before 1, a prefill shape ladder (SGLANG_SERVING_WARMUP_PREFILL, default on): on
 prefill per token-count bucket the prefill kernels specialize on (powers of two,
 every split-K bucket of the mHC pre-norm, the chunk size and a multi-chunk prompt),
 cold and as an extend of a cached prefix below and above the DSA top-k, each with
-one output token. It builds every lazily compiled prefill kernel (DeepGEMM / TileLang
+one output token, then batches of 2-4 prompts at once. It builds every lazily compiled prefill kernel (DeepGEMM / TileLang
 mHC pre-norm per split-K, FlashInfer FP4 GEMM tiles per M, Triton specializations)
 before serving.
 
@@ -151,6 +151,27 @@ async def _prefill_ladder(tm, rng, vocab, sp, chunk: int) -> int:
                 tm, f"serving-warmup-ext-{plen}-{n}", prefix + _ids(rng, n, vocab), one
             )
             count += 1
+    # Multi-request prefill batches (2..4 sequences at once, cold and extend):
+    # kernels specialized on the batch's sequence count.
+    for k in (2, 3, 4):
+        await asyncio.gather(
+            *[
+                _one(tm, f"serving-warmup-multi{k}-{j}", _ids(rng, 64 + 96 * j, vocab), one)
+                for j in range(k)
+            ]
+        )
+        await asyncio.gather(
+            *[
+                _one(
+                    tm,
+                    f"serving-warmup-multi{k}-ext-{j}",
+                    prefix + _ids(rng, 32 + 160 * j, vocab),
+                    one,
+                )
+                for j in range(k)
+            ]
+        )
+        count += 2 * k
     logger.info(
         "Serving warmup: prefill ladder %d requests (%d sizes up to %d), cold %.1f s, "
         "extend %.1f s",
