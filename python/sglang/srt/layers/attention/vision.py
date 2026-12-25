@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import logging
 import math
 from functools import lru_cache, partial
 from typing import Any, Callable, List, Optional, Tuple, Type
@@ -13,6 +14,7 @@ from einops import rearrange
 from torch.nn.attention import SDPBackend
 
 from sglang._lazy_import import LazyImport
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
@@ -42,6 +44,8 @@ from sglang.srt.utils.multi_stream_utils import (
     with_multi_stream,
 )
 
+logger = logging.getLogger(__name__)
+
 _is_cpu = is_cpu()
 _is_cuda = is_cuda()
 _is_musa = is_musa()
@@ -59,6 +63,10 @@ if _is_cuda:
     from sglang.kernels.ops.attention.vision_rope import (
         apply_fused_qk_neox_rope,
         can_use_fused_qk_neox_rope,
+    )
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_vision_rope_bitexact,
+        fused_vision_rope_bitexact,
     )
 
     # Resolved on first call: CUDA builds without FlashInfer must still import
@@ -1519,6 +1527,33 @@ def _rotate_in_float(
     return ((x_float * cos) + (torch.cat((-second, first), dim=-1) * sin)).to(x.dtype)
 
 
+# The diffusion Qwen-VL vision towers need transformers' eager rotary
+# arithmetic (``_apply_rotary_pos_emb_eager``); the SRT fused vision RoPE
+# rounds through one FMA-style pass and differs in the last bit. This gate
+# verifies a bit-exact fused equivalent per head layout on first sight and
+# falls back to eager on any mismatch.
+_VISION_ROPE_BITEXACT = BitExactFusionGate("Qwen-VL vision RoPE", per_signature=True)
+
+
+def _apply_rotary_pos_emb_vision_bitexact(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused counterpart of `_apply_rotary_pos_emb_eager`, bit for bit (CUDA)."""
+    reference = lambda: _apply_rotary_pos_emb_eager(q, k, cos, sin)
+    if not can_use_fused_vision_rope_bitexact(q, k, cos, sin):
+        return reference()
+    sig = (q.shape, k.shape, q.dtype, cos.dtype, q.device)
+    return _VISION_ROPE_BITEXACT.run(
+        lambda: fused_vision_rope_bitexact(q, k, cos, sin),
+        reference,
+        sig=sig,
+        equal=lambda a, b: all(
+            torch.equal(x.view(torch.int16), y.view(torch.int16)) for x, y in zip(a, b)
+        ),
+        logger=logger,
+    )
+
+
 def apply_rotary_pos_emb_vision(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1527,17 +1562,25 @@ def apply_rotary_pos_emb_vision(
     *,
     use_eager: bool = False,
     allow_fused: bool = True,
+    bit_exact: bool = False,
     eager_fn: Callable[
         [torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
         Tuple[torch.Tensor, torch.Tensor],
     ] = _apply_rotary_pos_emb_eager,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """apply NeoX vision RoPE via fused Triton on CUDA, else preserve fallback path"""
-    if allow_fused and _is_cuda and can_use_fused_qk_neox_rope(q, k, cos, sin):
+    if (
+        not bit_exact
+        and allow_fused
+        and _is_cuda
+        and can_use_fused_qk_neox_rope(q, k, cos, sin)
+    ):
         return apply_fused_qk_neox_rope(q, k, cos, sin)
     if cos.size(-1) * 2 == q.size(-1):
         cos = torch.cat([cos, cos], dim=-1)
         sin = torch.cat([sin, sin], dim=-1)
+    if bit_exact and _is_cuda:
+        return _apply_rotary_pos_emb_vision_bitexact(q, k, cos, sin)
     if use_eager:
         return eager_fn(q, k, cos, sin)
     return apply_rotary_pos_emb(q, k, cos, sin)
@@ -1685,6 +1728,7 @@ class VisionAttention(nn.Module):
         use_sink: bool = False,
         window_size: Tuple[int, int] = (-1, -1),
         eager_rotary: bool = False,
+        bit_exact_rotary: bool = False,
         packed_input: bool = False,
         measure_backends: bool = False,
         dp_warms_all_ranks: bool = False,
@@ -1696,6 +1740,9 @@ class VisionAttention(nn.Module):
         super().__init__()
         self._dp_warms_all_ranks = dp_warms_all_ranks
         self.eager_rotary = eager_rotary
+        # Diffusion encoders request the bit-exact fused rotary (gate-verified
+        # against the eager chain); SRT serving keeps the fused-through-FMA one.
+        self.bit_exact_rotary = bit_exact_rotary
         # read once, as the models that build ViT CUDA graphs read it at init
         self._rotary_eager = eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
         self.packed_input = packed_input
@@ -2152,6 +2199,7 @@ class VisionAttention(nn.Module):
                 sin,
                 use_eager=self.eager_rotary or envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get(),
                 allow_fused=not self._rl_on_policy_target and not self.eager_rotary,
+                bit_exact=self.bit_exact_rotary,
                 eager_fn=apply_rotary_pos_emb_native_eager,
             )
             q = q.view(original_q_shape)
@@ -2288,6 +2336,7 @@ class VisionAttention(nn.Module):
                 sin,
                 use_eager=self._rotary_eager,
                 allow_fused=not self.eager_rotary,
+                bit_exact=self.bit_exact_rotary,
             )
 
         if self._caller_owned_backend:
