@@ -1,0 +1,169 @@
+import json
+import re
+import unittest
+
+from sglang.srt.entrypoints.openai.protocol import Function, Tool
+from sglang.srt.function_call.mimo_detector import MiMoDetector
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=1, suite="base-a-test-cpu")
+
+
+def _tool(name: str, properties: dict) -> Tool:
+    return Tool(
+        type="function",
+        function=Function(
+            name=name,
+            description="test tool",
+            parameters={"type": "object", "properties": properties},
+        ),
+    )
+
+
+def _tokenize_mimo_chunks(
+    text: str, chunk_size: int, split_inner_special: bool = False
+) -> list[str]:
+    """Split text into streaming chunks while keeping structural <tool_call> atomic.
+
+    In MiMo-V2-Flash, ``<tool_call>`` and ``</tool_call>`` are vocabulary tokens,
+    while markers inside parameter text may arrive either as whole tokens or split
+    across ordinary subword tokens.
+    """
+    special = (
+        ("<tool_call>",) if split_inner_special else ("<tool_call>", "</tool_call>")
+    )
+    pattern = "(" + "|".join(map(re.escape, special)) + ")"
+    chunks: list[str] = []
+    for part in re.split(pattern, text):
+        if not part:
+            continue
+        if part in special:
+            chunks.append(part)
+        else:
+            for i in range(0, len(part), chunk_size):
+                chunks.append(part[i : i + chunk_size])
+    return chunks
+
+
+class TestMiMoDetector(unittest.TestCase):
+    def setUp(self):
+        self.tools = [
+            _tool(
+                "write_file",
+                {
+                    "path": {"type": "string"},
+                    "text": {"type": "string"},
+                },
+            )
+        ]
+
+    def _run_streaming(self, chunks: list[str]):
+        detector = MiMoDetector()
+        normal_parts = []
+        calls = []
+        for chunk in chunks:
+            res = detector.parse_streaming_increment(chunk, self.tools)
+            if res.normal_text:
+                normal_parts.append(res.normal_text)
+            calls.extend(res.calls)
+        return "".join(normal_parts), calls
+
+    def test_closing_tags_inside_parameter_value_non_streaming_and_streaming(self):
+        markers = [
+            "the end tag",
+            "</function>",
+            "</tool_call>",
+            "<function=inner>",
+            '<functions>\n  <function name="f1">body</function>\n</functions>',
+        ]
+        for marker in markers:
+            text_val = f"The call ends with {marker} and then stops."
+            output = (
+                "<tool_call>\n<function=write_file>\n"
+                "<parameter=path>notes.txt</parameter>\n"
+                f"<parameter=text>{text_val}</parameter>\n"
+                "</function>\n</tool_call>"
+            )
+            expected = {"path": "notes.txt", "text": text_val}
+
+            with self.subTest(marker=marker, mode="non-streaming"):
+                detector = MiMoDetector()
+                res = detector.detect_and_parse(output, self.tools)
+                self.assertEqual(res.normal_text, "")
+                self.assertEqual(len(res.calls), 1)
+                self.assertEqual(res.calls[0].name, "write_file")
+                self.assertEqual(json.loads(res.calls[0].parameters), expected)
+
+            for split_inner in (False, True):
+                for chunk_size in (1, 3, 7, len(output)):
+                    mode = f"stream-{chunk_size}-split={split_inner}"
+                    with self.subTest(marker=marker, mode=mode):
+                        chunks = _tokenize_mimo_chunks(
+                            output, chunk_size, split_inner_special=split_inner
+                        )
+                        normal, calls = self._run_streaming(chunks)
+                        self.assertEqual(normal, "")
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual(calls[0].name, "write_file")
+                        self.assertEqual(json.loads(calls[0].parameters), expected)
+
+    def test_open_tool_call_tag_inside_parameter_value(self):
+        text_val = "The call starts with <tool_call> and ends with </tool_call>."
+        output = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>notes.txt</parameter>\n"
+            f"<parameter=text>{text_val}</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        expected = {"path": "notes.txt", "text": text_val}
+
+        detector = MiMoDetector()
+        res = detector.detect_and_parse(output, self.tools)
+        self.assertEqual(res.normal_text, "")
+        self.assertEqual(len(res.calls), 1)
+        self.assertEqual(json.loads(res.calls[0].parameters), expected)
+
+        chunks = _tokenize_mimo_chunks(output, 1, split_inner_special=True)
+        normal, calls = self._run_streaming(chunks)
+        self.assertEqual(normal, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0].parameters), expected)
+
+    def test_multiple_tool_calls_with_closing_tags_in_parameter(self):
+        first_text = "First has </function> and </tool_call> inside."
+        second_text = "Second has </tool_call> and </function> too."
+        output = (
+            "Preface.\n"
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>a.txt</parameter>\n"
+            f"<parameter=text>{first_text}</parameter>\n"
+            "</function>\n</tool_call>"
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>b.txt</parameter>\n"
+            f"<parameter=text>{second_text}</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        expected = [
+            {"path": "a.txt", "text": first_text},
+            {"path": "b.txt", "text": second_text},
+        ]
+
+        detector = MiMoDetector()
+        res = detector.detect_and_parse(output, self.tools)
+        self.assertEqual(res.normal_text, "Preface.\n")
+        self.assertEqual([c.name for c in res.calls], ["write_file", "write_file"])
+        self.assertEqual([json.loads(c.parameters) for c in res.calls], expected)
+
+        for chunk_size in (1, 5):
+            with self.subTest(chunk_size=chunk_size):
+                chunks = _tokenize_mimo_chunks(
+                    output, chunk_size, split_inner_special=True
+                )
+                normal, calls = self._run_streaming(chunks)
+                self.assertEqual(normal, "Preface.\n")
+                self.assertEqual([c.tool_index for c in calls], [0, 1])
+                self.assertEqual([json.loads(c.parameters) for c in calls], expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

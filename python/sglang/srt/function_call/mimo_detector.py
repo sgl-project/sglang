@@ -158,6 +158,32 @@ class MiMoDetector(BaseFormatDetector):
         self.param_regex = re.compile(
             r"<parameter=([^>]+)>(.*?)</parameter>", re.DOTALL
         )
+        self._func_open_re = re.compile(r"<function=([^>]+)>")
+        self._func_close_token = "</function>"
+        self._param_open_re = re.compile(r"<parameter=[^>]+>")
+        self._param_close_token = "</parameter>"
+
+    def _find_outside_parameter(self, text: str, marker: str, start: int = 0) -> int:
+        """Find first ``marker`` at or after ``start`` outside an open ``<parameter=...>``."""
+        idx = start
+        in_param = False
+        while idx <= len(text):
+            if in_param:
+                close_pos = text.find(self._param_close_token, idx)
+                if close_pos == -1:
+                    return -1
+                idx = close_pos + len(self._param_close_token)
+                in_param = False
+            else:
+                marker_pos = text.find(marker, idx)
+                if marker_pos == -1:
+                    return -1
+                open_match = self._param_open_re.search(text, idx)
+                if open_match is None or marker_pos < open_match.start():
+                    return marker_pos
+                idx = open_match.end()
+                in_param = True
+        return -1
 
     def has_tool_call(self, text: str) -> bool:
         return self.bot_token in text
@@ -173,9 +199,18 @@ class MiMoDetector(BaseFormatDetector):
 
         calls = []
         last_end = idx
+        cursor = idx
 
-        for match in self.tool_call_regex.finditer(text):
-            tool_call_body = match.group(1)
+        while True:
+            call_start = text.find(self.bot_token, cursor)
+            if call_start == -1:
+                break
+            body_start = call_start + len(self.bot_token)
+            call_end = self._find_outside_parameter(text, self.eot_token, body_start)
+            if call_end == -1:
+                break
+            block_end = call_end + len(self.eot_token)
+            tool_call_body = text[body_start:call_end]
 
             parsed = self._parse_tool_call(tool_call_body, tools)
 
@@ -186,12 +221,14 @@ class MiMoDetector(BaseFormatDetector):
                     logger.warning(f"Unknown function: {func_name}")
                     if not envs.SGLANG_FORWARD_UNKNOWN_TOOLS.get():
                         # Return tool call block as normal text
-                        normal_text += text[last_end : match.end()]
-                        last_end = match.end()
+                        normal_text += text[last_end:block_end]
+                        last_end = block_end
+                        cursor = block_end
                         continue
                 calls.extend(self.parse_base_json(parsed, tools))
 
-            last_end = match.end()
+            last_end = block_end
+            cursor = block_end
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
@@ -215,8 +252,10 @@ class MiMoDetector(BaseFormatDetector):
                 self._buffer = ""
                 return StreamingParseResult(normal_text=current_text)
 
-        # Find end token AFTER the start token
-        end = current_text.find(self.eot_token, start)
+        # Find end token AFTER the start token, ignoring occurrences inside <parameter=...>
+        end = self._find_outside_parameter(
+            current_text, self.eot_token, start + len(self.bot_token)
+        )
         if end == -1:
             # Incomplete tool call, return text before start and keep buffering
             normal_text = current_text[:start]
@@ -259,13 +298,18 @@ class MiMoDetector(BaseFormatDetector):
         Structure:
             tool_call_body contains: <function=name>...params...</function>
         """
-        # Match complete <function=name>body</function> block
-        func_match = self.func_regex.search(tool_call_body)
-        if not func_match:
+        # Match complete <function=name>body</function> block outside open <parameter=...>
+        func_open = self._func_open_re.search(tool_call_body)
+        if not func_open:
+            return None
+        func_end = self._find_outside_parameter(
+            tool_call_body, self._func_close_token, func_open.end()
+        )
+        if func_end == -1:
             return None
 
-        func_name = func_match.group(1).strip()
-        func_body = func_match.group(2)
+        func_name = func_open.group(1).strip()
+        func_body = tool_call_body[func_open.end() : func_end]
 
         params = {}
         for param_match in self.param_regex.finditer(func_body):
