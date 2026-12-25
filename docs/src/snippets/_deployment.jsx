@@ -281,7 +281,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       width: "100%", maxWidth: "420px", height: "28px",
       padding: "4px 10px", boxSizing: "border-box",
       borderRadius: "6px", fontSize: "12.5px", lineHeight: "18px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       background: isDark ? "#181818" : "#fff",
       color: isDark ? "#ededed" : "#171717",
       border: `1px solid ${isDark ? "#3f3f3f" : "#d4d4d4"}`,
@@ -309,7 +309,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px", cursor: "pointer",
       display: "inline-flex", flexDirection: "column",
-      alignItems: "flex-start", justifyContent: "center", gap: "2px",
+      alignItems: "flex-start", justifyContent: "flex-start", gap: "2px",
       fontWeight: "500", fontSize: "12px", lineHeight: "1.3",
       userSelect: "none", textAlign: "left",
     },
@@ -317,7 +317,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     disabled: { cursor: "not-allowed", opacity: isDark ? 0.42 : 0.52 },
     hwSubtitle: {
       fontSize: "10.5px", fontWeight: 400, lineHeight: "1.25",
-      fontVariantNumeric: "tabular-nums",
       whiteSpace: "normal", overflowWrap: "anywhere", flexShrink: 1, minWidth: 0,
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
@@ -375,14 +374,13 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
           }
         : {}),
       fontSize: "12px", fontWeight: active ? 600 : 500,
-      fontVariantNumeric: "tabular-nums",
       lineHeight: "1",
       cursor: busy ? "not-allowed" : "pointer",
       opacity: busy ? 0.6 : 1,
     }),
     commandPre: {
       padding: "12px 16px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "12px", lineHeight: "1.5",
       color: isDark ? "#ededed" : "#262626",
       whiteSpace: "pre-wrap", overflowX: "auto", margin: 0,
@@ -500,7 +498,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     modalTitle: { fontSize: "15px", fontWeight: 600, lineHeight: "1.3" },
     modalSubtitle: {
       fontSize: "11px", marginTop: "3px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
       wordBreak: "break-all",
     },
@@ -519,7 +517,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       fontSize: "12px", fontWeight: 500, lineHeight: "1.4", color: isDark ? "#ededed" : "#171717",
     },
     formKeyBadge: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "10.5px", fontWeight: 400,
       color: isDark ? "#a1a1a1" : "#6b6b6b",
     },
@@ -529,7 +527,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       borderRadius: "6px",
       background: isDark ? "#181818" : "#fff",
       color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
     },
     sectionHeading: {
       fontSize: "11px", fontWeight: 600, textTransform: "uppercase",
@@ -543,7 +541,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       borderTop: `1px solid ${isDark ? "#323232" : "#e5e5e5"}`,
     },
     modalFooterCode: {
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
+      fontFamily: "var(--sg-mono)",
       fontSize: "11px", fontWeight: 500,
       color: isDark ? "#d4d4d4" : "#262626",
     },
@@ -599,7 +597,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       fontSize: "12px", lineHeight: 1, cursor: "pointer",
       borderWidth: "1px", borderStyle: "solid",
       borderRadius: "6px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
     benchChipActive: { background: "#C54E36", color: "white", borderColor: "#C54E36" },
     benchBlock: {
@@ -627,7 +624,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     benchKey: { color: isDark ? "#a1a1a1" : "#6b6b6b" },
     benchVal: {
       color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       fontWeight: 500,
     },
     benchNotes: {
@@ -638,7 +634,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       fontSize: "11px", fontStyle: "italic",
       color: isDark ? "#a1a1a1" : "#6b6b6b",
       marginTop: "6px",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
     },
     benchEmpty: {
       fontSize: "12px", fontStyle: "italic",
@@ -712,7 +707,6 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     benchTableValue: {
       textAlign: "right", fontSize: "12px",
       color: isDark ? "#ededed" : "#171717",
-      fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace",
       fontWeight: 500,
       whiteSpace: "nowrap",
     },
@@ -2157,14 +2151,17 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
     };
   }, [openTopologySelect]);
   // Tapping a disabled option surfaces its reason under the row — hover-only
-  // tooltips never reach touch readers. {dim, reason}; each note clears only
-  // itself, so a newer note is never cut short by an older timer.
+  // tooltips never reach touch readers. Kept until the next valid selection so
+  // the layout never jumps back unexpectedly mid-read.
   const [blockedNote, setBlockedNote] = useState(null);
   const flashBlockedNote = (dim, reason) => {
-    const note = { dim, reason };
-    setBlockedNote(note);
-    setTimeout(() => setBlockedNote((cur) => (cur === note ? null : cur)), 4000);
+    setBlockedNote({ dim, reason });
   };
+  useEffect(() => {
+    setBlockedNote(null);
+  }, [sel]);
+  const isCoarsePointer = () =>
+    typeof window !== "undefined" && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches);
   useEffect(() => {
     if (builderNodeRank >= Number(sel.nodes || 1)) setBuilderNodeRank(0);
   }, [sel.nodes, builderNodeRank]);
@@ -4115,7 +4112,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                             id={inputId}
                             className="sg-command-input"
                             style={s.formInput}
-                            autoFocus={target === "command" && fieldIndex === 0}
+                            autoFocus={!isCoarsePointer() && target === "command" && fieldIndex === 0}
                             value={envDraft[key] ?? ""}
                             onChange={(event) => setEnvDraft({ ...envDraft, [key]: event.target.value })}
                           />
@@ -4436,14 +4433,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             )}
             {recipeId && ratingAvailable && (
               <div style={s.commandFooter} className="sg-recipe-rating-bar" aria-busy={!rating || ratingBusy}>
-                <span>
-                  Did this recipe work for you?
-                  {ratingError && (
-                    <span role="status" style={{ marginLeft: "8px", color: isDark ? "#fca5a5" : "#b91c1c" }}>
-                      {ratingError}
-                    </span>
-                  )}
-                </span>
+                <span>Did this recipe work for you?</span>
                 <div style={s.ratingGroup} role="group" aria-label="Recipe feedback">
                   <button
                     type="button"
@@ -4471,6 +4461,11 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                     <span style={{ lineHeight: 1 }}>{rating ? rating.down : 0}</span>
                   </button>
                 </div>
+                {ratingError && (
+                  <span role="status" style={{ flexBasis: "100%", color: isDark ? "#fca5a5" : "#b91c1c" }}>
+                    {ratingError}
+                  </span>
+                )}
               </div>
             )}
           </>)}
@@ -4555,6 +4550,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
       {/* Agentic long-context link (opt-in per page) — same scroll-only pattern. */}
       {agenticLink && (
         <div
+          className="sg-dep-footer-note"
           style={{
             padding: "0 12px 6px",
             fontSize: "12px",
@@ -4582,7 +4578,8 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
               fontWeight: 600,
               lineHeight: "1.55",
               textAlign: "left",
-              display: "inline",
+              display: "inline-flex",
+              alignItems: "center",
             }}
           >
             <span
@@ -4629,7 +4626,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
             <div className="sg-modal-body">
               <div style={s.commandWrap}>
                 <div className="sg-cmd-modal-code-head" style={{ ...s.commandHeader, paddingLeft: "16px" }}>
-                  <span style={{ fontFamily: "'Menlo', 'Monaco', 'Courier New', monospace", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
+                  <span style={{ fontFamily: "var(--sg-mono)", fontSize: 11, fontWeight: 600, lineHeight: 1.2, color: isDark ? "#a1a1a1" : "#6b6b6b" }}>
                     {curlEndpointLabel}
                   </span>
                   <button
@@ -4690,7 +4687,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           id={inputId}
                           className="sg-command-input"
                           style={s.formInput}
-                          autoFocus={fieldIndex === 0}
+                          autoFocus={!isCoarsePointer() && fieldIndex === 0}
                           value={envDraft[key] ?? ""}
                           onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                         />
@@ -4716,7 +4713,7 @@ export const Deployment = ({ config, benchmarks, agenticLink }) => {
                           id={inputId}
                           className="sg-command-input"
                           style={s.formInput}
-                          autoFocus={placeholderGroups.curl.length === 0 && fieldIndex === 0}
+                          autoFocus={!isCoarsePointer() && placeholderGroups.curl.length === 0 && fieldIndex === 0}
                           value={envDraft[key] ?? ""}
                           onChange={(e) => setEnvDraft({ ...envDraft, [key]: e.target.value })}
                         />

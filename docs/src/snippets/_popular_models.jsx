@@ -9,7 +9,11 @@
 //   variant="strip"  (default) one compact line per model — brand mark, name,
 //                    tags, "Open" button. No prose; the tags carry the pitch.
 //
-// Rotation pauses on hover/focus and is skipped under prefers-reduced-motion.
+// Below 1024px both variants draw the same compact preview bar. custom.css picks
+// the layout with media queries, so the server markup matches the hydrated page.
+//
+// Rotation pauses on hover/focus and after a swipe, and is skipped under
+// prefers-reduced-motion.
 //
 // One export for both shapes: Mintlify evaluates each exported component on its
 // own at hydration, so anything two components would share (rotation state, the
@@ -26,6 +30,10 @@ export const PopularModels = ({
   const [index, setIndex] = useState(0);
   const [paused, setPaused] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
+  const [instantTrack, setInstantTrack] = useState(false);
+  const trackRef = useRef(null);
+  const swipeRef = useRef(null);
+  const prevActiveRef = useRef(0);
 
   useEffect(() => {
     if (typeof window === "undefined" || !window.matchMedia) return;
@@ -40,10 +48,20 @@ export const PopularModels = ({
   const isHero = variant === "hero";
 
   // Functional update so the timer never closes over a stale index.
+  const goTo = (nextFn, pauseAfter = false) => {
+    if (pauseAfter) setPaused(true);
+    setIndex((cur) => {
+      const next = typeof nextFn === "function" ? nextFn(cur) : nextFn;
+      const clamped = count ? Math.max(0, Math.min(count - 1, next)) : 0;
+      setInstantTrack(Math.abs(clamped - cur) > 1);
+      return clamped;
+    });
+  };
+
   useEffect(() => {
     if (count < 2 || paused || reduceMotion) return;
     const id = window.setInterval(
-      () => setIndex((i) => (i + 1) % count),
+      () => goTo((i) => (i + 1) % count, false),
       Math.max(2000, interval)
     );
     return () => window.clearInterval(id);
@@ -51,15 +69,73 @@ export const PopularModels = ({
 
   // A shortened list must not leave the track parked past its last slide.
   const active = count ? Math.min(index, count - 1) : 0;
+  useEffect(() => {
+    prevActiveRef.current = active;
+  }, [active]);
 
   if (!count) return null;
+
+  // Horizontal swipe. `touch-action: pan-y` leaves vertical scrolling to the
+  // browser, and the axis locks on the first 8px so a page scroll never moves
+  // the track. The offset goes straight to the track to keep a drag off React.
+  const setDrag = (px) => {
+    const track = trackRef.current;
+    if (!track) return;
+    if (px === null) {
+      track.style.removeProperty("--sg-pop-drag");
+      delete track.dataset.dragging;
+      return;
+    }
+    track.style.setProperty("--sg-pop-drag", `${px}px`);
+    track.dataset.dragging = "true";
+  };
+
+  const onTouchStart = (e) => {
+    setPaused(true);
+    swipeRef.current =
+      count > 1 && e.touches.length === 1
+        ? { x: e.touches[0].clientX, y: e.touches[0].clientY, dx: 0, axis: null }
+        : null;
+  };
+
+  const onTouchMove = (e) => {
+    const swipe = swipeRef.current;
+    if (!swipe) return;
+    const dx = e.touches[0].clientX - swipe.x;
+    const dy = e.touches[0].clientY - swipe.y;
+    if (!swipe.axis && Math.max(Math.abs(dx), Math.abs(dy)) > 8) {
+      swipe.axis = Math.abs(dx) > Math.abs(dy) ? "x" : "y";
+      if (swipe.axis === "x") setPaused(true);
+    }
+    if (swipe.axis !== "x") return;
+    swipe.dx = dx;
+    const pastEnd = (active === 0 && dx > 0) || (active === count - 1 && dx < 0);
+    setDrag(pastEnd ? dx * 0.3 : dx);
+  };
+
+  const onTouchEnd = () => {
+    const swipe = swipeRef.current;
+    if (!swipe || swipe.axis !== "x") return;
+    setDrag(null);
+    if (Math.abs(swipe.dx) < 40) return;
+    goTo(Math.max(0, Math.min(count - 1, active + (swipe.dx < 0 ? 1 : -1))), true);
+  };
+
+  const onTouchCancel = () => {
+    swipeRef.current = null;
+    setDrag(null);
+  };
+
+  // A drag that ends over the slide link must not also open it.
+  const onClickCapture = (e) => {
+    if (swipeRef.current && swipeRef.current.axis === "x") e.preventDefault();
+    swipeRef.current = null;
+  };
 
   const navButtonStyle = {
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: "clamp(20px, 1.25rem, 22px)",
-    height: "clamp(20px, 1.25rem, 22px)",
     padding: 0,
     border: "1px solid rgba(255, 255, 255, 0.28)",
     borderRadius: "999px",
@@ -73,10 +149,10 @@ export const PopularModels = ({
 
   const controls =
     count > 1 ? (
-      <span style={{ display: "inline-flex", alignItems: "center", gap: "clamp(4px, 0.45rem, 8px)", maxWidth: "100%" }}>
+      <span className="sg-pop-controls">
         <button
           type="button"
-          onClick={() => setIndex((i) => (i - 1 + count) % count)}
+          onClick={() => goTo((i) => (i - 1 + count) % count, true)}
           aria-label="Previous model"
           style={navButtonStyle}
         >
@@ -84,12 +160,12 @@ export const PopularModels = ({
             <path d="M9.75 4.25 6 8l3.75 3.75" />
           </svg>
         </button>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: "0px" }}>
+        <span className="sg-pop-dots">
           {models.map((m, i) => (
             <button
               key={m.href || m.name}
               type="button"
-              onClick={() => setIndex(i)}
+              onClick={() => goTo(i, true)}
               aria-label={`Show ${m.name}`}
               aria-current={i === active ? "true" : undefined}
               style={{
@@ -124,7 +200,7 @@ export const PopularModels = ({
         </span>
         <button
           type="button"
-          onClick={() => setIndex((i) => (i + 1) % count)}
+          onClick={() => goTo((i) => (i + 1) % count, true)}
           aria-label="Next model"
           style={navButtonStyle}
         >
@@ -145,17 +221,17 @@ export const PopularModels = ({
     transition: reduceMotion ? "none" : "opacity 0.3s ease",
   });
 
-  const tagChip = (t, big) => (
+  const tagChip = (t) => (
     <span
       key={t}
       style={{
         display: "inline-flex",
         alignItems: "center",
-        padding: big ? "0.35rem 0.65rem" : "0.18rem 0.45rem",
+        padding: "0.35rem 0.65rem",
         borderRadius: "999px",
-        background: big ? "rgba(255, 255, 255, 0.1)" : "rgba(255, 255, 255, 0.12)",
+        background: "rgba(255, 255, 255, 0.1)",
         color: "rgba(255, 255, 255, 0.9)",
-        fontSize: big ? "0.78rem" : "0.68rem",
+        fontSize: "0.78rem",
         fontWeight: 650,
         lineHeight: 1.2,
         whiteSpace: "normal",
@@ -171,9 +247,10 @@ export const PopularModels = ({
     const cta = hero.cta || `Open the ${m.name} cookbook`;
     return (
       <div key={m.href || m.name} aria-hidden={i === active ? undefined : "true"} style={slideStyle(i)}>
+        {compactSlide(m, i)}
         <div
+          className="sg-pop-banner"
           style={{
-            display: "flex",
             flexWrap: "wrap",
             alignItems: "center",
             gap: "clamp(1.25rem, 3vw, 2rem)",
@@ -219,7 +296,7 @@ export const PopularModels = ({
                 marginTop: "1.15rem",
               }}
             >
-              {(hero.tags || m.tags || []).map((t) => tagChip(t, true))}
+              {(hero.tags || m.tags || []).map((t) => tagChip(t))}
             </div>
             <a
               href={m.href}
@@ -294,94 +371,56 @@ export const PopularModels = ({
     );
   };
 
-  const stripSlide = (m, i) => (
-    <a
-      key={m.href || m.name}
-      href={m.href}
-      aria-hidden={i === active ? undefined : "true"}
-      tabIndex={i === active ? undefined : -1}
-      style={{
-        ...slideStyle(i),
-        display: "flex",
-        flexWrap: "wrap",
-        alignItems: "center",
-        gap: "0.65rem 0.75rem",
-        color: "#ffffff",
-        textDecoration: "none",
-      }}
-    >
-      <span
-        role="img"
-        aria-label={m.vendor || m.name}
-        style={{
-          flex: "0 0 auto",
-          width: "3.4rem",
-          aspectRatio: "16 / 9",
-          borderRadius: "0.35rem",
-          border: "1px solid rgba(255, 255, 255, 0.22)",
-          backgroundColor: "#ffffff",
-          backgroundImage: `url('${m.logo}')`,
-          backgroundPosition: "center",
-          backgroundRepeat: "no-repeat",
-          backgroundSize: "cover",
-        }}
-      />
-
-      <span style={{ flex: "1 1 11rem", minWidth: 0 }}>
-        <span style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: "0.4rem" }}>
-          <span
-            style={{
-              fontSize: "1.02rem",
-              fontWeight: 750,
-              letterSpacing: "-0.02em",
-              lineHeight: 1.2,
-            }}
-          >
-            {m.name}
-          </span>
+  // One flat link per model. The grid places the tags under the name on desktop
+  // and across the full card width on phones. The hero variant adds a short
+  // summary and one row of model facts below 1280px.
+  const compactSlide = (m, i) => {
+    const hero = m.hero || {};
+    const summaryText = hero.summary || hero.blurb || "";
+    const chipList = isHero && hero.facts && hero.facts.length ? hero.facts : m.tags || [];
+    return (
+      <a
+        key={m.href || m.name}
+        className="sg-pop-compact"
+        href={m.href}
+        draggable={false}
+        aria-hidden={i === active ? undefined : "true"}
+        tabIndex={i === active ? undefined : -1}
+        style={isHero ? undefined : slideStyle(i)}
+      >
+        <span
+          className="sg-pop-mark"
+          role="img"
+          aria-label={m.vendor || m.name}
+          style={{ backgroundImage: `url('${m.logo}')` }}
+        />
+        <span className="sg-pop-name">
+          <span className="sg-pop-title">{m.name}</span>
           {m.badge ? (
-            <span
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                justifyContent: "center",
-                padding: "0.24rem 0.45rem",
-                borderRadius: "999px",
-                background: "rgba(255, 255, 255, 0.92)",
-                color: "#7c2d12",
-                fontSize: "0.6rem",
-                fontWeight: 800,
-                lineHeight: 1,
-                letterSpacing: "0.06em",
-                textTransform: "uppercase",
-              }}
-            >
-              <span style={{ textBoxTrim: "trim-both", textBoxEdge: "cap alphabetic" }}>{m.badge}</span>
+            <span className="sg-pop-badge">
+              <span>{m.badge}</span>
             </span>
           ) : null}
         </span>
-
-        <span style={{ display: "flex", flexWrap: "wrap", gap: "0.3rem", marginTop: "0.35rem" }}>
-          {(m.tags || []).map((t) => tagChip(t, false))}
+        {isHero && summaryText ? (
+          <span className="sg-pop-summary">{summaryText}</span>
+        ) : null}
+        <span className="sg-pop-tags">
+          {chipList.map((t) => (
+            <span key={t} className={isHero ? "sg-pop-tag sg-pop-fact" : "sg-pop-tag"}>
+              <span>{t}</span>
+            </span>
+          ))}
         </span>
-      </span>
-
-      <span
-        style={{
-          flex: "0 0 auto",
-          padding: "0.25rem 0.55rem",
-          borderRadius: "0.4rem",
-          background: "rgba(255, 255, 255, 0.92)",
-          color: "#7c2d12",
-          fontSize: "0.7rem",
-          fontWeight: 750,
-          whiteSpace: "nowrap",
-        }}
-      >
-        Open&nbsp;→
-      </span>
-    </a>
-  );
+        <span className="sg-pop-open">
+          <span className="sg-pop-open-label">
+            Open{isHero ? <span className="sg-pop-open-extra">&nbsp;cookbook</span> : null}&nbsp;
+          </span>
+          →
+        </span>
+      </a>
+    );
+  };
 
   return (
     <div className="not-prose">
@@ -392,13 +431,13 @@ export const PopularModels = ({
         onBlur={(e) => setPaused(e.currentTarget.contains(e.relatedTarget) || e.currentTarget.matches(":hover"))}
         role="region"
         className="sg-popular-models"
+        data-variant={isHero ? "hero" : "strip"}
         aria-roledescription="carousel"
         aria-label={label}
         style={{
           position: "relative",
           overflow: "hidden",
           margin: isHero ? "0 0 1.5rem" : "1.5rem 0",
-          padding: isHero ? "clamp(1.5rem, 4vw, 2.5rem)" : "0.8rem 1rem 0.9rem",
           border: "1px solid rgba(251, 146, 60, 0.35)",
           borderRadius: isHero ? "1rem" : "0.9rem",
           background: "linear-gradient(135deg, #111827 0%, #31202f 58%, #9a3412 100%)",
@@ -408,82 +447,38 @@ export const PopularModels = ({
           color: "#ffffff",
         }}
       >
-        <div
-          aria-hidden="true"
-          style={{
-            position: "absolute",
-            top: isHero ? "-7rem" : "-6rem",
-            right: isHero ? "-5rem" : "-4rem",
-            width: isHero ? "18rem" : "14rem",
-            height: isHero ? "18rem" : "14rem",
-            borderRadius: "999px",
-            background: "rgba(251, 146, 60, 0.18)",
-            filter: "blur(2px)",
-          }}
-        />
+        <div aria-hidden="true" className="sg-pop-glow" />
 
-        {/* Header line: label on the left, controls on the right. The hero's
-            label is the active entry's eyebrow, so it lives here rather than in
-            the slide — a floating control cluster would collide with a wide
-            eyebrow badge once the card narrows. */}
+        {/* Label left and controls right on desktop. The hero label is the active
+            entry's eyebrow, so it lives here and never collides with the controls.
+            Below 1024px the controls take their own symmetric row. */}
+        <span className="sg-pop-label">
+          <span aria-hidden="true">✦</span>
+          {isHero ? (
+            <span className="sg-pop-label-wide">{((models[active] || {}).hero || {}).eyebrow || label}</span>
+          ) : (
+            label
+          )}
+        </span>
+        {controls}
+
         <div
-          style={{
-            position: "relative",
-            zIndex: 1,
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: "0.75rem",
-            flexWrap: "wrap",
-            marginBottom: isHero ? "0.9rem" : "0.6rem",
-          }}
+          className="sg-pop-viewport"
+          onTouchStart={onTouchStart}
+          onTouchMove={onTouchMove}
+          onTouchEnd={onTouchEnd}
+          onTouchCancel={onTouchCancel}
+          onClickCapture={onClickCapture}
         >
-          <span
-            style={
-              isHero
-                ? {
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "0.45rem",
-                    padding: "0.35rem 0.7rem",
-                    border: "1px solid rgba(255, 255, 255, 0.28)",
-                    borderRadius: "999px",
-                    background: "rgba(255, 255, 255, 0.1)",
-                    fontSize: "0.72rem",
-                    fontWeight: 750,
-                    letterSpacing: "0.08em",
-                    textTransform: "uppercase",
-                  }
-                : {
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: "0.35rem",
-                    color: "rgba(255, 255, 255, 0.78)",
-                    fontSize: "0.66rem",
-                    fontWeight: 750,
-                    letterSpacing: "0.1em",
-                    textTransform: "uppercase",
-                  }
-            }
-          >
-            <span aria-hidden="true">✦</span>
-            {isHero
-              ? ((models[active] || {}).hero || {}).eyebrow || label
-              : label}
-          </span>
-          {controls}
-        </div>
-
-        <div style={{ position: "relative", zIndex: 1, overflow: "hidden", padding: "4px", margin: "-4px" }}>
           <div
+            ref={trackRef}
+            className="sg-pop-track"
             style={{
-              display: "flex",
-              alignItems: isHero ? "stretch" : "center",
-              transform: `translateX(-${active * 100}%)`,
-              transition: reduceMotion ? "none" : "transform 0.45s ease",
+              transform: `translateX(calc(${active} * (-100% - 24px) + var(--sg-pop-drag, 0px)))`,
+              transition: reduceMotion || instantTrack ? "none" : "transform 0.45s ease",
             }}
           >
-            {models.map((m, i) => (isHero ? heroSlide(m, i) : stripSlide(m, i)))}
+            {models.map((m, i) => (isHero ? heroSlide(m, i) : compactSlide(m, i)))}
           </div>
         </div>
       </div>

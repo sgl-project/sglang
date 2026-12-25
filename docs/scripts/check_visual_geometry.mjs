@@ -405,7 +405,7 @@ const run = async () => {
           inViewport: boxR.top >= 0 && boxR.bottom <= window.innerHeight + 1,
           headVisible: Boolean(headR && headR.bottom <= window.innerHeight),
           footVisible: Boolean(footR && footR.bottom <= window.innerHeight + 1),
-          bodyScrollable: Boolean(body && getComputedStyle(body).overflowY === "auto"),
+          bodyScrollable: Boolean(body && /auto|scroll/.test(getComputedStyle(body).overflowY)),
           helperOpacity: opacity,
         };
       });
@@ -1729,6 +1729,173 @@ const run = async () => {
         JSON.stringify(pgStackTitleR5),
       );
 
+      await ctx.close();
+    }
+    // =========================================================================
+    // TOUCH LAYOUT: compact model carousel, builder controls, dialogs, assistant
+    // =========================================================================
+    {
+      const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+      const page = await ctx.newPage();
+      // Pixels around the center of a control that resolve to the control.
+      await page.addInitScript(() => {
+        window.__hit = (el) => {
+          const q = el.getBoundingClientRect();
+          const cx = q.left + q.width / 2;
+          const cy = q.top + q.height / 2;
+          const own = (x, y) => {
+            const at = document.elementFromPoint(x, y);
+            return Boolean(at) && (at === el || el.contains(at));
+          };
+          const reach = (dx, dy) => {
+            let n = 0;
+            while (n < 40 && own(cx + dx * (n + 1), cy + dy * (n + 1))) n += 1;
+            return n;
+          };
+          return { w: reach(-1, 0) + reach(1, 0) + 1, h: reach(0, -1) + reach(0, 1) + 1 };
+        };
+      });
+      for (const route of ["/", "/cookbook/intro"]) {
+        const isHero = route === "/";
+        const cases = isHero
+          ? [[390, 844, 210], [320, 568, 210], [844, 390, 165], [780, 844, 165], [820, 1180, 165], [1024, 1366, 165]]
+          : [[390, 844, 175], [320, 568, 175], [844, 390, 110], [780, 844, 110], [820, 1180, 110]];
+        for (const [width, height, maxHeight] of cases) {
+          await page.setViewportSize({ width, height });
+          await gotoPage(page, route, false, ".sg-popular-models");
+          const m = await page.evaluate(async () => {
+            const root = document.querySelector(".sg-popular-models");
+            root.scrollIntoView({ block: "center", behavior: "instant" });
+            const box = root.getBoundingClientRect();
+            const prev = root.querySelector('[aria-label="Previous model"]');
+            const next = root.querySelector('[aria-label="Next model"]');
+            const dots = [...root.querySelectorAll('[aria-label^="Show "]')];
+            const heights = new Set();
+            let wrapped = 0;
+            let rows = 0;
+            for (const dot of dots) {
+              dot.click();
+              await new Promise((done) => setTimeout(done, 30));
+              heights.add(Math.round(root.getBoundingClientRect().height));
+            }
+            for (const slide of root.querySelectorAll(".sg-pop-compact")) {
+              const tags = [...slide.querySelectorAll(".sg-pop-tag")];
+              rows = Math.max(rows, new Set(tags.map((t) => Math.round(t.getBoundingClientRect().top))).size);
+              for (const el of [...tags, slide.querySelector(".sg-pop-title")]) {
+                const lines = new Set();
+                const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+                while (walker.nextNode()) {
+                  const range = document.createRange();
+                  range.selectNodeContents(walker.currentNode);
+                  for (const q of range.getClientRects()) lines.add(Math.round(q.top));
+                }
+                if (lines.size > 1) wrapped += 1;
+              }
+            }
+            const a = prev.getBoundingClientRect();
+            const z = next.getBoundingClientRect();
+            const first = dots[0].getBoundingClientRect();
+            const last = dots[dots.length - 1].getBoundingClientRect();
+            return {
+              height: +box.height.toFixed(1),
+              heights: heights.size,
+              rows,
+              wrapped,
+              insetDelta: +Math.abs((a.left - box.left) - (box.right - z.right)).toFixed(2),
+              dotGapDelta: +Math.abs((first.left - a.right) - (z.left - last.right)).toFixed(2),
+              prevHit: window.__hit(prev),
+              nextHit: window.__hit(next),
+              dotHit: window.__hit(dots[4]),
+              overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+            };
+          });
+          const minArrowW = width < 360 ? 36 : 40;
+          record(
+            `Model carousel ${route} ${width}x${height}: compact, equal slides, symmetric controls, touch targets`,
+            m.height <= maxHeight && m.heights === 1 && m.rows <= 2 && m.wrapped === 0 && (width >= 1024 || m.insetDelta <= 1) && m.dotGapDelta <= 1 &&
+              m.prevHit.h >= 43 && m.nextHit.h >= 43 && m.prevHit.w >= minArrowW && m.nextHit.w >= minArrowW && m.dotHit.h >= 43 && m.dotHit.w >= (width < 360 ? 19 : 23) && m.overflow <= 0,
+            JSON.stringify(m),
+          );
+        }
+      }
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await gotoPage(page, "/", false, ".card");
+      const cards = await page.evaluate(() => [...document.querySelectorAll("#content-area .card")].map((card) => {
+        card.scrollIntoView({ block: "center", behavior: "instant" });
+        const q = card.getBoundingClientRect();
+        const hit = document.elementFromPoint(q.left + q.width / 2, q.top + q.height / 2);
+        const link = hit && hit.closest("a[href]");
+        return { href: link && link.getAttribute("href"), links: card.closest("a") ? 1 : card.querySelectorAll("a").length };
+      }));
+      record("Home cards: a tap on the card body opens its one link", cards.length >= 4 && cards.every((c) => c.href && c.links === 1), JSON.stringify(cards));
+
+      await gotoPage(page, "/cookbook/diffusion/Ernie-Image/Ernie-Image", false, ".sgd-builder-stepper");
+      const builder = await page.evaluate(() => {
+        const at = (el) => (el.scrollIntoView({ block: "center", behavior: "instant" }), window.__hit(el));
+        const field = document.querySelector(".sgd-builder-stepper-field");
+        const stepper = field.querySelector(".sgd-builder-stepper");
+        const [minus, input, plus] = stepper.children;
+        const mid = (el) => {
+          const q = el.getBoundingClientRect();
+          return q.top + q.height / 2;
+        };
+        const face = (el) => getComputedStyle(el).fontFamily.split(",")[0];
+        return {
+          fieldBorder: getComputedStyle(field).borderTopWidth,
+          digits: getComputedStyle(input).fontVariantNumeric,
+          inputSize: parseFloat(getComputedStyle(input).fontSize),
+          midDelta: +Math.max(...[minus.querySelector("svg"), plus.querySelector("svg"), field.querySelector("span")].map((el) => Math.abs(mid(el) - mid(input)))).toFixed(2),
+          minusHit: at(minus),
+          tabHit: at(document.querySelector(".sgd-builder-scope-tabs button")),
+          copyHit: at(document.querySelector(".sgd-builder-copy")),
+          copyIcon: document.querySelector(".sgd-builder-copy svg").getBoundingClientRect().width,
+          sameFace: face(document.querySelector(".sgd-builder-code > pre")) === face(document.querySelector(".code-block pre code")),
+        };
+      });
+      record(
+        "Diffusion builder on touch: one stepper frame, proportional digit, centered glyphs, 44px targets, shared code face",
+        builder.fieldBorder === "0px" && builder.digits === "normal" && builder.inputSize >= 16 && builder.midDelta <= 1 &&
+          builder.minusHit.h >= 43 && builder.tabHit.h >= 43 && builder.copyHit.h >= 43 && builder.copyIcon >= 15.5 && builder.copyIcon <= 17 && builder.sameFace,
+        JSON.stringify(builder),
+      );
+
+      // The hosted sheet is absent from the preview, so this stub repeats its box: 85vh of a taller
+      // viewport plus a 48px bleed inside a fixed wrapper.
+      await page.setViewportSize({ width: 390, height: 640 });
+      const sheet = await page.evaluate(() => {
+        const host = document.createElement("div");
+        Object.assign(host.style, {
+          position: "fixed",
+          inset: "0",
+          display: "flex",
+          alignItems: "flex-end",
+          zIndex: "40",
+        });
+        const el = document.createElement("div");
+        el.id = "chat-assistant-sheet";
+        el.setAttribute("aria-hidden", "true");
+        el.style.setProperty("--bleed", "3rem");
+        Object.assign(el.style, {
+          boxSizing: "border-box",
+          width: "100%",
+          height: "calc(717px + var(--bleed))",
+          marginBottom: "calc(-1 * var(--bleed))",
+        });
+        host.appendChild(el);
+        document.body.appendChild(host);
+        const top = el.getBoundingClientRect().top;
+        document.documentElement.style.setProperty("--sg-vv-bottom", "300px");
+        const typing = el.getBoundingClientRect();
+        document.documentElement.style.removeProperty("--sg-vv-bottom");
+        host.remove();
+        return { top, typingTop: typing.top, typingBottom: typing.bottom - 48 };
+      });
+      record(
+        "Assistant sheet: header stays in the visible area with and without the keyboard inset",
+        sheet.top === 12 && sheet.typingTop === 12 && sheet.typingBottom === 340,
+        JSON.stringify(sheet),
+      );
       await ctx.close();
     }
     // Printing: a crash closes the page, so this check stays last

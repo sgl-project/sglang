@@ -80,7 +80,8 @@ test("Deployment and Playground makeStyles enforce neutral dark palette, aligned
     assert.equal(s.hwChoiceBase.background, undefined);
     assert.equal(s.hwChoiceBase.borderColor, undefined);
     assert.equal(s.hwChoiceBase.color, undefined);
-    assert.equal(s.hwSubtitle.fontVariantNumeric, "tabular-nums");
+    // Inter draws the tabular 1 with a slab serif, so single values keep proportional digits.
+    assert.equal(s.hwSubtitle.fontVariantNumeric, undefined);
     assert.equal(s.hwSubtitle.whiteSpace, "normal");
     assert.equal(s.hwSubtitle.overflowWrap, "anywhere");
     assert.equal(s.selectorRow.display, "flex");
@@ -179,7 +180,7 @@ test("Deployment and Playground makeStyles enforce neutral dark palette, aligned
 
     assert.equal(idleUp.background, undefined);
     assert.equal(idleUp.color, undefined);
-    assert.equal(idleUp.fontVariantNumeric, "tabular-nums");
+    assert.equal(idleUp.fontVariantNumeric, undefined);
     assert.equal(activeUp.background, s.badge("verified").background);
     assert.equal(activeUp.color, s.badge("verified").color);
     assert.notEqual(activeDown.background, activeUp.background);
@@ -513,7 +514,7 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /body:has\(\.sg-modal-backdrop\) #content-area\s*\{[^}]*position:\s*relative;[^}]*z-index:\s*60;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-sel-choices\[data-stacked="true"\]\s*\{[^}]*display:\s*grid !important;[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\);/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-pg-controls\s*\{[^}]*gap:\s*0 !important;[^}]*border:\s*1px solid #e5e5e5;/);
-  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-modal-box:not\(dialog\),\s*\.sg-command-visualizer dialog\.sg-modal-box\[open\]\s*\{[^}]*max-height:\s*min\(82dvh,\s*calc\(100% - 24px\)\) !important;/);
+  assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-modal-box:not\(dialog\),\s*\.sg-command-visualizer dialog\.sg-modal-box\[open\]\s*\{[^}]*max-height:\s*min\(82dvh,\s*calc\(100% - 24px - var\(--sg-dialog-inset, 0px\)\)\) !important;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sg-command-visualizer \.sg-cmd-diff-inner\s*\{[^}]*width:\s*max-content;[^}]*min-width:\s*100%;/);
   assert.match(cssSource, /@media \(max-width: 640px\)\s*\{[\s\S]*\.sgc-dir-row > \.sgc-dir-pills\s*\{\s*display:\s*none;\s*\}[\s\S]*\.sgc-dir-mobile-select-wrap\s*\{[^}]*display:\s*block;[^}]*width:\s*100%;[\s\S]*\.sgc-dir-mobile-select\s*\{[^}]*display:\s*flex;[^}]*padding:\s*0 12px;/);
   assert.match(cssSource, /@media \(max-width: 640px\) and \(pointer: coarse\)\s*\{\s*\.sgc-dir-mobile-select\s*\{\s*min-height:\s*44px;\s*\}\s*\}/);
@@ -569,7 +570,8 @@ test("custom.css enforces tonal hover, single-ring search, full-width popover co
   assert.match(cssSource, /\.sg-command-visualizer \.sg-command-input:focus,\s*\.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#C54E36 !important;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus,\s*:is\(html\.dark, \[data-theme="dark"\]\) \.sg-command-visualizer \.sg-command-input:focus-visible\s*\{[^}]*border-color:\s*#E06D53 !important;/);
   assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-body \.sg-command-input\s*\{[^}]*height:\s*44px !important;[^}]*padding:\s*0 12px !important;/);
-  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-size:\s*12px;/);
+  assert.doesNotMatch(cssSource, /\.sg-command-visualizer \.sg-bench-table\s*\{[^}]*font-variant-numeric:\s*tabular-nums;/);
   assert.match(cssSource, /:is\(html\.dark, \[data-theme="dark"\]\) :where\(\.sg-command-visualizer, \.sgc-dir\) :not\(pre\) > code\s*\{[^}]*color:\s*#ededed;/);
   assert.match(deploymentSource, /className="sg-command-visualizer-choice sg-multi-chip"/);
   assert.match(deploymentSource, /isCommentOnlyCommand/);
@@ -1129,7 +1131,7 @@ test("Cross-component universal visual regression gate enforces container querie
   // zero double focus rings, SpecBundle hover scoping, #navbar upward-flip clearance, and narrow zoom safety
   const indexMdx = readFileSync(new URL("index.mdx", root), "utf8");
   assert.match(indexMdx, /minmax\(min\(100%,\s*300px\),\s*1fr\)/);
-  assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-box:not\(dialog\),[\s\S]{0,220}max-height:\s*min\(85dvh,\s*calc\(100% - 24px\)\) !important;/);
+  assert.match(cssSource, /\.sg-command-visualizer \.sg-modal-box:not\(dialog\),[\s\S]{0,220}max-height:\s*min\(85dvh,\s*calc\(100% - 24px - var\(--sg-dialog-inset, 0px\)\)\) !important;/);
   assert.match(cssSource, /:is\(\.code-block, \.code-group\) \.base-ui-disable-scrollbar\s*\{[^}]*scrollbar-width:\s*none !important;/);
   assert.match(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) :is\(th, td\)\s*\{[^}]*min-width:\s*0 !important;/);
   assert.doesNotMatch(cssSource, /\.prose table:not\(\.sg-bench-table\):not\(\.not-prose table\) thead th:nth-child/);
@@ -1139,7 +1141,9 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(cssSource, /\.sg-specbundle label:has\(> input\[type="radio"\]\):not\(:has\(> input:checked\)\):not\(:has\(> input:disabled\)\):hover/);
   assert.match(cssSource, /\.sgd-command-builder :where\(button:not\(\.sgd-builder-select-trigger\), input, select, a\):focus-visible/);
   assert.match(cssSource, /\.sgd-builder-hardware\[data-selected="true"\] strong,/);
-  assert.match(cssSource, /\.sgd-builder-row-section:has\(\.sgd-builder-stepper-field:not\(\[data-has-unit="false"\]\)\) \.sgd-builder-section-heading > span/);
+  // The stepper is the only frame in its row, and row headings share the control height on touch.
+  assert.match(cssSource, /\.sgd-builder-stepper-field\s*\{\s*display:\s*flex;(?:(?!border|background|padding)[^}])*\}/);
+  assert.match(cssSource, /\.sgd-builder-section-heading > span,\s*\.sgd-builder-row-section:has\(\.sgd-builder-stepper-field\) \.sgd-builder-section-heading > span\s*\{\s*min-height:\s*36px;/);
   assert.match(cssSource, /\.sgd-builder-code\[data-has-vbar="true"\]::after\s*\{\s*right:\s*var\(--sg-vbar-w,\s*var\(--sg-sb-size\)\);\s*\}/);
   assert.match(cssSource, /\.sgd-builder-code\[data-has-hbar="true"\] > pre\s*\{[^}]*max-height:/);
   assert.match(cssSource, /\.sgd-builder-choice-grid\[data-has-subtitles="false"\] \.sgd-builder-choice\s*\{[^}]*white-space:\s*normal;[^}]*max-width:\s*100%;/);
@@ -1290,4 +1294,58 @@ test("Cross-component universal visual regression gate enforces container querie
   assert.match(customJs, /mintlify:navigate/);
   assert.match(customJs, /Close navigation/);
   assert.match(cssSource, /\[data-assistant-bar\]\[data-sg-bar-hidden="true"\]/);
+
+  // 10. Touch and iOS Safari gates.
+  // A hover style outside a hover-capable media query sticks after a tap on iOS.
+  const ctxStack = [];
+  const stickyHover = [];
+  const strippedCss = cssSource
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/^\s*(?:--|-webkit-)?[a-z][a-z0-9-]*\s*:[^\n{}]+$/gm, "");
+  for (const [, rawPrelude, brace] of strippedCss.matchAll(/([^{}]*)([{}])/g)) {
+    if (brace === "}") {
+      ctxStack.pop();
+      continue;
+    }
+    const rule = rawPrelude.trim().replace(/\s+/g, " ");
+    if (/:hover/.test(rule) && !ctxStack.some((c) => /hover: hover/.test(c))) stickyHover.push(rule);
+    ctxStack.push(rule);
+  }
+  const passiveHover = /scrollbar|sgc-tag-more-wrap|feedback-thumbs|cursor-col-resize|mintlify\.com|\.sgc-pill:active|a\.link:not\(/;
+  assert.deepEqual(stickyHover.filter((rule) => !passiveHover.test(rule)), []);
+  assert.match(cssSource, /@media \(hover: none\)\s*\{\s*\.sgc-tag-more-pop-wrap\s*\{\s*display:\s*none\b/);
+  // iOS resolves vh against the viewport without toolbars.
+  for (const [, value] of cssSource.matchAll(/(?:min-|max-)?height:\s*([^\n{}]*\d)vh\b/g)) {
+    assert.ok(cssSource.includes(`${value}svh`), `${value}vh has no svh override`);
+  }
+  assert.match(cssSource, /#chat-assistant-sheet\s*\{\s*max-height:\s*calc\(100% \+ var\(--bleed, 0px\) - max\(0\.75rem, env\(safe-area-inset-top, 0px\)\)\)/);
+  assert.match(cssSource, /\[data-assistant-bar\] \.chat-assistant-send-button:disabled\s*\{\s*pointer-events:\s*none\b/);
+  assert.match(customJs, /visualViewport/);
+  assert.match(customJs, /barHeight = Math\.max\(barHeight, window\.innerHeight\)/);
+  // Every Home card links to one page and holds no nested link.
+  const homeCards = [...indexMdx.matchAll(/<Card\b([^>]*)>([\s\S]*?)<\/Card>/g)];
+  assert.ok(homeCards.length >= 4);
+  for (const [, attrs, body] of homeCards) {
+    assert.ok(attrs.includes('href="/') || attrs.includes('href="https://'), `Card missing href: ${attrs}`);
+    assert.doesNotMatch(body, /<a\b|\]\(/);
+  }
+  // Command panes share the Mintlify code face.
+  for (const src of [deploymentSource, playgroundSource, specbundleSrc, agentxSrc]) {
+    assert.doesNotMatch(src, /Menlo|Courier/);
+  }
+  // R2 mobile, tablet, and Safari layout and prebuffer invariants.
+  assert.match(cssSource, /\.sg-command-visualizer,\s*\.sg-community-notes\s*\{\s*--font-weight-body-custom:\s*initial\b/);
+  assert.match(cssSource, /\.sg-dep-blocked-note\s*\{\s*grid-column:\s*1 \/ -1\b/);
+  assert.match(cssSource, /\.sg-bench-table tbody td\s*\{\s*text-align:\s*left !important\b/);
+  assert.match(cssSource, /body\[style\*="position: fixed"\]\[style\*="overflow: hidden"\]\s*\{\s*overflow:\s*visible !important\b/);
+  assert.match(cssSource, /#mobile-nav\s*\{\s*width:\s*calc\(min\(22rem, 100vw - 4rem\) \+ var\(--bleed\)\) !important\b/);
+  assert.match(cssSource, /@media \(max-width: 639\.98px\), \(max-height: 480px\) and \(pointer: coarse\)\s*\{\s*\[data-assistant-bar\]\s*\{\s*display:\s*none !important\b/);
+  assert.match(cssSource, /\.sgd-builder-copy\s*\{\s*position:\s*relative[^}]*width:\s*28px[^}]*height:\s*28px/);
+  assert.match(cssSource, /\.sgc-provider-name\s*\{\s*display:\s*flex[^}]*flex:\s*1 1 auto/);
+  assert.match(cssSource, /#chat-assistant-sheet\[role="dialog"\]\s*\{[^}]*transition:\s*opacity 180ms ease !important/);
+  assert.match(cssSource, /BEGIN GENERATED: provider-eyebrows/);
+  assert.match(cssSource, /\/cookbook\/autoregressive\/IBM\/Granite-4\.2/);
+  assert.match(cssSource, /\/cookbook\/autoregressive\/ThinkingMachines\/Inkling/);
+  assert.match(customJs, /BEGIN GENERATED: provider-mark-urls/);
+  assert.match(customJs, /prebufferProviderMarks/);
 });
