@@ -25,7 +25,7 @@ export const config = {
   // Google Cloud TPU7x (Ironwood) 2x2x2 slice served by sglang-torchtpu;
   // T-HEAD Zhenwu M890 and Zhenwu 810E run inside the unified SAIL container (`lmsysorg/sglang-ppu:glm-5.4`).
   hardware: [
-    { id: "a5", label: "950PR", vram: "128GB", vendor: "npu", npuDevices: 8 },
+    { id: "a5", label: "950PR/DT series", vram: "128GB", vendor: "npu", npuDevices: 8 },
     { id: "tpu7x", label: "TPU7x", vram: "192GB", vendor: "tpu" },
     { id: "m890", label: "Zhenwu M890", vram: "144GB", vendor: "ppu" },
     { id: "810e", label: "Zhenwu 810E", vram: "96GB", vendor: "ppu" },
@@ -41,10 +41,10 @@ export const config = {
         {
           id: "mxfp8",
           label: "MXFP8",
-          subtitle: "Blackwell / MI35x / 950PR",
+          subtitle: "Blackwell / MI35x / 950PR/DT",
           disabled: (s) => !["b300", "gb300", "b200", "gb200", "mi355x", "mi350x", "a5"].includes(s.hw),
           disableReason:
-            "MXFP8 targets NVIDIA Blackwell, AMD MI350X/MI355X, and Ascend 950PR. Select Block-128 FP8 on Hopper or TPU7x, MXFP4-FP8 or Block-128 FP8 on Zhenwu M890, and W8A8 INT8 on Zhenwu 810E.",
+            "MXFP8 targets NVIDIA Blackwell, AMD MI350X/MI355X, and Ascend 950PR/DT. Select Block-128 FP8 on Hopper or TPU7x, MXFP4-FP8 or Block-128 FP8 on Zhenwu M890, and W8A8 INT8 on Zhenwu 810E.",
         },
         {
           id: "nvfp4",
@@ -118,7 +118,7 @@ export const config = {
             (!["b300", "gb300"].includes(s.hw) || !["mxfp8", "nvfp4"].includes(s.quant)) &&
             !(s.hw === "m890" && s.quant === "mxfp4-fp8"),
           disableReason:
-            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR (MXFP8).",
+            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR/DT (MXFP8).",
         },
         {
           id: "decode",
@@ -129,7 +129,7 @@ export const config = {
             (!["b300", "gb300"].includes(s.hw) || !["mxfp8", "nvfp4"].includes(s.quant)) &&
             !(s.hw === "m890" && s.quant === "mxfp4-fp8"),
           disableReason:
-            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR (MXFP8).",
+            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR/DT (MXFP8).",
         },
         {
           id: "router",
@@ -140,7 +140,7 @@ export const config = {
             (!["b300", "gb300"].includes(s.hw) || !["mxfp8", "nvfp4"].includes(s.quant)) &&
             !(s.hw === "m890" && s.quant === "mxfp4-fp8"),
           disableReason:
-            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR (MXFP8).",
+            "Disaggregated PD recipes are published for 8x B300 and 2x4 GB300 (MXFP8 or NVFP4), 6x8 Zhenwu M890 (MXFP4-FP8), and 2x8 Ascend 950PR/DT (MXFP8).",
         },
       ],
     },
@@ -402,7 +402,7 @@ sgl-eval run ruler2 \\
         ].join(" \\\n"),
       };
       if (role === "router") {
-        const image = "swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B050";
+        const image = "quay.io/ascend/sglang:cann9.2.0-950-glm54";
         const docker = router.command.replace("sgl-router", `docker run --rm --network host --entrypoint sgl-router ${image}`);
         return {
           ...raw, pd: true, pdMode: role, router, env: [], flags: [],
@@ -3015,7 +3015,7 @@ sgl-eval run ruler2 \\
       ],
     },
 
-    // Ascend 950PR: single-node TP8 or two-node 1P1D, without HiCache.
+    // Ascend 950PR/DT: single-node TP8 or two-node 1P1D, without HiCache.
     {
       match: { hw: "a5", quant: "mxfp8", pdMode: "single", strategy: "low-latency" },
       nnodes: 1,
