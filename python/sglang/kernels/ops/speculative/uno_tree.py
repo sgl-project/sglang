@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Adapted from nano-vllm-uno's fixed-budget draft-tree builder for SGLang.
 
-"""GPU-native UNO proposal-tree construction for SGLang spec-v2.
+"""UNO proposal-tree construction for SGLang spec-v2.
 
 UNO owns only proposal ranking and fixed-budget best-first selection.  The
 result is expressed directly in EAGLE's candidate-lineage ABI so the existing
@@ -12,7 +12,9 @@ tree, sample the accepted path, and compact KV state.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from heapq import heappop, heappush
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -382,6 +384,48 @@ def _build_tree_kernel(
         tl.debug_barrier()
 
 
+def _build_tree_cpu(
+    logits: Tensor,
+    temperature: float | Tensor,
+    candidate_top_k: int,
+    draft_tokens: Tensor,
+    selected_edges: Tensor,
+    parent_list: Tensor,
+) -> None:
+    """The Triton kernels' tree for CPU tensors, found with one heap per request."""
+
+    num_depths, num_edges = logits.size(1), selected_edges.size(1)
+    temperature = torch.as_tensor(temperature, dtype=torch.float32).reshape(-1, 1, 1)
+    scale = torch.where(temperature > 0.0, 1.0 / temperature, 1.0)
+    normalizer = (logits * scale).logsumexp(dim=-1, keepdim=True)
+    top_values, top_token_ids = radix_topk(logits, candidate_top_k)
+    # Negated log probabilities: logsumexp >= max, so none is negative.
+    costs = (normalizer - top_values * scale).nan_to_num(torch.inf, torch.inf).numpy()
+
+    tokens, edges = [], []
+    for row_tokens, row_costs in zip(top_token_ids.tolist(), costs):
+        # FP32 sums, as in the kernel. The tuples order ties as it does: depth, rank,
+        # then parent; depth and rank fix the token.
+        path_costs = [np.float32(0.0)]
+        frontier = [(row_costs[0, 0], 0, 0, 0)]
+        for node in range(1, num_edges + 1):
+            cost, depth, rank, parent = heappop(frontier)
+            path_costs.append(cost)
+            tokens.append(row_tokens[depth][rank])
+            edges.append(parent * candidate_top_k + rank)
+            # Ranks are sorted, so the next one cannot win before this one has.
+            if rank + 1 < candidate_top_k:
+                cost = path_costs[parent] + row_costs[depth, rank + 1]
+                heappush(frontier, (cost, depth, rank + 1, parent))
+            if depth + 1 < num_depths:
+                cost = path_costs[node] + row_costs[depth + 1, 0]
+                heappush(frontier, (cost, depth + 1, 0, node))
+
+    draft_tokens.copy_(torch.tensor(tokens).view_as(draft_tokens))
+    selected_edges.copy_(torch.tensor(edges).view_as(selected_edges))
+    parent_list[:, 1:num_edges] = selected_edges[:, :-1]
+
+
 def _candidate_tree_capacity(
     num_depths: int,
     candidate_top_k: int,
@@ -411,8 +455,8 @@ def build_uno_tree_proposal(
 
     ``root_tokens`` is ``[B]`` and ``draft_logits`` is ``[B, F-1, V]``.
     Candidate log probabilities are normalized over the full vocabulary.  No
-    CPU reference/fallback, direct parent array, attention mask, traversal
-    structure, acceptance walk, or KV operation is implemented here.
+    direct parent array, attention mask, traversal structure, acceptance walk,
+    or KV operation is implemented here.
     """
 
     if root_tokens.ndim != 1:
@@ -424,9 +468,9 @@ def build_uno_tree_proposal(
             "draft_logits must have shape [B, depth, vocab] with the same B "
             f"as root_tokens; got {tuple(draft_logits.shape)}"
         )
-    # The Triton kernels and their top-k are validated on CUDA/ROCm and XPU.
-    if {root_tokens.device.type, draft_logits.device.type} - {"cuda", "xpu"}:
-        raise ValueError("UNO tree construction requires CUDA or XPU tensors")
+    # The Triton kernels are validated on CUDA/ROCm and XPU; CPU has _build_tree_cpu.
+    if {root_tokens.device.type, draft_logits.device.type} - {"cpu", "cuda", "xpu"}:
+        raise ValueError("UNO tree construction requires CPU, CUDA or XPU tensors")
     if root_tokens.device != draft_logits.device:
         raise ValueError("tree roots and draft logits must share a device")
     if root_tokens.dtype not in (torch.int32, torch.int64):
@@ -516,8 +560,17 @@ def build_uno_tree_proposal(
         torch.long,
     )
 
-    if max_nodes == 1:
+    if max_nodes == 1 or draft_logits.is_cpu:
         parent_list.fill_(-1)
+        if max_nodes > 1:
+            _build_tree_cpu(
+                draft_logits,
+                temperature,
+                candidate_top_k,
+                draft_tokens,
+                selected_edges,
+                parent_list,
+            )
         return UnoTreeProposal(
             root_tokens=root_tokens,
             draft_tokens=draft_tokens,
