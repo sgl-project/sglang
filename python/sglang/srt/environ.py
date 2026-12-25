@@ -1349,10 +1349,10 @@ class Envs:
     SGLANG_ROCM_KEEP_INHERITED_ROCPROFILER_REGISTER = EnvBool(False)
     SGLANG_ROCM_DISABLE_LINEARQUANT = EnvBool(False)
     # Decode-sized BF16 GEMMs on gfx942 from prebuilt code objects
-    # (kernels/ops/gemm/bf16_smallm_gfx942), bit-identical to F.linear.
-    SGLANG_ROCM_BF16_SMALLM_GFX942 = EnvBool(True)
-    # Also the tables in bf16_smallm_gfx942.REORDERED (not bit-identical).
-    SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED = EnvBool(False)
+    # (kernels/ops/gemm/bf16_smallm_gfx942), bit-identical to F.linear. Unset: MI300X only.
+    SGLANG_ROCM_BF16_SMALLM_GFX942 = EnvBool(None)
+    # Also the tables in bf16_smallm_gfx942.REORDERED: same largest error, mean within 1e-6.
+    SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED = EnvBool(None)
     USE_ROCM_AITER_ROPE_BACKEND = EnvStr("0")
     # Enable dual-stream MoE (shared experts vs routed experts) on the
     # ROCm/AITER path. Requires GPU_MAX_HW_QUEUES>=5 to avoid HW-queue serialization.
