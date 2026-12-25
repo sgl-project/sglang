@@ -32,6 +32,7 @@ class NgramCorpus:
             external_corpus_max_tokens=external_corpus_max_tokens,
         )
         self.draft_token_num = draft_token_num
+        self.external_sam_budget = min(external_sam_budget, draft_token_num - 1)
         self.external_corpus_max_tokens = external_corpus_max_tokens
         self._req_id_to_state_id: Dict[str, int] = {}
         self._next_state_id: int = 0
@@ -63,6 +64,16 @@ class NgramCorpus:
             raise ValueError(
                 f"External corpus '{corpus_id}' already exists. Remove it before "
                 f"adding a new corpus with the same id."
+            )
+        # Each corpus drafts budget // num_corpora nodes, so one corpus too many
+        # floors every share to zero and silences the ones already loaded too.
+        num_corpora = len(self._corpus_token_counts) + 1
+        if num_corpora > self.external_sam_budget:
+            raise ValueError(
+                f"Cannot load external corpus '{corpus_id}': {num_corpora} corpora "
+                f"would share {self.external_sam_budget} draft nodes, leaving none "
+                "for each. Raise --speculative-ngram-external-sam-budget (at most "
+                "speculative_num_draft_tokens - 1) or remove a corpus first."
             )
         # Note(kpham-sgl): remaining_token_budget is stale (e.g if there are removes
         # during the load), which makes the budget more conservative than it should be.

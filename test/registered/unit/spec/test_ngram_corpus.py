@@ -691,6 +691,28 @@ class TestNgramCorpusMultiSam(CustomTestCase):
         corpus.commit_external_corpus_load("c", loaded_token_count)
         self.assertEqual(sorted(corpus.list_external_corpora().keys()), ["b", "c"])
 
+    def test_corpus_that_would_starve_the_others_is_rejected(self):
+        """budget // num_corpora == 0 would silence every external corpus."""
+        corpus = _make_corpus("BFS", draft_token_num=6, external_sam_budget=2)
+        for corpus_id, token in (("a", 10), ("b", 20)):
+            loaded_token_count = corpus.load_external_corpus_named(
+                corpus_id, [[1, 2, 3, token]]
+            )
+            corpus.commit_external_corpus_load(corpus_id, loaded_token_count)
+        with self.assertRaisesRegex(ValueError, "external-sam-budget"):
+            corpus.load_external_corpus_named("c", [[1, 2, 3, 30]])
+
+        # The loaded corpora still draft, and removing one makes room.
+        ids, _ = _batch_get(corpus, [[1, 2, 3]])
+        self.assertEqual(sorted(ids.tolist()), [0, 0, 0, 3, 10, 20])
+        corpus.remove_external_corpus("a")
+        corpus.load_external_corpus_named("c", [[1, 2, 3, 30]])
+
+    def test_zero_sam_budget_rejects_external_corpus(self):
+        corpus = _make_corpus("BFS", external_sam_budget=0)
+        with self.assertRaisesRegex(ValueError, "external-sam-budget"):
+            corpus.load_external_corpus_named("a", [[1, 2, 3, 4, 5]])
+
     def test_duplicate_corpus_id_is_rejected(self):
         """Adding a duplicate corpus_id should fail without replacing the original corpus."""
         corpus = _make_corpus(

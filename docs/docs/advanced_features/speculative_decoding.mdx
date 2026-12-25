@@ -1153,7 +1153,7 @@ External corpus options use the same CPU suffix automaton (SAM) on every device:
 | Parameter | Description | Default |
 | --- | --- | --- |
 | `--speculative-ngram-external-corpus-path` | UTF-8 JSONL file containing one JSON string per nonblank line. Loaded and tokenized at startup; requires a positive SAM budget. | Unset |
-| `--speculative-ngram-external-sam-budget` | Non-root draft nodes shared by all loaded SAMs. Each receives an equal floor-divided share; remaining nodes are assigned to the online trie. Range: `0` through `speculative-num-draft-tokens - 1`. | `0` |
+| `--speculative-ngram-external-sam-budget` | Non-root draft nodes shared by all loaded SAMs. Each receives an equal floor-divided share; remaining nodes are assigned to the online trie. Must be at least the number of loaded corpora: adding one more is rejected. Range: `0` through `speculative-num-draft-tokens - 1`. | `0` |
 | `--speculative-ngram-external-corpus-max-tokens` | Total token limit for loaded external corpora, including separators between documents. Loading fails if the limit is exceeded. | `10,000,000` |
 
 Notes:
