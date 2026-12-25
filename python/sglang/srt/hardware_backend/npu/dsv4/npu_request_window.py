@@ -1,6 +1,5 @@
 """Row-style request-window storage and metadata for Ascend 950 bounded replay."""
 
-from types import SimpleNamespace
 from typing import Optional
 
 import msgspec
@@ -22,19 +21,6 @@ from sglang.srt.mem_cache.kv.memory.request_window import RequestWindowMemory
 from sglang.srt.speculative.ragged_verify import ragged_verify_token_rows
 from sglang.srt.utils.common import ceil_div
 from sglang.srt.utils.device import async_h2d, rows_where
-
-
-def packed_window_layout(dim: int, dtype: torch.dtype) -> SimpleNamespace:
-    # PA_ND stores each token and its inline scales as one contiguous row.
-    width = dim * dtype.itemsize
-    return SimpleNamespace(
-        kv_dtype=dtype,
-        bytes_per_token=width,
-        data_bytes=width,
-        scale_bytes=0,
-        page_bytes=lambda page_size: page_size * width,
-        row_addressing=lambda _: (width,) * 3,
-    )
 
 
 class NPUWindowLayout(WindowLayout, frozen=True, kw_only=True):

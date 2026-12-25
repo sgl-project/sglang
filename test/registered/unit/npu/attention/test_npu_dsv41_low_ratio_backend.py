@@ -35,7 +35,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
 from sglang.srt.hardware_backend.npu.dsv4 import (
     dsv4_memory_pool,
 )
-from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import NPUDSV4KVLayout
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import KVRow, NPUDSV4KVLayout
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
     DSV4NPUTokenToKVPool,
     DSV41NPUSingleKVPool,
@@ -43,7 +43,6 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_memory_pool import (
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
     NPURequestWindowMemory,
-    packed_window_layout,
 )
 from sglang.srt.mem_cache import dsv41_request_window
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
@@ -676,7 +675,7 @@ class TestWindowIndices(CustomTestCase):
             page_size=4,
             capacity=16,
             workspace_rows=124,
-            kv_layout=packed_window_layout(4, dtype),
+            kv_layout=KVRow(4, dtype),
         )
         return NPURequestWindowMemory(spec, dtype=dtype, device="cpu").view
 
@@ -709,7 +708,7 @@ class TestWindowIndices(CustomTestCase):
                 indexer_compress_state_pools=[],
             )
             with self.subTest(layout=fmt, nope=nope):
-                layout = packed_window_layout(*fmt.kv_info(nope, 64))
+                layout = fmt.kv_info(nope, 64)
                 self.assertEqual(layout.page_bytes(128), 128 * width * dtype.itemsize)
                 spec = RequestWindowSpec.create(
                     num_slots=pool.num_req_slots,
@@ -3717,9 +3716,7 @@ class TestV41BoundedPrefillGraph(unittest.TestCase):
             page_size=128,
             capacity=256,
             workspace_rows=512,
-            kv_layout=packed_window_layout(
-                *NPUDSV4KVLayout.V41_SWA_FP8.kv_info(448, 64)
-            ),
+            kv_layout=NPUDSV4KVLayout.V41_SWA_FP8.kv_info(448, 64),
         )
         backend.request_window = NPURequestWindowMemory(spec, device="cpu").view
         backend.request_window_controller = NPURequestWindowController(

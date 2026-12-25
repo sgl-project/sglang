@@ -52,42 +52,62 @@ class DSV4NPUPoolConfigurator(DSV4PoolConfigurator):
             and self._compressed_layout is None
         )
         head_dims = cfg.qk_nope_head_dim, cfg.qk_rope_head_dim
-        kv_info = {}
+        self._kv_info = {}
         for ratio in {0, *stage_ratios}:
             layout = v4_layout
             if self._compressed_layout is not None:
                 layout = NPUDSV4KVLayout.resolve(
                     arch35=arch35, is_v41=True, ratio=ratio
                 )
-            kv_info[ratio] = layout.kv_info(*head_dims)
-        self._npu_kv_row_bytes = {
-            ratio: dim * dtype.itemsize for ratio, (dim, dtype) in kv_info.items()
-        }
+            self._kv_info[ratio] = layout.kv_info(*head_dims)
         k, scale, k_dtype, scale_dtype = v4_layout.indexer_kv_info(cfg.index_head_dim)
         c4_indexer_bytes = k * k_dtype.itemsize + scale * scale_dtype.itemsize
 
-        window_layout = None
-        draft_row_bytes = None
-        if encoder_replay:
-            from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
-                packed_window_layout,
-            )
-
-            window_layout = packed_window_layout(*kv_info[0])
-            if kvc.spec_algorithm.is_dspark():
-                # DSpark reads V4 rows even when the target stores a V4.1 window.
-                dim, dtype = v4_layout.kv_info(*head_dims)
-                draft_row_bytes = dim * dtype.itemsize
-
         super().__init__(
-            kvc,
-            row_bytes=(self._npu_kv_row_bytes[0], c4_indexer_bytes),
-            window_layout=window_layout,
-            draft_row_bytes=draft_row_bytes,
+            kvc, row_bytes=(self._kv_info[0].bytes_per_token, c4_indexer_bytes)
         )
 
+        if encoder_replay:
+            from sglang.srt.mem_cache.deepseek_v4_memory_pool import (
+                get_draft_swa_ring_size,
+                uses_draft_swa_ring,
+            )
+            from sglang.srt.mem_cache.dsv41_request_window import (
+                RequestWindowSpec,
+                request_window_workspace_rows,
+            )
+
+            slots = self._get_num_req_slots(
+                self.requested_max_running_requests_per_worker
+            )
+            draft_tokens = self.online_c128_mtp_max_draft_tokens
+            spec = RequestWindowSpec.create(
+                num_slots=slots,
+                layers=self.num_layers_total,
+                page_size=self.page_size,
+                capacity=self.sliding_window_size + draft_tokens,
+                workspace_rows=request_window_workspace_rows(
+                    slots, self.sliding_window_size, draft_tokens
+                ),
+                kv_layout=self._kv_info[0],
+            )
+            draft_bytes = 0
+            if kvc.spec_algorithm.is_dspark() and uses_draft_swa_ring():
+                aux = kvc.spec_aux_config
+                layers = int(aux.dspark_num_stages or aux.dflash_draft_num_layers or 0)
+                ring = get_draft_swa_ring_size(
+                    self.sliding_window_size, draft_tokens, self.page_size
+                )
+                pages = pa_nd_num_pages(slots * ring, self.page_size)
+                # DSpark reads V4 rows even when the target stores a V4.1 window.
+                draft_row = v4_layout.kv_info(*head_dims)
+                draft_bytes = pages * layers * draft_row.page_bytes(self.page_size)
+            self.request_window_bytes = max(
+                self.request_window_bytes, spec.nbytes + draft_bytes
+            )
+
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
-        return self._npu_kv_row_bytes[compress_ratio]
+        return self._kv_info[compress_ratio].bytes_per_token
 
     @property
     def num_swa_layers(self) -> int:

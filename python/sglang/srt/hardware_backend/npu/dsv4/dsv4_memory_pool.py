@@ -37,7 +37,6 @@ from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import (
 )
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowMemory,
-    packed_window_layout,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.mem_cache.deepseek_v4_buffer_info import (
@@ -513,9 +512,7 @@ class DSV4NPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             arch35=is_npu_arch35(), is_v41=self._is_v41_model()
         )
         if request_window:
-            return packed_window_layout(
-                *layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
-            )
+            return layout.kv_info(self.qk_nope_head_dim, self.qk_rope_head_dim)
         return layout
 
     def _make_kv_pool(
