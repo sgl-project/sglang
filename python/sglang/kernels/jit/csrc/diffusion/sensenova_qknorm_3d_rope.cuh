@@ -52,8 +52,17 @@ struct Params {
 };
 
 constexpr int kHeadDim = 128;
-constexpr int kThreadsPerHead = 8;
-constexpr int kHeadsPerCTA = 32;
+#if SGL_ARCH_BLACKWELL_OR_GREATER
+constexpr int kVecPacks = 8;        // 16 bf16 = 32 bytes (matches rmsnorm.cuh SM100+ D=64)
+constexpr int kThreadsPerHalf = 4;  // 64 / 16 = 4
+constexpr int kThreadShift = 3;     // log2(kThreadsPerHead = 8)
+#else
+constexpr int kVecPacks = 4;        // 8 bf16 = 16 bytes (matches rmsnorm.cuh SM80/SM90 D=64)
+constexpr int kThreadsPerHalf = 8;  // 64 / 8 = 8
+constexpr int kThreadShift = 4;     // log2(kThreadsPerHead = 16)
+#endif
+constexpr int kThreadsPerHead = kThreadsPerHalf * 2;
+constexpr int kHeadsPerCTA = 256 / kThreadsPerHead;
 constexpr int kNumThreads = kThreadsPerHead * kHeadsPerCTA;  // 256
 
 template <bool kOutputBNSD>
@@ -61,11 +70,11 @@ __global__ __launch_bounds__(kNumThreads) void qknorm_3d_rope_kernel(const Param
   using namespace device;
   using T = bf16_t;
   using T2 = packed_t<T>;
-  using vec_t = AlignedVector<T2, 8>;  // 16 bf16 = 32 bytes
+  using vec_t = AlignedVector<T2, kVecPacks>;
   constexpr bool kMixedFMA = SGL_ARCH_BLACKWELL_OR_GREATER;
 
-  const int64_t head_in_cta = threadIdx.x >> 3;
-  const int t_in_head = threadIdx.x & 7;  // 0..3: t (64 elems), 4..7: hw (64 elems)
+  const int64_t head_in_cta = threadIdx.x >> kThreadShift;
+  const int t_in_head = threadIdx.x & (kThreadsPerHead - 1);
   const int64_t head_global = static_cast<int64_t>(blockIdx.x) * kHeadsPerCTA + head_in_cta;
 
   const int64_t total_heads = params.num_q_heads + 2 * params.num_kv_heads;
@@ -93,7 +102,8 @@ __global__ __launch_bounds__(kNumThreads) void qknorm_3d_rope_kernel(const Param
   const int64_t n_heads = is_q ? params.num_q_heads : params.num_kv_heads;
   const void* src_base = is_q ? params.q : params.k;
   void* dst_base = is_q ? params.q_out : params.k_out;
-  const void* w_base = (t_in_head < 4) ? (is_q ? params.w_qt : params.w_kt) : (is_q ? params.w_qhw : params.w_khw);
+  const void* w_base =
+      (t_in_head < kThreadsPerHalf) ? (is_q ? params.w_qt : params.w_kt) : (is_q ? params.w_qhw : params.w_khw);
 
   const int64_t in_elem = (bs * n_heads + h) * kHeadDim;
   const int64_t out_elem = kOutputBNSD ? (((b * n_heads + h) * params.seq_len + s) * kHeadDim) : in_elem;
@@ -101,13 +111,14 @@ __global__ __launch_bounds__(kNumThreads) void qknorm_3d_rope_kernel(const Param
   vec_t x;
   x.load(pointer::offset<T>(src_base, in_elem), t_in_head);
   vec_t w;
-  w.load(w_base, t_in_head & 3);
+  w.load(w_base, t_in_head & (kThreadsPerHalf - 1));
 
-  // Exact match to `rmsnorm.cuh` (D=64, vec_bytes=32, threads_per_row=4, cast_x_before_out_mul=true)
+  // Exact match to `rmsnorm.cuh` (D=64, cast_x_before_out_mul=true):
+  // SM100+: vec_bytes=32, threads_per_row=4; SM80/SM90: vec_bytes=16, threads_per_row=8.
   float acc0 = 0.0f;
   float acc1 = 0.0f;
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {
+  for (int j = 0; j < kVecPacks; ++j) {
     if constexpr (kMixedFMA) {
       const auto& e = unpack(x[j]);
       acc0 = math::fma_f32_bf16(e[0], e[0], acc0);
@@ -118,42 +129,44 @@ __global__ __launch_bounds__(kNumThreads) void qknorm_3d_rope_kernel(const Param
       acc1 = fmaf(v.y, v.y, acc1);
     }
   }
-  const float sum = warp::reduce_sum<4>(acc0 + acc1);
+  const float sum = warp::reduce_sum<kThreadsPerHalf>(acc0 + acc1);
   const float r = math::rsqrt(sum * (1.0f / 64.0f) + params.eps);
 
   vec_t xn;
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {
+  for (int j = 0; j < kVecPacks; ++j) {
     auto v = cast<fp32x2_t>(x[j]);
     const auto wg = cast<fp32x2_t>(w[j]);
     v = cast<fp32x2_t>(cast<T2>(fp32x2_t{v.x * r, v.y * r}));
     xn[j] = cast<T2>(fp32x2_t{v.x * wg.x, v.y * wg.y});
   }
 
-  // Load 3-axis cos/sin slice (16 bf16 per thread)
+  // Load 3-axis cos/sin slice (`kVecPacks * 2` bf16 per thread)
+  constexpr int kHalfT = kThreadsPerHalf / 2;
+  constexpr int kQuarterT = kThreadsPerHalf / 4;
   const void* cos_ptr;
   const void* sin_ptr;
   int cs_vec_idx;
   int xor_mask;
   float partner_sign;
-  if (t_in_head < 4) {
+  if (t_in_head < kThreadsPerHalf) {
     cos_ptr = pointer::offset<T>(params.cos_t, bs * 64);
     sin_ptr = pointer::offset<T>(params.sin_t, bs * 64);
     cs_vec_idx = t_in_head;
-    xor_mask = 2;
-    partner_sign = (t_in_head < 2) ? -1.0f : 1.0f;
-  } else if (t_in_head < 6) {
+    xor_mask = kHalfT;
+    partner_sign = (cs_vec_idx < kHalfT) ? -1.0f : 1.0f;
+  } else if (t_in_head < kThreadsPerHalf + kHalfT) {
     cos_ptr = pointer::offset<T>(params.cos_h, bs * 32);
     sin_ptr = pointer::offset<T>(params.sin_h, bs * 32);
-    cs_vec_idx = t_in_head - 4;
-    xor_mask = 1;
-    partner_sign = (t_in_head == 4) ? -1.0f : 1.0f;
+    cs_vec_idx = t_in_head - kThreadsPerHalf;
+    xor_mask = kQuarterT;
+    partner_sign = (cs_vec_idx < kQuarterT) ? -1.0f : 1.0f;
   } else {
     cos_ptr = pointer::offset<T>(params.cos_w, bs * 32);
     sin_ptr = pointer::offset<T>(params.sin_w, bs * 32);
-    cs_vec_idx = t_in_head - 6;
-    xor_mask = 1;
-    partner_sign = (t_in_head == 6) ? -1.0f : 1.0f;
+    cs_vec_idx = t_in_head - (kThreadsPerHalf + kHalfT);
+    xor_mask = kQuarterT;
+    partner_sign = (cs_vec_idx < kQuarterT) ? -1.0f : 1.0f;
   }
 
   vec_t cos_v;
@@ -164,7 +177,7 @@ __global__ __launch_bounds__(kNumThreads) void qknorm_3d_rope_kernel(const Param
   // Bit-exact rotate-half via symmetric butterfly warp shuffle
   vec_t out;
 #pragma unroll
-  for (int j = 0; j < 8; ++j) {
+  for (int j = 0; j < kVecPacks; ++j) {
     const uint32_t self_u32 = *reinterpret_cast<const uint32_t*>(&xn[j]);
     const uint32_t partner_u32 = __shfl_xor_sync(0xffffffffu, self_u32, xor_mask);
     const T2 partner_t2 = *reinterpret_cast<const T2*>(&partner_u32);
