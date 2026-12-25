@@ -319,6 +319,7 @@ def rocm_absorb_q_bmm(
 def rocm_absorb_v_bmm(
     attn: DeepseekV2AttentionMLA,
     attn_output: torch.Tensor,
+    kv_b_lora_active: bool,
 ) -> torch.Tensor:
     """Absorb ``attn_output @ w_vc`` (+ optional fused flatten quant) on HIP."""
     # TODO(haishaw): add bmm_fp8 to ROCm
@@ -414,7 +415,11 @@ def rocm_absorb_v_bmm(
         # _bmm_buf is already (batch, heads, dim) contiguous
         if attn.o_proj.weight.dtype == torch.uint8:
             attn_bmm_output = fused_flatten_mxfp4_quant(_bmm_buf)
-        elif _is_block_scale_fp8(attn.o_proj):
+        elif (
+            _use_aiter_gfx95
+            and _is_block_scale_fp8(attn.o_proj)
+            and not kv_b_lora_active
+        ):
             # No-copy fp8 scale: emit the bpreshuffle scale already transposed and
             # reinterpret it with a stride swap, instead of relaying out a copy.
             # Falls back to the materialize (copy) path at M == 1 / non-gfx95.
@@ -441,7 +446,7 @@ def rocm_absorb_v_bmm(
     elif attn.o_proj.weight.dtype == torch.uint8:
         attn_bmm_output = attn_bmm_output.transpose(0, 1)
         attn_bmm_output = fused_flatten_mxfp4_quant(attn_bmm_output)
-    elif _is_block_scale_fp8(attn.o_proj):
+    elif _use_aiter_gfx95 and _is_block_scale_fp8(attn.o_proj) and not kv_b_lora_active:
         attn_bmm_output = attn_bmm_output.transpose(0, 1)
         # No-copy fp8 scale: emit the bpreshuffle scale already transposed and
         # reinterpret it with a stride swap, instead of relaying out a copy.
@@ -1338,6 +1343,7 @@ class DeepseekMLARocmForwardMixin:
 
             _kvb_v = kv_b_lora_v_prepare(self, attn_output)
 
+        kv_b_lora_active = is_kv_b_lora_active(self)
         if self.use_deep_gemm_bmm:
             (
                 attn_output_val,
@@ -1362,7 +1368,9 @@ class DeepseekMLARocmForwardMixin:
                 attn_bmm_output[:, :expected_m, :].transpose(0, 1).flatten(1, 2)
             )
         else:
-            attn_bmm_output = rocm_absorb_v_bmm(self, attn_output)
+            attn_bmm_output = rocm_absorb_v_bmm(
+                self, attn_output, kv_b_lora_active=kv_b_lora_active
+            )
 
         if _SGLANG_EXPERIMENTAL_LORA_OPTI:
             from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
@@ -1372,7 +1380,7 @@ class DeepseekMLARocmForwardMixin:
             attn_bmm_output = kv_b_lora_v_apply(
                 self, attn_output, attn_bmm_output, _kvb_v
             )
-        elif is_kv_b_lora_active(self):
+        elif kv_b_lora_active:
             attn_bmm_output = apply_kv_b_lora_v_correction(
                 self, attn_output, attn_bmm_output
             )

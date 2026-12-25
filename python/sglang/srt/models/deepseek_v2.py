@@ -3286,10 +3286,10 @@ class DeepseekV2DecoderLayer(nn.Module):
         """Re-evaluate after weights are loaded if still pending."""
         fmt = getattr(self, "_gfx95_quant_format", "")
         if fmt == "fp8_pending":
-            fmt = self._detect_gfx95_quant_format()
-            if fmt == "fp8_pending":
-                # weight_scale still unavailable — default to bf16 (safe fallback).
-                fmt = ""
+            # Fp8LinearMethod keeps a block scale only as weight_scale_inv. A LoRA
+            # wrapper exposes no scale, so its LoRA kernels get bf16.
+            proj = self.self_attn.fused_qkv_a_proj_with_mqa
+            fmt = "fp8" if _is_block_scale_fp8(proj) else ""
             self._gfx95_quant_format = fmt
         return fmt
 
