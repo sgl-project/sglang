@@ -584,19 +584,13 @@ class InputLogprobProcessor:
     ):
         self.vocab_size = vocab_size
         self.chunking_group = chunking_group
-        # enable chunked logprobs processing
-        self.enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
-        # chunk size for logprobs processing
         self.logprobs_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
         # Compute input logprobs from logits + logsumexp, skipping the
         # full-vocab log-softmax materialization. Deterministic inference
         # keeps the exact log_softmax path: the fused logsumexp reduces in a
         # different order, which breaks the prefill/decode logprob
         # bit-identity that mode guarantees.
-        self.enable_fast_input_logprobs = (
-            envs.SGLANG_ENABLE_FAST_INPUT_LOGPROBS.get()
-            and not _deterministic_inference_enabled()
-        )
+        self.enable_fast_input_logprobs = not _deterministic_inference_enabled()
 
     def forward(
         self,
@@ -614,14 +608,9 @@ class InputLogprobProcessor:
         allocates beside its logits, such as a cast copy of the LM-head weight."""
         # Non-chunked = one chunk covering every row. DP-attention must stay
         # single-chunk: the collective schedule cannot depend on per-rank rows.
-        if (
-            not self.enable_logprobs_chunk
-            or pruned_states.shape[0] <= self.logprobs_chunk_size
-            or skip_chunking_for_dp_attn
-        ):
+        chunk_size = self.logprobs_chunk_size
+        if skip_chunking_for_dp_attn or not 0 < chunk_size < pruned_states.shape[0]:
             chunk_size = max(pruned_states.shape[0], 1)
-        else:
-            chunk_size = self.logprobs_chunk_size
 
         borrow_logprob_memory = False
         if pruned_states.is_cuda:

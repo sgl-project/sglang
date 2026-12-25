@@ -15,8 +15,11 @@
  */
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/all.h>
+
+#include <cstdint>
 
 #ifndef USE_ROCM
 
@@ -82,13 +85,24 @@ __device__ __forceinline__ T gelu_tanh(const T& x) {
   return detail::from_f32<T>(f32_val * cdf);
 }
 
+inline void check_act_and_mul_alignment(const at::Tensor& out, const at::Tensor& input) {
+  TORCH_CHECK(
+      reinterpret_cast<std::uintptr_t>(input.data_ptr()) % 16 == 0,
+      "input must be 16-byte aligned for vectorized activation");
+  TORCH_CHECK(
+      reinterpret_cast<std::uintptr_t>(out.data_ptr()) % 16 == 0,
+      "out must be 16-byte aligned for vectorized activation");
+}
+
 void silu_and_mul(at::Tensor& out, at::Tensor& input) {
+  if (input.numel() == 0) return;
+  check_act_and_mul_alignment(out, input);
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
 
   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {
     uint32_t vec_size = 16 / sizeof(c_type);
@@ -102,15 +116,18 @@ void silu_and_mul(at::Tensor& out, at::Tensor& input) {
 #endif
     return true;
   });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
+  if (input.numel() == 0) return;
+  check_act_and_mul_alignment(out, input);
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
 
   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {
     uint32_t vec_size = 16 / sizeof(c_type);
@@ -124,15 +141,18 @@ void gelu_tanh_and_mul(at::Tensor& out, at::Tensor& input) {
 #endif
     return true;
   });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
+  if (input.numel() == 0) return;
+  check_act_and_mul_alignment(out, input);
   int d = input.size(-1) / 2;
   int64_t num_tokens = input.numel() / input.size(-1);
   dim3 grid(num_tokens);
 
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
 
   DISPATCH_PYTORCH_DTYPE_TO_CTYPE_FLOAT_FP16(input.scalar_type(), c_type, [&] {
     uint32_t vec_size = 16 / sizeof(c_type);
@@ -147,6 +167,7 @@ void gelu_and_mul(at::Tensor& out, at::Tensor& input) {
 
     return true;
   });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #if USE_ROCM

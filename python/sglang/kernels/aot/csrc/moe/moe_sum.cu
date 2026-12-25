@@ -1,5 +1,6 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/all.h>
 
@@ -37,13 +38,16 @@ void moe_sum(
     torch::Tensor& output)  // [num_tokens, hidden_size]
 {
   const int hidden_size = input.size(-1);
+  if (output.numel() == 0 || hidden_size == 0) {
+    return;
+  }
   const auto num_tokens = output.numel() / hidden_size;
   const int topk = input.size(1);
 
   dim3 grid(num_tokens);
   dim3 block(std::min(hidden_size, 1024));
   const at::cuda::OptionalCUDAGuard device_guard(device_of(output));
-  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream(output.get_device());
 
   switch (topk) {
     case 2:
@@ -71,6 +75,7 @@ void moe_sum(
       at::sum_out(output, input, 1);
       break;
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 #ifdef USE_MUSA

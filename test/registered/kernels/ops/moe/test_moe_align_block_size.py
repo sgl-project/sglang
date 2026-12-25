@@ -265,13 +265,13 @@ def test_moe_align_block_size_pad_fill_stays_in_bounds(
     torch.cuda.synchronize()
 
     guard = backing[length:]
-    assert torch.equal(
-        guard, torch.full_like(guard, -1)
-    ), f"pad fill wrote past sorted_token_ids for length={length}: {guard.tolist()}"
+    assert torch.equal(guard, torch.full_like(guard, -1)), (
+        f"pad fill wrote past sorted_token_ids for length={length}: {guard.tolist()}"
+    )
     tail = sorted_ids[num_tokens_post_pad.item() :]
-    assert torch.equal(
-        tail, torch.full_like(tail, topk_ids.numel())
-    ), f"pad fill left part of the tail unfilled for length={length}"
+    assert torch.equal(tail, torch.full_like(tail, topk_ids.numel())), (
+        f"pad fill left part of the tail unfilled for length={length}"
+    )
 
 
 @pytest.mark.parametrize("write_inactive_prefix_count", [False, True])

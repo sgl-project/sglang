@@ -170,6 +170,7 @@ from sglang.srt.model_executor.runner_utils.forward_batch import set_forward_bat
 from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_capture_stream,
 )
+from sglang.srt.model_executor.runner_utils.pp_proxy import pack_mm_input_embeds
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     PrefillAttentionBreaks,
     captured_mha_companion_layers,
@@ -2072,8 +2073,14 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self._attention_breaks = {}
         dp_flags = get_flags().dp
         dp_flags.capturing_prefill_graph = True
+        pool = getattr(self.model_runner, "token_to_kv_pool", None)
+        kv_view_ctx = (
+            pool.backed_prefix_view(pool.page_size)
+            if pool is not None and getattr(pool, "post_capture_active", False)
+            else nullcontext()
+        )
         try:
-            with freeze_gc(get_exec().graph.enable_cudagraph_gc):
+            with kv_view_ctx, freeze_gc(get_exec().graph.enable_cudagraph_gc):
                 with graph_capture(
                     stream=get_or_create_global_graph_capture_stream()
                 ) as graph_capture_context:
@@ -2777,12 +2784,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 num_tokens=static_num_tokens,
                 raw_num_tokens=raw_num_tokens,
             ):
-                return self.model_runner.model.forward(
+                output = self.model_runner.model.forward(
                     tail_batch.input_ids,
                     tail_batch.positions,
                     tail_batch,
                     **model_kwargs,
                 )
+                return pack_mm_input_embeds(output=output, batch=tail_batch)
         finally:
             self.layer_model.forward = original_layer_forward
 
@@ -2930,6 +2938,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     shape_key,
                     **kwargs,
                 )
+                return self._finalize_execute_output(output)
             else:
                 output = self._execute_tc_piecewise(
                     static_forward_batch,
@@ -2937,4 +2946,5 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     raw_num_tokens,
                     **kwargs,
                 )
+            output = pack_mm_input_embeds(output=output, batch=static_forward_batch)
             return self._finalize_execute_output(output)
