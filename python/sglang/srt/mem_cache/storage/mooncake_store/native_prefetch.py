@@ -126,7 +126,30 @@ def _read(store, task, stopped, context):
     return verified, elapsed
 
 
-def _run(store, work, stopped, priority, window, context):
+class ReaderPool:
+    """Lazy executor owned by one controller's single prefetch I/O worker."""
+
+    def __init__(self):
+        self._executor: ThreadPoolExecutor | None = None
+        self._window = 0
+
+    def get(self, window: int) -> ThreadPoolExecutor:
+        # Size for the configured window even when the first request is short.
+        if self._executor is None or self._window != window:
+            self.close()
+            self._executor = ThreadPoolExecutor(
+                max_workers=window, thread_name_prefix="mc-read"
+            )
+            self._window = window
+        return self._executor
+
+    def close(self) -> None:
+        if self._executor is not None:
+            self._executor.shutdown(wait=True, cancel_futures=True)
+            self._executor = None
+
+
+def _run(readers, store, work, stopped, priority, window, context):
     """Refill on ANY completion. Drain all writers before publishing progress."""
     results = [(0, 0.0)] * len(work)
     pending = {}
@@ -134,46 +157,42 @@ def _run(store, work, stopped, priority, window, context):
     limit = len(work)
     width = min(window, limit)
     try:
-        with ThreadPoolExecutor(
-            max_workers=width, thread_name_prefix="mc-read"
-        ) as pool:
-            try:
-                while not stopped():
-                    # Priority mode serializes just the first batch. In normal
-                    # mode a slow batch never blocks refilling another slot.
-                    slots = 1 if priority and next_batch == 0 else width
-                    while next_batch < limit and len(pending) < slots and not stopped():
-                        f = pool.submit(
-                            _read, store, work[next_batch], stopped, context
-                        )
-                        pending[f] = next_batch
-                        next_batch += 1
-                    if not pending or stopped():
-                        break
-                    done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                    for f in done:
-                        i = pending.pop(f)
-                        try:
-                            results[i] = f.result()
-                        except Exception:
-                            logger.exception(
-                                "Mooncake fused read failed in batch %d", i
-                            )
-                        if results[i][0] != len(work[i][0]) // 2:
-                            limit = min(limit, i)
-                    # After a short read only earlier batches can extend the
-                    # prefix. The executor still joins any later running I/O.
-                    if next_batch >= limit and not any(
-                        i < limit for i in pending.values()
-                    ):
-                        break
-            finally:
-                for f in pending:
-                    f.cancel()
+        pool = readers.get(window)
+        while not stopped():
+            # Priority mode serializes just the first batch. In normal
+            # mode a slow batch never blocks refilling another slot.
+            slots = 1 if priority and next_batch == 0 else width
+            while next_batch < limit and len(pending) < slots and not stopped():
+                f = pool.submit(_read, store, work[next_batch], stopped, context)
+                pending[f] = next_batch
+                next_batch += 1
+            if not pending or stopped():
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for f in done:
+                i = pending.pop(f)
+                try:
+                    results[i] = f.result()
+                except Exception:
+                    logger.exception("Mooncake fused read failed in batch %d", i)
+                if results[i][0] != len(work[i][0]) // 2:
+                    limit = min(limit, i)
+            # After a short read only earlier batches can extend the
+            # prefix. Drain later reads below before releasing host pages.
+            if next_batch >= limit and not any(i < limit for i in pending.values()):
+                break
     except Exception:
+        # submit() can fail after enqueueing work but before returning a
+        # Future. Retire the executor to drain even those untracked writes.
+        readers.close()
         logger.exception(
             "Mooncake fused submission failed, keeping only the verified prefix"
         )
+    finally:
+        # The pool outlives this request. Cancel queued work and wait for
+        # running writes before any ACK or release of the host layout lease.
+        if pending:
+            wait([f for f in pending if not f.cancel()])
     for i, (count, _) in enumerate(results):
         if count != len(work[i][0]) // 2:
             return results[: i + 1]
@@ -227,7 +246,17 @@ def try_read(ctrl, operation, *, batch_pages, ack_cls, make_extra_info) -> int |
     def stopped():
         return operation.is_terminated() or ctrl.storage_stop_event.is_set()
 
-    results = _run(store, work, stopped, mode == "priority", window, context)
+    if ctrl._mooncake_readers is None:
+        ctrl._mooncake_readers = ReaderPool()
+    results = _run(
+        ctrl._mooncake_readers,
+        store,
+        work,
+        stopped,
+        mode == "priority",
+        window,
+        context,
+    )
     total = 0
     # The outer prefetch loop issues the final completed_req ACK. Keep exactly
     # one in-order progress ACK per original batch for the rank synchronizer.

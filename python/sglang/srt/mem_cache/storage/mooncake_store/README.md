@@ -839,7 +839,10 @@ If all tests pass, the message "✅ All tests passed" will be printed at the end
 
 The native Mooncake HiCache backend can combine a batch of KV pages and
 its index pages into one read. It can keep several batches in flight per
-prefetch. The default is the existing serial path.
+prefetch. Each controller creates its reader pool on the first eligible
+prefetch and reuses up to the configured window of threads across requests.
+Resetting the controller or detaching storage shuts down the pool. The
+default is the existing serial path.
 
 ```bash
 export SGLANG_MOONCAKE_PREFETCH=parallel

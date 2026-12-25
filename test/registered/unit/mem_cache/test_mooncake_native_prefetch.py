@@ -111,6 +111,7 @@ class TestNativeMooncakePrefetch(unittest.TestCase):
         self.stop = threading.Event()
         self.c = NS(
             storage_backend_type="mooncake",
+            _mooncake_readers=None,
             storage_backend=self.store,
             page_get_func=1,
             _page_get_zero_copy=1,
@@ -126,6 +127,10 @@ class TestNativeMooncakePrefetch(unittest.TestCase):
             request_id="sample",
             pool_transfers=self.tr,
         )
+
+    def tearDown(self):
+        if self.c._mooncake_readers is not None:
+            self.c._mooncake_readers.close()
 
     def ack(self, a):
         self.assertEqual(self.store.busy, 0)
@@ -164,7 +169,69 @@ class TestNativeMooncakePrefetch(unittest.TestCase):
         self.store.request_context = context
         self.store._get_batch_zero_copy_impl = read
         self.assertEqual(self.call(), 512)
-        self.assertEqual(seen, ["sample"] * 4)
+        self.op.request_id = "next"
+        self.assertEqual(self.call(), 512)
+        self.assertEqual(seen, ["sample"] * 4 + ["next"] * 4)
+
+    def test_reuse_across_prefetch_lengths(self):
+        """A short first prefetch must not cap or replace the controller's workers."""
+        os.environ[WINDOW] = "4"
+        workers = set()
+
+        def read(keys, ptr, sizes):
+            workers.add(threading.current_thread())
+            barrier.wait()
+            return sizes
+
+        self.store._get_batch_zero_copy_impl = read
+        for batches in (2, 4, 4):
+            barrier = threading.Barrier(batches, timeout=3)
+            self.length(128 * batches)
+            self.assertEqual(self.call(), 128 * batches)
+            self.assertEqual(len(workers), batches)
+            self.assertTrue(all(t.is_alive() for t in workers))
+
+        self.c._mooncake_readers.close()
+        self.assertFalse(any(t.is_alive() for t in workers))
+
+    def test_failed_submit_drains_untracked_write(self):
+        """An enqueued read without a returned Future must finish before any ACK."""
+        started = threading.Event()
+        closing = threading.Event()
+        release = threading.Event()
+
+        class FailingExecutor(ThreadPoolExecutor):
+            def submit(self, *args, **kwargs):
+                super().submit(*args, **kwargs)
+                started.wait(3)
+                raise RuntimeError("failed after enqueue")
+
+            def shutdown(self, **kwargs):
+                closing.set()
+                super().shutdown(**kwargs)
+
+        def read(keys, ptr, sizes):
+            started.set()
+            release.wait(5)
+            return sizes
+
+        with (
+            patch.object(native_prefetch, "ThreadPoolExecutor", FailingExecutor),
+            patch.object(self.store, "_get_batch_zero_copy_impl", read),
+            self.assertLogs(native_prefetch.logger, level="ERROR"),
+            ThreadPoolExecutor(1) as caller,
+        ):
+            result = caller.submit(self.call)
+            try:
+                self.assertTrue(closing.wait(3))
+                self.assertTrue(started.is_set())
+                self.assertFalse(result.done())
+                self.assertEqual(self.acks, [])
+            finally:
+                release.set()
+            self.assertEqual(result.result(timeout=3), 0)
+        self.assertEqual(self.acks, [0] * 4)
+        self.assertEqual(self.call(), 512)
 
     def test_unsupported_paths_fall_back_before_io(self):
         for obj, name, value in [
@@ -181,6 +248,7 @@ class TestNativeMooncakePrefetch(unittest.TestCase):
         with patch.dict(os.environ, {WINDOW: "3"}):
             self.assertIsNone(self.call())
         self.assertFalse(self.store.calls or self.acks)
+        self.assertIsNone(self.c._mooncake_readers)
 
     def test_full(self):
         self.assertEqual(self.call(), 512)
