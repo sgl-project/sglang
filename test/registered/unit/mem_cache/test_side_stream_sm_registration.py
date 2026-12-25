@@ -70,16 +70,6 @@ class TestSideStreamSmRegistration(CustomTestCase):
                 l2_transfer_side_stream_sms("kernel", enable_load=False),
                 TMA_BLOCK_QUOTA,
             )
-            self.assertEqual(
-                l2_transfer_side_stream_sms(
-                    "kernel", enable_load=False, num_backup_streams=2
-                ),
-                2 * TMA_BLOCK_QUOTA,
-            )
-            self.assertEqual(
-                l2_transfer_side_stream_sms("kernel", num_backup_streams=2),
-                3 * TMA_BLOCK_QUOTA,
-            )
             with envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA.override(6):
                 self.assertEqual(
                     l2_transfer_stream_block_quota("kernel", is_load=True), 6
@@ -99,10 +89,11 @@ class TestSideStreamSmRegistration(CustomTestCase):
                     TMA_BLOCK_QUOTA,
                 )
             # Independent AOT block quota override applies to both directions;
-            # non-positive values fall back to the stock quota.
+            # non-positive or malformed values fall back to the stock quota,
+            # matching sgl_kernel.kvcacheio.
             with envs.SGLANG_HICACHE_BLOCK_QUOTA.override(8):
                 self.assertEqual(l2_transfer_side_stream_sms("kernel"), 16)
-            for unset_val in (0, -4):
+            for unset_val in (0, -4, "abc"):
                 with envs.SGLANG_HICACHE_BLOCK_QUOTA.override(unset_val):
                     self.assertEqual(
                         l2_transfer_side_stream_sms("kernel"), 2 * TMA_BLOCK_QUOTA
@@ -162,17 +153,20 @@ class TestSideStreamSmRegistration(CustomTestCase):
                     },
                     0,
                 ),
-                # Backup-only PD decode host-pool retraction splits multi-page
-                # copies across device_to_host_stream and
-                # fenced_device_to_host_stream when the scheduler runs ahead of
-                # forwards (overlap or PP), and skips when PP=1 without overlap.
+                # Genuinely backup-only PD decode host-pool retraction overlaps
+                # forwards on device_to_host_stream (earlier pages) when the
+                # scheduler runs ahead of forwards (overlap or PP), skips when
+                # PP=1 without overlap, and never overlaps fenced last-page D2H
+                # with forwards. Under PP, both retraction directions cannot
+                # simultaneously overlap a forward, so it reserves
+                # max(load_quota, backup_quota).
                 (
                     {
                         "disaggregation_mode": "decode",
                         "disaggregation_decode_retraction_backup": "host_pool",
                         "hicache_io_backend": "kernel",
                     },
-                    2 * TMA_BLOCK_QUOTA,
+                    TMA_BLOCK_QUOTA,
                 ),
                 (
                     {
@@ -191,11 +185,34 @@ class TestSideStreamSmRegistration(CustomTestCase):
                         "disable_overlap_schedule": True,
                         "pp_size": 2,
                     },
-                    3 * TMA_BLOCK_QUOTA,
+                    TMA_BLOCK_QUOTA,
                 ),
-                # Full HiCache + host-pool retraction shares the engine's load
-                # stream plus both D2H streams (regular + fenced) when running
-                # ahead of forwards; non-overlap PP=1 needs only load + 1 D2H.
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "direct",
+                        "disable_overlap_schedule": True,
+                        "pp_size": 2,
+                    },
+                    0,
+                ),
+                # Explicit decode radix cache + host-pool retraction enables
+                # HiCache on the tree core even with enable_hierarchical_cache
+                # unset, so async write-through D2H and H2D can overlap forwards.
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_enable_radix_cache": True,
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                        "disable_overlap_schedule": True,
+                    },
+                    2 * TMA_BLOCK_QUOTA,
+                ),
+                # Full HiCache + host-pool retraction still needs only one H2D
+                # + one D2H quota because the fenced last-page D2H never
+                # overlaps forwards.
                 (
                     {
                         "enable_hierarchical_cache": True,
@@ -203,7 +220,7 @@ class TestSideStreamSmRegistration(CustomTestCase):
                         "disaggregation_decode_retraction_backup": "host_pool",
                         "hicache_io_backend": "kernel",
                     },
-                    3 * TMA_BLOCK_QUOTA,
+                    2 * TMA_BLOCK_QUOTA,
                 ),
                 (
                     {
@@ -214,7 +231,7 @@ class TestSideStreamSmRegistration(CustomTestCase):
                         "disable_overlap_schedule": True,
                         "pp_size": 2,
                     },
-                    3 * TMA_BLOCK_QUOTA,
+                    2 * TMA_BLOCK_QUOTA,
                 ),
                 (
                     {
@@ -245,22 +262,86 @@ class TestSideStreamSmRegistration(CustomTestCase):
                         register_l2_transfer_side_stream_sms()
                     self.assertEqual(side_stream_reserved_sms(), expected_sms)
 
-            # PP backup-only retraction also respects SGLANG_HICACHE_LOAD_BLOCK_QUOTA
-            # for concurrent H2D restores.
-            reset_context()
-            with (
-                envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA.override(16),
-                get_context().override_server_args(
-                    model_path="dummy",
-                    disaggregation_mode="decode",
-                    disaggregation_decode_retraction_backup="host_pool",
-                    hicache_io_backend="kernel",
-                    disable_overlap_schedule=True,
-                    pp_size=2,
+            # Quota-override discrimination across retraction modes:
+            # - PP=1 overlap backup-only uses D2H backup quota only (ignores load override).
+            # - PP backup-only reserves max(load_quota, backup_quota) since both
+            #   retraction directions cannot simultaneously overlap a forward.
+            # - Full HiCache or explicit decode-radix host-pool reserves load + 1 D2H.
+            quota_cases = [
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                    },
+                    {"SGLANG_HICACHE_LOAD_BLOCK_QUOTA": 16},
+                    TMA_BLOCK_QUOTA,
                 ),
-            ):
-                register_l2_transfer_side_stream_sms()
-            self.assertEqual(side_stream_reserved_sms(), 16 + 2 * TMA_BLOCK_QUOTA)
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                        "disable_overlap_schedule": True,
+                        "pp_size": 2,
+                    },
+                    {"SGLANG_HICACHE_LOAD_BLOCK_QUOTA": 16},
+                    16,
+                ),
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                        "disable_overlap_schedule": True,
+                        "pp_size": 2,
+                    },
+                    {"SGLANG_HICACHE_BLOCK_QUOTA": 8},
+                    8,
+                ),
+                (
+                    {
+                        "enable_hierarchical_cache": True,
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                    },
+                    {"SGLANG_HICACHE_LOAD_BLOCK_QUOTA": 16},
+                    16 + TMA_BLOCK_QUOTA,
+                ),
+                (
+                    {
+                        "disaggregation_mode": "decode",
+                        "disaggregation_decode_enable_radix_cache": True,
+                        "disaggregation_decode_retraction_backup": "host_pool",
+                        "hicache_io_backend": "kernel",
+                        "disable_overlap_schedule": True,
+                        "pp_size": 2,
+                    },
+                    {"SGLANG_HICACHE_LOAD_BLOCK_QUOTA": 16},
+                    16 + TMA_BLOCK_QUOTA,
+                ),
+            ]
+            for server_overrides, env_overrides, expected_sms in quota_cases:
+                with self.subTest(
+                    server_overrides=server_overrides,
+                    env_overrides=env_overrides,
+                ):
+                    reset_context()
+                    with (
+                        envs.SGLANG_HICACHE_LOAD_BLOCK_QUOTA.override(
+                            env_overrides.get("SGLANG_HICACHE_LOAD_BLOCK_QUOTA")
+                        ),
+                        envs.SGLANG_HICACHE_BLOCK_QUOTA.override(
+                            env_overrides.get("SGLANG_HICACHE_BLOCK_QUOTA")
+                        ),
+                        get_context().override_server_args(
+                            model_path="dummy",
+                            **server_overrides,
+                        ),
+                    ):
+                        register_l2_transfer_side_stream_sms()
+                    self.assertEqual(side_stream_reserved_sms(), expected_sms)
 
     def test_hisparse_staging_and_prefetch_self_registration(self):
         sm100 = _fake_arch(is_cuda=True, sm_major=10)

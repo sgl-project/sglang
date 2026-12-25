@@ -81,17 +81,20 @@ def controller_virtual_ids(
 
 
 def _aot_block_quota_override() -> int | None:
-    """Read SGLANG_HICACHE_BLOCK_QUOTA, treating <= 0 as unset like sgl_kernel.kvcacheio."""
-    quota = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
+    """Read SGLANG_HICACHE_BLOCK_QUOTA, matching sgl_kernel.kvcacheio's fallback."""
+    try:
+        quota = envs.SGLANG_HICACHE_BLOCK_QUOTA.get()
+    except ValueError:
+        return None
     return quota if quota is not None and quota > 0 else None
 
 
 def l2_transfer_stream_block_quota(io_backend: str, *, is_load: bool = False) -> int:
-    """SMs (CTAs) one L2 transfer stream launches concurrently for ``io_backend``.
+    """CTA block quota one L2 transfer stream reserves for ``io_backend``.
 
-    Derived from the HiCache kernel constants without triggering JIT builds so
-    callers can reserve side-stream SMs before host pools are constructed.
-    ``direct`` uses copy-engine DMA and reserves 0 SMs.
+    Derived from the HiCache transfer kernel block quota constants without
+    triggering JIT builds so callers can reserve side-stream SMs before host
+    pools are constructed. ``direct`` uses copy-engine DMA and reserves 0 SMs.
     """
     if io_backend != "kernel":
         return 0
@@ -123,16 +126,13 @@ def l2_transfer_side_stream_sms(
     *,
     enable_load: bool = True,
     enable_backup: bool = True,
-    num_backup_streams: int = 1,
 ) -> int:
     """Total side-stream SMs needed by an ``L2TransferEngine`` for active directions."""
     sms = 0
     if enable_load:
         sms += l2_transfer_stream_block_quota(io_backend, is_load=True)
     if enable_backup:
-        sms += num_backup_streams * l2_transfer_stream_block_quota(
-            io_backend, is_load=False
-        )
+        sms += l2_transfer_stream_block_quota(io_backend, is_load=False)
     return sms
 
 
@@ -164,9 +164,14 @@ def register_l2_transfer_side_stream_sms() -> None:
         has_host_pool_retraction = (
             disagg.disaggregation_decode_retraction_backup == "host_pool"
         )
+        has_decode_radix_cache = (
+            disagg.disaggregation_mode == "decode"
+            and disagg.disaggregation_decode_enable_radix_cache
+        )
     except ValueError:
         has_decode_offload = False
         has_host_pool_retraction = False
+        has_decode_radix_cache = False
     try:
         runs_ahead = get_schedule().runs_ahead_of_forwards
     except ValueError:
@@ -176,37 +181,42 @@ def register_l2_transfer_side_stream_sms() -> None:
     except ValueError:
         is_pp = False
 
-    # Host-pool retraction splits multi-page copies across device_to_host_stream
-    # (earlier pages, unfenced) and fenced_device_to_host_stream (last page,
-    # behind write_fence_stream). Count both D2H streams whenever retraction can
-    # overlap forwards (overlap or PP).
-    backup_streams = 2 if has_host_pool_retraction and runs_ahead else 1
-    if memory.enable_hierarchical_cache:
+    if memory.enable_hierarchical_cache or (
+        has_host_pool_retraction and has_decode_radix_cache
+    ):
+        # Regular HiCache (or an active decode radix tree attached to a
+        # host-pool retraction controller) can overlap both H2D loads and async
+        # D2H write-backs with forward_stream. Host-pool retraction's fenced
+        # last-page D2H waits for forward_stream and the next forward waits for
+        # it (or the host syncs), so it never overlaps MegaMoE and needs no
+        # extra D2H quota.
         reserve_side_stream_sms(
             "l2_transfer",
             l2_transfer_side_stream_sms(
-                io_backend,
-                enable_load=True,
-                enable_backup=True,
-                num_backup_streams=backup_streams,
+                io_backend, enable_load=True, enable_backup=True
             ),
         )
     elif has_host_pool_retraction and runs_ahead:
-        # Backup-only host-pool retraction shares tree_cache.cache_controller;
-        # when the scheduler runs ahead of forwards (overlap or PP), earlier
-        # pages and the fenced last page can use both D2H streams. Under PP,
-        # retraction H2D restores can also run concurrently with an in-flight
-        # microbatch forward (whereas PP=1 overlap serializes kernel restores
-        # on forward_stream).
-        reserve_side_stream_sms(
-            "l2_transfer",
-            l2_transfer_side_stream_sms(
-                io_backend,
-                enable_load=is_pp,
-                enable_backup=True,
-                num_backup_streams=2,
-            ),
+        # Genuinely backup-only host-pool retraction (radix cache disabled)
+        # shares tree_cache.cache_controller. Earlier pages on
+        # device_to_host_stream can overlap an in-flight forward, whereas the
+        # fenced last-page copy is serialized between forwards. Under PP,
+        # move_resumed H2D restores can also overlap an in-flight microbatch
+        # forward, but both retraction directions cannot simultaneously overlap
+        # a forward (PP backups synchronize on the host, restore_kv_cache orders
+        # schedule_stream—hence any subsequent backup's start_event—behind the
+        # restore, and host-receive kernel restores run on forward_stream).
+        # Under PP=1 overlap, kernel restores are serialized with forward_stream.
+        backup_sms = l2_transfer_stream_block_quota(io_backend, is_load=False)
+        retraction_sms = (
+            max(
+                l2_transfer_stream_block_quota(io_backend, is_load=True),
+                backup_sms,
+            )
+            if is_pp
+            else backup_sms
         )
+        reserve_side_stream_sms("l2_transfer", retraction_sms)
     if has_decode_offload:
         # DecodeKVCacheOffloadManager owns a separate HiCacheController that
         # only submits async D2H writes.
