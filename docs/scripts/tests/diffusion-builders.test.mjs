@@ -562,29 +562,128 @@ test("H3-Image AMD recipes use AITER Auto placement and their measured 4K scope"
   assert.equal(resolve(config, { hw: "h200", size: "4736x3552" }).builder.resolvedSettings.attention, undefined);
 });
 
-test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
-  for (const version of ["1", "2"]) {
-    const config = get(`/Wan/Wan2.${version}.mdx`);
-    assert.equal(config.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
-    for (const hw of config.supportedHardware.filter((id) => !["a2", "a3", "xeon"].includes(id))) {
-      const gpus = version === "2" && hw === "b300" ? 8 : 4;
-      const result = resolve(config, { hw, gpus_per_node: gpus });
+test("H3-Image Ascend A3 recipes use LaserAttention, resident fold, online AdaLN and measured scope", () => {
+  const config = get("/MiniMax/MiniMax-H3-Image.mdx");
+  const resource = config.commandBuilder.resource;
+  assert.ok(config.supportedHardware.includes("a3"));
+  assert.equal(config.hardware.find((entry) => entry.id === "a3").vendor, "npu");
+  const rec = resource.recommendedRecipe(selection(config, { hw: "a3", gpus_per_node: 4 }));
+  assert.equal(rec.tp_size, 2);
+  assert.equal(rec.ulysses_degree, 2);
+  assert.equal(rec.ring_degree, 1);
+  assert.equal(rec.placement, "resident");
+  assert.equal(rec.encoder, "fold");
+  assert.equal(rec.adaln, "online");
+  assert.equal(rec.unverified, undefined);
+  for (const [tp_size, ulysses_degree] of [[2, 2], [4, 1], [1, 4]]) {
+    const base = {
+      hw: "a3",
+      gpus_per_node: 4,
+      topology_mode: "manual",
+      tp_size,
+      ulysses_degree,
+      ring_degree: 1,
+      placement: "resident",
+      encoder: "fold",
+      adaln: "online",
+    };
+    for (const task of [
+      { size: "2048x2048" },
+      { size: "4736x3552" },
+      { mode: "edit", size: "2048x2048", references: "one" },
+      { mode: "edit", size: "2048x2048", references: "two" },
+    ]) {
+      const result = resolve(config, { ...base, ...task });
       assert.deepEqual(result.builder.errors, []);
-      for (const flag of [
-        "--dit-layerwise-offload true",
-        `--num-gpus ${gpus}`,
-        "--ulysses-degree 2",
-        "--enable-cfg-parallel",
-      ])
-        assert.ok(result.flags.includes(flag));
+      assert.equal(result.verified, true, JSON.stringify({ ...base, ...task }));
+      assert.equal(result.builder.resolvedSettings.attention, "LaserAttention");
+      assert.ok(result.flags.includes("--attention-backend laser_attn"));
     }
-    const ascend = resolve(config, { hw: "a3", gpus_per_node: 8 });
-    for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
-      assert.ok(ascend.flags.includes(flag));
-    assert.equal(body(config, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+    for (const override of [
+      { size: "6272x2688" },
+      { mode: "edit", size: "4096x4096" },
+      { quality: "exact" },
+      { placement: "auto" },
+      { adaln: "resident" },
+      { warmup: "off" },
+    ]) assert.equal(resolve(config, { ...base, size: "4736x3552", ...override }).verified, false);
   }
-  assert.ok(resolve(get("/Wan/Wan2.1.mdx")).flags.includes("--lora-path NIVEDAN/wan2.1-lora"));
-  assert.ok(!resolve(get("/Wan/Wan2.2.mdx")).flags.some((flag) => flag.startsWith("--lora-path")));
+  const ring = resolve(config, {
+    hw: "a3",
+    gpus_per_node: 4,
+    topology_mode: "manual",
+    tp_size: 2,
+    ulysses_degree: 1,
+    ring_degree: 2,
+    placement: "resident",
+    encoder: "fold",
+    adaln: "online",
+  });
+  assert.match(ring.builder.errors.join(" "), /LaserAttention on Ascend A3 does not support Ring/);
+  const fp8 = resolve(config, {
+    hw: "a3",
+    gpus_per_node: 4,
+    placement: "resident",
+    encoder: "fold",
+    adaln: "online",
+    quantization: "fp8-all",
+  });
+  assert.match(fp8.builder.errors.join(" "), /Native BF16/);
+});
+
+test("Wan preserves standard, multi-GPU, Ascend and LoRA recipes", () => {
+  const wan21 = get("/Wan/Wan2.1.mdx");
+  assert.equal(wan21.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of wan21.supportedHardware.filter((id) => !["a2", "a3", "xeon"].includes(id))) {
+    const result = resolve(wan21, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of [
+      "--dit-layerwise-offload true",
+      "--num-gpus 4",
+      "--ulysses-degree 2",
+      "--enable-cfg-parallel",
+    ])
+      assert.ok(result.flags.includes(flag));
+  }
+  const ascend21 = resolve(wan21, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend21.flags.includes(flag));
+  assert.equal(body(wan21, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(resolve(wan21).flags.includes("--lora-path NIVEDAN/wan2.1-lora"));
+
+  const wan22 = get("/Wan/Wan2.2.mdx");
+  assert.equal(wan22.overlayDims.find((dim) => dim.id === "variant").options.length, 3);
+  for (const hw of ["b200", "b300", "h200"]) {
+    for (const [gpus, cfg, ulysses] of [[1, 1, 1], [2, 2, 1], [4, 2, 2], [8, 2, 4]]) {
+      const result = resolve(wan22, { hw, gpus_per_node: gpus });
+      assert.deepEqual(result.builder.errors, []);
+      assert.ok(result.flags.includes("--performance-mode speed"));
+      assert.ok(!result.flags.some((flag) => flag.startsWith("--flow-shift")));
+      assert.ok(result.flags.includes("--warmup-resolutions 1280x720"));
+      if (gpus > 1) assert.ok(result.flags.includes(`--num-gpus ${gpus}`));
+      if (cfg > 1) assert.ok(result.flags.includes(`--cfg-parallel-size ${cfg}`));
+      if (ulysses > 1) assert.ok(result.flags.includes(`--ulysses-degree ${ulysses}`));
+    }
+  }
+  const h100g4 = resolve(wan22, { hw: "h100", gpus_per_node: 4 });
+  assert.deepEqual(h100g4.builder.errors, []);
+  for (const flag of ["--num-gpus 4", "--cfg-parallel-size 1", "--ulysses-degree 4", "--performance-mode speed"])
+    assert.ok(h100g4.flags.includes(flag));
+  const h100g8 = resolve(wan22, { hw: "h100", gpus_per_node: 8 });
+  assert.deepEqual(h100g8.builder.errors, []);
+  for (const flag of ["--num-gpus 8", "--cfg-parallel-size 2", "--ulysses-degree 4", "--warmup-num-frames 21", "--performance-mode speed"])
+    assert.ok(h100g8.flags.includes(flag));
+  for (const hw of ["mi300x", "mi325x", "mi355x"]) {
+    const result = resolve(wan22, { hw, gpus_per_node: 4 });
+    assert.deepEqual(result.builder.errors, []);
+    for (const flag of ["--dit-layerwise-offload true", "--num-gpus 4", "--ulysses-degree 2", "--enable-cfg-parallel"])
+      assert.ok(result.flags.includes(flag));
+  }
+  const ascend22 = resolve(wan22, { hw: "a3", gpus_per_node: 8 });
+  for (const flag of ["--tp-size 2", "--sp-degree 4", "--num-gpus 8", "--attention-backend laser_attn"])
+    assert.ok(ascend22.flags.includes(flag));
+  assert.equal(body(wan22, { variant: "i2v-14b" }).input_reference, "{{INPUT_IMAGE}}");
+  assert.ok(!resolve(wan22).flags.some((flag) => flag.startsWith("--lora-path")));
 });
 
 test("LTX request controls do not leak into startup and decoder loading is explicit", () => {
