@@ -11,6 +11,23 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_fused_hunyuan_image3_rope2d,
+    fused_hunyuan_image3_rope2d,
+    tensors_equal,
+)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+# First-sight bit-exact verification of the fused 2D RoPE, per q/k/cos/sin
+# signature (the q/k row stride follows the qkv pack; cos/sin may be a
+# prefix-cache slice).
+_HUNYUAN_IMAGE3_ROPE2D = BitExactFusionGate(
+    "HunyuanImage-3 fused 2D RoPE", per_signature=True
+)
+
 
 @lru_cache(maxsize=8)
 def _timestep_freqs(half, max_period, device):
@@ -92,6 +109,7 @@ class HunYuanRotary2DEmbedder:
         k: torch.Tensor,
         hidden_states: torch.Tensor,
         custom_pos_emb: tuple[torch.Tensor, torch.Tensor],
+        allow_fused: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_states_shape = hidden_states.shape
         hidden_states = hidden_states.reshape(-1, hidden_states_shape[-1])
@@ -103,18 +121,44 @@ class HunYuanRotary2DEmbedder:
             f"{hidden_states.shape[0]} != {bs * q_len}"
         )
 
-        # [B*L, H*D] -> [B, L, H, D] for apply_rotary_pos_emb
-        q = q.reshape(bs, q_len, self.num_heads, self.head_dim)
-        k = k.reshape(bs, q_len, self.num_kv_heads, self.head_dim)
+        def eager():
+            # [B*L, H*D] -> [B, L, H, D] for apply_rotary_pos_emb
+            q_e = q.reshape(bs, q_len, self.num_heads, self.head_dim)
+            k_e = k.reshape(bs, q_len, self.num_kv_heads, self.head_dim)
+            q_e, k_e = apply_rotary_pos_emb(
+                q_e.to(torch.float32), k_e.to(torch.float32), cos, sin
+            )
+            q_e = q_e.reshape(
+                hidden_states.shape[0], self.num_heads * self.head_dim
+            ).to(torch.bfloat16)
+            k_e = k_e.reshape(
+                hidden_states.shape[0], self.num_kv_heads * self.head_dim
+            ).to(torch.bfloat16)
+            return q_e, k_e
 
-        q, k = apply_rotary_pos_emb(q.to(torch.float32), k.to(torch.float32), cos, sin)
-
-        q = q.reshape(hidden_states.shape[0], self.num_heads * self.head_dim).to(
-            torch.bfloat16
-        )
-        k = k.reshape(hidden_states.shape[0], self.num_kv_heads * self.head_dim).to(
-            torch.bfloat16
-        )
+        if allow_fused and can_use_fused_hunyuan_image3_rope2d(
+            q, k, cos, sin, self.num_heads, self.num_kv_heads, self.head_dim
+        ):
+            q, k = _HUNYUAN_IMAGE3_ROPE2D.run(
+                lambda: fused_hunyuan_image3_rope2d(
+                    q, k, cos, sin, self.num_heads, self.num_kv_heads, self.head_dim
+                ),
+                eager,
+                sig=(
+                    q.shape,
+                    q.stride(),
+                    k.shape,
+                    k.stride(),
+                    cos.shape,
+                    cos.stride(),
+                    sin.stride(),
+                    q.device.index,
+                ),
+                equal=tensors_equal,
+                logger=logger,
+            )
+        else:
+            q, k = eager()
         hidden_states = hidden_states.reshape(hidden_states_shape)
         return q, k
 

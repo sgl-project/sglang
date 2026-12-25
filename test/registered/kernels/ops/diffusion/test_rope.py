@@ -595,6 +595,178 @@ def test_anima_rope_input_guards():
         assert not can_use_fused_rope_rotate_half_fp32(*inputs)
 
 
+def _hunyuan_image3_rope_reference(q, k, cos, sin, num_q_heads, num_kv_heads, head_dim):
+    """The eager HunYuanRotary2DEmbedder chain in dits/hunyuan_image3_utils.py."""
+    tokens = q.shape[0]
+    bs, q_len = cos.shape[0], cos.shape[1]
+
+    def rotate_half(x):
+        x1, x2 = x.chunk(2, dim=-1)
+        return torch.cat((-x2, x1), dim=-1)
+
+    def apply(q4, k4):
+        q4, k4 = q4.to(torch.float32), k4.to(torch.float32)
+        cos_b = cos.unsqueeze(2)
+        sin_b = sin.unsqueeze(2)
+        return (
+            q4 * cos_b + rotate_half(q4) * sin_b,
+            k4 * cos_b + rotate_half(k4) * sin_b,
+        )
+
+    q4 = q.reshape(bs, q_len, num_q_heads, head_dim)
+    k4 = k.reshape(bs, q_len, num_kv_heads, head_dim)
+    q4, k4 = apply(q4, k4)
+    q_out = q4.reshape(tokens, num_q_heads * head_dim).to(torch.bfloat16)
+    k_out = k4.reshape(tokens, num_kv_heads * head_dim).to(torch.bfloat16)
+    return q_out, k_out
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA required")
+@pytest.mark.parametrize("batch,seq_len", [(1, 7), (2, 17), (1, 513), (2, 128)])
+def test_hunyuan_image3_rope2d_bit_exact(batch, seq_len):
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_hunyuan_image3_rope2d,
+        fused_hunyuan_image3_rope2d,
+    )
+
+    num_q_heads, num_kv_heads, head_dim = 32, 8, 128
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    tokens = batch * seq_len
+    qkv = torch.randn(
+        tokens,
+        (num_q_heads + 2 * num_kv_heads) * head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    # The attention input is a qkv.split view whose row stride exceeds H*D.
+    q = qkv[:, : num_q_heads * head_dim]
+    k = qkv[:, num_q_heads * head_dim : (num_q_heads + num_kv_heads) * head_dim]
+    cos = torch.randn(batch, seq_len, head_dim, device="cuda", generator=generator)
+    sin = torch.randn(batch, seq_len, head_dim, device="cuda", generator=generator)
+    inputs = (q, k, cos, sin)
+    saved = [t.clone() for t in inputs]
+
+    fused_q, fused_k = fused_hunyuan_image3_rope2d(
+        q, k, cos, sin, num_q_heads, num_kv_heads, head_dim
+    )
+    ref_q, ref_k = _hunyuan_image3_rope_reference(
+        q, k, cos, sin, num_q_heads, num_kv_heads, head_dim
+    )
+    assert fused_q.shape == q.shape and fused_k.shape == k.shape
+    assert fused_q.dtype == q.dtype and fused_k.dtype == k.dtype
+    assert torch.equal(fused_q.view(torch.int16), ref_q.view(torch.int16))
+    assert torch.equal(fused_k.view(torch.int16), ref_k.view(torch.int16))
+    assert all(torch.equal(t, original) for t, original in zip(inputs, saved))
+    assert can_use_fused_hunyuan_image3_rope2d(
+        q, k, cos, sin, num_q_heads, num_kv_heads, head_dim
+    )
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA required")
+def test_hunyuan_image3_rope2d_prefix_sliced_tables_and_guards():
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_hunyuan_image3_rope2d,
+        fused_hunyuan_image3_rope2d,
+    )
+
+    num_q_heads, num_kv_heads, head_dim = 32, 8, 128
+    batch, total, prefix = 2, 1536, 512
+    seq_len = total - prefix
+    generator = torch.Generator(device="cuda").manual_seed(1)
+    q = torch.randn(
+        batch * seq_len,
+        num_q_heads * head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    k = torch.randn(
+        batch * seq_len,
+        num_kv_heads * head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    cos_full = torch.randn(batch, total, head_dim, device="cuda", generator=generator)
+    sin_full = torch.randn_like(cos_full)
+    # Prefix-cache steps pass cos/sin sliced along the token axis.
+    cos, sin = cos_full[:, prefix:], sin_full[:, prefix:]
+    assert not cos.is_contiguous()
+
+    fused_q, fused_k = fused_hunyuan_image3_rope2d(
+        q, k, cos, sin, num_q_heads, num_kv_heads, head_dim
+    )
+    ref_q, ref_k = _hunyuan_image3_rope_reference(
+        q, k, cos, sin, num_q_heads, num_kv_heads, head_dim
+    )
+    assert torch.equal(fused_q.view(torch.int16), ref_q.view(torch.int16))
+    assert torch.equal(fused_k.view(torch.int16), ref_k.view(torch.int16))
+
+    unsupported = [
+        (q.float(), k.float(), cos, sin),
+        (q[:, ::2], k[:, ::2], cos, sin),
+        (q, k, cos.bfloat16(), sin.bfloat16()),
+        (q, k, cos[..., :64], sin[..., :64]),
+        (q, k, cos[:, :-1], sin[:, :-1]),
+    ]
+    for inputs in unsupported:
+        assert not can_use_fused_hunyuan_image3_rope2d(
+            *inputs, num_q_heads, num_kv_heads, head_dim
+        )
+    cpu_inputs = tuple(t.cpu() for t in (q, k, cos, sin))
+    assert not can_use_fused_hunyuan_image3_rope2d(
+        *cpu_inputs, num_q_heads, num_kv_heads, head_dim
+    )
+
+
+@pytest.mark.skipif(torch.version.hip is not None, reason="NVIDIA CUDA required")
+@torch.no_grad()
+def test_hunyuan_image3_rope2d_embedder_fuses_and_verifies():
+    from unittest.mock import patch
+
+    from sglang.multimodal_gen.runtime.models.dits import hunyuan_image3_utils
+    from sglang.multimodal_gen.runtime.models.dits.hunyuan_image3_utils import (
+        HunYuanRotary2DEmbedder,
+    )
+
+    num_q_heads, num_kv_heads, head_dim = 32, 8, 128
+    batch, seq_len = 1, 257
+    tokens = batch * seq_len
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    qkv = torch.randn(
+        tokens,
+        (num_q_heads + 2 * num_kv_heads) * head_dim,
+        device="cuda",
+        dtype=torch.bfloat16,
+        generator=generator,
+    )
+    q = qkv[:, : num_q_heads * head_dim]
+    k = qkv[:, num_q_heads * head_dim : (num_q_heads + num_kv_heads) * head_dim]
+    cos = torch.randn(batch, seq_len, head_dim, device="cuda", generator=generator)
+    sin = torch.randn(batch, seq_len, head_dim, device="cuda", generator=generator)
+    hidden = qkv
+    embedder = HunYuanRotary2DEmbedder(num_q_heads, num_kv_heads, head_dim)
+    ref_q, ref_k = _hunyuan_image3_rope_reference(
+        q, k, cos, sin, num_q_heads, num_kv_heads, head_dim
+    )
+    with patch.object(
+        hunyuan_image3_utils,
+        "fused_hunyuan_image3_rope2d",
+        wraps=hunyuan_image3_utils.fused_hunyuan_image3_rope2d,
+    ) as fused:
+        out_q, out_k = embedder(q, k, hidden, (cos, sin))
+        assert fused.call_count == 1
+        assert torch.equal(out_q.view(torch.int16), ref_q.view(torch.int16))
+        assert torch.equal(out_k.view(torch.int16), ref_k.view(torch.int16))
+        # A verified signature runs the fused kernel alone.
+        embedder(q, k, hidden, (cos, sin))
+        assert fused.call_count == 2
+        # CLA followers pass a placeholder k; their call stays eager.
+        embedder(q, k, hidden, (cos, sin), allow_fused=False)
+        assert fused.call_count == 2
+
+
 def _ltx2_split_rope_inputs(batch, seq_len, layout, heads=4, half=64):
     generator = torch.Generator(device="cuda").manual_seed(0)
 

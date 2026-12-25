@@ -199,6 +199,8 @@ _EXPORTS: dict[str, str] = {
     "fused_nomas_qk_norm_mrope": "rope.nomas_qk_norm_mrope_triton",
     "try_fused_flux2_qkv_epilogue": "sglang.kernels.kda_kernels.flux2_qkv_epilogue_jit",
     "hunyuan_qkv_rope_pack": "rope.hunyuan_qkv_pack_triton",
+    "can_use_fused_hunyuan_image3_rope2d": "rope.hunyuan_image3_rope2d_triton",
+    "fused_hunyuan_image3_rope2d": "rope.hunyuan_image3_rope2d_triton",
     "joint_qkv_cat": "layout.joint_qkv_cat_triton",
     "can_use_ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
     "ltx2_qknorm_split_rope_cuda": "sglang.kernels.kda_kernels.ltx2_qknorm_split_rope_jit",
@@ -569,6 +571,12 @@ for _op, _symbol in (
     _register(_symbol, KernelBackend.JIT, op=_op)
 _register("fused_complex_rope", KernelBackend.TRITON, op="complex_rope")
 _register("hunyuan_qkv_rope_pack", KernelBackend.TRITON)
+_register(
+    "fused_hunyuan_image3_rope2d",
+    KernelBackend.TRITON,
+    spec.CUDA_ONLY,
+    op="hunyuan_image3_rope2d",
+)
 _register("cosmos3_lidar_qknorm_rope_pad", KernelBackend.TRITON)
 _register("joint_qkv_cat", KernelBackend.TRITON)
 _register("fused_silu_mul_bitexact", KernelBackend.TRITON, op="silu_mul")
