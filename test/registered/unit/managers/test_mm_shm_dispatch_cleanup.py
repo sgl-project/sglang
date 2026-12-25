@@ -1044,14 +1044,7 @@ def test_real_send_cancellation_transfers_ownership(
 
         manager._dispatch_to_scheduler = dispatch
         try:
-            with (
-                patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc),
-                patch.object(
-                    mm_utils.envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA,
-                    "get",
-                    return_value=True,
-                ),
-            ):
+            with patch.object(io_struct, "_USE_PICKLE_IPC", pickle_ipc):
                 with pytest.raises(asyncio.CancelledError):
                     if batched:
                         await manager._send_batch_request([request])

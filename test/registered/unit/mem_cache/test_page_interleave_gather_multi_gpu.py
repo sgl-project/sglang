@@ -105,6 +105,19 @@ def _check(rank, name, got, expect, atol=0.0):
     assert ok, f"[rank {rank}] {name} mismatch (max_err={max_err})"
 
 
+def _without_multicast():
+    return unittest.mock.patch(
+        "sglang.srt.mem_cache.page_interleave_pool.has_multicast_support",
+        return_value=False,
+    )
+
+
+def _run_nccl_gather(rank, world, port, run):
+    # Probe device capabilities in the spawned worker, where the pool is built.
+    with _without_multicast():
+        run(rank, world, port, multicast=False)
+
+
 def _run_mla(rank, world, port, multicast=None, pool_patch=None):
     """``pool_patch``: a context manager entered around the pool construction
     only, so that it does not touch the rendezvous that the communicators
@@ -455,7 +468,7 @@ class TestPageInterleaveNoHostSync(CustomTestCase):
             world_size=_GATHER_WORLD, rank_in_group=0, cpu_group=None, device="cuda"
         )
         with (
-            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False),
+            _without_multicast(),
             envs.SGLANG_DEBUG_MEMORY_POOL.override(False),
             unittest.mock.patch(
                 "sglang.srt.mem_cache.page_interleave_pool.PyNcclCommunicator"
@@ -535,22 +548,20 @@ class TestPageInterleaveGatherMultiGpu(CustomTestCase):
         mp.spawn(_run_qsa, args=(_GATHER_WORLD, 29815), nprocs=_GATHER_WORLD, join=True)
 
     def test_nccl_gather_mla_shard_over_attention_tp(self):
-        with envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False):
-            mp.spawn(
-                _run_mla,
-                args=(_GATHER_WORLD, 29815, False),
-                nprocs=_GATHER_WORLD,
-                join=True,
-            )
+        mp.spawn(
+            _run_nccl_gather,
+            args=(_GATHER_WORLD, 29815, _run_mla),
+            nprocs=_GATHER_WORLD,
+            join=True,
+        )
 
     def test_nccl_gather_mha_shard_over_attention_cp(self):
-        with envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(False):
-            mp.spawn(
-                _run_mha,
-                args=(_GATHER_WORLD, 29816, False),
-                nprocs=_GATHER_WORLD,
-                join=True,
-            )
+        mp.spawn(
+            _run_nccl_gather,
+            args=(_GATHER_WORLD, 29816, _run_mha),
+            nprocs=_GATHER_WORLD,
+            join=True,
+        )
 
 
 def _gather_gpu_activity(pool, req_to_token, prefix_len, seq_len):
@@ -705,13 +716,12 @@ class TestPageInterleaveMulticastGather(CustomTestCase):
 
     @staticmethod
     def _spawn(target, port, *args):
-        with envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(True):
-            mp.spawn(
-                target,
-                args=(_GATHER_WORLD, port, *args),
-                nprocs=_GATHER_WORLD,
-                join=True,
-            )
+        mp.spawn(
+            target,
+            args=(_GATHER_WORLD, port, *args),
+            nprocs=_GATHER_WORLD,
+            join=True,
+        )
 
     def test_gather_issues_no_nccl_kernels(self):
         self._spawn(_run_multicast_mla, 29817)
