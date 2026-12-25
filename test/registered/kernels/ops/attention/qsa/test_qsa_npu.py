@@ -376,7 +376,7 @@ def test_qsa_pool_write_and_padding(monkeypatch, fia):
             torch.testing.assert_close(flat[locations.long()], updates, atol=0, rtol=0)
 
 
-def _block_backend(width=4):
+def _block_backend(width=4, index_dtype=torch.bfloat16):
     # Interleave physical pages so neither cache can use logical positions as slots.
     page_size, pages_per_request = 128, 200
     pages = torch.arange(1, 3 * pages_per_request + 1).reshape(-1, 3).T
@@ -397,6 +397,7 @@ def _block_backend(width=4):
         qsa_token_topk=2048,
         num_request_slots=4,
         qsa_max_rows_per_request=width,
+        qsa_indexer_dtype=index_dtype,
     )
     config = SimpleNamespace(
         hidden_size=2560,
@@ -422,6 +423,43 @@ def _block_backend(width=4):
             ),
         )
     )
+
+
+def test_qwen38_fp8_indexer(runtime_context):
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    if not is_npu_arch35():
+        pytest.skip("FP8 QSA requires Ascend A5")
+
+    from sgl_kernel_npu.operators.mem_cache import qsa_store_cache_rows
+
+    from sglang.srt.hardware_backend.npu.attention.qsa import (
+        NPUQSAIndexerMetadata,
+        select_blocks,
+    )
+
+    backend = _block_backend(index_dtype=torch.float8_e4m3fn)
+    pool = backend.token_to_kv_pool
+    pages = (backend.req_to_token[1:2, :2176:128] // 128).contiguous()
+    slots = backend.req_to_token[1, :2052:4] // 4
+    keys = torch.ones(513, 1, 128, device="npu", dtype=torch.bfloat16)
+    keys[0].zero_()
+    cache = pool.get_qsa_compressed_k_buffer(0)
+    qsa_store_cache_rows(cache.unsqueeze(1), slots, keys.to(cache.dtype))
+    q = torch.ones(2, 4, 128, device="npu", dtype=torch.bfloat16).to(cache.dtype)
+    visible = torch.tensor([2051, 2052], device="npu", dtype=torch.int32)
+    meta = NPUQSAIndexerMetadata(
+        False, ForwardMode.EXTEND, None, k_descale=pool.qsa_k_descale
+    )
+    batch = SimpleNamespace(
+        prefill_sequence_lengths_cpu=[2052], sequence_lengths=visible[1:]
+    )
+    meta.prepare_prefill(batch, [2], [0, 2], pages, visible, backend.qsa_profile)
+    assert meta.indexer.q_descale.shape == (1, 4)
+    blocks = select_blocks(q, pool, 0, meta).cpu().sort(dim=-1).values
+    # The first query keeps all 512 blocks. The second excludes the zero key.
+    expected = torch.arange(512, dtype=torch.int32)
+    torch.testing.assert_close(blocks, torch.stack([expected, expected + 1]))
 
 
 @pytest.fixture
