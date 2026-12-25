@@ -178,7 +178,9 @@ def _registered_data_ptrs(module: torch.nn.Module) -> set[int]:
     return {
         tensor.data_ptr()
         for tensor in (*module.parameters(), *module.buffers())
-        if not tensor.is_meta and tensor.layout == torch.strided
+        if not tensor.is_meta
+        and tensor.layout == torch.strided
+        and not isinstance(tensor, torch.nn.parameter.UninitializedTensorMixin)
     }
 
 
