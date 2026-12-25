@@ -1,4 +1,6 @@
 import argparse
+import contextlib
+import io
 import json
 import os
 import pickle
@@ -1178,13 +1180,25 @@ class TestPrepareServerArgs(CustomTestCase):
             ).resolve_once()
 
     def test_schedule_policy_rejects_values_the_scheduler_cannot_construct(self):
-        """A schedule_policy outside the scheduler's SchedulePolicy enum must
-        be rejected during argument resolution on the Python API path (the CLI
-        already rejects it while parsing), not crash the scheduler subprocess
-        after weight loading. 'priority' is not a policy; priority scheduling
-        is --enable-priority-scheduling with a supported policy."""
-        with self.assertRaisesRegex(ValueError, "--enable-priority-scheduling"):
+        """'priority' must stop in REMOVED_CHOICES on both the CLI parser and
+        the Python API (validate_removed_options), and any other policy outside
+        the scheduler's SchedulePolicy enum must stop in validate_schedule_policy;
+        without these gates, argument resolution passes and the scheduler
+        subprocess crashes after weight loading."""
+        with self.assertRaises(ValueError) as raised:
             ServerArgs(model_path="dummy", schedule_policy="priority").resolve_once()
+        self.assertEqual(
+            str(raised.exception),
+            "--schedule-policy: priority was removed in SGLang 1.0; use "
+            "--enable-priority-scheduling with a supported policy such as "
+            "fcfs or lof.",
+        )
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            prepare_server_args(
+                ["--model-path", "dummy", "--schedule-policy", "priority"]
+            )
+        self.assertIn("--enable-priority-scheduling", stderr.getvalue())
         with self.assertRaisesRegex(ValueError, "Unknown --schedule-policy"):
             ServerArgs(
                 model_path="dummy", schedule_policy="totally-bogus"
