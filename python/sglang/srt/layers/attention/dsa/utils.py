@@ -27,7 +27,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     process_model_config,
 )
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_musa, is_npu
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, is_mlu, is_musa, is_npu
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import ceil_div
 
@@ -287,12 +287,13 @@ def is_dsa_prefill_cp_interleave():
 # inside a piecewise/breakable CUDA graph. Both fusions are now on by default on
 # this surface (no feature flag); each adds its own extra carve-outs at its call
 # site (e.g. the indexer also excludes DSA prefill context parallelism).
+# MLU uses this surface for BCG Indexer dispatch only.
 def is_graph_dsa_split_op_surface(forward_batch: "ForwardBatch") -> bool:
     return (
         (is_cuda() or is_hip())
         and (is_in_tc_piecewise_cuda_graph() or is_in_breakable_cuda_graph())
-        and forward_batch.forward_mode.is_extend_without_speculative()
-    )
+        or (is_mlu() and is_in_breakable_cuda_graph())
+    ) and forward_batch.forward_mode.is_extend_without_speculative()
 
 
 def can_dsa_prefill_cp_interleave(forward_batch: "ForwardBatch"):
@@ -431,14 +432,28 @@ def maybe_prefetch_next_full_attention_kv(
             if not get_memory().disable_radix_cache
             else _dsa_split_row_bound(forward_batch)
         )
-        prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
-        if prefetch_kv_buffer is not None:
-            prefetch_kv_buffer(next_full_attention_layer_id, used_bound=used_bound)
-        prefetch_index_k = getattr(
-            get_token_to_kv_pool(), "prefetch_index_k_buffer", None
-        )
-        if prefetch_index_k is not None:
-            prefetch_index_k(next_full_attention_layer_id, used_bound=used_bound)
+        pool = get_token_to_kv_pool()
+        full_pool = getattr(pool, "full_kv_pool", pool)
+        if getattr(full_pool, "layer_shard_enabled", False):
+            # Owner-side rows must be received first (same barrier as the get path).
+            wait_for_layer = getattr(pool, "_wait_for_layer", None)
+            if wait_for_layer is not None:
+                wait_for_layer(next_full_attention_layer_id)
+            # The hybrid wrapper numbers its child densely over the full-attention
+            # layers while the model kicks with global ids, so the prefetch kick
+            # must translate too; flat pools are addressed globally already.
+            transfer_id = getattr(pool, "_transfer_full_attention_id", None)
+            layer_id = (
+                transfer_id(next_full_attention_layer_id)
+                if transfer_id is not None
+                else next_full_attention_layer_id
+            )
+            prefetch_kv_buffer = getattr(full_pool, "prefetch_kv_buffer", None)
+            if prefetch_kv_buffer is not None:
+                prefetch_kv_buffer(layer_id, used_bound=used_bound)
+            prefetch_index_k = getattr(full_pool, "prefetch_index_k_buffer", None)
+            if prefetch_index_k is not None:
+                prefetch_index_k(layer_id, used_bound=used_bound)
     else:
         prefetch_kv_buffer = getattr(get_token_to_kv_pool(), "prefetch_kv_buffer", None)
         if prefetch_kv_buffer is not None:

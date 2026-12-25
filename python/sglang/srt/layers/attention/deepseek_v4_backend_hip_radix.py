@@ -910,6 +910,8 @@ class DeepseekV4HipRadixBackend(
     write_tail_source_kv = DeepseekV4AttnBackend.write_tail_source_kv
     # No two-level candidates on HIP: the ratio-1/2 sources stay one eager break.
     low_ratio_prefill_graph = False
+    # Read by the borrowed forward_low_ratio_sources; HIP has no decode DP under prefill CP.
+    enable_decode_dp_for_prefill_cp: bool = False
     # This attribute is used in python/sglang/srt/model_executor/runner/prefill_cuda_graph_runner.py.
     # PrefillCudaGraphRunner looks this up via getattr; contexts over prefill.max_seq_len run eager.
     can_run_prefill_cuda_graph = DeepseekV4AttnBackend.can_run_prefill_cuda_graph

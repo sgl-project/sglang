@@ -36,6 +36,7 @@ from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import should_include_usage
 from sglang.srt.environ import envs
+from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.models.unlimited_ocr_v2_support import (
     document_prefetch as uocr_doc_prefetch,
 )
@@ -916,7 +917,11 @@ class ChatDocSplitter:
                     sub_rid = sub.rid
                     task = asyncio.ensure_future(self._handle_window(sub, raw_request))
                 # 2. send the successor before awaiting this window's response
+                expected_predecessor = None
                 if prefetch and bi + 1 < len(plan):
+                    if isinstance(self._tokenizer_manager, TokenizerManager):
+                        self._tokenizer_manager.expect_predecessor_dispatch(sub_rid)
+                        expected_predecessor = sub_rid
                     pending = self._prefetch_window(
                         request,
                         raw_request,
@@ -926,7 +931,13 @@ class ChatDocSplitter:
                         doc_reuse_id=doc_reuse_id,
                         after=sub_rid,
                     )
-                response = await task
+                try:
+                    response = await task
+                finally:
+                    if expected_predecessor is not None:
+                        self._tokenizer_manager.clear_predecessor_dispatch(
+                            expected_predecessor
+                        )
                 if not isinstance(response, ChatCompletionResponse):
                     # a rejected window cannot release its parked successor
                     if pending is not None:

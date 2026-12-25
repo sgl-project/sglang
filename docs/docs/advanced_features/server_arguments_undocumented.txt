@@ -21,7 +21,6 @@
 --elastic-ep-join-mode
 --elastic-ep-join-rank-offset
 --elastic-ep-scale-timeout
---enable-cp-decode-attn-tp
 --enable-decoder-swa-bounded-replay
 --enable-dense-mlp-attn-tp
 --enable-dsa-cache-layer-split
@@ -55,7 +54,6 @@
 --mm-feature-transport
 --mm-global-cache-backend
 --mm-io-worker-num
---mm-preprocess-cache-size-mb
 --mm-processor-worker-num
 --otlp-service-name
 --prefill-kv-cache-dequant-dtype

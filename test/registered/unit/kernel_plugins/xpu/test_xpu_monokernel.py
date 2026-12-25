@@ -210,8 +210,12 @@ class TestXpuMonokernel(CustomTestCase):
                 ValueError, "--enable-amd-monokernel is also set"
             ):
                 binding.handle_monokernel(cfg)
-        cfg = server_args(enable_nvidia_megakernel=True)
+        cfg = server_args(enable_megakernel=True)
         with (
+            patch(
+                "sglang.srt.kernel_plugins.nvidia.binding.current_platform",
+                SimpleNamespace(is_cuda=lambda: True),
+            ),
             patch(
                 "sglang.srt.kernel_plugins.nvidia.binding.resolving_view",
                 return_value=cfg,
