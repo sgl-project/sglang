@@ -19,6 +19,8 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     CompressedTensorsLinearScheme,
 )
 from sglang.srt.layers.quantization.fp8_utils import (
+    _use_aiter_bpreshuffle_gfx95,
+    aiter_w8a8_block_fp8_linear,
     apply_fp8_linear,
     apply_fp8_ptpc_linear,
     check_deterministic_block_fp8_backend,
@@ -27,6 +29,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     normalize_e4m3fn_to_e4m3fnuz,
     prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
+    use_aiter_triton_gemm_w8a8_tuned_gfx950,
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
@@ -231,6 +234,19 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                     with torch.no_grad():
                         layer.weight_scale.set_(scale_reordered)
 
+            # AITER's bpreshuffle GEMM and the gfx950 small-M kernel read the
+            # weight in the (16, 16) preshuffled layout.
+            if (
+                _use_aiter_bpreshuffle_gfx95
+                and self.w8a8_block_fp8_linear is aiter_w8a8_block_fp8_linear
+                and not getattr(layer, "keep_plain_weight_layout", False)
+            ):
+                n, k = layer.weight.shape
+                if not use_aiter_triton_gemm_w8a8_tuned_gfx950(n, k):
+                    layer.weight.copy_(shuffle_weight(layer.weight, (16, 16)))
+                    layer.aiter_bpreshuffled = True
+                    layer.weight.is_shuffled = True
+
         else:
             raise ValueError(f"Unknown quantization strategy {self.strategy}")
 
@@ -296,6 +312,24 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 weight_scale=layer.weight_scale,
                 input_scale=x[1],
                 bias=bias,
+            )
+        if (
+            isinstance(x, tuple)
+            and _use_aiter
+            and self.strategy == QuantizationStrategy.CHANNEL
+        ):
+            # GLM's fused RMSNorm + FP8 quant (quant_format="fp8_per_token") emits
+            # per-token scales [M, 1], which apply_fp8_linear's pre-quantized path
+            # rejects; the aiter ptpc GEMM consumes them directly. Pass the whole
+            # tuple: its 3rd element, when present, is the output dtype hint (or
+            # DSA's bf16 payload, which the ptpc path ignores).
+            return apply_fp8_ptpc_linear(
+                input=x,
+                weight=layer.weight,
+                weight_scale=layer.weight_scale,
+                bias=bias,
+                use_per_token_if_dynamic=True,
+                compressed_tensor_quant=True,
             )
         if isinstance(x, tuple):
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:

@@ -172,8 +172,9 @@ class RotaryEmbedding(BaseFusedOp):
 
     def can_fuse_kv_store(self, head_dim: int) -> bool:
         """Whether forward() can also write K/V for heads of this size (fused_set_kv_buffer_arg)."""
+        # Model compilation selects forward_native, which does not write K/V.
         # The fused store covers only the rotated part of each head.
-        return self.rotary_dim == head_dim
+        return not self.is_torch_compile and self.rotary_dim == head_dim
 
     def try_bf16_rope_store(
         self,

@@ -25,8 +25,12 @@ import unittest
 from unittest import mock
 
 import torch
+from compressed_tensors.quantization import QuantizationArgs
 
 from sglang.srt.layers.quantization import fp8_utils
+from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+    CompressedTensorsW8A8Fp8,
+)
 from sglang.srt.layers.quantization.fp8_utils import (
     materialize_bpreshuffle_fp8_scale,
     view_aiter_fused_rms_transposed_fp8_scale,
@@ -221,6 +225,63 @@ class TestDenseBpreshuffleScaleNoCopy(CustomTestCase):
                     q, weight, _BLOCK, weight_scale, input_scale=scale
                 )
                 self.assertTrue(torch.equal(out_tuple, out_bf16))
+
+    def test_compressed_tensors_block_fp8_linear_matches_dequantized_matmul(self):
+        """Block FP8 checkpoint weights must produce a correct linear output on gfx95."""
+        weight_quant = QuantizationArgs(
+            num_bits=8, type="float", strategy="block", block_structure=_BLOCK
+        )
+        block_n, block_k = _BLOCK
+        for n, k, bpreshuffle in ((_N, _K, True), (7168, 256, False)):
+            with self.subTest(n=n, k=k):
+                scheme = CompressedTensorsW8A8Fp8(
+                    weight_quant, is_static_input_scheme=False
+                )
+                layer = torch.nn.Module()
+                layer.tp_group = None
+                with torch.device(self.device):
+                    scheme.create_weights(
+                        layer=layer,
+                        input_size_per_partition=k,
+                        output_partition_sizes=[n],
+                        input_size=k,
+                        output_size=n,
+                        params_dtype=torch.bfloat16,
+                        weight_loader=lambda *_: None,
+                    )
+                    weight = torch.randn(n, k).to(torch.float8_e4m3fn)
+                    weight_scale = torch.rand(n // block_n, k // block_k) + 0.1
+                    x = torch.randn(16, k, dtype=torch.bfloat16)
+                layer.weight.copy_(weight)
+                layer.weight_scale.copy_(weight_scale)
+                scheme.process_weights_after_loading(layer)
+
+                q, x_scale = fp8_utils.aiter_per1x128_quant(
+                    x, quant_dtype=fp8_utils.aiter.dtypes.fp8, transpose_scale=False
+                )
+                x_dequant = q.float() * x_scale.repeat_interleave(block_k, dim=1)
+                w_dequant = weight.float() * weight_scale.repeat_interleave(
+                    block_n, dim=0
+                ).repeat_interleave(block_k, dim=1)
+                expected = x_dequant @ w_dequant.T
+                with mock.patch.object(
+                    fp8_utils,
+                    "gemm_a8w8_blockscale_bpreshuffle",
+                    wraps=fp8_utils.gemm_a8w8_blockscale_bpreshuffle,
+                ) as spy_bpreshuffle:
+                    actual = scheme.apply_weights(layer, x).float()
+                relative_l2 = (actual - expected).norm() / expected.norm()
+                self.assertLess(relative_l2.item(), 0.03)
+                if bpreshuffle:
+                    spy_bpreshuffle.assert_called_once()
+                else:
+                    spy_bpreshuffle.assert_not_called()
+                    self.assertFalse(getattr(layer.weight, "is_shuffled", False))
+                    self.assertTrue(
+                        torch.equal(
+                            layer.weight.view(torch.uint8), weight.view(torch.uint8)
+                        )
+                    )
 
 
 if __name__ == "__main__":

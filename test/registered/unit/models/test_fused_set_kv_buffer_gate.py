@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.layers import radix_attention
 from sglang.srt.layers.attention import fused_set_kv_buffer
+from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PublicSubPool
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -127,6 +128,14 @@ class TestHipFusedStoreGate(CustomTestCase):
 
 
 class TestRadixAttentionRopeStore(CustomTestCase):
+    def test_compiled_rotary_embedding_leaves_the_store_to_attention(self):
+        rope = RotaryEmbedding(_DIM, _DIM, 8, 10000, True, torch.float32)
+        self.assertTrue(rope.can_fuse_kv_store(_DIM))
+        rope.enter_torch_compile(num_tokens=1)
+        self.assertFalse(rope.can_fuse_kv_store(_DIM))
+        rope.leave_torch_compile()
+        self.assertTrue(rope.can_fuse_kv_store(_DIM))
+
     def _forward(self, positions, can_fuse, enabled):
         rope = MagicMock(
             side_effect=lambda pos, q, k, fused_set_kv_buffer_arg=None: (q, k)
