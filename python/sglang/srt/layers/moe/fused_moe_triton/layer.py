@@ -141,9 +141,15 @@ def _validate_gluon_quant_method(layer, quant_method) -> None:
     if not get_moe_runner_backend().is_gluon():
         return
 
-    from sglang.srt.layers.moe.glm_mxfp4_gluon import (
-        validate_gluon_quant_method,
-    )
+    # Biased experts are GPT-OSS; route non-FP8 ones there too for a message that fits.
+    if isinstance(quant_method, Fp8MoEMethod) or layer.with_bias:
+        from sglang.srt.layers.moe.gpt_oss_fp8_gluon import (
+            validate_gluon_quant_method,
+        )
+    else:
+        from sglang.srt.layers.moe.glm_mxfp4_gluon import (
+            validate_gluon_quant_method,
+        )
 
     validate_gluon_quant_method(layer, quant_method)
 
@@ -660,9 +666,7 @@ class FusedMoE(torch.nn.Module):
             self.moe_runner_config.silu_mul_keep_fp32 = model_requires_fp32_silu_mul(
                 process_model_config().hf_config
             )
-        nvfp4_deferred = envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get() and isinstance(
-            self.quant_method, ModelOptNvFp4FusedMoEMethod
-        )
+        nvfp4_deferred = isinstance(self.quant_method, ModelOptNvFp4FusedMoEMethod)
         qwen35_fp8_deferred = (
             enable_qwen35_fp8_deferred_finalize
             and isinstance(self.quant_method, Fp8MoEMethod)
