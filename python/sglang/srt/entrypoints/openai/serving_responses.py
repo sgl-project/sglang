@@ -4455,6 +4455,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 remaining_tokens -= turn_tokens
 
             web_calls, visible = [], []
+            has_client_call = False
             for item in items:
                 is_builtin = (
                     isinstance(item, ResponseFunctionToolCall)
@@ -4463,7 +4464,16 @@ class OpenAIServingResponses(OpenAIServingChat):
                     # server's own un-namespaced call is its to run.
                     and "namespace" not in (item.model_extra or {})
                 )
-                (web_calls if is_builtin else visible).append(item)
+                if is_builtin:
+                    web_calls.append(item)
+                    continue
+                if item.type in CLIENT_CALL_ITEMS:
+                    # The parser keeps every call of a web tool turn, so the
+                    # client's share of parallel_tool_calls=False is cut here.
+                    if has_client_call and request.parallel_tool_calls is False:
+                        continue
+                    has_client_call = True
+                visible.append(item)
             for item in visible:
                 yield item
 

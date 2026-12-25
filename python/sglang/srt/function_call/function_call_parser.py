@@ -521,8 +521,9 @@ class FunctionCallParser:
     def _keep_first_call(self, calls: list[ToolCallItem]) -> list[ToolCallItem]:
         """The items of the first call that may be kept, sent as call 0.
 
-        A name opens a call and its argument deltas follow without one. The
-        index cannot tell calls apart: pythonic restarts it for every list.
+        A name opens a call and its argument deltas follow without one, at the
+        same index. The index alone cannot tell calls apart: pythonic restarts
+        it for every list.
         """
         kept = []
         for call in calls:
@@ -532,7 +533,8 @@ class FunctionCallParser:
                 )
                 if self._in_kept_call:
                     self._kept_call_index = call.tool_index
-            if self._in_kept_call:
+            # cohere_command4 can forward a call without a name, at its own index.
+            if self._in_kept_call and call.tool_index == self._kept_call_index:
                 kept.append(
                     call.model_copy(update={"tool_index": 0})
                     if call.tool_index
@@ -546,6 +548,12 @@ class FunctionCallParser:
         if self.parallel_tool_calls:
             return tool_index
         return 0 if tool_index == self._kept_call_index else None
+
+    def last_streamed_call_dropped(self) -> bool:
+        """Whether parallel_tool_calls=False dropped the call streamed last. It
+        can sit at the kept call's index: hermes restarts the index after an
+        unknown name."""
+        return not self.parallel_tool_calls and not self._in_kept_call
 
     def parse_stream_end(self) -> Tuple[str, list[ToolCallItem]]:
         """Flush detector state once the stream ends.

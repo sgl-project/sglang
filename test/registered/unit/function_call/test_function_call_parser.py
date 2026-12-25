@@ -14,6 +14,7 @@ from sglang.srt.entrypoints.openai.protocol import (
     ToolChoice,
     ToolChoiceFuncName,
 )
+from sglang.srt.environ import envs
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
 from sglang.srt.function_call.cohere_command4_detector import CohereCommand4Detector
 from sglang.srt.function_call.core_types import StreamingParseResult
@@ -6099,6 +6100,17 @@ class TestParallelToolCallsFalse(unittest.TestCase):
         self.assertEqual(
             self._streamed_calls("kimi_k2", text), [(0, "nope", {"city": "Hue"})]
         )
+
+    def test_stream_drops_arguments_of_a_nameless_second_call(self):
+        """With unknown tools forwarded, cohere_command4 emits an action that has
+        no name; its arguments must not be appended to the kept call's."""
+        text = (
+            '<|START_ACTION|>[{"tool_name": "get_weather", "parameters": '
+            '{"city": "Hanoi"}}, {"parameters": {"city": "Tokyo"}}]<|END_ACTION|>'
+        )
+        with envs.SGLANG_FORWARD_UNKNOWN_TOOLS.override(True):
+            calls = self._streamed_calls("cohere_command4", text)
+        self.assertEqual(calls, [(0, "get_weather", {"city": "Hanoi"})])
 
 
 if __name__ == "__main__":

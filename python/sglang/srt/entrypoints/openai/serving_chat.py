@@ -318,7 +318,11 @@ def _incomplete_tool_call_indices(parser) -> set[int]:
 def _incomplete_streamed_call_indices(parser) -> set[int]:
     """The incomplete calls among those the client got, by their sent index."""
     incomplete = _incomplete_tool_call_indices(parser)
-    if not isinstance(parser, FunctionCallParser):
+    if (
+        not incomplete
+        or not isinstance(parser, FunctionCallParser)
+        or parser.parallel_tool_calls
+    ):
         return incomplete
     sent = {parser.sent_tool_index(index) for index in incomplete}
     return {index for index in sent if index is not None}
@@ -5716,13 +5720,13 @@ class OpenAIServingChat(OpenAIServingBase):
             return None
         if tool_index in _incomplete_tool_call_indices(parser):
             return None
-        sent_index = (
-            parser.sent_tool_index(tool_index)
-            if isinstance(parser, FunctionCallParser)
-            else tool_index
-        )
-        if sent_index is None:
-            return None
+        sent_index = tool_index
+        if isinstance(parser, FunctionCallParser):
+            if parser.last_streamed_call_dropped():
+                return None
+            sent_index = parser.sent_tool_index(tool_index)
+            if sent_index is None:
+                return None
 
         # Get expected vs actual arguments
         expected_args = detector.prev_tool_call_arr[tool_index].get("arguments", {})

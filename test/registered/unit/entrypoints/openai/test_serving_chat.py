@@ -3188,6 +3188,36 @@ class ServingChatTestCase(CustomTestCase):
         )
         self.assertIsNone(result)
 
+    def test_unstreamed_tool_args_skip_a_dropped_call_at_the_kept_index(self):
+        """An unknown name resets the hermes call counter, so a later dropped call
+        reuses index 0; the flush must not send the kept call's arguments again."""
+        tools = [Tool(type="function", function=Function(name="get_weather"))]
+        parser = FunctionCallParser(tools, "hermes", parallel_tool_calls=False)
+        chunks = [
+            '<tool_call>{"name": "get_weather", "arguments": {"city": "Hanoi"}}',
+            "</tool_call>",
+            '<tool_call>{"name": "nope", "arguments": {}}',
+            "</tool_call>",
+            '<tool_call>{"name": "get_weather", ',
+        ]
+        calls = [c for chunk in chunks for c in parser.parse_stream_chunk(chunk)[1]]
+        self.assertEqual("".join(c.parameters for c in calls), '{"city": "Hanoi"}')
+        # The state the flush would misread: the last opened call is at index 0.
+        self.assertEqual(parser.detector.streamed_args_for_tool, [""])
+
+        result = self.chat._check_for_unstreamed_tool_args(
+            parser=parser,
+            content={"meta_info": {"id": "chatcmpl-test"}},
+            request=ChatCompletionRequest(
+                model="x",
+                messages=[{"role": "user", "content": "Weather?"}],
+                parallel_tool_calls=False,
+            ),
+            index=0,
+            created=0,
+        )
+        self.assertIsNone(result)
+
     def test_dropped_incomplete_call_keeps_the_tool_calls_finish_reason(self):
         """A stop string inside a second call that parallel_tool_calls=False
         dropped must not turn the finish reason of the complete first call into
