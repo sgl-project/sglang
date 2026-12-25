@@ -201,6 +201,52 @@ def _eagle_draft_kv_cache_dtype(kvc: KVCacheConfigurator) -> torch.dtype:
     return draft_kv_cache_dtype
 
 
+def _int8_kv_overhead(row_elements: int, scales_per_row: int, num_layers: int) -> int:
+    """FP32 scales per layer and one shared BF16 dequantization row per pool."""
+    if not num_layers:
+        return 0
+    scale_bytes = scales_per_row * torch.float32.itemsize * num_layers
+    workspace_bytes = row_elements * torch.bfloat16.itemsize
+    return scale_bytes + workspace_bytes
+
+
+def _dense_draft_cell_size(kvc: KVCacheConfigurator, num_layers: int) -> int:
+    """Size a private draft pool independently of the int8 target's workspace."""
+    from sglang.srt.mem_cache.kv_cache_configurator import _draft_quant_config
+    from sglang.srt.mem_cache.kv_cache_dtype import configure_kv_cache_dtype
+
+    draft_model = kvc.spec_aux_config.draft_model_config
+    model = draft_model or kvc.model_config
+    spec = get_spec()
+    draft_flag = spec.speculative_draft_kv_cache_dtype
+    _, dtype = configure_kv_cache_dtype(
+        server_args_kv_cache_dtype=kvc.kv_cache_dtype_str,
+        speculative_draft_kv_cache_dtype=draft_flag,
+        quant_config=(
+            _draft_quant_config(draft_model)
+            if draft_flag == "auto" and draft_model is not None
+            else None
+        ),
+        model_dtype=draft_model.dtype if draft_model is not None else kvc.model_dtype,
+        is_draft_worker=True,
+        is_dflash=False,
+        speculative_draft_attention_backend=spec.speculative_draft_attention_backend,
+        model_config=model,
+    )
+    if model.attention_arch == AttentionArch.MLA:
+        row_elements = model.kv_lora_rank + model.qk_rope_head_dim
+        scales_per_row = 1
+    else:
+        heads = model.get_num_kv_heads(kvc.draft_attn_tp_size)
+        row_elements = heads * (model.head_dim + model.v_head_dim)
+        scales_per_row = 2 * heads
+
+    cell_size = row_elements * dtype.itemsize * num_layers
+    if dtype == torch.int8:
+        cell_size += _int8_kv_overhead(row_elements, scales_per_row, num_layers)
+    return cell_size
+
+
 def dflash_draft_kv_follows_target_swa(kvc: KVCacheConfigurator) -> bool:
     """Whether the target sizes its compact-window DFLASH draft pool per
     sliding-window token (SGLANG_ROCM_ENABLE_DFLASH_SWA_DRAFT_KV). The draft's whole
@@ -424,8 +470,6 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
             is_draft_worker=kvc.is_draft_worker,
         )
 
-        # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
-        # which holds for EAGLE/MTP drafts that reuse the target's attention config.
         if (
             kvc.spec_algorithm.is_eagle() or kvc.spec_algorithm.is_standalone()
         ) and not kvc.is_draft_worker:
@@ -503,6 +547,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     draft_kv_size *= dcp_size
                     draft_indexer_size *= dcp_size
                     self._cell_size += draft_kv_size + draft_indexer_size
+                elif self.kv_cache_dtype_str == "int8":
+                    draft_kv_size = _dense_draft_cell_size(kvc, draft_num_layers)
+                    self._cell_size += draft_kv_size * draft_loc_space_scale * dcp_size
                 else:
                     # Under DCP a non-DSA draft pool spans the allocator's widened
                     # ids (KVCacheConfigurator.loc_space_scale) but keeps its KV
@@ -512,6 +559,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                         if dcp_size > 1
                         else self._cell_size
                     )
+                    # EAGLE/STANDALONE: assumes the draft shares the target's per-layer KV size,
+                    # which holds for EAGLE/MTP drafts that reuse the target's attention config.
                     draft_kv_size = int(
                         draft_cell_size * draft_num_layers / int(num_layers)
                     )
@@ -617,7 +666,8 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 model_config=model_config,
                 kv_cache_dtype=kv_cache_dtype,
             )
-            cell_size = kv_cache_dim * kv_size * effective_num_layers
+            per_layer_bytes = kv_cache_dim * kv_size
+            cell_size = per_layer_bytes * effective_num_layers
             if is_float4_e2m1fn_x2(kv_cache_dtype):
                 # kv_scale_buffer
                 scale_block_size = 16
@@ -641,11 +691,9 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 if not kvc.is_draft_worker and not dsa_shards_index_k():
                     indexer_cell_size *= dcp_size
                 cell_size += indexer_cell_size
-            elif self.kv_cache_dtype_str == "int8" and effective_num_layers:
+            elif self.kv_cache_dtype_str == "int8":
                 # One FP32 scale covers the entire latent row, including RoPE.
-                cell_size += torch.float32.itemsize * effective_num_layers
-                # One shared BF16 row per token for prefill dequantization.
-                cell_size += kv_cache_dim * torch.bfloat16.itemsize
+                cell_size += _int8_kv_overhead(kv_cache_dim, 1, effective_num_layers)
         elif is_minimax_sparse(model_config.hf_config):
             from sglang.srt.server_args import m3_fp8_attn_gemm_enabled
 
@@ -775,11 +823,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     effective_num_layers,
                     kv_size,
                 )
-            elif self.kv_cache_dtype_str == "int8" and effective_num_layers:
+            elif self.kv_cache_dtype_str == "int8":
                 # K and V each have one FP32 scale per token and local KV head.
-                cell_size += 2 * n * torch.float32.itemsize * effective_num_layers
-                # One shared pair of BF16 K/V rows per token for prefill dequantization.
-                cell_size += kv_row_elements * torch.bfloat16.itemsize
+                cell_size += _int8_kv_overhead(
+                    kv_row_elements, 2 * n, effective_num_layers
+                )
             elif self.kv_cache_dtype_str == "mxfp8":
                 scale_block_size = 32
                 cell_size += (

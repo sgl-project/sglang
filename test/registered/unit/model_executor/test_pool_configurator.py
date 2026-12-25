@@ -11,6 +11,7 @@ from sglang.srt.runtime_context import (
     get_schedule,
     get_server_args,
     get_spec,
+    override_platform,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.pool_configurator_fixtures import (
@@ -794,6 +795,64 @@ class TestEagleConfigurator(CustomTestCase):
         total_layers = num_layers + eagle_draft_num_layers
         used = config.max_total_num_tokens * full_pt * total_layers
         self.assertLessEqual(used, available)
+
+    @override_platform(is_mlu=True, is_npu=False)
+    def test_int8_target_with_standalone_draft(self):
+        """Check uncapped capacity with the draft's own dtype and KV geometry."""
+        import torch
+
+        mr = _make_model_runner(
+            self, num_layers=28, num_kv_heads=8, head_dim=128, v_head_dim=128
+        )
+        mr.kv_cache_dtype = torch.int8
+        mr.kv_cache_dtype_str = "int8"
+        mr.spec_algorithm.is_standalone.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 12
+        mr.draft_attn_tp_size = 2
+        mr.spec_aux_config.draft_model_config = SimpleNamespace(
+            attention_arch=AttentionArch.MHA,
+            dtype=torch.bfloat16,
+            get_num_kv_heads=lambda tp: 12 // tp,
+            head_dim=128,
+            v_head_dim=128,
+        )
+
+        available = 8 << 30
+        target = 28 * 8 * 2 * (128 + 4) + 8 * 2 * 128 * 2
+        for flag, draft in (
+            ("bf16", 12 * 6 * 2 * 128 * 2),
+            (None, 12 * 6 * 2 * (128 + 4) + 6 * 2 * 128 * 2),
+        ):
+            with (
+                self.subTest(draft_dtype=flag),
+                get_parallel().override(attn_tp_size=1, attn_cp_size=1),
+                get_spec().override(speculative_draft_kv_cache_dtype=flag),
+            ):
+                cfg = _make_configurator(mr)
+                config = cfg.calculate_pool_sizes(available, page_size=16)
+                self.assertEqual(
+                    config.max_total_num_tokens,
+                    available // (target + draft) // 16 * 16,
+                )
+
+    @override_platform(is_mlu=True, is_npu=False)
+    def test_int8_mla_draft_has_its_own_workspace(self):
+        """Verify that the one-layer draft gets a full dequantization workspace."""
+        import torch
+
+        mr = _make_model_runner(self, use_mla_backend=True, num_layers=28)
+        mr.kv_cache_dtype = torch.int8
+        mr.kv_cache_dtype_str = "int8"
+        mr.model_dtype = torch.float16
+        mr.spec_algorithm.is_eagle.return_value = True
+        mr.spec_algorithm.is_none.return_value = False
+        mr.spec_aux_config.eagle_draft_num_layers = 1
+
+        with get_parallel().override(attn_tp_size=1, attn_cp_size=1):
+            cfg = _make_configurator(mr)
+
+        self.assertEqual(cfg._cell_size, (28 + 1) * (576 + 4) + 2 * 576 * 2)
 
     @patch(
         "sglang.srt.mem_cache.kv_cache_configurator.calculate_mla_kv_cache_dim",

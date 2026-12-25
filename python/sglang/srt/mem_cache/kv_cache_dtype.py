@@ -8,6 +8,7 @@ from sglang.srt.mem_cache.platform_kv_cache_dtype import (
     registered_kv_cache_storage_dtype,
 )
 from sglang.srt.platforms import current_platform
+from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import is_hip
 from sglang.srt.utils.device import get_device_capability
 
@@ -225,6 +226,7 @@ def configure_kv_cache_dtype(
     if (
         is_draft_worker
         and kv_cache_dtype == torch.int8
+        and get_platform().is_npu
         and not draft_reads_packed_dsa_kv(
             draft_model_config=model_config,
             draft_attention_backend=speculative_draft_attention_backend,
