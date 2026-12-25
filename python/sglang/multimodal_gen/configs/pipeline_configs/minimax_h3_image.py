@@ -344,6 +344,9 @@ class MiniMaxH3ImagePipelineConfig(MiniMaxH3PipelineConfig):
                 all(name.startswith(family) for name in device_names)
                 for family in (
                     "NVIDIA B300",
+                    "NVIDIA B200",
+                    "NVIDIA GB300",
+                    "NVIDIA GB200",
                     "NVIDIA H200",
                     "NVIDIA GB10",
                     "NVIDIA RTX PRO 6000 Blackwell",

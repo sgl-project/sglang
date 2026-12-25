@@ -16,6 +16,11 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
 )
 
 
+def align_packed_seq_len(media_rows: int, bucket: int, align: int) -> int:
+    """Smallest multiple of ``align`` holding ``media_rows + bucket`` rows."""
+    return ((media_rows + bucket + align - 1) // align) * align
+
+
 @dataclass
 class H3PackedPrompt:
     """Static inputs for one request branch; only step-varying kwargs are copied on replay."""
@@ -26,6 +31,12 @@ class H3PackedPrompt:
     offsets: tuple[torch.Tensor, torch.Tensor] | None = None
     by_bucket: dict[int, dict] = field(default_factory=dict)
     source_psp: Any = None
+    seq_bucket_align: int | None = None
+    base_bounds: tuple[int, ...] = field(init=False)
+    seq_buffers: dict[int, dict[str, torch.Tensor]] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.base_bounds = self.bounds
 
 
 live_packed_prompt: ContextVar[H3PackedPrompt | None] = ContextVar(
@@ -147,6 +158,70 @@ def _uses_hybrid_window_attention(current_model: Any) -> bool:
     return resolved is AttentionBackendEnum.HYBRID_WINDOW_ATTN_H3
 
 
+def _can_pad_packed_sequence(call_kwargs: dict, source_seq: int) -> bool:
+    """Growing the main sequence is safe only when row-local tensors are unsharded."""
+    tags = call_kwargs.get("block_token_tags")
+    if torch.is_tensor(tags) and int(tags.shape[0]) != source_seq:
+        return False
+    combined = call_kwargs.get("block_combined_indices")
+    if torch.is_tensor(combined) and int(combined.shape[0]) != source_seq:
+        return False
+    rope = call_kwargs.get("rope_cache")
+    if isinstance(rope, tuple) and rope and torch.is_tensor(rope[0]):
+        if int(rope[0].shape[0]) != source_seq:
+            return False
+    return True
+
+
+def _pad_1d_tail(
+    tensor: torch.Tensor, target: int, buf: torch.Tensor | None = None
+) -> torch.Tensor:
+    src_len = int(tensor.shape[0])
+    if (
+        buf is None
+        or buf.shape != (target,)
+        or buf.dtype != tensor.dtype
+        or buf.device != tensor.device
+    ):
+        buf = torch.empty((target,), dtype=tensor.dtype, device=tensor.device)
+    buf[:src_len].copy_(tensor)
+    buf[src_len:].copy_(tensor[-1:].expand(target - src_len))
+    return buf
+
+
+def _pad_3d_seq_zero(
+    tensor: torch.Tensor, target: int, buf: torch.Tensor | None = None
+) -> torch.Tensor:
+    src_len = int(tensor.shape[1])
+    shape = (tensor.shape[0], target, tensor.shape[2])
+    if (
+        buf is None
+        or buf.shape != shape
+        or buf.dtype != tensor.dtype
+        or buf.device != tensor.device
+    ):
+        buf = torch.zeros(shape, dtype=tensor.dtype, device=tensor.device)
+    buf[:, :src_len, :].copy_(tensor)
+    return buf
+
+
+def _pad_rope_cache(
+    rope_cache: tuple[torch.Tensor, torch.Tensor],
+    padded_img_pos: torch.Tensor | None,
+    current_model: Any,
+    target_seq: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos_sin, positions = rope_cache
+    build = getattr(current_model, "build_rope_cache", None)
+    if callable(build) and padded_img_pos is not None:
+        return build(padded_img_pos, device=cos_sin.device)
+    padded_cos_sin = bcg_utils.pad_tensor_dim(cos_sin, dim=0, target=target_seq)
+    padded_pos = torch.arange(
+        target_seq, dtype=positions.dtype, device=positions.device
+    )
+    return (padded_cos_sin, padded_pos)
+
+
 def pad_minimax_h3_prompt_kwargs(
     call_kwargs: dict, current_model: Any, buckets: tuple[int, ...]
 ) -> dict:
@@ -162,21 +237,40 @@ def pad_minimax_h3_prompt_kwargs(
     if bucket is None:
         return call_kwargs
 
+    used, source_seq = branch.base_bounds[1], branch.base_bounds[-1]
+    media_rows = used - text_len
+    target_seq = source_seq
+    if branch.seq_bucket_align is not None and _can_pad_packed_sequence(
+        call_kwargs, source_seq
+    ):
+        aligned = align_packed_seq_len(media_rows, bucket, branch.seq_bucket_align)
+        if aligned > source_seq:
+            target_seq = aligned
+
+    # Keep live attention bounds in sync with the active bucket (warmup visits
+    # multiple buckets in sequence before replaying the request's own bucket).
+    branch.bounds = (
+        (0, used, target_seq) if target_seq != source_seq else branch.base_bounds
+    )
+
     if bucket not in branch.by_bucket:
         prompt = call_kwargs["prompt_embeds"]
         text_pos = _position_ids(call_kwargs["text_pos_info"])
-        used, total = branch.bounds[1], branch.bounds[-1]
         # Canonical [0, live, total] buffers allow aligned and padded prompts
-        # to share a graph. The same offsets serve every warmup bucket.
+        # to share a graph.
         if branch.offsets is None:
             packed_cu = call_kwargs["packed_seq_params"]["cu_seqlens_q"]
             refiner_cu = call_kwargs["refiner_packed_seq_params"]["cu_seqlens_q"]
             branch.offsets = (_with_tail(packed_cu), _with_tail(refiner_cu))
         packed_cu, refiner_cu = branch.offsets
-        updates = {
+        if target_seq > source_seq:
+            packed_cu = torch.tensor(
+                [0, used, target_seq], dtype=packed_cu.dtype, device=packed_cu.device
+            )
+        updates: dict[str, Any] = {
             "packed_seq_params": {
                 "cu_seqlens_q": packed_cu,
-                "max_seqlen_q": total,
+                "max_seqlen_q": target_seq,
                 "bcg_live_bounds": True,
                 "bcg_capture_varlen": branch.capture_varlen,
             },
@@ -202,9 +296,42 @@ def pad_minimax_h3_prompt_kwargs(
             updates["text_pos_info"] = _replace_position_ids(
                 call_kwargs["text_pos_info"], torch.cat((text_pos.view(-1), dummy))
             )
+        if target_seq > source_seq:
+            img_pos_ids = call_kwargs.get("img_position_ids")
+            padded_img_pos = None
+            if torch.is_tensor(img_pos_ids):
+                padded_img_pos = bcg_utils.pad_tensor_dim(
+                    img_pos_ids, dim=1, target=target_seq
+                )
+                updates["img_position_ids"] = padded_img_pos
+            tags = call_kwargs.get("block_token_tags")
+            if torch.is_tensor(tags):
+                updates["block_token_tags"] = bcg_utils.pad_tensor_dim(
+                    tags, dim=0, target=target_seq
+                )
+            rope = call_kwargs.get("rope_cache")
+            if isinstance(rope, tuple) and len(rope) == 2:
+                updates["rope_cache"] = _pad_rope_cache(
+                    rope, padded_img_pos, current_model, target_seq
+                )
         branch.by_bucket[bucket] = updates
 
     out = {**call_kwargs, **branch.by_bucket[bucket]}
+    if target_seq > source_seq:
+        bufs = branch.seq_buffers.setdefault(bucket, {})
+        for key in ("x", "audio_x"):
+            t = call_kwargs.get(key)
+            if torch.is_tensor(t) and t.dim() == 3 and int(t.shape[1]) == source_seq:
+                buf = _pad_3d_seq_zero(t, target_seq, bufs.get(key))
+                bufs[key] = buf
+                out[key] = buf
+        for key in ("inverse_indices", "block_combined_indices"):
+            t = call_kwargs.get(key)
+            if torch.is_tensor(t) and t.dim() == 1 and int(t.shape[0]) == source_seq:
+                buf = _pad_1d_tail(t, target_seq, bufs.get(key))
+                bufs[key] = buf
+                out[key] = buf
+
     out.pop("local_embedding_layout", None)
     # Contiguous AdaLN run boundaries depend on prompt length and are only used
     # outside captured graphs.

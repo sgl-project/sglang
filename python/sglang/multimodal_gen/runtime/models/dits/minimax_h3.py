@@ -2779,7 +2779,13 @@ class MiniMaxH3DiTBlock(nn.Module):
                 self.norm2.eps,
             )
             return self._mlp_gated_residual(
-                residual, gate_mlp, h, combined_indices, peer
+                residual,
+                gate_mlp,
+                h,
+                combined_indices,
+                peer,
+                next_norm1=next_norm1,
+                next_msa_adaln=next_msa_adaln,
             )
         if not isinstance(h, PartialSum) and self._uses_npu_fused_gate_norm2(
             residual, gate_msa, h, shift_mlp, scale_mlp, combined_indices
@@ -2881,7 +2887,14 @@ class MiniMaxH3DiTBlock(nn.Module):
             # `residual` is block-local here (see above), so this stays
             # in-place even while Cache-DiT is attached.
             return self._mlp_gated_residual(
-                residual, gate_mlp, h, combined_indices, peer, **gate_run_kwargs
+                residual,
+                gate_mlp,
+                h,
+                combined_indices,
+                peer,
+                next_norm1=next_norm1,
+                next_msa_adaln=next_msa_adaln,
+                **gate_run_kwargs,
             )
         return _modulate_gate(
             residual,
@@ -2913,12 +2926,48 @@ class MiniMaxH3DiTBlock(nn.Module):
         peer: bool,
         *,
         runs: tuple[tuple[int, int, int], ...] | None = None,
-    ) -> torch.Tensor:
-        """``residual`` updated in place with ``gate[indices] * mlp(h)``."""
+        next_norm1: RMSNorm | nn.RMSNorm | None = None,
+        next_msa_adaln: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """``residual`` updated in place with ``gate[indices] * mlp(h)``.
+
+        When ``next_norm1`` and ``next_msa_adaln`` are provided on CUDA and the
+        fused kernel applies, updates ``residual`` in place and returns
+        ``(residual, next_pre_msa_hidden)`` in one pass at the same roundings.
+        """
         if peer:
             out = row_parallel_deferred(self.mlp.fc2, self.mlp.fc2_input(h), residual)
         else:
             out = self.mlp(h)
+        if (
+            next_norm1 is not None
+            and next_msa_adaln is not None
+            and not current_platform.is_npu()
+            and not self.preserve_input_for_cache_dit
+            and MINIMAX_H3_NORM_MODULATE.is_enabled(self)
+            and next_norm1.weight is not None
+            and getattr(next_norm1, "eps", None) is not None
+            and can_use_indexed_gate_rmsnorm_scale_shift(
+                residual,
+                gate,
+                out,
+                next_norm1.weight,
+                next_msa_adaln[0],
+                next_msa_adaln[1],
+                indices,
+            )
+        ):
+            h_next = indexed_gate_rmsnorm_scale_shift_(
+                residual,
+                gate,
+                out,
+                next_norm1.weight,
+                next_msa_adaln[0],
+                next_msa_adaln[1],
+                indices,
+                next_norm1.eps,
+            )
+            return residual, h_next
         gate_run_kwargs = {"runs": runs} if runs is not None else {}
         return _modulate_gate(
             residual, gate, out, indices, dtype=_BF16_DTYPE, **gate_run_kwargs
@@ -4531,16 +4580,27 @@ class MiniMaxH3DiTModel(SpectrumMixin, BaseDiT, LayerwiseOffloadableModuleMixin)
             # else, including the final layer, is row-local. Only the narrow
             # video/audio logits are gathered after the final layer.
             fuse_cross_block_norm1 = (
-                current_platform.is_npu()
+                (
+                    (
+                        current_platform.is_npu()
+                        and get_mindiesd_modulate_op(
+                            "indexed_gate_rms_norm_scale_shift"
+                        )
+                        is not None
+                    )
+                    or current_platform.is_cuda()
+                )
                 and not torch.is_grad_enabled()
                 and not spectrum_on
                 and not is_layerwise_offloaded_module(self)
-                and get_mindiesd_modulate_op("indexed_gate_rms_norm_scale_shift")
-                is not None
                 and len(self.blocks) > 1
                 and all(
                     isinstance(b, MiniMaxH3DiTBlock)
                     and not b.preserve_input_for_cache_dit
+                    and (
+                        current_platform.is_npu()
+                        or MINIMAX_H3_NORM_MODULATE.is_enabled(b)
+                    )
                     for b in self.blocks
                 )
             )
