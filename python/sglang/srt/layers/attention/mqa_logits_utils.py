@@ -20,6 +20,10 @@ MQA_LOGITS_STATIC_SKIP_ELEMS = 8_000_000
 MQA_LOGITS_TOTAL_MEM_FRACTION = 0.3
 # aiter's fp8_mqa_logits only compiles below 2 GiB of logits (buffer_store).
 MQA_LOGITS_MAX_BYTES_ROCM = 2**31 - 1
+# Integrated/unified-memory GPUs share one physical DRAM pool with the host OS
+# and page cache; cap the fp32 MQA-logits scratch reservation and chunk size so
+# long-context indexers do not carve out or spike multi-GiB unified memory.
+MQA_LOGITS_MAX_BYTES_UMA = 256 * 1024**2
 # DeepGEMM pads the logits row stride to 1024 bytes, i.e. 256 fp32 columns.
 MQA_LOGITS_ROW_ALIGN_ELEMS = 256
 
@@ -41,7 +45,8 @@ def mqa_logits_row_bytes(num_cols: int) -> int:
 
 def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
     """Budget from configuration alone (no device query); safe during graph capture."""
-    total_mem = get_device_module().get_device_properties(device_index).total_memory
+    props = get_device_module().get_device_properties(device_index)
+    total_mem = props.total_memory
     total_mem_budget = int(total_mem * MQA_LOGITS_TOTAL_MEM_FRACTION)
     mem_fraction_static = get_schedule().mem_fraction_static
     if mem_fraction_static is None:
@@ -51,6 +56,9 @@ def mqa_logits_static_budget_bytes(*, device_index: int) -> int:
         budget = min(
             int(static_free_mem * mqa_logits_free_mem_fraction()), total_mem_budget
         )
+    # Non-CUDA device property structs (e.g. XPU/MLU) may omit is_integrated.
+    if bool(getattr(props, "is_integrated", False)):
+        budget = min(budget, MQA_LOGITS_MAX_BYTES_UMA)
     return max(1, budget)
 
 
