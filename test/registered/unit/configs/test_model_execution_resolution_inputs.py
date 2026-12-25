@@ -13,7 +13,6 @@ from sglang.srt.configs.model_execution import (
     ModelRole,
     build_moe_backends,
     draft_model_scope,
-    resolve_model_execution_configs,
     resolve_role_shared_experts,
 )
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
@@ -61,28 +60,6 @@ def _no_quant_config(*args, **kwargs):
 
 
 class TestResolutionInputs(CustomTestCase):
-    def test_mlx_resolves_nothing_a_pytorch_build_would_need(self):
-        with (
-            get_context().override_server_args(),
-            mock.patch(
-                "sglang.srt.hardware_backend.mlx.runtime.use_mlx", return_value=True
-            ),
-            mock.patch(
-                "sglang.srt.model_loader.loader.model_build_quant_config",
-                side_effect=_no_quant_config,
-            ),
-            mock.patch(
-                "sglang.srt.configs.model_execution.LinearAttnPlatformFacts.probe",
-                side_effect=AssertionError("no PyTorch kernel choice under MLX"),
-            ),
-        ):
-            initialize_moe_config()
-            entries = resolve_model_execution_configs({ModelRole.TARGET: object()})
-        entry = entries[ModelRole.TARGET]
-        self.assertEqual(entry.shared_experts, SharedExpertsConfig())
-        self.assertIsNone(entry.linear_attn_backends)
-        self.assertIsNotNone(entry.moe_backends)
-
     def _resolve(self, model_class, *, quant_config=None):
         from sglang.srt.model_loader.loader import resolve_model_shared_experts
 

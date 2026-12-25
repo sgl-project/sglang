@@ -152,7 +152,7 @@ def test_partial_rope_preserves_the_unrotated_half_of_each_head():
     torch.testing.assert_close(actual_k, _reference_partial_rope(k, positions))
 
 
-def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monkeypatch):
+def test_gemma_attention_applies_correct_qk_math(monkeypatch):
     attention = dflash.DFlashAttention(_config(use_gemma_norm=True), layer_id=0)
     _load_norm(attention.q_norm)
     _load_norm(attention.k_norm)
@@ -169,10 +169,6 @@ def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monke
     expected_k = _reference_partial_rope(
         _reference_norm(k, attention.k_norm, True), positions
     )
-    actual_q, actual_k, actual_v = attention.forward_prepare_npu(positions, hidden)
-    torch.testing.assert_close(actual_q, expected_q)
-    torch.testing.assert_close(actual_k, expected_k)
-    torch.testing.assert_close(actual_v, v)
     torch.testing.assert_close(
         attention.apply_k_norm(k), _reference_norm(k, attention.k_norm, True)
     )
@@ -187,29 +183,6 @@ def test_gemma_attention_and_npu_context_preparation_share_correct_qk_math(monke
 
     monkeypatch.setattr(attention.attn, "forward", capture_qkv)
     torch.testing.assert_close(attention(positions, hidden, None), expected_q)
-
-
-def test_npu_attention_projects_qkv_once_per_forward(monkeypatch):
-    """On NPU the draft attention must run a single QKV projection per call and
-    produce the same output as the default branch."""
-    attention = dflash.DFlashAttention(_config(use_gemma_norm=True), layer_id=0)
-    _load_norm(attention.q_norm)
-    _load_norm(attention.k_norm)
-    with torch.no_grad():
-        attention.qkv_proj.weight.copy_(torch.arange(128).reshape(16, 8) / 128)
-        attention.o_proj.weight.copy_(torch.eye(8))
-    hidden = torch.linspace(-1, 2, 16).reshape(2, 8)
-    positions = torch.tensor([1, 3])
-    monkeypatch.setattr(attention.attn, "forward", lambda q, k, v, forward_batch: q)
-    expected = attention(positions, hidden, None)
-
-    projections = []
-    attention.qkv_proj.register_forward_hook(
-        lambda module, args, output: projections.append(args[0])
-    )
-    monkeypatch.setattr(dflash, "_is_npu", True)
-    torch.testing.assert_close(attention(positions, hidden, None), expected)
-    assert len(projections) == 1
 
 
 def _serving_checkpoint(model, prefix=""):

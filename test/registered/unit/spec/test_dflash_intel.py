@@ -12,8 +12,8 @@ from transformers import Qwen3Config
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import (
-    _handle_dflash,
     _resolve_dflash_draft_attention_backend,
+    handle_speculative_decoding,
 )
 from sglang.srt.layers.attention.intel_amx_backend import IntelAMXAttnBackend
 from sglang.srt.layers.quantization import fractional_q4
@@ -23,6 +23,7 @@ from sglang.srt.layers.quantization.fractional_q4 import (
 )
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.speculative.dflash_candidate_topk import candidate_topk
@@ -107,9 +108,7 @@ class TestDFlashCpuArgs(CustomTestCase):
         return resolution_result(args, "speculative_draft_attention_backend")
 
     def test_handle_dflash_cpu_aligned_on_is_cpu(self):
-        """--device cpu requires is_cpu() (SGLANG_USE_CPU_ENGINE=1) in _handle_dflash."""
-        platform = mock.Mock(spec=SRTPlatform)
-        platform.is_out_of_tree.return_value = False
+        """--device cpu requires CpuSRTPlatform (is_cpu() / SGLANG_USE_CPU_ENGINE=1)."""
         config = SimpleNamespace(num_hidden_layers=1, dflash_config={})
         args = ServerArgs(
             model_path="dummy",
@@ -119,7 +118,7 @@ class TestDFlashCpuArgs(CustomTestCase):
             speculative_num_draft_tokens=16,
         )
         with (
-            mock.patch(f"{HOOK_MODULE}.current_platform", platform),
+            mock.patch(f"{HOOK_MODULE}.current_platform", CpuSRTPlatform()),
             mock.patch(
                 f"{HOOK_MODULE}.get_platform",
                 return_value=SimpleNamespace(
@@ -133,7 +132,7 @@ class TestDFlashCpuArgs(CustomTestCase):
             ),
             mock.patch("sglang.srt.hf_transformers.get_config", return_value=config),
         ):
-            _handle_dflash(args)
+            handle_speculative_decoding(args)
         self.assertEqual(resolution_result(args, "speculative_num_steps"), 1)
         self.assertEqual(
             resolution_result(args, "speculative_draft_attention_backend"), "intel_amx"
@@ -147,11 +146,12 @@ class TestDFlashCpuArgs(CustomTestCase):
             speculative_num_draft_tokens=16,
         )
         with (
-            mock.patch(f"{HOOK_MODULE}.current_platform", platform),
+            mock.patch(f"{HOOK_MODULE}.current_platform", SRTPlatform()),
             mock.patch(f"{HOOK_MODULE}.is_cpu", return_value=False),
+            mock.patch("sglang.srt.hf_transformers.get_config", return_value=config),
         ):
             with self.assertRaisesRegex(ValueError, "DFLASH.*not supported"):
-                _handle_dflash(args_no_cpu_engine)
+                handle_speculative_decoding(args_no_cpu_engine)
 
     def test_cpu_draft_runs_on_intel_amx(self):
         """The draft must not fall back to a CUDA-only backend on --device cpu."""
