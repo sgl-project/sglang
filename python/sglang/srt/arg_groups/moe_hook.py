@@ -127,10 +127,11 @@ def handle_moe_kernel_config(server_args: Any):
                 "mxfp8",
                 "mxfp4",
                 "minimax_m3_nvfp4",
+                "mistral5_mx",
             ]
             or model_config_of(server_args).nvfp4_moe_meta is not None
         ), (
-            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'mxfp4', 'minimax_m3_nvfp4', or hybrid NVFP4 models."
+            f"Invalid quantization '{view.quantization}'. \nFlashInfer CuteDSL MOE currently supports only: 'modelopt_fp4', 'modelopt_mixed' (with NVFP4 MoE layers), 'nvfp4_online', 'mxfp8', 'mxfp4', 'minimax_m3_nvfp4', 'mistral5_mx', or hybrid NVFP4 models."
         )
         if view.moe_a2a_backend == "none":
             # The standard runner uses both the local expert range and the
