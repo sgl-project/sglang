@@ -149,6 +149,10 @@ for _mod, _fn in (
     ("minimax_sparse.prefill.flash_with_topk_idx", "flash_prefill_with_topk_index"),
     # DeepSeek DSA
     ("dsa.triton_sparse_mla", "triton_sparse_mla_fwd"),
+    ("dsa.sparse_mqa_indexer", "quantize_sparse_mqa_queries"),
+    ("dsa.sparse_mqa_indexer", "store_sparse_mqa_keys"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fwd"),
+    ("dsa.triton_sparse_mqa", "triton_sparse_mqa_fp8_fwd"),
     ("dsa.transform_index", "transform_index_page_table_prefill"),
     ("dsa.transform_index", "transform_index_page_table_decode"),
     ("dsa.transform_index", "prepare_trtllm_nope_sparse_metadata"),

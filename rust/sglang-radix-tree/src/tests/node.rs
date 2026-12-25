@@ -6,6 +6,7 @@ use tch::Tensor;
 use super::*;
 use crate::components::{FULL, MAMBA, SWA};
 use crate::node::{NodeAccessError, TreeCoreRuntimeError};
+use crate::test_utils::access_events_recorder;
 
 static COUNTED_KEY_CONSTRUCTIONS: AtomicUsize = AtomicUsize::new(0);
 
@@ -1841,6 +1842,51 @@ fn batch_bump_reserves_a_tick_range() {
     let newest = arena.get_and_batch_bump_access_counter(/* delta = */ 3);
     assert_eq!(newest, single + 3);
     assert_eq!(arena.get_and_bump_access_counter(), newest + 1);
+}
+
+#[test]
+fn access_events_hear_single_and_batched_bumps_and_the_new_root_after_reset() {
+    let (events, recorded) = access_events_recorder();
+    let mut arena = arena();
+    arena.set_access_events(events);
+    let single = arena.get_and_bump_access_counter();
+    let newest = arena.get_and_batch_bump_access_counter(/* delta = */ 3);
+    arena.reset();
+    let after_reset = arena.get_and_bump_access_counter();
+    // The root's tick 1 seeds the observer, and the new root's tick 1 marks the reset.
+    assert_eq!(
+        recorded.lock().unwrap().issued,
+        vec![1, single, newest - 2, 1, after_reset]
+    );
+}
+
+#[test]
+#[should_panic(expected = "set_access_events: the tree must be untouched")]
+fn access_events_join_only_an_untouched_tree() {
+    let mut arena = arena();
+    arena.get_and_bump_access_counter();
+    arena.set_access_events(access_events_recorder().0);
+}
+
+#[test]
+#[should_panic(expected = "set_access_events: an observer is already attached")]
+fn access_events_attach_once() {
+    let mut arena = arena();
+    arena.set_access_events(access_events_recorder().0);
+    arena.set_access_events(access_events_recorder().0);
+}
+
+#[test]
+fn access_events_leave_the_issued_ticks_unchanged() {
+    let mut plain = arena();
+    let mut observed = arena();
+    observed.set_access_events(access_events_recorder().0);
+    for delta in [1, 3, 1] {
+        assert_eq!(
+            observed.get_and_batch_bump_access_counter(delta),
+            plain.get_and_batch_bump_access_counter(delta)
+        );
+    }
 }
 
 #[test]
