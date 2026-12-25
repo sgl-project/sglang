@@ -599,6 +599,10 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
             )
 
         prompt_aligned = (len(prompt_ids) // ps) * ps
+        if self.cfg.has_mamba and not self.cfg.enable_mamba_extra_buffer:
+            # The only state has consumed thinking + answer, so it cannot be
+            # cached under the prompt.
+            prompt_aligned = 0
         # Thinking+answer must not be reachable past the prompt.
         m = match_prefix(cache, prompt_ids + output_ids)
         self.assertEqual(m.device_prefix_len, prompt_aligned)

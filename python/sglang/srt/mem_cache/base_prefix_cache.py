@@ -129,6 +129,9 @@ class InsertParams:
     mamba_host_copy_done: Optional[torch.cuda.Event] = None
     # Both mamba values stay empty and the leaf already holds the checkpoint.
     allow_missing_mamba: bool = False
+    # With allow_missing_mamba: the request reuses the leaf's device checkpoint,
+    # so the insert refreshes it as an insert of that state would.
+    refresh_existing_mamba: bool = dataclasses.field(default=False, kw_only=True)
     # The ping-pong slot prepare picked; cleanup keeps that same slot.
     mamba_keep_idx: Optional[int] = None
     # Prepare held the running request's state back from the tree; the request

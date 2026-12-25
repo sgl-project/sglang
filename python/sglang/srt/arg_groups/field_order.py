@@ -630,5 +630,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
+    "enable_hybrid_cache_prompt_end_checkpoint",
 )
 # fmt: on

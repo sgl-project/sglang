@@ -44,6 +44,7 @@ fn public_extension_items_work_from_another_crate() {
         mamba_value: None,
         mamba_host_value: None,
         allow_missing_mamba: false,
+        refresh_existing_mamba: false,
         inserted_len: 0,
         priority: 0,
         track_adopted_ranges: false,
