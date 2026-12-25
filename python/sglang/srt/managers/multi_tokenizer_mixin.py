@@ -31,7 +31,7 @@ import traceback
 import zlib
 from functools import lru_cache
 from multiprocessing import shared_memory
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Any, Dict, Iterator, List, Optional, Tuple, Union
 
 import msgspec
 import psutil
@@ -149,29 +149,19 @@ def _extract_field_by_index(
     if field is None:
         return None
 
-    should_wrap_result = field_name == "customized_info"
-    if should_wrap_result:
-        field = decode_customized_info(field)
-        if field is None:
-            return None
-
     if isinstance(field, dict):
-        new_field = {}
-        for k, v in field.items():
-            if len(v) > index:
-                new_field[k] = [v[index]] if should_wrap_result else v[index]
-            else:
-                new_field[k] = [None] if should_wrap_result else None
-        if should_wrap_result:
-            return encode_customized_info(new_field) if new_field else None
-        return new_field
+        custom = field_name == "customized_info"
+        row = {}
+        for key, values in field.items():
+            value = values[index] if index < len(values) else None
+            row[key] = [value] if custom else value
+        if custom:
+            return encode_customized_info(row) if row else None
+        return row
 
-    if check_length:
-        if len(field) <= index:
-            return None
-
-    new_field = [field[index]]
-    return encode_customized_info(new_field) if should_wrap_result else new_field
+    if check_length and len(field) <= index:
+        return None
+    return [field[index]]
 
 
 def _extract_output_ids_by_indices(
@@ -203,12 +193,6 @@ def _extract_field_by_indices(
     if field is None:
         return None
 
-    should_wrap_result = field_name == "customized_info"
-    if should_wrap_result:
-        field = decode_customized_info(field)
-        if field is None:
-            return None
-
     max_index = max(indices)
     if isinstance(field, dict):
         new_field = {}
@@ -219,7 +203,7 @@ def _extract_field_by_indices(
                 )
             selected = [values[index] for index in indices]
             new_field[key] = selected
-        if should_wrap_result:
+        if field_name == "customized_info":
             return encode_customized_info(new_field) if new_field else None
         return new_field
 
@@ -230,8 +214,7 @@ def _extract_field_by_indices(
     if len(field) <= max_index:
         raise _CannotSplitBatch(f"{field_name} cannot provide index {max_index}")
 
-    selected = [field[index] for index in indices]
-    return encode_customized_info(selected) if should_wrap_result else selected
+    return [field[index] for index in indices]
 
 
 # Per-request fields that may be shorter than rids; the rest must match rids or
@@ -334,7 +317,7 @@ def _handle_output_by_indices(output: Any, indices: List[int]) -> Any:
     )
 
 
-def _split_batch_by_key(
+def _group_batch_by_key(
     output: Any, keys: List[Any]
 ) -> Optional[List[Tuple[Any, Any]]]:
     indices_by_key: Dict[Any, List[int]] = {}
@@ -358,22 +341,43 @@ def _split_batch_by_key(
     return [(key, sub_output) for key, sub_output, _ in grouped]
 
 
+def _split_batch_by_key(
+    output: Any, keys: List[Any], *, batch: bool = True, detokenizer: bool = False
+) -> Iterator[Tuple[Any, Any]]:
+    """Group rows by destination, or split them one by one if needed."""
+    # A column can share references across rows. Decode it once, then encode
+    # each destination independently, including when grouping falls back.
+    if (
+        isinstance(output, (BatchTokenIDOutput, BatchStrOutput))
+        and output.customized_info
+    ):
+        output = msgspec.structs.replace(
+            output, customized_info=decode_customized_info(output.customized_info)
+        )
+
+    if batch:
+        grouped = _group_batch_by_key(output, keys)
+        if grouped is not None:
+            yield from grouped
+            return
+
+    for index, key in enumerate(keys):
+        one = _handle_output_by_index(output, index)
+        if detokenizer:
+            if one is output:
+                raise TypeError(f"Cannot split {type(output)}")
+            ipcs = output.http_worker_ipcs
+            one.http_worker_ipcs = None if ipcs is None else [ipcs[index]]
+        yield key, one
+
+
 def _send_output_to_tokenizer_workers(
     output: Any, ipcs: List[Optional[str]], socket_mapping: SocketMapping
 ) -> None:
-    grouped = (
-        _split_batch_by_key(output, ipcs)
-        if envs.SGLANG_BATCH_TOKENIZER_OUTPUTS.get()
-        else None
-    )
-    if grouped is None:
-        for index, ipc_name in enumerate(ipcs):
-            single_output = _handle_output_by_index(output, index)
-            socket_mapping.send_output(ipc_name, single_output, is_tokenizer=True)
-        return
-
-    for ipc_name, grouped_output in grouped:
-        socket_mapping.send_output(ipc_name, grouped_output, is_tokenizer=True)
+    for ipc_name, part in _split_batch_by_key(
+        output, ipcs, batch=envs.SGLANG_BATCH_TOKENIZER_OUTPUTS.get()
+    ):
+        socket_mapping.send_output(ipc_name, part, is_tokenizer=True)
 
 
 class MultiHttpWorkerDetokenizerMixin:
@@ -662,8 +666,9 @@ class MultiTokenizerRouter:
         else:
             raise ValueError(f"Unknown recv_obj type: {type(recv_obj)}")
 
-        for i, ipc_name in enumerate(ipc_names):
-            new_recv_obj = _handle_output_by_index(recv_obj, i)
+        for ipc_name, new_recv_obj in _split_batch_by_key(
+            recv_obj, ipc_names, batch=False
+        ):
             self.socket_mapping.send_output(ipc_name, new_recv_obj)
 
 
@@ -694,18 +699,7 @@ class MultiDetokenizerRouter:
     def _send_batch(self, recv_obj: BaseBatchReq) -> None:
         targets = [self._pick(rid) for rid in recv_obj.rids]
 
-        grouped = _split_batch_by_key(recv_obj, targets)
-        if grouped is None:
-            ipcs = recv_obj.http_worker_ipcs
-            for index, target in enumerate(targets):
-                one = _handle_output_by_index(recv_obj, index)
-                if one is recv_obj:
-                    raise TypeError(f"Cannot split {type(recv_obj)}")
-                one.http_worker_ipcs = None if ipcs is None else [ipcs[index]]
-                self._send(target, one)
-            return
-
-        for target, output in grouped:
+        for target, output in _split_batch_by_key(recv_obj, targets, detokenizer=True):
             self._send(target, output)
 
     def event_loop(self):

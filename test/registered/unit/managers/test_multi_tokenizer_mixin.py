@@ -19,7 +19,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
-from sglang.srt.managers import multi_tokenizer_mixin
+from sglang.srt.managers import io_struct, multi_tokenizer_mixin
 from sglang.srt.managers.incremental_detokenize import DetokenizeHeader
 from sglang.srt.managers.io_struct import (
     AbortReq,
@@ -463,10 +463,59 @@ class TestMultiTokenizerMixin(CustomTestCase):
             ],
         )
 
+    def test_router_decodes_custom_columns_once_before_fanout(self):
+        # Interleave a group and a singleton. A short column forces the
+        # whole batch back to per-request sends without rescanning either column.
+        for short in (False, True):
+            with (
+                self.subTest(short=short),
+                patch.object(io_struct, "_USE_PICKLE_IPC", False),
+            ):
+                output = _handle_output_by_indices(
+                    _make_batch_token_id_output(), [0, 1, 0]
+                )
+                output.rids = ["a", "b", "c"]
+                output.http_worker_ipcs = ["x", "y", "z"]
+                counts = [1, 2] if short else [1, 2, 3]
+                scores = [[(i, 0.5)] for i in range(3)]
+                output.customized_info = io_struct.encode_customized_info(
+                    {"counts": counts, "scores": scores}
+                )
+                router = _make_router({"a": "left", "b": "right", "c": "left"})
+                sent = []
+                router._send = lambda target, obj: sent.append((target, obj))
+                with patch.object(
+                    io_struct,
+                    "decode_object_values",
+                    wraps=io_struct.decode_object_values,
+                ) as decode:
+                    router._send_batch(output)
+                self.assertEqual(decode.call_count, 2)
+                groups = [[0], [1], [2]] if short else [[0, 2], [1]]
+                self.assertEqual(len(sent), len(groups))
+                for (target, obj), indices in zip(sent, groups):
+                    part = io_struct.msgpack_decode(io_struct.msgpack_encode(obj))
+                    self.assertEqual(target, "right" if indices == [1] else "left")
+                    self.assertEqual(part.rids, [output.rids[i] for i in indices])
+                    self.assertEqual(
+                        part.http_worker_ipcs,
+                        [output.http_worker_ipcs[i] for i in indices],
+                    )
+                    self.assertEqual(
+                        io_struct.decode_customized_info(part.customized_info),
+                        {
+                            "counts": [
+                                counts[i] if i < len(counts) else None for i in indices
+                            ],
+                            "scores": [scores[i] for i in indices],
+                        },
+                    )
+
     def test_return_path_batching_preserves_owner_order(self):
         output = _handle_output_by_indices(_make_batch_str_output(), [0, 1, 0])
         output.rids = ["rid-0", "rid-1", "rid-2"]
         output.output_strs = ["first", "second", "third"]
+        output.customized_info = {"row": [1, 2, 3]}
         ipcs = ["worker-b", "worker-a", "worker-b"]
         output.http_worker_ipcs = list(ipcs)
         original = pickle.dumps(output)
@@ -497,8 +546,15 @@ class TestMultiTokenizerMixin(CustomTestCase):
             with (
                 self.subTest(batching=batching),
                 envs.SGLANG_BATCH_TOKENIZER_OUTPUTS.override(batching),
+                patch.object(io_struct, "_USE_PICKLE_IPC", False),
+                patch.object(
+                    io_struct,
+                    "decode_object_values",
+                    wraps=io_struct.decode_object_values,
+                ) as decode,
             ):
                 _send_output_to_tokenizer_workers(output, ipcs, mapping)
+                decode.assert_called_once_with([1, 2, 3])
             self.assertEqual(
                 sent, expected_grouped if batching else expected_individual
             )
