@@ -980,8 +980,10 @@ class ServingChatTestCase(CustomTestCase):
         self.assertIsNone(self.chat._validate_request(text_request))
 
         self.tm.model_config.is_multimodal = True
+        self.template_manager.chat_template_name = "qwen2-vl"
         multimodal_request = ChatCompletionRequest(
             model="x",
+            mm_routing_labels=["photo-1"],
             messages=[
                 {
                     "role": "user",
@@ -995,6 +997,12 @@ class ServingChatTestCase(CustomTestCase):
             ],
         )
         self.assertIsNone(self.chat._validate_request(multimodal_request))
+        adapted, _ = self.chat._convert_to_internal_request(
+            multimodal_request, self.fastapi_request
+        )
+        adapted.normalize_batch_and_arguments()
+        self.assertEqual(adapted.mm_routing_labels_by_modality(), {"image": ["photo-1"]})
+        self.assertIsNone(adapted.mm_hashes)
 
     def test_output_limit_precedence_preserves_zero_during_validation(self):
         """A zero completion limit must not fall back during context validation."""

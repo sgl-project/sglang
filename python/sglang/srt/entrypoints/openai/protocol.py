@@ -1158,6 +1158,11 @@ class ChatCompletionRequest(PDRoutingFields):
     chat_template_kwargs: Optional[Dict] = None
 
     # SGLang multimodal controls (extensions)
+    mm_routing_labels: Optional[List[str]] = Field(
+        default=None,
+        description="Opaque labels for KV routing events, one per image, then video, "
+        "then audio input. These labels do not set cache keys.",
+    )
     max_dynamic_patch: Optional[int] = None
     min_dynamic_patch: Optional[int] = None
     use_audio_in_video: bool = False

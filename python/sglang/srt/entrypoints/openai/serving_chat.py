@@ -2665,6 +2665,7 @@ class OpenAIServingChat(OpenAIServingBase):
             image_data=processed_messages.image_data,
             video_data=processed_messages.video_data,
             audio_data=processed_messages.audio_data,
+            mm_routing_labels=request.mm_routing_labels,
             sampling_params=sampling_params,
             return_logprob=request.logprobs,
             logprob_start_len=-1,
