@@ -93,6 +93,14 @@ sglang serve \
     --cuda-graph-backend-decode breakable
 ```
 
+### Isolated Prefill Capture Pools
+
+On NVIDIA CUDA, set `SGLANG_ENABLE_BREAKABLE_CUDA_GRAPH_ISOLATED_POOLS=1` to capture each prefill bucket in a separate CUDA graph memory pool. This prevents a later bucket's capture from reusing storage that an earlier bucket's replay may still reference. The default `0` retains the shared memory pool.
+
+Isolated pools retain separate allocator blocks, so their memory use is additive and grows with the number and size of captured buckets. Use `--cuda-graph-bs-prefill` to limit the prefill token buckets to those needed by the workload and to keep capture within the available memory budget. This option is rejected on other devices.
+
+With speculative decoding, the draft model can capture its own prefill graph and duplicate this memory cost. Set `SGLANG_DISABLE_DRAFT_PREFILL_CUDA_GRAPH=1` to run draft prefill eagerly while leaving target prefill and the draft decode and draft-extend graphs unchanged.
+
 ### Server Args
 
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>

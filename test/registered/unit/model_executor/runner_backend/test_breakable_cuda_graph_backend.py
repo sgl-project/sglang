@@ -137,5 +137,119 @@ class TestBreakableCaptureOneFoundry(CustomTestCase):
         self.assertEqual(backend._outputs[ShapeKey(size=4)].shape, (4, 2))
 
 
+class TestBreakableIsolatedPools(CustomTestCase):
+    def setUp(self):
+        _FakeSegmentCapture.calls = []
+        patcher = mock.patch.object(
+            backend_module, "BreakableCUDAGraphCapture", _FakeSegmentCapture
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _make_isolated_backend(self):
+        with (
+            backend_module.envs.SGLANG_ENABLE_BREAKABLE_CUDA_GRAPH_ISOLATED_POOLS.override(
+                True
+            ),
+            mock.patch.object(backend_module, "is_cuda", return_value=True),
+        ):
+            return _make_backend()
+
+    def test_shared_pool_remains_default(self):
+        """Without opt-in, capture uses the shared pool and preserves NCCL state."""
+        backend = _make_backend()
+        shared = object()
+        backend._pool = shared
+        active_pool = shared
+
+        def set_pool(pool):
+            nonlocal active_pool
+            active_pool = pool
+
+        with mock.patch.object(backend_module, "set_graph_pool_id", set_pool):
+            _, output = backend._capture_body(
+                ShapeKey(size=4),
+                forward_fn=lambda: torch.ones((4, 2)),
+                warmup_out=torch.ones((4, 2)),
+            )
+
+        self.assertIs(_FakeSegmentCapture.calls[0]["pool"], shared)
+        self.assertIs(active_pool, shared)
+        self.assertTrue(torch.equal(output, torch.ones((4, 2))))
+
+    def test_each_capture_uses_a_private_pool_and_restores_nccl_pool(self):
+        """Each bucket captures in its own pool and restores the session pool."""
+        backend = self._make_isolated_backend()
+        shared, first_private, second_private = object(), object(), object()
+        backend._pool = shared
+        private_pools = iter((first_private, second_private))
+        backend._device_module.graph_pool_handle = lambda: next(private_pools)
+        active_pool = shared
+
+        def set_pool(pool):
+            nonlocal active_pool
+            active_pool = pool
+
+        def forward(size, expected_pool):
+            self.assertIs(active_pool, expected_pool)
+            return torch.ones((size, 2))
+
+        with mock.patch.object(backend_module, "set_graph_pool_id", set_pool):
+            for size, private in ((4, first_private), (2, second_private)):
+                _, output = backend._capture_body(
+                    ShapeKey(size=size),
+                    forward_fn=lambda size=size, private=private: forward(
+                        size, private
+                    ),
+                    warmup_out=torch.ones((size, 2)),
+                )
+                self.assertIs(active_pool, shared)
+                self.assertEqual(output.shape, (size, 2))
+
+        self.assertEqual(
+            [call["pool"] for call in _FakeSegmentCapture.calls],
+            [first_private, second_private],
+        )
+
+    def test_private_pool_restores_nccl_pool_after_capture_error(self):
+        """A failed capture must not leave NCCL on the abandoned private pool."""
+        backend = self._make_isolated_backend()
+        shared, private = object(), object()
+        backend._pool = shared
+        backend._device_module.graph_pool_handle = lambda: private
+        active_pool = shared
+
+        def set_pool(pool):
+            nonlocal active_pool
+            active_pool = pool
+
+        def forward():
+            self.assertIs(active_pool, private)
+            raise RuntimeError("capture failed")
+
+        with (
+            mock.patch.object(backend_module, "set_graph_pool_id", set_pool),
+            self.assertRaisesRegex(RuntimeError, "capture failed"),
+        ):
+            backend._capture_body(
+                ShapeKey(size=4),
+                forward_fn=forward,
+                warmup_out=torch.ones((4, 2)),
+            )
+
+        self.assertIs(active_pool, shared)
+
+    def test_private_pools_are_rejected_off_cuda(self):
+        """Unsupported devices reject isolated pools instead of capturing them."""
+        with (
+            backend_module.envs.SGLANG_ENABLE_BREAKABLE_CUDA_GRAPH_ISOLATED_POOLS.override(
+                True
+            ),
+            mock.patch.object(backend_module, "is_cuda", return_value=False),
+            self.assertRaisesRegex(ValueError, "only supported on CUDA"),
+        ):
+            _make_backend()
+
+
 if __name__ == "__main__":
     unittest.main()
