@@ -65,7 +65,13 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_parallel, get_spec, get_stream
+from sglang.srt.runtime_context import (
+    get_context,
+    get_model,
+    get_parallel,
+    get_spec,
+    get_stream,
+)
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -474,10 +480,16 @@ class QwenSparseAttnBackend(AttentionBackend):
     # the graphed decode path never reads it, so opting out is safe.
     needs_cpu_seq_lens: bool = False
     use_npu_qsa_block_path = False
+    _fp8_attention = False
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
 
     def __init__(self, runner=None) -> None:
         self.runner = runner
+        self._fp8_attention = (
+            get_context().is_config_namespace_published("model")
+            and get_model().qsa_attention_dtype == "fp8_e4m3"
+            and is_sm90_supported()
+        )
         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
         self._fused_kv_pool_eligible = self._supports_fused_kv_pool(
             self.token_to_kv_pool
@@ -1827,6 +1839,25 @@ class QwenSparseAttnBackend(AttentionBackend):
             self.qsa_profile.budget,
         )
 
+    def _use_fp8_attention(self, q, k, v):
+        # FP8 cache storage and FP8 indexer scoring are independent of the
+        # attention compute dtype. A fresh prefill still uses its original K/V.
+        return (
+            self._fp8_attention
+            and q.dtype == torch.bfloat16
+            and k.dtype == v.dtype == torch.float8_e4m3fn
+            and q.ndim == k.ndim == v.ndim == 3
+            and k.shape == v.shape
+            and q.shape[-1] == k.shape[-1] == 256
+            and q.shape[1] > 0
+            and k.shape[1] > 0
+            and q.shape[1] % k.shape[1] == 0
+            and q.shape[1] // k.shape[1] <= 16
+            and k.is_contiguous()
+            and v.is_contiguous()
+            and not is_batch_invariant_mode_enabled()
+        )
+
     def _try_fused_kv_attention(self, q, k, v, layer, forward_batch, indices):
         if not self._fused_kv_pool_eligible or not q.is_cuda or k is None or v is None:
             return None
@@ -2135,16 +2166,18 @@ class QwenSparseAttnBackend(AttentionBackend):
                 ]
             if slot_table.stride(-1) != 1:
                 slot_table = slot_table.contiguous()
+            k_pool, v_pool = kv_layer.key(), kv_layer.value()
             output = sparse_gqa_paged_prefill_triton(
                 q.contiguous(),
-                kv_layer.key(),
-                kv_layer.value(),
+                k_pool,
+                v_pool,
                 slot_table,
                 topk_indices,
                 cu_seqlens_q,
                 sequence_lens_tensor,
                 layer.scaling,
                 max_q=max(extend_lens, default=1),
+                fp8=self._use_fp8_attention(q, k_pool, v_pool),
             )
             return self._pad_extend_output(output, num_output_rows)
 
@@ -2295,16 +2328,19 @@ class QwenSparseAttnBackend(AttentionBackend):
             # gathered new K/V was just written), so read it in place instead of
             # packing each request's whole context per layer.
             pool = self.token_to_kv_pool
+            kv_layer = pool.layer_router.read(layer.layer_id)
+            k_pool, v_pool = kv_layer.key(), kv_layer.value()
             output = sparse_gqa_paged_prefill_triton(
                 q,
-                pool.layer_router.read(layer.layer_id).key(),
-                pool.layer_router.read(layer.layer_id).value(),
+                k_pool,
+                v_pool,
                 slot_table[: meta.bs],
                 indices,
                 meta.cu_seqlens_q_combined_tensor,
                 meta.kv_len_combined_tensor,
                 layer.scaling,
                 max_q=meta.max_seqlen_q_combined,
+                fp8=self._use_fp8_attention(q, k_pool, v_pool),
             )
             if pending is not None:
                 # Keep the prefetched K/V alive through the cache write above.
@@ -2845,7 +2881,8 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip():
+        fp8 = kv_scales is None and self._use_fp8_attention(q, k_buffer, v_buffer)
+        if fp8 or is_hip():
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -2855,6 +2892,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
                 metadata.sequence_lengths,
                 layer.scaling,
+                fp8=fp8,
             )
             return output.reshape(q.shape[0], -1)
 

@@ -2060,6 +2060,44 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                     overrides.update(fields)
                 self.assertEqual(overrides["page_size"], page_size)
 
+    def test_qwen4_fp8_attention_requires_hopper_and_fp8_kv(self):
+        config = SimpleNamespace(
+            num_experts=None,
+            indexer_n_heads=4,
+            indexer_kv_heads=1,
+            indexer_head_dim=128,
+            indexer_budget=2048,
+            indexer_compress_ratio=4,
+        )
+        for hopper, kv, deterministic, error in (
+            (False, "fp8_e4m3", False, "SM90"),
+            (True, "bfloat16", False, "--kv-cache-dtype"),
+            (True, "fp8_e4m3", True, "deterministic"),
+            (True, "fp8_e4m3", False, None),
+        ):
+            args = ServerArgs(
+                model_path="dummy",
+                ple_offload_embedding=False,
+                qsa_attention_dtype="fp8_e4m3",
+                kv_cache_dtype=kv,
+                enable_deterministic_inference=deterministic,
+            )
+            with (
+                self.subTest(hopper=hopper, kv=kv, deterministic=deterministic),
+                override_platform(
+                    is_cuda=True, is_sm90=hopper, is_sm100=False, is_blackwell=False
+                ),
+            ):
+                if error:
+                    with self.assertRaisesRegex(ValueError, error):
+                        collect_model_override_declarations(
+                            "Qwen4ExpForConditionalGeneration", args, config
+                        )
+                else:
+                    collect_model_override_declarations(
+                        "Qwen4ExpForConditionalGeneration", args, config
+                    )
+
     def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
             _qwen4_exp_overrides,
@@ -2082,6 +2120,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 moe_dense_tp_size=None,
                 attention_backend="triton",
                 qsa_indexer_dtype=None,
+                qsa_attention_dtype="auto",
                 kv_cache_dtype="auto",
                 attn_cp_size=1,
                 enable_megakernel=False,

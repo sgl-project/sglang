@@ -630,5 +630,6 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
+    "qsa_attention_dtype",
 )
 # fmt: on

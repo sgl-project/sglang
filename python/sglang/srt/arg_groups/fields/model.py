@@ -355,6 +355,18 @@ class Model(msgspec.Struct):
             choices=["auto", "bfloat16", "fp8_e4m3"],
         ),
     ] = "auto"
+    qsa_attention_dtype: A[
+        str,
+        Arg(
+            help=(
+                'Compute dtype for paged QSA attention. "auto" keeps the original '
+                'precision. "fp8_e4m3" quantizes queries and softmax probabilities '
+                "on SM90 with --kv-cache-dtype fp8_e4m3. Fresh prefill uses the "
+                "original K/V. Independent of --qsa-indexer-dtype."
+            ),
+            choices=["auto", "fp8_e4m3"],
+        ),
+    ] = "auto"
     modelopt_quant: A[
         Optional[Union[str, Dict]],
         (

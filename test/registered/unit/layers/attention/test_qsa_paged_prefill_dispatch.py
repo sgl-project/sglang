@@ -141,13 +141,48 @@ def _forward_extend(case, *, save_kv_cache=True):
 
 
 class TestQSAPagedPrefillDispatch(CustomTestCase):
+    def test_fp8_attention_dispatch_constraints(self):
+        backend = QwenSparseAttnBackend()
+        backend._fp8_attention = True
+        q = torch.empty((4, 32, 256), dtype=torch.bfloat16)
+        k = torch.empty((8, 2, 256), dtype=torch.float8_e4m3fn)
+        v = torch.empty_like(k)
+        strided = torch.empty((8, 4, 256), dtype=k.dtype)[:, ::2]
+
+        with patch.object(
+            qsa_backend_module, "is_batch_invariant_mode_enabled", return_value=False
+        ):
+            self.assertTrue(backend._use_fp8_attention(q, k, v))
+            for name, query, key, value in (
+                ("2D query", q[0], k, v),
+                ("4D query", q.unsqueeze(0), k, v),
+                ("zero query heads", q[:, :0], k, v),
+                ("zero KV heads", q, k[:, :0], v[:, :0]),
+                (
+                    "head dim",
+                    q[..., :128].contiguous(),
+                    k[..., :128].contiguous(),
+                    v[..., :128].contiguous(),
+                ),
+                ("uneven groups", q[:, :31].contiguous(), k, v),
+                ("group size 17", q.new_empty((4, 34, 256)), k, v),
+                ("mismatched KV", q, k, v[:-1]),
+                ("strided K", q, strided, v),
+                ("strided V", q, k, strided),
+            ):
+                with self.subTest(name=name):
+                    self.assertFalse(backend._use_fp8_attention(query, key, value))
+
     def test_cached_prefix_uses_paged_prefill_and_reuses_metadata_slot_table(self):
         case = _make_backend_and_batch(with_metadata=True, sharded=False)
+        # The fixture uses head_dim=16, so even an explicit FP8 request must fall back.
+        case.backend._fp8_attention = True
         captured = {}
 
         def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
+            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, _, *, max_q, fp8
         ):
+            self.assertFalse(fp8)
             captured["q_shape"] = tuple(q.shape)
             captured["k_cache"] = k_cache
             captured["v_cache"] = v_cache
@@ -181,9 +216,8 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         case = _make_backend_and_batch(with_metadata=False, sharded=False)
         captured = {}
 
-        def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
-        ):
+        def fake_paged(q, k_cache, v_cache, slot_table, *args, max_q, fp8):
+            self.assertFalse(fp8)
             captured["slot_table"] = slot_table
             return torch.zeros_like(q)
 
@@ -202,9 +236,8 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         case = _make_backend_and_batch(with_metadata=True, sharded=True)
         captured = {}
 
-        def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
-        ):
+        def fake_paged(q, k_cache, v_cache, slot_table, *args, max_q, fp8):
+            self.assertFalse(fp8)
             captured["slot_table"] = slot_table
             return torch.zeros_like(q)
 
@@ -219,9 +252,8 @@ class TestQSAPagedPrefillDispatch(CustomTestCase):
         case = _make_backend_and_batch(num_padded_rows=4, with_metadata=True)
         total_valid = sum(case.extend_lens)
 
-        def fake_paged(
-            q, k_cache, v_cache, slot_table, indices, cu_q, kv_lens, scale, *, max_q
-        ):
+        def fake_paged(q, *args, max_q, fp8):
+            self.assertFalse(fp8)
             self.assertEqual(q.shape[0], total_valid)
             return torch.full_like(q, 2.0)
 
