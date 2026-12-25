@@ -149,6 +149,8 @@ class MultimodalDataItem(msgspec.Struct, kw_only=True, dict=True, array_like=Tru
     processor_fingerprint: Optional[str] = None
     # Caller routing label (routing metadata only; never part of identity).
     routing_label: Optional[str] = None
+    # True once a streaming session has evicted this item's feature payload.
+    session_mm_released: bool = False
 
     def __post_init__(self) -> None:
         if self.hash is not None and not 0 <= self.hash <= _MM_HASH_MASK:
@@ -801,6 +803,10 @@ class MultimodalInputs:
     # LLaVA models: the start position of each padded image
     image_offsets: Optional[List[int]] = None
 
+    # exclusive token position before which streaming-session media payloads
+    # were evicted; stays 0 for non-session and non-evicted requests
+    released_mm_before_pos: int = 0
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -883,15 +889,25 @@ class MultimodalInputs:
                 reset_buffer_offset,
                 try_add_to_buffer,
             )
+            from sglang.srt.multimodal.packed_pixels import has_packed_pixel_patches
 
-            device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
-            if not is_feature_buffer_initialized():
-                init_feature_buffer(device)
-            reset_buffer_offset()
-            for item in mm_items:
-                if item.feature is not None:
-                    if isinstance(item.feature, torch.Tensor):
-                        item.feature = try_add_to_buffer(item.feature)
+            # The hashing buffer is a float32 view, so packed uint8 items must
+            # bypass it to preserve uint8 dtype for device-side unpacking.
+            bufferable_items = [
+                item
+                for item in mm_items
+                if isinstance(item.feature, torch.Tensor)
+                and not has_packed_pixel_patches(item)
+            ]
+            if bufferable_items:
+                device = (
+                    torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+                )
+                if not is_feature_buffer_initialized():
+                    init_feature_buffer(device)
+                reset_buffer_offset()
+                for item in bufferable_items:
+                    item.feature = try_add_to_buffer(item.feature)
 
         if requires_mm_token_modalities:
             MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)
@@ -904,7 +920,7 @@ class MultimodalInputs:
 
         if envs.SGLANG_MM_BUFFER_SIZE_MB.get() > 0:
             for item in mm_items:
-                if item.feature is not None:
+                if isinstance(item.feature, torch.Tensor):
                     item.feature = item.feature.to("cpu", non_blocking=True)
 
         mm_inputs = MultimodalInputs(
@@ -970,6 +986,8 @@ class MultimodalInputs:
     def merge(self, other: MultimodalInputs):
         self.has_causal_image_positions &= other.has_causal_image_positions
         self.causal_media_prefix &= other.causal_media_prefix
+        if other.released_mm_before_pos > self.released_mm_before_pos:
+            self.released_mm_before_pos = other.released_mm_before_pos
 
         if other.image_offsets is not None:
             self.image_offsets = (self.image_offsets or []) + other.image_offsets

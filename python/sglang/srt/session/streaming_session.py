@@ -64,6 +64,8 @@ class SessionSlot:
     tree_namespace: Optional[tuple] = None
     # An active row, including a transfer destination, has no parked prefix.
     parked: Optional[ParkedPrefix] = None
+    attention_eviction: bool = False
+    prefix_alignment: int = 1
 
     def checkpoints_into_tree(self, req: Req) -> bool:
         return self.publishes_prompt or req.shares_history
@@ -159,6 +161,12 @@ def _is_streaming(req: Optional[Req]) -> bool:
     return req is not None and req.session is not None and req.session.streaming
 
 
+def _notify_slot_released(session: Any) -> None:
+    notify = getattr(session, "on_streaming_slot_released", None)
+    if notify is not None:
+        notify()
+
+
 class StreamingSession:
     """Streaming-session KV records, owned by ``UnifiedRadixCache``.
 
@@ -227,6 +235,7 @@ class StreamingSession:
         if point is None:
             if not params.is_probe:
                 self.release_session(params.req.session.session_id)
+                _notify_slot_released(params.req.session)
             return None
         if point.depth < slot.kv.cache_protected_len:
             raise RuntimeError("Streaming prefix would release a protected page")
@@ -380,6 +389,7 @@ class StreamingSession:
             del self.slots[req.session.session_id]
             slot.parked = None
             req.lock, slot.lock = slot.lock, None
+            _notify_slot_released(req.session)
             return False
 
         finished_len = (
@@ -429,6 +439,10 @@ class StreamingSession:
             self._free_tail(slot.kv, retained_len)
             if did_evict:
                 self._trim_evicted_media(req, retained_len)
+                if (
+                    on_trim := getattr(req.session, "on_media_trimmed", None)
+                ) is not None:
+                    on_trim(req.multimodal_inputs)
 
         # No future key can reuse KV beyond the last readable state.
         if req.eviction_request is None and slot.kv.holds_mamba:
@@ -439,6 +453,7 @@ class StreamingSession:
                 req.detach_kv()
                 req.swa_branching_seqlen = None
                 self.release_session(req.session.session_id)
+                _notify_slot_released(req.session)
                 return True
             self._free_tail(slot.kv, point.depth)
 
@@ -502,6 +517,8 @@ class StreamingSession:
                 history is None and req.eviction_request is None and not req.output_ids
             ),
             tree_namespace=namespace,
+            attention_eviction=(req.eviction_request is not None),
+            prefix_alignment=getattr(req, "prefix_match_alignment", 1),
         )
         if req.eviction_request is not None and req.kv.cache_protected_len != 0:
             raise RuntimeError(
@@ -591,6 +608,48 @@ class StreamingSession:
     def _lock_to_slot(self, req: Req, slot: SessionSlot) -> None:
         slot.lock, req.lock = req.lock, None
         req.last_node = slot.virtual_node
+
+    def reusable_prefix_len(self, session_id: str) -> int:
+        slot = self.slots.get(session_id)
+        if slot is None or not slot.kv.holds_kv or slot.parked is None:
+            return 0
+        return self._safe_committed_mm_prefix_len(slot)
+
+    def _safe_committed_mm_prefix_len(self, slot: SessionSlot) -> int:
+        """Lower bound on the prefix length the next turn is guaranteed to reuse
+        from this parked slot without re-encoding historical media."""
+        kv = slot.kv
+        end = min(kv.kv_committed_len, kv.kv_allocated_len)
+        if not kv.holds_kv or slot.parked is None or end <= 0:
+            return 0
+        page = self.cache.page_size
+        alignment = math.lcm(slot.prefix_alignment, page if is_npu() else 1)
+        if slot.attention_eviction:
+            if (
+                end % alignment != 0
+                or not kv.holds_mamba
+                or kv.mamba_needs_clear
+                or kv.mamba_cow_src_index is not None
+                or kv.restore_done_event is not None
+                or not self.cache.session_windows_cover(kv, slot.lock, end)
+            ):
+                return 0
+            safe_len = end
+        else:
+            point = self._readable_prefix(
+                slot, end, alignment, slot.parked.working_depth
+            )
+            if point is None:
+                return 0
+            safe_len = point.depth
+        if page > 1:
+            floor_align = math.lcm(slot.prefix_alignment, page)
+            safe_len = (safe_len // floor_align) * floor_align
+            if (
+                is_npu() or slot.prefix_alignment > 1
+            ) and safe_len < kv.cache_protected_len:
+                return 0
+        return safe_len
 
     def _cut_tracking(self, req: Req, depth: int) -> None:
         if req.kv.mamba_ping_pong_track_buffer is not None:
