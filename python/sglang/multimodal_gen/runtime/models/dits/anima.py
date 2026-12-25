@@ -193,22 +193,23 @@ class AnimaAdaLayerNorm(nn.Module):
             rank, (3 if gated else 2) * hidden_size, bias=False
         )
 
-    def project_modulation(self, embedded_timestep, temb, silu_embedded_timestep=None):
-        activated = (
-            torch.nn.functional.silu(embedded_timestep)
-            if silu_embedded_timestep is None
-            else silu_embedded_timestep
-        )
+    def _project_modulation_from_activated(self, activated, temb):
         modulation = self.linear_1(activated)[0]
         modulation = self.linear_2(modulation)[0]
         modulation = modulation + temb[..., : modulation.shape[-1]]
         return modulation.unsqueeze(1).chunk(3 if self.gated else 2, dim=-1)
 
+    def project_modulation(self, embedded_timestep, temb):
+        return self._project_modulation_from_activated(
+            torch.nn.functional.silu(embedded_timestep), temb
+        )
+
     def forward(
         self, x, embedded_timestep, temb, values=None, silu_embedded_timestep=None
     ):
         if values is None:
-            values = self.project_modulation(
+            values = _project_anima_modulation(
+                self,
                 embedded_timestep,
                 temb,
                 silu_embedded_timestep=silu_embedded_timestep,
@@ -244,6 +245,33 @@ class AnimaAdaLayerNorm(nn.Module):
                 norm_x, scale.squeeze(1).contiguous(), shift.squeeze(1).contiguous()
             )
         return norm_x * (1 + scale) + shift
+
+
+_DEFAULT_ANIMA_PROJECT_MODULATION = AnimaAdaLayerNorm.project_modulation
+_DEFAULT_ANIMA_NORM_FORWARD = AnimaAdaLayerNorm.forward
+
+
+def _can_pass_silu_to_norm(norm) -> bool:
+    return (
+        type(norm) is AnimaAdaLayerNorm
+        and type(norm).forward is _DEFAULT_ANIMA_NORM_FORWARD
+        and "forward" not in vars(norm)
+    )
+
+
+def _project_anima_modulation(
+    norm: AnimaAdaLayerNorm,
+    embedded_timestep,
+    temb,
+    silu_embedded_timestep=None,
+):
+    if (
+        silu_embedded_timestep is not None
+        and type(norm).project_modulation is _DEFAULT_ANIMA_PROJECT_MODULATION
+        and "project_modulation" not in vars(norm)
+    ):
+        return norm._project_modulation_from_activated(silu_embedded_timestep, temb)
+    return norm.project_modulation(embedded_timestep, temb)
 
 
 class AnimaAttention(nn.Module):
@@ -434,7 +462,7 @@ def _residual_then_norm(
         vals = values if projected is None else projected
         if vals is not None:
             out = norm(result, embedded_timestep, temb, values=vals)
-        elif silu_embedded_timestep is not None and type(norm) is AnimaAdaLayerNorm:
+        elif silu_embedded_timestep is not None and _can_pass_silu_to_norm(norm):
             out = norm(
                 result,
                 embedded_timestep,
@@ -468,9 +496,13 @@ def _residual_then_norm(
         return eager()
     projected = values
     if projected is None:
-        if "project_modulation" in vars(norm):
+        if (
+            "project_modulation" in vars(norm)
+            or type(norm).project_modulation is not _DEFAULT_ANIMA_PROJECT_MODULATION
+        ):
             return eager()
-        projected = norm.project_modulation(
+        projected = _project_anima_modulation(
+            norm,
             embedded_timestep,
             temb,
             silu_embedded_timestep=silu_embedded_timestep,
@@ -545,7 +577,11 @@ class AnimaTransformerBlock(nn.Module):
             )
         else:
             kw = {} if mod0 is None else {"values": mod0}
-            if mod0 is None and silu_embedded_timestep is not None:
+            if (
+                mod0 is None
+                and silu_embedded_timestep is not None
+                and _can_pass_silu_to_norm(self.norm1)
+            ):
                 kw["silu_embedded_timestep"] = silu_embedded_timestep
             x, gate = self.norm1(hidden_states, embedded_timestep, temb, **kw)
         x, hidden_states, gate = _residual_then_norm(
@@ -719,7 +755,12 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         ):
             return None
         for i, norm in enumerate(norms):
-            if norm.gated != (i < len(norms) - 1) or "project_modulation" in vars(norm):
+            if (
+                norm.gated != (i < len(norms) - 1)
+                or "project_modulation" in vars(norm)
+                or type(norm).project_modulation
+                is not _DEFAULT_ANIMA_PROJECT_MODULATION
+            ):
                 return None
             for linear in (norm.linear_1, norm.linear_2):
                 if (
@@ -908,7 +949,11 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             )
         else:
             kw = {} if out_mod is None else {"values": out_mod}
-            if out_mod is None and silu_embedded_timestep is not None:
+            if (
+                out_mod is None
+                and silu_embedded_timestep is not None
+                and _can_pass_silu_to_norm(self.norm_out)
+            ):
                 kw["silu_embedded_timestep"] = silu_embedded_timestep
             hidden_states = self.norm_out(hidden_states, embedded_timestep, temb, **kw)
         hidden_states = self.proj_out(hidden_states)[0]
