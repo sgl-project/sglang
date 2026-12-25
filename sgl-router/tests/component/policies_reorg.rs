@@ -178,6 +178,105 @@ async fn groups_isolate_model_health_stage_and_membership() {
 }
 
 #[test]
+fn max_uncached_tokens_admits_up_to_its_bound() {
+    let policy = Arc::new(TestPolicy::default());
+    let mut warm = bucket("warm", None, policy.clone());
+    warm.max_uncached_tokens = Some(16_384);
+    assert!(warm.admits_uncached(0));
+    assert!(warm.admits_uncached(16_384));
+    assert!(!warm.admits_uncached(16_385));
+    // A bucket without the field admits any amount of new work.
+    assert!(bucket("cold", None, policy).admits_uncached(u64::MAX));
+}
+
+#[test]
+fn max_uncached_tokens_keeps_input_and_context_limits_on_the_whole_request() {
+    let policy = Arc::new(TestPolicy::default());
+    // However much of the prompt is cached, it still occupies the sequence: a
+    // 20k-context or 40k-input warm bucket never takes a 100k prompt.
+    let mut warm_ctx = bucket("warm-ctx", None, policy.clone());
+    warm_ctx.max_uncached_tokens = Some(16_384);
+    warm_ctx.max_context_tokens = Some(20_000);
+    let mut warm_short = bucket("warm-short", Some(40_000), policy.clone());
+    warm_short.max_uncached_tokens = Some(16_384);
+    let mut long = bucket("long", None, policy);
+    long.rank = 1;
+    let resolver = BucketResolver::new(vec![warm_ctx, warm_short, long]).unwrap();
+    let ids = |buckets: Vec<&Bucket>| buckets.iter().map(|b| b.id.clone()).collect::<Vec<_>>();
+    assert_eq!(
+        ids(resolver
+            .resolve(100_000, Some(110_000), None, None)
+            .unwrap()),
+        ["long"]
+    );
+    // Length alone does not apply the bound: a 15k prompt still lists the
+    // bounded buckets, and the router checks the bound when it tries each one.
+    assert_eq!(
+        ids(resolver.resolve(15_000, Some(19_000), None, None).unwrap()),
+        ["warm-ctx", "warm-short", "long"]
+    );
+}
+
+#[test]
+fn first_stage_urls_are_the_engines_the_pick_may_choose() {
+    let workers = registry();
+    let grouped = |id: &str, mode, group: &str| WorkerSpec {
+        version_group: Some(group.into()),
+        ..spec(id, mode, "pd")
+    };
+    // p-old's version group has no decode, so the P/D pick can never choose it.
+    workers
+        .add(grouped("p-new", Stage::Prefill, "new"))
+        .unwrap();
+    workers
+        .add(grouped("p-old", Stage::Prefill, "old"))
+        .unwrap();
+    workers.add(grouped("d-new", Stage::Decode, "new")).unwrap();
+    let policy = || -> Arc<dyn Policy> { Arc::new(TestPolicy::default()) };
+    let request = |model, excluded| BucketRequest {
+        prefix: None,
+        model,
+        input_tokens: 10,
+        total_input_tokens: 10,
+        expected_peak_tokens: None,
+        token_ids: None,
+        cache_namespace: CacheNamespace::NONE,
+        session_key: None,
+        routing_key: None,
+        excluded,
+    };
+    let urls = |list: &[&str]| -> std::collections::HashSet<String> {
+        list.iter().map(|id| format!("http://{id}")).collect()
+    };
+
+    let model = ModelId("m".into());
+    let plain = Bucket::new("plain", BucketGroups::Plain(group(&["a", "b"], policy())));
+    let excluded = [WorkerId("a".into())];
+    assert_eq!(
+        plain.first_stage_urls(&workers, &request(&model, &excluded)),
+        urls(&["b"])
+    );
+
+    let model = ModelId("pd".into());
+    let pd = Bucket::new(
+        "pd",
+        BucketGroups::Pd {
+            prefill: group(&["p-new", "p-old"], policy()),
+            decode: group(&["d-new"], policy()),
+        },
+    );
+    assert_eq!(
+        pd.first_stage_urls(&workers, &request(&model, &[])),
+        urls(&["p-new"])
+    );
+    // Without a decode candidate, no prefill is offered.
+    let excluded = [WorkerId("d-new".into())];
+    assert!(pd
+        .first_stage_urls(&workers, &request(&model, &excluded))
+        .is_empty());
+}
+
+#[test]
 fn resolve_orders_all_length_fits_by_capacity_rank_and_id() {
     let policy = Arc::new(TestPolicy::default());
     let mut z = bucket("z", Some(20), policy.clone());
