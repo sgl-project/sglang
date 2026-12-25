@@ -6,7 +6,7 @@ use crate::kimi_k3_format::{
     MESSAGE_CLOSE, RESPONSE_CLOSE, RESPONSE_OPEN, THINK_CLOSE, THINK_OPEN, TOOLS_OPEN,
     partial_suffix_len, strip_partial_marker_suffix, strip_response_wrappers,
 };
-use crate::think::ReasoningOptions;
+use crate::think::{ReasoningOptions, markers_leave_reasoning_open};
 
 #[derive(Debug, Clone)]
 pub(crate) struct KimiK3Detector {
@@ -25,14 +25,13 @@ pub(crate) struct KimiK3Detector {
 impl KimiK3Detector {
     pub(crate) fn new(options: &ReasoningOptions) -> Self {
         // K3 forces reasoning unless the request says otherwise.
-        let mut in_reasoning = options.force_reasoning.unwrap_or(true);
         let previous = options.previous_content.as_deref().unwrap_or_default();
-        if previous.contains(THINK_OPEN) {
-            in_reasoning = true;
-        }
-        if previous.contains(THINK_CLOSE) {
-            in_reasoning = false;
-        }
+        let in_reasoning = markers_leave_reasoning_open(
+            THINK_OPEN,
+            THINK_CLOSE,
+            previous,
+            options.force_reasoning.unwrap_or(true),
+        );
         Self {
             in_reasoning,
             stream_reasoning: options.stream_reasoning,

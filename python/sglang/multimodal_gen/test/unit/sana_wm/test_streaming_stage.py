@@ -15,8 +15,7 @@ from sglang.multimodal_gen.configs.models.dits.sana_wm import (
     SanaWMArchConfig,
     SanaWMConfig,
 )
-from sglang.multimodal_gen.runtime.models.dits.sana_wm import SanaWMTransformer3DModel
-from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
+from sglang.multimodal_gen.runtime.models.dits.sana_blocks.cache import (
     _CACHE_TYPE_CONCAT,
     _CACHE_TYPE_STATE,
     _NUM_STREAM_CACHE_SLOTS,
@@ -28,6 +27,7 @@ from sglang.multimodal_gen.runtime.models.dits.sana_wm_components import (
     _SLOT_TYPE_FLAG,
     _SLOT_V,
 )
+from sglang.multimodal_gen.runtime.models.dits.sana_wm import SanaWMTransformer3DModel
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.sana_wm.streaming import (
     SanaWMStreamingDenoisingStage as Stage,
 )

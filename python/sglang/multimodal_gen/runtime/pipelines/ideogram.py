@@ -9,6 +9,10 @@ from typing import Any, cast
 from huggingface_hub import hf_hub_download, snapshot_download
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
+from sglang.multimodal_gen.runtime.loader.weights.hub import (
+    maybe_download_model,
+    verify_model_config_and_directory,
+)
 from sglang.multimodal_gen.runtime.pipelines_core import LoRAPipeline
 from sglang.multimodal_gen.runtime.pipelines_core.composed_pipeline_base import (
     ComposedPipelineBase,
@@ -20,6 +24,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.i
     Ideogram4DecodingStage,
     Ideogram4DenoisingStage,
     Ideogram4TextEncodingStage,
+    Ideogram46DecodingStage,
+    Ideogram46DenoisingStage,
+    Ideogram46TextEncodingStage,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.denoising import (
     ProgressiveDenoisingStageRouter,
@@ -28,10 +35,6 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.progressive_resolution.
     Ideogram4ProgressiveDenoisingStage,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
-    maybe_download_model,
-    verify_model_config_and_directory,
-)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -163,14 +166,19 @@ class Ideogram4Pipeline(LoRAPipeline, ComposedPipelineBase):
             ),
         )
 
+    def _create_encoding_stage(self):
+        return Ideogram4TextEncodingStage(
+            text_encoder=self.get_module("text_encoder"),
+            tokenizer=self.get_module("tokenizer"),
+        )
+
+    decoding_stage_cls = Ideogram4DecodingStage
+
     def create_pipeline_stages(self, server_args: ServerArgs):
         self.add_stage(InputValidationStage())
         self.add_stage_factory(
             RoleType.ENCODER,
-            lambda: Ideogram4TextEncodingStage(
-                text_encoder=self.get_module("text_encoder"),
-                tokenizer=self.get_module("tokenizer"),
-            ),
+            self._create_encoding_stage,
             "ideogram4_text_encoding_stage",
         )
         self.add_standard_latent_preparation_stage()
@@ -181,8 +189,49 @@ class Ideogram4Pipeline(LoRAPipeline, ComposedPipelineBase):
         )
         self.add_stage_factory(
             RoleType.DECODER,
-            lambda: Ideogram4DecodingStage(vae=self.get_module("vae")),
+            lambda: self.decoding_stage_cls(vae=self.get_module("vae")),
             "ideogram4_decoding_stage",
+        )
+
+
+class Ideogram46Pipeline(Ideogram4Pipeline):
+    pipeline_name = "Ideogram46Pipeline"
+    _required_config_modules = [
+        "text_encoder",
+        "tokenizer",
+        "vae",
+        "transformer",
+        "scheduler",
+    ]
+    decoding_stage_cls = Ideogram46DecodingStage
+
+    def _resolve_component_path(self, server_args, module_name, load_module_name):
+        path = super()._resolve_component_path(
+            server_args, module_name, load_module_name
+        )
+        if module_name == "transformer":
+            # All three exports share config.json. The shard index distinguishes the
+            # row-scaled FP8 export even after a local checkpoint is renamed.
+            index_path = os.path.join(
+                path, "diffusion_pytorch_model.safetensors.index.json"
+            )
+            with open(index_path, encoding="utf-8") as index:
+                keys = json.load(index)["weight_map"]
+            server_args.pipeline_config.dit_config.use_weight_only_fp8_linears = (
+                "input_proj.weight_scale" in keys
+            )
+        return path
+
+    def _create_encoding_stage(self):
+        return Ideogram46TextEncodingStage(
+            self.get_module("text_encoder"),
+            self.get_module("tokenizer"),
+            self.get_module("vae"),
+        )
+
+    def _create_denoising_stage(self):
+        return Ideogram46DenoisingStage(
+            self.get_module("transformer"), None, pipeline=self
         )
 
 
@@ -339,6 +388,7 @@ class Ideogram4InstantPipeline(Ideogram4DistilledPipeline):
 
 
 EntryClass = [
+    Ideogram46Pipeline,
     Ideogram4Pipeline,
     Ideogram4Nvfp4Pipeline,
     Ideogram4FastPipeline,
