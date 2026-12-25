@@ -1200,6 +1200,66 @@ def np_cache_weights_iterator(
         yield name, torch.from_numpy(param)
 
 
+_PREFETCH_RAM_THRESHOLD_PCT = 90
+
+
+def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
+    """Enable prefetch on shared storage when the checkpoint fits in available RAM."""
+    if not files:
+        return False
+
+    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+    from sglang.srt.utils.weight_page_cache_prefetch import (
+        _filesystem_type,
+        _is_shared_filesystem,
+        _mount_table,
+    )
+
+    try:
+        fs_type = _filesystem_type(files[0], _mount_table())
+    except OSError:
+        fs_type = None
+    is_shared_fs = _is_shared_filesystem(fs_type)
+
+    try:
+        total_bytes = sum(os.path.getsize(f) for f in files)
+        avail_bytes = host_memory_headroom_bytes()
+    except (OSError, RuntimeError):
+        logger.debug("Could not size checkpoints or RAM; skipping auto-prefetch.")
+        return False
+
+    fits_in_ram = total_bytes <= (_PREFETCH_RAM_THRESHOLD_PCT / 100.0) * avail_bytes
+    fs_name = fs_type.upper() if fs_type else "unknown"
+
+    if not is_shared_fs:
+        logger.debug(
+            "Auto-prefetch disabled: %s is not a shared filesystem. "
+            "Pass --weight-loader-prefetch-checkpoints to force it.",
+            fs_name,
+        )
+        return False
+
+    if not fits_in_ram:
+        logger.warning(
+            "Shared filesystem (%s) detected, but checkpoint (%.2f GiB) "
+            "exceeds %d%% of available RAM (%.2f GiB); skipping auto-prefetch.",
+            fs_name,
+            total_bytes / 1024**3,
+            _PREFETCH_RAM_THRESHOLD_PCT,
+            avail_bytes / 1024**3,
+        )
+        return False
+
+    logger.info(
+        "Shared filesystem (%s) detected; enabling checkpoint prefetch (%.2f GiB / %.2f GiB available). "
+        "Pass --no-weight-loader-prefetch-checkpoints to disable.",
+        fs_name,
+        total_bytes / 1024**3,
+        avail_bytes / 1024**3,
+    )
+    return True
+
+
 def _prefetch_checkpoint_file(
     file_path: str,
     cancel_event: Optional[threading.Event] = None,
