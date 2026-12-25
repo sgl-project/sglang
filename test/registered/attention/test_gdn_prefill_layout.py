@@ -432,19 +432,16 @@ class TestGdnContracts(CustomTestCase):
         gluon_kernel = TritonGDNKernel()
         gluon_kernel.uses_state_checkpoints = True
 
-        with mock.patch.object(gdn_backend, "is_hip", return_value=True):
-            self.assertTrue(fused())
-            # The gfx950 Gluon prefill needs raw Q/K and the in-kernel norm.
-            self.assertFalse(fused(kernel=gluon_kernel))
-            self.assertFalse(fused(own_gates=True))
-            self.assertFalse(fused(kernel=object()))
-            self.assertFalse(fused(strided=True))
-            # Flash-Next TP1: qkv_dim 10240 exceeds the fused split width.
-            self.assertFalse(fused(num_q_heads=16, num_k_heads=16, num_v_heads=48))
-            self.assertFalse(fused(num_q_heads=16))
-            self.assertFalse(fused(head_q_dim=64))
-        with mock.patch.object(gdn_backend, "is_hip", return_value=False):
-            self.assertFalse(fused())
+        self.assertTrue(fused())
+        # The gfx950 Gluon prefill needs raw Q/K and the in-kernel norm.
+        self.assertFalse(fused(kernel=gluon_kernel))
+        self.assertFalse(fused(own_gates=True))
+        self.assertFalse(fused(kernel=object()))
+        self.assertFalse(fused(strided=True))
+        # Flash-Next TP1: qkv_dim 10240 exceeds the fused split width.
+        self.assertFalse(fused(num_q_heads=16, num_k_heads=16, num_v_heads=48))
+        self.assertFalse(fused(num_q_heads=16))
+        self.assertFalse(fused(head_q_dim=64))
 
     def test_chunk_o_tuning_only_on_gfx950(self):
         from sglang.kernels.ops.attention.fla import chunk_o

@@ -110,14 +110,13 @@ MAX_FUSED_QKV_SPLIT_DIM = 8192
 def _use_fused_prefill_prepare(
     layer, extend_kernel, *, own_prefill_gates: bool, strided_target_verify_qkv: bool
 ) -> bool:
-    # HIP Triton folds Q/K norm and gating into the split; CUDA prepares QKV
-    # inside the FlashInfer backend. A backend with its own _prefill_gates
+    # HIP-only: Triton folds Q/K norm and gating into the split; CUDA prepares
+    # QKV inside the FlashInfer backend. A backend with its own _prefill_gates
     # keeps its gate formula, so it must not take the fused path. The gfx950
     # Gluon prefill (packed state checkpoints) normalizes Q/K itself and only
     # runs with the in-kernel norm on.
     return (
-        is_hip()
-        and isinstance(extend_kernel, TritonGDNKernel)
+        isinstance(extend_kernel, TritonGDNKernel)
         and not extend_kernel.uses_state_checkpoints
         and not own_prefill_gates
         and not strided_target_verify_qkv
@@ -1703,7 +1702,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
     ):
         """Run non-verify prefill; platform subclasses may override this path."""
         forward_metadata = self.forward_metadata
-        use_fused_prepare = _use_fused_prefill_prepare(
+        use_fused_prepare = is_hip() and _use_fused_prefill_prepare(
             layer,
             self.kernel_dispatcher.extend_kernel,
             own_prefill_gates=(
