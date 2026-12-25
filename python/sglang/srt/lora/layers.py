@@ -33,6 +33,7 @@ from sglang.srt.lora.utils import (
     get_lm_head_lora_b_shard_size,
 )
 from sglang.srt.runtime_context import LoRABatchLayout, get_forward, get_parallel
+from sglang.srt.utils.device import is_pin_memory_available
 
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
@@ -477,7 +478,7 @@ class ColumnParallelLinearWithLoRA(BaseLayerWithLoRA):
             offsets,
             dtype=torch.int32,
             device="cpu",
-            pin_memory=True,
+            pin_memory=is_pin_memory_available(),
         )
 
     def set_lora_info(
@@ -592,7 +593,9 @@ class MergedColumnParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             dtype=torch.int32,
             device=next(self.base_layer.parameters()).device,
         )
-        self.output_offset_cpu = self.output_offset.cpu().pin_memory()
+        self.output_offset_cpu = self.output_offset.cpu()
+        if is_pin_memory_available():
+            self.output_offset_cpu = self.output_offset_cpu.pin_memory()
         self.max_out_dim = max(partition_sizes)
         self.use_gate_up_lora = (
             lora_n_slices == 2 and partition_sizes[0] == partition_sizes[1]
@@ -721,7 +724,7 @@ class QKVParallelLinearWithLoRA(ColumnParallelLinearWithLoRA):
             offsets,
             dtype=torch.int32,
             device="cpu",
-            pin_memory=True,
+            pin_memory=is_pin_memory_available(),
         )
 
         # For computing number of launched blocks
@@ -812,7 +815,7 @@ class RowParallelLinearWithLoRA(BaseLayerWithLoRA):
             offsets,
             dtype=torch.int32,
             device="cpu",
-            pin_memory=True,
+            pin_memory=is_pin_memory_available(),
         )
         self.lora_a, self.lora_b = A_buffer, B_buffer
         self.lora_offsets = tuple(offsets)

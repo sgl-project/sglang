@@ -1,8 +1,8 @@
 """Single-adapter LoRA backend for UNO draft forwards.
 
 Parallel-linear layers overlap LoRA-A with the base GEMM on an auxiliary device
-stream (inline on XPU). Other dense LoRA layers use the inherited Triton
-implementation.
+stream (inline on CPU and XPU). Other dense LoRA layers use the inherited Triton
+implementation, which CPU does not have.
 Single-request cuBLAS batches operate only on draft rows; larger batches use
 one ``mm``/``addmm_`` over all rows and zero the seed-row LoRA hidden states
 between the two GEMMs.
@@ -16,7 +16,7 @@ from typing import Optional
 import torch
 
 from sglang.srt.lora.backend.triton_backend import TritonLoRABackend
-from sglang.srt.lora.utils import LoRABatchInfo
+from sglang.srt.lora.utils import EMBEDDING_NAMES, LoRABatchInfo
 
 
 @dataclass(frozen=True)
@@ -71,7 +71,7 @@ class UnoCublasLoRABackend(TritonLoRABackend):
         # failures that the side-stream fork hits in XPU graph replay.
         # TODO(ANSHUMAN87): revert to the side stream on XPU once test_uno.py
         # passes with it there.
-        self._use_lora_a_side_stream = torch.device(device).type != "xpu"
+        self._use_lora_a_side_stream = torch.device(device).type not in ("cpu", "xpu")
         # Different CUDA-graph runners may capture and replay on different main
         # streams. Give each main stream its own LoRA-A side stream so concurrently
         # replayed graphs do not serialize or interfere through one shared stream.
@@ -105,6 +105,10 @@ class UnoCublasLoRABackend(TritonLoRABackend):
         # are handled separately by LoRAManager. Decoder-layer projections use
         # either the overlapped cuBLAS path or the Triton ReplicatedLinear path.
         supported = (ColumnParallelLinear, RowParallelLinear, ReplicatedLinear)
+        if self.device.type == "cpu":
+            # Triton does not run on CPU.
+            supported = (ColumnParallelLinear, RowParallelLinear)
+            unsupported += target_modules.intersection(EMBEDDING_NAMES)
         target_moe = {"gate_up_proj", "down_proj"}.issubset(target_modules)
         for module_name, module in base_model.named_modules():
             parts = module_name.split(".")
