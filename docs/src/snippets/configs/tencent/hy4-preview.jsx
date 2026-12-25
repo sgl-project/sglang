@@ -37,7 +37,7 @@ export const config = {
   ],
   nodesOptions: [
     { id: "single",  label: "Single Node" },
-    { id: "multi-2", label: "Multi-Nodes" },
+    { id: "multi-2", label: "Multi-Node" },
   ],
 
   modelNames: {
@@ -61,7 +61,7 @@ export const config = {
 
   benchmarkCommands: {
     speed:
-`python3 -m sglang.benchmark.serving \\
+`python3 -m sglang.benchmark.server_traffic \\
   --backend sglang \\
   --host {{CURL_HOST}} --port {{CURL_PORT}} \\
   --model {{MODEL_NAME}} \\
@@ -136,12 +136,12 @@ sgl-eval run gsm8k \\
               { when: { hw: ["h200", "b200"], quant: ["bf16"] },
                 reason: "TP=8 BF16 needs ~190GB/rank — exceeds H200/B200 VRAM; use TP=16 across 2 nodes." },
               { when: { hw: ["gb300"], nodes: ["single"] },
-                reason: "GB300 hosts carry 4 GPUs — TP=8 needs Multi-Nodes (2×4)." },
+                reason: "GB300 hosts carry 4 GPUs — TP=8 needs Multi-Node (2×4)." },
             ] },
           { value: 16,
             disable: [
               { when: { nodes: ["single"] },
-                reason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Nodes first." },
+                reason: "TP=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Node first." },
               { when: { hw: ["gb300"] },
                 reason: "GB300 hosts carry 4 GPUs — 2 nodes provide only 8 ranks." },
             ] },
@@ -156,14 +156,14 @@ sgl-eval run gsm8k \\
                 { when: { effTp: [4] },
                   reason: "DP-Attention=8 needs TP ≥ 8 (TP must be divisible by the DP degree) — raise TP in this card first." },
                 { when: { hw: ["gb300"], nodes: ["single"] },
-                  reason: "GB300 hosts carry 4 GPUs — 8 attention ranks need Multi-Nodes (2×4)." },
+                  reason: "GB300 hosts carry 4 GPUs — 8 attention ranks need Multi-Node (2×4)." },
               ] },
             { value: 16,
               disable: [
                 { when: { effTp: [4, 8] },
                   reason: "DP-Attention=16 needs TP=16 — raise TP in this card first." },
                 { when: { nodes: ["single"] },
-                  reason: "DP-Attention=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Nodes first." },
+                  reason: "DP-Attention=16 requires 16 ranks — switch the Deploy panel's Nodes to Multi-Node first." },
                 { when: { hw: ["gb300"] },
                   reason: "GB300 hosts carry 4 GPUs — 2 nodes provide only 8 ranks." },
               ] },
@@ -229,11 +229,11 @@ sgl-eval run gsm8k \\
           env: [
             "NCCL_MNNVL_ENABLE=1",
             "NCCL_CUMEM_ENABLE=1",
-            "SGLANG_MOONCAKE_CUSTOM_MEM_POOL=True",
+            "SGLANG_CUSTOM_MEM_POOL=True",
             "MC_FORCE_MNNVL=1",
           ],
           envWhen: { hw: ["gb300"] } },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       // `auto` is a sentinel (emits no --disaggregation-ib-device flag).
       ibDevices: [{ id: "auto", label: "Auto" }, "mlx5_0", "mlx5_7"],
@@ -259,7 +259,7 @@ sgl-eval run gsm8k \\
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
         { id: "hf3fs",    label: "HF3FS" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },

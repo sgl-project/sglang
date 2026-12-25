@@ -24,7 +24,7 @@ from sglang.test.test_utils import (
 
 # ci-cost-override: the 816B checkpoint needs two TP4 replicas; one full GSM8K
 # pass covers both NVLink PD transfer and the DFlash2 acceptance regression gate.
-register_cuda_ci(est_time=800, stage="extra-b", runner_config="8-gpu-b300")
+register_cuda_ci(est_time=1525, stage="extra-b", runner_config="8-gpu-b300")
 
 MODEL_PATH = "meta-models/Muse-Spark-Open-816B-A42B-NVFP4"
 DRAFT_MODEL_PATH = "RadixArk/Muse-Spark-Open-DFlash2"
@@ -32,7 +32,7 @@ SERVER_LAUNCH_TIMEOUT = 3600
 MOONCAKE_ENV = {
     "MC_INTRANODE_NVLINK": "true",
     "MC_TCP_ENABLE_CONNECTION_POOL": "true",
-    "SGLANG_MOONCAKE_CUSTOM_MEM_POOL": "INTRA_NODE_NVLINK",
+    "SGLANG_CUSTOM_MEM_POOL": "INTRA_NODE_NVLINK",
 }
 
 
