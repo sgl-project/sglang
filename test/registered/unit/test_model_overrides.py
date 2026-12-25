@@ -1605,7 +1605,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             self.assertEqual(warn.call_count, 0 if preserve else 1)
 
     def test_mamba_radix_cache_resolution_flashmla_paging(self):
-        """FlashMLA's page-64 snap is platform-independent."""
         from sglang.srt import platforms
         from sglang.srt.arg_groups import overrides as overrides_module
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1660,8 +1659,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
             "no_buffer",
         )
-        # The paging decision itself does not depend on the platform: the same
-        # FlashMLA decode view gets the extra buffer on the triton backend.
         self.assertEqual(
             _mamba_radix_cache_resolution(_view(linear_attn_backend="triton"))[
                 "mamba_radix_cache_strategy"

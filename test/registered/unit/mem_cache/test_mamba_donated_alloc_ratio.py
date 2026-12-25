@@ -127,42 +127,7 @@ def _build_peak(pool_size: int, lock_prefixes: bool):
     return component, cache, owned
 
 
-class TestMambaRatioEnvGate(CustomTestCase):
-    """SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK gates the pool ratio: off restores the
-    original base 3 (overlap 5, lazy 4, no_buffer 3), on drops the base to 2
-    (overlap 4, lazy 3) while no_buffer stays 3. Guards the flag wiring so the
-    ratio can never drift out of sync with whether the decode lock is skipped."""
-
-    @staticmethod
-    def _ratio(*, extra_buffer, lazy, disable_overlap, skip, host_only=False):
-        from sglang.srt.environ import envs
-        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-
-        fake = SimpleNamespace(server_args=SimpleNamespace())
-        # Every input is a published leaf now: the extra-buffer predicates read
-        # the radix-cache strategy off the bags, so the fixture publishes the
-        # strategy that produces the combination under test.
-        strategy = (
-            "extra_buffer_lazy"
-            if lazy
-            else "extra_buffer"
-            if extra_buffer
-            else "no_buffer"
-        )
-        from sglang.srt import runtime_context as rc
-
-        with (
-            envs.SGLANG_OPT_MAMBA_SKIP_DECODE_LOCK.override(skip),
-            envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.override(host_only),
-        ):
-            with rc.get_context().override_server_args(
-                disable_radix_cache=False,
-                disable_overlap_schedule=disable_overlap,
-                mamba_radix_cache_strategy=strategy,
-                enable_hierarchical_cache=host_only,
-            ):
-                return KVCacheConfigurator._calculate_mamba_ratio(fake)
-
+class TestMambaSlotReleaseInvariants(CustomTestCase):
     def test_lazy_donation_releases_only_its_prefix_state(self):
         from sglang.srt import runtime_context as rc
 

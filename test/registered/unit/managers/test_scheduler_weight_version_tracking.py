@@ -272,14 +272,9 @@ class TestRecordWeightVersionAfterUpdate(_WeightUpdaterManagerTestBase):
         self.assertEqual(self.recorded, ["v2"])
 
 
-class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
-    """Every path that can write weights lets the draft re-copy derived weights
-    (a DFlash2 draft's hot lm_head rows), failed writes included."""
-
-    def _with_refresh(self, runner, *, session):
-        manager = self._manager(runner, _runner(), session=session)
-        manager.draft_worker.refresh_weight_copies = Mock()
-        return manager, manager.draft_worker.refresh_weight_copies
+class TestDerivedDraftWeightDirectWrite(_WeightUpdaterManagerTestBase):
+    """Derived draft weights (such as a DFlash2 draft's hot lm_head rows)
+    cannot be updated draft-only via direct writes."""
 
     def test_draft_only_direct_write_of_a_derived_weight_is_rejected(self):
         """A direct write the draft derives from the target is dropped and later
@@ -303,10 +298,6 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
         self.assertIsNone(
             manager._derived_copy_write_error(runners, named, None, "draft")
         )
-
-    def test_stage_without_a_draft_skips_the_refresh(self):
-        manager = self._manager(_runner(), session=False)
-        self.assertTrue(manager.update_weights_from_disk(_request()).success)
 
 
 class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):

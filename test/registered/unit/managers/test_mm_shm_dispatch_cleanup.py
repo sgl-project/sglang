@@ -1407,21 +1407,6 @@ def _gate_tokenize(manager, wait_rid: str, event: asyncio.Event):
     manager._tokenize_one_request = gated
 
 
-def _fail_second_submit(executor, error_msg: str, before_raise=None):
-    real_submit, calls = executor.submit, 0
-
-    def wrapped(fn, *args, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            if before_raise is not None:
-                before_raise(fn, args, kwargs)
-            raise RuntimeError(error_msg)
-        return real_submit(fn, *args, **kwargs)
-
-    return patch.object(executor, "submit", side_effect=wrapped)
-
-
 async def _wait_until(pred, steps: int = 50, delay: float = 0.01):
     for _ in range(steps):
         if pred():
@@ -1547,36 +1532,6 @@ async def test_shm_budget_dropped_lease_returns_its_bytes():
     gc.collect()
     await asyncio.sleep(0)
     assert budget.held_bytes == 0
-
-
-def _mixed_request():
-    big = mm_utils._SHM_MODEL_DATA_MIN_BYTES // 4
-    batch = torch.arange(3 * 64, dtype=torch.float32).reshape(3, 64)
-    req = _request(torch.arange(64, dtype=torch.float32).reshape(8, 8))
-    req.mm_inputs.mm_items[0].hash = 1234
-    req.mm_inputs.shm_model_specific_data = True
-    img = lambda **kw: MultimodalDataItem(modality=Modality.IMAGE, **kw)
-    req.mm_inputs.mm_items += [
-        img(feature=[batch[1], torch.ones(8, 4).t()]),
-        img(precomputed_embeddings=torch.full((4, 4), 2.0)),
-        img(
-            feature=torch.zeros(4),
-            model_specific_data={
-                "tensor": torch.arange(big, dtype=torch.float32),
-                "small": torch.ones(2),
-            },
-        ),
-    ]
-    return req
-
-
-def _feature_values(request):
-    values = []
-    for item in request.mm_inputs.mm_items:
-        for val in (item.feature, item.precomputed_embeddings):
-            values += val if isinstance(val, list) else [val]
-        values += (item.model_specific_data or {}).values()
-    return values
 
 
 @_async_test
