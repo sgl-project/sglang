@@ -578,10 +578,12 @@ class PeerTier:
             t.name: self.pools[t.name].prepare_locations(t.host_indices)
             for t in transfers
         }
+        # Legacy peers check expires against their own wall clock. Allow 2s of skew.
+        legacy_expires = time.time() + PIN_VALID_SECONDS - 2
         try:
             pin_fields: dict[str, Any] = {
                 "ttl": PIN_VALID_SECONDS,
-                "expires": time.time() + PIN_VALID_SECONDS,
+                "expires": legacy_expires,
                 "lease": lease,
                 "known_identity": identity,
                 "transfers": {t.name: t.keys for t in transfers},
@@ -624,9 +626,9 @@ class PeerTier:
                 # A failed fence cannot return destination slots to inference.
                 logger.exception("Peer transfer stream failed to quiesce")
                 os._exit(1)
-            self.unpin_worker.submit(self._release, endpoint, lease)
+            self.unpin_worker.submit(self._release, endpoint, lease, legacy_expires)
 
-    def _release(self, endpoint: str, lease: str) -> None:
+    def _release(self, endpoint: str, lease: str, legacy_expires: float) -> None:
         for delay in (0, 0.02, 0.1, 0.5):
             if delay:
                 time.sleep(delay)
@@ -636,7 +638,7 @@ class PeerTier:
                     "unpin",
                     lease=lease,
                     ttl=PIN_VALID_SECONDS,
-                    expires=time.time() + PIN_VALID_SECONDS,
+                    expires=legacy_expires,
                 )
                 return
             except (OSError, ValueError):
