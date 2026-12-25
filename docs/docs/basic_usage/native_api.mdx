@@ -38,7 +38,7 @@ from sglang.utils import wait_for_server, print_highlight, terminate_process
 
 os.environ["SGLANG_ADMIN_API_KEY"] = "your-admin-api-key"
 server_process, port = launch_server_cmd(
-    "python3 -m sglang.launch_server --model-path qwen/qwen2.5-0.5b-instruct --host 0.0.0.0 --log-level warning"
+    "sglang serve --model-path qwen/qwen2.5-0.5b-instruct --host 0.0.0.0 --log-level warning"
 )
 
 wait_for_server(f"http://localhost:{port}", process=server_process)
@@ -206,7 +206,7 @@ Therefore, we launch a new server to server an embedding model.
 
 ```python Example
 embedding_process, port = launch_server_cmd("""
-python3 -m sglang.launch_server --model-path Alibaba-NLP/gte-Qwen2-1.5B-instruct \
+sglang serve --model-path Alibaba-NLP/gte-Qwen2-1.5B-instruct \
     --host 0.0.0.0 --is-embedding --log-level warning
 """)
 
@@ -233,7 +233,7 @@ Rerank a list of documents given a query. This API serves cross-encoder models l
 
 ```python Example
 reranker_process, port = launch_server_cmd("""
-python3 -m sglang.launch_server --model-path BAAI/bge-reranker-v2-m3 \
+sglang serve --model-path BAAI/bge-reranker-v2-m3 \
     --host 0.0.0.0 --disable-radix-cache --chunked-prefill-size -1 --attention-backend triton --is-embedding --log-level warning
 """)
 
@@ -281,7 +281,7 @@ The response contains `scores` - a list of probability lists, one per item, each
 
 ```python Example
 score_process, port = launch_server_cmd("""
-python3 -m sglang.launch_server --model-path qwen/qwen2.5-0.5b-instruct \
+sglang serve --model-path qwen/qwen2.5-0.5b-instruct \
     --host 0.0.0.0 --log-level warning
 """)
 
@@ -337,7 +337,7 @@ SGLang Runtime also supports reward models. Here we use a reward model to classi
 # This will be updated in the future.
 
 reward_process, port = launch_server_cmd("""
-python3 -m sglang.launch_server --model-path Skywork/Skywork-Reward-Llama-3.1-8B-v0.2 --host 0.0.0.0 --is-embedding --log-level warning
+sglang serve --model-path Skywork/Skywork-Reward-Llama-3.1-8B-v0.2 --host 0.0.0.0 --is-embedding --log-level warning
 """)
 
 wait_for_server(f"http://localhost:{port}", process=reward_process)
@@ -381,7 +381,7 @@ SGLang Runtime supports recording the number of times an expert is selected in a
 
 ```python Example
 expert_record_server_process, port = launch_server_cmd(
-    "python3 -m sglang.launch_server --model-path Qwen/Qwen1.5-MoE-A2.7B --host 0.0.0.0 --expert-distribution-recorder-mode stat --log-level warning"
+    "sglang serve --model-path Qwen/Qwen1.5-MoE-A2.7B --host 0.0.0.0 --expert-distribution-recorder-mode stat --log-level warning"
 )
 
 wait_for_server(f"http://localhost:{port}", process=expert_record_server_process)
@@ -423,7 +423,7 @@ This example demonstrates how to use the /tokenize and /detokenize endpoints tog
 
 ```python Example
 tokenizer_free_server_process, port = launch_server_cmd("""
-python3 -m sglang.launch_server --model-path qwen/qwen2.5-0.5b-instruct
+sglang serve --model-path qwen/qwen2.5-0.5b-instruct
 """)
 
 wait_for_server(f"http://localhost:{port}", process=tokenizer_free_server_process)

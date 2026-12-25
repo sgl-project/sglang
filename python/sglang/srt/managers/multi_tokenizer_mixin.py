@@ -42,6 +42,8 @@ import zmq.asyncio
 from sglang.srt.environ import envs
 from sglang.srt.managers.disagg_service import start_disagg_service
 from sglang.srt.managers.io_struct import (
+    AbortBroadcastReq,
+    AbortConsumedReq,
     AbortReq,
     BaseBatchReq,
     BaseReq,
@@ -53,6 +55,7 @@ from sglang.srt.managers.io_struct import (
     FreezeGCReq,
     PauseContinueBroadcastReq,
     PauseGenerationReqInput,
+    ShmWaiterTrackReq,
     TokenizerWorkerRegistrationReq,
     async_sock_recv,
     async_sock_send,
@@ -76,7 +79,12 @@ from sglang.srt.managers.mm_utils import discard_shm_features
 from sglang.srt.managers.pending_abort_table import PendingAbortTable
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_observability, get_parallel, get_serving
+from sglang.srt.runtime_context import (
+    get_observability,
+    get_parallel,
+    get_serving,
+    publish,
+)
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -240,6 +248,7 @@ _UNCHECKED_LENGTH_FIELDS = frozenset(
         "input_top_logprobs_idx_flat",
         "input_top_logprobs_flat_null_prefix",
         "input_top_logprobs_weights",
+        "input_logprob_columns",
         "output_top_logprobs_val",
         "output_top_logprobs_idx",
         "input_token_ids_logprobs_val",
@@ -410,6 +419,9 @@ class MultiTokenizerRouter:
     Also broadcasts pause/continue to all tokenizer managers for consistent is_pause state.
     """
 
+    # Live SHM budget waiters mapped to their owning tokenizer worker IPC.
+    _shm_waiter_workers: Optional[Dict[str, str]] = None
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -477,6 +489,7 @@ class MultiTokenizerRouter:
 
         # Worker IPC names for pause/continue broadcasting
         self.all_worker_ipcs: set[str] = set()
+        self._shm_waiter_workers = {}
         self.pending_aborts = PendingAbortTable()
         # Shared socket mapping (both coroutines run on self._loop, so safe)
         self.socket_mapping = SocketMapping()
@@ -544,9 +557,63 @@ class MultiTokenizerRouter:
                     await async_sock_send(self.send_to_scheduler, recv_obj)
                 continue
 
-            if isinstance(recv_obj, AbortReq) and recv_obj.from_non_owner:
-                # The scheduler drops an abort for a rid it has not received yet.
-                self.pending_aborts.record(recv_obj.rid)
+            if isinstance(recv_obj, ShmWaiterTrackReq):
+                rid = recv_obj.rid
+                ipc_name = recv_obj.http_worker_ipc
+                if rid and ipc_name:
+                    if self._shm_waiter_workers is None:
+                        self._shm_waiter_workers = {}
+                    if recv_obj.active:
+                        # A broadcast can lose the race to dispatch or to a
+                        # timeout. Keep the owner until we know which won.
+                        self._shm_waiter_workers[rid] = ipc_name
+                        if rid in self.pending_aborts:
+                            self.socket_mapping.send_output(
+                                ipc_name, AbortBroadcastReq(rid=rid, abort_all=False)
+                            )
+                    elif self._shm_waiter_workers.get(rid) == ipc_name:
+                        # No generate will follow this unregister. An abort
+                        # for this waiter must not survive into the next RID.
+                        del self._shm_waiter_workers[rid]
+                        self.pending_aborts.discard(rid)
+                continue
+
+            if isinstance(recv_obj, AbortConsumedReq):
+                for rid in recv_obj.rids:
+                    self.pending_aborts.discard(rid)
+                    if self._shm_waiter_workers is not None:
+                        self._shm_waiter_workers.pop(rid, None)
+                continue
+
+            if isinstance(recv_obj, AbortReq):
+                waiters = self._shm_waiter_workers
+                if recv_obj.abort_all:
+                    target_ipcs = set(self.all_worker_ipcs)
+                    if waiters:
+                        # Keep ownership for late unregisters and dispatches.
+                        target_ipcs.update(waiters.values())
+                    if target_ipcs:
+                        broadcast = AbortBroadcastReq(abort_all=True)
+                        for ipc_name in target_ipcs:
+                            self.socket_mapping.send_output(ipc_name, broadcast)
+                elif recv_obj.from_non_owner:
+                    # The scheduler drops an abort for a rid it has not received yet.
+                    self.pending_aborts.record(recv_obj.rid)
+                    if waiters and recv_obj.rid:
+                        target_ipcs = {
+                            ipc_name
+                            for w_rid, ipc_name in waiters.items()
+                            if recv_obj.matches(w_rid)
+                        }
+                        if target_ipcs:
+                            broadcast = AbortBroadcastReq(
+                                rid=recv_obj.rid, abort_all=False
+                            )
+                            for ipc_name in target_ipcs:
+                                self.socket_mapping.send_output(ipc_name, broadcast)
+            if self._shm_waiter_workers:
+                for req in tokenized_requests(recv_obj):
+                    self._shm_waiter_workers.pop(req.rid, None)
             replay_rids = self._take_pending_aborts(recv_obj)
             forwarded = False
 
@@ -685,6 +752,7 @@ def run_multi_detokenizer_router_process(
     kill_itself_when_parent_died()
     setproctitle.setproctitle("sglang::detokenizer_router")
     configure_logger(server_args)
+    publish(server_args, role="detokenizer")
     parent_process = psutil.Process().parent()
 
     router = None

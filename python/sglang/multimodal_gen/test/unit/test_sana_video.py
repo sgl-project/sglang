@@ -6,6 +6,7 @@ import torch.nn.functional as F
 from sglang.multimodal_gen.configs.models.dits.sana import SanaConfig
 from sglang.multimodal_gen.configs.pipeline_configs.sana_video import (
     SanaVideoPipelineConfig,
+    select_sana_video_prompt_window,
 )
 from sglang.multimodal_gen.configs.sample.sana_video import SanaVideoSamplingParams
 from sglang.multimodal_gen.registry import get_model_info
@@ -18,9 +19,6 @@ from sglang.multimodal_gen.runtime.models.dits.sana_video import (
     _positive_and_rotated_qk,
     apply_interleaved_rotary_emb,
     apply_interleaved_rotary_emb_pair,
-)
-from sglang.multimodal_gen.runtime.pipelines.sana_video import (
-    select_sana_video_prompt_window,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation import (
     LatentPreparationStage,
