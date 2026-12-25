@@ -54,8 +54,31 @@ NPU_VLM_ARGS = (
     "--disable-decode-cuda-graph --disable-prefill-cuda-graph"
 ).split()
 
-QWEN3_0_6B = QWEN3_0_6B_WEIGHTS_PATH
-QWEN2_5_VL_3B = QWEN2_5_VL_3B_INSTRUCT_WEIGHTS_PATH
+def _resolve_model(model_path, repo_id, required_files):
+    """Return a usable model directory, downloading the checkpoint when needed.
+
+    CI images pre-provision the checkpoints under `MODEL_WEIGHTS_DIR`. Hosts
+    that do not have them (e.g. the A5 runners) get the model downloaded into
+    the modelscope cache instead, so the server never falls back to the broken
+    "local path as repo id" download inside `handle_modelscope_paths`.
+    """
+    if all(os.path.isfile(os.path.join(model_path, f)) for f in required_files):
+        return model_path
+    from modelscope import snapshot_download
+
+    return snapshot_download(repo_id)
+
+
+QWEN3_0_6B = _resolve_model(
+    QWEN3_0_6B_WEIGHTS_PATH,
+    "Qwen/Qwen3-0.6B",
+    ("config.json", "model.safetensors", "tokenizer.json"),
+)
+QWEN2_5_VL_3B = _resolve_model(
+    QWEN2_5_VL_3B_INSTRUCT_WEIGHTS_PATH,
+    "Qwen/Qwen2.5-VL-3B-Instruct",
+    ("config.json", "tokenizer.json"),
+)
 
 
 class NpuPDServerMixin:
