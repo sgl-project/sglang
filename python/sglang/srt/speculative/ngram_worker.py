@@ -100,6 +100,8 @@ class NGRAMWorker(BaseSpecWorker):
         self.server_args = server_args
         self._target_worker = target_worker
         self.model_runner = target_worker.model_runner
+        # Resolved in init_attention_backends() once model_runner.attn_backend exists.
+        self.use_full_mask: bool = not (_is_cpu or _is_npu)
         self.page_size = get_schedule().page_size
         self.draft_token_num: int = get_spec().speculative_num_draft_tokens
         self.max_trie_depth: int = get_spec().speculative_ngram_max_trie_depth
@@ -159,6 +161,10 @@ class NGRAMWorker(BaseSpecWorker):
 
     def init_attention_backends(self):
         super().init_attention_backends()
+        attn_backend = getattr(self.model_runner, "attn_backend", None)
+        self.use_full_mask = not (_is_cpu or _is_npu) and not getattr(
+            attn_backend, "supports_qlen_only_verify_mask", False
+        )
         self._speculative_runtime_hooks = bind_eagle_runtime_hooks(
             self.target_worker, supports_sharded_verify=False
         )
@@ -324,7 +330,7 @@ class NGRAMWorker(BaseSpecWorker):
         # Pre-sync: only needs seq_lens_cpu, so build before the blocking
         # accept sync inside _prepare_draft_tokens.
         ones_masks = None
-        if not (_is_cpu or _is_npu):
+        if self.use_full_mask:
             ones_masks = [
                 torch.ones(
                     (self.draft_token_num, batch.seq_lens_cpu[i]), device=self.device
@@ -393,6 +399,7 @@ class NGRAMWorker(BaseSpecWorker):
             retrieve_next_token=retrieve_next_token,
             retrieve_next_sibling=retrieve_next_sibling,
             draft_token_num=self.draft_token_num,
+            custom_mask_is_qlen_only=ones_masks is None,
         )
 
     def insert_prompt_tails(self, batch: ScheduleBatch) -> None:
@@ -447,9 +454,12 @@ class NGRAMWorker(BaseSpecWorker):
         accept_lens = torch.ones(bs, dtype=torch.int32, device=self.device)
 
         if batch.forward_mode.is_target_verify():
-            # NGRAM watermark contexts use the full-mask layout.
             verify = self.model_runner.sampling_pipeline.bind_verify(
-                batch, VerifyRows.tree(verify_input, full_mask=True)
+                batch,
+                VerifyRows.tree(
+                    verify_input,
+                    full_mask=not verify_input.custom_mask_is_qlen_only,
+                ),
             )
             batch_result = self.target_worker.forward_batch_generation(
                 batch, pp_proxy_tensors=pp_proxy_tensors, is_verify=True
