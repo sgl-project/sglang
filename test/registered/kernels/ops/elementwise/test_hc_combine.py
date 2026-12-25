@@ -108,6 +108,18 @@ def test_hc_combine_out_param(dtype):
     torch.testing.assert_close(result, expected, **_TOLERANCES[dtype])
 
 
+@pytest.mark.parametrize(
+    "idx", range(5), ids=["block", "residual", "normed", "inject", "out"]
+)
+def test_hc_combine_rejects_misaligned_operands(idx):
+    operands = list(_make_inputs(9, torch.bfloat16))
+    operands.append(torch.empty_like(operands[1]))
+    t = operands[idx]
+    operands[idx] = t.new_empty(t.numel() + 1)[1:].view_as(t)
+    with pytest.raises(RuntimeError, match="data pointer is not aligned to 16 bytes"):
+        hc_combine(*operands[:4], HC_COUNT, HIDDEN_SIZE, out=operands[4])
+
+
 def test_hc_combine_3d_input():
     dtype = torch.bfloat16
     block_output, residual, normed_residual, inject_weight = _make_inputs(32, dtype)

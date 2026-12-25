@@ -1966,19 +1966,28 @@ class Qwen4ExpLayerExtensionMixin:
         self._decode_moe_comm = _prepare_decode_moe_comm(self.mlp)
 
     @contextmanager
-    def hc_norms(self, prepared_norm, next_norm):
+    def hc_norms(self, prepared_norm, next_norm, forward_batch):
         norms = _HCNorms(prepared_norm, next_norm)
-        # A prepared norm can only follow its residual without row movement.
+        parallel = get_parallel()
         self._hc_norms = (
             norms
-            if get_parallel().attn_dp_size == 1
-            and get_parallel().attn_cp_size == 1
-            and get_parallel().moe_ep_size == 1
+            if parallel.attn_dp_size == 1
+            and parallel.attn_cp_size == 1
+            and parallel.moe_ep_size == 1
             and not get_attn_tp_context().input_scattered
             and get_moe_a2a_backend().is_none()
             else None
         )
         try:
+            if (
+                self._hc_norms is not None
+                and next_norm is not None
+                and parallel.attn_tp_size > 1
+            ):
+                path = self.ffn_boundary.plan.path_for(forward_batch)
+                if path.output_gathers_attn_tp:
+                    # Only the residual is gathered. Normalize at the reader instead.
+                    norms.next_norm = None
             yield norms
         finally:
             self._hc_norms = None
@@ -2551,7 +2560,7 @@ class Qwen4ExpModel(Qwen3_5ForCausalLM):
                     next_norm = self.hyper_connection_mixer.hc_norm
                 with (
                     get_global_expert_distribution_recorder().with_current_layer(i),
-                    layer.hc_norms(prepared_norm, next_norm) as norms,
+                    layer.hc_norms(prepared_norm, next_norm, forward_batch) as norms,
                 ):
                     hidden_states = layer(
                         positions=positions,

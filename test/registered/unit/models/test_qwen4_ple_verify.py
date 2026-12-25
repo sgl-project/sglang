@@ -253,7 +253,7 @@ class _FailingLayer:
     ple = None
 
     @contextmanager
-    def hc_norms(self, prepared_input, next_reader):
+    def hc_norms(self, prepared_input, next_reader, forward_batch):
         yield SimpleNamespace(output=None)
 
     def __call__(self, **kwargs):

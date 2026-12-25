@@ -15,6 +15,12 @@ from sglang.kernels.spec import KernelBackend
 
 __all__ = []
 
+register_op(
+    "elementwise.hc_combine_norm_sm90",
+    KernelBackend.JIT,
+    spec.CUDA_SM90_ONLY,
+    module="hc_combine",
+)
 for _fn in ("hc_combine_gate", "hc_combine_apply", "hc_combine_apply_norm"):
     register_op(
         f"elementwise.{_fn}",

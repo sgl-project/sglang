@@ -342,6 +342,14 @@ def test_sm120_jit_registrations(op, module):
     assert spec.capabilities == frozenset({Cap.cuda(min_sm=(12, 0), max_sm=(12, 0))})
 
 
+def test_hc_combine_norm_sm90_registration():
+    spec = K.registry.get_backend("elementwise.hc_combine_norm_sm90", KernelBackend.JIT)
+    assert (
+        spec.target == "sglang.kernels.ops.elementwise.hc_combine:hc_combine_norm_sm90"
+    )
+    assert spec.capabilities == frozenset({Cap.cuda(min_sm=(9, 0), max_sm=(9, 0))})
+
+
 def test_convrot_int8_specs_match_wrapper_capabilities():
     """The gemm group cannot import the wrapper, so this pins its three registry
     entries to the wrapper's SUPPORTED_CAPABILITIES table."""

@@ -310,6 +310,20 @@ class GatedResidual(nn.Module):
         )
 
         self._use_combine = use_combine
+        # The kernel supports SM90, but the decode speedup has only been
+        # measured on H20. Leave other Hopper devices on the stock path.
+        self._h20_combine_device = None
+        if (
+            use_combine
+            and self.hc_count == 4
+            and self.hidden_size == 2048
+            and config.hc_per_branch_norm
+            and config.params_dtype == torch.bfloat16
+            and torch.version.cuda is not None
+            and torch.cuda.is_available()
+            and torch.cuda.get_device_name() == "NVIDIA H20"
+        ):
+            self._h20_combine_device = torch.cuda.current_device()
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -821,6 +835,40 @@ class GatedResidual(nn.Module):
                 next_norm.variance_epsilon,
             )
         hyper_input_normed = residuals[1]
+        if (
+            self._h20_combine_device is not None
+            and block_output.get_device() == self._h20_combine_device
+            and partials is None
+            and next_norm is not None
+            and next_norm.group_size == self.hidden_size
+            and block_output.ndim == 2
+            and 0 < block_output.shape[0] <= 8
+            and hyper_input.ndim == hyper_input_normed.ndim == 2
+            and block_output.is_cuda
+            and not is_batch_invariant_mode_enabled()
+            and all(
+                t.dtype == torch.bfloat16
+                and t.device == block_output.device
+                and t.is_contiguous()
+                for t in (
+                    block_output,
+                    hyper_input,
+                    hyper_input_normed,
+                    self.block_inject_weight.weight,
+                    next_norm.weight,
+                )
+            )
+        ):
+            from sglang.kernels.ops.elementwise.hc_combine import hc_combine_norm_sm90
+
+            return hc_combine_norm_sm90(
+                block_output,
+                hyper_input,
+                hyper_input_normed,
+                self.block_inject_weight.weight,
+                next_norm.weight,
+                next_norm.variance_epsilon,
+            )
         if (
             _is_hip
             and partials is None
