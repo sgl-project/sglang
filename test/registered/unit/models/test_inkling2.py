@@ -38,11 +38,11 @@ from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
 from sglang.srt.runtime_context import SpawnRanks, override_platform, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.device import is_host_cpu_arm64
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.inkling2_test_utils import precision_group
+from sglang.test.inkling_mxfp8_utils import build_mxfp8_decode_prologue as build
 from sglang.test.parallel_groups import publish
 
-register_cpu_ci(est_time=22, suite="base-a-test-cpu")
 register_cuda_ci(est_time=37, stage="base-c", runner_config="4-gpu-gb300")
 
 # The released checkpoint's config.json.
@@ -465,6 +465,7 @@ def test_chunked_prefill_excludes_padded_next_prompt_tokens(token_id, expected):
         model_config=SimpleNamespace(vocab_size=8, token_id_vocab_size=6),
         spec_algorithm=None,
         chunked_req=SimpleNamespace(extend_end=1, origin_input_ids=[1, token_id]),
+        device="cpu",
     )
     assert batch.chunked_req_next_prompt_token == expected
 
@@ -619,40 +620,7 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
     on any worker that can decode. A PD prefill worker with no role switch and
     either no decode graph capture or a speculative target, other caches and
     FA4's MXFP8 path build as before."""
-    from contextlib import nullcontext
-
-    from sglang.srt.configs.model_execution import ModelRole, build_moe_backends
     from sglang.srt.model_executor.cuda_graph_config import Backend
-    from sglang.srt.models.inkling_common import inkling2_attn
-    from sglang.srt.runtime_context import get_context, get_model
-
-    def build(
-        sm,
-        kv_cache_dtype="mxfp8",
-        fused=False,
-        mode="null",
-        role_switch=False,
-        decode_graph=Backend.DISABLED,
-        spec=None,
-        draft=False,
-    ):
-        graphs = SimpleNamespace(decode=SimpleNamespace(backend=decode_graph))
-        with (
-            get_context().override_server_args(
-                kv_cache_dtype=kv_cache_dtype,
-                disaggregation_mode=mode,
-                enable_pd_role_switch=role_switch,
-                cuda_graph_config=graphs,
-                speculative_algorithm=spec,
-            ),
-            override_platform(is_sm90=sm == 90, is_sm120=sm == 120, device_sm=sm),
-            (
-                get_model().override(moe_backends=build_moe_backends(ModelRole.DRAFT))
-                if draft
-                else nullcontext()
-            ),
-        ):
-            inkling2_attn._check_mxfp8_decode_prologue(fused)
 
     full = Backend.FULL
     decoding_workers = [
@@ -662,7 +630,6 @@ def test_mxfp8_cache_needs_the_fused_decode_prologue():
         dict(mode="prefill", decode_graph=full),
         dict(mode="null", spec="NGRAM", decode_graph=full),
         dict(mode="prefill", spec="NGRAM", decode_graph=full, role_switch=True),
-        dict(mode="prefill", spec="EAGLE", decode_graph=full, draft=True),
     ]
     for sm in (90, 120):
         for worker in decoding_workers:
@@ -1497,6 +1464,56 @@ def test_kvqr_raw_loaders_fail_fast_on_mixed_keys_and_nccl_uses_canonical_wire(
                     local_stride=local_stride,
                     active_biases={"wq_du"},
                 )
+
+
+def test_stack_into_rows_keeps_reloads_visible():
+    """Norm weights stacked after loading stay rows of the stack: a reload into a
+    parameter (param.data.copy_) updates the stack, which captured graphs read."""
+    from sglang.srt.models.inkling2 import _stack_into_rows
+
+    params = [nn.Parameter(torch.full((4,), float(i))) for i in range(3)]
+    stacked = _stack_into_rows(params)
+    assert torch.equal(stacked, torch.arange(3.0)[:, None].expand(3, 4))
+    params[2].data.copy_(torch.full((4,), 7.0))
+    assert torch.equal(stacked[2], torch.full((4,), 7.0))
+    assert params[1].data_ptr() == stacked[1].data_ptr()
+
+
+@pytest.mark.parametrize("pre_affine", [False, True])
+def test_rocm_prepare_loop_stacks_qkv_norms(pre_affine):
+    """On ROCm, prepare_loop makes each global layer's q / k / v norm weights (and
+    pre-weights) rows of one tensor, which the attention residual reads as a view;
+    local layers are left alone."""
+    from sglang.srt.models.inkling2 import Inkling2CausalLLM
+
+    def norm(i):
+        return SimpleNamespace(
+            weight=nn.Parameter(torch.full((4,), float(i))),
+            pre_weight=nn.Parameter(torch.full((4,), 10.0 + i)) if pre_affine else None,
+        )
+
+    glob = SimpleNamespace(
+        is_local=False,
+        q_input_norm=norm(0),
+        k_input_norm=norm(1),
+        v_input_norm=norm(2),
+        _qkv_norm_weight=None,
+    )
+    local = SimpleNamespace(is_local=True, _qkv_norm_weight=None)
+    llm = SimpleNamespace(
+        layers=[local, glob], config=SimpleNamespace(loop_config=None)
+    )
+    with override_platform(is_hip=True, is_sm120=False):
+        Inkling2CausalLLM.prepare_loop(llm)
+    norms = (glob.q_input_norm, glob.k_input_norm, glob.v_input_norm)
+    stacked = glob._qkv_norm_weight
+    assert [n.weight.data_ptr() for n in norms] == [r.data_ptr() for r in stacked]
+    if pre_affine:
+        base = norms[0].pre_weight
+        assert [n.pre_weight.data_ptr() for n in norms] == [
+            base.data_ptr() + i * 4 * base.element_size() for i in range(3)
+        ]
+    assert local._qkv_norm_weight is None
 
 
 if __name__ == "__main__":

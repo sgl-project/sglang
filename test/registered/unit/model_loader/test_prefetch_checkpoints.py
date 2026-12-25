@@ -5,6 +5,7 @@ Verifies that weights loaded with prefetch enabled are bit-identical
 to weights loaded without prefetch.
 """
 
+import argparse
 import os
 import tempfile
 import threading
@@ -20,6 +21,7 @@ from sglang.srt.model_loader.weight_utils import (
     buffered_multi_thread_safetensors_weights_iterator,
     fastsafetensors_weights_iterator,
     safetensors_weights_iterator,
+    should_auto_prefetch_checkpoints,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -361,6 +363,57 @@ class TestPrefetchCheckpoints(CustomTestCase):
             list(fastsafetensors_weights_iterator(["model.safetensors"]))
 
         self.assertEqual(devices, [torch.device("cuda", 1)])
+
+
+class TestAutoPrefetch(CustomTestCase):
+    _MOUNTS = [("/data/local", "ext4"), ("/data", "lustre"), ("/", "ext4")]
+
+    def _patch_env(self, total_bytes, avail_bytes):
+        return (
+            patch(
+                "sglang.srt.utils.weight_page_cache_prefetch._mount_table",
+                return_value=self._MOUNTS,
+            ),
+            patch("os.path.getsize", return_value=total_bytes),
+            patch(
+                "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes",
+                return_value=avail_bytes,
+            ),
+        )
+
+    def test_auto_enables_only_on_shared_fs_fitting_headroom(self):
+        p_mounts, p_size, p_mem = self._patch_env(10 * 1024**3, 100 * 1024**3)
+        with p_mounts, p_size, p_mem:
+            self.assertTrue(
+                should_auto_prefetch_checkpoints(["/data/model/f.safetensors"])
+            )
+            self.assertFalse(
+                should_auto_prefetch_checkpoints(["/data/local/model/f.safetensors"])
+            )
+
+        p_mounts, p_size, p_mem = self._patch_env(95 * 1024**3, 100 * 1024**3)
+        with p_mounts, p_size, p_mem:
+            self.assertFalse(
+                should_auto_prefetch_checkpoints(["/data/model/f.safetensors"])
+            )
+
+    def test_cli_flag_supports_unset_enable_and_disable(self):
+        from sglang.srt.server_args import ServerArgs
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        base = ["--model-path", "dummy"]
+        self.assertIsNone(parser.parse_args(base).weight_loader_prefetch_checkpoints)
+        self.assertTrue(
+            parser.parse_args(
+                base + ["--weight-loader-prefetch-checkpoints"]
+            ).weight_loader_prefetch_checkpoints
+        )
+        self.assertFalse(
+            parser.parse_args(
+                base + ["--no-weight-loader-prefetch-checkpoints"]
+            ).weight_loader_prefetch_checkpoints
+        )
 
 
 if __name__ == "__main__":

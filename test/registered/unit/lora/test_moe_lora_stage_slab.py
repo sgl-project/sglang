@@ -168,7 +168,7 @@ def test_graphs_keep_one_slab_per_stream_across_split_k_buckets(
     layer._lora_runner_backend = MoeRunnerBackend.LORA_TRITON
     manager = LoRAManager.__new__(LoRAManager)
     manager.base_model = layer
-    manager.max_loras_per_batch = 4
+    manager.max_device_loras = 4
     manager.lora_backend = Mock()
     manager.lora_backend.resize_cuda_graph_moe_buffers.return_value = False
     manager.attn_dp_enabled = False
@@ -283,7 +283,7 @@ def test_lora_manager_sets_one_graph_workspace_mode_for_dense_and_moe(monkeypatc
     manager = LoRAManager.__new__(LoRAManager)
     manager.lora_backend = backend
     manager.attn_dp_enabled = False
-    manager.max_loras_per_batch = 2
+    manager.max_device_loras = 2
     manager.max_bs_in_decode_cuda_graph = 4
     manager.memory_pool = SimpleNamespace(
         uid_to_buffer_id={None: 0}, get_buffer_id=lambda _uid: 0
