@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "metal_common.h"
 #include "mlx/allocator.h"
 #include "mlx/array.h"
 #include "mlx/backend/metal/device.h"
@@ -21,35 +22,6 @@ namespace nb = nanobind;
 using namespace mlx::core;
 
 namespace {
-
-// MLX caches libraries by name, independently of their file paths.
-constexpr const char* kLibraryName = "sgl_metal_kernels";
-
-MTL::Library* g_library = nullptr;
-
-const char* dtype_suffix(Dtype dt) {
-  switch (dt) {
-    case float16:
-      return "f16";
-    case bfloat16:
-      return "bf16";
-    case float32:
-      return "f32";
-    default:
-      throw std::runtime_error("rope_pool_fused: unsupported dtype");
-  }
-}
-
-void register_library_impl(const std::string& path) {
-  if (path.empty()) {
-    throw std::runtime_error("register_library requires a non-empty path");
-  }
-  auto& d = metal::device(Device::gpu);
-  g_library = d.get_library(kLibraryName, path);
-  if (g_library == nullptr) {
-    throw std::runtime_error("failed to load .metallib from: " + path);
-  }
-}
 
 MTL::Size pick_tg(uint32_t gx, uint32_t gy, uint32_t gz) {
   constexpr uint32_t kMaxThreads = 256;
@@ -86,7 +58,8 @@ class RopePoolFused : public Primitive {
   }
 
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override {
-    if (g_library == nullptr) {
+    MTL::Library* lib = sgl_metal::get_metal_library();
+    if (lib == nullptr) {
       throw std::runtime_error("rope_pool_fused: register_library() not called yet");
     }
     auto& q = inputs[0];
@@ -137,10 +110,10 @@ class RopePoolFused : public Primitive {
              std::to_string(static_cast<int>(rope_base_));
     };
 
-    const std::string rect_kname = std::string("rope_pool_rect_") + dtype_suffix(q.dtype());
-    const std::string q_kname = std::string("rope_q_") + dtype_suffix(q.dtype());
-    const std::string k_kname = std::string("rope_k_pool_") + dtype_suffix(k.dtype());
-    const std::string v_kname = std::string("v_to_pool_") + dtype_suffix(v.dtype());
+    const std::string rect_kname = std::string("rope_pool_rect_") + sgl_metal::dtype_suffix(q.dtype());
+    const std::string q_kname = std::string("rope_q_") + sgl_metal::dtype_suffix(q.dtype());
+    const std::string k_kname = std::string("rope_k_pool_") + sgl_metal::dtype_suffix(k.dtype());
+    const std::string v_kname = std::string("v_to_pool_") + sgl_metal::dtype_suffix(v.dtype());
 
     // Single rectangular dispatch uses one HEADS_PER_THREAD value for both
     // Q and KV heads. Keep it valid for both head counts.
@@ -152,7 +125,7 @@ class RopePoolFused : public Primitive {
     const bool use_rect_dispatch = q.dtype() == bfloat16 && hd >= 128 && nk >= 8 && num_tokens >= 256;
     if (use_rect_dispatch) {
       auto rect_consts = build_consts(hpt);
-      auto* rect_pipe = d.get_kernel(rect_kname, g_library, build_hash(rect_kname, hpt), rect_consts);
+      auto* rect_pipe = d.get_kernel(rect_kname, lib, build_hash(rect_kname, hpt), rect_consts);
       if (!rect_pipe) {
         throw std::runtime_error("rope_pool_fused: failed to resolve rectangular kernel");
       }
@@ -174,9 +147,9 @@ class RopePoolFused : public Primitive {
       auto k_consts = build_consts(hpt_k);
       auto v_consts = build_consts(hpt_v);
 
-      auto* q_pipe = d.get_kernel(q_kname, g_library, build_hash(q_kname, hpt_q), q_consts);
-      auto* k_pipe = d.get_kernel(k_kname, g_library, build_hash(k_kname, hpt_k), k_consts);
-      auto* v_pipe = d.get_kernel(v_kname, g_library, build_hash(v_kname, hpt_v), v_consts);
+      auto* q_pipe = d.get_kernel(q_kname, lib, build_hash(q_kname, hpt_q), q_consts);
+      auto* k_pipe = d.get_kernel(k_kname, lib, build_hash(k_kname, hpt_k), k_consts);
+      auto* v_pipe = d.get_kernel(v_kname, lib, build_hash(v_kname, hpt_v), v_consts);
       if (!q_pipe || !k_pipe || !v_pipe) {
         throw std::runtime_error("rope_pool_fused: failed to resolve kernels");
       }
@@ -306,9 +279,9 @@ nb::tuple rope_pool_fused_py(
 
 }  // namespace
 
-NB_MODULE(_metal, m) {
-  m.def("register_library", &register_library_impl, nb::arg("path"));
+namespace sgl_metal {
 
+void register_rope_pool_fused(nb::module_& m) {
   m.def(
       "rope_pool_fused",
       &rope_pool_fused_py,
@@ -324,3 +297,5 @@ NB_MODULE(_metal, m) {
       nb::arg("num_kv_heads"),
       nb::arg("rope_base"));
 }
+
+}  // namespace sgl_metal

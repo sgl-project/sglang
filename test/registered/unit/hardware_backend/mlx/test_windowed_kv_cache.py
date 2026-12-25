@@ -167,13 +167,29 @@ class TestWindowedCacheEquivalence(CustomTestCase):
 
     def test_reset_keeps_buffers_and_replays(self):
         win = WindowedAttentionKVCache(self.W)
-        win.update_and_fetch(self._kv(6), self._kv(6))
+        # Two chunks <= window keep buffer capacity at 2 * window.
+        win.update_and_fetch(self._kv(3), self._kv(3))
+        win.update_and_fetch(self._kv(3), self._kv(3))
+        self.assertEqual(win.keys.shape[2], 2 * self.W)
         win.reset()
         self.assertEqual(win.offset, 0)
         self.assertIsNotNone(win.keys)  # buffer kept for reuse
         k = self._kv(2)
         out, _ = win.update_and_fetch(k, k)
         self.assertEqual(out.shape[2], 2)  # no stale prefix survived
+        self.assertTrue(mx.array_equal(out, k))
+
+    def test_reset_reclaims_oversized_prefill_buffer(self):
+        win = WindowedAttentionKVCache(self.W)
+        win.update_and_fetch(self._kv(3 * self.W), self._kv(3 * self.W))
+        self.assertGreater(win.keys.shape[2], 2 * self.W)
+        win.reset()
+        self.assertEqual(win.offset, 0)
+        self.assertIsNone(win.keys)
+        self.assertIsNone(win.values)
+        k = self._kv(2)
+        out, _ = win.update_and_fetch(k, k)
+        self.assertEqual(win.keys.shape[2], 2 * self.W)
         self.assertTrue(mx.array_equal(out, k))
 
 
