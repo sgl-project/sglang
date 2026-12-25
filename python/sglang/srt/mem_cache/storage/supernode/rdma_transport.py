@@ -18,8 +18,18 @@ from sglang.srt.mem_cache.storage.supernode.transport import PeerTransport, _row
 logger = logging.getLogger(__name__)
 
 _DEFAULT_MAX_BATCH_SIZE = 4096
+# Cap total bytes per synchronous RDMA batch call to avoid Mooncake's quadratic
+# completion-polling overhead on multi-GB batches while sustaining NIC line rate.
+_DEFAULT_MAX_BATCH_BYTES = 512 * 1024 * 1024
 _ALLOWED_CONFIG_KEYS = frozenset(
-    {"hostname", "ib_device", "max_batch_size", "intent", "standalone"}
+    {
+        "hostname",
+        "ib_device",
+        "max_batch_size",
+        "max_batch_bytes",
+        "intent",
+        "standalone",
+    }
 )
 
 
@@ -143,6 +153,16 @@ class MooncakeRdmaPeerTransport(PeerTransport):
                 "Mooncake RDMA peer transport 'max_batch_size' must be a positive integer"
             )
 
+        max_batch_bytes = cfg.get("max_batch_bytes", _DEFAULT_MAX_BATCH_BYTES)
+        if (
+            isinstance(max_batch_bytes, bool)
+            or not isinstance(max_batch_bytes, int)
+            or max_batch_bytes <= 0
+        ):
+            raise ValueError(
+                "Mooncake RDMA peer transport 'max_batch_bytes' must be a positive integer"
+            )
+
         standalone = cfg.get("standalone", False)
         if not isinstance(standalone, bool):
             raise ValueError(
@@ -165,6 +185,7 @@ class MooncakeRdmaPeerTransport(PeerTransport):
 
         self.device = device
         self.max_batch_size = max_batch_size
+        self.max_batch_bytes = max_batch_bytes
         self.intent = _parse_intent(cfg.get("intent", TransferIntent.FOREGROUND))
         self.engine = (
             transfer_engine
@@ -280,9 +301,17 @@ class MooncakeRdmaPeerTransport(PeerTransport):
 
             for source, target, rows in runs:
                 count = rows * row_size
-                local_addrs.append(target_base + target * stride)
-                remote_addrs.append(remote_base + source * stride)
-                lengths.append(count)
+                local_ptr = target_base + target * stride
+                remote_ptr = remote_base + source * stride
+                remaining = count
+                while remaining > 0:
+                    chunk = min(remaining, self.max_batch_bytes)
+                    local_addrs.append(local_ptr)
+                    remote_addrs.append(remote_ptr)
+                    lengths.append(chunk)
+                    local_ptr += chunk
+                    remote_ptr += chunk
+                    remaining -= chunk
                 total += count
 
         if not local_addrs:
@@ -294,8 +323,17 @@ class MooncakeRdmaPeerTransport(PeerTransport):
         if stream is not None and hasattr(stream, "synchronize"):
             stream.synchronize()
 
-        for start in range(0, len(local_addrs), self.max_batch_size):
-            end = start + self.max_batch_size
+        n = len(local_addrs)
+        start = 0
+        while start < n:
+            end = start
+            batch_bytes = 0
+            while end < n and (end - start) < self.max_batch_size:
+                length = lengths[end]
+                if end > start and batch_bytes + length > self.max_batch_bytes:
+                    break
+                batch_bytes += length
+                end += 1
             ret = self.engine.batch_transfer_sync_read(
                 remote_session_id,
                 local_addrs[start:end],
@@ -308,6 +346,7 @@ class MooncakeRdmaPeerTransport(PeerTransport):
                     f"Mooncake RDMA batch read from {remote_session_id!r} failed "
                     f"(ret={ret}, slices={end - start})"
                 )
+            start = end
 
         return total
 

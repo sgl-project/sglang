@@ -212,6 +212,12 @@ class TestMooncakeRdmaPeerTransport(CustomTestCase):
             MooncakeRdmaPeerTransport(
                 0, {"max_batch_size": True}, transfer_engine=engine
             )
+        with self.assertRaisesRegex(ValueError, "max_batch_bytes"):
+            MooncakeRdmaPeerTransport(0, {"max_batch_bytes": 0}, transfer_engine=engine)
+        with self.assertRaisesRegex(ValueError, "max_batch_bytes"):
+            MooncakeRdmaPeerTransport(
+                0, {"max_batch_bytes": True}, transfer_engine=engine
+            )
         with self.assertRaisesRegex(ValueError, "intent"):
             MooncakeRdmaPeerTransport(0, {"intent": "urgent"}, transfer_engine=engine)
         with self.assertRaisesRegex(ValueError, "standalone"):
@@ -343,6 +349,46 @@ class TestMooncakeRdmaPeerTransport(CustomTestCase):
         self.assertEqual(copied_after_restart, 2 * (2 * 4 * 4))
         for src, dst in zip(src_tensors[:2], dst_tensors[:2], strict=True):
             self.assertTrue(torch.equal(dst[0:2], src[4:6]))
+
+    def test_copy_chunks_batches_and_splits_slices_by_max_batch_bytes(self):
+        peers: dict[str, _FakeRdmaEngine] = {}
+        src_engine = _FakeRdmaEngine("10.0.0.1:15000", peer_engines=peers)
+        dst_engine = _FakeRdmaEngine("10.0.0.2:15000", peer_engines=peers)
+        peers[src_engine.session_id] = src_engine
+        peers[dst_engine.session_id] = dst_engine
+
+        src_transport = MooncakeRdmaPeerTransport(0, transfer_engine=src_engine)
+        # Each 2-row page is 2 * 4 * 4 = 32 bytes; 4 contiguous rows = 64 bytes.
+        # max_batch_bytes=48 splits each 64-byte layer slice into (48, 16) and
+        # enforces every batch_transfer_sync_read call stays <= 48 bytes.
+        dst_transport = MooncakeRdmaPeerTransport(
+            0,
+            {"max_batch_size": 100, "max_batch_bytes": 48},
+            transfer_engine=dst_engine,
+        )
+
+        src_tensors = [
+            torch.arange(1, 33, dtype=torch.int32).view(8, 4),
+            torch.arange(101, 133, dtype=torch.int32).view(8, 4),
+        ]
+        dst_tensors = [
+            torch.zeros(8, 4, dtype=torch.int32),
+            torch.zeros(8, 4, dtype=torch.int32),
+        ]
+        exported = [src_transport.export(t) for t in src_tensors]
+        for t in dst_tensors:
+            dst_transport.export(t)
+        dst_entry = _make_pool_entry(dst_tensors, row_span=2)
+
+        copied = dst_transport.copy([0, 2], [4, 6], dst_entry, exported, None)
+        self.assertEqual(copied, 128)
+        # Sub-slices: [48, 16, 48, 16] => 4 batches, each <= 48 bytes.
+        self.assertEqual(len(dst_engine.read_calls), 4)
+        for _, _, _, lengths, _ in dst_engine.read_calls:
+            self.assertLessEqual(sum(lengths), 48)
+        for src, dst in zip(src_tensors, dst_tensors, strict=True):
+            self.assertTrue(torch.equal(dst[4:8], src[0:4]))
+            self.assertTrue(torch.equal(dst[0:4], torch.zeros(4, 4, dtype=torch.int32)))
 
     def test_copy_validation_and_error_propagation(self):
         peers: dict[str, _FakeRdmaEngine] = {}
