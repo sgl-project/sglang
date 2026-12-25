@@ -11,7 +11,6 @@ import triton.language as tl
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import aligned_new_empty
 from sglang.kernels.ops.attention.deep_select import get_input_stride_alignment_bytes
-from sglang.kernels.ops.attention.dsv4.fp4_indexer import _e2m1_decode_bits
 from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
     rope_tail_fake_quant_fp4_row,
 )
@@ -77,6 +76,16 @@ def prepare_query(x, freqs, rope_dim):
             num_warps=1,
         )
     return q8, scales
+
+
+@triton.jit
+def _e2m1_decode_bits(code):
+    # Expand to FP32 before applying the row scale. Preserve signed zero.
+    c = code.to(tl.int32)
+    e = (c >> 1) & 3
+    m = c & 1
+    bits = tl.where(e == 0, m * 0x3F000000, ((e + 126) << 23) | (m << 22))
+    return (bits | ((c >> 3) << 31)).to(tl.float32, bitcast=True)
 
 
 @triton.jit
