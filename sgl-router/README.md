@@ -218,10 +218,10 @@ admitted. With `--affinity-mode balanced` the router also checks an
 alternative and switches only when the preferred engine's load exceeds both
 `alternative * --affinity-load-factor` (default 4) and
 `alternative + --affinity-load-gap`, measured by `--affinity-balanced-by`
-(`prefill-tokens` by default, `running-requests`, or `queue-ms`). For
-`cache_aware` prefill it checks every admitted alternative. On pools with
-shared prefix storage, `queue-ms` compares fresh prefill queue estimates
-without charging for full prompt recomputation (default gap 1500 ms).
+(`prefill-tokens` by default, `running-requests`, or `queue-ms`). On pools with
+shared prefix storage, `queue-ms` checks every admitted alternative and compares
+fresh prefill queue estimates without charging for full prompt recomputation
+(default gap 1500 ms).
 
 Under `prefill-tokens` both sides include this request's own uncached tokens,
 which on the alternative is the whole prompt, so the bar is roughly

@@ -92,10 +92,9 @@ prefill groups only; decode groups use load-aware (`power_of_two`) unless they s
     engine-reported load snapshots). For unkeyed `--dp-aware` round-robin
     prefills on uniform multi-rank pools, the stripe spans the unified
     `(pod, rank)` space (`P × D`). Unpositioned replicas keep `power_of_two`.
-  - For `cache_aware` prefill with an admitted owner in `balanced` mode, the
-    router compares all admitted alternatives by the balanced metric, then
-    prefill load, then confirmed prefix depth, rotating ties from a random
-    offset.
+  - For `cache_aware` prefill with an admitted owner in `balanced` mode with
+    `queue_ms`, the router compares all admitted alternatives by prefill load,
+    then confirmed prefix depth, rotating ties from a random offset.
 
 A and B are checked against the same group admission limits (for example
 `max_kv_usage` or `max_waiting_requests`; see [configuration examples](#2-configuration-examples)).

@@ -1344,3 +1344,90 @@ async fn cold_prefill_without_replica_coordinates_keeps_the_fallback() {
     let pick = policy.pick(&engines, &request).await.unwrap();
     assert_eq!(pick.reason, "no_cache_candidate");
 }
+
+/// An admission-rejected warm owner must keep the load-aware fallback rather
+/// than stripe blindly on local counts while the fleet is under pressure.
+#[tokio::test]
+async fn rejected_warm_owner_keeps_load_aware_fallback_instead_of_cold_striping() {
+    let engines = [engine("owner", 0), engine("heavy", 0), engine("light", 0)];
+    let table = EngineReportedLoadTable::new();
+    let now = Instant::now();
+    report(&table, &engines[1], 50, 50_000, now);
+    report(&table, &engines[2], 0, 0, now);
+    let mut policy = CacheAwarePolicy::new(
+        local(&[(&engines[0], 8)]),
+        table,
+        AffinityConfig {
+            replica_index: Some(0),
+            replica_count: Some(3),
+            ..config()
+        },
+    )
+    .unwrap();
+    policy.admission = Reject::new("owner");
+    let model = ModelId("m".into());
+    let req = PickRequest {
+        stage: Stage::Prefill,
+        ..request(&model)
+    };
+    let pick = policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(pick.reason, "no_cache_candidate");
+    assert_eq!(pick.engine.id.0, "light");
+}
+
+/// Balanced prefill only full-scans alternatives under `queue_ms`; `prefill_tokens`
+/// keeps the configured fallback policy so independent replicas do not herd on one
+/// global minimum.
+#[tokio::test]
+async fn balanced_prefill_tokens_uses_fallback_policy_instead_of_full_scan() {
+    let engines = [engine("owner", 0), engine("alt1", 0), engine("alt2", 0)];
+    let table = EngineReportedLoadTable::new();
+    let now = Instant::now();
+    report(&table, &engines[0], 20, 20_000, now);
+    report(&table, &engines[1], 0, 100, now);
+    report(&table, &engines[2], 0, 0, now);
+    let mut policy = CacheAwarePolicy::new(
+        local(&[(&engines[0], 8)]),
+        table,
+        AffinityConfig {
+            mode: AffinityMode::Balanced,
+            balanced_by: BalancedBy::PrefillTokens,
+            ..config()
+        },
+    )
+    .unwrap();
+    #[derive(Debug)]
+    struct PickId(&'static str);
+    impl Policy for PickId {
+        fn supports(&self, _: Stage) -> bool {
+            true
+        }
+        fn pick<'a>(
+            &'a self,
+            engines: &'a [Arc<Worker>],
+            _: &'a PickRequest<'a>,
+        ) -> futures::future::BoxFuture<'a, Result<sgl_router::policies_reorg::Pick, PickError>>
+        {
+            Box::pin(async move {
+                let engine = engines
+                    .iter()
+                    .find(|e| e.id.0 == self.0)
+                    .cloned()
+                    .ok_or(PickError::NoCandidates)?;
+                Ok(sgl_router::policies_reorg::Pick {
+                    engine,
+                    reason: "fixed",
+                })
+            })
+        }
+    }
+    policy.fallback = Arc::new(PickId("alt1"));
+    let model = ModelId("m".into());
+    let req = PickRequest {
+        stage: Stage::Prefill,
+        ..request(&model)
+    };
+    let pick = policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(pick.reason, "affinity_load");
+    assert_eq!(pick.engine.id.0, "alt1");
+}

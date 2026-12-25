@@ -571,14 +571,14 @@ impl Policy for CacheAwarePolicy {
                     .map_or(0, |&tokens| request.input_tokens - tokens);
                 request.total_input_tokens.saturating_sub(cached)
             };
-            // A cold prefill (no usable prefix anywhere) with known replica
+            // A true cold miss (no prefix owner anywhere) with known replica
             // coordinates stripes deterministically on Router-local load alone.
-            // A remote index that returns no signal may be down rather than
-            // cold: keep the load-aware fallback there. The local tree always
-            // answers, so a missing signal only means an untokenized request,
-            // which still stripes.
+            // Rejected warm owners and silent remote indexes keep the
+            // load-aware fallback so admission pressure or an index outage
+            // still sees fresh engine load.
             if matches!(request.stage, Stage::Prefill | Stage::Plain)
                 && affinity.is_none()
+                && candidates.is_empty()
                 && pool.len() > 1
                 && (matches!(*self.source, CacheSource::Local(_)) || signal.is_some())
             {
@@ -601,7 +601,7 @@ impl Policy for CacheAwarePolicy {
                     });
                 }
             }
-            if request.stage == Stage::Prefill {
+            if request.stage == Stage::Prefill && self.config.balanced_by == BalancedBy::QueueMs {
                 if let Some(owner) = affinity {
                     let confirmed = |e: &Worker| {
                         if media_winners.iter().any(|w| w == &e.url)

@@ -330,7 +330,12 @@ async fn dispatch_once<T: Transport>(
         {
             Some(guard)
         }
-        (Some(rank), _) => Some(rank_guard(&prefill, rank, ctx.config.model.dp_rank_policy)),
+        (Some(rank), _) => Some(rank_guard(
+            ctx,
+            &prefill,
+            rank,
+            ctx.config.model.dp_rank_policy,
+        )),
         (None, _) => None,
     };
     let prefill_load_guards = (worker_load_guard, active_request_guard, prefill_rank_guard);
@@ -390,7 +395,7 @@ async fn dispatch_once<T: Transport>(
                     1,
                     request_started_at.elapsed(),
                 ),
-                decode_rank.map(|rank| rank_guard(&decode, rank, decode_policy)),
+                decode_rank.map(|rank| rank_guard(ctx, &decode, rank, decode_policy)),
             );
             let decode_leg = Leg::new(
                 dp_aware,
@@ -1016,10 +1021,14 @@ fn rank_tokens(ctx: &AppContext, worker: &Worker, policy: DpRankPolicy) -> Vec<(
         .map_or_else(Vec::new, |loads| expected_rank_tokens(worker, &loads))
 }
 
-/// Keep dispatch timestamps even during fallback so the next report can use them.
-fn rank_guard(worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
+/// Keep dispatch timestamps during transient fallback once the worker has
+/// published or advertised load, while keeping unmonitored decode workers
+/// lock-free.
+fn rank_guard(ctx: &AppContext, worker: &Worker, rank: u32, policy: DpRankPolicy) -> DpRankGuard {
     if policy == DpRankPolicy::LeastTokens
-        || (worker.mode() == WorkerMode::Decode && policy == DpRankPolicy::LeastInFlight)
+        || (worker.mode() == WorkerMode::Decode
+            && policy == DpRankPolicy::LeastInFlight
+            && ctx.engine_reported_load.has_worker(&worker.url))
     {
         worker.dp_rank_timestamped_guard(rank)
     } else {
@@ -1676,10 +1685,16 @@ mod tests {
     fn live_decode_rank_counts_only_recent_unreported_dispatches() {
         let ctx = AppContext::stub();
         let w = worker(WorkerMode::Decode, false, 2);
-        let at = Instant::now() - Duration::from_millis(600);
-        let guards = [0, 0].map(|r| rank_guard(&w, r, DpRankPolicy::LeastInFlight));
-        let now = Instant::now();
         let table = &ctx.engine_reported_load;
+        let at = Instant::now() - Duration::from_millis(600);
+        // Without any advertised or reported load, rank_guard stays lock-free.
+        let unmonitored = rank_guard(&ctx, &w, 0, DpRankPolicy::LeastInFlight);
+        assert_eq!(w.dp_rank_dispatched_since(0, at), 0);
+        drop(unmonitored);
+        table.mark_expected_rank(&w.url, 0);
+        table.mark_expected_rank(&w.url, 1);
+        let guards = [0, 0].map(|r| rank_guard(&ctx, &w, r, DpRankPolicy::LeastInFlight));
+        let now = Instant::now();
         table.set(&w.url, 0, decode_load(0), at);
         assert_eq!(
             live_decode_rank(&ctx, &worker(WorkerMode::Decode, false, 1), now),
@@ -1718,7 +1733,9 @@ mod tests {
         // 1. Uniform snapshot across 32 ranks: 3 replicas pick disjoint staggered ranks
         // shifted by `sum_num_reqs % 32`.
         let w = worker(WorkerMode::Decode, false, 32);
-        let pre_guard = rank_guard(&w, 12, DpRankPolicy::LeastInFlight);
+        let pre_ctx = make_ctx(Some((0, 3)));
+        pre_ctx.engine_reported_load.mark_expected_rank(&w.url, 12);
+        let pre_guard = rank_guard(&pre_ctx, &w, 12, DpRankPolicy::LeastInFlight);
         std::thread::sleep(Duration::from_millis(5));
         let at = Instant::now();
         let now = at + Duration::from_millis(10);
@@ -1778,7 +1795,7 @@ mod tests {
                 .set(&w.url, rank, decode_load(waiting), at);
         }
         assert_eq!(live_decode_rank(&ctx, &w, now), Some(5));
-        let _post_guard = rank_guard(&w, 5, DpRankPolicy::LeastInFlight);
+        let _post_guard = rank_guard(&ctx, &w, 5, DpRankPolicy::LeastInFlight);
         assert_ne!(live_decode_rank(&ctx, &w, Instant::now()), Some(5));
 
         // 3. Releasing a pre-existing guard after `at` decrements rank 12's score (30 - 1 = 29)

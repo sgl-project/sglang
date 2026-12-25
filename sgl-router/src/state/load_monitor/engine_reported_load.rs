@@ -638,6 +638,11 @@ impl EngineReportedLoadTable {
         self.rank_loads(worker_url, now, None).ok()
     }
 
+    /// Whether this worker has any reported or expected rank load entries.
+    pub(crate) fn has_worker(&self, worker_url: &str) -> bool {
+        self.by_rank.contains_key(worker_url) || self.expected.contains_key(worker_url)
+    }
+
     /// Live decode additionally requires dense ranks and a shorter TTL.
     pub(crate) fn rank_loads(
         &self,
@@ -648,56 +653,56 @@ impl EngineReportedLoadTable {
         if matches!(decode, Some((0..=1, _))) {
             return Err(RankLoadError::SingleRank);
         }
-        let observed: BTreeMap<u32, RankLoad> =
-            self.by_rank
-                .get(worker_url)
-                .map_or_else(BTreeMap::new, |ranks| {
-                    ranks
-                        .iter()
-                        .map(|(&rank, entry)| {
-                            let load = &entry.load;
-                            let reading = RankLoad {
-                                rank,
-                                // Queued requests hold no KV yet, so in-use tokens alone make
-                                // a rank with a deep queue look lightest.
-                                num_tokens: load
-                                    .native_cache
-                                    .as_ref()
-                                    .map_or(load.num_tokens, |native| native.num_total_tokens),
-                                num_reqs: load
-                                    .num_running_reqs
-                                    .saturating_add(load.num_waiting_reqs),
-                                at: entry.at,
-                            };
-                            (rank, reading)
-                        })
-                        .collect()
-                });
+        let Some(observed) = self.by_rank.get(worker_url) else {
+            return Err(RankLoadError::NoLoad);
+        };
         if observed.is_empty() {
             return Err(RankLoadError::NoLoad);
         }
-        // Both maps iterate rank-sorted, so `required` needs no sort.
-        let required: Vec<u32> = match self.expected.get(worker_url) {
-            Some(ranks) => ranks.iter().copied().collect(),
-            None => observed.keys().copied().collect(),
+        let to_rank_load = |rank: u32, entry: &LoadEntry| RankLoad {
+            rank,
+            // Queued requests hold no KV yet, so in-use tokens alone make
+            // a rank with a deep queue look lightest.
+            num_tokens: entry
+                .load
+                .native_cache
+                .as_ref()
+                .map_or(entry.load.num_tokens, |native| native.num_total_tokens),
+            num_reqs: entry
+                .load
+                .num_running_reqs
+                .saturating_add(entry.load.num_waiting_reqs),
+            at: entry.at,
         };
+        let expected = self.expected.get(worker_url);
+        let req_len = expected.as_ref().map_or(observed.len(), |r| r.len());
         let mut ttl = self.freshness;
         if let Some((n, max_age)) = decode {
-            if required.len() != n {
+            if req_len != n {
                 return Err(RankLoadError::IncompleteRanks);
             }
             ttl = ttl.min(max_age);
         }
         // A missing rank takes precedence even if another reading has expired.
-        let mut rows = Vec::with_capacity(required.len());
+        let mut rows = Vec::with_capacity(req_len);
         let mut stale = false;
-        for (i, rank) in required.into_iter().enumerate() {
-            if decode.is_some() && rank as usize != i {
-                return Err(RankLoadError::IncompleteRanks);
+        if let Some(expected_ranks) = expected.as_deref() {
+            for (i, &rank) in expected_ranks.iter().enumerate() {
+                if decode.is_some() && rank as usize != i {
+                    return Err(RankLoadError::IncompleteRanks);
+                }
+                let entry = observed.get(&rank).ok_or(RankLoadError::IncompleteRanks)?;
+                stale |= now.saturating_duration_since(entry.at) > ttl;
+                rows.push(to_rank_load(rank, entry));
             }
-            let row = observed.get(&rank).ok_or(RankLoadError::IncompleteRanks)?;
-            stale |= now.saturating_duration_since(row.at) > ttl;
-            rows.push(*row);
+        } else {
+            for (i, (&rank, entry)) in observed.iter().enumerate() {
+                if decode.is_some() && rank as usize != i {
+                    return Err(RankLoadError::IncompleteRanks);
+                }
+                stale |= now.saturating_duration_since(entry.at) > ttl;
+                rows.push(to_rank_load(rank, entry));
+            }
         }
         if stale {
             return Err(RankLoadError::StaleTtl);
