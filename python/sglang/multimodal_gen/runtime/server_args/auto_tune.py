@@ -78,6 +78,27 @@ def _device_capacity_gb(device_id: int) -> float | None:
     return total_gb
 
 
+def _estimate_component_resident_bytes(
+    size: tuple[int, int],
+    dtype,
+    *,
+    native_fp8: bool,
+) -> int:
+    """Estimate resident GPU weight bytes for one component.
+
+    Plain float components are loaded in dtype; on FP8-capable GPUs,
+    native 1-byte FP8 weights stay 1 byte while float weights/scales use
+    dtype.itemsize.
+    """
+    num_params, stored_bytes = size
+    if dtype is None:
+        return stored_bytes
+    fp8_params = getattr(size, "fp8_params", 0)
+    if fp8_params and native_fp8:
+        return fp8_params + (num_params - fp8_params) * dtype.itemsize
+    return num_params * dtype.itemsize
+
+
 def _uses_svdquant(nunchaku_config) -> bool:
     # still the unresolved CLI args here; _adjust_quant_config resolves them later
     if nunchaku_config is None:
@@ -1102,8 +1123,10 @@ class ServerArgsAutoTuner:
             if isinstance(args.pipeline_config, DiffusersGenericPipelineConfig)
             else None
         )
+        has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())
+        native_fp8 = self._supports_native_fp8_weights() if has_fp8 else False
         weight_bytes = 0
-        for name, (num_params, stored_bytes) in sizes.items():
+        for name, size in sizes.items():
             if name in unloaded:
                 continue
             # an explicit flag already keeps it off the GPU in main's speed
@@ -1111,7 +1134,9 @@ class ServerArgsAutoTuner:
                 continue
             # loaded in the component's configured precision, else as stored
             dtype = fallback_dtype or resolve_component_precision(args, name)
-            nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
+            nbytes = _estimate_component_resident_bytes(
+                size, dtype, native_fp8=native_fp8
+            )
             # tensor parallelism shards the DiT's linear layers across the ranks
             if is_dit_component_name(name):
                 nbytes /= tp_size
@@ -1223,14 +1248,18 @@ class ServerArgsAutoTuner:
             else None
         )
 
+        has_fp8 = any(getattr(size, "fp8_params", 0) for size in sizes.values())
+        native_fp8 = self._supports_native_fp8_weights() if has_fp8 else False
         per_component_gb: dict[str, float] = {}
-        for name, (num_params, stored_bytes) in sizes.items():
+        for name, size in sizes.items():
             if name in unloaded:
                 continue
             if args.explicit_residency_mode(name) not in (None, RESIDENT):
                 continue
             dtype = fallback_dtype or resolve_component_precision(args, name)
-            nbytes = num_params * dtype.itemsize if dtype is not None else stored_bytes
+            nbytes = _estimate_component_resident_bytes(
+                size, dtype, native_fp8=native_fp8
+            )
             if is_dit_component_name(name):
                 nbytes /= tp_size
             elif layerwise_component_matches_any_selection(name, encoders):
@@ -1377,6 +1406,22 @@ class ServerArgsAutoTuner:
             or args.dit_layerwise_offload
             or args.is_dit_layerwise_offload_selected
         )
+
+    def _supports_native_fp8_weights(self) -> bool:
+        if current_platform.is_rocm():
+            return True
+        if not current_platform.is_cuda():
+            return False
+        device_ids = list(self._local_device_ids())
+        try:
+            if not device_ids:
+                return current_platform.has_device_capability(89)
+            return all(
+                current_platform.has_device_capability(89, device_id=device_id)
+                for device_id in device_ids
+            )
+        except Exception:
+            return False
 
     def _local_device_ids(self) -> range:
         args = self.server_args
