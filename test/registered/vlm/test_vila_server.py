@@ -69,7 +69,7 @@ class TestVILA15Server(TestOpenAIMLLMServerBase):
                         .message.content
                     )
                     self.assertIsNotNone(answer)
-                    self.assertRegex(answer.lower(), rf"\b{expected}\b")
+                    self.assertRegex(answer.strip().lower(), rf"^{expected}[.!]?$")
 
 
 del TestOpenAIMLLMServerBase
