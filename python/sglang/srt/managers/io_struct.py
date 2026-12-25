@@ -1434,6 +1434,10 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     decision_layout: Optional[List[int]] = None
     initial_reasoning_state: Optional[InitialReasoningStateType] = None
 
+    # Internal identity for an opt-in cancellation retirement receipt. Append-only
+    # so existing positional IPC senders continue to decode with None here.
+    request_instance_id: Optional[str] = None
+
     def wrap_pickle_fields(self):
         self.mm_inputs = encode_object_fields(self.mm_inputs)
         self.positional_embed_overrides = encode_object_fields(
@@ -2769,6 +2773,19 @@ class PdRoleSwitchReqOutput(BaseReq, kw_only=True):
     safe_to_restore: bool = False
 
 
+class AbortRequestHttpInput(BaseReq, kw_only=True):
+    """HTTP body for cancellation; never emitted on the scheduler IPC wire."""
+
+    abort_all: bool = False
+    wait_for_retirement: bool = False
+    cancellation_id: Optional[str] = None
+    timeout_seconds: float = 1.0
+
+    def __post_init__(self):
+        if self.rid is None:
+            self.rid = ""
+
+
 class AbortReq(BaseReq, kw_only=True):
     # Whether to abort all requests
     abort_all: bool = False
@@ -2788,6 +2805,21 @@ class AbortReq(BaseReq, kw_only=True):
     def matches(self, rid: str) -> bool:
         """Whether this abort targets the request `rid`."""
         return self.abort_all or rid.startswith(self.rid)
+
+
+class CancellationRetirementReq(BaseReq, kw_only=True):
+    cancellation_id: str
+    request_instance_id: str
+    # Append-only IPC field: native callers route replies on a separate rid.
+    # HTTP callers leave this unset and use rid as the generation target.
+    target_rid: Optional[str] = None
+
+
+class CancellationRetirementOutput(BaseReq, kw_only=True):
+    cancellation_id: str
+    request_instance_id: str
+    status: Literal["retired", "unknown", "unsupported"]
+    reason: str = ""
 
 
 class EncoderDispatchErrorReq(BaseReq, kw_only=True):

@@ -365,6 +365,11 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    # Class defaults keep ordinary requests free of feature-only instance writes.
+    request_instance_id: Optional[str] = None
+    retraction_aborted: bool = False
+    decode_retirement_requested: bool = False
+    decode_retirement_drained: bool = False
     dllm_config: Optional[DllmConfig] = None
     eviction_request: Optional[Any] = None
 
@@ -421,11 +426,14 @@ class Req(ReqDllmMixin):
         session_id: Optional[str] = None,
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
+        request_instance_id: Optional[str] = None,
         *,
         bidir_prefix_len: int = -1,
     ):
         # Input and output info
         self.rid = rid
+        if request_instance_id is not None:
+            self.request_instance_id = request_instance_id
         self.cache_request_handle = CacheRequestHandle(rid=rid, attempt_id=0)
         self.origin_input_ids = origin_input_ids
         self.origin_input_ids_unpadded = (
