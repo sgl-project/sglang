@@ -75,7 +75,10 @@ def _mxfp8_quant_kernel(
         x_ptr + r[:, None].to(tl.int64) * stride_x + c[None, :], mask=mask, other=0.0
     ).to(tl.float32)
     x3 = tl.reshape(x, [BLOCK_R, G, 32])
-    amax = tl.max(tl.abs(x3), axis=2, propagate_nan=tl.PropagateNan.ALL)
+    # Triton 3.9 tl.max has no propagate_nan; NaN == NaN is false, so map NaN
+    # lanes to +inf. amax then has FP32 exponent 255 and E8M0 becomes 0xFF.
+    abs_x = tl.where(x3 == x3, tl.abs(x3), float("inf"))
+    amax = tl.max(abs_x, axis=2)
     sbyte, inv = _mx_e8m0_from_amax(amax)
     q = tl.reshape(x3 * inv[:, :, None], [BLOCK_R, G * 32])
     tl.store(

@@ -59,7 +59,10 @@ def _silu_mul_mxfp8_kernel(
         prod = gate * tl.sigmoid(gate * ALPHA) * (up + 1.0)
         prod = prod.to(tl.bfloat16).to(tl.float32)
     p3 = tl.reshape(prod, [BLOCK_R, G, 32])
-    amax = tl.max(tl.abs(p3), axis=2, propagate_nan=tl.PropagateNan.ALL)
+    # Triton 3.9 tl.max has no propagate_nan; NaN == NaN is false, so map NaN
+    # lanes to +inf. amax then has FP32 exponent 255 and E8M0 becomes 0xFF.
+    abs_p = tl.where(p3 == p3, tl.abs(p3), float("inf"))
+    amax = tl.max(abs_p, axis=2)
     if DEEPGEMM:
         amax = tl.maximum(amax, 1e-10, propagate_nan=tl.PropagateNan.ALL)
     sbyte, inv = _mx_e8m0_from_amax(amax)
