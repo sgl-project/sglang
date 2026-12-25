@@ -1,4 +1,5 @@
 import unittest
+from array import array
 from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,6 +15,7 @@ from sglang.srt.disaggregation.decode import (
     DecodeRequest,
     DecodeTransferQueue,
     _PendingPublish,
+    _ReceiveScan,
 )
 from sglang.srt.disaggregation.decode_hicache_mixin import (
     DecodePrefixMatch,
@@ -22,7 +24,7 @@ from sglang.srt.disaggregation.decode_hicache_mixin import (
 )
 from sglang.srt.disaggregation.utils import ReqToMetadataIdxAllocator
 from sglang.srt.environ import envs
-from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req import Req, ReqKvInfo
 from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
@@ -53,6 +55,42 @@ class TestDecodeQueueCleanup(CustomTestCase):
         reset_context()
         self.addCleanup(reset_context)
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
+
+    def test_receive_scan_reprices_device_takes_and_restores(self):
+        from sglang.srt.mem_cache.allocator.token import TokenToKVPoolAllocator
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        def transfer(rid, host=False):
+            req = Req(rid, "", array("q", [1, 2, 3]), SamplingParams(max_new_tokens=2))
+            return DecodeRequest(req, None, host_staged=host)
+
+        device, host = transfer("device"), transfer("host", host=True)
+        queue = _deferring_queue([])
+        move([device, host], queue.transfer_queue.queue)
+        queue.scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)
+        queue.scheduler.last_batch = None
+        queue.retracted_queue = IndexedReqList(ListKind.PD_RETRACTED)
+        move([transfer("backlog").req], queue.retracted_queue)
+        allocator = TokenToKVPoolAllocator(32, torch.float32, "cpu", None, False)
+        queue.token_to_kv_pool_allocator = allocator
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool, allocator, 2, bind_window_tails=False
+        )
+
+        with get_disagg().override(disaggregation_decode_enable_radix_cache=False):
+            scan = _ReceiveScan(queue)
+            # One device transfer reserves two tokens and the backlog needs five.
+            self.assertEqual(scan.budget().full_tokens, 25)
+            backlog = scan._load.backlog
+            for expected in (19, 13):
+                allocator.alloc(2)
+                scan.record_take(restore_tokens=2)
+                scan.device_count += 1
+                self.assertEqual(scan.budget().full_tokens, expected)
+                self.assertIs(scan._load.backlog, backlog)
+
+            host.host_staged = False
+            self.assertEqual(_ReceiveScan(queue).budget().full_tokens, 19)
 
     def test_each_request_stops_waiting_on_its_own_15th_try(self):
         """A dead prefill fails a waiting request on that request's 15th try, a

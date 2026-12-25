@@ -223,14 +223,21 @@ class _ReceiveScan:
         self.restore_tokens = queue._hicache_pending_restore_tokens()
         self.device_count = 0
         self.remaining = float("inf")
+        self._load: Optional[DecodeLoad] = None
+        self._initial_active = 0
         self._budget = None
 
     def budget(self) -> PreallocBudget:
         if self._budget is None:
-            self._budget = self.queue._admission_budget(
-                extra_reserved_reqs=self.device_count,
-                credit=self.credit,
-                restore_tokens=self.restore_tokens,
+            if self._load is None:
+                self._load = self.queue._decode_load(credit=self.credit)
+                self._initial_active = self._load.active
+            # Transfers move in bulk after the scan. Only device takes add
+            # reservations, even when a prefix lock forces another budget read.
+            self._load.active = self._initial_active + self.device_count
+            self._load.restore_tokens = self.restore_tokens
+            self._budget = self.queue.preallocator.budget(
+                self._load, clip=CLIP_MAX_NEW_TOKEN
             )
         return self._budget
 
