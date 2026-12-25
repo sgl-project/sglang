@@ -955,6 +955,23 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
     return;
   }
 
+  if constexpr (!kB200Policy) {
+    // Without the B200 column an automatic plan has no medium rows to place around the long ones (a
+    // static threshold may, and runs them as main does), so the pool takes the items in the order a
+    // shared counter hands them out.
+    __shared__ uint32_t s_num_items;
+    if (tx == 0) s_num_items = 0;
+    __syncthreads();
+    for (uint32_t i = tx; i < batch_size; i += kBlockSize) {
+      const uint32_t seq_len = seq_lens[i];
+      assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
+      if (seq_len > cluster_threshold) metadata[1 + atomicAdd(&s_num_items, 1)] = {i, seq_len};
+    }
+    __syncthreads();
+    if (tx == 0) *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_num_items};
+    return;
+  }
+
   // Compact items with seq_len > threshold into metadata[1..N], in batch order within the long and
   // the medium rows: the order decides which cluster runs which row, and so which rows share SMs,
   // so it comes from ballots and scans of the warp counts, not from a shared counter.
