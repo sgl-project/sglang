@@ -3579,6 +3579,51 @@ class ServingChatTestCase(CustomTestCase):
                     self._stream_inkling_output_in_two_chunks()
                 self._assert_streaming_created_is_stable()
 
+    def test_streaming_parallel_sampling_chunks_share_one_id(self):
+        """Every chunk of one n>1 stream carries one id, though each sample has
+        its own engine rid."""
+
+        async def mock_generate():
+            for finish_reason in (None, {"type": "stop", "matched": None}):
+                for index, rid in enumerate(("rid-sample-0", "rid-sample-1")):
+                    yield {
+                        "text": "Hi",
+                        "index": index,
+                        "meta_info": {
+                            "id": rid,
+                            "prompt_tokens": 3,
+                            "completion_tokens": 1,
+                            "cached_tokens": 0,
+                            "finish_reason": finish_reason,
+                            "output_token_logprobs": None,
+                            "output_top_logprobs": None,
+                        },
+                    }
+
+        self.tm.generate_request.return_value = mock_generate()
+        req = _user_request(n=2, stream=True, stream_options={"include_usage": True})
+        wire = self.chat.chat_wire.new_response(req, created=100)
+
+        async def run_stream(adapted_request):
+            return [
+                chunk
+                async for chunk in self.chat._generate_chat_stream(
+                    adapted_request, req, self.fastapi_request, wire=wire
+                )
+            ]
+
+        with patch(
+            "sglang.srt.entrypoints.openai.serving_chat.generate_chat_conv"
+        ) as conv_mock:
+            adapted_request, _ = self._adapt_with_mock_prompt(req, conv_mock)
+            chunks = get_or_create_event_loop().run_until_complete(
+                run_stream(adapted_request)
+            )
+
+        parsed = self._parse_chunks(chunks)
+        self.assertTrue(any(chunk.get("usage") for chunk in parsed))
+        self.assertEqual({chunk["id"] for chunk in parsed}, {"rid-sample-0"})
+
     def _stream_inkling_output_in_two_chunks(self):
         from sglang.srt.parser.inkling_renderer import load_tml_renderers
 
