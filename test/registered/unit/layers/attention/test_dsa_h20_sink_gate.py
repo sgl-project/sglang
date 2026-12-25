@@ -144,7 +144,8 @@ def test_flashmla_sparse_dispatch(heads, width, kv_dtype, sink, expected):
         return q_all.new_zeros(*q_all.shape[:2], v_head_dim)
 
     with patch(
-        "sglang.srt.layers.attention.dsa_backend.forward_h20_sink_small_heads",
+        "sglang.srt.layers.attention.dsa.dsa_backend_fused_qpad."
+        "forward_h20_sink_small_heads",
         side_effect=fake_h20_route,
     ):
         q = torch.zeros(4, heads, 576, dtype=torch.bfloat16)
