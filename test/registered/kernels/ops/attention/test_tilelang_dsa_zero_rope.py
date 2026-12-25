@@ -3,6 +3,7 @@
 import inspect
 import itertools
 import math
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -160,15 +161,23 @@ class TestPackedRowInference(CustomTestCase):
         self.assertEqual(configs[0].num_stages, 3)
 
     def test_query_strides_are_runtime_arguments(self):
-        from sglang.kernels.ops.attention.dsa import (
-            triton_sparse_mla,
-            triton_sparse_mla_decode,
-        )
+        import triton.language as tl
 
-        for module in (triton_sparse_mla, triton_sparse_mla_decode):
-            source = inspect.getsource(module)
+        from sglang.kernels.ops.attention.dsa import triton_sparse_mla
+
+        for kernel in (
+            triton_sparse_mla._sparse_mla_fwd_split_dim_kernel,
+            triton_sparse_mla._sparse_mla_fused_kernel,
+            triton_sparse_mla._sparse_mla_split_k_kernel,
+        ):
+            raw_fn = kernel
+            while hasattr(raw_fn, "fn"):
+                raw_fn = raw_fn.fn
+            params = inspect.signature(raw_fn).parameters
             for stride in ("STRIDE_QN_T", "STRIDE_QN_H", "STRIDE_QR_T", "STRIDE_QR_H"):
-                self.assertNotIn(f"{stride}: tl.constexpr", source)
+                self.assertIn(stride, params)
+                self.assertIsNot(params[stride].annotation, tl.constexpr)
+                self.assertNotEqual(params[stride].annotation, "tl.constexpr")
 
     def test_tilelang_remains_an_explicit_tilelang_path(self):
         from sglang.srt.layers.attention.dsa.dsa_backend_kpool import (
@@ -176,9 +185,33 @@ class TestPackedRowInference(CustomTestCase):
         )
         from sglang.srt.layers.attention.dsa_backend import DeepseekSparseAttnBackend
 
-        source = inspect.getsource(DeepseekSparseAttnBackend._forward_tilelang)
-        self.assertIn("tilelang_sparse_fwd", source)
-        self.assertNotIn("triton_sparse_mla", source)
+        captured = {}
+        sentinel = torch.arange(2 * 16 * 512, dtype=torch.bfloat16).view(1, 2, 16, 512)
+
+        def fake_tilelang_sparse_fwd(**kwargs):
+            captured.update(kwargs)
+            return sentinel
+
+        q_all = torch.zeros(2, 16, 512, dtype=torch.bfloat16)
+        kv_cache = torch.zeros(4, 1, 512, dtype=torch.bfloat16)
+        page_table_1 = torch.zeros(2, 2051, dtype=torch.int32)
+        fake_mod = SimpleNamespace(tilelang_sparse_fwd=fake_tilelang_sparse_fwd)
+        with patch.dict(
+            sys.modules,
+            {"sglang.kernels.ops.attention.dsa.tilelang_kernel": fake_mod},
+        ):
+            out = DeepseekSparseAttnBackend._forward_tilelang(
+                SimpleNamespace(),
+                q_all=q_all,
+                kv_cache=kv_cache,
+                v_head_dim=512,
+                page_table_1=page_table_1,
+                sm_scale=0.125,
+            )
+
+        self.assertTrue(torch.equal(out, sentinel.squeeze(0)))
+        self.assertEqual(captured["indices"].shape, (2, 1, 2112))
+        self.assertTrue((captured["indices"][..., 2051:] == -1).all())
 
         topk_indices = torch.empty(1, 2051, device="meta", dtype=torch.int32)
         supported = SimpleNamespace(
