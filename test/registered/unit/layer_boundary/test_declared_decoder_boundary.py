@@ -295,7 +295,10 @@ class TestTheAttentionOutputDecidesItsSum(CustomTestCase):
                 "attention_tensor_model_parallel_all_reduce",
                 lambda x: reduced.append(x) or 2 * x,
             ),
-            patch_communicator("dp_gather", lambda h, fb, cp_shard_counts=None: h),
+            patch_communicator(
+                "dp_gather",
+                lambda h, fb, cp_shard_counts=None, *, attn_tp_replicated=False: h,
+            ),
             patch_communicator(
                 "get_parallel", lambda: parallel_of(attn_dp=2, attn_tp=2)
             ),
@@ -435,6 +438,10 @@ class TestBranchRows(CustomTestCase):
         def dp_gather(h):
             return torch.cat([h, h + 100])
 
+        def gather_rows(h, fb, *, attn_tp_replicated=False):
+            self.assertEqual(attn_tp_replicated, rows == self.local)
+            return dp_gather(h)
+
         def dp_scatter(h):
             return h[: len(h) // 2]
 
@@ -444,7 +451,7 @@ class TestBranchRows(CustomTestCase):
         value = torch.arange(4.0).view(4, 1)
         with (
             patch_communicator("attn_tp_gather", tp_gather),
-            patch_communicator("dp_gather", lambda h, fb: dp_gather(h)),
+            patch_communicator("dp_gather", gather_rows),
             patch_communicator("to_dp_local", lambda step, fb, h: dp_scatter(h)),
             patch_communicator(
                 "get_parallel",
@@ -453,6 +460,7 @@ class TestBranchRows(CustomTestCase):
         ):
             for rows, to, expected in (
                 (self.local, self.full, dp_gather(tp_gather(value))),
+                (self.attention, self.full, dp_gather(value)),
                 (self.local, self.attention, tp_gather(value)),
                 (self.attention, self.local, tp_cut(value)),
                 (self.full, self.attention, dp_scatter(value)),
@@ -550,7 +558,13 @@ class Group:
 
 
 def fake_dp_gather(
-    global_tokens, local_tokens, forward_batch, cp_shard_counts=None, *, is_partial
+    global_tokens,
+    local_tokens,
+    forward_batch,
+    cp_shard_counts=None,
+    *,
+    is_partial,
+    attn_tp_replicated=False,
 ):
     state = WORLD[0].state()
     global_tokens.zero_()
