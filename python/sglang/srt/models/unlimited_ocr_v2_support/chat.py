@@ -35,7 +35,6 @@ from sglang.srt.entrypoints.openai.protocol import (
 from sglang.srt.entrypoints.openai.sse_utils import build_sse_content
 from sglang.srt.entrypoints.openai.usage_processor import UsageProcessor
 from sglang.srt.entrypoints.openai.utils import should_include_usage
-from sglang.srt.environ import envs
 from sglang.srt.managers.tokenizer_manager import TokenizerManager
 from sglang.srt.models.unlimited_ocr_v2_support import (
     document_prefetch as uocr_doc_prefetch,
@@ -885,9 +884,6 @@ class ChatDocSplitter:
                 "doc-split requires a positive token budget"
             )
         progress = _SplitProgress(remaining_tokens=int(original_max_tokens))
-        prefetch = (
-            envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.get() and doc_reuse_id is not None
-        )
         pending = None
         try:
             for bi, (lo, hi, emit_from) in enumerate(plan):
@@ -918,7 +914,7 @@ class ChatDocSplitter:
                     task = asyncio.ensure_future(self._handle_window(sub, raw_request))
                 # 2. send the successor before awaiting this window's response
                 expected_predecessor = None
-                if prefetch and bi + 1 < len(plan):
+                if doc_reuse_id is not None and bi + 1 < len(plan):
                     if isinstance(self._tokenizer_manager, TokenizerManager):
                         self._tokenizer_manager.expect_predecessor_dispatch(sub_rid)
                         expected_predecessor = sub_rid
@@ -1084,9 +1080,6 @@ class ChatDocSplitter:
             doc_reuse_id=doc_reuse_id,
             rids=rids,
         )
-        prefetch = (
-            envs.SGLANG_ENABLE_UOCR_DOC_PREFETCH.get() and doc_reuse_id is not None
-        )
         current = pending = None
         try:
             pending = open_window(bi=0, remaining=totals.remaining)
@@ -1098,7 +1091,7 @@ class ChatDocSplitter:
                 has_next = bi + 1 < len(plan)
                 try:
                     async for delta in chunks:
-                        if prefetch and has_next and pending is None:
+                        if doc_reuse_id is not None and has_next and pending is None:
                             pending = open_window(
                                 bi=bi + 1, remaining=totals.remaining, after=rids[-1]
                             )
