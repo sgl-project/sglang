@@ -1688,7 +1688,9 @@ def fastsafetensors_weights_iterator(
     from packaging.version import Version
 
     try:
-        fb_close_safe = Version(importlib.metadata.version("fastsafetensors")) >= Version("0.5.0")
+        fb_close_safe = Version(
+            importlib.metadata.version("fastsafetensors")
+        ) >= Version("0.5.0")
     except importlib.metadata.PackageNotFoundError:
         fb_close_safe = True
 
