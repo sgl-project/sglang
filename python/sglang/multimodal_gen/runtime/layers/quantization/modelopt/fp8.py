@@ -23,6 +23,7 @@ from typing import Any, Dict, List, Optional
 import torch
 from torch.distributed.tensor import DTensor, distribute_tensor
 
+from sglang.kernels.ops.quantization.fp8_kernel import scaled_fp8_quant
 from sglang.multimodal_gen.runtime.layers.linear import (
     LinearMethodBase,
     UnquantizedLinearMethod,
@@ -31,17 +32,105 @@ from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config impor
     QuantizationConfig,
     QuantizeMethodBase,
 )
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.models.parameter import (
     ModelWeightParameter,
     PerTensorScaleParameter,
 )
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
+    apply_fp8_linear_bmm_flashinfer,
     cutlass_fp8_supported,
+    flashinfer_per_tensor_fp8_supported,
 )
 from sglang.srt.layers.quantization.utils import convert_to_channelwise
+from sglang.srt.runtime_context import get_platform
+from sglang.srt.utils.custom_op import register_custom_op
 
 logger = logging.getLogger(__name__)
+
+
+def _can_use_pertensor_fp8_bmm(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    input_scale: torch.Tensor,
+    logical_widths: List[int],
+) -> bool:
+    n, k = weight.shape
+    if (
+        not get_platform().is_sm120
+        or not flashinfer_per_tensor_fp8_supported()
+        or weight.dtype != torch.float8_e4m3fn
+        or k % 16 != 0
+        or n % 16 != 0
+    ):
+        return False
+    w, a = (
+        (s.full_tensor() if isinstance(s, DTensor) else s).reshape(-1)
+        for s in (weight_scale, input_scale)
+    )
+    return bool(
+        w.numel() in (1, len(logical_widths))
+        and a.numel() > 0
+        and (torch.isfinite(w) & (w > 0) & (w == w[0])).all()
+        and (torch.isfinite(a) & (a > 0)).all()
+    )
+
+
+@register_custom_op(
+    op_name="diffusion_static_quant_fp8",
+    mutates_args=[],
+    fake_impl=lambda x, input_scale: x.new_empty(x.shape, dtype=torch.float8_e4m3fn),
+)
+def _diffusion_static_quant_fp8(
+    x: torch.Tensor,
+    input_scale: torch.Tensor,
+) -> torch.Tensor:
+    if x.shape[0] == 0:
+        return x.new_empty(x.shape, dtype=torch.float8_e4m3fn)
+    # Align inside the custom_op boundary so torch.compile handles misaligned slices.
+    if x.data_ptr() % 16 != 0:
+        x = x.clone()
+    return scaled_fp8_quant(x, input_scale)[0]
+
+
+def _apply_pertensor_fp8_bmm(
+    layer: torch.nn.Module,
+    x: torch.Tensor,
+    bias: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    # Unwrap BasevLLMParameter subclasses so custom_op takes its eager fast path.
+    unwrap = not torch.compiler.is_compiling() and not torch.is_grad_enabled()
+    weight = layer.weight.data if unwrap else layer.weight
+    weight_scale = layer.weight_scale.data if unwrap else layer.weight_scale
+    input_scale = layer.input_scale.data if unwrap else layer.input_scale
+    if weight_scale.ndim:
+        weight_scale = weight_scale.reshape(-1)[0]
+    output_dtype = (
+        getattr(layer, "params_dtype", None)
+        or getattr(layer, "orig_dtype", None)
+        or torch.bfloat16
+    )
+    if (
+        x.dtype in (torch.bfloat16, torch.float16)
+        and x.is_cuda
+        and not is_batch_invariant_mode_enabled()
+    ):
+        output_dtype = x.dtype
+        x = _diffusion_static_quant_fp8(x.view(-1, x.shape[-1]), input_scale).view(
+            x.shape
+        )
+    return apply_fp8_linear_bmm_flashinfer(
+        input=x,
+        weight=weight,
+        weight_scale=weight_scale,
+        input_scale=input_scale,
+        bias=bias,
+        pre_quant_output_dtype=output_dtype,
+    )
 
 
 class ModelOptFp8Config(QuantizationConfig):
@@ -191,6 +280,9 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             raise ValueError("FP8 weight_scale values must be finite and positive.")
 
         has_shard_scales = scales.numel() == len(layer.logical_widths) > 1
+        layer.use_flashinfer_bmm = _can_use_pertensor_fp8_bmm(
+            weight, scales, layer.input_scale, layer.logical_widths
+        )
         if self.cutlass_fp8_supported:
             # CUTLASS accepts per-channel scales; keep each shard's bytes and scale.
             weight_scale = convert_to_channelwise(
@@ -209,6 +301,9 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
                     )
                 weight = weight.to(torch.float32).mul_(scale_ratio).to(weight.dtype)
 
+        if layer.use_flashinfer_bmm and not weight.is_contiguous():
+            weight = weight.contiguous()
+
         # Transpose weight to [in, out] column-major layout for
         # apply_fp8_linear / CUTLASS fp8_scaled_mm. Do not call .contiguous();
         # the kernel requires column-major stride.
@@ -224,6 +319,9 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        x = x.contiguous()
+        if layer.use_flashinfer_bmm and request_allows_lossless():
+            return _apply_pertensor_fp8_bmm(layer, x, bias)
         return apply_fp8_linear(
             input=x,
             weight=layer.weight,
@@ -231,4 +329,5 @@ class ModelOptFp8LinearMethod(LinearMethodBase):
             input_scale=layer.input_scale,
             bias=bias,
             cutlass_fp8_supported=self.cutlass_fp8_supported,
+            pre_quant_output_dtype=getattr(layer, "params_dtype", None),
         )
