@@ -527,6 +527,30 @@ class TestSRTEndpoint(CustomTestCase):
             send_and_check_cached_tokens(range(0, 11000)), align_down(10000)
         )
 
+    def test_cache_tokens_parallel_sampling(self):
+        """With n > 1 every sample reports the prompt's cache hit from before
+        the request, not the prefix its own warmup cached."""
+        for _ in range(2):
+            time.sleep(1)
+            response = requests.post(self.base_url + "/flush_cache")
+            assert response.status_code == 200
+
+        page_size = requests.get(self.base_url + "/server_info").json().get("page_size")
+        page_size = page_size or 1
+
+        def samples_cached_tokens():
+            response = requests.post(
+                self.base_url + "/generate",
+                json={
+                    "input_ids": list(range(0, 100)),
+                    "sampling_params": {"n": 2, "max_new_tokens": 1},
+                },
+            )
+            return [out["meta_info"]["cached_tokens"] for out in response.json()]
+
+        self.assertEqual(samples_cached_tokens(), [0, 0])
+        self.assertEqual(samples_cached_tokens(), [99 // page_size * page_size] * 2)
+
     def test_get_server_info(self):
         response = requests.get(self.base_url + "/server_info")
         response_json = response.json()
@@ -895,6 +919,10 @@ class TestRustServerEndpoint(TestSRTEndpoint):
 
     @unittest.skip(f"/flush_cache endpoint + cached_tokens meta {_RUST_TODO}")
     def test_cache_tokens(self):
+        pass
+
+    @unittest.skip(f"/flush_cache endpoint + cached_tokens meta {_RUST_TODO}")
+    def test_cache_tokens_parallel_sampling(self):
         pass
 
     @unittest.skip(f"token_ids_logprob_rows request field {_RUST_TODO}")
