@@ -1028,12 +1028,12 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._draft_greedy_rank_index_buf: Optional[torch.Tensor] = None
         self._draft_greedy_selected_ids_buf: Optional[torch.Tensor] = None
         self._draft_greedy_index_cap: int = 0
-        self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu()
+        self._use_fused_kv_materialize = is_cuda() or is_hip() or is_xpu() or _is_npu
         self._fused_kv_helper: Optional[object] = None
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
-        supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
+        supports_gpu_triton = is_cuda() or is_hip() or is_xpu() or _is_npu
         self._use_triton_prepare_block = supports_gpu_triton
         self._use_triton_accept_bonus = supports_gpu_triton
         # The legacy compact-rebuild path host-syncs twice per step (masked
@@ -1938,6 +1938,15 @@ class DFlashWorkerV2(BaseSpecWorker):
                     fused_disable_reason = (
                         "non-unit v_scale is not supported for fused KV path: "
                         f"layer={layer_idx}, v_scale={v_scale}"
+                    )
+                    break
+                draft_v_scale = getattr(attn, "v_scale", None)
+                if draft_v_scale is not None and not math.isclose(
+                    float(draft_v_scale), 1.0
+                ):
+                    fused_disable_reason = (
+                        "non-unit draft attention value scale is not supported for "
+                        f"fused KV path: layer={layer_idx}, v_scale={draft_v_scale}"
                     )
                     break
 

@@ -595,6 +595,12 @@ class DFlashAttention(nn.Module):
         return k_by_head.view_as(k)
 
     def apply_k_rope(self, positions: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        if _is_npu and k.dim() == 2:
+            # Ascend fused_rope_qk_mqa expects 3D [tokens, num_heads, head_dim].
+            k_3d = k.view(-1, self.num_kv_heads, self.head_dim)
+            dummy_q = k_3d.new_empty(k_3d.shape)
+            _, k_3d = self.rotary_emb(positions, dummy_q, k_3d)
+            return k_3d.view_as(k)
         # Match K shape so RoPE kernel head-count check passes on all backends.
         dummy_q = k.new_empty(k.shape)
         _, k = self.rotary_emb(positions, dummy_q, k)
@@ -927,8 +933,11 @@ class DFlashGroupedConv(nn.Module):
         )
 
     def _convolve(self, hidden_states, delta, side: int) -> torch.Tensor:
-        # NVIDIA only: the Triton kernel is not validated on ROCm.
-        if _is_cuda and hidden_states.is_cuda and hidden_states.dim() == 2:
+        # NVIDIA and Ascend NPU: the Triton kernel is not validated on ROCm.
+        if (
+            (_is_cuda and hidden_states.is_cuda)
+            or (_is_npu and hidden_states.device.type == "npu")
+        ) and hidden_states.dim() == 2:
             return dflash_grouped_conv(
                 hidden_states=hidden_states,
                 delta=delta,
@@ -2306,7 +2315,7 @@ class CandidateSelector(nn.Module):
         """Walk one path, with q over the K candidates for the verify. greedy_mask
         rows take the argmax, selected rather than branched, so one captured graph
         serves greedy and sampling batches alike."""
-        if scores.is_cuda:
+        if scores.is_cuda or scores.device.type == "npu":
             return selector_walk_triton(
                 candidate_ids=candidate_ids,
                 scores=scores,
