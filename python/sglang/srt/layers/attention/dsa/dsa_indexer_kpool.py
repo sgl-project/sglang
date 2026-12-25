@@ -41,12 +41,6 @@ from sglang.srt.utils import (
     is_npu,
 )
 
-if is_cuda():
-    try:
-        import deep_gemm
-    except ImportError as e:
-        deep_gemm = e
-
 if is_npu():
     try:
         import custom_ops  # noqa: F401
@@ -209,6 +203,8 @@ class IndexerKPool(MultiPlatformOp):
             self.compress_gate_stream = torch.cuda.Stream()
 
         if is_cuda():
+            import deep_gemm
+
             self.sm_count = deep_gemm.get_num_sms()
             self.half_device_sm_count = ceil_align(self.sm_count // 2, 8)
 
@@ -941,6 +937,8 @@ class IndexerKPool(MultiPlatformOp):
                 ).contiguous()
             pool_schedule_metadata = plan.pool_schedule_metadata
             if pool_schedule_metadata is None and build_schedule_metadata:
+                import deep_gemm
+
                 pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
                     pool_context_lens.clamp(min=1), blocksize, self.sm_count
                 )
@@ -981,6 +979,8 @@ class IndexerKPool(MultiPlatformOp):
 
         pool_context_lens = pool_seqlens.contiguous().view(-1, 1)
         if pool_schedule_metadata is None and build_schedule_metadata:
+            import deep_gemm
+
             pool_schedule_metadata = deep_gemm.get_paged_mqa_logits_metadata(
                 pool_context_lens.clamp(min=1), blocksize, self.sm_count
             )
@@ -1066,6 +1066,8 @@ class IndexerKPool(MultiPlatformOp):
                     clean_logits=clean_logits,
                 )
             return logits
+
+        import deep_gemm
 
         return deep_gemm.fp8_mqa_logits(
             q_fp8, (k_fp8, k_scale), weights, starts, ends, clean_logits=clean_logits
@@ -1187,6 +1189,8 @@ class IndexerKPool(MultiPlatformOp):
                 clean_logits=False,
             )
         else:
+            import deep_gemm
+
             logits = deep_gemm.fp8_paged_mqa_logits(
                 q_fp8.unsqueeze(1),
                 kv_cache_fp8,
