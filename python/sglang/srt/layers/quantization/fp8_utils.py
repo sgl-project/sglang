@@ -1651,15 +1651,17 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
 
     output_shape = [*input.shape[:-1], weight.shape[0]]
     num_tokens = input_2d.shape[0]
+    # FlashInfer runs CUTLASS M <= 32 on a small-batch kernel that takes any M;
+    # the SM100 kernel above it rejects M % 4 != 0 (e.g. M = 1025).
+    row_alignment = 4 if num_tokens > 32 else 1
 
     # TRTLLM uses the existing SGLang column-major scale layout.
-    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m) and rejects some
-    # M % 4 != 0 (e.g. M = 1025), so it runs on rows padded to a multiple of 4.
+    # CUTLASS with scale_major_mode="MN" expects (k//block_k, m).
     if input_scale is None:
         if backend == "cutlass":
             # Column-major scales: the transpose is the (k//block_k, m) layout.
             q_input, x_scale = sglang_per_token_group_quant_fp8_row_padded(
-                input_2d, block_size[1]
+                input_2d, block_size[1], row_alignment=row_alignment
             )
             x_scale = x_scale.t()
         else:
@@ -1681,7 +1683,7 @@ def flashinfer_gemm_w8a8_block_fp8_linear_with_fallback(
         else:
             # One copy, straight into the (k // block_k, m) layout CUTLASS reads.
             q_input, x_scale = input_2d, input_scale.t()
-            row_pad = ceil_align(num_tokens, 4) - num_tokens
+            row_pad = ceil_align(num_tokens, row_alignment) - num_tokens
             if row_pad:
                 q_input = torch.nn.functional.pad(q_input, (0, 0, 0, row_pad))
                 x_scale = torch.nn.functional.pad(x_scale, (0, row_pad), value=1.0)
