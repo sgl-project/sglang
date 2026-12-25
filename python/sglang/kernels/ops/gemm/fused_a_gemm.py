@@ -151,14 +151,21 @@ def fp8_small_m_eligible(layer: torch.nn.Module, weight_block_size: list[int]) -
     return scale.dtype == torch.int32 and tuple(scale.shape) == (n, (k + 511) // 512)
 
 
-def fp8_small_m_linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
-    weight = layer.weight
-    max_tokens = (
-        8
-        if _DEVICE_SM == 103
+def fp8_small_m_max_tokens(layer: torch.nn.Module) -> int:
+    """Maximum token count routed to :func:`fp8_small_m_linear` for ``layer``."""
+    weight = getattr(layer, "weight", None)
+    if (
+        weight is not None
+        and weight.ndim == 2
+        and _DEVICE_SM == 103
         and (weight.shape[0], weight.shape[1]) in _SM103_FP8_SMALL_M_8_SHAPES
-        else _FP8_MAX_TOKENS
-    )
+    ):
+        return 8
+    return _FP8_MAX_TOKENS
+
+
+def fp8_small_m_linear(layer: torch.nn.Module, x: torch.Tensor) -> torch.Tensor | None:
+    max_tokens = fp8_small_m_max_tokens(layer)
     if (
         x.ndim != 2
         or not 1 <= x.shape[0] <= max_tokens
