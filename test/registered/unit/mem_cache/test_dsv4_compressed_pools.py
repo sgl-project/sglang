@@ -518,6 +518,203 @@ class TestV41KVPoolLayouts(CustomTestCase):
         ):
             self.assertIs(actual, expected)
 
+    def _build_host_stack(self, pool, *, hicache_size, hicache_ratio=None, drafts=()):
+        """Build the real DSV4 host stack on CPU; return (group, host bytes)."""
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+        from sglang.srt.mem_cache.memory_pool_host import (
+            DeepSeekV4PagedHostPool,
+            DeepSeekV4StateHostPool,
+        )
+
+        params = SimpleNamespace(
+            page_size=PAGE_SIZE,
+            token_to_kv_pool_allocator=SimpleNamespace(
+                size_full=FULL_SIZE,
+                swa_attn_allocator=SimpleNamespace(
+                    alloc=lambda n: None, free=lambda indices: None
+                ),
+            ),
+            mtp_draft_device_pools=tuple(drafts),
+            sidecar_draft_device_pools=(),
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        memory = SimpleNamespace(
+            hicache_mem_layout="layer_first",
+            hicache_write_policy="write_through",
+            hicache_io_backend="kernel",
+            hicache_host_memory_mode="cache",
+            hicache_size=hicache_size,
+            hicache_ratio=hicache_ratio,
+        )
+        with (
+            patch.object(assembler, "get_memory", return_value=memory),
+            patch.object(assembler, "_get_allocator_type", return_value="default"),
+            patch.object(
+                assembler,
+                "DeepSeekV4PagedHostPool",
+                partial(DeepSeekV4PagedHostPool, pin_memory=False),
+            ),
+            patch.object(
+                assembler,
+                "DeepSeekV4StateHostPool",
+                partial(DeepSeekV4StateHostPool, pin_memory=False),
+            ),
+            patch.object(assembler, "HybridCacheController"),
+        ):
+            group, _ = assembler.build_deepseek_v4_hicache_stack(
+                params=params,
+                kvcache=pool,
+                load_cache_event=None,
+                storage_backend=None,
+            )
+        host_bytes = 0
+        for entry in group.entries:
+            buffers = entry.host_pool.kv_buffer
+            if buffers is None:
+                continue
+            for buffer in buffers if isinstance(buffers, list) else [buffers]:
+                host_bytes += buffer.numel() * buffer.element_size()
+        return group, host_bytes
+
+    def _v4_pool_with_every_region(self):
+        return self.make_pool(
+            [0, 4, 128, 4],
+            [],
+            KVLayout.V4,
+            c4_size=FULL_SIZE // 4,
+            c128_size=FULL_SIZE // 128,
+            c4_state_pool_size=16,
+            c128_state_pool_size=16,
+        )
+
+    def test_hicache_size_bounds_every_dsv4_host_pool(self):
+        """--hicache-size counts every host pool: SWA, C4 (KV, indexer, state),
+        C128 and the V4.1 shared C1/C2 regions."""
+        for name, pool in (
+            ("v4 c4/c128", self._v4_pool_with_every_region()),
+            ("v41 c1/c2", self.make_pool([0, 2, 2, 1, 1, 2], [1, 3, 5], KVLayout.V41)),
+        ):
+            _, unit_bytes = self._build_host_stack(
+                pool, hicache_size=0, hicache_ratio=1
+            )
+            for pages in (1, 3, 7):
+                size_gb = pages * unit_bytes / 4 / 1e9
+                with (
+                    self.subTest(pool=name, pages=pages),
+                    patch(
+                        "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler."
+                        "sync_fixed_hicache_size",
+                        side_effect=lambda size, host_size: size,
+                    ),
+                ):
+                    group, host_bytes = self._build_host_stack(
+                        pool, hicache_size=size_gb
+                    )
+                    self.assertLessEqual(host_bytes, size_gb * 1e9)
+                    # One page under the budget would still be a whole page.
+                    self.assertGreater(host_bytes, size_gb * 1e9 - unit_bytes / 4)
+
+    def test_hicache_size_keeps_the_ratio_proportions(self):
+        """Every pool gets the page count --hicache-ratio would give for the
+        same total, so FULL, SWA and C128 pages stay in step."""
+        from sglang.srt.mem_cache.hicache_storage import PoolName
+
+        pool = self._v4_pool_with_every_region()
+        by_ratio, ratio_bytes = self._build_host_stack(
+            pool, hicache_size=0, hicache_ratio=0.5
+        )
+        with patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler."
+            "sync_fixed_hicache_size",
+            side_effect=lambda size, host_size: size,
+        ):
+            by_size, size_bytes = self._build_host_stack(
+                pool, hicache_size=ratio_bytes / 1e9
+            )
+        self.assertEqual(size_bytes, ratio_bytes)
+        for name in (
+            PoolName.SWA,
+            PoolName.DEEPSEEK_V4_C4,
+            PoolName.DEEPSEEK_V4_C4_STATE,
+            PoolName.DEEPSEEK_V4_C128,
+        ):
+            self.assertEqual(
+                by_size.entry_map[name].host_pool.num_host_pages,
+                by_ratio.entry_map[name].host_pool.num_host_pages,
+            )
+
+    def test_hicache_size_too_small_for_one_page_says_how_much_is_needed(self):
+        pool = self._v4_pool_with_every_region()
+        with patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler."
+            "sync_fixed_hicache_size",
+            side_effect=lambda size, host_size: size,
+        ):
+            with self.assertRaisesRegex(ValueError, "holds no DeepSeek V4 host page"):
+                self._build_host_stack(pool, hicache_size=1e-12)
+
+    def test_hicache_size_counts_packed_draft_layers(self):
+        """Packed draft SWA layers share the target's SWA host pool, so their
+        bytes come out of the same --hicache-size."""
+        pool = self.make_pool([0] * 5, [], KVLayout.V41, start_layer=1, end_layer=4)
+        draft = self.make_pool([0, 0], [], KVLayout.V41)
+        _, unit_bytes = self._build_host_stack(
+            pool, hicache_size=0, hicache_ratio=1, drafts=(draft,)
+        )
+        with patch(
+            "sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler."
+            "sync_fixed_hicache_size",
+            side_effect=lambda size, host_size: size,
+        ):
+            _, host_bytes = self._build_host_stack(
+                pool, hicache_size=unit_bytes / 2 / 1e9, drafts=(draft,)
+            )
+        self.assertLessEqual(host_bytes, unit_bytes / 2)
+        self.assertGreater(host_bytes, 0)
+
+    def test_hicache_size_page_counts_are_exact_integers(self):
+        """The page counts come from integer math: a float ratio round trip
+        turns 1 host page of 49 device pages into 0."""
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
+
+        for device_full, device_swa, separate_c128 in (
+            (49, 98, False),
+            (4000, 977, True),
+        ):
+            with (
+                self.subTest(device_full=device_full),
+                patch.object(
+                    assembler, "_dsv4_host_bytes_per_page", return_value=(1, 1, 1)
+                ),
+                patch.object(
+                    assembler,
+                    "sync_fixed_hicache_size",
+                    side_effect=lambda size, host_size: size,
+                ),
+            ):
+                target = 1 if device_full == 49 else 1001
+                total = device_full + device_swa + device_full * separate_c128
+                full, swa, c128 = assembler._deepseek_v4_hicache_size_pages(
+                    params=None,
+                    kvcache=None,
+                    infos={},
+                    page_size=PAGE_SIZE,
+                    # Bytes are 1 per page, so the GB budget buys `target`
+                    # FULL pages plus their SWA and C128 share.
+                    hicache_size=(target + 0.5) * total / device_full / 1e9,
+                    device_full_pages=device_full,
+                    device_swa_pages=device_swa,
+                    device_c128_pages=device_full if separate_c128 else 0,
+                    separate_c128=separate_c128,
+                    num_draft_swa_layers=0,
+                )
+                self.assertEqual(full, target)
+                self.assertEqual(swa, device_swa * target // device_full)
+                self.assertEqual(c128, target)
+
     def test_pd_layout_names_the_arrangement(self):
         """Prefill and decode servers must refuse to pair the two arrangements:
         their pages have the same size, so a mismatch would read garbage."""
