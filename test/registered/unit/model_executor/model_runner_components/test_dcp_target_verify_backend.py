@@ -114,6 +114,7 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
         moe_runner_backend="auto",
         is_draft_worker=False,
         pp_deep_gemm_warmup=False,
+        graph_persistence=False,
     ):
         graph_config = with_phase(
             default_cuda_graph_config(), Phase.DECODE, backend=decode_graph_backend
@@ -163,6 +164,10 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
                 return_value=exec_,
             ),
             patch(f"{autotune}.get_exec", return_value=exec_),
+            patch(
+                f"{autotune}.get_foundry_adapter",
+                return_value=SimpleNamespace(enabled=graph_persistence),
+            ),
             patch(
                 "sglang.srt.configs.model_execution.draft_moe_backend_names",
                 return_value=(moe_runner_backend, "none"),
@@ -222,6 +227,15 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
                     spec_algorithm=spec_algorithm,
                     moe_runner_backend="flashinfer_cutlass",
                 )
+
+    def test_prefill_worker_with_graph_persistence_runs_no_decode_autotune(self):
+        """Graph persistence skips the FlashInfer tuning pass, so a PD prefill
+        worker that would otherwise autotune with a DECODE forward runs none."""
+        self._assert_allowed(
+            disaggregation_mode="prefill",
+            moe_runner_backend="flashinfer_cutlass",
+            graph_persistence=True,
+        )
 
     def test_prefill_draft_autotunes_only_inside_its_decode_graph_capture(self):
         """An MLA draft with flashinfer_cutlass MoE autotunes only while it
