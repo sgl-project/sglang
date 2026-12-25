@@ -282,6 +282,8 @@ _EXPORTS: dict[str, str] = {
     "prebuild_copy_head_groups": "layout.head_group_copy_triton",
     "fused_qknorm_rope_out_of_place": "rope.qknorm_rope_jit",
     "fused_qknorm_rope_out_of_place_qkv": "rope.qknorm_rope_jit",
+    "can_use_fused_joint_qkv_qknorm_rope": "rope.joint_qkv_qknorm_rope_jit",
+    "fused_joint_qkv_qknorm_rope": "rope.joint_qkv_qknorm_rope_jit",
     "vdn_delta_factors": "attention.vdn_delta_factors_jit",
     "can_use_vdn_delta_factors": "attention.vdn_delta_factors_jit",
     "vdn_temporal_conv_act": "attention.vdn_linear_branch_triton",
@@ -591,6 +593,7 @@ _register("fused_bigdn_func", KernelBackend.TRITON, op="bigdn")
 for _symbol in (
     "fused_qknorm_rope_out_of_place",
     "fused_qknorm_rope_out_of_place_qkv",
+    "fused_joint_qkv_qknorm_rope",
     "qknorm_complex_rope_cuda",
     "qknorm_complex_rope_pack_",
     "channel_rmsnorm_finish_silu",
