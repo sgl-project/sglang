@@ -6,10 +6,12 @@ import torch
 import triton
 import triton.language as tl
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
     dequant_compressed_kv_fp4,
 )
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.utils import is_hip, is_sm90_supported
 
 _H20_CONFIGS = [
     (32, (32, 8, 2)),
@@ -526,6 +528,42 @@ def sparse_gqa_packed_decode_triton(q, k, v, indices, cu_q, cu_k, kv_lens, scale
 
 
 @triton.jit
+def _e4m3x2_to_fp16(pairs, HIGH: tl.constexpr):
+    """Unpack the low (even dim) or high (odd dim) byte of each int16 e4m3 pair
+    exactly to fp16 using SM89+/SM90 hardware cvt.rn.f16x2.e4m3x2."""
+    if HIGH:
+        return tl.inline_asm_elementwise(
+            asm="""
+            {
+                .reg .b32 h2;
+                cvt.rn.f16x2.e4m3x2 h2, $1;
+                shr.b32 h2, h2, 16;
+                cvt.u16.u32 $0, h2;
+            }
+            """,
+            constraints="=h,h",
+            args=[pairs],
+            dtype=tl.float16,
+            is_pure=True,
+            pack=1,
+        )
+    return tl.inline_asm_elementwise(
+        asm="""
+        {
+            .reg .b32 h2;
+            cvt.rn.f16x2.e4m3x2 h2, $1;
+            cvt.u16.u32 $0, h2;
+        }
+        """,
+        constraints="=h,h",
+        args=[pairs],
+        dtype=tl.float16,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
 def _sparse_gqa_decode_split(
     q,
     k,
@@ -536,6 +574,7 @@ def _sparse_gqa_decode_split(
     seq_lens,
     part_out,
     part_lse,
+    out,
     scale,
     topk,
     sq_m,
@@ -551,18 +590,25 @@ def _sparse_gqa_decode_split(
     sp_s,
     sl_m,
     sl_h,
+    so_m,
+    so_h,
     GROUP_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     SPLIT_LEN: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
     """One query row x one KV head group over one split of its selected tokens.
 
     ``indices`` are logical positions of the row's request (-1 or past
     ``seq_lens[row]`` is not attended); K/V are read in place from the pool
-    through ``req_to_token[row_req[row]]``. Writes the split's normalized
-    output and its log2-sum-exp for ``_sparse_gqa_decode_combine``."""
+    through ``req_to_token[row_req[row]]``. When ``NUM_SPLITS == 1``, stores the
+    normalized output directly to ``out``; otherwise writes partial outputs and
+    log2-sum-exp for ``_sparse_gqa_decode_combine``."""
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     group = tl.program_id(1)
     split = tl.program_id(2)
@@ -577,7 +623,7 @@ def _sparse_gqa_decode_split(
         mask=head_mask[:, None],
         other=0.0,
     )
-    q_values = (q_values * scale * 1.4426950408).to(q_values.dtype)
+    score_scale = scale * 1.4426950408889634
     k_base = k + group * sk_h
     v_base = v + group * sv_h
     idx_row = indices + row * si_m
@@ -591,37 +637,207 @@ def _sparse_gqa_decode_split(
         cols = split_start + start + offs_n
         position = tl.load(idx_row + cols, mask=cols < topk, other=-1)
         valid = (position >= 0) & (position < seq_len)
-        slot = tl.load(slot_row + position, mask=valid, other=0).to(tl.int64)
+        slot = tl.load(slot_row + tl.where(valid, position, 0), mask=valid, other=0).to(
+            tl.int64
+        )
         keys = tl.load(
             k_base + slot[None, :] * sk_n + offs_d[:, None],
             mask=valid[None, :],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(q_values.dtype)
         values = tl.load(
             v_base + slot[:, None] * sv_n + offs_d[None, :],
             mask=valid[:, None],
             other=0.0,
+            eviction_policy="evict_first",
         ).to(q_values.dtype)
-        scores = tl.where(valid[None, :], tl.dot(q_values, keys), -float("inf"))
+        scores = tl.dot(q_values, keys, out_dtype=tl.float32) * score_scale
+        scores = tl.where(valid[None, :], scores, -float("inf"))
         next_max = tl.maximum(max_value, tl.max(scores, 1))
         # A split can start with no visible token; keep exp2 away from -inf - -inf.
         safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
-        alpha = tl.math.exp2(max_value - safe_max)
-        probabilities = tl.math.exp2(scores - safe_max[:, None])
+        alpha = tl.where(
+            max_value == -float("inf"), 0.0, tl.math.exp2(max_value - safe_max)
+        )
+        probabilities = tl.where(
+            valid[None, :], tl.math.exp2(scores - safe_max[:, None]), 0.0
+        )
         accumulator = tl.dot(
             probabilities.to(values.dtype), values, accumulator * alpha[:, None]
         )
         normalizer = normalizer * alpha + tl.sum(probabilities, 1)
         max_value = next_max
     has_tokens = normalizer > 0
-    denom = tl.where(has_tokens, normalizer, 1.0)
-    lse = tl.where(has_tokens, max_value + tl.math.log2(denom), -float("inf"))
-    tl.store(
-        part_out + row * sp_m + heads[:, None] * sp_h + split * sp_s + offs_d[None, :],
-        accumulator / denom[:, None],
+    inv_denom = tl.where(has_tokens, 1.0 / tl.where(has_tokens, normalizer, 1.0), 0.0)
+    result = accumulator * inv_denom[:, None]
+    if NUM_SPLITS == 1:
+        tl.store(
+            out + row * so_m + heads[:, None] * so_h + offs_d[None, :],
+            result.to(out.dtype.element_ty),
+            mask=head_mask[:, None],
+        )
+    else:
+        lse = tl.where(
+            has_tokens,
+            max_value + tl.math.log2(tl.where(has_tokens, normalizer, 1.0)),
+            -float("inf"),
+        )
+        tl.store(
+            part_out
+            + row * sp_m
+            + heads[:, None] * sp_h
+            + split * sp_s
+            + offs_d[None, :],
+            result,
+            mask=head_mask[:, None],
+        )
+        tl.store(part_lse + row * sl_m + heads * sl_h + split, lse, mask=head_mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+
+
+@triton.jit
+def _sparse_gqa_decode_split_fp8_pair(
+    q,
+    k_pairs,
+    v_pairs,
+    req_to_token,
+    row_req,
+    indices,
+    seq_lens,
+    part_out,
+    part_lse,
+    out,
+    scale,
+    topk,
+    sq_m,
+    sq_h,
+    sk_n,
+    sk_h,
+    sv_n,
+    sv_h,
+    sr_m,
+    si_m,
+    sp_m,
+    sp_h,
+    sp_s,
+    sl_m,
+    sl_h,
+    so_m,
+    so_h,
+    GROUP_SIZE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    SPLIT_LEN: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    USE_PDL: tl.constexpr,
+):
+    """Split-K decode over an unscaled float8_e4m3fn KV pool viewed as int16 pairs.
+
+    Loading pairs of e4m3 bytes as int16 avoids byte-wise loads and unpacks
+    exactly to fp16 via cvt.rn.f16x2.e4m3x2; even/odd halves accumulate in fp32
+    and interleave back to HEAD_DIM on store."""
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
+    row = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1)
+    split = tl.program_id(2)
+    seq_len = tl.load(seq_lens + row)
+    req = tl.load(row_req + row).to(tl.int64)
+    offs_h = tl.arange(0, BLOCK_M)
+    offs_hd = tl.arange(0, HALF_DIM)
+    offs_d = tl.arange(0, 2 * HALF_DIM)
+    head_mask = offs_h < GROUP_SIZE
+    heads = group * GROUP_SIZE + offs_h
+    q_full = tl.load(
+        q + row * sq_m + heads[:, None] * sq_h + offs_d[None, :],
         mask=head_mask[:, None],
-    )
-    tl.store(part_lse + row * sl_m + heads * sl_h + split, lse, mask=head_mask)
+        other=0.0,
+    ).to(tl.float16)
+    q_lo, q_hi = tl.split(tl.reshape(q_full, (BLOCK_M, HALF_DIM, 2)))
+    score_scale = scale * 1.4426950408889634
+    k_base = k_pairs + group * sk_h
+    v_base = v_pairs + group * sv_h
+    idx_row = indices + row * si_m
+    slot_row = req_to_token + req * sr_m
+    max_value = tl.full([BLOCK_M], -float("inf"), tl.float32)
+    normalizer = tl.zeros([BLOCK_M], tl.float32)
+    acc_lo = tl.zeros([BLOCK_M, HALF_DIM], tl.float32)
+    acc_hi = tl.zeros([BLOCK_M, HALF_DIM], tl.float32)
+    offs_n = tl.arange(0, BLOCK_N)
+    split_start = split * SPLIT_LEN
+    for start in range(0, SPLIT_LEN, BLOCK_N):
+        cols = split_start + start + offs_n
+        position = tl.load(idx_row + cols, mask=cols < topk, other=-1)
+        valid = (position >= 0) & (position < seq_len)
+        slot = tl.load(slot_row + tl.where(valid, position, 0), mask=valid, other=0).to(
+            tl.int64
+        )
+        kp = tl.load(
+            k_base + slot[None, :] * sk_n + offs_hd[:, None],
+            mask=valid[None, :],
+            other=0,
+            eviction_policy="evict_first",
+        )
+        k_lo = _e4m3x2_to_fp16(kp, False)
+        k_hi = _e4m3x2_to_fp16(kp, True)
+        scores = tl.dot(q_lo, k_lo, out_dtype=tl.float32)
+        scores = tl.dot(q_hi, k_hi, acc=scores, out_dtype=tl.float32) * score_scale
+        scores = tl.where(valid[None, :], scores, -float("inf"))
+        vp = tl.load(
+            v_base + slot[:, None] * sv_n + offs_hd[None, :],
+            mask=valid[:, None],
+            other=0,
+            eviction_policy="evict_first",
+        )
+        v_lo = _e4m3x2_to_fp16(vp, False)
+        v_hi = _e4m3x2_to_fp16(vp, True)
+        next_max = tl.maximum(max_value, tl.max(scores, 1))
+        safe_max = tl.where(next_max == -float("inf"), 0.0, next_max)
+        alpha = tl.where(
+            max_value == -float("inf"), 0.0, tl.math.exp2(max_value - safe_max)
+        )
+        probabilities = tl.where(
+            valid[None, :], tl.math.exp2(scores - safe_max[:, None]), 0.0
+        )
+        probs_fp16 = probabilities.to(tl.float16)
+        acc_lo = tl.dot(
+            probs_fp16, v_lo, acc=acc_lo * alpha[:, None], out_dtype=tl.float32
+        )
+        acc_hi = tl.dot(
+            probs_fp16, v_hi, acc=acc_hi * alpha[:, None], out_dtype=tl.float32
+        )
+        normalizer = normalizer * alpha + tl.sum(probabilities, 1)
+        max_value = next_max
+    has_tokens = normalizer > 0
+    inv_denom = tl.where(has_tokens, 1.0 / tl.where(has_tokens, normalizer, 1.0), 0.0)
+    result = tl.interleave(acc_lo * inv_denom[:, None], acc_hi * inv_denom[:, None])
+    if NUM_SPLITS == 1:
+        tl.store(
+            out + row * so_m + heads[:, None] * so_h + offs_d[None, :],
+            result.to(out.dtype.element_ty),
+            mask=head_mask[:, None],
+        )
+    else:
+        lse = tl.where(
+            has_tokens,
+            max_value + tl.math.log2(tl.where(has_tokens, normalizer, 1.0)),
+            -float("inf"),
+        )
+        tl.store(
+            part_out
+            + row * sp_m
+            + heads[:, None] * sp_h
+            + split * sp_s
+            + offs_d[None, :],
+            result,
+            mask=head_mask[:, None],
+        )
+        tl.store(part_lse + row * sl_m + heads * sl_h + split, lse, mask=head_mask)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -639,7 +855,10 @@ def _sparse_gqa_decode_combine(
     NUM_SPLITS: tl.constexpr,
     BLOCK_S: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     offs_s = tl.arange(0, BLOCK_S)
@@ -651,7 +870,11 @@ def _sparse_gqa_decode_combine(
         other=-float("inf"),
     )
     top = tl.max(lse, 0)
-    weights = tl.math.exp2(lse - tl.where(top == -float("inf"), 0.0, top))
+    weights = tl.where(
+        split_mask & (lse > -float("inf")),
+        tl.math.exp2(lse - tl.where(top == -float("inf"), 0.0, top)),
+        0.0,
+    )
     total = tl.sum(weights, 0)
     partial = tl.load(
         part_out + row * sp_m + head * sp_h + offs_s[:, None] * sp_s + offs_d[None, :],
@@ -659,12 +882,70 @@ def _sparse_gqa_decode_combine(
         other=0.0,
     )
     result = tl.sum(partial * weights[:, None], 0) / tl.where(total > 0, total, 1.0)
-    tl.store(out + row * so_m + head * so_h + offs_d, result)
+    tl.store(out + row * so_m + head * so_h + offs_d, result.to(out.dtype.element_ty))
 
 
-# Programs one split-K decode launch aims for: enough to spread a few rows'
-# 2K-token selections over every CU without splitting below one key tile.
+# Programs one split-K decode launch aims for on ROCm / generic GPUs: enough to
+# spread a few rows' 2K-token selections over every CU without splitting below
+# one key tile.
 _DECODE_SPLIT_TARGET_PROGRAMS = 512
+
+
+def _can_use_fp8_pair_splitk(q, k_cache, v_cache) -> bool:
+    head_dim = q.shape[-1]
+    return (
+        q.is_cuda
+        and not is_hip()
+        and torch.cuda.get_device_capability(q.device) >= (8, 9)
+        and k_cache.dtype == torch.float8_e4m3fn
+        and v_cache.dtype == torch.float8_e4m3fn
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and head_dim >= 32
+        and (head_dim & (head_dim - 1)) == 0
+        and k_cache.stride(-1) == 1
+        and v_cache.stride(-1) == 1
+        and k_cache.stride(0) % 2 == 0
+        and k_cache.stride(1) % 2 == 0
+        and v_cache.stride(0) % 2 == 0
+        and v_cache.stride(1) % 2 == 0
+        and k_cache.data_ptr() % 2 == 0
+        and v_cache.data_ptr() % 2 == 0
+    )
+
+
+def _select_sm90_splitk_config(
+    base_programs: int, is_fp8_pair: bool, block_m: int, head_dim: int
+):
+    """Return (block_n, target_splits, num_warps, num_stages) tuned on H100 SM90."""
+    if is_fp8_pair:
+        if base_programs <= 4:
+            block_n, target_splits, num_warps, num_stages = 32, 65, 4, 1
+        elif base_programs <= 16:
+            block_n, target_splits, num_warps, num_stages = 64, 33, 2, 1
+        elif base_programs <= 32:
+            block_n, target_splits, num_warps, num_stages = 64, 11, 2, 2
+        elif base_programs <= 128:
+            block_n, target_splits, num_warps, num_stages = 64, 7, 2, 2
+        elif base_programs <= 256:
+            block_n, target_splits, num_warps, num_stages = 64, 1, 2, 2
+        else:
+            block_n, target_splits, num_warps, num_stages = 32, 1, 1, 2
+    else:
+        if base_programs <= 4:
+            block_n, target_splits, num_warps, num_stages = 32, 65, 4, 1
+        elif base_programs <= 16:
+            block_n, target_splits, num_warps, num_stages = 64, 17, 2, 2
+        elif base_programs <= 32:
+            block_n, target_splits, num_warps, num_stages = 64, 7, 2, 2
+        elif base_programs <= 64:
+            block_n, target_splits, num_warps, num_stages = 64, 4, 2, 2
+        elif base_programs <= 128:
+            block_n, target_splits, num_warps, num_stages = 64, 2, 2, 2
+        else:
+            block_n, target_splits, num_warps, num_stages = 64, 1, 2, 2
+    if block_m > 16 or head_dim > 256:
+        num_warps = max(num_warps, 2)
+    return block_n, target_splits, num_warps, num_stages
 
 
 def sparse_gqa_decode_splitk_triton(
@@ -682,9 +963,11 @@ def sparse_gqa_decode_splitk_triton(
 
     Row ``r`` attends the logical positions ``indices[r]`` of request
     ``row_req_pool_indices[r]`` that are ``>= 0`` and below ``seq_lens[r]``,
-    reading K/V in place (no packed copy). The row's selection is split into
-    ``num_splits`` chunks whose partial softmax results one combine pass merges,
-    so a handful of rows still occupy the whole GPU."""
+    reading K/V in place (no packed copy). On SM89+/SM90 with an unscaled
+    float8_e4m3fn KV pool, K/V are loaded as int16 pairs and unpacked exactly
+    to fp16 via cvt.rn.f16x2.e4m3x2. When ``num_splits == 1`` (large batches or
+    batch-invariant mode), the split kernel stores directly to ``out`` without
+    launching the combine pass."""
     rows, num_q_heads, head_dim = q.shape
     num_kv_heads = k_cache.shape[1]
     group_size = num_q_heads // num_kv_heads
@@ -692,73 +975,168 @@ def sparse_gqa_decode_splitk_triton(
     out = torch.empty_like(q)
     if rows == 0:
         return out
+    if topk == 0:
+        out.zero_()
+        return out
     assert indices.ndim == 2 and indices.stride(-1) == 1
     assert req_to_token.stride(-1) == 1
     assert q.stride(-1) == 1 and k_cache.stride(-1) == 1 and v_cache.stride(-1) == 1
-    block_n = 64
+
+    block_m = max(16, triton.next_power_of_2(group_size))
+    use_fp8_pair = _can_use_fp8_pair_splitk(q, k_cache, v_cache)
+    use_sm90_cfg = q.is_cuda and is_sm90_supported()
+    batch_invariant = is_batch_invariant_mode_enabled()
+    if batch_invariant:
+        # Keep tile geometry and split count independent of batch size.
+        block_n = 64
+        default_splits = 1
+        num_warps = 2 if use_sm90_cfg else 4
+        num_stages = 2 if use_sm90_cfg else 1
+    elif use_sm90_cfg:
+        block_n, default_splits, num_warps, num_stages = _select_sm90_splitk_config(
+            rows * num_kv_heads, use_fp8_pair, block_m, head_dim
+        )
+    else:
+        block_n = 64
+        default_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
+        num_warps = 4
+        num_stages = 1
+
     num_tiles = triton.cdiv(topk, block_n)
-    if num_splits is None:
-        num_splits = triton.cdiv(_DECODE_SPLIT_TARGET_PROGRAMS, rows * num_kv_heads)
-    num_splits = max(1, min(num_splits, num_tiles))
-    tiles_per_split = triton.cdiv(num_tiles, num_splits)
-    num_splits = triton.cdiv(num_tiles, tiles_per_split)
-    part_out = torch.empty(
-        (rows, num_q_heads, num_splits, head_dim),
-        dtype=torch.float32,
-        device=q.device,
-    )
-    part_lse = torch.empty(
-        (rows, num_q_heads, num_splits), dtype=torch.float32, device=q.device
-    )
-    _sparse_gqa_decode_split[(rows, num_kv_heads, num_splits)](
-        q,
-        k_cache,
-        v_cache,
-        req_to_token,
-        row_req_pool_indices,
-        indices,
-        seq_lens,
-        part_out,
-        part_lse,
-        scale,
-        topk,
-        q.stride(0),
-        q.stride(1),
-        k_cache.stride(0),
-        k_cache.stride(1),
-        v_cache.stride(0),
-        v_cache.stride(1),
-        req_to_token.stride(0),
-        indices.stride(0),
-        part_out.stride(0),
-        part_out.stride(1),
-        part_out.stride(2),
-        part_lse.stride(0),
-        part_lse.stride(1),
-        GROUP_SIZE=group_size,
-        BLOCK_M=max(16, triton.next_power_of_2(group_size)),
-        BLOCK_N=block_n,
-        HEAD_DIM=head_dim,
-        SPLIT_LEN=tiles_per_split * block_n,
-        num_warps=4,
-        num_stages=1,
-    )
-    _sparse_gqa_decode_combine[(rows, num_q_heads)](
-        part_out,
-        part_lse,
-        out,
-        part_out.stride(0),
-        part_out.stride(1),
-        part_out.stride(2),
-        part_lse.stride(0),
-        part_lse.stride(1),
-        out.stride(0),
-        out.stride(1),
-        NUM_SPLITS=num_splits,
-        BLOCK_S=triton.next_power_of_2(num_splits),
-        HEAD_DIM=head_dim,
-        num_warps=4,
-    )
+    if batch_invariant:
+        resolved_splits = 1
+    elif num_splits is None:
+        resolved_splits = default_splits
+    else:
+        resolved_splits = num_splits
+    resolved_splits = max(1, min(resolved_splits, num_tiles))
+    tiles_per_split = triton.cdiv(num_tiles, resolved_splits)
+    resolved_splits = triton.cdiv(num_tiles, tiles_per_split)
+    if tiles_per_split <= 1:
+        num_stages = 1
+
+    use_pdl = q.is_cuda and current_arch().supports_pdl
+    pdl_kwargs = {"launch_pdl": True} if use_pdl else {}
+
+    if resolved_splits == 1:
+        part_out = out
+        part_lse = seq_lens
+        sp_m = sp_h = sp_s = sl_m = sl_h = 0
+    else:
+        part_out = torch.empty(
+            (rows, num_q_heads, resolved_splits, head_dim),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        part_lse = torch.empty(
+            (rows, num_q_heads, resolved_splits),
+            dtype=torch.float32,
+            device=q.device,
+        )
+        sp_m, sp_h, sp_s = part_out.stride(0), part_out.stride(1), part_out.stride(2)
+        sl_m, sl_h = part_lse.stride(0), part_lse.stride(1)
+
+    if use_fp8_pair:
+        k_pairs = k_cache.view(torch.int16)
+        v_pairs = v_cache.view(torch.int16)
+        _sparse_gqa_decode_split_fp8_pair[(rows, num_kv_heads, resolved_splits)](
+            q,
+            k_pairs,
+            v_pairs,
+            req_to_token,
+            row_req_pool_indices,
+            indices,
+            seq_lens,
+            part_out,
+            part_lse,
+            out,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_pairs.stride(0),
+            k_pairs.stride(1),
+            v_pairs.stride(0),
+            v_pairs.stride(1),
+            req_to_token.stride(0),
+            indices.stride(0),
+            sp_m,
+            sp_h,
+            sp_s,
+            sl_m,
+            sl_h,
+            out.stride(0),
+            out.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            HALF_DIM=head_dim // 2,
+            SPLIT_LEN=tiles_per_split * block_n,
+            NUM_SPLITS=resolved_splits,
+            USE_PDL=use_pdl,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            **pdl_kwargs,
+        )
+    else:
+        _sparse_gqa_decode_split[(rows, num_kv_heads, resolved_splits)](
+            q,
+            k_cache,
+            v_cache,
+            req_to_token,
+            row_req_pool_indices,
+            indices,
+            seq_lens,
+            part_out,
+            part_lse,
+            out,
+            scale,
+            topk,
+            q.stride(0),
+            q.stride(1),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            req_to_token.stride(0),
+            indices.stride(0),
+            sp_m,
+            sp_h,
+            sp_s,
+            sl_m,
+            sl_h,
+            out.stride(0),
+            out.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            HEAD_DIM=head_dim,
+            SPLIT_LEN=tiles_per_split * block_n,
+            NUM_SPLITS=resolved_splits,
+            USE_PDL=use_pdl,
+            num_warps=num_warps,
+            num_stages=num_stages,
+            **pdl_kwargs,
+        )
+    if resolved_splits > 1:
+        _sparse_gqa_decode_combine[(rows, num_q_heads)](
+            part_out,
+            part_lse,
+            out,
+            sp_m,
+            sp_h,
+            sp_s,
+            sl_m,
+            sl_h,
+            out.stride(0),
+            out.stride(1),
+            NUM_SPLITS=resolved_splits,
+            BLOCK_S=triton.next_power_of_2(resolved_splits),
+            HEAD_DIM=head_dim,
+            USE_PDL=use_pdl,
+            num_warps=2 if use_sm90_cfg else 4,
+            **pdl_kwargs,
+        )
     return out
 
 

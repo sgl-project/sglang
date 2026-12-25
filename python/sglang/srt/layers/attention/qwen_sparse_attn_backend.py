@@ -2879,6 +2879,30 @@ class QwenSparseAttnBackend(AttentionBackend):
                 topk_indices,
             )
 
+        if (
+            is_sm90_supported()
+            and kv_scales is None
+            and k_buffer.ndim == 3
+            and k_buffer.dtype == v_buffer.dtype
+            and k_buffer.dtype in (torch.float8_e4m3fn, torch.bfloat16)
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and q.shape[0] == topk_indices.shape[0]
+        ):
+            logger.info_once(
+                "QSA sparse decode runs on SM90 split-K Triton over the KV pool"
+            )
+            output = sparse_gqa_decode_splitk_triton(
+                q.contiguous(),
+                k_buffer,
+                v_buffer,
+                self.req_to_token_pool.req_to_token,
+                row_req_pool_indices,
+                topk_indices,
+                metadata.sequence_lengths,
+                layer.scaling,
+            )
+            return output.reshape(q.shape[0], -1)
+
         logger.info_once("QSA sparse decode runs on the packed K/V fallback")
         batch, topk = topk_indices.shape
         sequence_lens = metadata.sequence_lengths
