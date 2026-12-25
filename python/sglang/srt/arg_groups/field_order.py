@@ -626,6 +626,10 @@ POSITIONAL_FIELD_ORDER = (
     "mscclpp_ep_layout",
     "disable_flash_rebalance",
     "mm_preprocess_cache_admission",
+    "mm_feature_shm_budget_mb",
+    "speculative_clover_accept_rule",
+    "speculative_clover_accept_ratio",
+    "speculative_clover_accept_delta",
     "flashinfer_autotune_mode",
 )
 # fmt: on

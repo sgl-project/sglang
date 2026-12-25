@@ -274,7 +274,9 @@ class ExecKernel(msgspec.Struct):
     ] = None
     enable_lean_attention: A[
         Optional[bool],
-        "Enable Lean (Work-Centric) Attention decode kernel for long-context serving. When None (default), uses auto-gate that activates Lean for long contexts and falls back to standard kernel for short contexts. Set to True to force enable, False to force disable.",
+        "Use Lean Attention for supported Triton decode batches. By default, "
+        "select the kernel by workload. Pass --no-enable-lean-attention to "
+        "always use standard Triton decode.",
     ] = None
     enable_megakernel: A[
         bool,

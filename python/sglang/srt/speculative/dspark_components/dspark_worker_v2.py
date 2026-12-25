@@ -65,6 +65,9 @@ from sglang.srt.speculative.dspark_components.dspark_draft import (
     DraftBlockProposer,
     make_next_draft_input,
 )
+from sglang.srt.speculative.dspark_components.dspark_draft_ring_hip import (
+    maybe_build_dspark_draft_kv_ring,
+)
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     maybe_build_draft_sampler,
 )
@@ -526,7 +529,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
             and isinstance(self.draft_model, MLADSparkModel)
-            and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
         )
         if self._enable_ring_static_epilogue:
             self._prepare_inputs_once = True
@@ -769,7 +771,17 @@ class DSparkWorkerV2(BaseSpecWorker):
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             sampling_params_pool=sampling_params_pool,
         )
-        if get_spec().speculative_dflash_draft_kv_ring:
+        if is_hip():
+            self.draft_kv_ring = maybe_build_dspark_draft_kv_ring(
+                draft_hf_config=self.draft_model_runner.model_config.hf_config,
+                draft_pool=self.draft_model_runner.token_to_kv_pool,
+                req_to_token_rows=(
+                    self.model_runner.req_to_token_pool.req_to_token.shape[0]
+                ),
+                device=self.device,
+                log_rank_zero=self._target_tp_rank == 0,
+            )
+        elif get_spec().speculative_dflash_draft_kv_ring:
             self.draft_kv_ring = build_draft_kv_ring(
                 pool=self.draft_model_runner.token_to_kv_pool,
                 draft_hf_config=self.draft_model_runner.model_config.hf_config,
@@ -779,7 +791,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                 block_size=self.verify_num_draft_tokens,
                 device=self.device,
             )
-            self._kv_injector.draft_kv_ring = self.draft_kv_ring
+        self._kv_injector.draft_kv_ring = self.draft_kv_ring
         if self._static_epilogue_needs_draft_fold and not draft_folds_static_commit(
             draft_model=self.draft_model, kv_injector=self._kv_injector
         ):
