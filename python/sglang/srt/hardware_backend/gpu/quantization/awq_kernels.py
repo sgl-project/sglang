@@ -146,17 +146,12 @@ def _quack_w4a16_load(layer: torch.nn.Module) -> None:
     from sglang.kernels.ops.quantization.awq_quack_repack import awq_to_quack_w4a16
     from sglang.srt.runtime_context import get_exec
 
-    device = layer.qweight.device
     blob, sf = awq_to_quack_w4a16(
         layer.qweight.data, layer.qzeros.data, layer.scales.data
     )
-    # quack's weights are 1.083x the AWQ tensors, so they never fit the holes the AWQ
-    # tensors leave; staging through the host frees both before the final allocation.
-    blob, sf = blob.cpu(), sf.cpu()
     del layer.qweight, layer.qzeros, layer.scales
-    torch.cuda.empty_cache()
-    layer.qweight = torch.nn.Parameter(blob.to(device), requires_grad=False)
-    layer.scales = torch.nn.Parameter(sf.to(device), requires_grad=False)
+    layer.qweight = torch.nn.Parameter(blob, requires_grad=False)
+    layer.scales = torch.nn.Parameter(sf, requires_grad=False)
     # quack 0.6.5 shares one split-k semaphore per shape across callers: safe for the
     # serial replays of one stream, not for two micro-batches in flight together.
     layer.quack_w4_split_k_ok = not get_exec().overlap.enable_two_batch_overlap
