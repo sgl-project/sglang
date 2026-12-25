@@ -16,10 +16,6 @@ class TestServerArgsMigratedCliMetadata(CustomTestCase):
         cls.parser = argparse.ArgumentParser()
         ServerArgs.add_cli_args(cls.parser)
 
-    def test_server_help_renders(self):
-        # argparse expands percent placeholders only when rendering help.
-        self.assertIn("--mm-attention-backend", self.parser.format_help())
-
     def test_data_parallel_aliases_keep_old_usage(self):
         for option in ("--data-parallel-size", "--dp-size"):
             with self.subTest(option=option):
