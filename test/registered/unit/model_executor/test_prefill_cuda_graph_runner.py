@@ -686,8 +686,8 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
             [(first, True), (second, True), (second, False)],
         )
 
-    def test_fa4_multimodal_batch_cannot_replay_text_only_full_graph(self):
-        """FA4 multimodal prefill must fall back before full graph replay.
+    def test_multimodal_batch_cannot_replay_text_only_graph(self):
+        """Multimodal prefill must fall back before text-only graph replay.
 
         Both the DP vote and forward-time gate reject multimodal batches;
         image batches are rejected before image_token_ranges is installed.
@@ -719,22 +719,27 @@ class TestPrefillCudaGraphRunnerChunkedPrefix(CustomTestCase):
         )
         audio = MultimodalInputs(mm_items=[MultimodalDataItem(modality=Modality.AUDIO)])
         video = MultimodalInputs(mm_items=[MultimodalDataItem(modality=Modality.VIDEO)])
-        for backend, fa4 in (
-            (Backend.FULL, True),
-            (Backend.FULL, False),
-            (Backend.BREAKABLE, True),
-            (Backend.TC_PIECEWISE, True),
+        for backend, fa4, text_only in (
+            (Backend.FULL, True, False),
+            (Backend.FULL, False, False),
+            (Backend.BREAKABLE, True, False),
+            (Backend.BREAKABLE, False, True),
+            (Backend.TC_PIECEWISE, True, False),
         ):
             runner.prefill_backend_name = backend
             runner._is_full_backend = backend == Backend.FULL
             runner._fa4_prefill = fa4
+            runner._text_only_bcg = text_only
             # Text -> mixed text/image -> text also checks that the fallback
             # is per batch, not a permanent disabling of captured graphs.
             for mm_inputs in (None, [None, image], [None, audio], [None, video], None):
-                with self.subTest(backend=backend, fa4=fa4, mm_inputs=mm_inputs):
+                with self.subTest(
+                    backend=backend, fa4=fa4, text_only=text_only, mm_inputs=mm_inputs
+                ):
                     batch.mm_inputs = mm_inputs
                     expected = not (
-                        backend == Backend.FULL and fa4 and mm_inputs is not None
+                        (text_only or (backend == Backend.FULL and fa4))
+                        and mm_inputs is not None
                     )
                     self.assertEqual(runner.can_run_graph(batch), expected)
                     schedule_batch = SimpleNamespace(
