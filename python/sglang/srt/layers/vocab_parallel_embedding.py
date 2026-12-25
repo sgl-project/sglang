@@ -313,6 +313,12 @@ class VocabParallelEmbedding(torch.nn.Module):
             self.tp_size,
         )
         self.embedding_dim = embedding_dim
+        self.input_size = self.input_size_per_partition = embedding_dim
+        self.output_size = self.num_embeddings_padded
+        self.num_embeddings_per_partition = divide(
+            self.num_embeddings_padded, self.tp_size
+        )
+        self.output_size_per_partition = self.num_embeddings_per_partition
 
         quant_method = None
         if quant_config is not None:
@@ -339,9 +345,6 @@ class VocabParallelEmbedding(torch.nn.Module):
             params_dtype = torch.get_default_dtype()
         # Divide the weight matrix along the vocaburaly dimension.
         self.num_added_embeddings = self.num_embeddings - self.org_vocab_size
-        self.num_embeddings_per_partition = divide(
-            self.num_embeddings_padded, self.tp_size
-        )
         assert (
             self.shard_indices.num_elements_padded == self.num_embeddings_per_partition
         )
@@ -458,8 +461,9 @@ class VocabParallelEmbedding(torch.nn.Module):
         # Copy the data.
         if not self.use_presharded_weights:
             loaded_weight = loaded_weight.narrow(output_dim, start_idx, shard_size)
-        param[: loaded_weight.shape[0]].data.copy_(loaded_weight)
-        param[loaded_weight.shape[0] :].data.fill_(0)
+        size = loaded_weight.size(output_dim)
+        param.data.narrow(output_dim, 0, size).copy_(loaded_weight)
+        param.data.narrow(output_dim, size, param.size(output_dim) - size).zero_()
 
     def _use_triton_embedding(self, input_: torch.Tensor) -> bool:
         """Whether the fused Triton kernel can replace the mask+gather+fill unit."""
