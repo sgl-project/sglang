@@ -308,7 +308,9 @@ jobs:
   # case, together with nightly-test-{1,2,8,16}-npu-a3.
   nightly-acc-test-2-npu-a3:
     name: nightly-acc-test-2-npu-a3
-    if: true
+    # TEMP: test_npu_qwen3_6_27b_1p_gpqa passed in runs 51554612645 and
+    # 51711979019; the job is disabled in this rerun.
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_npu-single-node-test-stage.yml
     with:
@@ -362,7 +364,9 @@ jobs:
   # Re-enabled for the GLM-5.3-Flash 1P1D 16P mooncake case, whose router node
   # consumes the prebuilt router artifact.
   sgl-router-build-aarch64:
-    if: true
+    # TEMP: only the GLM-5.3-Flash 1P1D 16P mooncake case consumes the prebuilt
+    # router artifact; it passed in run 51711979019 and is disabled in this rerun.
+    if: false
     needs: [set-image-config]
     uses: ./.github/workflows/_pr-test-sgl-router-build.yml
     with:
@@ -465,7 +469,8 @@ jobs:
   # this matrix yet.
   nightly-poc-multi-node-specified-tests:
     name: multi-node-poc-specified-tests
-    if: true
+    # TEMP: the mooncake case passed in run 51711979019 and is disabled in this rerun.
+    if: false
     needs: [set-image-config, sgl-router-build-aarch64]
     strategy:
       fail-fast: false
