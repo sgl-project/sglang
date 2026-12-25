@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     IncLockRefResult,
     TreeLock,
 )
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
     KVDemand,
@@ -594,9 +595,13 @@ class TestDecodeCeiling(CustomTestCase):
         queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
         queue.token_to_kv_pool_allocator = storage.allocator
         queue.req_to_token_pool = storage.requests
-        queue.num_reserved_decode_tokens = 0
         queue.max_total_num_tokens = 10**6
-        queue._uses_swa_tail_prealloc = lambda: False
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            bind_window_tails=False,
+        )
         queue.scheduler = SimpleNamespace(
             enable_hisparse=False,
             output_streamer=MagicMock(),

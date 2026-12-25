@@ -12,7 +12,6 @@ import torch.nn as nn
 from einops import rearrange
 from transformers.activations import ACT2FN
 
-from sglang.srt.environ import envs
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -531,10 +530,7 @@ class MossVLVisionModel(nn.Module):
         x = x.to(device=self.device, dtype=self.dtype)
         x = self.patch_embed(x)
 
-        if (
-            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
-            and grid_thw.shape[0] >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
-        ):
+        if grid_thw.shape[0] >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES:
             pos_embeds = self.fast_pos_embed_interpolate_vectorized(grid_thw)
         else:
             pos_embeds = self.fast_pos_embed_interpolate(grid_thw)

@@ -284,6 +284,13 @@ class TestBidirFlashAttnPlan(CustomTestCase):
             _can_run_dense_fp8_chunked_mha=lambda *_: False,
             _set_kv_buffer=Mock(),
             _custom_mask_for_layer=lambda _layer: (None, None),
+            _read_extend_kv_for_indices=lambda _lid, kv_idx, _mode, **_kw: (
+                k_buf,
+                v_buf,
+                kv_idx,
+                1,
+                False,
+            ),
             _forward_extend_kernel=Mock(),
             token_to_kv_pool=SimpleNamespace(layer_router=kv_layers),
             kv_layers=kv_layers,

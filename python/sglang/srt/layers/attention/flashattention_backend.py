@@ -542,6 +542,27 @@ class FlashAttentionBackend(AttentionBackend):
             return 4
         return self.fa_impl_ver
 
+    def fp8_query_dtype(
+        self, layer: RadixAttention, forward_batch: ForwardBatch
+    ) -> Optional[torch.dtype]:
+        # Mirrors prepare_paged_mha_query's quantize_q for an FA3 layer. Decode
+        # only: a prefill CUDA graph captured on text is also replayed for image
+        # batches, which send every layer to FA4, and FA4 takes an unquantized
+        # 16-bit q there.
+        if (
+            not forward_batch.forward_mode.is_decode()
+            or self.kv_cache_dtype_str == "auto"
+            or self.kv_cache_is_mxfp8
+            # the RoPE q_out path writes e4m3 only; e5m2 keeps the cast here
+            or self.kv_cache_dtype != torch.float8_e4m3fn
+            or self._ver_for(layer) != 3
+            or layer.head_dim > 256
+            or layer.is_cross_attention
+            or get_spec().speculative_algorithm is not None
+        ):
+            return None
+        return self.kv_cache_dtype
+
     def _maybe_init_local_attn_builder(
         self, model_runner: ModelRunner
     ) -> Optional[LocalAttentionMetadataBuilder]:
@@ -1909,9 +1930,15 @@ class FlashAttentionBackend(AttentionBackend):
         if self.kv_cache_dtype_str == "auto" or self.kv_cache_is_mxfp8:
             return q, q_rope, k_rope, k_descale, v_descale
         fa4_casts_kv = ver == 4 and self.fa4_casts_fp8_kv
-        quantize_q = (
-            not fa4_casts_kv and layer.head_dim <= 256 and (not is_prefill or ver != 4)
-        )
+        quantize_q = not fa4_casts_kv and layer.head_dim <= 256
+        if quantize_q and is_prefill and ver == 4:
+            # FA4 takes Q in the K/V dtype and reads the FP8 cache on SM100 only; the
+            # skip-KV-cache and MLA MHA prefills attend the batch's BF16 k/v instead.
+            quantize_q = (
+                self.device_capability[0] == 10
+                and not self.fa_skip_kv_cache
+                and not self.use_mla
+            )
         if (fa4_casts_kv or quantize_q) and layer.k_scale is not None:
             descale_shape = (logical_batch_size, kv_head_num)
             k_descale = layer.k_scale.expand(descale_shape)
@@ -3602,6 +3629,10 @@ class FlashAttentionBackend(AttentionBackend):
                     "cache_seqlens"
                 ][:bs]
                 metadata.max_seq_len_q = self.speculative_num_draft_tokens
+                if self._decode_uses_static_max_seqlen_k:
+                    # A verify takes the decode SplitKV plan on this runtime,
+                    # and the graph bakes it: plan on the replay bound, as decode does.
+                    metadata.max_seq_len_k = self.max_kv_len
                 metadata.cu_seqlens_q = self.target_verify_metadata["cu_seqlens_q"][
                     : bs + 1
                 ]
@@ -3968,8 +3999,7 @@ class FlashAttentionBackend(AttentionBackend):
                     verify_delta = self.speculative_num_draft_tokens
 
                 # Page table built on-device (self-guards on cache_seqlens);
-                # max_seq_len_k left unset -- unread here (scheduler_metadata is
-                # normal-decode-only).
+                # max_seq_len_k keeps the value bound with the buffers.
                 self._set_decode_page_metadata(
                     plan, metadata, req_pool_indices, verify_lens, verify_delta
                 )
