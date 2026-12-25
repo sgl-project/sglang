@@ -6,7 +6,9 @@ from typing import TYPE_CHECKING
 
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.allocation import retire_window
+from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
 from sglang.srt.mem_cache.kv.alloc.demand import (
+    WindowRetirement,
     window_retire_interval,
     window_retirement,
     windows_retire_by_forward,
@@ -14,7 +16,9 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
 from sglang.srt.runtime_context import get_schedule
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.req import Req
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 
 
 def protect_prefill_windows(reqs, *, prefill_aware: bool) -> None:
@@ -80,6 +84,45 @@ def _retire_decode_windows(batch: ScheduleBatch) -> None:
             cache.release_swa_prefix_lock(req)
 
 
+def _private_prefill_frontier(
+    req: Req, prefix_len: int, retirement: WindowRetirement
+) -> int | None:
+    """Where an unshared prefill's rows retire to once its chunk from
+    ``prefix_len`` is next, or None while its first chunk may still run."""
+    if retirement.prefill_waits_for_result and req.extend_batch_idx < 2:
+        return None
+    return prefix_len - retirement.prefill_retire_lag
+
+
+def retire_window_before_chunk(req: Req, tree_cache: BasePrefixCache) -> None:
+    """Retire a chunked prefill's window rows before its next chunk is sized.
+
+    Admission sizes a continuing chunk from the window's free rows, but
+    `retire_batch_windows` runs only once that chunk is placed: a pool sized
+    for the chunks in flight plus one window then cuts the chunk short, and a
+    smaller pool never places it. Both retire to the same frontier."""
+    if (
+        not tree_cache.supports_swa()
+        or tree_cache.supports_prefix_sharing()
+        or not req.kv.holds_kv
+    ):
+        return
+    allocator = tree_cache.token_to_kv_pool_allocator
+    if is_swa_req_ring(allocator):
+        # A ring's chunks are not sized from the free rows.
+        return
+    frontier = _private_prefill_frontier(
+        req, req.prefix_len, window_retirement(shares_prefixes=False)
+    )
+    if frontier is None:
+        return
+    allocator.free_group_begin()
+    try:
+        retire_window(req, frontier, tree_cache)
+    finally:
+        allocator.free_group_end()
+
+
 def _retire_prefill_windows(batch: ScheduleBatch) -> None:
     cache = batch.tree_cache
     shared = cache.supports_prefix_sharing()
@@ -94,8 +137,9 @@ def _retire_prefill_windows(batch: ScheduleBatch) -> None:
                 continue
             chunk = get_schedule().chunked_prefill_size or 0
             lag = max(chunk, 0) if retirement.prefill_waits_for_result else 0
+            frontier = batch.prefix_lens[i] - lag
         else:
-            if retirement.prefill_waits_for_result and req.extend_batch_idx < 2:
+            frontier = _private_prefill_frontier(req, batch.prefix_lens[i], retirement)
+            if frontier is None:
                 continue
-            lag = retirement.prefill_retire_lag
-        retire_window(req, batch.prefix_lens[i] - lag, cache)
+        retire_window(req, frontier, cache)
