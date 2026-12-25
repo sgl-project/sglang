@@ -34,6 +34,12 @@ def _layer(w):
     "gfx942 (MI300X / MI325X) with AITER only",
 )
 class TestBf16SmallMGfx942(CustomTestCase):
+    @staticmethod
+    def _reordered(on):
+        return mock.patch.object(
+            B.envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED, "get", return_value=on
+        )
+
     def setUp(self):
         torch.manual_seed(0)
 
@@ -43,7 +49,8 @@ class TestBf16SmallMGfx942(CustomTestCase):
             for m in range(1, len(table) + 2):
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
-                    out = B.try_bf16_smallm_linear(x, w)
+                    with self._reordered(False):
+                        out = B.try_bf16_smallm_linear(x, w)
                     if m > len(table):
                         self.assertIsNone(out, f"{n=} {k=} {m=}")
                         continue
@@ -52,38 +59,42 @@ class TestBf16SmallMGfx942(CustomTestCase):
                     )
 
     def test_reordered_error_not_larger(self):
-        on = mock.patch.object(
-            B.envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED, "get", return_value=True
-        )
         for (n, k), fast in B.REORDERED.items():
             table = B.SHAPES[(n, k)]
             w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
             for m in range(1, len(table) + 1):
                 for kind in ("randn", "range"):
                     x = _x(m, k, kind)
-                    with on:
+                    with self._reordered(True):
                         out = B.try_bf16_smallm_linear(x, w)
                     ref = F.linear(x, w)
                     if m > len(fast):
                         self.assertTrue(torch.equal(out, ref), f"{n=} {k=} {m=}")
                         continue
                     exact = x.double() @ w.double().t()
-                    for err in (
-                        lambda y: (y.double() - exact).norm() / exact.norm(),
-                        lambda y: (y.double() - exact).abs().mean(),
+                    for err, slack in (
+                        (lambda y: (y.double() - exact).norm(), 1.000001),
+                        (lambda y: (y.double() - exact).abs().mean(), 1.000001),
+                        (lambda y: (y.double() - exact).abs().max(), 1.0),
                     ):
                         self.assertLessEqual(
-                            err(out), err(ref) * 1.001, f"{n=} {k=} {m=} {kind}"
+                            err(out), err(ref) * slack, f"{n=} {k=} {m=} {kind}"
                         )
 
     def test_layer_takes_kernel(self):
         layer = _layer((torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16())
         method = unquant.UnquantizedLinearMethod()
+        method.process_weights_after_loading(layer)
         x = _x(4, 2048, "randn")
         with mock.patch.object(
             B, "try_bf16_smallm_linear", wraps=B.try_bf16_smallm_linear
         ) as hook:
             out = method.apply(layer, x)
+            self.assertEqual(hook.call_count, 1)
+            method.apply(layer, _x(17, 2048, "randn"))
+            other = _layer(torch.zeros(4096, 512, device="cuda").bfloat16())
+            method.process_weights_after_loading(other)
+            method.apply(other, _x(1, 512, "randn"))
             self.assertEqual(hook.call_count, 1)
         self.assertTrue(torch.equal(out, F.linear(x, layer.weight)))
 
@@ -95,13 +106,13 @@ class TestBf16SmallMGfx942(CustomTestCase):
             graph = torch.cuda.CUDAGraph()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                self.assertIsNotNone(B.try_bf16_smallm_linear(x, w))
+                ref = B.try_bf16_smallm_linear(x, w)
                 with torch.cuda.graph(graph, stream=stream):
                     out = B.try_bf16_smallm_linear(x, w)
             out.zero_()
             graph.replay()
             torch.cuda.synchronize()
-            self.assertTrue(torch.equal(out, F.linear(x, w)), m)
+            self.assertTrue(torch.equal(out, ref), m)
 
     def test_fallback(self):
         w = (torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16()

@@ -89,6 +89,8 @@ _is_npu = is_npu()
 _use_aiter = use_aiter()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx942 = _is_hip and is_gfx942_supported()
+if _is_gfx942:
+    from sglang.kernels.ops.gemm import bf16_smallm_gfx942
 _is_gfx115 = _is_hip and is_gfx115_supported()
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
 # initialize_bf16_gemm_config sets this on gfx95 in deterministic mode and
@@ -1184,6 +1186,12 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_rowmajor_weight_shapes
         )
+        # The most rows of input a prebuilt gfx942 kernel takes for this weight; 0 for none.
+        layer.bf16_small_m = (
+            bf16_smallm_gfx942.max_rows(*layer.weight.shape)
+            if _is_gfx942 and type(layer.weight.data) is torch.Tensor
+            else 0
+        )
         # FP8 copy (+ per-channel scales) beside the BF16 weight; remade on every weight load.
         layer.small_m_fp8_weight = (
             quantize_fp8w_weight(layer.weight.data)
@@ -1261,9 +1269,11 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 and tuple(layer.weight.shape) in _GFX1250_HIPBLASLT_WEIGHTS
             ):
                 return F.linear(x, layer.weight, bias)
-            if _is_gfx942 and bias is None:
-                from sglang.kernels.ops.gemm import bf16_smallm_gfx942
-
+            if (
+                _is_gfx942
+                and bias is None
+                and x.shape[0] <= getattr(layer, "bf16_small_m", 0)
+            ):
                 out = bf16_smallm_gfx942.try_bf16_smallm_linear(x, layer.weight)
                 if out is not None:
                     return out

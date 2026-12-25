@@ -39,6 +39,10 @@ class Args(ctypes.Structure):
     ]
 
 
+def max_rows(N, K):
+    return max(len(SHAPES.get((N, K), ())), len(REORDERED.get((N, K), ())))
+
+
 def try_bf16_smallm_linear(x, weight):
     """Return F.linear(x, weight) from a prebuilt kernel, or None for fallback."""
     if not (x.dim() == 2 and x.is_cuda):
