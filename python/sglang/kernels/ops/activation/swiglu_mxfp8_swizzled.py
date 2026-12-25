@@ -59,9 +59,9 @@ def _silu_mul_mxfp8_kernel(
         prod = gate * tl.sigmoid(gate * ALPHA) * (up + 1.0)
         prod = prod.to(tl.bfloat16).to(tl.float32)
     p3 = tl.reshape(prod, [BLOCK_R, G, 32])
-    amax = tl.max(tl.abs(p3), axis=2)
+    amax = tl.max(tl.abs(p3), axis=2, propagate_nan=tl.PropagateNan.ALL)
     if DEEPGEMM:
-        amax = tl.maximum(amax, 1e-10)
+        amax = tl.maximum(amax, 1e-10, propagate_nan=tl.PropagateNan.ALL)
     sbyte, inv = _mx_e8m0_from_amax(amax)
     q = tl.reshape(p3 * inv[:, :, None], [BLOCK_R, G * 32])
     tl.store(

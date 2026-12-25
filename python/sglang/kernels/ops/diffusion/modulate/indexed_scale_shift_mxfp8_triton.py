@@ -54,7 +54,7 @@ def _indexed_scale_shift_mxfp8_kernel(
     if STORE_BF16:
         tl.store(xrow + columns, out, mask=mask)
     v3 = tl.reshape(out, [BLOCK_N // 32, 32])
-    amax = tl.max(tl.abs(v3), axis=1)
+    amax = tl.max(tl.abs(v3), axis=1, propagate_nan=tl.PropagateNan.ALL)
     sbyte, inv = _mx_e8m0_from_amax(amax)
     q = tl.reshape(v3 * inv[:, None], [BLOCK_N])
     tl.store(
