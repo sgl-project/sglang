@@ -85,6 +85,11 @@ pub struct IncLockRefResult {
     /// A recorded None means the segment reaches the root; absence means no receipt.
     pub component_lock_uuids: HashMap<u8, Option<i64>>,
     pub component_host_lock_uuids: HashMap<u8, Option<i64>>,
+    /// Set by a request's prefix lock: its SWA walk may split a longer live node.
+    pub split_window: bool,
+    /// Actions produced by a lock-walk split; the cache applies them after the
+    /// receipt is returned, matching the Python component's immediate apply.
+    pub cache_actions: CacheActions,
 }
 
 impl IncLockRefResult {
@@ -577,6 +582,10 @@ pub struct CacheInitParams {
     /// Keep SWA access ticks for joint Full/SWA eviction: the joint_lru policy on a
     /// Full/SWA tree over the unified memory pool's two-ended allocator.
     pub joint_lru: bool,
+    /// An SWA device lock walk splits a live, unlocked node longer than what the
+    /// window still needs and pins only its in-window tail (Python
+    /// `SGLANG_SWA_LOCK_WINDOW_ONLY`); false pins whole nodes.
+    pub swa_lock_window_only: bool,
 }
 
 impl Default for CacheInitParams {
@@ -601,6 +610,7 @@ impl Default for CacheInitParams {
             mamba_max_states_per_path: None,
             mamba_host_only_checkpoint: false,
             joint_lru: false,
+            swa_lock_window_only: true,
         }
     }
 }
@@ -1230,10 +1240,39 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeId,
         skip_lock_components: ComponentSet,
     ) -> Result<IncLockRefResult, NodeAccessError> {
+        self.acquire_lock_ref_(
+            node_id,
+            skip_lock_components,
+            /* split_window = */ false,
+        )
+    }
+
+    /// `inc_lock_ref` for a request's prefix lock: the SWA walk may split a live
+    /// node longer than the window, so it pins one window. A lock that protects
+    /// a copy must hold the node as the copy reads it and takes `inc_lock_ref`.
+    pub fn inc_prefix_lock_ref(
+        &mut self,
+        node_id: NodeId,
+        skip_lock_components: ComponentSet,
+    ) -> Result<IncLockRefResult, NodeAccessError> {
+        self.acquire_lock_ref_(
+            node_id,
+            skip_lock_components,
+            /* split_window = */ true,
+        )
+    }
+
+    fn acquire_lock_ref_(
+        &mut self,
+        node_id: NodeId,
+        skip_lock_components: ComponentSet,
+        split_window: bool,
+    ) -> Result<IncLockRefResult, NodeAccessError> {
         let node_idx = self.arena.resolve(node_id)?;
         let mut result = IncLockRefResult {
             node_id: Some(self.arena.node(node_idx).id),
             skipped_lock_components: skip_lock_components,
+            split_window,
             ..Default::default()
         };
         for i in 0..self.components.len() {
@@ -4780,6 +4819,16 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
             self.arena.node_extra_key(node_id).map(str::to_string),
             self.arena.node_cache_salt(node_id).map(str::to_string),
         ))
+    }
+
+    /// Mark or clear the buffer-mode backup-pending flag the SWA window-lock
+    /// split consults (`Node::buffer_backup_pending`). The pending set lives in
+    /// the cache's buffer pipeline, which mirrors it here. An unknown id is
+    /// ignored: a freed node took its flag with it, and ids are never reused.
+    pub fn set_buffer_backup_pending(&mut self, node_id: NodeId, pending: bool) {
+        if let Ok(idx) = self.arena.resolve(node_id) {
+            self.arena.node_mut(idx).buffer_backup_pending = pending;
+        }
     }
 
     /// Whether the node's Full KV is present on host.

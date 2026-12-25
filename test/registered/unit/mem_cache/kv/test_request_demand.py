@@ -1065,9 +1065,13 @@ class TestWindowDemandBesideTheLockedPrompt(CustomTestCase):
             prefix=0, prompt=132, chunk=64, release=False, publications=publications
         )
         self.assertEqual(publications[:2], [64, 128])
-        growth, committed, running = _window_rows_beside_the_locked_prompt(
-            prefix=96, prompt=104, chunk=64, release=False
-        )
+        # The commitment covers a lock that pins its boundary node whole, as the
+        # tree still does with a node it may not split; a lock cut at the window
+        # pins less, so only the whole pin meets the bound exactly.
+        with envs.SGLANG_SWA_LOCK_WINDOW_ONLY.override(False):
+            growth, committed, running = _window_rows_beside_the_locked_prompt(
+                prefix=96, prompt=104, chunk=64, release=False
+            )
         self.assertEqual(growth, committed)
         # A running request is re-priced to what retirement still lets it add.
         self.assertEqual(min(c - g for g, c in running), 0)

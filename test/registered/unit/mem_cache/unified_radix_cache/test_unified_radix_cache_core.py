@@ -1178,6 +1178,57 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
                 )
                 cache.sanity_check()
 
+    @requires_swa_only
+    def test_swa_lock_pins_one_window_when_match_ends_inside_capped_leaf(self):
+        """A match that ends one page before the end of a capped window leaf leaves
+        a matched node shorter than the window, so the lock walk reaches the long
+        live-SWA parent (e.g. a finished request's untrimmed last chunk). With
+        SGLANG_SWA_LOCK_WINDOW_ONLY=0 a request's lock pins the whole parent; with
+        the default the walk splits it and pins one page-aligned window."""
+        ps = self.cfg.page_size
+        window = self.cfg.sliding_window_size
+        tail_size = ((window + ps - 1) // ps) * ps
+        tail_pages = tail_size // ps
+
+        for window_only in (False, True):
+            with (
+                self.subTest(window_only=window_only),
+                envs.SGLANG_SWA_LOCK_WINDOW_ONLY.override(window_only),
+            ):
+                cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+                # A live parent of 4 pages, then the one-window leaf the insert caps.
+                seq = self._make_seq(1, tail_pages + 4)
+                self._insert(cache, allocator, req_to_token_pool, seq)
+                cache.sanity_check()
+
+                # Diverge on the last page, as a follow-up request diverges after
+                # one that stopped at its first output token.
+                key = seq[:-ps] + self._make_seq(100_000, 1)
+                m = match_prefix(cache, key)
+                matched = len(seq) - ps
+                self.assertEqual(m.device_prefix_len, matched)
+                node = m.last_device_node
+
+                lock = cache.lock(node)
+                cache.sanity_check()
+                want = tail_size if window_only else matched
+                self.assertEqual(window_protected(cache), want)
+                self.assertEqual(cache.full_protected_size(), matched)
+
+                cache.unlock(lock)
+                cache.sanity_check()
+                self.assertEqual(window_protected(cache), 0)
+                self.assertEqual(cache.full_protected_size(), 0)
+
+                # The split is topology only: the whole sequence still matches and
+                # a second lock round trip pins the same amount.
+                self.assertEqual(match_prefix(cache, seq).device_prefix_len, len(seq))
+                m = match_prefix(cache, key)
+                lock = cache.lock(m.last_device_node)
+                self.assertEqual(window_protected(cache), want)
+                cache.unlock(lock)
+                cache.sanity_check()
+
     def test_swa_lru_walk_down_does_not_refresh_ancestors_during_insert(self):
         if not self._swa_pinning_cfg_supported():
             self.skipTest("requires SWA-only config with node size >= cushion")
@@ -2059,7 +2110,19 @@ class TestMambaCheckpointWithoutStateSlot(
         """Chunk 1's publication fails, chunks 2 and 3 publish and every later
         one fails: the lock keeps chunk 3's leaf and the retained window chunk 2
         published, two retained windows less a page, which with the request's
-        own rows stays within its demand."""
+        own rows stays within its demand. A lock cut at the window keeps one
+        retained window."""
+        for window_only, locked in (
+            (False, 2 * self.RETAINED - self.cfg.page_size),
+            (True, self.RETAINED),
+        ):
+            with (
+                self.subTest(window_only=window_only),
+                envs.SGLANG_SWA_LOCK_WINDOW_ONLY.override(window_only),
+            ):
+                self._check_locked_segment(locked)
+
+    def _check_locked_segment(self, locked):
         cache, allocator, pool = build_fixture(self.cfg, mamba_cache_chunk_size=4)
         prompt, chunk = 48, 4
         req = self._make_req(pool)
@@ -2110,9 +2173,7 @@ class TestMambaCheckpointWithoutStateSlot(
                 chunk_size=chunk,
             ).window_tokens["swa"]
 
-        self.assertEqual(
-            window_protected(cache), 2 * self.RETAINED - self.cfg.page_size
-        )
+        self.assertEqual(window_protected(cache), locked)
         self.assertLessEqual(peak, demand)
 
 

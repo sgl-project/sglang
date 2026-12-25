@@ -1731,11 +1731,22 @@ class UnifiedRadixCache(BasePrefixCache):
         )
 
     def inc_lock_ref(
-        self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
+        self,
+        node_id: NodeId,
+        skip_lock_components: Sequence[ComponentType] = (),
+        *,
+        split_window: bool = False,
     ) -> IncLockRefResult:
         if self.disable:
             return IncLockRefResult()
-        return self.tree_core.inc_lock_ref(node_id, skip_lock_components)
+        result = self.tree_core.inc_lock_ref(
+            node_id, skip_lock_components, split_window=split_window
+        )
+        # A window-only lock walk can split a live node; the core returns the
+        # split's action instead of applying it. Apply before callers use the
+        # receipt, matching the Python component's immediate apply.
+        self._apply_cache_actions(result.cache_actions)
+        return result
 
     def dec_lock_ref(
         self,
@@ -1753,7 +1764,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # A session's virtual node stands for a lock its slot already holds.
         if is_virtual_node(node_id):
             return None
-        result = self.inc_lock_ref(node_id, skip_lock_components)
+        # A request reads one window, so its lock pins one. The other locks here
+        # protect copies of whole nodes and leave them unsplit.
+        result = self.inc_lock_ref(node_id, skip_lock_components, split_window=True)
         return TreeLock(node_id, result.to_dec_params())
 
     def unlock(self, lock: Optional[TreeLock]) -> None:
