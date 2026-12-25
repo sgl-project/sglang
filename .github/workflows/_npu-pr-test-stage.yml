@@ -91,6 +91,9 @@ env:
   # Some runners mount /root/.cache/huggingface read-only, so transformers cannot
   # write the trust-remote-code dynamic modules there and the server fails to start.
   HF_MODULES_CACHE: /tmp/hf_modules
+  # evalscope writes its dataset cache under $MODELSCOPE_CACHE/datasets, which is
+  # read-only on those runners as well.
+  NPU_EVALSCOPE_DATASET_DIR: /tmp/evalscope_datasets
   TORCH_EXTENSIONS_DIR: /tmp/torch_extensions
   PYTORCH_NPU_ALLOC_CONF: "expandable_segments:True"
   STREAMS_PER_DEVICE: 32
