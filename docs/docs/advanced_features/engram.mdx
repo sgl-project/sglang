@@ -161,45 +161,8 @@ Profiling evidence (8 x Ascend 950DT, TP8 / DP8 / EP8, DeepSeek-V4.1-Flash-1214,
 | Eager extend: WKV overlap with main-stream compute | 0% | 87.4% |
 | Eager extend: two 512-token chunks (ms) | 518.26 | 510.15 |
 
-Real Perfetto screenshots of the OFF/ON device traces (one device, first verify step and first
-512-token extend chunk). Each trace is sliced around the region it shows; the JSON slices live in
-[`docs/assets/engram/side_stream/traces`](https://github.com/sgl-project/sglang/tree/main/docs/assets/engram/side_stream/traces)
-and can be opened directly at `https://ui.perfetto.dev`.
-
-Verify, 0-300 us after the hash kernel: OFF runs hash + gather on the prefetch stream and the WKV
-projection inline on the main stream; ON runs hash + gather + both WKV projections on the side
-stream while the main stream is busy with its first MatMul.
-
-![Verify side-stream overlap](/images/engram_side_stream_perfetto_verify_side.png)
-
-Verify gate-1 window (1040-1170 us): OFF waits for the inline WKV projection before the gate; ON
-has already finished WKV on the side stream, so the gate starts right after the previous main
-stream kernel.
-
-![Verify gate window](/images/engram_side_stream_perfetto_verify_gate.png)
-
-Verify post-accept history update: OFF runs the multi-op Torch chain on a post-verify stream; ON
-runs one `_engram_commit_history_kernel` on the Engram side stream.
-
-![Verify history update](/images/engram_side_stream_perfetto_verify_history.png)
-
-Eager extend, first 1000 us: OFF hashes on the main stream and gathers on the prefetch stream; ON
-runs hash, history commit, both gathers and the first WKV projection on the side stream while the
-main stream computes the dense front layers.
-
-![Extend layer-1 side stream](/images/engram_side_stream_perfetto_extend_l1_side.png)
-
-Eager extend layer-1 gate window: OFF has the 206 us WKV projection inline on the main stream
-right before the gate; ON has no WKV on the main stream and the gate follows the previous main
-stream kernel.
-
-![Extend layer-1 gate window](/images/engram_side_stream_perfetto_extend_l1_gate.png)
-
-Eager extend layer-14 deferred prefetch: the lookup and WKV projection are submitted on the side
-stream around layer 13 and finish while the main stream is still working through the dense
-layers; by the time the layer-14 gate runs, the projection is already done.
-
-![Extend layer-14 side stream](/images/engram_side_stream_perfetto_extend_l14_side.png)
+The OFF/ON device traces were also compared in Perfetto; the benchmark evidence and the
+aligned trace slices are attached to the PR description rather than kept in the repository.
 
 Pure non-speculative decode was profiled separately: WKV overlap rises from 0% to 99.5%, but
 the step period is neutral because concurrent compute contention adds about the same time back
