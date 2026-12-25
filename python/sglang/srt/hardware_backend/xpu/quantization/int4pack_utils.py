@@ -38,16 +38,16 @@ def unpack_awq_to_codes(packed: torch.Tensor, rows: int) -> torch.Tensor:
     return t.reshape(rows, -1)  # [rows, cols * 8]
 
 
-def _nibble_shifts(device: torch.device) -> torch.Tensor:
-    return torch.arange(0, 32, 4, device=device, dtype=torch.int32)
+def _nibble_shifts(device: torch.device, bits: int = 4) -> torch.Tensor:
+    return torch.arange(0, 32, bits, device=device, dtype=torch.int32)
 
 
-def unpack_gptq_qweight(qweight: torch.Tensor) -> torch.Tensor:
-    """``[K // 8, N]`` int32 packed along K -> ``[K, N]`` codes in ``[0, 15]``."""
+def unpack_gptq_qweight(qweight: torch.Tensor, bits: int = 4) -> torch.Tensor:
+    """``[K // pf, N]`` int32 packed along K -> ``[K, N]`` codes, ``pf = 32 // bits``."""
     n = qweight.shape[1]
-    shifts = _nibble_shifts(qweight.device)  # [8]
-    # [K // 8, 8, N]; sub-index i selects k = row * 8 + i
-    codes = (qweight.unsqueeze(1) >> shifts.view(1, 8, 1)) & 0xF
+    shifts = _nibble_shifts(qweight.device, bits)  # [pf]
+    # [K // pf, pf, N]; sub-index i selects k = row * pf + i
+    codes = (qweight.unsqueeze(1) >> shifts.view(1, -1, 1)) & ((1 << bits) - 1)
     return codes.reshape(-1, n)  # [K, N]
 
 
@@ -63,12 +63,12 @@ def unpack_compressed_tensors_qweight(weight_packed: torch.Tensor) -> torch.Tens
     return codes.reshape(n, -1)  # [N, K]
 
 
-def unpack_gptq_qzeros(qzeros: torch.Tensor) -> torch.Tensor:
-    """``[K // gs, N // 8]`` int32 packed along N -> ``[K // gs, N]`` codes."""
+def unpack_gptq_qzeros(qzeros: torch.Tensor, bits: int = 4) -> torch.Tensor:
+    """``[K // gs, N // pf]`` int32 packed along N -> ``[K // gs, N]`` codes."""
     rows = qzeros.shape[0]
-    shifts = _nibble_shifts(qzeros.device)  # [8]
-    # [K // gs, N // 8, 8]; sub-index j selects n = col * 8 + j
-    codes = (qzeros.unsqueeze(-1) >> shifts.view(1, 1, 8)) & 0xF
+    shifts = _nibble_shifts(qzeros.device, bits)  # [pf]
+    # [K // gs, N // pf, pf]; sub-index j selects n = col * pf + j
+    codes = (qzeros.unsqueeze(-1) >> shifts.view(1, 1, -1)) & ((1 << bits) - 1)
     return codes.reshape(rows, -1)  # [K // gs, N]
 
 
