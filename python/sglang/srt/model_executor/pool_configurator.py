@@ -827,9 +827,11 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         index_head_dim = sdsa_index_head_dim(hf_config)
         if index_head_dim is None or num_layers == 0:
             return 0
-        return SdsaTokenToKVPool.sdsa_bytes_per_token(
+        # Under DCP the index keys stay replicated over the widened slot space.
+        index_bytes = SdsaTokenToKVPool.sdsa_bytes_per_token(
             index_head_dim=index_head_dim, num_layers=num_layers
         )
+        return get_parallel().attn_dcp_size * index_bytes
 
     @staticmethod
     def _compute_qsa_cell_size(

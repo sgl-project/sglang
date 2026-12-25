@@ -1436,8 +1436,6 @@ def _check_parallel_layout() -> None:
     unsupported = []
     if parallel.attn_cp_size != 1:
         unsupported.append("context-parallel attention")
-    if parallel.attn_dcp_size != 1:
-        unsupported.append("decode context parallel")
     if parallel.moe_dp_size != 1:
         unsupported.append("MoE data parallel")
     if parallel.moe_ep_size > 1 and not get_moe_a2a_backend().is_none():

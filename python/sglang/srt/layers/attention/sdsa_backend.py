@@ -26,6 +26,14 @@ core attends to them:
 With at most ``index_topk`` causal keys every key is kept, so this is exact for
 short contexts too. Decode always takes the sparse path (one graph-safe
 program); extend runs the dense TRT-LLM path unless some row sees more keys.
+
+Under ``--dcp-size N`` the K/V cache is sharded by token (token ``p`` lives on
+DCP rank ``p % N``) while the index keys stay replicated, so every rank selects
+the same Top-K. A rank attends, with the query heads of the whole DCP group, to
+its own selected keys; the partial outputs are merged by their base-2 LSE through
+the generic DCP all-to-all reduce. All attention takes the sparse path.
+With speculative decoding, verify rows take the same path. The dense MTP draft layer
+keeps a replicated K/V cache and attends without the DCP group.
 """
 
 from __future__ import annotations
@@ -73,6 +81,17 @@ def create_sdsa_backend(runner: ModelRunner, full_attn_backend):
     # as the INDEXER sidecar (SdsaTokenToKVPool.get_device_pool_infos).
     if get_disagg().disaggregation_mode != "null":
         raise NotImplementedError("SDSA does not support PD disaggregation yet.")
+    parallel = get_parallel()
+    if parallel.attn_dcp_size > 1:
+        if parallel.attn_dp_size != 1:
+            raise NotImplementedError(
+                "SDSA does not support --dcp-size > 1 with attention data parallelism."
+            )
+        if parallel.dcp_comm_backend not in ("a2a", "fi_a2a"):
+            raise ValueError(
+                "SDSA with --dcp-size > 1 needs --dcp-comm-backend a2a or fi_a2a "
+                f"(got {parallel.dcp_comm_backend})."
+            )
     return SdsaAttnBackend(runner)
 
 
@@ -109,6 +128,7 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         self.score_width = (
             -(-self.req_to_token.shape[1] // SDSA_INDEX_PAGE) * SDSA_INDEX_PAGE
         )
+        self.dcp_size = get_parallel().attn_dcp_size
         self.extend_rows: Optional[SdsaRows] = None
         self.extend_is_sparse = False
 
@@ -123,7 +143,8 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         if not mode.is_extend() or mode.is_target_verify():
             return
         max_len = max(forward_batch.seq_lens_cpu.tolist(), default=0)
-        self.extend_is_sparse = max_len > self.index_topk
+        # A DCP rank holds only its share of the keys, so no dense path.
+        self.extend_is_sparse = max_len > self.index_topk or self.dcp_size > 1
         if self.extend_is_sparse:
             self.extend_rows = self._extend_rows(forward_batch)
 
@@ -226,17 +247,26 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
 
     def _store(self, layer, forward_batch, k, v, index_k) -> None:
         # The current tokens are causal keys of their own rows: write them first.
-        self.kv_layers.layer(layer.layer_id).store(
-            layer,
-            KVWriteLoc.for_batch(
+        if self.dcp_size > 1:
+            # Each rank stores the tokens it owns, at row slot // dcp_size.
+            loc = KVWriteLoc(
+                forward_batch.out_cache_loc // self.dcp_size,
+                physical=forward_batch.out_cache_loc_is_physical,
+            )
+            dcp_kwargs = {
+                "dcp_kv_mask": forward_batch.positions % self.dcp_size
+                == get_parallel().attn_dcp_rank
+            }
+        else:
+            loc = KVWriteLoc.for_batch(
                 forward_batch,
                 window_locs=window_write_locs(
                     self.runner_ids, self.forward_metadata.swa_out_cache_loc
                 ),
-            ),
-            k,
-            v,
-            *self._kv_write_scales(layer),
+            )
+            dcp_kwargs = {}
+        self.kv_layers.layer(layer.layer_id).store(
+            layer, loc, k, v, *self._kv_write_scales(layer), **dcp_kwargs
         )
         self.index_pool.set_index_k_buffer(
             layer.layer_id, forward_batch.out_cache_loc, index_k
@@ -254,10 +284,17 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
         from flashinfer.decode import trtllm_batch_decode_with_kv_cache
         from flashinfer.sdsa import indexer_scores
 
+        from sglang.srt.layers.attention.dsa.dsa_dcp_sharded import dcp_localize_compact
+        from sglang.srt.layers.dcp import dcp_a2a_lse_reduce
+
         num_rows = q.shape[0]
         num_heads, head_dim = layer.tp_q_head_num, layer.head_dim
         out_dtype = q.dtype
         q = q.reshape(num_rows, num_heads, head_dim)
+        if self.dcp_size > 1:
+            # Attend with every head of the DCP group; the reduce below returns
+            # each rank its own heads.
+            q = get_parallel().dcp_group.all_gather(q.contiguous(), dim=1)
         if self.data_type == torch.float8_e4m3fn:
             # trtllm-gen takes the query in the cache's FP8.
             q = q.to(torch.float8_e4m3fn)
@@ -306,12 +343,17 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 row_to_batch=forward_batch.req_pool_indices[requests].to(torch.int32),
                 dsa_graph_safe=True,
             )
+            if self.dcp_size > 1:
+                # This rank's keys of the Top-K as local rows, compacted to the front.
+                slots, seq_lens = dcp_localize_compact(slots)
+            else:
+                seq_lens = context_lens.clamp(max=topk)
             o = trtllm_batch_decode_with_kv_cache(
                 query=q[start:end],
                 kv_cache=kv_cache,
                 workspace_buffer=self.workspace_buffer,
                 block_tables=torch.stack([slots, slots], dim=1),
-                seq_lens=context_lens.clamp(max=topk),
+                seq_lens=seq_lens,
                 max_seq_len=topk,
                 bmm1_scale=bmm1_scale,
                 bmm2_scale=bmm2_scale,
@@ -320,6 +362,20 @@ class SdsaAttnBackend(TRTLLMHAAttnBackend):
                 backend="trtllm-gen",
                 uses_shared_paged_kv_idx=False,
                 sparse_top_k=topk,
+                return_lse=self.dcp_size > 1,
             )
+            if self.dcp_size > 1:
+                o, lse = o
+                # A rank without keys for a row contributes nothing to the merge.
+                empty = (seq_lens == 0)[:, None]
+                lse = lse.masked_fill(empty, float("-inf"))
+                o = o.masked_fill(empty[..., None], 0)
+                o = dcp_a2a_lse_reduce(
+                    o,
+                    lse,
+                    get_parallel().dcp_group,
+                    is_lse_base_on_e=False,
+                    comm_backend=get_parallel().dcp_comm_backend,
+                )
             out[start:end] = o.reshape(end - start, -1)
         return out

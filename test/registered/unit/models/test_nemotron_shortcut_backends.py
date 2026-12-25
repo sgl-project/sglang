@@ -148,7 +148,15 @@ def _runner(*, kv_dtype=torch.bfloat16, num_kv_heads=1):
     )
 
 
-def _create(*, disagg="null", full_backend=None, index_head_dim=128):
+def _create(
+    *,
+    disagg="null",
+    full_backend=None,
+    index_head_dim=128,
+    dcp_size=1,
+    comm_backend="a2a",
+    attn_dp_size=1,
+):
     full_backend = full_backend or TRTLLMHAAttnBackend.__new__(TRTLLMHAAttnBackend)
     with (
         patch(
@@ -158,6 +166,14 @@ def _create(*, disagg="null", full_backend=None, index_head_dim=128):
         patch(
             f"{_MODULE}.get_disagg",
             return_value=SimpleNamespace(disaggregation_mode=disagg),
+        ),
+        patch(
+            f"{_MODULE}.get_parallel",
+            return_value=SimpleNamespace(
+                attn_dcp_size=dcp_size,
+                dcp_comm_backend=comm_backend,
+                attn_dp_size=attn_dp_size,
+            ),
         ),
         patch(f"{_MODULE}.SdsaAttnBackend", return_value="sdsa"),
     ):
@@ -204,6 +220,17 @@ class TestSdsaIndexKeySidecar(CustomTestCase):
             self.assertEqual(tuple(buffer.shape), (128, 1, 16))
             self.assertEqual(buffer.data_ptr(), source.data_ptr())
 
+    def test_dcp_needs_an_all_to_all_reduce_and_no_attention_dp(self):
+        self.assertEqual(_create(dcp_size=4), "sdsa")
+        self.assertEqual(_create(dcp_size=4, comm_backend="fi_a2a"), "sdsa")
+        # The partial outputs are merged by the all-to-all reduce only.
+        with self.assertRaises(ValueError):
+            _create(dcp_size=4, comm_backend="ag_rs")
+        with self.assertRaises(NotImplementedError):
+            _create(dcp_size=4, attn_dp_size=2)
+        # Without DCP the backend choice does not matter.
+        self.assertEqual(_create(comm_backend="ag_rs"), "sdsa")
+
 
 class TestSdsaAttnBackendInit(CustomTestCase):
     def _init(self, runner):
@@ -214,7 +241,7 @@ class TestSdsaAttnBackendInit(CustomTestCase):
             patch.object(TRTLLMHAAttnBackend, "__init__", base_init),
             patch(
                 f"{_MODULE}.get_parallel",
-                return_value=SimpleNamespace(attn_tp_size=1),
+                return_value=SimpleNamespace(attn_tp_size=1, attn_dcp_size=1),
             ),
         ):
             sdsa_backend.SdsaAttnBackend(runner)

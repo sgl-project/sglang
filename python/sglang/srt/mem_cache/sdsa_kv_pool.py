@@ -18,6 +18,9 @@ tree. With a KV page of 64 tokens the cache reads as FlashInfer SDSA's
 ``[pages, 64, index_head_dim]`` key layout. HiCache offload carries the keys as
 an INDEXER sidecar of the KV host pool, one 64-key page row per KV page. PD
 transfer does not (create_sdsa_backend rejects it).
+
+Under decode context parallelism the K/V rows are sharded over the DCP ranks, but
+the index keys are replicated: each rank keeps a key for every widened slot.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from sglang.srt.mem_cache.device_pool_info import (
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.memory_pool import GB, HybridLinearKVPool, MambaPool
+from sglang.srt.runtime_context import get_parallel
 
 SDSA_INDEX_DTYPE = torch.bfloat16
 # FlashInfer's SDSA indexer reads keys in pages of 64.
@@ -112,8 +116,9 @@ class SdsaTokenToKVPool(HybridLinearKVPool):
             post_capture_active=post_capture_active,
         )
         self.sdsa_index_head_dim = sdsa_index_head_dim
-        # Same slot space as the KV buffers (slot 0 is the padding slot).
-        num_slots = size + page_size
+        # Same slot space as the KV slots (slot 0 is the padding slot); under DCP
+        # that is the widened slot space of dcp_size times the rows.
+        num_slots = (size + page_size) * get_parallel().attn_dcp_size
         allocation_pool = self.full_kv_pool
         with (
             allocation_pool.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE),
