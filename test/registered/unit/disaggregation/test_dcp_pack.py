@@ -307,29 +307,14 @@ class TestGatherStreamPriority(CustomTestCase):
     buffer, including a TP-up SWA gather, keeps the default, where a gather
     must not jump the next forward."""
 
-    @staticmethod
-    def _buffer(high_priority_gather):
-        from sglang.srt.disaggregation.common.staging_buffer import StagingBuffer
+    def test_only_a_dcp_pack_buffer_on_cuda_takes_a_priority(self):
+        from sglang.srt.disaggregation.common.staging_buffer import (
+            gather_stream_priority,
+        )
 
-        buf = object.__new__(StagingBuffer)
-        buf.device = torch.device("cuda", 0)
-        buf._gather_stream = None
-        buf.high_priority_gather = high_priority_gather
-        buf.create_stream = Mock(return_value="default-stream")
-        return buf
-
-    def test_a_dcp_pack_buffer_gathers_at_high_priority(self):
-        buf = self._buffer(True)
-        with patch("torch.cuda.Stream", return_value="high-stream") as stream:
-            self.assertEqual(buf.get_gather_stream(), "high-stream")
-        self.assertEqual(stream.call_args.kwargs["priority"], -1)
-        buf.create_stream.assert_not_called()
-
-    def test_every_other_buffer_keeps_the_default_priority(self):
-        buf = self._buffer(False)
-        with patch("torch.cuda.Stream") as stream:
-            self.assertEqual(buf.get_gather_stream(), "default-stream")
-        stream.assert_not_called()
+        self.assertEqual(gather_stream_priority("cuda", True), -1)
+        self.assertIsNone(gather_stream_priority("cuda", False))
+        self.assertIsNone(gather_stream_priority("npu", True))
 
     def test_pack_buffers_are_built_with_it(self):
         from sglang.srt.disaggregation.common import dcp
