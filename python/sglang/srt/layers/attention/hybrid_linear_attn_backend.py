@@ -158,6 +158,7 @@ class MambaAttnBackendBase(AttentionBackend):
         # Request rows as request-scoped payload indexes them: the identity on
         # static pools, the request sub-pool's units under unified.
         self._request_ids = model_runner.runner_ids.request_ids()
+        self._reads_translated = model_runner.runner_ids.reads_are_translated
         self._fused_state_indices_ok = (
             torch.device(self.device).type == "cuda" and pool.holds_state_slots
         )
@@ -646,6 +647,22 @@ class MambaAttnBackendBase(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         self.forward_metadata = self._forward_metadata(forward_batch)
+
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        # The target verify replay prep (_replay_metadata) at topk 1 is device ops into
+        # the per-bs static buffers for unpadded replays (num_padding == 0); padded
+        # replays stay off via supports_padded_metadata_preparation_under_graph() == False.
+        if self.topk > 1:
+            return False, "tree verify"
+        if not self._fused_state_indices_ok:
+            return False, "the unfused state-index path"
+        if self.replayssm_write_pos_list is not None:
+            return False, "the decode ReplaySSM ring"
+        if _validate_mamba_replay_state_indices:
+            return False, "replay state-index validation"
+        if self._reads_translated:
+            return False, "a translated (unified) pool"
+        return True, ""
 
     def update_verify_buffers_to_fill_after_draft(
         self, spec_info: SpecInput, cuda_graph_bs: Optional[int]
@@ -1936,6 +1953,24 @@ class HybridLinearAttnBackend(AttentionBackend):
         return SharedReadEnds.max_of(
             b.shared_read_ends(fm) for b in self.attn_backend_list
         )
+
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        # The wrapper's prep is its children's, in order.
+        for backend in self.attn_backend_list:
+            success, fail_reason = backend.can_run_metadata_preparation_under_graph()
+            if not success:
+                return False, fail_reason
+        return True, ""
+
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return all(
+            b.supports_padded_metadata_preparation_under_graph()
+            for b in self.attn_backend_list
+        )
+
+    def use_verify_metadata_prepared_ahead(self) -> None:
+        for backend in self.attn_backend_list:
+            backend.use_verify_metadata_prepared_ahead()
 
     def get_decode_graph_variants(
         self, capture_forward_mode: ForwardMode, captured_req_width: int

@@ -1574,6 +1574,9 @@ class DeepseekV4AttnBackend(
         pin_tensor = torch.tensor(x, dtype=torch.int32, pin_memory=True)
         return pin_tensor.to(self.device, non_blocking=True)
 
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return True
+
     def glue_draft_metadata(self) -> str:
         # The draft block prep is host-free (host inputs follow from bs, CPU lengths
         # feed only asserts) except in these cases.

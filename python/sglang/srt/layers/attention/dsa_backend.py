@@ -1759,6 +1759,32 @@ class DeepseekSparseAttnBackend(
             is not DeepseekSparseAttnBackend.init_kernel_metadata
         )
 
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        # The target verify replay prep (_apply_cuda_graph_metadata on a captured bs)
+        # reads only the runner's slots, the per-bs metadata buffers and the pools, with
+        # every branch fixed by the configuration; the cases below are unaudited.
+        from sglang.srt.speculative.ragged_verify import (
+            RaggedVerifyMode,
+            read_ragged_verify_mode,
+        )
+
+        if self.dsa_index_kpool > 1:
+            return False, "an index kpool"
+        if self.dsa_decode_impl == "flashmla_kv":
+            return False, "the flashmla_kv decode metadata"
+        if self.dsa_shards_index_k:
+            return False, "a sharded indexer"
+        if get_parallel().attn_cp_size != 1:
+            return False, "context parallelism"
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            return False, "ragged verify"
+        if self.runner_ids is not None and self.runner_ids.reads_are_translated:
+            return False, "a translated (unified) pool"
+        return True, ""
+
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        return True
+
     def init_kernel_metadata(self, forward_batch: ForwardBatch) -> None:
         """Refresh custom kernel state after eager or out-of-graph metadata setup."""
         pass

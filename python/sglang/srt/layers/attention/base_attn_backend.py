@@ -187,6 +187,22 @@ class AttentionBackend(ABC):
     def requires_eager_metadata_for(self, forward_mode: ForwardMode) -> bool:
         return self.requires_eager_metadata
 
+    def can_run_metadata_preparation_under_graph(self) -> tuple[bool, str]:
+        """(success, fail_reason): whether the target verify replay prep may be captured
+        into the metadata glue graph (it reads only runner slots and backend buffers).
+        Decided from the startup configuration."""
+        return False, "the attention backend declares no host-free target verify prep"
+
+    def supports_padded_metadata_preparation_under_graph(self) -> bool:
+        """Whether a captured metadata-prep graph for bucket ``bs`` may also serve
+        padded replays (``0 < raw_bs < bs``) without freezing ``num_padding``."""
+        return False
+
+    def use_verify_metadata_prepared_ahead(self) -> None:
+        """Called once, before capture, by a target verify runner whose metadata is
+        prepared beside the draft graph (verify_metadata_runner.py). A backend whose
+        verify metadata is all built out of the graph has nothing to change."""
+
     def glue_draft_metadata(self) -> str:
         """Empty if the draft prep may be captured into the metadata glue graph (host
         inputs constant per replay key), else the reason it may not."""
