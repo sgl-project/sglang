@@ -76,6 +76,12 @@ GLM_5_3_PCP_PD_SEP_DECODE_ENVS = {
     # "SGLANG_NPU_USE_MULTI_STREAM": "1",
     "HCCL_SOCKET_IFNAME": NIC_NAME,
     "GLOO_SOCKET_IFNAME": NIC_NAME,
+    # HiSparse on Ascend: enable sparsity-driven KV offload on decode with the
+    # fused LIM/CopySFA path so PD receives KV into the host sparse pool.
+    "SGLANG_NPU_ENABLE_SPARSE_KV_OFFLOAD": "1",
+    "SGLANG_NPU_ENABLE_FUSED_LIM_COPYSFA": "1",
+    # 4 draft tokens * model index_topk (2048).
+    "SGLANG_NPU_SPARSE_KV_CACHE_SIZE": "8192",
 }
 
 GLM_5_3_PCP_PD_SEP_PREFILL_ARGS = [

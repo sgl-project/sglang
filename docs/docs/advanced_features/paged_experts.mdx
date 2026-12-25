@@ -9,6 +9,9 @@ memory. Each MoE layer keeps **K of its E routed experts in a K-slot table on th
 all E experts in pinned host memory; every step, the experts the step routes to that are not
 resident are copied into slots before the expert GEMM runs.
 
+This page covers GPUs. For single-NPU setup, supported formats, and
+transfer backends, see [Paged Experts on Ascend](/docs/hardware-platforms/ascend-npus/optimization/paged_experts).
+
 ## Why Paged Experts?
 
 Expert weights are most of an MoE model's parameters, yet each token is routed to only `top_k`
@@ -387,7 +390,7 @@ Ways to give the experts more memory:
 - a larger `--mem-fraction-static`, if the GPU has activation memory to spare.
 
 `auto` cannot be combined with `--enable-memory-saver`, `--enable-lora`,
-`--enable-nvidia-megakernel` or post-capture KV sizing (`SGLANG_ENABLE_POST_CAPTURE_KV_SIZING`); set
+`--enable-megakernel` or post-capture KV sizing (`SGLANG_ENABLE_POST_CAPTURE_KV_SIZING`); set
 an explicit K with those.
 
 ### An explicit K

@@ -62,7 +62,6 @@ GLM_5_3_FLASH_PD_SEP_COMMON_ENVS = {
     "GLOO_SOCKET_IFNAME": NIC_NAME,
     # torch_npu 26.2.0: the default triton Inductor backend crashes on the first
     # @torch.compile (get_gpu_type.cache_clear()); ascendc skips that patch.
-    "TORCH_TRANSFER_TO_NPU": "1",
     "TORCHINDUCTOR_NPU_BACKEND": "ascendc",
 }
 

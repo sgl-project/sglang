@@ -167,6 +167,7 @@ register_op("moe.moe_align_small_numel", KernelBackend.TRITON, spec.CUDA_ONLY)
 # of shuffle_rows launches the cutlass fp8 blockwise MoE used to walk the same
 # dst2src map with. Byte-identical to those calls.
 register_op("moe.shuffle_rows_with_scales", KernelBackend.TRITON, spec.CUDA_ONLY)
+register_op("moe.eplb_copy_rows", KernelBackend.TRITON, spec.CUDA_ONLY)
 
 # EPLB logical->physical expert id remap fused with the per-expert count.
 for _op in ("moe.eplb_map_and_record", "moe.record_physical_counts"):
@@ -239,6 +240,13 @@ register_op(
     KernelBackend.TLX,
     spec.HIP_ONLY,
     target="sglang.kernels.ops.moe.tlx_moe:moe",
+)
+# Muse Spark: the fused split-K router/pooler on the TLX main loop, beside the Triton kernel below.
+register_op(
+    "moe.joint_router_pooler_topk",
+    KernelBackend.TLX,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.joint_router_pooler_topk_fused:joint_router_pooler_topk_fused_tlx",
 )
 for _fn in ("moe_routing", "moe_router_topk_align", "tpmoe_mxfp4"):
     register_op(
