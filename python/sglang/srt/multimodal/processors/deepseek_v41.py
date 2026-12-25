@@ -243,7 +243,7 @@ class DeepseekV41ImageProcessor(MediaArtifactCacheMixin, BaseMultimodalProcessor
         self, entries: list[MediaArtifactInput]
     ) -> list[DeepseekV41ImageArtifact]:
         device = (
-            torch.device("cuda", self.server_args.base_gpu_id)
+            torch.device(current_platform.device_type, self.server_args.base_gpu_id)
             if self.keep_mm_features_on_device
             else None
         )

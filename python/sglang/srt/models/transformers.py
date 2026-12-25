@@ -1492,7 +1492,7 @@ class MultiModalMixin:
         if not item.has_cuda_ipc_proxy():
             return False
         reconstructed_feature = isinstance(item.feature, CudaIpcTensorTransportProxy)
-        if target_device is not None and target_device.type == "cuda":
+        if target_device is not None and target_device.type in ("cuda", "npu"):
             device_index = (
                 target_device.index
                 if target_device.index is not None
