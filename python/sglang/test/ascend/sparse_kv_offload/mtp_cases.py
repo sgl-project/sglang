@@ -24,9 +24,6 @@ from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool, ReqToTokenPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 
-
-
-
 K = 2048
 
 
@@ -222,20 +219,18 @@ def _run_manager_lifecycle(
                 ]
             expected_payloads = []
             for i in range(num_layers):
-                k = torch.randn(
-                    manager.host_k_buffer[i].shape, generator=generator
-                ).to(torch.bfloat16)
-                v = torch.randn(
-                    manager.host_v_buffer[i].shape, generator=generator
-                ).to(torch.bfloat16)
+                k = torch.randn(manager.host_k_buffer[i].shape, generator=generator).to(
+                    torch.bfloat16
+                )
+                v = torch.randn(manager.host_v_buffer[i].shape, generator=generator).to(
+                    torch.bfloat16
+                )
                 manager.host_k_buffer[i].copy_(k)
                 manager.host_v_buffer[i].copy_(v)
                 k_rows = k.reshape(-1, 512)
                 v_rows = v.reshape(-1, 64)
                 payload = torch.empty((2, L, 576), dtype=torch.bfloat16)
-                payload[0] = torch.cat(
-                    (k_rows[:L], v_rows[:L]), dim=-1
-                )
+                payload[0] = torch.cat((k_rows[:L], v_rows[:L]), dim=-1)
                 payload[1] = torch.cat(
                     (k_rows[CONTEXT : CONTEXT + L], v_rows[CONTEXT : CONTEXT + L]),
                     dim=-1,
@@ -302,9 +297,7 @@ def _run_manager_lifecycle(
                         for col in range(Q):
                             idx = row * Q + col
                             visible = visible_length - Q + col + 1
-                            assert torch.all(
-                                (ids[idx] >= 0) & (ids[idx] < visible)
-                            )
+                            assert torch.all((ids[idx] >= 0) & (ids[idx] < visible))
                             assert visible_length - Q + col in ids[idx].tolist()
                             if check_partition:
                                 in_prefix = (ids[idx] >= row * K) & (
@@ -516,5 +509,3 @@ def _run_manager_lifecycle(
             for raw in manager.host_pool._allocations:
                 manager.host_pool.offload.free(raw.data_ptr())
             manager.host_pool.offload.uninitialize()
-
-

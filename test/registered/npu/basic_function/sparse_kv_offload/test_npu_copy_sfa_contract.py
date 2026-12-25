@@ -38,8 +38,7 @@ def test_native_suffix_contract_requires_full_visible():
     operator = adapter.load_copy_sfa_operator()
     assert callable(operator)
     args = [
-        value.npu() if isinstance(value, torch.Tensor) else value
-        for value in _inputs()
+        value.npu() if isinstance(value, torch.Tensor) else value for value in _inputs()
     ]
     resident = {
         name: None

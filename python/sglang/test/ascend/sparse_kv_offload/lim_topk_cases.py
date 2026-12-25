@@ -28,16 +28,13 @@ from sglang.test.ascend.sparse_kv_offload.reference_lim import (
 )
 from sglang.test.ascend.sparse_kv_offload.resident_cases import compact_pd_manager
 
-
 K = 2048
 HEADS = 32
 DIM = 128
 
 
 def _index_query(batch_tokens):
-    query = torch.zeros(
-        (batch_tokens, HEADS, DIM), dtype=torch.bfloat16, device="npu"
-    )
+    query = torch.zeros((batch_tokens, HEADS, DIM), dtype=torch.bfloat16, device="npu")
     query[:, :, 0] = 1
     weights = torch.full(
         (batch_tokens, HEADS),
@@ -52,11 +49,7 @@ def _paged_table(batch, pages):
     table = torch.zeros((batch, pages), dtype=torch.int32)
     shifts = (pages // 2, pages // 3, pages // 5, pages // 7)
     for row in range(batch):
-        shift = (
-            shifts[row]
-            if row < len(shifts)
-            else (row * 3 + 1) % max(pages, 1)
-        )
+        shift = shifts[row] if row < len(shifts) else (row * 3 + 1) % max(pages, 1)
         perm = (torch.arange(pages, dtype=torch.int32) + shift) % pages
         table[row] = perm + row * pages
     return table
@@ -118,8 +111,9 @@ def _make_threshold_manager(length, capacity):
 
 def run_adapter_lim_topk_threshold(length: int, capacity: int):
     torch.manual_seed(9100 + length)
-    with single_rank_parallel_context(), get_context().override_server_args(
-        disaggregation_mode="null"
+    with (
+        single_rank_parallel_context(),
+        get_context().override_server_args(disaggregation_mode="null"),
     ):
         manager = None
         try:
@@ -167,9 +161,7 @@ def run_adapter_lim_topk_threshold(length: int, capacity: int):
                     length=length,
                 )
                 scores_by_row[row] = scores
-                assert_lim_topk_matches_scores(
-                    plan.source_ids[row][None], scores
-                )
+                assert_lim_topk_matches_scores(plan.source_ids[row][None], scores)
             if length > K:
                 # Negative control: swapping request 1's page mapping must be
                 # rejected by the independent oracle.
@@ -243,9 +235,7 @@ def run_adapter_lim_topk_compact_pd():
         inputs = SimpleNamespace(
             batch_size=batch,
             forward_mode=ForwardMode.DECODE,
-            req_pool_indices=torch.tensor(
-                [5, 4, 0], dtype=torch.int32, device=device
-            ),
+            req_pool_indices=torch.tensor([5, 4, 0], dtype=torch.int32, device=device),
             seq_lens=torch.tensor(
                 [length, length, 0], dtype=torch.int32, device=device
             ),
@@ -306,8 +296,9 @@ def run_adapter_lim_topk_mtp_partial_reject():
     visible = base_len + query_width
     context = ((visible + 129 + 127) // 128) * 128
     pages = context // 128
-    with single_rank_parallel_context(), get_context().override_server_args(
-        disaggregation_mode="null"
+    with (
+        single_rank_parallel_context(),
+        get_context().override_server_args(disaggregation_mode="null"),
     ):
         torch.npu.set_device(0)
         key = torch.full(
@@ -317,13 +308,9 @@ def run_adapter_lim_topk_mtp_partial_reject():
             device=device,
         )
         table_cpu = _paged_table(batch, pages)
-        for row, high in enumerate(
-            (list(range(K)), list(range(200, 200 + K)))
-        ):
+        for row, high in enumerate((list(range(K)), list(range(200, 200 + K)))):
             _write_logical_key(key, table_cpu, row, high, 16.0)
-            _write_logical_key(
-                key, table_cpu, row, list(range(visible, context)), 32.0
-            )
+            _write_logical_key(key, table_cpu, row, list(range(visible, context)), 32.0)
         table = table_cpu.to(device)
         pool = ReqToTokenPool(2, context, device, False)
         mapping = torch.arange(2 * context, dtype=torch.int64).view(2, context)
@@ -342,9 +329,7 @@ def run_adapter_lim_topk_mtp_partial_reject():
         bind_budget(budget, index_pool)
         manager = None
         try:
-            manager = FusedSparseKVCacheManager(
-                pool, K, index_k_pool=index_pool
-            )
+            manager = FusedSparseKVCacheManager(pool, K, index_k_pool=index_pool)
             token_rows = batch * query_width
             query, weights = _index_query(token_rows)
             inputs = SimpleNamespace(
@@ -356,9 +341,7 @@ def run_adapter_lim_topk_mtp_partial_reject():
                 seq_lens=torch.tensor(
                     [base_len, base_len, 0], dtype=torch.int32, device=device
                 ),
-                seq_lens_cpu=torch.tensor(
-                    [base_len, base_len, 0], dtype=torch.int32
-                ),
+                seq_lens_cpu=torch.tensor([base_len, base_len, 0], dtype=torch.int32),
                 positions=torch.tensor(
                     [
                         p
@@ -372,7 +355,9 @@ def run_adapter_lim_topk_mtp_partial_reject():
                     dtype=torch.int64,
                     device=device,
                 ),
-                out_cache_loc=torch.tensor([-1] * token_rows, dtype=torch.int32, device=device),
+                out_cache_loc=torch.tensor(
+                    [-1] * token_rows, dtype=torch.int32, device=device
+                ),
                 spec_info=SimpleNamespace(num_tokens_per_req=query_width),
             )
             plan = manager.lim_adapter.select(
@@ -394,9 +379,7 @@ def run_adapter_lim_topk_mtp_partial_reject():
                     length=visible,
                 )
                 assert_lim_topk_matches_scores(
-                    plan.source_ids[
-                        row * query_width : (row + 1) * query_width
-                    ],
+                    plan.source_ids[row * query_width : (row + 1) * query_width],
                     scores,
                 )
             first_ids = plan.source_ids.cpu()
@@ -457,21 +440,15 @@ def run_adapter_lim_topk_mtp_partial_reject():
                     length=new_visible,
                 )
                 assert_lim_topk_matches_scores(
-                    plan.source_ids[
-                        row * query_width : (row + 1) * query_width
-                    ],
+                    plan.source_ids[row * query_width : (row + 1) * query_width],
                     scores,
                 )
             second_ids = plan.source_ids.cpu()
             assert not torch.equal(first_ids, second_ids)
             for row in range(2):
                 assert not torch.equal(
-                    first_ids[
-                        row * query_width : (row + 1) * query_width
-                    ],
-                    second_ids[
-                        row * query_width : (row + 1) * query_width
-                    ],
+                    first_ids[row * query_width : (row + 1) * query_width],
+                    second_ids[row * query_width : (row + 1) * query_width],
                 )
             assert manager.lim_adapter._pre_states[:2].cpu().tolist() == [-1, -1]
         finally:

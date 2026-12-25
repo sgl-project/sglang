@@ -12,7 +12,6 @@ from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_budget imp
 )
 from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
 from sglang.srt.runtime_context import get_parallel
-
 from sglang.test.ascend.sparse_kv_offload.mf_utils import cleanup_host_pool
 
 
@@ -69,9 +68,7 @@ class IndexPool(MLATokenToKVPool):
         return self.key
 
 
-def make_index_key(
-    pages: int, *, device="npu", dtype=torch.bfloat16
-) -> torch.Tensor:
+def make_index_key(pages: int, *, device="npu", dtype=torch.bfloat16) -> torch.Tensor:
     return torch.zeros((pages, 128, 1, 128), dtype=dtype, device=device)
 
 
@@ -91,9 +88,7 @@ def make_budget(
 ):
     """Resolve a validated budget plan for synthetic device tests."""
     return resolve_sparse_kv_budget(
-        model_config=make_model_config(
-            index_topk=top_k, num_attention_heads=128
-        ),
+        model_config=make_model_config(index_topk=top_k, num_attention_heads=128),
         page_size=128,
         request_rows=request_rows,
         resident_rows=resident_rows,

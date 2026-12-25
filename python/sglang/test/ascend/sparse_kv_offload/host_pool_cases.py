@@ -139,5 +139,3 @@ def test_host_kv_pool_fp8_packed_copy_and_alignment():
         exact_close(outputs, transport_reference())
     finally:
         cleanup_host_pool(pool)
-
-

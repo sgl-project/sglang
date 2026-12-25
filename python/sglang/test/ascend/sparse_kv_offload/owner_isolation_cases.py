@@ -34,7 +34,6 @@ from sglang.test.ascend.sparse_kv_offload.reference_lim import (
     paged_index_scores,
 )
 
-
 K = 2048
 HEADS = 32
 DIM = 128
@@ -104,8 +103,9 @@ def run_multi_owner_topk_isolation():
     setup = _setup_manager()
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
             manager = FusedSparseKVCacheManager(
                 setup["pool"], K, index_k_pool=setup["index_pool"]
@@ -131,17 +131,13 @@ def run_multi_owner_topk_isolation():
                 manager.host_k_buffer[layer_id].copy_(k_cpu)
                 manager.host_v_buffer[layer_id].copy_(v_cpu)
                 expected_payloads.append(
-                    torch.cat(
-                        (k_cpu.reshape(-1, 512), v_cpu.reshape(-1, 64)), dim=-1
-                    )
+                    torch.cat((k_cpu.reshape(-1, 512), v_cpu.reshape(-1, 64)), dim=-1)
                 )
 
             inputs = SimpleNamespace(
                 batch_size=batch,
                 forward_mode=ForwardMode.DECODE,
-                req_pool_indices=torch.tensor(
-                    [1, 2], dtype=torch.int32, device=device
-                ),
+                req_pool_indices=torch.tensor([1, 2], dtype=torch.int32, device=device),
                 seq_lens=torch.tensor(
                     [length] * batch, dtype=torch.int32, device=device
                 ),
@@ -238,17 +234,13 @@ def run_multi_owner_topk_isolation():
                             key=key,
                             block_table=table,
                             forward_batch=inputs,
-                            slot_pool=manager.resident_pool.device_slot_map[
-                                layer_idx
-                            ],
+                            slot_pool=manager.resident_pool.device_slot_map[layer_idx],
                             reuse_metadata=layer_idx > 0,
                         )
                         # Owners overwrite shared scratch; keep immutable copies.
                         layer_ids[layer_idx] = plan.source_ids.clone()
                         assert plan.sparse_rows.cpu().tolist() == [True] * batch
-                        assert plan.miss_counts.cpu().tolist() == [
-                            capacity
-                        ] * batch
+                        assert plan.miss_counts.cpu().tolist() == [capacity] * batch
                         manager.prepare_copy_sfa_plan(plan)
                         backend.forward_metadata.sparse_kv_lim_plan = plan
                     assert commit.call_count == 0
@@ -303,9 +295,7 @@ def run_multi_owner_topk_isolation():
                 torch.npu.synchronize()
                 fresh_cpu = fresh[layer_idx].cpu().view(batch, 576)
                 for row in range(batch):
-                    expected_payloads[layer_idx][
-                        int(loc_cpu[row])
-                    ] = fresh_cpu[row]
+                    expected_payloads[layer_idx][int(loc_cpu[row])] = fresh_cpu[row]
                 host = torch.cat(
                     (
                         manager.host_k_buffer[layer_idx].view(-1, 512),
@@ -313,9 +303,7 @@ def run_multi_owner_topk_isolation():
                     ),
                     dim=-1,
                 )
-                ids = (
-                    layer_ids[0] if layer_idx < 2 else layer_ids[2]
-                ).cpu().long()
+                ids = (layer_ids[0] if layer_idx < 2 else layer_ids[2]).cpu().long()
                 actual = outputs[layer_idx].cpu().float().view(batch, 4, 512)
                 for row in range(batch):
                     selected = ids[row]
@@ -324,9 +312,7 @@ def run_multi_owner_topk_isolation():
                     current_physical = torch.tensor(
                         [int(loc_cpu[row])], dtype=torch.long
                     )
-                    checks = torch.unique(
-                        torch.cat((physical, current_physical))
-                    )
+                    checks = torch.unique(torch.cat((physical, current_physical)))
                     torch.testing.assert_close(
                         host[checks],
                         expected_payloads[layer_idx][checks],
@@ -356,8 +342,9 @@ def run_multi_owner_warm_slotmap_isolation():
     setup = _setup_manager()
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
             manager = FusedSparseKVCacheManager(
                 setup["pool"], K, index_k_pool=setup["index_pool"]
@@ -382,16 +369,12 @@ def run_multi_owner_warm_slotmap_isolation():
                 manager.host_k_buffer[layer_id].copy_(k_cpu)
                 manager.host_v_buffer[layer_id].copy_(v_cpu)
                 expected_payloads.append(
-                    torch.cat(
-                        (k_cpu.reshape(-1, 512), v_cpu.reshape(-1, 64)), dim=-1
-                    )
+                    torch.cat((k_cpu.reshape(-1, 512), v_cpu.reshape(-1, 64)), dim=-1)
                 )
             inputs = SimpleNamespace(
                 batch_size=batch,
                 forward_mode=ForwardMode.DECODE,
-                req_pool_indices=torch.tensor(
-                    [1, 2], dtype=torch.int32, device=device
-                ),
+                req_pool_indices=torch.tensor([1, 2], dtype=torch.int32, device=device),
                 seq_lens=torch.tensor(
                     [length] * batch, dtype=torch.int32, device=device
                 ),
@@ -468,9 +451,10 @@ def run_multi_owner_warm_slotmap_isolation():
                 rows[:, 1] = -8.0
                 for row in range(batch):
                     base = row * context
-                    rows[base + torch.tensor(positions, dtype=torch.long, device=device), 1] = (
-                        16.0
-                    )
+                    rows[
+                        base + torch.tensor(positions, dtype=torch.long, device=device),
+                        1,
+                    ] = 16.0
 
             def run_round(round_idx, expected_misses):
                 layer_ids = {}
@@ -485,9 +469,7 @@ def run_multi_owner_warm_slotmap_isolation():
                             key=key,
                             block_table=table,
                             forward_batch=inputs,
-                            slot_pool=manager.resident_pool.device_slot_map[
-                                layer_idx
-                            ],
+                            slot_pool=manager.resident_pool.device_slot_map[layer_idx],
                             reuse_metadata=layer_idx == 2,
                         )
                         layer_ids[layer_idx] = plan.source_ids.clone()
@@ -514,9 +496,7 @@ def run_multi_owner_warm_slotmap_isolation():
                 for layer_idx in range(num_layers):
                     fresh_cpu = fresh[layer_idx].cpu().view(batch, 576)
                     for row in range(batch):
-                        expected_payloads[layer_idx][
-                            int(loc_cpu[row])
-                        ] = fresh_cpu[row]
+                        expected_payloads[layer_idx][int(loc_cpu[row])] = fresh_cpu[row]
                     host = torch.cat(
                         (
                             manager.host_k_buffer[layer_idx].view(-1, 512),
@@ -524,24 +504,18 @@ def run_multi_owner_warm_slotmap_isolation():
                         ),
                         dim=-1,
                     )
-                    ids = (
-                        layer_ids[0] if layer_idx < 2 else layer_ids[2]
-                    ).cpu().long()
+                    ids = (layer_ids[0] if layer_idx < 2 else layer_ids[2]).cpu().long()
                     actual = outputs[layer_idx].cpu().float().view(batch, 4, 512)
                     for row in range(batch):
                         selected = ids[row]
                         valid = selected[selected >= 0]
                         owner_a = layer_idx < 2
                         expected_set = (
-                            set_a
-                            if owner_a
-                            else (set_b if round_idx == 0 else set_c)
+                            set_a if owner_a else (set_b if round_idx == 0 else set_c)
                         )
                         assert set(valid.tolist()) == expected_set
                         physical = mapping[row, valid].long()
-                        current = torch.tensor(
-                            [int(loc_cpu[row])], dtype=torch.long
-                        )
+                        current = torch.tensor([int(loc_cpu[row])], dtype=torch.long)
                         checks = torch.unique(torch.cat((physical, current)))
                         torch.testing.assert_close(
                             host[checks],
@@ -585,8 +559,9 @@ def run_owner_metadata_interleaved_batches():
     setup = _setup_manager()
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
             manager = FusedSparseKVCacheManager(
                 setup["pool"], K, index_k_pool=setup["index_pool"]
@@ -608,9 +583,7 @@ def run_owner_metadata_interleaved_batches():
             inputs_long = SimpleNamespace(
                 batch_size=batch,
                 forward_mode=ForwardMode.DECODE,
-                req_pool_indices=torch.tensor(
-                    [1, 2], dtype=torch.int32, device=device
-                ),
+                req_pool_indices=torch.tensor([1, 2], dtype=torch.int32, device=device),
                 seq_lens=torch.tensor(
                     [length] * batch, dtype=torch.int32, device=device
                 ),
@@ -627,9 +600,7 @@ def run_owner_metadata_interleaved_batches():
             inputs_short = SimpleNamespace(
                 batch_size=batch,
                 forward_mode=ForwardMode.DECODE,
-                req_pool_indices=torch.tensor(
-                    [2, 1], dtype=torch.int32, device=device
-                ),
+                req_pool_indices=torch.tensor([2, 1], dtype=torch.int32, device=device),
                 seq_lens=torch.tensor(
                     [short] * batch, dtype=torch.int32, device=device
                 ),

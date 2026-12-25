@@ -31,7 +31,6 @@ from sglang.test.ascend.sparse_kv_offload.reference_attention import (
     reference_attention,
 )
 
-
 K = 2048
 HEADS = 32
 DIM = 128
@@ -177,9 +176,7 @@ def _verify_step(
                 row_ids,
                 layers[layer_idx].scaling,
             )
-            torch.testing.assert_close(
-                actual[idx], expected, rtol=0.025, atol=0.025
-            )
+            torch.testing.assert_close(actual[idx], expected, rtol=0.025, atol=0.025)
     return ids
 
 
@@ -241,12 +238,8 @@ def _decode_inputs(req_id, length, device):
         req_pool_indices=torch.tensor([req_id], dtype=torch.int32, device=device),
         seq_lens=torch.tensor([length], dtype=torch.int32, device=device),
         seq_lens_cpu=torch.tensor([length], dtype=torch.int32),
-        positions=torch.tensor(
-            [length - 1], dtype=torch.int64, device=device
-        ),
-        out_cache_loc=torch.tensor(
-            [length - 1], dtype=torch.int64, device=device
-        ),
+        positions=torch.tensor([length - 1], dtype=torch.int64, device=device),
+        out_cache_loc=torch.tensor([length - 1], dtype=torch.int64, device=device),
         spec_info=None,
     )
 
@@ -299,12 +292,8 @@ def _prefill_chunk(
         device=device,
     )
     for layer_idx, layer in enumerate(layers):
-        k_cpu = torch.randn((size, 1, 512), generator=generator).to(
-            torch.bfloat16
-        )
-        v_cpu = torch.randn((size, 1, 64), generator=generator).to(
-            torch.bfloat16
-        )
+        k_cpu = torch.randn((size, 1, 512), generator=generator).to(torch.bfloat16)
+        v_cpu = torch.randn((size, 1, 64), generator=generator).to(torch.bfloat16)
         k = k_cpu.to(device)
         v = v_cpu.to(device)
         current, positions, valid = manager.offload_v2(k, v, layer, batch)
@@ -316,9 +305,7 @@ def _prefill_chunk(
             rtol=0,
             atol=0,
         )
-        chunk = torch.cat(
-            (k_cpu.reshape(-1, 512), v_cpu.reshape(-1, 64)), dim=-1
-        )
+        chunk = torch.cat((k_cpu.reshape(-1, 512), v_cpu.reshape(-1, 64)), dim=-1)
         expected_payloads[layer_idx][start:end] = chunk
         checks = torch.arange(start, end, dtype=torch.long)
         torch.testing.assert_close(
@@ -327,9 +314,9 @@ def _prefill_chunk(
             rtol=0,
             atol=0,
         )
-        assert int(
-            manager.resident_pool.short_resident_end[layer_idx, req_id].cpu()
-        ) == -1
+        assert (
+            int(manager.resident_pool.short_resident_end[layer_idx, req_id].cpu()) == -1
+        )
         assert current is not None
 
 
@@ -338,9 +325,7 @@ def run_business_lifecycle_normal():
     torch.manual_seed(9700)
     device = "npu"
     num_layers = 2
-    key = torch.full(
-        (PAGES, 128, 1, DIM), -8.0, dtype=torch.bfloat16, device=device
-    )
+    key = torch.full((PAGES, 128, 1, DIM), -8.0, dtype=torch.bfloat16, device=device)
     table = torch.arange(PAGES, dtype=torch.int32, device=device).view(1, PAGES)
     pool = ReqToTokenPool(2, CONTEXT, device, False)
     for req_id in (1, 2):
@@ -359,25 +344,22 @@ def run_business_lifecycle_normal():
     )
     bind_budget(budget, index_pool)
     layers = [
-        SimpleNamespace(
-            layer_id=i, tp_k_head_num=1, tp_q_head_num=4, scaling=576**-0.5
-        )
+        SimpleNamespace(layer_id=i, tp_k_head_num=1, tp_q_head_num=4, scaling=576**-0.5)
         for i in range(num_layers)
     ]
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
-            manager = FusedSparseKVCacheManager(
-                pool, K, index_k_pool=index_pool
-            )
+            manager = FusedSparseKVCacheManager(pool, K, index_k_pool=index_pool)
             generator = torch.Generator().manual_seed(9701)
             expected_payloads = []
             for layer_idx in range(num_layers):
-                payload = torch.randn(
-                    CONTEXT, 576, generator=generator
-                ).to(torch.bfloat16)
+                payload = torch.randn(CONTEXT, 576, generator=generator).to(
+                    torch.bfloat16
+                )
                 _write_host(manager, layer_idx, payload)
                 expected_payloads.append(payload.clone())
 
@@ -519,9 +501,10 @@ def run_business_lifecycle_normal():
             assert reused_id == req_id
             resident = manager.resident_pool
             assert int(resident.last_prefix[req_id].cpu()) == -1
-            assert resident.short_resident_end[:, req_id].cpu().tolist() == [
-                -1
-            ] * num_layers
+            assert (
+                resident.short_resident_end[:, req_id].cpu().tolist()
+                == [-1] * num_layers
+            )
             for layer_idx in range(num_layers):
                 assert torch.all(
                     resident.device_slot_map[layer_idx][req_id].cpu() == -1
@@ -529,9 +512,9 @@ def run_business_lifecycle_normal():
 
             # Stage 7: request B prefill and first decode in the reused row.
             for layer_idx in range(num_layers):
-                b_payload = torch.randn(
-                    CONTEXT, 576, generator=generator
-                ).to(torch.bfloat16)
+                b_payload = torch.randn(CONTEXT, 576, generator=generator).to(
+                    torch.bfloat16
+                )
                 _write_host(manager, layer_idx, b_payload)
                 expected_payloads[layer_idx] = b_payload.clone()
             _prefill_chunk(
@@ -584,9 +567,7 @@ def run_business_lifecycle_compact_pd():
     torch.manual_seed(9750)
     device = "npu"
     num_layers = 2
-    key = torch.full(
-        (PAGES, 128, 1, DIM), -8.0, dtype=torch.bfloat16, device=device
-    )
+    key = torch.full((PAGES, 128, 1, DIM), -8.0, dtype=torch.bfloat16, device=device)
     table = torch.arange(PAGES, dtype=torch.int32, device=device).view(1, PAGES)
     pool = DecodeReqToTokenPool(2, CONTEXT, device, False, pre_alloc_size=4)
     for req_id in (5, 6):
@@ -606,25 +587,22 @@ def run_business_lifecycle_compact_pd():
     )
     bind_budget(budget, index_pool)
     layers = [
-        SimpleNamespace(
-            layer_id=i, tp_k_head_num=1, tp_q_head_num=4, scaling=576**-0.5
-        )
+        SimpleNamespace(layer_id=i, tp_k_head_num=1, tp_q_head_num=4, scaling=576**-0.5)
         for i in range(num_layers)
     ]
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
-            manager = FusedSparseKVCacheManager(
-                pool, K, index_k_pool=index_pool
-            )
+            manager = FusedSparseKVCacheManager(pool, K, index_k_pool=index_pool)
             generator = torch.Generator().manual_seed(9751)
             expected_payloads = []
             for layer_idx in range(num_layers):
-                payload = torch.randn(
-                    CONTEXT, 576, generator=generator
-                ).to(torch.bfloat16)
+                payload = torch.randn(CONTEXT, 576, generator=generator).to(
+                    torch.bfloat16
+                )
                 _write_host(manager, layer_idx, payload)
                 expected_payloads.append(payload.clone())
             runtime = _new_runtime(manager, layers, generator, width=1)
@@ -741,15 +719,13 @@ def run_business_lifecycle_compact_pd():
             assert resident.request_to_resident[5].cpu().item() == 0
             assert resident.last_prefix[1].cpu().item() == -1
             assert torch.all(resident.device_slot_map[0][1].cpu() == -1)
-            assert resident.short_resident_end[:, 6].cpu().tolist() == [
-                -1
-            ] * num_layers
+            assert resident.short_resident_end[:, 6].cpu().tolist() == [-1] * num_layers
 
             # Simulate the completed PD transfer for B with fresh host KV.
             for layer_idx in range(num_layers):
-                b_payload = torch.randn(
-                    CONTEXT, 576, generator=generator
-                ).to(torch.bfloat16)
+                b_payload = torch.randn(CONTEXT, 576, generator=generator).to(
+                    torch.bfloat16
+                )
                 _write_host(manager, layer_idx, b_payload)
                 expected_payloads[layer_idx] = b_payload.clone()
 

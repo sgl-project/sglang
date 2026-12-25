@@ -56,18 +56,14 @@ def _make_plan(adapter, oracle_plan, *, batch, query_width, top_k):
                 oracle_plan.device_slots[route], dtype=torch.int32
             )
             misses[idx] = oracle_plan.topk_misses[route]
-    miss_sources = torch.full(
-        (batch, MISS_CAPACITY), -1, dtype=torch.int32
-    )
+    miss_sources = torch.full((batch, MISS_CAPACITY), -1, dtype=torch.int32)
     miss_slots = torch.full_like(miss_sources, -1)
     count = len(oracle_plan.miss_sources)
     if count:
         miss_sources[:, :count] = torch.tensor(
             oracle_plan.miss_sources, dtype=torch.int32
         )
-        miss_slots[:, :count] = torch.tensor(
-            oracle_plan.miss_slots, dtype=torch.int32
-        )
+        miss_slots[:, :count] = torch.tensor(oracle_plan.miss_slots, dtype=torch.int32)
     return SimpleNamespace(
         source_ids=src.to("npu"),
         device_slots=slots.to("npu"),
@@ -116,9 +112,7 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
     context = (length + 127) // 128 * 128
     pages = context // 128
 
-    key = torch.zeros(
-        (batch * pages, 128, 1, 128), dtype=torch.bfloat16, device=device
-    )
+    key = torch.zeros((batch * pages, 128, 1, 128), dtype=torch.bfloat16, device=device)
     table = torch.zeros((batch, pages), dtype=torch.int32, device=device)
     for row in range(batch):
         table[row] = torch.arange(pages, dtype=torch.int32, device=device) + row * pages
@@ -140,8 +134,9 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
     bind_budget(budget, index_pool)
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
             manager = FusedSparseKVCacheManager(
                 pool,
@@ -149,12 +144,12 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                 index_k_pool=index_pool,
             )
             generator = torch.Generator().manual_seed(9401 + query_width)
-            k_cpu = torch.randn(
-                manager.host_k_buffer[0].shape, generator=generator
-            ).to(torch.bfloat16)
-            v_cpu = torch.randn(
-                manager.host_v_buffer[0].shape, generator=generator
-            ).to(torch.bfloat16)
+            k_cpu = torch.randn(manager.host_k_buffer[0].shape, generator=generator).to(
+                torch.bfloat16
+            )
+            v_cpu = torch.randn(manager.host_v_buffer[0].shape, generator=generator).to(
+                torch.bfloat16
+            )
             manager.host_k_buffer[0].copy_(k_cpu)
             manager.host_v_buffer[0].copy_(v_cpu)
             baseline = torch.cat(
@@ -174,9 +169,7 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                 forward_mode=ForwardMode.DECODE
                 if query_width == 1
                 else ForwardMode.TARGET_VERIFY,
-                req_pool_indices=torch.tensor(
-                    [1, 2], dtype=torch.int32, device=device
-                ),
+                req_pool_indices=torch.tensor([1, 2], dtype=torch.int32, device=device),
                 seq_lens=torch.tensor(
                     [length if query_width == 1 else base_len] * batch,
                     dtype=torch.int32,
@@ -199,9 +192,7 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
             attn_rope = torch.randn(
                 token_rows, 4, 64, dtype=torch.bfloat16, device=device
             )
-            fresh = torch.randn(
-                token_rows, 1, 576, dtype=torch.bfloat16, device=device
-            )
+            fresh = torch.randn(token_rows, 1, 576, dtype=torch.bfloat16, device=device)
             layer = SimpleNamespace(
                 layer_id=0,
                 tp_k_head_num=1,
@@ -240,16 +231,16 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                 )
                 manager.prepare_copy_sfa_plan(plan)
                 backend.forward_metadata.sparse_kv_lim_plan = plan
-                assert adapter.actual_seq_lengths_kv[:batch].cpu().tolist() == [
-                    capacity + query_width - 1
-                ] * batch
+                assert (
+                    adapter.actual_seq_lengths_kv[:batch].cpu().tolist()
+                    == [capacity + query_width - 1] * batch
+                )
                 hbm_pages = capacity // 128
                 hbm = manager.planner_hbm_block_table[:batch].cpu().long()
                 resident_rows = plan.resident_safe_slots.cpu().long().tolist()
                 expected_hbm = torch.stack(
                     [
-                        torch.arange(hbm_pages, dtype=torch.long)
-                        + slot * hbm_pages
+                        torch.arange(hbm_pages, dtype=torch.long) + slot * hbm_pages
                         for slot in resident_rows
                     ]
                 )
@@ -259,9 +250,9 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                     # New current-token values make stale resident refreshes
                     # observable.
                     fresh.copy_(
-                        torch.randn(
-                            fresh.shape, generator=generator
-                        ).to(device=device, dtype=torch.bfloat16)
+                        torch.randn(fresh.shape, generator=generator).to(
+                            device=device, dtype=torch.bfloat16
+                        )
                     )
                     # Non-current hits must come from resident KV, not host.
                     manager.host_k_buffer[0].fill_(-3.0)
@@ -322,9 +313,7 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                         )
                 else:
                     for idx, source in enumerate(oracle_plan.miss_sources):
-                        entries.append(
-                            (0, oracle_plan.miss_slots[idx], source)
-                        )
+                        entries.append((0, oracle_plan.miss_slots[idx], source))
                     route_samples = []
                     top_k = len(oracle_plan.source_ids[0])
                     for route in range(query_width):
@@ -333,9 +322,7 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                             range(miss_prefix, min(top_k, miss_prefix + 8))
                         )
                         candidates.extend(range(miss_prefix, top_k, 256))
-                        candidates.extend(
-                            range(max(miss_prefix, top_k - 8), top_k)
-                        )
+                        candidates.extend(range(max(miss_prefix, top_k - 8), top_k))
                         for idx in sorted(set(candidates)):
                             source = oracle_plan.source_ids[route][idx]
                             if source >= 0:
@@ -349,7 +336,10 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                     entries.extend(sorted(set(route_samples)))
                 for row in range(batch):
                     row_entries = [
-                        (resident_rows[row] * capacity + slot, phys_row * context + source)
+                        (
+                            resident_rows[row] * capacity + slot,
+                            phys_row * context + source,
+                        )
                         for phys_row in (row,)
                         for _, slot, source in entries
                     ]
@@ -383,9 +373,7 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                     row_ids = ids[idx]
                     row_ids = row_ids[row_ids >= 0]
                     assert torch.all(row_ids < visible)
-                    payload = expected_payload[
-                        row * context : row * context + visible
-                    ]
+                    payload = expected_payload[row * context : row * context + visible]
                     expected = reference_attention(
                         attn_q[idx].cpu(),
                         attn_rope[idx].cpu(),
@@ -400,8 +388,8 @@ def run_copy_sfa_manager_case(*, query_width=1, capacity=8192):
                     assert oracle_plan.miss_counts == capacity
                 else:
                     assert oracle_plan.miss_counts == 3 * query_width
-                assert plan.miss_counts.cpu().tolist() == [
-                    oracle_plan.miss_counts
-                ] * batch
+                assert (
+                    plan.miss_counts.cpu().tolist() == [oracle_plan.miss_counts] * batch
+                )
     finally:
         cleanup_manager(manager)

@@ -66,9 +66,9 @@ def prefill_host_plan_reference(
     ]
     total = sum(length for _, length in selected)
     if selected:
-        source = torch.cat(
-            [req_to_token[req, :length] for req, length in selected]
-        ).to(torch.long)
+        source = torch.cat([req_to_token[req, :length] for req, length in selected]).to(
+            torch.long
+        )
     else:
         source = torch.empty(0, dtype=torch.long)
     return (

@@ -27,9 +27,7 @@ def test_prefill_attention_and_short_residency():
 @pytest.mark.parametrize("width,capacity", [(1, 8192), (4, 8192)])
 @pytest.mark.parametrize("graph", [False, True])
 def test_short_sparse_graph_lifecycle(width, capacity, graph, record_property):
-    cases.test_short_sparse_graph_lifecycle(
-        width, capacity, graph, record_property
-    )
+    cases.test_short_sparse_graph_lifecycle(width, capacity, graph, record_property)
 
 
 if __name__ == "__main__":

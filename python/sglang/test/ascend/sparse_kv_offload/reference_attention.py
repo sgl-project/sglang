@@ -23,7 +23,5 @@ def reference_attention(
     kv = payload[ids].float()
     latent = kv[..., :latent_dim]
     rope = kv[..., latent_dim : latent_dim + rope_dim]
-    scores = (
-        query.float() @ latent.T + query_rope.float() @ rope.T
-    ) * scale
+    scores = (query.float() @ latent.T + query_rope.float() @ rope.T) * scale
     return scores.softmax(dim=-1) @ latent

@@ -21,9 +21,6 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context, get_parallel
 
 
-
-
-
 @pytest.fixture(autouse=True)
 def _bounded_cpu_oracle():
     previous = torch.get_num_threads()
@@ -620,5 +617,3 @@ def test_short_sparse_graph_lifecycle(
                 for raw in manager.host_pool._allocations:
                     manager.host_pool.offload.free(raw.data_ptr())
                 manager.host_pool.offload.uninitialize()
-
-

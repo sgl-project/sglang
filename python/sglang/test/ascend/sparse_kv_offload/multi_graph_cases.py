@@ -33,7 +33,6 @@ from sglang.test.ascend.sparse_kv_offload.reference_lim import (
     assert_lim_topk_matches_scores,
 )
 
-
 K = 2048
 HEADS = 32
 DIM = 128
@@ -79,12 +78,12 @@ def run_multi_graph_interleave():
         table_a[row] = (
             torch.arange(PAGES, dtype=torch.int32, device=device) + row * PAGES
         )
-    table_b = (
-        torch.arange(PAGES, dtype=torch.int32, device=device) + 2 * PAGES
-    ).view(1, PAGES)
-    table_c = (
-        torch.arange(PAGES, dtype=torch.int32, device=device) + 3 * PAGES
-    ).view(1, PAGES)
+    table_b = (torch.arange(PAGES, dtype=torch.int32, device=device) + 2 * PAGES).view(
+        1, PAGES
+    )
+    table_c = (torch.arange(PAGES, dtype=torch.int32, device=device) + 3 * PAGES).view(
+        1, PAGES
+    )
     pool = ReqToTokenPool(4, CONTEXT, device, False)
     for req_id in (1, 2, 3, 4):
         pool.req_to_token[req_id, :CONTEXT] = (
@@ -107,25 +106,22 @@ def run_multi_graph_interleave():
     )
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
-            manager = FusedSparseKVCacheManager(
-                pool, K, index_k_pool=index_pool
-            )
+            manager = FusedSparseKVCacheManager(pool, K, index_k_pool=index_pool)
             generator = torch.Generator().manual_seed(9801)
-            baseline = torch.randn(
-                4 * CONTEXT, 576, generator=generator
-            ).to(torch.bfloat16)
+            baseline = torch.randn(4 * CONTEXT, 576, generator=generator).to(
+                torch.bfloat16
+            )
             expected = baseline.clone()
             _write_host_from_expected(manager, expected)
 
             inputs_a = SimpleNamespace(
                 batch_size=2,
                 forward_mode=ForwardMode.DECODE,
-                req_pool_indices=torch.tensor(
-                    [1, 2], dtype=torch.int32, device=device
-                ),
+                req_pool_indices=torch.tensor([1, 2], dtype=torch.int32, device=device),
                 seq_lens=torch.empty(2, dtype=torch.int32, device=device),
                 seq_lens_cpu=torch.empty(2, dtype=torch.int32),
                 positions=torch.empty(2, dtype=torch.int64, device=device),
@@ -257,7 +253,9 @@ def run_multi_graph_interleave():
                 inputs_a.seq_lens.copy_(
                     torch.tensor([length, length], dtype=torch.int32, device=device)
                 )
-                inputs_a.seq_lens_cpu = torch.tensor([length, length], dtype=torch.int32)
+                inputs_a.seq_lens_cpu = torch.tensor(
+                    [length, length], dtype=torch.int32
+                )
                 inputs_a.positions.copy_(
                     torch.tensor(
                         [length - 1, length - 1], dtype=torch.int64, device=device
@@ -276,9 +274,7 @@ def run_multi_graph_interleave():
                     key_rows[base : base + CONTEXT, 0] = -8.0
 
             def write_key_high(bases, high_positions, value=16.0):
-                high = torch.tensor(
-                    high_positions, dtype=torch.long, device=device
-                )
+                high = torch.tensor(high_positions, dtype=torch.long, device=device)
                 for base in bases:
                     key_rows[base + high, 0] = value
 
@@ -368,9 +364,7 @@ def run_multi_graph_interleave():
             reset_key_blocks([0, CONTEXT, 2 * CONTEXT, 3 * CONTEXT])
             write_key_high([0, CONTEXT], list(range(K)))
             write_key_high([2 * CONTEXT], list(range(K)))
-            write_key_high(
-                [3 * CONTEXT], list(range(2040))
-            )
+            write_key_high([3 * CONTEXT], list(range(2040)))
             for _ in range(3):
                 run_a()
                 run_b()

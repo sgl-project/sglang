@@ -25,7 +25,6 @@ from sglang.test.ascend.sparse_kv_offload.fixtures import (
     single_rank_parallel_context,
 )
 
-
 K = 2048
 
 
@@ -43,14 +42,12 @@ def _adapter_fixture():
     keys[1, K : 2 * K, 0] = 4
     keys[:, length - 1, 0] = 16
     keys = keys.view(-1, 128, 1, 128)
-    table = torch.arange(
-        batch * pages, dtype=torch.int32, device=device
-    ).view(batch, pages)
+    table = torch.arange(batch * pages, dtype=torch.int32, device=device).view(
+        batch, pages
+    )
     pool = ReqToTokenPool(2, context, device, False)
     pool.req_to_token[1, :context] = torch.arange(context, device=device)
-    pool.req_to_token[2, :context] = torch.arange(
-        context, 2 * context, device=device
-    )
+    pool.req_to_token[2, :context] = torch.arange(context, 2 * context, device=device)
     index_pool = IndexPool(keys, num_layers=1)
     budget = make_budget(
         request_rows=batch,
@@ -62,13 +59,9 @@ def _adapter_fixture():
     )
     bind_budget(budget, index_pool)
     token_rows = batch
-    query = torch.zeros(
-        token_rows, 32, 128, dtype=torch.bfloat16, device=device
-    )
+    query = torch.zeros(token_rows, 32, 128, dtype=torch.bfloat16, device=device)
     query[:, :, 0] = 1
-    weights = torch.full(
-        (token_rows, 32), 1 / 32, dtype=torch.bfloat16, device=device
-    )
+    weights = torch.full((token_rows, 32), 1 / 32, dtype=torch.bfloat16, device=device)
     inputs = SimpleNamespace(
         batch_size=batch,
         forward_mode=ForwardMode.DECODE,
@@ -174,10 +167,7 @@ def test_metadata_reuse_and_commit_only_after_owners():
             manager.resident_pool.reset_rows([1], resident_ids=[slot_req1])
             torch.npu.synchronize()
             assert adapter.last_prefix[slot_req1].item() == -1
-            assert (
-                manager.resident_pool.short_resident_end[:, 1].cpu().tolist()
-                == [-1]
-            )
+            assert manager.resident_pool.short_resident_end[:, 1].cpu().tolist() == [-1]
 
 
 def test_padded_rows_use_sentinel_request_and_resident_slots():
@@ -310,5 +300,3 @@ def test_graph_captures_select_and_commit_publish_last_prefix():
         assert adapter.last_prefix[slots[0]].item() == ctx.capacity
         assert adapter._pre_states[1].cpu().item() == -1
         assert adapter.last_prefix[slots[1]].item() == ctx.length
-
-

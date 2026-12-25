@@ -34,9 +34,7 @@ pytestmark = pytest.mark.skipif(not torch.npu.is_available(), reason="NPU requir
 )
 @pytest.mark.parametrize("graph", [False, True])
 def test_short_sparse_graph_lifecycle(width, capacity, graph, record_property):
-    cases.test_short_sparse_graph_lifecycle(
-        width, capacity, graph, record_property
-    )
+    cases.test_short_sparse_graph_lifecycle(width, capacity, graph, record_property)
 
 
 if __name__ == "__main__":

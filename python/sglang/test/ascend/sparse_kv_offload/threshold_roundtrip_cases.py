@@ -29,7 +29,6 @@ from sglang.test.ascend.sparse_kv_offload.reference_attention import (
     reference_attention,
 )
 
-
 K = 2048
 HEADS = 32
 DIM = 128
@@ -41,9 +40,7 @@ PAGES = CONTEXT // 128
 def _setup_manager():
     torch.npu.set_device(0)
     device = "npu"
-    key = torch.full(
-        (PAGES, 128, 1, DIM), -8.0, dtype=torch.bfloat16, device=device
-    )
+    key = torch.full((PAGES, 128, 1, DIM), -8.0, dtype=torch.bfloat16, device=device)
     table = torch.arange(PAGES, dtype=torch.int32, device=device).view(1, PAGES)
     pool = ReqToTokenPool(2, CONTEXT, device, False)
     pool.req_to_token[1, :CONTEXT] = torch.arange(
@@ -83,9 +80,7 @@ def _make_runtime(manager, generator):
     )
     query = torch.zeros((1, HEADS, DIM), dtype=torch.bfloat16, device=device)
     query[:, :, 0] = 1
-    weights = torch.full(
-        (1, HEADS), 1.0 / HEADS, dtype=torch.bfloat16, device=device
-    )
+    weights = torch.full((1, HEADS), 1.0 / HEADS, dtype=torch.bfloat16, device=device)
     attn_q = torch.randn(1, 4, 512, generator=generator).to(
         device=device, dtype=torch.bfloat16
     )
@@ -204,17 +199,16 @@ def run_threshold_roundtrip():
     setup = _setup_manager()
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
             manager = FusedSparseKVCacheManager(
                 setup["pool"], K, index_k_pool=setup["index_pool"]
             )
             generator = torch.Generator().manual_seed(9601)
             runtime = _make_runtime(manager, generator)
-            baseline = torch.randn(
-                CONTEXT, 576, generator=generator
-            ).to(torch.bfloat16)
+            baseline = torch.randn(CONTEXT, 576, generator=generator).to(torch.bfloat16)
             manager.host_k_buffer[0].view(-1, 512).copy_(baseline[:, :512].to(device))
             manager.host_v_buffer[0].view(-1, 64).copy_(baseline[:, 512:].to(device))
             expected_payload = baseline.clone()
@@ -248,9 +242,7 @@ def run_threshold_roundtrip():
             valid = step(CAPACITY, list(range(CAPACITY)), -2, CAPACITY, CAPACITY)
             assert set(valid.tolist()) == set(range(CAPACITY))
             # 3. Grow one token: warm plan with one new current miss.
-            valid = step(
-                CAPACITY + 1, list(range(1, CAPACITY + 1)), -1, 1, CAPACITY
-            )
+            valid = step(CAPACITY + 1, list(range(1, CAPACITY + 1)), -1, 1, CAPACITY)
             assert set(valid.tolist()) == set(range(1, CAPACITY + 1))
 
             # 4. Artificial reset (not MTP rollback): force cold sparse again.
@@ -281,17 +273,16 @@ def run_threshold_graph_replay():
     setup = _setup_manager()
     manager = None
     try:
-        with single_rank_parallel_context(), get_context().override_server_args(
-            disaggregation_mode="null"
+        with (
+            single_rank_parallel_context(),
+            get_context().override_server_args(disaggregation_mode="null"),
         ):
             manager = FusedSparseKVCacheManager(
                 setup["pool"], K, index_k_pool=setup["index_pool"]
             )
             generator = torch.Generator().manual_seed(9651)
             runtime = _make_runtime(manager, generator)
-            baseline = torch.randn(
-                CONTEXT, 576, generator=generator
-            ).to(torch.bfloat16)
+            baseline = torch.randn(CONTEXT, 576, generator=generator).to(torch.bfloat16)
             manager.host_k_buffer[0].view(-1, 512).copy_(baseline[:, :512].to(device))
             manager.host_v_buffer[0].view(-1, 64).copy_(baseline[:, 512:].to(device))
             expected_payload = baseline.clone()

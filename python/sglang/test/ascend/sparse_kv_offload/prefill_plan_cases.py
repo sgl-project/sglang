@@ -34,7 +34,6 @@ from sglang.test.ascend.sparse_kv_offload.reference_kv_mapping import (
 )
 
 
-
 @contextmanager
 def _prefill_manager(*, workspace_tokens=512):
     torch.npu.set_device(0)
@@ -44,9 +43,7 @@ def _prefill_manager(*, workspace_tokens=512):
     key = torch.zeros((pages, 128, 1, 128), dtype=torch.bfloat16, device=device)
     pool = ReqToTokenPool(2, context, device, False)
     pool.req_to_token[1, :context] = torch.arange(context, device=device)
-    pool.req_to_token[2, :context] = torch.arange(
-        context, 2 * context, device=device
-    )
+    pool.req_to_token[2, :context] = torch.arange(context, 2 * context, device=device)
     index_pool = IndexPool(key, num_layers=1)
     budget = make_budget(
         request_rows=3,
@@ -89,12 +86,10 @@ def test_fused_prefill_plan_matches_host_and_current_mapping_oracle():
             dtype=torch.bool,
             device=device,
         )
-        plan = make_fused_prefill_plan(
-            batch, manager, current_valid=current_valid
-        )
+        plan = make_fused_prefill_plan(batch, manager, current_valid=current_valid)
         table = pool.req_to_token.cpu()
-        expected_source, expected_dest, expected_valid = (
-            prefill_host_plan_reference([1, 2], lens, table)
+        expected_source, expected_dest, expected_valid = prefill_host_plan_reference(
+            [1, 2], lens, table
         )
         torch.testing.assert_close(
             plan.source.cpu().long(), expected_source, rtol=0, atol=0
@@ -102,9 +97,7 @@ def test_fused_prefill_plan_matches_host_and_current_mapping_oracle():
         torch.testing.assert_close(
             plan.destination.cpu().long(), expected_dest, rtol=0, atol=0
         )
-        torch.testing.assert_close(
-            plan.valid.cpu(), expected_valid, rtol=0, atol=0
-        )
+        torch.testing.assert_close(plan.valid.cpu(), expected_valid, rtol=0, atol=0)
         assert plan.total_tokens == sum(lens)
         starts = [0, lens[0]]
         dst = torch.cat(
@@ -119,14 +112,10 @@ def test_fused_prefill_plan_matches_host_and_current_mapping_oracle():
             ]
         )
         eligible = torch.ones(2 * width, dtype=torch.bool, device=device)
-        expected_mapping = mapping_device_reference(
-            plan, current_valid, dst, eligible
-        )
+        expected_mapping = mapping_device_reference(plan, current_valid, dst, eligible)
         assert plan.current_mapping is not None
         for actual, expected in zip(plan.current_mapping, expected_mapping):
-            torch.testing.assert_close(
-                actual.cpu(), expected.cpu(), rtol=0, atol=0
-            )
+            torch.testing.assert_close(actual.cpu(), expected.cpu(), rtol=0, atol=0)
 
 
 def test_prefill_get_forward_kv_uses_host_and_current_overlay():
@@ -149,9 +138,7 @@ def test_prefill_get_forward_kv_uses_host_and_current_overlay():
             device=device,
         )
         host_tokens = 2 * 1024
-        host_payload = torch.zeros(
-            (host_tokens, 576), dtype=torch.bfloat16
-        )
+        host_payload = torch.zeros((host_tokens, 576), dtype=torch.bfloat16)
         token_ids = torch.arange(host_tokens, dtype=torch.int32)
         host_payload[:, 0] = ((token_ids % 64) + 1).to(torch.bfloat16)
         host_payload[:, 1] = (((token_ids // 64) % 64) + 1).to(torch.bfloat16)
@@ -177,9 +164,7 @@ def test_prefill_get_forward_kv_uses_host_and_current_overlay():
         for row in range(2 * width):
             current_nope[row].fill_(100 + row)
             current_rope[row].fill_(200 + row)
-        plan = make_fused_prefill_plan(
-            batch, manager, current_valid=current_valid
-        )
+        plan = make_fused_prefill_plan(batch, manager, current_valid=current_valid)
         manager.prefill_nope.fill_(-77)
         manager.prefill_rope.fill_(-77)
         nope, rope = manager.get_forward_kv(
@@ -247,27 +232,21 @@ def test_prefill_get_forward_kv_workspace_matches_fallback_after_host_publicatio
             device=device,
         )
         host_tokens = 2 * 1024
-        host_payload = torch.zeros(
-            (host_tokens, 576), dtype=torch.bfloat16
-        )
+        host_payload = torch.zeros((host_tokens, 576), dtype=torch.bfloat16)
         token_ids = torch.arange(host_tokens, dtype=torch.int32)
         host_payload[:, 0] = ((token_ids % 64) + 1).to(torch.bfloat16)
         host_payload[:, 1] = (((token_ids // 64) % 64) + 1).to(torch.bfloat16)
         # Simulate offload_v2 publishing current token KV to host before the
         # prefill gather (fallback path reads the same host publication).
         for row_idx, prefix in enumerate(prefixes):
-            physical = table[
-                row_idx + 1, prefix : prefix + width
-            ].tolist()
+            physical = table[row_idx + 1, prefix : prefix + width].tolist()
             for col, position in enumerate(physical):
                 host_payload[position] = 100 + row_idx * width + col
         manager.host_k_buffer[0].view(-1, 512).copy_(host_payload[:, :512])
         manager.host_v_buffer[0].view(-1, 64).copy_(host_payload[:, 512:])
 
         plan = make_fused_prefill_plan(batch, manager)
-        nope_ws, rope_ws = manager.get_forward_kv(
-            0, batch, plan=plan, current=None
-        )
+        nope_ws, rope_ws = manager.get_forward_kv(0, batch, plan=plan, current=None)
         nope_fb, rope_fb = manager.get_forward_kv(0, batch, plan=None)
         torch.npu.synchronize()
         expected = torch.cat(
@@ -306,6 +285,7 @@ def test_prefill_get_forward_kv_workspace_matches_fallback_after_host_publicatio
 
 def test_prepare_forward_kv_plan_capacity_boundaries():
     with _prefill_manager(workspace_tokens=512) as (manager, _pool):
+
         def make_batch(total_tokens):
             return make_extend_batch(
                 req_ids=[1, 0],
@@ -386,9 +366,7 @@ def test_fp8_prefill_plan_page_table_and_valid_mask():
             expected_table[row, page] = (
                 expected_starts[row] + page if page < count else 0
             )
-    torch.testing.assert_close(
-        plan.block_table.cpu(), expected_table, rtol=0, atol=0
-    )
+    torch.testing.assert_close(plan.block_table.cpu(), expected_table, rtol=0, atol=0)
 
 
 def test_fp8_prefill_plan_empty_batch():
@@ -407,5 +385,3 @@ def test_fp8_prefill_plan_empty_batch():
     assert plan.destination.numel() == 0
     assert plan.valid.numel() == 0
     assert plan.block_table.cpu().tolist() == [[0], [0]]
-
-

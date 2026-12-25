@@ -215,9 +215,7 @@ def run_mtp_multistep(
                 scores_cpu[current] = 20.0
                 history_dev = history.to(device)
                 current_dev = current.to(device)
-                accepted_dev = (
-                    None if accepted is None else accepted.to(device)
-                )
+                accepted_dev = None if accepted is None else accepted.to(device)
                 for row in range(batch):
                     base = row * context
                     key_rows[base + history_dev, 0] = 8.0
@@ -235,7 +233,9 @@ def run_mtp_multistep(
                 inputs.seq_lens_cpu = torch.tensor(
                     [base_len] * batch, dtype=torch.int32
                 )
-                inputs.positions.copy_(torch.tensor(positions, dtype=torch.int64, device=device))
+                inputs.positions.copy_(
+                    torch.tensor(positions, dtype=torch.int64, device=device)
+                )
                 inputs.out_cache_loc.copy_(
                     torch.tensor(physical, dtype=torch.int64, device=device)
                 )
@@ -275,9 +275,7 @@ def run_mtp_multistep(
                         valid_ids = valid_ids[valid_ids >= 0]
                         row = idx // Q
                         physical_ids = mapping[row, valid_ids]
-                        extra = torch.tensor(
-                            [int(loc_cpu[idx])], dtype=torch.long
-                        )
+                        extra = torch.tensor([int(loc_cpu[idx])], dtype=torch.long)
                         checks = torch.unique(torch.cat((physical_ids, extra)))
                         torch.testing.assert_close(
                             host[checks],
@@ -285,8 +283,8 @@ def run_mtp_multistep(
                             rtol=0,
                             atol=0,
                         )
-                    actual = outputs[layer_id].cpu().float().view(
-                        token_rows, heads, 512
+                    actual = (
+                        outputs[layer_id].cpu().float().view(token_rows, heads, 512)
                     )
                     ids = plan.source_ids.cpu().long()
                     for idx in range(token_rows):

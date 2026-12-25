@@ -18,7 +18,6 @@ from sglang.test.ascend.sparse_kv_offload.reference_attention import (
 )
 from sglang.test.ascend.sparse_kv_offload.resident_cases import compact_pd_manager
 
-
 PAGE_SIZE = 128
 
 
@@ -113,9 +112,7 @@ def test_cross_request_resident_row_reuse_has_no_stale_kv():
             _write_host_payload(manager, 0, payload)
             expected_payload = payload.clone()
             fresh = torch.randn(2, 1, 576, dtype=torch.bfloat16, device=device)
-            query = torch.randn(
-                2, heads, 512, dtype=torch.bfloat16, device=device
-            )
+            query = torch.randn(2, heads, 512, dtype=torch.bfloat16, device=device)
             rope = torch.randn(2, heads, 64, dtype=torch.bfloat16, device=device)
             iq = torch.zeros(2, 32, 128, dtype=torch.bfloat16, device=device)
             iq[:, :, 0] = 1
@@ -128,9 +125,7 @@ def test_cross_request_resident_row_reuse_has_no_stale_kv():
                 req_pool_indices=torch.tensor(
                     [req_id, 0], dtype=torch.int32, device=device
                 ),
-                seq_lens=torch.tensor(
-                    [length, 0], dtype=torch.int32, device=device
-                ),
+                seq_lens=torch.tensor([length, 0], dtype=torch.int32, device=device),
                 positions=torch.tensor(
                     [length - 1, 0], dtype=torch.int64, device=device
                 ),
