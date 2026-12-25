@@ -244,20 +244,23 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
 
         self.assertEqual((normal, calls), ("", []))
 
-    def test_closed_invoke_rejects_nonstandard_json_constant(self):
-        text = _wrapped(_invoke("get_weather", '{"city": NaN}'))
+    def test_nonfinite_json_numbers(self):
+        for value in ("NaN", "1e999", "-1e999"):
+            with self.subTest(value=value):
+                text = _wrapped(_invoke("get_weather", f'{{"city": {value}}}'))
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(result.calls, [])
+                self.assertEqual(self._feed([text]), ("", []))
 
-        normal, calls = self._feed([text])
-
-        self.assertEqual((normal, calls), ("", []))
-
-    def test_nonstandard_xml_constant_falls_back_to_string(self):
-        text = _wrapped(_invoke("get_weather", _param("city", "false", "NaN")))
-
-        _, calls = self._feed([text])
-
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0].parameters, '{"city": "NaN"}')
+    def test_nonfinite_xml_numbers_fall_back_to_strings(self):
+        for value in ("NaN", "1e999", "-1e999"):
+            with self.subTest(value=value):
+                text = _wrapped(_invoke("get_weather", _param("city", "false", value)))
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                for calls in (result.calls, streamed):
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(json.loads(calls[0].parameters), {"city": value})
 
     def test_malformed_first_invoke_does_not_create_flush_state(self):
         detector = DeepSeekV32Detector()
@@ -340,6 +343,40 @@ class TestDeepSeekV32Streaming(unittest.TestCase):
             [(call.name, call.parameters) for call in result.calls],
             [("get_weather", '{"city": "NY"}')],
         )
+
+    def test_recursion_error_drops_only_the_failed_invoke(self):
+        deep = "[" * 100_000 + "]" * 100_000
+        valid = _invoke("get_weather", '{"city": "NY"}')
+        for fmt, bad in (
+            ("json", '{"city": ' + deep + "}"),
+            ("xml", _param("city", "false", deep)),
+        ):
+            with self.subTest(fmt=fmt):
+                text = _wrapped(_invoke("get_weather", bad) + valid)
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                for calls in (result.calls, streamed):
+                    self.assertEqual([c.parameters for c in calls], ['{"city": "NY"}'])
+
+    def test_lone_surrogate_drops_only_the_failed_invoke(self):
+        for bad in (
+            r'{"city":"\ud800"}',
+            '{"city":"\ud800"}',
+            _param("city", "false", r'"\ud800"'),
+        ):
+            with self.subTest(bad=bad):
+                text = _wrapped(
+                    _invoke("get_weather", bad)
+                    + _invoke("get_weather", r'{"city":"\ud83d\ude00"}')
+                )
+                result = DeepSeekV32Detector().detect_and_parse(text, self.tools)
+                _, streamed = self._feed([text])
+                self.assertEqual([c.tool_index for c in streamed], [0])
+                for calls in (result.calls, streamed):
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(
+                        json.loads(calls[0].parameters), {"city": "\U0001f600"}
+                    )
 
     def test_non_streaming_drops_unclosed_invoke_in_closed_wrapper(self):
         text = (
