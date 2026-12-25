@@ -1,22 +1,47 @@
 from __future__ import annotations
 
+import array as _array_mod
 import struct
 from array import array
+from functools import lru_cache
 from typing import Sequence, Union
 
 import msgspec
 import numpy as np
 import torch
 
-from sglang.srt.utils.cuda_ipc_transport_utils import CudaIpcTensorTransportProxy
-
 # Stable wire IDs. Changing these requires updating the golden-wire test.
 _MSGPACK_EXT_ARRAY = 1
 _MSGPACK_EXT_TORCH_TENSOR = 2
 _MSGPACK_EXT_NP_ARRAY = 3
 _MSGPACK_EXT_SHM_POINTER_MM_DATA = 4
-_MSGPACK_EXT_CUDA_IPC_TENSOR_PROXY = 5
+# Code 6 was a pickle escape. Never reuse or decode that representation.
+_MSGPACK_EXT_MEDIA_VALUE = 7
+_MSGPACK_EXT_MM_INPUTS_ERROR = 8
 _MSGPACK_BUFFER_METADATA_SIZE = struct.Struct(">I")
+_EXT_ENCODER = msgspec.msgpack.Encoder()
+_EXT_DECODER = msgspec.msgpack.Decoder()
+# Exact wire prefix for _pack_buffer_ext(_MSGPACK_EXT_ARRAY, tc, raw):
+# 4-byte big-endian metadata length (2) + msgpack fixstr(1) (0xa1) + ASCII typecode.
+_ARRAY_EXT_PREFIX = b"\x00\x00\x00\x02\xa1"
+_ARRAY_EXT_HEADERS = {
+    tc: _ARRAY_EXT_PREFIX + tc.encode("ascii") for tc in _array_mod.typecodes
+}
+# Values that decode from msgpack IPC with the same type and contents.
+_MSGPACK_FAITHFUL_TYPES = frozenset(
+    (
+        type(None),
+        bool,
+        int,
+        float,
+        str,
+        bytes,
+        torch.Tensor,
+        np.ndarray,
+        array,
+        msgspec.msgpack.Ext,
+    )
+)
 
 
 def _pack_ext(code: int, obj: object) -> msgspec.msgpack.Ext:
@@ -30,7 +55,7 @@ def _unpack_ext(data: memoryview) -> object:
 def _pack_buffer_ext(
     code: int, metadata: object, raw_data: memoryview
 ) -> msgspec.msgpack.Ext:
-    metadata_bytes = msgspec.msgpack.encode(metadata)
+    metadata_bytes = _EXT_ENCODER.encode(metadata)
     payload = bytearray(_MSGPACK_BUFFER_METADATA_SIZE.pack(len(metadata_bytes)))
     payload.extend(metadata_bytes)
     payload.extend(raw_data)
@@ -46,7 +71,7 @@ def _unpack_buffer_ext(data: memoryview) -> tuple[object, memoryview]:
     if raw_data_offset > len(data):
         raise msgspec.DecodeError("MessagePack buffer extension has invalid metadata")
 
-    metadata = msgspec.msgpack.decode(
+    metadata = _EXT_DECODER.decode(
         data[_MSGPACK_BUFFER_METADATA_SIZE.size : raw_data_offset]
     )
     return metadata, data[raw_data_offset:]
@@ -60,13 +85,25 @@ def _torch_dtype_from_name(name: str) -> torch.dtype:
     return getattr(torch, name)
 
 
+def _is_zero_stride_view(tensor: torch.Tensor) -> bool:
+    return tensor.numel() > 1 and all(s == 0 for s in tensor.stride())
+
+
 def _restore_torch_tensor(
     shape: Sequence[int],
     dtype: str,
     data: Union[bytes, memoryview],
     device: str = "cpu",
+    zero_stride: bool = False,
 ) -> torch.Tensor:
     tensor_dtype = _torch_dtype_from_name(dtype)
+    if zero_stride:
+        if len(data) != tensor_dtype.itemsize:
+            raise ValueError("Invalid zero-stride tensor payload")
+        elem = torch.frombuffer(bytearray(data), dtype=tensor_dtype)
+        if device != "cpu":
+            elem = elem.to(device)
+        return elem.expand(shape)
     if len(data) == 0:
         tensor = torch.empty(shape, dtype=tensor_dtype, device="cpu")
     else:
@@ -131,32 +168,84 @@ def _decode_shm_pointer_mm_data(state: dict[str, object]) -> object:
     return obj
 
 
-def _encode_cuda_ipc_tensor_proxy(obj: CudaIpcTensorTransportProxy) -> object:
-    return {
-        "proxy_state": _to_msgpack_state(obj.proxy_state),
-        "sync_data_meta": _to_msgpack_state(obj.sync_data_meta),
-    }
+def _is_msgpack_faithful(value: object) -> bool:
+    value_type = type(value)
+    if value_type in _MSGPACK_FAITHFUL_TYPES:
+        return True
+    if value_type is list:
+        # The first check covers a flat list of leaves without a Python call each.
+        return _MSGPACK_FAITHFUL_TYPES.issuperset(map(type, value)) or all(
+            map(_is_msgpack_faithful, value)
+        )
+    if value_type is dict:
+        return all(
+            type(key) is str and _is_msgpack_faithful(item)
+            for key, item in value.items()
+        )
+    return _is_shm_pointer_mm_data(value)
 
 
-def _decode_cuda_ipc_tensor_proxy(
-    state: dict[str, object],
-) -> CudaIpcTensorTransportProxy:
-    obj = CudaIpcTensorTransportProxy.__new__(CudaIpcTensorTransportProxy)
-    obj.proxy_state = _from_msgpack_state(state["proxy_state"])
-    obj.reconstruct_tensor = None
-    obj.sync_data_meta = _from_msgpack_state(state["sync_data_meta"])
-    obj.sync_buffer = None
-    obj._consumer_acknowledged = False
-    return obj
+@lru_cache(maxsize=1)
+def _local_wire_codecs():
+    from sglang.srt.multimodal.wire import LocalDecoder, LocalEncoder
+
+    return LocalEncoder, LocalDecoder
+
+
+def encode_object_values(values: list) -> list:
+    if all(map(_is_msgpack_faithful, values)):
+        return values
+    local_encoder_cls, _ = _local_wire_codecs()
+
+    # A single reference table keeps VMM owners shared across packed views.
+    encoder = local_encoder_cls()
+    return [
+        v
+        if _is_msgpack_faithful(v)
+        else msgspec.msgpack.Ext(_MSGPACK_EXT_MEDIA_VALUE, encoder.encode(v))
+        for v in values
+    ]
+
+
+def decode_object_values(values: list) -> list:
+    if not any(type(v) is msgspec.msgpack.Ext for v in values):
+        return values
+    _, local_decoder_cls = _local_wire_codecs()
+
+    decoder = local_decoder_cls()
+    restored = []
+    for v in values:
+        if type(v) is msgspec.msgpack.Ext:
+            if v.code != _MSGPACK_EXT_MEDIA_VALUE:
+                raise ValueError("Unknown multimodal extension")
+            v = decoder.decode(v.data)
+        restored.append(v)
+    return restored
 
 
 def enc_hook(obj: object) -> object:
-    if isinstance(obj, array):
+    if type(obj) is array or isinstance(obj, array):
+        header = _ARRAY_EXT_HEADERS.get(obj.typecode)
+        if header is not None:
+            return msgspec.msgpack.Ext(_MSGPACK_EXT_ARRAY, header + obj.tobytes())
         return _pack_buffer_ext(
             _MSGPACK_EXT_ARRAY, obj.typecode, memoryview(obj).cast("B")
         )
-    if isinstance(obj, torch.Tensor):
+    if type(obj) is torch.Tensor or isinstance(obj, torch.Tensor):
         tensor_dtype = _torch_dtype_name(obj.dtype)
+        if _is_zero_stride_view(obj):
+            # Keep constant broadcast views (e.g. crop-free placeholders) compact.
+            elem = (
+                torch.as_strided(obj.detach(), (1,), (1,), obj.storage_offset())
+                .cpu()
+                .contiguous()
+            )
+            raw_data = elem.view(torch.uint8).numpy().data
+            return _pack_buffer_ext(
+                _MSGPACK_EXT_TORCH_TENSOR,
+                (tuple(obj.shape), tensor_dtype, str(obj.device), True),
+                raw_data,
+            )
         tensor = obj.cpu().contiguous()
         raw_data = tensor.reshape(-1).view(torch.uint8).numpy().data
         return _pack_buffer_ext(
@@ -169,7 +258,7 @@ def enc_hook(obj: object) -> object:
         raw_data = arr.reshape(-1).view(np.uint8).data
         return _pack_buffer_ext(
             _MSGPACK_EXT_NP_ARRAY,
-            (arr.shape, arr.dtype.str),
+            (obj.shape, arr.dtype.str),
             raw_data,
         )
     if isinstance(obj, np.floating):
@@ -178,11 +267,6 @@ def enc_hook(obj: object) -> object:
         return int(obj)
     if isinstance(obj, np.bool_):
         return bool(obj)
-    if isinstance(obj, CudaIpcTensorTransportProxy):
-        return _pack_ext(
-            _MSGPACK_EXT_CUDA_IPC_TENSOR_PROXY,
-            _encode_cuda_ipc_tensor_proxy(obj),
-        )
     if _is_shm_pointer_mm_data(obj):
         return _pack_ext(
             _MSGPACK_EXT_SHM_POINTER_MM_DATA,
@@ -197,7 +281,7 @@ def enc_hook(obj: object) -> object:
 
 
 def dec_hook(tp: type, obj: object) -> object:
-    if isinstance(obj, tp):
+    if type(obj) is tp or isinstance(obj, tp):
         return obj
     if tp is array:
         typecode, raw_data = obj
@@ -219,30 +303,25 @@ def dec_hook(tp: type, obj: object) -> object:
 
 
 def ext_hook(code: int, data: memoryview) -> object:
-    if code not in (
-        _MSGPACK_EXT_ARRAY,
-        _MSGPACK_EXT_TORCH_TENSOR,
-        _MSGPACK_EXT_NP_ARRAY,
-        _MSGPACK_EXT_SHM_POINTER_MM_DATA,
-        _MSGPACK_EXT_CUDA_IPC_TENSOR_PROXY,
-    ):
-        return msgspec.msgpack.Ext(code, bytes(data))
-
     if code == _MSGPACK_EXT_ARRAY:
+        if len(data) >= 6 and data[:5] == _ARRAY_EXT_PREFIX:
+            res = array(chr(data[5]))
+            res.frombytes(data[6:])
+            return res
         typecode, raw_data = _unpack_buffer_ext(data)
         res = array(typecode)
         res.frombytes(raw_data)
         return res
     if code == _MSGPACK_EXT_TORCH_TENSOR:
         metadata, raw_data = _unpack_buffer_ext(data)
-        shape, dtype, device = metadata
-        return _restore_torch_tensor(shape, dtype, raw_data, device)
+        shape, dtype, device, *rest = metadata
+        return _restore_torch_tensor(
+            shape, dtype, raw_data, device, bool(rest[0]) if rest else False
+        )
     if code == _MSGPACK_EXT_NP_ARRAY:
         metadata, raw_data = _unpack_buffer_ext(data)
         shape, dtype = metadata
         return np.frombuffer(raw_data, dtype=np.dtype(dtype)).copy().reshape(shape)
     if code == _MSGPACK_EXT_SHM_POINTER_MM_DATA:
         return _decode_shm_pointer_mm_data(_unpack_ext(data))
-    if code == _MSGPACK_EXT_CUDA_IPC_TENSOR_PROXY:
-        return _decode_cuda_ipc_tensor_proxy(_unpack_ext(data))
-    raise AssertionError(f"Unhandled known MessagePack extension code: {code}")
+    return msgspec.msgpack.Ext(code, bytes(data))

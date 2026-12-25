@@ -1,9 +1,7 @@
 # Copied and adapted from: https://github.com/hao-ai-lab/FastVideo
 
-import ipaddress
 import logging
 import os
-import platform
 import socket
 from functools import lru_cache
 from typing import Any
@@ -29,12 +27,20 @@ def add_prefix(name: str, prefix: str) -> str:
     return name if not prefix else f"{prefix}.{name}"
 
 
-def is_valid_ipv6_address(address: str) -> bool:
-    try:
-        ipaddress.IPv6Address(address)
-        return True
-    except ValueError:
-        return False
+def upload_without_sync(batch, device):
+    """Move a batch of host tensors to `device` without waiting for the GPU work already queued.
+
+    A pageable host-to-device copy synchronizes its stream first; a pinned one does not.
+    """
+    if torch.device(device).type != "cuda" or not torch.cuda.is_available():
+        return batch.to(device)
+    pinned = type(batch)(
+        {
+            k: v.pin_memory() if torch.is_tensor(v) and v.device.type == "cpu" else v
+            for k, v in batch.items()
+        }
+    )
+    return pinned.to(device, non_blocking=True)
 
 
 def normalize_gpu_ids(gpu_ids: Any) -> list[int] | None:
@@ -114,38 +120,6 @@ def format_tcp_endpoint(host: str, port: int, field_name: str) -> str:
     return f"tcp://{host}:{port}"
 
 
-def configure_ipv6(dist_init_addr):
-    addr = dist_init_addr
-    end = addr.find("]")
-    if end == -1:
-        raise ValueError("invalid IPv6 address format: missing ']'")
-
-    host = addr[: end + 1]
-
-    # this only validates the address without brackets: we still need the below checks.
-    # if it's invalid, immediately raise an error so we know it's not formatting issues.
-    if not is_valid_ipv6_address(host[1:end]):
-        raise ValueError(f"invalid IPv6 address: {host}")
-
-    port_str = None
-    if len(addr) > end + 1:
-        if addr[end + 1] == ":":
-            port_str = addr[end + 2 :]
-        else:
-            raise ValueError("received IPv6 address format: expected ':' after ']'")
-
-    if not port_str:
-        raise ValueError(
-            "a port must be specified in IPv6 address (format: [ipv6]:port)"
-        )
-
-    try:
-        port = int(port_str)
-    except ValueError:
-        raise ValueError(f"invalid port in IPv6 address: '{port_str}'")
-    return port, host
-
-
 def is_port_available(port):
     """Return whether a port is available."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -167,6 +141,7 @@ def get_zmq_socket(
     bind: bool,
     max_bind_retries: int = 10,
     same_port: bool = False,
+    use_peer_policy: bool = False,
 ) -> tuple[zmq.Socket, str]:
     """
     Create and configure a ZMQ socket.
@@ -180,6 +155,7 @@ def get_zmq_socket(
         same_port: If True, retry on the same port instead of incrementing.
             Useful when the port must be fixed (e.g., disagg sockets where
             DiffusionServer connects to a pre-determined port).
+        use_peer_policy: Apply SRT's peer allowlist and source IP to TCP pool traffic.
 
     Returns:
         A tuple of (socket, actual_endpoint). The actual_endpoint may differ from the
@@ -215,6 +191,13 @@ def get_zmq_socket(
     else:
         raise ValueError(f"Unsupported socket type: {socket_type}")
 
+    def bind_socket(address):
+        if use_peer_policy and address.startswith("tcp://"):
+            from sglang.srt.utils.network import restrict_zmq_peers
+
+            restrict_zmq_peers(context, socket)
+        socket.bind(address)
+
     if bind:
         # Parse port from endpoint for retry logic
         import re
@@ -246,7 +229,7 @@ def get_zmq_socket(
                             f"on same port {original_port}..."
                         )
 
-                    socket.bind(current_endpoint)
+                    bind_socket(current_endpoint)
 
                     if attempt > 0:
                         logger.warning(
@@ -279,7 +262,7 @@ def get_zmq_socket(
                         # Last attempt failed
                         logger.error(
                             f"Failed to bind ZMQ socket after {max_bind_retries} attempts. "
-                            f"Original endpoint: {endpoint}, Last tried port: {original_port + attempt * 42}"
+                            f"Original endpoint: {endpoint}, last tried: {current_endpoint}"
                         )
                         raise
                     else:
@@ -291,26 +274,18 @@ def get_zmq_socket(
                 raise last_exception
         else:
             # No retry logic needed (either no port in endpoint or max_bind_retries == 1)
-            socket.bind(endpoint)
+            bind_socket(endpoint)
             return socket, endpoint
     else:
-        socket.connect(endpoint)
+        if use_peer_policy:
+            from sglang.srt.utils.network import zmq_connect
+
+            zmq_connect(socket, endpoint)
+        else:
+            socket.connect(endpoint)
         return socket, endpoint
 
     return socket, endpoint
-
-
-# https://pytorch.org/docs/stable/notes/hip.html#checking-for-hip
-
-
-@lru_cache(maxsize=1)
-def is_host_cpu_x86() -> bool:
-    machine = platform.machine().lower()
-    return (
-        machine in ("x86_64", "amd64", "i386", "i686")
-        and hasattr(torch, "cpu")
-        and torch.cpu.is_available()
-    )
 
 
 # cuda
@@ -347,11 +322,11 @@ def get_bool_env_var(name: str, default: str = "false") -> bool:
     falsy_values = {"0", "false", "no", "n", "f", "off", ""}
 
     if (value not in truthy_values) and (value not in falsy_values):
-        if value not in _warned_bool_env_var_keys:
+        if name not in _warned_bool_env_var_keys:
             logger.warning(
                 f"get_bool_env_var({name}) see non-understandable value={value} and treat as false"
             )
-        _warned_bool_env_var_keys.add(value)
+        _warned_bool_env_var_keys.add(name)
 
     return value in truthy_values
 
