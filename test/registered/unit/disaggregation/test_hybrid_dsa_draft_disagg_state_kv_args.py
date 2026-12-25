@@ -310,7 +310,9 @@ class TestHybridDsaDraftDisaggStateKvArgs(CustomTestCase):
             return mgr
 
         def _route_resp(payload):
-            return SimpleNamespace(status_code=200, json=lambda: payload, text="")
+            return SimpleNamespace(
+                status_code=200, headers={}, json=lambda: payload, text=""
+            )
 
         base = {
             "attn_tp_size": 1,
