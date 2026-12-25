@@ -7,6 +7,7 @@ before it is visible poisons the output.
 """
 
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -17,15 +18,14 @@ from sglang.kernels.ops.attention.qk_norm_rope_cache import (  # noqa: E402
 from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (  # noqa: E402
     qkv_proj_qk_norm_rope_cache_fused,
 )
+from sglang.kernels.ops.gemm import splitk_tile  # noqa: E402
 from sglang.kernels.ops.gemm.bf16_splitk_gemm import (  # noqa: E402
     bf16_splitk_gemm_partials,
 )
-from sglang.kernels.ops.gemm.splitk_tile import tlx_available  # noqa: E402
 from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (  # noqa: E402
     joint_router_pooler_topk_fused,
 )
 from sglang.kernels.ops.moe.router_pooler_topk import _joint_finish  # noqa: E402
-from sglang.srt.environ import envs  # noqa: E402
 from sglang.test.ci.ci_register import register_amd_ci
 
 register_amd_ci(est_time=120, suite="base-b-test-1-gpu-small-amd-mi35x")
@@ -41,7 +41,9 @@ _K = 8192
 _SLOTS = 2048
 _LOOPS = [
     False,
-    pytest.param(True, marks=pytest.mark.skipif(not tlx_available(), reason="no TLX")),
+    pytest.param(
+        True, marks=pytest.mark.skipif(not splitk_tile.tlx_available(), reason="no TLX")
+    ),
 ]
 
 
@@ -102,7 +104,7 @@ def _run_qkv(fn, case, hq, hk, **kwargs):
 @pytest.mark.parametrize("with_map", [False, True])
 def test_qkv_fused_bitwise(use_tlx, hq, hk, m, with_map):
     case = _qkv_case(m, hq, hk, with_map)
-    with envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(False):
+    with patch.object(splitk_tile, "fused_splitk_supported", lambda _: False):
         ref = _run_qkv(qkv_proj_qk_norm_rope_cache, case, hq, hk)
     n = (2 * hq + 2 * hk) * 64
     for _ in range(2):  # the second call reuses the tile counters the first left zeroed
