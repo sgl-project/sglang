@@ -1019,7 +1019,7 @@ def _launch_entmax_torch(
         )
         bias = torch.where(keep, (logp - mu) * (1.0 / sigma), torch.zeros_like(logp))
 
-        out_idx[:nd].zero_()
+        out_idx[:nd].fill_(-1)
         out_idx[:nd, :M_eff] = idx.to(out_idx.dtype)
         out_bias[:nd].zero_()
         out_bias[:nd, :M_eff] = bias.to(out_bias.dtype)
@@ -1059,7 +1059,7 @@ def _launch_entmax_torch(
     mu = torch.where(keep, logp, torch.zeros_like(logp)).sum(dim=-1, keepdim=True) / cnt
     bias = torch.where(keep, (logp - mu) * (1.0 / sigma), torch.zeros_like(logp))
 
-    out_idx[:nd].zero_()
+    out_idx[:nd].fill_(-1)
     out_idx[:nd, :M_eff] = idx.to(out_idx.dtype)
     out_bias[:nd].zero_()
     out_bias[:nd, :M_eff] = bias.to(out_bias.dtype)

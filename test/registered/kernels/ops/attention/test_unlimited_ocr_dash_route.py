@@ -10,6 +10,7 @@ import triton
 
 from sglang.kernels.ops.attention.unlimited_ocr_dash.route import (
     SCAN_TILE,
+    _launch_entmax_torch,
     _plan_decode_route,
     _want_tiled,
     kbar_all_plan,
@@ -87,6 +88,38 @@ def _assert_routes(out_idx, out_bias, ref_idx, ref_bias):
     M = ref_idx.shape[1]
     assert torch.equal(out_idx[:, :M].cpu(), ref_idx)
     torch.testing.assert_close(out_bias[:, :M].cpu(), ref_bias, atol=2e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("has_win", [False, True])
+def test_route_torch_padding_below_out_slots(has_win):
+    """A candidate row narrower than the output buffer keeps -1 padding."""
+    rows, width, out_slots = 2, 4, 16
+    scores = torch.full((rows, width), -1.0e9, device="cuda")
+    scores[:, 0] = 1.0
+    scores[:, 2] = 2.0
+    out_idx = torch.full((rows, out_slots), -7, dtype=torch.int32, device="cuda")
+    out_bias = torch.full((rows, out_slots), 9.0, device="cuda")
+    _launch_entmax_torch(
+        rows=rows,
+        scores=scores,
+        img=scores,
+        has_img=False,
+        base=torch.zeros(rows, dtype=torch.int32, device="cuda"),
+        out_idx=out_idx,
+        out_bias=out_bias,
+        W=width,
+        idx_scale=ROUTER["idx_scale"],
+        prior_floor=ROUTER["prior_floor"],
+        sigma=ROUTER["sigma"],
+        budget=6,
+        M=out_slots,
+        block_w=width,
+        has_win=has_win,
+        rel=False,
+    )
+    assert (out_idx[:, 2:] == -1).all()
+    assert (out_bias[:, 2:] == 0).all()
+    assert (out_idx[:, 0] == 2).all() and (out_idx[:, 1] == 0).all()
 
 
 @pytest.mark.parametrize(
