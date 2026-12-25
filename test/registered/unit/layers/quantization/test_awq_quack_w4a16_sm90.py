@@ -428,11 +428,7 @@ def _pp_mark_worker(rank, world_size, init_file, results):
         pp_group = SimpleNamespace(
             world_size=world_size, cpu_group=torch.distributed.group.WORLD
         )
-        with patch(
-            "sglang.kernels.ops.gemm.quack_w4a16.quack_w4a16_enabled",
-            return_value=rank == 0,
-        ):
-            mark_quack_w4a16_model(model=model, groups=(pp_group,), quantization="awq")
+        mark_quack_w4a16_model(model=model, groups=(pp_group,), quantization="awq")
         results[rank] = getattr(model, "_derived_weight_cache_error", None) is not None
     finally:
         torch.distributed.destroy_process_group()

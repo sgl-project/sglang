@@ -200,8 +200,8 @@ def mark_quack_w4a16_model(
     that do, and every rank of a TP group takes the same branch.
     """
     # Gate the collective on whether the model is quantized at all, which comes from
-    # the model config and is the same on every rank. Neither the GPU
-    # (quack_w4a16_enabled() checks it) nor the env flag is: a mixed pipeline, or
+    # the model config and is the same on every rank. Neither the GPU nor the env
+    # flag (both checked per layer by _quack_w4a16_wanted) is: a mixed pipeline, or
     # nodes launched with different environments, would leave one rank in the
     # all-reduce while its peer returned early. Any quantized label may route to
     # the AWQ kernel (awq, awq_marlin, auto-round, ...), so none is listed.
