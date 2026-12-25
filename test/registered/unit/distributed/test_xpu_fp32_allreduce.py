@@ -12,10 +12,10 @@ from sglang.srt.distributed.device_communicators.xpu_communicator import (
 from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     arc_allreduce_graph_capture,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 
 def _ring_sum_in_tensor_dtype(peer_values):

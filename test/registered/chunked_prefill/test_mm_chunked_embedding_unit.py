@@ -757,7 +757,6 @@ if __name__ == "__main__":
 # preceded by a two-token timestamp, as Qwen3-VL lays them out.
 GROUPS = 6
 GROUP_ROWS = 16
-VIDEO_OFFSETS = [(2 + 6 * k, 5 + 6 * k) for k in range(GROUPS)]
 VIDEO_LEN = 2 + 6 * GROUPS
 # Chunks of 7 tokens cut the frame groups at 20-23, 26-29 and 32-35.
 VIDEO_CHUNKS = [(p, min(7, VIDEO_LEN - p)) for p in range(0, VIDEO_LEN, 7)]

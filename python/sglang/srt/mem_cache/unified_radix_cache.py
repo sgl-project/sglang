@@ -1925,6 +1925,11 @@ class UnifiedRadixCache(BasePrefixCache):
         is_finished = req.finished()
         self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
         if is_finished:
+            if self.enable_session_radix_cache and req.kv.cache_inserted_len > 0:
+                from sglang.srt.managers.req_types import FINISH_ABORT
+
+                if not isinstance(req.finished_reason, FINISH_ABORT):
+                    self.session_refs.register_session_ref(req=req, leaf=req.last_node)
             self._release_request_mamba(req)
 
     def _checkpoint_into_tree(self, req: Req, *, up_to: int, **kwargs) -> None:
@@ -2015,6 +2020,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
         insert_params.key = radix_key
         insert_params.value = values
+        if insert_params.mamba_reuse_value is not None:
+            # Cleanup must not free the tree's borrowed slot.
+            insert_params = replace(
+                insert_params, mamba_value=insert_params.mamba_reuse_value
+            )
         reuse_existing_mamba = False
         if self._mamba_host_only_checkpoint():
             mamba = self.components.get(ComponentType.MAMBA)
@@ -2141,12 +2151,6 @@ class UnifiedRadixCache(BasePrefixCache):
             # No later checkpoint picks up what the branch cut off a finished request.
             self._checkpoint_into_tree(req, up_to=up_to, **kwargs)
             return
-
-        if self.enable_session_radix_cache and is_finished:
-            from sglang.srt.managers.req_types import FINISH_ABORT
-
-            if not isinstance(req.finished_reason, FINISH_ABORT):
-                self.session_refs.register_session_ref(req=req, leaf=last_node)
 
         # After the last prefill chunk, decode retires the request's own window, so
         # the rest of the forward must enter the tree now to keep a window at its end.
