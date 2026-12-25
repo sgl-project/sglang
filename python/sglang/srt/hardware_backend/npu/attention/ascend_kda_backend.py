@@ -74,7 +74,10 @@ class _AscendKDAExtendKernel:
     def _make_flash_plan(self, q, v, query_start_loc, host_lengths):
         # Ordinary extend builds query_start_loc from these same sequence lengths.
         # Other modes retain the device offsets as the source of truth.
-        if host_lengths is not None and len(host_lengths) == query_start_loc.numel() - 1:
+        if (
+            host_lengths is not None
+            and len(host_lengths) == query_start_loc.numel() - 1
+        ):
             offsets = list(accumulate(host_lengths, initial=0))
         else:
             offsets = query_start_loc.tolist()
@@ -131,7 +134,9 @@ class _AscendKDAExtendKernel:
                 plan.metadata,
                 initial_state=initial_state,
                 A_log=A_log.reshape(-1).contiguous(),
-                dt_bias=dt_bias.reshape(-1).contiguous() if dt_bias is not None else None,
+                dt_bias=dt_bias.reshape(-1).contiguous()
+                if dt_bias is not None
+                else None,
                 cu_seqlens=plan.cu_seqlens,
                 scale=k.shape[-1] ** -0.5,
                 output_final_state=True,
@@ -200,9 +205,7 @@ class _AscendKDAExtendKernel:
             and not torch.npu.is_current_stream_capturing()
         ):
             if flash_plan_cache is None:
-                plan = self._make_flash_plan(
-                    q, v, query_start_loc, flash_host_lengths
-                )
+                plan = self._make_flash_plan(q, v, query_start_loc, flash_host_lengths)
             else:
                 version = (
                     None if query_start_loc.is_inference() else query_start_loc._version

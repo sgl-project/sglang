@@ -5,15 +5,15 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-import torch_npu  # Registers the NPU device.
+import torch_npu  # noqa: F401  # Registers the NPU device.
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
     AscendKDAAttnBackend,
     KDAAttnBackend,
     _AscendKDAExtendKernel,
     _flash_state_positions,
 )
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
 from sglang.test.test_utils import CustomTestCase
 
@@ -74,8 +74,11 @@ class TestAscendFlashKDA(CustomTestCase):
 
         for lengths, has_prefix, track, lower_bound in cases:
             with self.subTest(lengths=lengths, track=track, lower_bound=lower_bound):
-                print(f"lengths={lengths}, prefix={has_prefix}, track={track}, "
-                      f"lower_bound={lower_bound}", flush=True)
+                print(
+                    f"lengths={lengths}, prefix={has_prefix}, track={track}, "
+                    f"lower_bound={lower_bound}",
+                    flush=True,
+                )
                 total = sum(lengths)
                 shape = (1, total, heads, head_dim)
                 # Q/K/V are non-contiguous views of the post-convolution projection.
@@ -94,9 +97,7 @@ class TestAscendFlashKDA(CustomTestCase):
                     [4, 2, 1][: len(lengths)], device=device, dtype=torch.int32
                 )
                 # Mix fresh and prefix requests, and use the transposed pool layout.
-                base = (
-                    randn((6, heads, head_dim, head_dim)) * 0.1
-                ).transpose(-1, -2)
+                base = (randn((6, heads, head_dim, head_dim)) * 0.1).transpose(-1, -2)
                 base[slots[:1].long()] = 0
                 if not has_prefix:
                     base[slots.long()] = 0
@@ -126,16 +127,21 @@ class TestAscendFlashKDA(CustomTestCase):
                 torch.testing.assert_close(
                     call.args[3], raw_gate.view_as(v).squeeze(0), rtol=0, atol=0
                 )
-                torch.testing.assert_close(call.args[4], beta.squeeze(0), rtol=0, atol=0)
+                torch.testing.assert_close(
+                    call.args[4], beta.squeeze(0), rtol=0, atol=0
+                )
                 torch.npu.synchronize()
                 if track:
                     self.assert_precision("chunk states", actual[1], expected[1])
                     actual, expected = actual[0], expected[0]
                 self.assert_precision("output", actual, expected)
-                self.assert_precision("final state", pool_test[slots.long()], pool_ref[slots.long()])
+                self.assert_precision(
+                    "final state", pool_test[slots.long()], pool_ref[slots.long()]
+                )
                 inactive = sorted(set(range(base.shape[0])) - set(slots.cpu().tolist()))
-                torch.testing.assert_close(pool_test[inactive], base[inactive], rtol=0, atol=0)
-
+                torch.testing.assert_close(
+                    pool_test[inactive], base[inactive], rtol=0, atol=0
+                )
 
     @torch.inference_mode()
     def test_forward_extend_and_prefix_checkpoints(self):
@@ -144,7 +150,9 @@ class TestAscendFlashKDA(CustomTestCase):
         rng = torch.Generator().manual_seed(1729)
 
         def randn(shape):
-            return torch.randn(shape, generator=rng).to(device="npu", dtype=torch.bfloat16)
+            return torch.randn(shape, generator=rng).to(
+                device="npu", dtype=torch.bfloat16
+            )
 
         slots = torch.tensor([3, 1], dtype=torch.int32, device="npu")
         metadata = SimpleNamespace(
@@ -152,7 +160,9 @@ class TestAscendFlashKDA(CustomTestCase):
             query_start_loc=torch.tensor([0, 64, 194], dtype=torch.int32, device="npu"),
             mamba_cache_indices=slots,
             has_mamba_track_mask=True,
-            track_conv_indices=torch.tensor([[61, 62, 63], [190, 191, 192]], device="npu"),
+            track_conv_indices=torch.tensor(
+                [[61, 62, 63], [190, 191, 192]], device="npu"
+            ),
             conv_states_mask_indices=torch.tensor([2, 4], device="npu"),
             track_ssm_h_src=torch.tensor([0, 2], device="npu"),
             track_ssm_h_dst=torch.tensor([2, 4], device="npu"),
@@ -160,11 +170,18 @@ class TestAscendFlashKDA(CustomTestCase):
             track_ssm_final_src=torch.empty(0, dtype=torch.long, device="npu"),
         )
         layer = SimpleNamespace(
-            layer_id=0, conv_weights=randn((3 * channels, 4)).float() * 0.2,
-            bias=None, q_dim=channels, k_dim=channels, v_dim=channels,
-            head_q_dim=dim, head_k_dim=dim, head_v_dim=dim,
+            layer_id=0,
+            conv_weights=randn((3 * channels, 4)).float() * 0.2,
+            bias=None,
+            q_dim=channels,
+            k_dim=channels,
+            v_dim=channels,
+            head_q_dim=dim,
+            head_k_dim=dim,
+            head_v_dim=dim,
             A_log=randn((1, 1, heads, 1)).float() * 0.25,
-            dt_bias=randn((channels,)).float() - 2, lower_bound=-5.0,
+            dt_bias=randn((channels,)).float() - 2,
+            lower_bound=-5.0,
         )
         batch = SimpleNamespace(
             forward_mode=SimpleNamespace(
@@ -215,10 +232,18 @@ class TestAscendFlashKDA(CustomTestCase):
             else:
                 kernel.flash_kda.assert_called_once()
                 self.assert_precision("forward_extend output", out, out_ref)
-                self.assert_precision("working SSM", cache.temporal[[3, 1]], cache_ref.temporal[[3, 1]])
-                self.assert_precision("tracked SSM", cache.temporal[[2, 4]], cache_ref.temporal[[2, 4]])
-                torch.testing.assert_close(cache.conv[0], cache_ref.conv[0], rtol=0, atol=0)
-                torch.testing.assert_close(cache.temporal[0], base_ssm[0], rtol=0, atol=0)
+                self.assert_precision(
+                    "working SSM", cache.temporal[[3, 1]], cache_ref.temporal[[3, 1]]
+                )
+                self.assert_precision(
+                    "tracked SSM", cache.temporal[[2, 4]], cache_ref.temporal[[2, 4]]
+                )
+                torch.testing.assert_close(
+                    cache.conv[0], cache_ref.conv[0], rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    cache.temporal[0], base_ssm[0], rtol=0, atol=0
+                )
 
                 kernel.flash_kda_metadata.assert_called_once()
                 first_call = kernel.flash_kda.call_args
@@ -234,7 +259,9 @@ class TestAscendFlashKDA(CustomTestCase):
                     repeated_call.kwargs["cu_seqlens"], first_call.kwargs["cu_seqlens"]
                 )
                 self.assert_precision(
-                    "same forward state", cache.temporal[[3, 1]], cache_ref.temporal[[3, 1]]
+                    "same forward state",
+                    cache.temporal[[3, 1]],
+                    cache_ref.temporal[[3, 1]],
                 )
 
                 # Even the same length tensor starts a new plan in a new forward.

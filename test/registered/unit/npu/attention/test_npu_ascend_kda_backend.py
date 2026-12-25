@@ -36,6 +36,7 @@ class _Dispatcher:
         self.packed_decode = MagicMock(return_value=torch.zeros(2, 2, 4))
         self.extend = MagicMock(return_value=torch.zeros(6, 2, 4))
         self.extend_kernel = MagicMock()
+        self.extend_kernel.flash_kda = None
 
 
 def _make_layer(**overrides) -> Any:
@@ -201,31 +202,13 @@ class TestForwardDecode(CustomTestCase):
         self.assertEqual(kwargs["k"].shape, (1, 2, 2, 4))
 
 
-class TestPrepareExtendGateInputs(CustomTestCase):
-    def setUp(self):
-        self.backend = _make_backend()
-        self.layer = _make_layer()
-
-    def test_3d_gate_is_unflattened(self):
-        with patch.object(
-            kda_mod, "fused_kda_gate", MagicMock(return_value=torch.zeros(6, 2))
-        ) as gate:
-            g, beta, a_log, dt_bias = self.backend._prepare_extend_gate_inputs(
-                self.layer, torch.randn(6, 2, 4), torch.zeros(6, 2)
-            )
-        self.assertEqual(g.shape, (6, 2))
-        self.assertEqual(gate.call_args.args[0].shape, (6, 2, 4))
-        self.assertIsNone(a_log)
-        self.assertIsNone(dt_bias)
-        self.assertTrue(torch.all(beta > 0) and torch.all(beta < 1))
-
-
 class TestForwardExtend(CustomTestCase):
     def _forward_batch(self, mode, **overrides) -> Any:
         forward_batch = SimpleNamespace(
             forward_mode=mode,
             extend_prefix_lens=torch.tensor([0, 1]),
             extend_seq_lens_cpu=[3, 3],
+            tbo_parent_token_range=None,
         )
         for key, value in overrides.items():
             setattr(forward_batch, key, value)
@@ -262,9 +245,6 @@ class TestForwardExtend(CustomTestCase):
             patch.object(
                 kda_mod, "causal_conv1d", MagicMock(return_value=torch.zeros(6, 24))
             ) as conv,
-            patch.object(
-                kda_mod, "fused_kda_gate", MagicMock(return_value=torch.zeros(6, 2))
-            ),
         ):
             out = backend.forward_extend(
                 _make_layer(),
@@ -291,9 +271,6 @@ class TestForwardExtend(CustomTestCase):
         with (
             patch.object(
                 kda_mod, "causal_conv1d", MagicMock(return_value=torch.zeros(6, 24))
-            ),
-            patch.object(
-                kda_mod, "fused_kda_gate", MagicMock(return_value=torch.zeros(6, 2))
             ),
         ):
             out = backend.forward_extend(
@@ -390,11 +367,11 @@ class TestForwardTargetVerify(CustomTestCase):
 
 class TestAscendKDAExtendKernel(CustomTestCase):
     def _kernel_inputs(self, num_sequences=2, seq_len=6, heads=2, dim=4):
-        q = torch.randn(seq_len, heads, dim)
-        k = torch.randn(seq_len, heads, dim)
-        v = torch.randn(seq_len, heads, dim)
-        g = torch.randn(seq_len, heads)
-        beta = torch.randn(seq_len, heads)
+        q = torch.randn(1, seq_len, heads, dim)
+        k = torch.randn(1, seq_len, heads, dim)
+        v = torch.randn(1, seq_len, heads, dim)
+        g = torch.randn(1, seq_len, heads * dim)
+        beta = torch.zeros(1, seq_len, heads)
         ssm_states = torch.zeros(4, heads, dim, dim)
         return q, k, v, g, beta, ssm_states, num_sequences
 
@@ -414,6 +391,9 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         outputs = [out, final_state] + [None] * 8 + [chunk_states]
         query_start_loc = torch.tensor([0, 3, 6], dtype=torch.int32)
         with (
+            patch.object(
+                kda_mod, "fused_kda_gate", return_value=torch.randn_like(q)
+            ) as gate,
             patch.object(kda_mod, "l2norm_fwd", MagicMock(side_effect=lambda t: t)),
             patch.object(
                 kda_mod, "chunk_kda_fwd", MagicMock(return_value=outputs)
@@ -425,15 +405,23 @@ class TestAscendKDAExtendKernel(CustomTestCase):
                 v,
                 g,
                 beta,
+                A_log=torch.randn(2),
+                dt_bias=torch.randn(8),
                 ssm_states=ssm_states,
                 cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
                 return_intermediate_states=return_intermediate_states,
             )
-        return result, fwd, ssm_states
+        return result, fwd, ssm_states, gate
+
+    def test_3d_gate_is_unflattened(self):
+        _, fwd, _, gate = self._run(torch.tensor([1, 2], dtype=torch.int32), False)
+        self.assertEqual(gate.call_args.args[0].shape, (1, 6, 8))
+        self.assertIs(fwd.call_args.args[3], gate.return_value)
+        torch.testing.assert_close(fwd.call_args.args[4], torch.full((1, 6, 2), 0.5))
 
     def test_extend_scatters_final_state_and_returns_out(self):
-        result, fwd, ssm_states = self._run(
+        result, fwd, ssm_states, _ = self._run(
             torch.tensor([1, 2], dtype=torch.int32), False
         )
         out = result
@@ -447,7 +435,7 @@ class TestAscendKDAExtendKernel(CustomTestCase):
         self.assertTrue(torch.equal(ssm_states[0], torch.zeros(2, 4, 4)))
 
     def test_extend_skips_padded_slot_and_returns_states(self):
-        result, fwd, ssm_states = self._run(
+        result, fwd, ssm_states, _ = self._run(
             torch.tensor([1, -1], dtype=torch.int32), True
         )
         out, chunk_states = result
