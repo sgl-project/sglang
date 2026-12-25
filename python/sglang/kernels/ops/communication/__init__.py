@@ -12,6 +12,13 @@ from sglang.kernels.spec import KernelBackend
 
 __all__ = []
 
+register_op(
+    "communication.dcp_a2a_lse_reduce_hip",
+    KernelBackend.JIT,
+    spec.HIP_ONLY,
+    module="dcp_a2a_hip",
+)
+
 # Fused all-reduce: cluster push (1-shot / 2-shot) and NVLS pull, named in compute order.
 for _mod, _fns in (
     (
@@ -132,5 +139,16 @@ for _fn in (
         KernelBackend.TLX,
         spec.HIP_ONLY,
         target=f"sglang.kernels.ops.communication.tlx:{_fn}",
+    )
+del _fn
+
+# ROCm row-block reduce-scatter / all-gather over quick reduce's codecs (gfx94x / gfx95x, world size 2, 4 or 8;
+# QuickRsAg checks the arch). A per-group communicator: inventoried through its class methods.
+for _fn in ("reduce_scatter", "all_gather"):
+    register_op(
+        f"communication.quick_rs_ag_{_fn}",
+        KernelBackend.JIT,
+        spec.HIP_ONLY,
+        target=f"sglang.kernels.ops.communication.quick_rs_ag_hip:QuickRsAg.{_fn}",
     )
 del _fn
