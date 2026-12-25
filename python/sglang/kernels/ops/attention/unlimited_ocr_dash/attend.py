@@ -903,72 +903,94 @@ def _dash_sparse_attn_decode_ref(
 ) -> None:
     """Torch fallback for DASH decode on Ascend.
 
-    Handles GQA, multi-token decode and per-head router indices. Gathers the
-    selected pages first and upcasts only those slices: converting the whole
-    paged pool per layer would dominate the step.
+    Handles GQA and per-head router indices. Gathers the selected pages first
+    and upcasts only those slices: converting the whole paged pool per layer
+    would dominate the step.
     """
+    if decode_query_len != 1:
+        raise NotImplementedError(
+            "DASH decode fallback supports one query per request; got "
+            f"decode_query_len={decode_query_len}"
+        )
     total_q, num_heads, head_dim = q.shape
     gqa = num_heads // num_kv_heads
     bs = sparse_block_size
     has_bias = blk_bias is not None
     off_bs = torch.arange(bs, device=q.device)
-    off_local = torch.arange(local_blocks + 1, device=q.device)
     seq_lens_cpu = seq_lens.detach().to("cpu").tolist()
+    max_blocks = block_table.shape[1]
+    v_head_dim = v_cache.shape[-1]
 
     for r, seq_len in enumerate(seq_lens_cpu):
-        base = r * decode_query_len
-        q_pos = seq_len - decode_query_len
+        q_pos = seq_len - 1
+        if q_pos < 0:
+            for kh in range(num_kv_heads):
+                h0 = kh * gqa
+                output[r, h0 : h0 + gqa].zero_()
+            continue
         kv_len = q_pos + 1
         local_start = max(0, q_pos - local_blocks * bs + 1)
         q_blk = q_pos // bs
 
-        lbs = q_blk - off_local
-        lbs = lbs[lbs >= 0]
-        local_pages = block_table[r].index_select(0, lbs)
-        local_pos = lbs[:, None] * bs + off_bs[None, :]
-        local_keep = (
-            (local_pos >= local_start) & (local_pos <= q_pos) & (local_pos < kv_len)
-        )
+        lbs = torch.arange(q_blk - local_blocks, q_blk + 1, device=q.device)
+        lbs = lbs[(lbs >= 0) & (lbs < max_blocks)]
+        if lbs.numel():
+            local_pages = block_table[r].index_select(0, lbs)
+            local_pos = lbs[:, None] * bs + off_bs[None, :]
+            local_keep = (
+                (local_pos >= local_start) & (local_pos <= q_pos) & (local_pos < kv_len)
+            )
+        else:
+            local_pages = lbs
+            local_keep = None
 
         for kh in range(num_kv_heads):
             h0 = kh * gqa
-            q_h = q[base : base + decode_query_len, h0 : h0 + gqa].to(torch.float32)
+            q_h = q[r, h0 : h0 + gqa].to(torch.float32)
             logits = []
             vals = []
 
-            idx = topk_idx[kh, base : base + decode_query_len][0]
-            idx_v = idx[idx >= 0]
+            idx = topk_idx[kh, r]
+            valid = (idx >= 0) & (idx < max_blocks)
+            idx_v = idx[valid]
             if idx_v.numel():
                 pages = block_table[r].index_select(0, idx_v)
                 k_all = k_cache.index_select(0, pages)[:, :, kh, :].to(torch.float32)
                 v_all = v_cache.index_select(0, pages)[:, :, kh, :].to(torch.float32)
                 pos = idx_v[:, None] * bs + off_bs[None, :]
-                keep = (pos < kv_len) & (pos < local_start)
-                lg = torch.einsum("qhd,nkd->qhnk", q_h, k_all) * sm_scale
+                keep = (pos >= 0) & (pos < local_start) & (pos < kv_len)
+                lg = torch.einsum("hd,nkd->hnk", q_h, k_all) * sm_scale
                 if has_bias:
-                    lg = (
-                        lg
-                        + blk_bias[kh, base : base + decode_query_len][0][idx >= 0].to(
-                            torch.float32
-                        )[None, None, :, None]
-                    )
-                lg = lg.masked_fill(~keep[None, None], float("-inf"))
-                logits.append(lg.reshape(lg.shape[0], lg.shape[1], -1))
-                vals.append(v_all.reshape(-1, k_all.shape[-1]))
+                    lg = lg + blk_bias[kh, r][valid].to(torch.float32)[None, :, None]
+                lg = lg.masked_fill(~keep[None], float("-inf"))
+                logits.append(lg.reshape(gqa, -1))
+                vals.append(v_all.reshape(-1, v_head_dim))
 
-            k_loc = k_cache.index_select(0, local_pages)[:, :, kh, :].to(torch.float32)
-            v_loc = v_cache.index_select(0, local_pages)[:, :, kh, :].to(torch.float32)
-            lg = torch.einsum("qhd,nkd->qhnk", q_h, k_loc) * sm_scale
-            lg = lg.masked_fill(~local_keep[None, None], float("-inf"))
-            logits.append(lg.reshape(lg.shape[0], lg.shape[1], -1))
-            vals.append(v_loc.reshape(-1, k_loc.shape[-1]))
+            if local_pages.numel():
+                k_loc = k_cache.index_select(0, local_pages)[:, :, kh, :].to(
+                    torch.float32
+                )
+                v_loc = v_cache.index_select(0, local_pages)[:, :, kh, :].to(
+                    torch.float32
+                )
+                lg = torch.einsum("hd,nkd->hnk", q_h, k_loc) * sm_scale
+                lg = lg.masked_fill(~local_keep[None], float("-inf"))
+                logits.append(lg.reshape(gqa, -1))
+                vals.append(v_loc.reshape(-1, v_head_dim))
 
-            lg = torch.cat(logits, dim=-1)
-            vv = torch.cat(vals, dim=0)
-            out_h = torch.softmax(lg, dim=-1) @ vv
-            output[base : base + decode_query_len, h0 : h0 + gqa] = out_h.to(
-                output.dtype
-            )
+            if logits:
+                lg = torch.cat(logits, dim=-1)
+                vv = torch.cat(vals, dim=0)
+                empty = torch.isneginf(lg).all(dim=-1)
+                if empty.any():
+                    lg = lg.masked_fill(empty[:, None], 0.0)
+                out_h = torch.softmax(lg, dim=-1) @ vv
+                out_h[empty] = 0.0
+            else:
+                out_h = torch.zeros(
+                    (gqa, v_head_dim), dtype=torch.float32, device=q.device
+                )
+            output[r, h0 : h0 + gqa] = out_h.to(output.dtype)
 
 
 @torch.no_grad()
