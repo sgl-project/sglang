@@ -53,8 +53,7 @@ from sglang.test.kits.attention_unittest.attention_methods.mamba2_attention impo
     run_mamba2_forward,
 )
 from sglang.test.kits.attention_unittest.runner_modes.speculative_target_verify_runner import (
-    _prepare_lightning_verify_batch,
-    _prepare_mamba2_verify_batch,
+    _prepare_spec_verify_batch,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -160,8 +159,8 @@ class _Mamba2(_FixtureHarness):
         fixture = build_mamba2_attention_fixture(
             testcase, self.CASE, runner_batch_size=_POOL_SIZE
         )
-        _prepare_mamba2_verify_batch(
-            self.CASE, fixture.forward_batch, topk=1, device="cuda"
+        _prepare_spec_verify_batch(
+            self.CASE, fixture.forward_batch, topk=1, device="cuda", spec_kind="eagle"
         )
         # A served verify batch carries no extend token count, so Mamba2 runs
         # it as decodes with draft tokens rather than as prefills.
@@ -189,8 +188,8 @@ class _Lightning(_FixtureHarness):
         fixture = build_lightning_attention_fixture(
             testcase, self.CASE, runner_batch_size=_POOL_SIZE
         )
-        _prepare_lightning_verify_batch(
-            self.CASE, fixture.forward_batch, topk=1, device="cuda"
+        _prepare_spec_verify_batch(
+            self.CASE, fixture.forward_batch, topk=1, device="cuda", spec_kind="eagle"
         )
         self._bind_rows(fixture)
         self.inputs = lightning_fixture_inputs(fixture)
@@ -220,7 +219,7 @@ class _Lfm2(_Harness):
             n_groups=0,
             num_heads=1,
             head_dim=1,
-            state_size=1,
+            state_size=0,
             conv_kernel=3,
         )
         req_pool = HybridReqToTokenPool(

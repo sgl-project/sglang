@@ -17,10 +17,14 @@ Engine extension (adding a new playground axis) lives in [engine-axis.md](engine
 the HuggingFace org (`deepseek-ai`, `Qwen`, `moonshotai`, ...); the file
 name is a short hyphenated model id (`deepseek-v4`, `qwen3.5`, ...).
 
-**Shape**: must be a single `export const config = { ... }` literal. Do not
-use function calls, spreads, fragment refs, or IIFE — Mintlify re-evaluates
-this export at hydration time with module-level identifiers out of scope,
-and any non-literal value crashes with `ReferenceError`.
+**Shape**: write a single `export const config = { ... }` literal. Mintlify
+re-evaluates this export at hydration time with module-level identifiers out
+of scope, so anything that reads a module-level name (a helper call, a
+spread, a fragment ref) crashes with `ReferenceError`. A self-contained IIFE
+does hydrate — the `commandBuilder` configs and the wrapped-legacy configs
+are written that way — but a new model config has no use for one. Never give
+a new config `resolveCommand`: that field exists only for pages carried over
+from the retired per-model pickers (see the `cookbook-migrate-model` skill).
 
 **Required fields** (engine reads these — see the `_deployment.jsx` header for
 the full contract):
@@ -44,7 +48,7 @@ the full contract):
 | Field | Type | Purpose |
 |---|---|---|
 | `multiNodeHints` | `{[hwId]: string[]}` | Lines prepended as `# ...` comments to multi-node commands (env-var hints). Per-hw, and only for hw whose **cluster fabric needs manual NIC config** (e.g. `gb200` NVL72/MNNVL → NVSHMEM/Gloo hints). NOT every multi-N hw needs an entry — standard-IB DeepEP (h200) auto-detects the HCA, and Marlin multi-node (h100) uses no DeepEP/NVSHMEM at all. Hints render above **both** run modes, so keep them mode-agnostic: `docker run` flags belong in the hardware entry's `multiNodeDockerFlags` (above), which the engine puts in the command itself. |
-| `dockerImages` | `{[key]: string}` | Image for `docker run` framing, keyed by `hw\|variant\|quant` (most specific), then `variant\|quant`, `hw\|quant\|strategy`, `hw\|quant`, `hw`. Key by plain `hw` unless a subset needs a different image: `hw\|quant` when one quant on a shared GPU needs its own build (e.g. an NVFP4 dev build on b300/gb300 while FP8/BF16 stay on the release image); the `variant` keys when one checkpoint needs its own build (e.g. a preview image for a not-yet-released variant); the `strategy` key when one tier needs one (e.g. a spec-decoding preview). **Ask the user which sglang build the recipes ran on; don't guess a supporting release.** Falls back to `lmsysorg/sglang:dev` if missing — also the sensible default when unsure. |
+| `dockerImages` | `{[key]: string}` | Image for `docker run` framing, keyed by `hw\|variant\|quant` (most specific), then `variant\|quant`, `hw\|quant\|strategy`, `hw\|quant`, `hw`. Key by plain `hw` unless a subset needs a different image: `hw\|quant` when one quant on a shared GPU needs its own build (e.g. an NVFP4 dev build on b300/gb300 while FP8/BF16 stay on the release image); the `variant` keys when one checkpoint needs its own build (e.g. a preview image for a not-yet-released variant); the `strategy` key when one tier needs one (e.g. a spec-decoding preview). **Ask the user which sglang build the recipes ran on; don't guess a supporting release.** Falls back to `lmsysorg/sglang-nightly:dev` if missing — also the sensible default when unsure. |
 | `playgroundFeatures` | `{[axisId]: {...}}` | Opts into the Playground widget. See §2.3. |
 | `benchmarkCommands` | `{speed: string, accuracy: {[accKey]: string \| {[variant]: string}}, numPromptsByConc?: {[c]: number}}` | Powers the benchmark card's **"⚡ Reproduce"** modal. `speed` is ONE `server_traffic` template; the engine fills `{{DATASET}}`/`{{ISL}}`/`{{OSL}}` from each cell's `speed[].workload`, the chip-picked `{{MAX_CONCURRENCY}}`, and `{{NUM_PROMPTS}}` (resolved `workload.num_prompts ?? numPromptsByConc[c] ?? max(c*2, 200)`). `accuracy` maps an accuracy field (e.g. `gsm8k_pct`) to a per-eval template — a string, OR a `{flash, pro, …}` object keyed by variant when the command differs per variant (e.g. GPQA/AIME `--max-tokens`). The modal renders a chip per eval (one command area, like Speed). Both also use `{{MODEL_NAME}}` + `{{CURL_HOST}}`/`{{CURL_PORT}}` like `curl`. `speed` should carry `--flush-cache` (server_traffic's `random` prompts are deterministic — warm reruns hit the radix cache and inflate throughput; measure cache-cold). Optional; the button only appears when this AND `benchmarks` are present. |
 | `defaultAccuracy` | `{[variant]: {[accKey]: number}}` | Model-level accuracy applied to **every** cell of a variant (e.g. GPQA Diamond / AIME25 — hardware-independent). Merged UNDER each cell's measured `accuracy` (a per-cell value wins), so you set a variant's score once instead of copying it onto every benchmark entry. Keys must match `accuracyLabels` (below) + `benchmarkCommands.accuracy`. |
@@ -324,10 +328,33 @@ ratings from zero (the old rows stay but no page reads them). Pick stable ids
 when adding a model; for a rename on a live page, say in the PR which recipes
 it resets. `node docs/scripts/export_rating_ids.mjs` lists every current key.
 
+**Community notes** — A page can carry reader notes (GitHub sign-in, each note
+reviewed before it shows) by ending with a section, after the model's own
+sections:
+
+```mdx
+## Community notes
+
+Tips and workarounds from readers who ran this model. Every note is reviewed before it appears; notes are not verified by SGLang.
+
+import { CommunityNotes } from "/src/snippets/_community.jsx";
+
+<CommunityNotes />
+```
+
+There is no config field: the section is the opt-in. Notes are stored under the
+page path and tagged with the same ids as the ratings (the Deployment panel
+broadcasts them as a `sglang-deploy-recipe` event). So the same rule applies:
+moving/renaming a page with this section orphans its notes (they need a manual
+`page_path` migration in the notes database), and renaming a hardware, dim or
+option id stops notes tagged with the old id from matching "This setup" (they
+still show under "Whole page").
+
 **Mintlify constraints** — Module-level statements are stripped. The config
-MUST be a single `export const config = { ... }` literal — no function calls,
-spreads, fragment refs, or IIFE (Mintlify re-evaluates the export at hydration
-with module-level identifiers out of scope; any non-literal crashes with
+MUST be self-contained — for a new model, a single
+`export const config = { ... }` literal with no calls to, spreads of, or refs
+to anything at module scope (Mintlify re-evaluates the export at hydration
+with module-level identifiers out of scope; reading one crashes with
 `ReferenceError`). In MDX, capitalized JSX tags get rebound — use the built-in
 Mintlify components (`<Accordion>`, `<Tabs>`, `<Card>`, ...) as documented.
 Avoid `!(x in y)` anywhere (Mintlify's AST walker crashes on it) — use
