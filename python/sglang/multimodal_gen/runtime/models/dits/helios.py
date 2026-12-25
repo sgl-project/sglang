@@ -17,9 +17,20 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_GELU,
     HELIOS_GATED_RESIDUAL,
+    can_use_linear_gelu,
     fused_inplace_helios_qk_rope,
+    fused_linear_gelu_tanh,
     try_gated_residual,
+)
+from sglang.kernels.ops.diffusion.norm.helios_block_triton import (
+    can_use_helios_block_triton,
+    helios_cross_residual_and_modulated_norm_,
+    helios_gate_residual_and_cross_norm_,
+    helios_gate_residual_and_next_modulated_norm_,
+    helios_two_span_gate_residual_,
+    helios_two_span_layernorm_scale_shift,
 )
 from sglang.multimodal_gen.configs.models.dits.helios import HeliosConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_block
@@ -55,12 +66,18 @@ from sglang.multimodal_gen.runtime.layers.visual_embedding import (
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
+    is_layerwise_offloaded_module,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 _is_cuda = current_platform.is_cuda()
+if _is_cuda:
+    from sglang.kernels.ops.diffusion import (
+        can_use_fused_rmsnorm_interleaved_rope,
+        fused_rmsnorm_interleaved_rope_,
+    )
 
 logger = init_logger(__name__)
 
@@ -109,7 +126,8 @@ class HeliosOutputNorm(nn.Module):
         )
 
     def forward(self, hidden_states, temb, original_context_length):
-        temb = temb[:, -original_context_length:, :]
+        if temb.shape[1] > 1:
+            temb = temb[:, -original_context_length:, :]
         shift, scale = (
             self.scale_shift_table.unsqueeze(0).to(temb.device) + temb.unsqueeze(2)
         ).chunk(2, dim=2)
@@ -308,23 +326,70 @@ class HeliosSelfAttention(nn.Module):
             apply_rotary_emb_transposed(k, rotary_emb),
         )
 
-    def forward(self, hidden_states, rotary_emb=None, original_context_length=None):
+    def forward(
+        self,
+        hidden_states,
+        rotary_emb=None,
+        original_context_length=None,
+        *,
+        cos_sin_cache: torch.Tensor | None = None,
+        use_fused_qknorm_rope: bool = False,
+    ):
         q, _ = self.to_q(hidden_states)
         k, _ = self.to_k(hidden_states)
         v, _ = self.to_v(hidden_states)
 
-        if self.tp_rmsnorm:
-            q = tensor_parallel_rms_norm(q, self.norm_q)
-            k = tensor_parallel_rms_norm(k, self.norm_k)
-        else:
-            q = self.norm_q(q)
-            k = self.norm_k(k)
+        fused_done = False
+        if (
+            use_fused_qknorm_rope
+            and not self.tp_rmsnorm
+            and _is_cuda
+            and q.is_cuda
+            and cos_sin_cache is not None
+            and rotary_emb is not None
+            and not torch.is_grad_enabled()
+        ):
+            q2d = q.reshape(-1, q.shape[-1])
+            k2d = k.reshape(-1, k.shape[-1])
+            if (
+                q2d.data_ptr() == q.data_ptr()
+                and k2d.data_ptr() == k.data_ptr()
+                and can_use_fused_rmsnorm_interleaved_rope(
+                    q2d, self.norm_q.weight, cos_sin_cache, self.head_dim
+                )
+                and can_use_fused_rmsnorm_interleaved_rope(
+                    k2d, self.norm_k.weight, cos_sin_cache, self.head_dim
+                )
+            ):
+                fused_rmsnorm_interleaved_rope_(
+                    q2d,
+                    self.norm_q.weight,
+                    cos_sin_cache,
+                    self.norm_q.variance_epsilon,
+                    self.head_dim,
+                )
+                fused_rmsnorm_interleaved_rope_(
+                    k2d,
+                    self.norm_k.weight,
+                    cos_sin_cache,
+                    self.norm_k.variance_epsilon,
+                    self.head_dim,
+                )
+                fused_done = True
+
+        if not fused_done:
+            if self.tp_rmsnorm:
+                q = tensor_parallel_rms_norm(q, self.norm_q)
+                k = tensor_parallel_rms_norm(k, self.norm_k)
+            else:
+                q = self.norm_q(q)
+                k = self.norm_k(k)
 
         q = q.unflatten(2, (self.local_num_heads, self.head_dim))
         k = k.unflatten(2, (self.local_num_heads, self.head_dim))
         v = v.unflatten(2, (self.local_num_heads, self.head_dim))
 
-        if rotary_emb is not None:
+        if rotary_emb is not None and not fused_done:
             q, k = self._apply_rotary_qk(q, k, rotary_emb)
 
         history_seq_len = (
@@ -440,6 +505,31 @@ class HeliosCrossAttention(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+class _HeliosGELUMLP(MLP):
+    """Helios FFN with request-scoped fused Linear+GELU(tanh) epilogue."""
+
+    def __init__(
+        self,
+        dim: int,
+        ffn_dim: int,
+        quant_config: QuantizationConfig | None = None,
+    ):
+        super().__init__(
+            dim,
+            ffn_dim,
+            act_type="gelu_pytorch_tanh",
+            quant_config=quant_config,
+        )
+        FUSED_LINEAR_GELU.mark(self, "fc_in")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
+            x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+            x, _ = self.fc_out(x)
+            return x
+        return super().forward(x)
+
+
 class HeliosTransformerBlock(nn.Module):
     """
     Single transformer block with self-attention, cross-attention, FFN,
@@ -487,9 +577,7 @@ class HeliosTransformerBlock(nn.Module):
         )
 
         # 3. Feed-forward
-        self.ffn = MLP(
-            dim, ffn_dim, act_type="gelu_pytorch_tanh", quant_config=quant_config
-        )
+        self.ffn = _HeliosGELUMLP(dim, ffn_dim, quant_config=quant_config)
         self.norm3 = LayerNormScaleShift(
             dim, eps=eps, elementwise_affine=False, dtype=torch.float32
         )
@@ -539,6 +627,12 @@ class HeliosTransformerBlock(nn.Module):
         original_context_length=None,
         cross_attn_key_value=None,
         modulation_lengths=None,
+        *,
+        cos_sin_cache: torch.Tensor | None = None,
+        pre_norm1_hidden: torch.Tensor | None = None,
+        next_norm1_mod: tuple[torch.Tensor, torch.Tensor] | None = None,
+        next_norm1_eps: float | None = None,
+        inplace_residual: bool = False,
     ):
         # History and current tokens each share one conditioning row.
         if temb.ndim == 3:
@@ -551,9 +645,99 @@ class HeliosTransformerBlock(nn.Module):
             self.scale_shift_table.unsqueeze(0).float() + temb.float()
         ).unbind(dim=2)
 
+        fused_ok = (
+            _is_cuda
+            and inplace_residual
+            and HELIOS_GATED_RESIDUAL.is_enabled(self)
+            and can_use_helios_block_triton(hidden_states, lengths)
+            and not torch.compiler.is_compiling()
+        )
+        if fused_ok:
+            split_idx = lengths[0] if len(lengths) == 2 else 0
+            cross_start = (
+                int(hidden_states.shape[1]) - int(original_context_length)
+                if self.guidance_cross_attn and original_context_length is not None
+                else 0
+            )
+            # 1. Self-attention
+            if pre_norm1_hidden is not None:
+                norm_hidden_states = pre_norm1_hidden
+            else:
+                norm_hidden_states = helios_two_span_layernorm_scale_shift(
+                    hidden_states, shift_msa, scale_msa, split_idx, self.norm1.eps
+                )
+            attn_output = self.attn1(
+                norm_hidden_states,
+                rotary_emb,
+                original_context_length,
+                cos_sin_cache=cos_sin_cache,
+                use_fused_qknorm_rope=True,
+            )
+
+            # 2. Fused self-attn gated residual + cross-attn LayerNorm
+            if isinstance(self.self_attn_residual_norm, LayerNorm):
+                cross_in = helios_gate_residual_and_cross_norm_(
+                    hidden_states,
+                    attn_output,
+                    gate_msa,
+                    split_idx,
+                    cross_start,
+                    self.self_attn_residual_norm.weight,
+                    self.self_attn_residual_norm.bias,
+                    self.self_attn_residual_norm.eps,
+                )
+            else:
+                helios_two_span_gate_residual_(
+                    hidden_states, attn_output, gate_msa, split_idx
+                )
+                cross_in = (
+                    hidden_states[:, cross_start:].contiguous()
+                    if cross_start > 0
+                    else hidden_states
+                )
+
+            attn_output = self.attn2(
+                cross_in,
+                encoder_hidden_states,
+                encoder_key_value=cross_attn_key_value,
+            )
+
+            # 3. Fused cross-attn residual add + FFN modulated LayerNorm
+            ffn_in = helios_cross_residual_and_modulated_norm_(
+                hidden_states,
+                attn_output,
+                c_shift_msa,
+                c_scale_msa,
+                split_idx,
+                cross_start,
+                self.norm3.eps,
+            )
+            ff_output = self.ffn(ffn_in)
+
+            # 4. Fused FFN gated residual (+ next block's norm1 when piped)
+            if next_norm1_mod is not None and next_norm1_eps is not None:
+                next_pre_norm1 = helios_gate_residual_and_next_modulated_norm_(
+                    hidden_states,
+                    ff_output,
+                    c_gate_msa,
+                    next_norm1_mod[0],
+                    next_norm1_mod[1],
+                    split_idx,
+                    next_norm1_eps,
+                )
+                return hidden_states, next_pre_norm1
+            helios_two_span_gate_residual_(
+                hidden_states, ff_output, c_gate_msa, split_idx
+            )
+            return hidden_states
+
         # 1. Self-attention
-        norm_hidden_states = self._modulated_norm(
-            self.norm1, hidden_states, shift_msa, scale_msa, lengths
+        norm_hidden_states = (
+            pre_norm1_hidden
+            if pre_norm1_hidden is not None
+            else self._modulated_norm(
+                self.norm1, hidden_states, shift_msa, scale_msa, lengths
+            )
         )
         attn_output = self.attn1(
             norm_hidden_states, rotary_emb, original_context_length
@@ -816,17 +1000,7 @@ class HeliosTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         hidden_states = hidden_states.flatten(2).transpose(1, 2)
 
-        # 2. Compute rotary embeddings
-        rotary_emb = self.rope(
-            frame_indices=indices_hidden_states,
-            height=post_patch_height,
-            width=post_patch_width,
-            device=hidden_states.device,
-        )
-        rotary_emb = rotary_emb.flatten(2).transpose(1, 2)
         original_context_length = hidden_states.shape[1]
-
-        # Sequence parallelism: shard current tokens and RoPE across SP ranks
         seq_shard_pad = 0
         if sequence_shard_enabled:
             sp_rank = get_sp_group().rank_in_group
@@ -840,118 +1014,221 @@ class HeliosTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                     dtype=hidden_states.dtype,
                     device=hidden_states.device,
                 )
-                re_pad = torch.zeros(
-                    batch_size,
-                    seq_shard_pad,
-                    rotary_emb.shape[2],
-                    dtype=rotary_emb.dtype,
-                    device=rotary_emb.device,
-                )
                 hidden_states = torch.cat([hidden_states, hs_pad], dim=1)
-                rotary_emb = torch.cat([rotary_emb, re_pad], dim=1)
             local_seq_len = hidden_states.shape[1] // self.sp_size
             hidden_states = hidden_states.view(
                 batch_size, self.sp_size, local_seq_len, -1
             )[:, sp_rank, :, :].contiguous()
-            rotary_emb = rotary_emb.view(batch_size, self.sp_size, local_seq_len, -1)[
-                :, sp_rank, :, :
-            ].contiguous()
             effective_context_length = local_seq_len
         else:
             effective_context_length = original_context_length
 
-        # 3. Process short history
-        if (
-            latents_history_short is not None
-            and indices_latents_history_short is not None
-        ):
-            latents_history_short = latents_history_short.to(hidden_states)
-            latents_history_short = self.patch_short(latents_history_short)
-            _, _, _, H1, W1 = latents_history_short.shape
-            latents_history_short = latents_history_short.flatten(2).transpose(1, 2)
-
-            rotary_emb_history_short = self.rope(
-                frame_indices=indices_latents_history_short,
-                height=H1,
-                width=W1,
-                device=latents_history_short.device,
+        # 2-5. Chunk-static RoPE, multi-scale history patchification, and t=0
+        # condition projection are constant across every denoising step & CFG
+        # branch of a chunk. Cache them in forward_batch.extra keyed by exact
+        # input tensor identities + shapes (same contract as cross-attn KV).
+        chunk_cache = (
+            self._request_cache(forward_batch, "helios_chunk_static")
+            if not torch.is_grad_enabled()
+            else None
+        )
+        t_key = self._tensor_key
+        chunk_key = (
+            (
+                t_key(indices_hidden_states),
+                None if latents_history_short is None else t_key(latents_history_short),
+                None
+                if indices_latents_history_short is None
+                else t_key(indices_latents_history_short),
+                None if latents_history_mid is None else t_key(latents_history_mid),
+                None
+                if indices_latents_history_mid is None
+                else t_key(indices_latents_history_mid),
+                None if latents_history_long is None else t_key(latents_history_long),
+                None
+                if indices_latents_history_long is None
+                else t_key(indices_latents_history_long),
+                batch_size,
+                post_patch_num_frames,
+                post_patch_height,
+                post_patch_width,
+                sequence_shard_enabled,
+                hidden_states.dtype,
+                hidden_states.device,
+                timestep.dtype,
             )
-            rotary_emb_history_short = rotary_emb_history_short.flatten(2).transpose(
-                1, 2
+            if chunk_cache is not None
+            else None
+        )
+        cached_chunk = chunk_cache.get(chunk_key) if chunk_cache is not None else None
+        if cached_chunk is not None:
+            history_tokens, rotary_emb, cos_sin_cache, timestep_proj_t0 = cached_chunk
+        else:
+            rotary_emb = self.rope(
+                frame_indices=indices_hidden_states,
+                height=post_patch_height,
+                width=post_patch_width,
+                device=hidden_states.device,
             )
-            hidden_states = torch.cat([latents_history_short, hidden_states], dim=1)
-            rotary_emb = torch.cat([rotary_emb_history_short, rotary_emb], dim=1)
+            rotary_emb = rotary_emb.flatten(2).transpose(1, 2)
+            if sequence_shard_enabled:
+                sp_rank = get_sp_group().rank_in_group
+                if seq_shard_pad > 0:
+                    re_pad = torch.zeros(
+                        batch_size,
+                        seq_shard_pad,
+                        rotary_emb.shape[2],
+                        dtype=rotary_emb.dtype,
+                        device=rotary_emb.device,
+                    )
+                    rotary_emb = torch.cat([rotary_emb, re_pad], dim=1)
+                rotary_emb = rotary_emb.view(
+                    batch_size, self.sp_size, effective_context_length, -1
+                )[:, sp_rank, :, :].contiguous()
 
-        # 4. Process mid history
-        if latents_history_mid is not None and indices_latents_history_mid is not None:
-            latents_history_mid = latents_history_mid.to(hidden_states)
-            latents_history_mid = pad_for_3d_conv(latents_history_mid, (2, 4, 4))
-            latents_history_mid = self.patch_mid(latents_history_mid)
-            latents_history_mid = latents_history_mid.flatten(2).transpose(1, 2)
+            hist_tok_parts: list[torch.Tensor] = []
+            hist_rope_parts: list[torch.Tensor] = []
+            H1 = post_patch_height
+            W1 = post_patch_width
 
-            rotary_emb_history_mid = self.rope(
-                frame_indices=indices_latents_history_mid,
-                height=H1,
-                width=W1,
-                device=latents_history_mid.device,
+            if (
+                latents_history_short is not None
+                and indices_latents_history_short is not None
+            ):
+                hs_short = self.patch_short(latents_history_short.to(hidden_states))
+                _, _, _, H1, W1 = hs_short.shape
+                hs_short = hs_short.flatten(2).transpose(1, 2)
+                re_short = (
+                    self.rope(
+                        frame_indices=indices_latents_history_short,
+                        height=H1,
+                        width=W1,
+                        device=hs_short.device,
+                    )
+                    .flatten(2)
+                    .transpose(1, 2)
+                )
+                hist_tok_parts.insert(0, hs_short)
+                hist_rope_parts.insert(0, re_short)
+
+            if (
+                latents_history_mid is not None
+                and indices_latents_history_mid is not None
+            ):
+                hs_mid = (
+                    self.patch_mid(
+                        pad_for_3d_conv(
+                            latents_history_mid.to(hidden_states), (2, 4, 4)
+                        )
+                    )
+                    .flatten(2)
+                    .transpose(1, 2)
+                )
+                re_mid = (
+                    center_down_sample_3d(
+                        pad_for_3d_conv(
+                            self.rope(
+                                frame_indices=indices_latents_history_mid,
+                                height=H1,
+                                width=W1,
+                                device=hs_mid.device,
+                            ),
+                            (2, 2, 2),
+                        ),
+                        (2, 2, 2),
+                    )
+                    .flatten(2)
+                    .transpose(1, 2)
+                )
+                hist_tok_parts.insert(0, hs_mid)
+                hist_rope_parts.insert(0, re_mid)
+
+            if (
+                latents_history_long is not None
+                and indices_latents_history_long is not None
+            ):
+                hs_long = (
+                    self.patch_long(
+                        pad_for_3d_conv(
+                            latents_history_long.to(hidden_states), (4, 8, 8)
+                        )
+                    )
+                    .flatten(2)
+                    .transpose(1, 2)
+                )
+                re_long = (
+                    center_down_sample_3d(
+                        pad_for_3d_conv(
+                            self.rope(
+                                frame_indices=indices_latents_history_long,
+                                height=H1,
+                                width=W1,
+                                device=hs_long.device,
+                            ),
+                            (4, 4, 4),
+                        ),
+                        (4, 4, 4),
+                    )
+                    .flatten(2)
+                    .transpose(1, 2)
+                )
+                hist_tok_parts.insert(0, hs_long)
+                hist_rope_parts.insert(0, re_long)
+
+            if hist_tok_parts:
+                history_tokens = (
+                    hist_tok_parts[0]
+                    if len(hist_tok_parts) == 1
+                    else torch.cat(hist_tok_parts, dim=1)
+                )
+                rotary_emb = torch.cat([*hist_rope_parts, rotary_emb], dim=1)
+            else:
+                history_tokens = None
+
+            rotary_emb = rotary_emb.contiguous()
+            head_dim = rotary_emb.shape[-1] // 2
+            cos_sin_cache = (
+                torch.cat(
+                    (
+                        rotary_emb[..., 0:head_dim:2],
+                        rotary_emb[..., head_dim + 1 : 2 * head_dim : 2],
+                    ),
+                    dim=-1,
+                )
+                .reshape(-1, head_dim)
+                .contiguous()
+                if _is_cuda and rotary_emb.is_cuda and rotary_emb.dtype == torch.float32
+                else None
             )
-            rotary_emb_history_mid = pad_for_3d_conv(rotary_emb_history_mid, (2, 2, 2))
-            rotary_emb_history_mid = center_down_sample_3d(
-                rotary_emb_history_mid, (2, 2, 2)
-            )
-            rotary_emb_history_mid = rotary_emb_history_mid.flatten(2).transpose(1, 2)
 
-            hidden_states = torch.cat([latents_history_mid, hidden_states], dim=1)
-            rotary_emb = torch.cat([rotary_emb_history_mid, rotary_emb], dim=1)
+            timestep_proj_t0 = None
+            if indices_hidden_states is not None and self.zero_history_timestep:
+                timestep_t0 = torch.zeros(
+                    (1,), dtype=timestep.dtype, device=timestep.device
+                )
+                _, tp_t0, _ = self.condition_embedder(
+                    timestep_t0,
+                    encoder_hidden_states,
+                    is_return_encoder_hidden_states=False,
+                )
+                timestep_proj_t0 = (
+                    tp_t0.float().view(1, 6, 1, -1).expand(batch_size, -1, -1, -1)
+                )
 
-        # 5. Process long history
-        if (
-            latents_history_long is not None
-            and indices_latents_history_long is not None
-        ):
-            latents_history_long = latents_history_long.to(hidden_states)
-            latents_history_long = pad_for_3d_conv(latents_history_long, (4, 8, 8))
-            latents_history_long = self.patch_long(latents_history_long)
-            latents_history_long = latents_history_long.flatten(2).transpose(1, 2)
+            if chunk_cache is not None:
+                chunk_cache.clear()
+                chunk_cache[chunk_key] = (
+                    history_tokens,
+                    rotary_emb,
+                    cos_sin_cache,
+                    timestep_proj_t0,
+                )
 
-            rotary_emb_history_long = self.rope(
-                frame_indices=indices_latents_history_long,
-                height=H1,
-                width=W1,
-                device=latents_history_long.device,
-            )
-            rotary_emb_history_long = pad_for_3d_conv(
-                rotary_emb_history_long, (4, 4, 4)
-            )
-            rotary_emb_history_long = center_down_sample_3d(
-                rotary_emb_history_long, (4, 4, 4)
-            )
-            rotary_emb_history_long = rotary_emb_history_long.flatten(2).transpose(1, 2)
-
-            hidden_states = torch.cat([latents_history_long, hidden_states], dim=1)
-            rotary_emb = torch.cat([rotary_emb_history_long, rotary_emb], dim=1)
-
+        if history_tokens is not None:
+            hidden_states = torch.cat([history_tokens, hidden_states], dim=1)
         history_context_length = hidden_states.shape[1] - effective_context_length
 
         # 6. Compute condition embeddings
-        if indices_hidden_states is not None and self.zero_history_timestep:
-            timestep_t0 = torch.zeros(
-                (1,), dtype=timestep.dtype, device=timestep.device
-            )
-            temb_t0, timestep_proj_t0, _ = self.condition_embedder(
-                timestep_t0,
-                encoder_hidden_states,
-                is_return_encoder_hidden_states=False,
-            )
-            temb_t0 = temb_t0.unsqueeze(1).expand(
-                batch_size, history_context_length, -1
-            )
-            timestep_proj_t0 = (
-                timestep_proj_t0.float()
-                .view(1, 6, 1, -1)
-                .expand(batch_size, -1, -1, -1)
-            )
-
         # Take only the time embeddings (temb, timestep_proj); skip the text
         # projection (is_return_encoder_hidden_states=False) since it is computed
         # once per request and cached by _get_cross_attn_key_values below.
@@ -963,15 +1240,9 @@ class HeliosTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         )
         # Keep one row per timestep; blocks broadcast it within each token span.
         timestep_proj = timestep_proj.float().view(batch_size, 6, 1, -1)
+        temb_out = temb.view(batch_size, 1, -1)
 
-        if indices_hidden_states is not None and not self.zero_history_timestep:
-            main_repeat_size = hidden_states.shape[1]
-        else:
-            main_repeat_size = effective_context_length
-        temb = temb.view(batch_size, 1, -1).expand(batch_size, main_repeat_size, -1)
-
-        if indices_hidden_states is not None and self.zero_history_timestep:
-            temb = torch.cat([temb_t0, temb], dim=1)
+        if timestep_proj_t0 is not None:
             timestep_proj = torch.cat([timestep_proj_t0, timestep_proj], dim=2)
 
         timestep_proj = timestep_proj.permute(0, 2, 1, 3)
@@ -980,14 +1251,43 @@ class HeliosTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             if timestep_proj.shape[1] == 2
             else (hidden_states.shape[1],)
         )
+        if len(modulation_lengths) == 2 and modulation_lengths[0] == 0:
+            timestep_proj = timestep_proj[:, 1:]
+            modulation_lengths = modulation_lengths[1:]
 
         # 7. Transformer blocks
         hidden_states = hidden_states.contiguous()
         encoder_hidden_states = encoder_hidden_states.contiguous()
-        rotary_emb = rotary_emb.contiguous()
 
-        for block, key_value in zip(self.blocks, cross_attn_key_values):
-            hidden_states = block(
+        inplace_ok = not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+        fuse_cross_block = (
+            _is_cuda
+            and inplace_ok
+            and not is_layerwise_offloaded_module(self)
+            and len(self.blocks) > 1
+            and all(
+                isinstance(b, HeliosTransformerBlock)
+                and HELIOS_GATED_RESIDUAL.is_enabled(b)
+                for b in self.blocks
+            )
+            and can_use_helios_block_triton(hidden_states, modulation_lengths)
+        )
+        pre_norm1_hidden: torch.Tensor | None = None
+        num_blocks = len(self.blocks)
+        for block_idx, (block, key_value) in enumerate(
+            zip(self.blocks, cross_attn_key_values)
+        ):
+            next_norm1_mod = None
+            next_norm1_eps = None
+            if fuse_cross_block and block_idx + 1 < num_blocks:
+                next_blk = self.blocks[block_idx + 1]
+                next_mod = (
+                    next_blk.scale_shift_table[:, :2, :].unsqueeze(0).float()
+                    + timestep_proj[:, :, :2, :]
+                )
+                next_norm1_mod = (next_mod[:, :, 0, :], next_mod[:, :, 1, :])
+                next_norm1_eps = next_blk.norm1.eps
+            block_out = block(
                 hidden_states,
                 encoder_hidden_states,
                 timestep_proj,
@@ -995,7 +1295,17 @@ class HeliosTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
                 effective_context_length,
                 cross_attn_key_value=key_value,
                 modulation_lengths=modulation_lengths,
+                cos_sin_cache=cos_sin_cache,
+                pre_norm1_hidden=pre_norm1_hidden,
+                next_norm1_mod=next_norm1_mod,
+                next_norm1_eps=next_norm1_eps,
+                inplace_residual=inplace_ok,
             )
+            if isinstance(block_out, tuple):
+                hidden_states, pre_norm1_hidden = block_out
+            else:
+                hidden_states = block_out
+                pre_norm1_hidden = None
 
         self.cnt += 1
 
@@ -1006,11 +1316,9 @@ class HeliosTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             if seq_shard_pad > 0:
                 current_tokens = current_tokens[:, :original_context_length, :]
             hidden_states = current_tokens
-            # Re-create temb for norm_out (all current tokens share same timestep)
-            temb = temb[:, :1, :].expand(batch_size, original_context_length, -1)
 
         # 8. Output norm & projection
-        hidden_states = self.norm_out(hidden_states, temb, original_context_length)
+        hidden_states = self.norm_out(hidden_states, temb_out, original_context_length)
         hidden_states, _ = self.proj_out(hidden_states)
 
         # 9. Unpatchify
