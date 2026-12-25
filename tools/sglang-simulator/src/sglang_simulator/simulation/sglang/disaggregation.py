@@ -502,9 +502,16 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             self.wave_index = 0
             self.estimator = mgr.estimator
             self.page_bytes = mgr.page_bytes
+            # On PP>1 Mooncake with SGLANG_ENABLE_PP_PD_LOCAL_RESULT, the last
+            # stage always transfers its own KV layers (even for requests that
+            # fall back to the output ring, e.g. return_logprob), so gating room
+            # completion on the last stage preserves causality without deadlocks.
             self._use_last_fence = bool(getattr(mgr, "pp_local_result", False))
             self._last_sock = None
-            self._last_notified = False
+            self._last_pending: deque[list[bytes]] = deque()
+            self._last_finish_queued = False
+            self._last_failed = False
+            self._last_deadline: float | None = None
             if self._use_last_fence:
                 parallel = get_parallel()
                 if (
@@ -519,12 +526,51 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                         sock = socks[address] = _connect(address)
                     self._last_sock = sock
 
+        def _fail_last_stage(self) -> None:
+            if self._last_failed:
+                return
+            self._last_failed = True
+            self._last_pending.clear()
+            self._last_deadline = None
+            self.conclude_state = KVPoll.Failed
+            if self._last_sock is not None:
+                _try_send(self._last_sock, [b"abort", self.room])
+
+        def _flush_last_stage(self) -> bool:
+            if self._last_sock is None or self._last_failed:
+                return False
+            while self._last_pending:
+                if not _try_send(self._last_sock, self._last_pending[0]):
+                    if (
+                        self._last_deadline is not None
+                        and time.monotonic() >= self._last_deadline
+                    ):
+                        self._fail_last_stage()
+                    return False
+                self._last_pending.popleft()
+            self._last_deadline = None
+            return True
+
+        def _enqueue_last_stage(self, frames: list[bytes]) -> None:
+            if self._last_sock is None or self._last_failed:
+                return
+            if self._last_deadline is None:
+                self._last_deadline = (
+                    time.monotonic() + envs.SGLANG_DISAGGREGATION_WAITING_TIMEOUT.get()
+                )
+            self._last_pending.append(frames)
+            self._flush_last_stage()
+
         def clear(self):
+            if self._last_sock is not None and self._last_pending:
+                self._fail_last_stage()
             super().clear()
             if self.estimator:
                 self.estimator.finish_request(str(self.bootstrap_room))
 
         def abort(self):
+            if self._last_sock is not None and not self._last_failed:
+                self._fail_last_stage()
             super().abort()
             if self.estimator:
                 self.estimator.finish_request(str(self.bootstrap_room))
@@ -545,9 +591,8 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                 return
             if self._use_last_fence:
                 if self._last_sock is not None:
-                    _try_send(
-                        self._last_sock,
-                        [b"last_wave", self.room, self._pack_wave(kv_indices)],
+                    self._enqueue_last_stage(
+                        [b"last_wave", self.room, self._pack_wave(kv_indices)]
                     )
                 return
             if self.connection is not None:
@@ -557,11 +602,21 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
                     self.abort()
 
         def notify_last_stage_done(self):
-            if self._last_sock is not None and not self._last_notified:
-                self._last_notified = True
-                _try_send(self._last_sock, [b"last_finish", self.room])
+            if self._last_sock is None or self._last_failed:
+                return
+            if not self._last_finish_queued:
+                self._last_finish_queued = True
+                self._enqueue_last_stage([b"last_finish", self.room])
+            else:
+                self._flush_last_stage()
 
         def poll(self):
+            if self._last_sock is not None:
+                self._flush_last_stage()
+                if self._last_failed:
+                    return KVPoll.Failed
+                if self._last_pending:
+                    return KVPoll.Transferring
             if self.conclude_state is not None:
                 return self.conclude_state
             if not self.matched:

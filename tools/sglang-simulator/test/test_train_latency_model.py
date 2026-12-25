@@ -360,3 +360,72 @@ def test_v1_and_v2_align_single_token_extend_phase_between_train_and_inference(
         _PhaseConstReg.last_rows = []
         assert ml_pred.predict_infer_time(batch) == pytest.approx(0.080)
         assert _PhaseConstReg.last_rows == [train_feats]
+
+
+def test_pp_rank_filter_aligns_latency_training_and_draft_profile(tmp_path):
+    # Single untagged filename mixing PP0 (16 steps) and PP1 (16 steps) with distinct RIDs.
+    mixed = tmp_path / "mixed_pp"
+    mixed.mkdir()
+    lines = []
+    for i in range(16):
+        lines.append(
+            json.dumps(
+                {
+                    "forward_mode": 2,
+                    "pp_rank": 0,
+                    "pp_size": 2,
+                    "verify_width": 4,
+                    "request_infos": [
+                        {
+                            "rid": f"pp0-{i}",
+                            "extend_input_len": 4,
+                            "prefix_indices_len": 128 + i,
+                        }
+                    ],
+                    "iter_latency": 0.010,
+                    "committed": [4],
+                    "verify_ct": [1],
+                }
+            )
+        )
+        lines.append(
+            json.dumps(
+                {
+                    "forward_mode": 2,
+                    "pp_rank": 1,
+                    "pp_size": 2,
+                    "verify_width": 4,
+                    "request_infos": [
+                        {
+                            "rid": f"pp1-{i}",
+                            "extend_input_len": 4,
+                            "prefix_indices_len": 128 + i,
+                        }
+                    ],
+                    "iter_latency": 0.020,
+                    "committed": [2],
+                    "verify_ct": [1],
+                }
+            )
+        )
+    (mixed / "TP0.schedule_batch.jsonl").write_text(
+        "\n".join(lines) + "\n", encoding="utf-8"
+    )
+
+    out_dir = tmp_path / "out_pp0"
+    trainer.main(
+        [
+            "--data-root",
+            str(mixed),
+            "--out-dir",
+            str(out_dir),
+            "--forward-modes",
+            "2",
+            "--pp-rank",
+            "0",
+        ]
+    )
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert summary["final_fit_rows"] == 16
+    assert summary["draft_profile"]["num_steps"] == 16
+    assert summary["draft_profile"]["spec_correct_drafts_histogram"] == [0, 0, 0, 16]

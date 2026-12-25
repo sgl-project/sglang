@@ -306,3 +306,104 @@ def test_simulation_server_args_supports_dflash(monkeypatch):
     )
     with pytest.raises(ValueError, match="NEXTN/EAGLE/DFLASH"):
         parallel_mod.simulation_server_args(bad_algo)
+
+
+def test_draft_profile_preserves_width_excludes_plain_decode_and_filters_rids_first(
+    tmp_path,
+):
+    import json
+
+    from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+        fit_draft_profile_from_root,
+    )
+
+    # 1. All-1-token verify with explicit verify_width=6 preserves 6 bins; omitting
+    # verify_width without an explicit width override yields None, while explicit
+    # width=6 recovers the 6-bin profile on legacy files.
+    all_one = tmp_path / "all_one"
+    all_one.mkdir()
+    rows_no_width = [
+        json.dumps(
+            {
+                "forward_mode": 5,
+                "step_id": i,
+                "request_infos": [{"rid": f"r-{i}"}],
+                "committed": [1],
+                "verify_ct": [1],
+            }
+        )
+        for i in range(2)
+    ]
+    (all_one / "TP0.schedule_batch.jsonl").write_text("\n".join(rows_no_width) + "\n")
+    assert fit_draft_profile_from_root(all_one) is None
+    fit_explicit = fit_draft_profile_from_root(all_one, width=6)
+    assert fit_explicit is not None
+    assert fit_explicit.config == [2, 0, 0, 0, 0, 0]
+
+    rows_with_width = [
+        json.dumps(
+            {
+                "forward_mode": 5,
+                "step_id": i,
+                "verify_width": 6,
+                "request_infos": [{"rid": f"r-{i}"}],
+                "committed": [1],
+                "verify_ct": [1],
+            }
+        )
+        for i in range(2)
+    ]
+    (all_one / "TP0.schedule_batch.jsonl").write_text("\n".join(rows_with_width) + "\n")
+    fit_recorded = fit_draft_profile_from_root(all_one)
+    assert fit_recorded is not None
+    assert fit_recorded.config == [2, 0, 0, 0, 0, 0]
+
+    # 2. Mixing 16 plain decode steps (forward_mode=2, verify_ct=0) with 1 spec verify
+    # step committing 4 tokens must exclude plain decode rather than adding 16 to bin 0.
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    mixed_rows = [
+        json.dumps(
+            {
+                "forward_mode": 2,
+                "step_id": i,
+                "request_infos": [{"rid": f"plain-{i}"}],
+                "committed": [1],
+                "verify_ct": [0],
+            }
+        )
+        for i in range(16)
+    ]
+    mixed_rows.append(
+        json.dumps(
+            {
+                "forward_mode": 5,
+                "step_id": 100,
+                "verify_width": 4,
+                "request_infos": [{"rid": "spec-0"}],
+                "committed": [4],
+                "verify_ct": [1],
+            }
+        )
+    )
+    # Excluded RID with verify_width=8 must not widen the retained width (4).
+    mixed_rows.append(
+        json.dumps(
+            {
+                "forward_mode": 5,
+                "step_id": 101,
+                "verify_width": 8,
+                "request_infos": [{"rid": "excluded-rid"}],
+                "committed": [8],
+                "verify_ct": [1],
+            }
+        )
+    )
+    (mixed / "TP0.schedule_batch.jsonl").write_text("\n".join(mixed_rows) + "\n")
+    fit_mixed = fit_draft_profile_from_root(
+        mixed, allowed_rids={"spec-0", *(f"plain-{i}" for i in range(16))}
+    )
+    assert fit_mixed is not None
+    assert fit_mixed.width == 4
+    assert fit_mixed.num_steps == 1
+    assert fit_mixed.config == [0, 0, 0, 1]

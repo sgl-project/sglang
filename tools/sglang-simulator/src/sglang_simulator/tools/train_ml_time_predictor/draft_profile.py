@@ -266,32 +266,46 @@ def extract_committed_step_maps(
     schedule_batch_paths: Iterable[Path],
     *,
     allowed_rids: set[str] | None = None,
+    pp_rank: int | None = None,
+    width: int | None = None,
 ) -> tuple[list[dict[int, int]], int]:
-    """Extract 0-based step-indexed committed token counts from decode traces.
+    """Extract 0-based step-indexed committed token counts from speculative decode traces.
 
     TP peers inside the same directory are deduplicated by ``(parent_dir, rid,
     verify_ct)``, while distinct collection directories reusing the same RID
-    remain independent requests. When ``verify_ct`` is recorded, each entry is
-    placed at 0-based index ``verify_ct - 1`` so truncated traces missing step 1
-    never misalign later verify steps onto prefix step 0.
+    remain independent requests. Plain non-speculative decode rows are excluded
+    so they never contaminate the zero-accept bin. When ``pp_rank`` is given,
+    rows are filtered with the same ``row.get("pp_rank", file_pp_rank)`` rule
+    used by latency model training.
     """
+    if width is not None and width < 2:
+        raise ValueError(f"draft profile width must be >= 2; got {width}")
     # Keyed by (collection_dir, rid) -> {step_idx: committed}
     per_req: dict[tuple[Path, str], dict[int, int]] = defaultdict(dict)
-    # Fallback sequential counter for traces without verify_ct: (dir, rid) -> [(order, c)]
+    # Fallback sequential counter for legacy spec traces without verify_ct
     unindexed: dict[tuple[Path, str], list[tuple[tuple[int, int], int]]] = defaultdict(
         list
     )
-    width = 0
+    inferred_width = width or 0
     row_seq = 0
     for path in sorted(schedule_batch_paths):
         run_dir = path.parent.resolve()
+        file_pp_rank = _pp_rank_from_filename(path)
         with path.open(encoding="utf-8") as handle:
             for line in handle:
                 if not line.strip():
                     continue
                 row = json.loads(line)
                 row_seq += 1
-                if row.get("forward_mode") not in _DECODE_MODES:
+                row_pp_rank = row.get("pp_rank", file_pp_rank)
+                if row_pp_rank is not None and (
+                    type(row_pp_rank) is not int or row_pp_rank < 0
+                ):
+                    raise ValueError(f"invalid pp_rank: {row_pp_rank!r}")
+                if pp_rank is not None and row_pp_rank != pp_rank:
+                    continue
+                mode = row.get("forward_mode")
+                if mode not in _DECODE_MODES:
                     continue
                 infos = row.get("request_infos") or ()
                 if not infos:
@@ -299,28 +313,35 @@ def extract_committed_step_maps(
                 counts = row.get("committed") or row.get("accept_lens")
                 if not counts or len(counts) != len(infos):
                     continue
+                raw_width = row.get("verify_width")
+                if raw_width is not None and int(raw_width) == 0:
+                    continue
+                row_width = int(raw_width or 0)
+                has_accept_lens = bool(row.get("accept_lens"))
+                row_is_spec = row_width >= 2 or has_accept_lens or mode in (5, 6)
                 verify_cts = row.get("verify_ct")
                 step_id = int(row.get("step_id", row_seq))
-                row_width = int(row.get("verify_width") or 0)
-                if row_width > width:
-                    width = row_width
                 for idx, (info, committed) in enumerate(zip(infos, counts)):
                     rid = str(info["rid"])
                     if allowed_rids is not None and rid not in allowed_rids:
                         continue
+                    vc = (
+                        int(verify_cts[idx])
+                        if verify_cts and idx < len(verify_cts)
+                        else 0
+                    )
+                    if not row_is_spec and vc <= 0:
+                        continue
                     c = int(committed)
                     if c <= 0:
                         continue
-                    if c > width:
-                        width = c
+                    if row_width > inferred_width:
+                        inferred_width = row_width
+                    if c > inferred_width:
+                        inferred_width = c
                     req_key = (run_dir, rid)
-                    if (
-                        verify_cts
-                        and idx < len(verify_cts)
-                        and int(verify_cts[idx]) > 0
-                    ):
-                        step_idx = int(verify_cts[idx]) - 1
-                        per_req[req_key].setdefault(step_idx, c)
+                    if vc > 0:
+                        per_req[req_key].setdefault(vc - 1, c)
                     else:
                         unindexed[req_key].append(((step_id, row_seq), c))
 
@@ -331,7 +352,7 @@ def extract_committed_step_maps(
         per_req[req_key] = {i: c for i, c in enumerate(ordered)}
 
     step_maps = [steps for _, steps in sorted(per_req.items()) if steps]
-    return step_maps, width
+    return step_maps, inferred_width
 
 
 def load_rids_file(path: Path | str) -> set[str]:
@@ -357,6 +378,7 @@ def fit_draft_profile_from_root(
     *,
     allowed_rids: set[str] | None = None,
     pp_rank: int | None = None,
+    width: int | None = None,
     max_prefix_steps: int = 12,
     min_step_samples: int = 30,
     scope: str | None = None,
@@ -365,11 +387,15 @@ def fit_draft_profile_from_root(
     candidates = discover_schedule_files(data_root, pp_rank=pp_rank)
     if not candidates:
         return None
-    step_maps, width = extract_committed_step_maps(
-        candidates, allowed_rids=allowed_rids
+    step_maps, resolved_width = extract_committed_step_maps(
+        candidates,
+        allowed_rids=allowed_rids,
+        pp_rank=pp_rank,
+        width=width,
     )
-    if not step_maps or width < 2:
+    if not step_maps or resolved_width < 2:
         return None
+    width = resolved_width
     resolved_scope = scope or (
         "filtered_rids" if allowed_rids is not None else "all_rids"
     )

@@ -173,6 +173,89 @@ def test_pp_local_result_sender_routes_waves_and_finish_from_last_stage(monkeypa
     assert len(frames) == 2
 
 
+def test_pp_local_result_backpressure_retries_in_order_and_aborts_on_timeout(
+    monkeypatch,
+):
+    import zmq
+    from sglang.srt.disaggregation.base.conn import KVPoll
+    from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
+    from sglang.srt.runtime_context import get_parallel
+
+    def make_flaky_socket(fail_calls):
+        sent = []
+        calls = [0]
+
+        def send_multipart(frames, flags=0):
+            calls[0] += 1
+            if calls[0] in fail_calls:
+                raise zmq.Again()
+            sent.append(frames)
+
+        replies = deque()
+        return SimpleNamespace(
+            send_multipart=send_multipart,
+            sent=sent,
+            poll=lambda _: bool(replies),
+            recv_multipart=replies.popleft,
+            replies=replies,
+        )
+
+    estimator = Mock(alpha=0.0, bandwidth=1e9)
+    estimator.est_excursion.return_value = 0.0
+    parallel = get_parallel()
+    addr = "127.0.0.1:8997"
+
+    # Case 1: first send (last_wave) hits zmq.Again; last_finish must wait behind it,
+    # and once flushed, both arrive in strict FIFO order with no dropped work or duplicates.
+    sock1 = make_flaky_socket({1})
+    monkeypatch.setattr(pd, "_connect", lambda _: sock1)
+    monkeypatch.setattr(pd, "_decode_endpoint", lambda: "decode")
+    sender, _ = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
+    prefill = SimpleNamespace(
+        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+    )
+    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+        last_stage = sender(prefill, addr, 301)
+        last_stage.send([0], send_aux=True)
+        assert sock1.sent == []
+        # Enqueuing last_finish triggers a flush that delivers wave first, then finish.
+        last_stage.notify_last_stage_done()
+        assert [f[0] for f in sock1.sent] == [b"last_wave", b"last_finish"]
+        assert pd._WAVE_TIMES.unpack(sock1.sent[0][2]) == pytest.approx((0.0, 0.020))
+        assert last_stage.poll() == KVPoll.Success
+
+    # Case 2: last_finish hits zmq.Again; poll stays Transferring and retries until sent.
+    sock2 = make_flaky_socket({2})
+    monkeypatch.setattr(pd, "_connect", lambda _: sock2)
+    prefill2 = SimpleNamespace(
+        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+    )
+    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+        last_stage2 = sender(prefill2, addr, 302)
+        last_stage2.send([0], send_aux=True)
+        last_stage2.notify_last_stage_done()
+        assert [f[0] for f in sock2.sent] == [b"last_wave"]
+        # Retry via poll delivers last_finish once and concludes cleanly.
+        assert last_stage2.poll() == KVPoll.Success
+        assert [f[0] for f in sock2.sent] == [b"last_wave", b"last_finish"]
+        last_stage2.notify_last_stage_done()
+        assert len(sock2.sent) == 2
+
+    # Case 3: persistent backpressure past deadline fails closed and emits abort.
+    sock3 = make_flaky_socket({1, 2})
+    monkeypatch.setattr(pd, "_connect", lambda _: sock3)
+    prefill3 = SimpleNamespace(
+        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+    )
+    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+        last_stage3 = sender(prefill3, addr, 303)
+        last_stage3.send([0], send_aux=True)
+        assert sock3.sent == []
+        last_stage3._last_deadline = 0.0
+        assert last_stage3.poll() == KVPoll.Failed
+        assert sock3.sent == [[b"abort", b"303"]]
+
+
 def test_install_load_utils_stub_adds_cpu_mamba_stubs(monkeypatch):
     import sys
     from types import ModuleType
@@ -181,15 +264,38 @@ def test_install_load_utils_stub_adds_cpu_mamba_stubs(monkeypatch):
         install_load_utils_stub,
     )
 
+    monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "1")
     fake_sgl_kernel = ModuleType("sgl_kernel")
     fake_load_utils = ModuleType("sgl_kernel.load_utils")
     fake_mamba = ModuleType("sgl_kernel.mamba")
+    existing = lambda *args, **kwargs: "native"
+    fake_mamba.mamba_chunk_scan_combined_cpu = existing
     monkeypatch.setitem(sys.modules, "sgl_kernel", fake_sgl_kernel)
     monkeypatch.setitem(sys.modules, "sgl_kernel.load_utils", fake_load_utils)
     monkeypatch.setitem(sys.modules, "sgl_kernel.mamba", fake_mamba)
 
     install_load_utils_stub()
-    for op in ("mamba_chunk_scan_combined_cpu", "selective_state_update_cpu"):
-        assert hasattr(fake_mamba, op)
-        with pytest.raises(RuntimeError, match="Unexpected CPU mamba activation"):
-            getattr(fake_mamba, op)()
+    # Existing native op is preserved; missing op gets a fail-fast stub.
+    assert fake_mamba.mamba_chunk_scan_combined_cpu is existing
+    assert fake_mamba.mamba_chunk_scan_combined_cpu() == "native"
+    assert hasattr(fake_mamba, "selective_state_update_cpu")
+    with pytest.raises(RuntimeError, match="Unexpected CPU mamba activation"):
+        fake_mamba.selective_state_update_cpu()
+
+
+def test_install_load_utils_stub_skips_non_cpu_engine(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
+        install_load_utils_stub,
+    )
+
+    monkeypatch.setenv("SGLANG_USE_CPU_ENGINE", "0")
+    monkeypatch.setattr("sglang_simulator.compat.is_cpu_engine_enabled", lambda: False)
+    fake_mamba = ModuleType("sgl_kernel.mamba")
+    monkeypatch.setitem(sys.modules, "sgl_kernel.mamba", fake_mamba)
+
+    install_load_utils_stub()
+    assert not hasattr(fake_mamba, "mamba_chunk_scan_combined_cpu")
+    assert not hasattr(fake_mamba, "selective_state_update_cpu")

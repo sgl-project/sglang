@@ -444,6 +444,15 @@ def parse_args(argv=None):
             "to prevent mixing fit and dev waves when fitting the draft acceptance profile."
         ),
     )
+    parser.add_argument(
+        "--draft-profile-width",
+        type=int,
+        default=None,
+        help=(
+            "Optional explicit speculative verify width (>=2) for legacy traces "
+            "that do not record per-row verify_width."
+        ),
+    )
     args = parser.parse_args(argv)
     for phase in GRAPH_PHASES:
         sizes = getattr(args, f"cuda_graph_bs_{phase}")
@@ -570,6 +579,7 @@ def main(argv=None):
             draft_roots,
             allowed_rids=allowed_rids,
             pp_rank=args.pp_rank,
+            width=args.draft_profile_width,
             scope=draft_scope,
         )
         if draft_fit is not None:

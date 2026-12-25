@@ -254,3 +254,159 @@ def test_baseline_collection(collection_server, tmp_path):
                     for req in batch.reqs:
                         req.past_kv_length += 1024
                 assert predictor.predict_step(batches) >= latency
+
+
+def test_collection_hook_correlates_interleaved_pp_batches_and_verify_width(
+    monkeypatch,
+):
+    import sys
+    from types import ModuleType, SimpleNamespace
+
+    from sglang_simulator.tools.collect_baseline.hooks import (
+        COLLECTION_STATE,
+        SchedulerCollectionHook,
+    )
+
+    class Mode(int):
+        def is_decode(self):
+            return int(self) in (2, 5, 6)
+
+        def is_extend(self):
+            return int(self) == 1
+
+        def is_mixed(self):
+            return False
+
+        def is_extend_without_speculative(self):
+            return int(self) == 1
+
+    class FakeScheduler:
+        def __init__(self, spec_width):
+            self.spec_algorithm = SimpleNamespace(is_none=lambda: spec_width == 0)
+            self.server_args = SimpleNamespace(
+                speculative_algorithm="EAGLE" if spec_width else None,
+                speculative_num_draft_tokens=spec_width or None,
+            )
+
+        def recv_requests(self):
+            return []
+
+        def process_input_requests(self, recv_reqs):
+            return None
+
+        def init_profiler(self):
+            return None
+
+        def run_batch(self, batch):
+            return SimpleNamespace()
+
+        def process_batch_result(self, batch, result):
+            for req, delta in zip(batch.reqs, result["deltas"], strict=True):
+                req.output_ids.extend([1] * delta)
+                if result.get("verify_ct"):
+                    req.spec_verify_ct += 1
+
+    monkeypatch.setattr(
+        "sglang_simulator.tools.collect_baseline.hooks._synchronize_device",
+        lambda: None,
+    )
+    fake_utils = ModuleType("sglang.srt.managers.utils")
+    fake_utils.is_health_check_generate_req = lambda req: False
+    fake_rc = ModuleType("sglang.srt.runtime_context")
+    fake_rc.get_parallel = lambda: SimpleNamespace(
+        attn_dp_enabled=False,
+        pp_size=2,
+        pp_rank=0,
+    )
+    monkeypatch.setitem(sys.modules, "sglang.srt.managers.utils", fake_utils)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", fake_rc)
+
+    SchedulerCollectionHook.hook(FakeScheduler)
+    COLLECTION_STATE.active = False
+    COLLECTION_STATE.start()
+    try:
+        sched = FakeScheduler(spec_width=6)
+        req_a = SimpleNamespace(
+            rid="req-A",
+            origin_input_ids=[1] * 16,
+            output_ids=[],
+            spec_verify_ct=0,
+            cached_tokens_device=0,
+            cached_tokens_host=0,
+            cached_tokens_storage=0,
+        )
+        req_b = SimpleNamespace(
+            rid="req-B",
+            origin_input_ids=[1] * 16,
+            output_ids=[],
+            spec_verify_ct=0,
+            cached_tokens_device=0,
+            cached_tokens_host=0,
+            cached_tokens_storage=0,
+        )
+        batch_a = SimpleNamespace(
+            forward_mode=Mode(5),
+            reqs=[req_a],
+            seq_lens_cpu=SimpleNamespace(tolist=lambda: [16]),
+            extend_seq_lens_cpu=None,
+            extend_prefix_lens_cpu=None,
+        )
+        batch_b = SimpleNamespace(
+            forward_mode=Mode(5),
+            reqs=[req_b],
+            seq_lens_cpu=SimpleNamespace(tolist=lambda: [16]),
+            extend_seq_lens_cpu=None,
+            extend_prefix_lens_cpu=None,
+        )
+
+        # Interleave run(A) -> run(B) -> result(A via fwd_batch snapshot) -> result(B).
+        sched.run_batch(batch_a)
+        sched.run_batch(batch_b)
+        snapshot_a = SimpleNamespace(forward_mode=Mode(5), reqs=[req_a])
+        sched.process_batch_result(snapshot_a, {"deltas": [3], "verify_ct": True})
+        sched.process_batch_result(batch_b, {"deltas": [2], "verify_ct": True})
+
+        # Also record a plain non-speculative decode step.
+        plain_sched = FakeScheduler(spec_width=0)
+        req_c = SimpleNamespace(
+            rid="req-C",
+            origin_input_ids=[1] * 16,
+            output_ids=[],
+            spec_verify_ct=0,
+            cached_tokens_device=0,
+            cached_tokens_host=0,
+            cached_tokens_storage=0,
+        )
+        batch_c = SimpleNamespace(
+            forward_mode=Mode(2),
+            reqs=[req_c],
+            seq_lens_cpu=SimpleNamespace(tolist=lambda: [16]),
+            extend_seq_lens_cpu=None,
+            extend_prefix_lens_cpu=None,
+        )
+        plain_sched.run_batch(batch_c)
+        plain_sched.process_batch_result(batch_c, {"deltas": [1], "verify_ct": False})
+
+        rows = COLLECTION_STATE.schedule_batches
+        assert len(rows) == 3
+        assert rows[0]["request_infos"][0]["rid"] == "req-A"
+        assert rows[0]["committed"] == [3]
+        assert rows[0]["verify_ct"] == [1]
+        assert rows[0]["verify_width"] == 6
+        assert "result_wall" in rows[0]
+
+        assert rows[1]["request_infos"][0]["rid"] == "req-B"
+        assert rows[1]["committed"] == [2]
+        assert rows[1]["verify_ct"] == [1]
+        assert rows[1]["verify_width"] == 6
+        assert "result_wall" in rows[1]
+
+        assert rows[2]["request_infos"][0]["rid"] == "req-C"
+        assert rows[2]["verify_width"] == 0
+        assert rows[2]["committed"] == [1]
+        assert "verify_ct" not in rows[2]
+    finally:
+        COLLECTION_STATE.active = False
+        COLLECTION_STATE.requests.clear()
+        COLLECTION_STATE.schedule_batches.clear()
+        COLLECTION_STATE.pending_batches.clear()
