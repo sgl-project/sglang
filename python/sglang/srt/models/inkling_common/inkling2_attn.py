@@ -846,11 +846,7 @@ class Inkling2Attention(nn.Module):
             )
             if not torch.cuda.is_current_stream_capturing():
                 self.group_all_reduce = group_all_reduce
-        if group_all_reduce or (
-            multicast
-            and (mode.is_decode() or verify)
-            and envs.SGLANG_OPT_INKLING2_ATTN_PUSH_ALL_REDUCE.get()
-        ):
+        if group_all_reduce or (multicast and (mode.is_decode() or verify)):
             output, _ = self.wo_ud(output)
             return parallel.attn_tp_group.all_reduce(output)
         buffer = (

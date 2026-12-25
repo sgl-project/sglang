@@ -1476,6 +1476,7 @@ def test_inkling2_non_multicast_fallbacks(monkeypatch):
     def _forbid(*args, **kwargs):
         raise AssertionError("symmetric memory should not be touched")
 
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(inkling2_comm.symm_mem, "empty", _forbid)
     monkeypatch.setattr(inkling2_comm.symm_mem, "rendezvous", _forbid)
     monkeypatch.setattr(inkling2_comm, "supports_multicast", lambda *a, **kw: False)
@@ -1554,17 +1555,20 @@ def test_inkling2_non_multicast_fallbacks(monkeypatch):
     monkeypatch.setattr(moe, "get_parallel", lambda: fake_parallel)
     reset_context()
     try:
-        publish(
-            ServerArgs(
-                model_path="dummy",
-                device="cpu",
-                tp_size=4,
-                ep_size=4,
-                moe_a2a_backend="megamoe",
-            ),
-            role="test",
-            ranks=SpawnRanks(world_rank=0),
-        )
+        with override_platform(
+            is_cuda=True, is_sm100=True, is_sm120=False, is_sm90=False, is_hip=False
+        ):
+            publish(
+                ServerArgs(
+                    model_path="dummy",
+                    device="cpu",
+                    tp_size=4,
+                    ep_size=4,
+                    moe_a2a_backend="megamoe",
+                ),
+                role="test",
+                ranks=SpawnRanks(world_rank=0),
+            )
         with (
             override_platform(is_sm120=False, is_sm90=False, is_hip=False),
             set_default_torch_dtype(torch.bfloat16),

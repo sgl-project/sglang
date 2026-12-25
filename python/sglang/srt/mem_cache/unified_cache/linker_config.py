@@ -1,4 +1,4 @@
-"""Serializable configuration for the dynamic linker backend.
+"""Configuration shared by cache sizing, allocation, and linker construction.
 
 Keep validation free of backend and device imports: argument parsing also runs
 in the frontend, while the plugin is imported only in the cache-owning worker.
@@ -55,3 +55,103 @@ class UnifiedCacheLinkerConfig:
         if not isinstance(extra, dict):
             raise ValueError(f"{flag}: linker_extra_config must be a JSON object.")
         return cls(value["linker"], value["linker_module_path"], dict(extra))
+
+
+def peer_transport_backend(config: dict[str, Any]) -> str:
+    """Use the same transport name for KV allocation and peer construction."""
+    spec = config.get("transport", "nvlink_ipc")
+    backend = spec.get("backend", "nvlink_ipc") if isinstance(spec, dict) else spec
+    if not isinstance(backend, str):
+        raise ValueError("Peer transport backend must be a string")
+    backend = backend.strip().lower()
+    return {"ipc": "nvlink_ipc", "fabric": "nvlink_fabric"}.get(backend, backend)
+
+
+def resolve_supernode_peer(config: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    """Resolve the legacy flat and nested peer configurations before allocating KV."""
+    peer = config.get("peer")
+    if peer is None:
+        return ("default", dict(config)) if "peers" in config else None
+    if not isinstance(peer, dict):
+        raise ValueError("Supernode 'peer' config must be a JSON object")
+    backend = peer.get("backend", "default")
+    if peer.get("enabled") is False or backend in ("none", "disabled"):
+        return None
+    defaults = {
+        k: config[k] for k in ("model_id", "domain", "transport") if k in config
+    }
+    return backend, {**defaults, **peer}
+
+
+def parse_supernode_fallbacks(config: dict[str, Any]) -> list[dict[str, Any]]:
+    has_mooncake = config.get("mooncake") is not None
+    has_single = config.get("fallback_linker") is not None
+    has_list = config.get("fallback_linkers") is not None
+    if sum((has_mooncake, has_single, has_list)) > 1:
+        raise ValueError(
+            "Configure at most one of 'mooncake', 'fallback_linker', or 'fallback_linkers'"
+        )
+    if has_mooncake:
+        mooncake_cfg = config["mooncake"]
+        if not isinstance(mooncake_cfg, dict):
+            raise ValueError("Supernode 'mooncake' config must be a JSON object")
+        return [{"backend": "mooncake", "config": dict(mooncake_cfg)}]
+    if has_single:
+        spec = config["fallback_linker"]
+        if not isinstance(spec, dict):
+            raise ValueError("Supernode 'fallback_linker' must be a JSON object")
+        return [spec]
+    if has_list:
+        specs = config["fallback_linkers"]
+        if not isinstance(specs, list) or not all(isinstance(s, dict) for s in specs):
+            raise ValueError(
+                "Supernode 'fallback_linkers' must be a list of JSON objects"
+            )
+        return list(specs)
+    return []
+
+
+def _dynamic_requires_fabric(config: dict[str, Any]) -> bool:
+    if not isinstance(config, dict):
+        raise ValueError("Dynamic linker or peer config must be a JSON object")
+    # Accept the original plugin option while callers migrate to use_fabric_backend.
+    if config.get("use_fabric_backend", config.get("fixed_fabric_pool")) is True:
+        return True
+    return (
+        isinstance(config.get("transport"), (str, dict))
+        and peer_transport_backend(config) == "nvlink_fabric"
+    )
+
+
+def _linker_requires_fabric(backend: str, config: dict[str, Any]) -> bool:
+    if not isinstance(config, dict):
+        raise ValueError("Linker config must be a JSON object")
+    if backend == "dynamic":
+        return _dynamic_requires_fabric(config.get("linker_extra_config", config))
+    if backend != "supernode":
+        return False
+
+    peer = resolve_supernode_peer(config)
+    if peer is not None:
+        peer_backend, options = peer
+        if peer_backend == "dynamic":
+            # A custom peer receives only its nested config.
+            if _dynamic_requires_fabric(options.get("config", {})):
+                return True
+        elif peer_transport_backend(options) == "nvlink_fabric":
+            return True
+
+    return any(
+        _linker_requires_fabric(spec.get("backend"), spec.get("config") or {})
+        for spec in parse_supernode_fallbacks(config)
+    )
+
+
+def requires_fabric_backend(memory_config) -> bool:
+    """Does any enabled linker need exportable CUDA FABRIC handles for local KV?"""
+    if not memory_config.enable_unified_cache_external_linker:
+        return False
+    config = memory_config.unified_cache_external_linker_config
+    return _linker_requires_fabric(
+        memory_config.unified_cache_external_linker_backend, config or {}
+    )

@@ -195,6 +195,19 @@ class Mm(msgspec.Struct):
         "conversation resending its history), so one-off media never displace "
         "reused media. 'all' keeps every input on first sight.",
     ] = "reuse"
+    mm_feature_shm_budget_mb: A[
+        int,
+        "MiB that multimodal features sent through /dev/shm (CPU feature "
+        "transport) may hold at once; a request's features count until it "
+        "finishes. A request that does not fit waits, and one larger than the "
+        "budget runs alone. Under a budget, large multi-segment writes move off "
+        "the tokenizer's event loop; a single segment and small multi-segment "
+        "writes still block it. 0 selects half of /dev/shm, or no budget when "
+        "/dev/shm is under 1 GiB or missing; -1 turns the budget off. Divided "
+        "across tokenizer workers. A waiting request also counts against "
+        "--max-queued-requests per worker; that check only pre-screens, as the "
+        "scheduler enforces the limit process-wide.",
+    ] = 0
     trust_mm_content_hashes: A[
         bool,
         "Trust caller-provided multimodal SHA-256 content hashes. This can "
