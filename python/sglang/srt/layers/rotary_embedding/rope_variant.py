@@ -3,7 +3,6 @@ DynamicNTK, DynamicNTKAlpha."""
 
 from __future__ import annotations
 
-import logging
 import math
 from typing import List, Optional, Tuple, Union
 
@@ -34,8 +33,6 @@ from sglang.srt.utils import (
 )
 from sglang.srt.utils.aiter import use_aiter
 
-logger = logging.getLogger(__name__)
-
 _use_aiter = use_aiter()
 _is_hip = is_hip()
 _is_npu = is_npu()
@@ -63,9 +60,9 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         dtype: torch.dtype,
         short_factor: List[float],
         long_factor: List[float],
+        context_length: int,
         short_mscale: Optional[float] = None,
         long_mscale: Optional[float] = None,
-        context_length: Optional[int] = None,
     ):
         super().__init__()
 
@@ -100,23 +97,11 @@ class Phi3LongRoPEScaledRotaryEmbedding(nn.Module):
         # One set of factors for every request. Choosing by the positions of a
         # batch would mix both sets in the KV cache of a request, through its
         # chunks, its neighbours or a cached prefix.
-        served_length = context_length or max_position_embeddings
-        if served_length > original_max_position_embeddings:
-            logger.info(
-                "LongRoPE: using the long factors for all requests, as the context "
-                "length is %d. If %d tokens are enough, --context-length %d selects "
-                "the short factors, which suit short sequences better.",
-                served_length,
-                original_max_position_embeddings,
-                original_max_position_embeddings,
-            )
-            cache = self._compute_cos_sin_cache(
-                max_position_embeddings, long_factor, long_mscale
-            )
+        if context_length > original_max_position_embeddings:
+            factor, mscale = long_factor, long_mscale
         else:
-            cache = self._compute_cos_sin_cache(
-                original_max_position_embeddings, short_factor, short_mscale
-            )
+            factor, mscale = short_factor, short_mscale
+        cache = self._compute_cos_sin_cache(max_position_embeddings, factor, mscale)
         self.register_buffer(
             "longrope_cos_sin_cache", cache.to(dtype), persistent=False
         )

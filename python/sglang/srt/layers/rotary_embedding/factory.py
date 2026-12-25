@@ -345,7 +345,8 @@ def get_rope(
                 dtype,
                 short_factor,
                 long_factor,
-                context_length=get_model().context_length,
+                # The default of ModelConfig._default_longrope_context_length.
+                get_model().context_length or original_max_position,
                 **extra_kwargs,
             )
         elif scaling_type == "proportional":

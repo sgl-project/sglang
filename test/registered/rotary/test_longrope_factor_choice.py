@@ -1,7 +1,10 @@
 import unittest
+from tempfile import TemporaryDirectory
 
 import torch
+from transformers import Phi3Config
 
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.rotary_embedding.factory import _ROPE_DICT
 from sglang.srt.server_args import ServerArgs, set_global_server_args_for_scheduler
@@ -16,6 +19,12 @@ MAX_LENGTH = 32
 FACTORS = {
     "short": [1.0 + 0.1 * i for i in range(HEAD_SIZE // 2)],
     "long": [2.0 + 0.5 * i for i in range(HEAD_SIZE // 2)],
+}
+ROPE_SCALING = {
+    "rope_type": "longrope",
+    "short_factor": FACTORS["short"],
+    "long_factor": FACTORS["long"],
+    "original_max_position_embeddings": ORIGINAL_LENGTH,
 }
 
 
@@ -36,12 +45,7 @@ class TestLongRoPEFactorChoice(CustomTestCase):
             HEAD_SIZE,
             MAX_LENGTH,
             10000,
-            rope_scaling={
-                "rope_type": "longrope",
-                "short_factor": FACTORS["short"],
-                "long_factor": FACTORS["long"],
-                "original_max_position_embeddings": ORIGINAL_LENGTH,
-            },
+            rope_scaling=ROPE_SCALING,
             dtype=torch.float32,
         )
 
@@ -65,7 +69,7 @@ class TestLongRoPEFactorChoice(CustomTestCase):
         return torch.atan2(angles.sin(), angles.cos())
 
     def test_rotation_is_independent_of_the_batch(self):
-        rope = self._rope()
+        rope = self._rope(MAX_LENGTH)
         short, long = list(range(5)), list(range(20))
         alone = self._rotate(rope, short)
         batched = self._rotate(rope, long + short)
@@ -77,7 +81,7 @@ class TestLongRoPEFactorChoice(CustomTestCase):
 
     def test_factors_follow_the_context_length(self):
         for context_length, factors in (
-            (None, "long"),
+            (None, "short"),
             (ORIGINAL_LENGTH + 1, "long"),
             (ORIGINAL_LENGTH, "short"),
         ):
@@ -88,6 +92,26 @@ class TestLongRoPEFactorChoice(CustomTestCase):
                     self._angles(self._rope(context_length), positions),
                     self._expected(factors, positions),
                 )
+
+    def test_default_context_length_keeps_the_short_factors(self):
+        config = Phi3Config(
+            architectures=["Phi3ForCausalLM"],
+            hidden_size=2 * HEAD_SIZE,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            max_position_embeddings=MAX_LENGTH,
+            original_max_position_embeddings=ORIGINAL_LENGTH,
+            rope_scaling=dict(ROPE_SCALING),
+        )
+        with TemporaryDirectory() as path:
+            config.save_pretrained(path)
+            for requested, served in (
+                (None, ORIGINAL_LENGTH),
+                (MAX_LENGTH, MAX_LENGTH),
+            ):
+                with self.subTest(context_length=requested):
+                    model_config = ModelConfig(path, context_length=requested)
+                    self.assertEqual(model_config.context_len, served)
 
 
 if __name__ == "__main__":

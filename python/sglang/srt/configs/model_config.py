@@ -56,6 +56,7 @@ from sglang.srt.hf_transformers import (
     get_context_length,
     get_generation_config,
     get_hf_text_config,
+    get_rope_config,
 )
 from sglang.srt.hf_transformers.config import POINTER_ADAPTER_BASES
 from sglang.srt.runtime_context import get_context, get_model, get_platform
@@ -1849,10 +1850,33 @@ class ModelConfig:
             ):
                 self.context_len = min(derived_context_len, 8192)
             else:
-                self.context_len = derived_context_len
+                self.context_len = self._default_longrope_context_length(
+                    derived_context_len
+                )
 
         # Transfer context_len to HuggingFace config so models can access it
         self.hf_config.context_len = self.context_len
+
+    def _default_longrope_context_length(self, derived_context_len: int) -> int:
+        """The length up to which a LongRoPE model uses its short factors. A longer
+        context gives every request the long ones, which costs short requests
+        accuracy, so it has to be asked for. Other models keep the derived length."""
+        _, rope_params = get_rope_config(self.hf_text_config)
+        if not rope_params or "long_factor" not in rope_params:
+            return derived_context_len
+        original_len = rope_params.get(
+            "original_max_position_embeddings", derived_context_len
+        )
+        if original_len >= derived_context_len:
+            return derived_context_len
+        logger.warning(
+            "LongRoPE: context_length defaults to %d, where the short factors apply. "
+            "Set --context-length up to %d for longer requests; all requests then use "
+            "the long factors, which are less accurate for short ones.",
+            original_len,
+            derived_context_len,
+        )
+        return original_len
 
     def _derive_model_shapes(self):
         from sglang.srt.configs.dots3 import Dots3Config
