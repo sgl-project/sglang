@@ -19,7 +19,6 @@ belongs and which other backends need regression coverage.
 | Day 0 model adaptation, load failure, accuracy, crash, OOM or serving performance | [Model development](../ascend-model-develop/SKILL.md) |
 | Implement a backend feature or isolate a feature interaction, including graph replay or cache reuse | [Feature development](../ascend-feature-development/SKILL.md) |
 | A specific sgl-kernel-npu operator, wheel compatibility, operator tests or device time | [Operator development](../ascend-kernel-develop/SKILL.md) |
-| Prepare or assess an InferRSI optimization experiment on Ascend | [InferRSI](../ascend-inferrsi/SKILL.md) |
 
 Follow the relevant path only. For example, start a TTFT investigation in the
 model workflow. Move to the operator workflow if a trace implicates a specific

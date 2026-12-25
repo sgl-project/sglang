@@ -78,7 +78,7 @@ Borrow buffer ownership, synchronization invariants, generated-code inspection, 
 
 ## Cross-repository workflows
 
-Checked on 2026-12-22. Use the [operator example](../../ascend-kernel-develop/references/split-qk-norm.md) for the kernel API and harness at a pinned revision. Check the installed release separately. The [InferRSI workflow](../../ascend-inferrsi/SKILL.md) describes the external experiment contract. Neither repository is installed by these skills.
+Checked on 2026-12-22. Use the [operator example](../../ascend-kernel-develop/references/split-qk-norm.md) for the kernel API and harness at a pinned revision. Check the installed release separately. Check the installed wheel against the target checkout before using the example.
 
 ## Refresh policy for maintainers
 
