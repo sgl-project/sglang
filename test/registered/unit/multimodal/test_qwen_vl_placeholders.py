@@ -77,6 +77,13 @@ class TestQwenVLImagePlaceholders(CustomTestCase):
         output = _load(self.processor, "<image>\n Tell me what you see.", num_images=1)
         self.assertEqual(len(output.images), 1)
 
+    def test_image_text_does_not_hide_a_placeholder_mismatch(self):
+        """Extra chat-template placeholders must still be a client error when the
+        prompt also holds "<image>" text."""
+        prompt = f'"<image>"{IMAGE_PLACEHOLDER}{IMAGE_PLACEHOLDER}What is this?'
+        with self.assertRaisesRegex(ValueError, "image placeholders but 1 image"):
+            _load(self.processor, prompt, num_images=1)
+
     def test_fast_path_keeps_image_text_when_placeholders_match(self):
         """The cached-image path must keep "<image>" prompt text verbatim when the
         chat template's placeholders match the images."""
