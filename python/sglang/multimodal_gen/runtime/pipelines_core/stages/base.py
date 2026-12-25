@@ -40,6 +40,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.validators import (
     VerificationResult,
 )
 from sglang.multimodal_gen.runtime.platforms import current_platform
+from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+    ZeroStepRolloutComplete,
+)
 from sglang.multimodal_gen.runtime.server_args import ServerArgs, get_global_server_args
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
@@ -409,6 +412,14 @@ class PipelineStage(StageDedupMixin, ABC):
         Returns:
             The updated batch information after this stage's processing.
         """
+        if (
+            batch.rollout
+            and batch.rollout_stop_step_index == -1
+            and batch.rollout_trajectory_data is not None
+            and not self.skip_decode_supported
+        ):
+            return batch
+
         stage_name = self._active_profile_stage_name()
 
         # Pre-execution input verification
@@ -444,7 +455,11 @@ class PipelineStage(StageDedupMixin, ABC):
                         MAX_REQUEST_BYTES,
                     )
                 ) as budget:
-                    result = self.forward(batch, server_args)
+                    try:
+                        result = self.forward(batch, server_args)
+                    except ZeroStepRolloutComplete:
+                        batch.media_bytes_remaining = budget.remaining
+                        return batch
                     batch.media_bytes_remaining = budget.remaining
         finally:
             self._current_batch_is_warmup = previous_batch_is_warmup

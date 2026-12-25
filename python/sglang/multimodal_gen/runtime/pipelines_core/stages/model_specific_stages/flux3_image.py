@@ -853,7 +853,7 @@ class Flux3ImageDenoiseStage(DenoisingStage):
 
     def run_grouped_requests(self, batches, server_args):
         if any(req.rollout for req in batches):
-            return [self.forward(batch, server_args) for batch in batches]
+            return [self(batch, server_args) for batch in batches]
         return self._forward_batched(batches, server_args)
 
     @torch.no_grad()
@@ -896,9 +896,6 @@ class Flux3ImageDenoiseStage(DenoisingStage):
             ],
             dict(self.package_config.dit.in_channels),
         )
-        packed.rope = {
-            mode: self.transformer.rope(ids) for mode, ids in packed.ids.items()
-        }
         if not flow_map and batch.quality != "exact":
             # Each mode has one timestep. Project it once, then broadcast the
             # modulation; exact keeps the reference GEMM shapes and rounding.
@@ -926,6 +923,9 @@ class Flux3ImageDenoiseStage(DenoisingStage):
             module=self.transformer,
             phase="denoise",
         ):
+            packed.rope = {
+                mode: self.transformer.rope(ids) for mode, ids in packed.ids.items()
+            }
             sequential_cfg = (
                 not flow_map
                 and not server_args.enable_cfg_parallel

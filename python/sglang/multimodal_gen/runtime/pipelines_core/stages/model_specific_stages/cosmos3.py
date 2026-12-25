@@ -14,7 +14,7 @@ import json
 import math
 from collections import deque
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from fractions import Fraction
 from itertools import islice
 from typing import Any
@@ -1648,14 +1648,7 @@ class Cosmos3DenoisingStage(PipelineStage):
                 batch.num_inference_steps, device=batch.latents.device
             )
             batch.timesteps = self.scheduler.timesteps
-            with (
-                self.use_declared_component(
-                    component_name="transformer",
-                    module=self.transformer,
-                    phase="denoise",
-                ),
-                self._bind_request(batch),
-            ):
+            with self._bind_request(batch):
                 self._denoise_once(batch, server_args, generator=generator)
             with self.use_declared_component(
                 component_name="vae",
@@ -1768,6 +1761,15 @@ class Cosmos3DenoisingStage(PipelineStage):
             },
             pipeline_config=server_args.pipeline_config,
         )
+        component_stack = getattr(self, "_request_component_stack", None)
+        if component_stack is not None:
+            component_stack.enter_context(
+                self.use_declared_component(
+                    component_name="transformer",
+                    module=self.transformer,
+                    phase="denoise",
+                )
+            )
 
         do_cfg = guidance_scale > 1.0
         # Control-CFG runs even when text guidance is off (its own extra
@@ -2138,23 +2140,19 @@ class Cosmos3DenoisingStage(PipelineStage):
         with rollout_scope(batch):
             if batch.extra.get("transfer_plan") is not None:
                 return self._forward_transfer(batch, server_args)
-            with (
-                self.use_declared_component(
-                    component_name="transformer",
-                    module=self.transformer,
-                    phase="denoise",
-                ),
-                self._bind_request(batch),
-            ):
+            with self._bind_request(batch):
                 return self._denoise_once(batch, server_args)
 
     @contextmanager
     def _bind_request(self, batch: Req):
         self._request_batch = batch
-        try:
-            yield
-        finally:
-            self._request_batch = None
+        with ExitStack() as stack:
+            self._request_component_stack = stack
+            try:
+                yield
+            finally:
+                self._request_component_stack = None
+                self._request_batch = None
 
     def _predict_noise_cfg(
         self,

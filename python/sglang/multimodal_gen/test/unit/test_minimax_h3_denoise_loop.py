@@ -718,3 +718,186 @@ def test_rollout_accepts_t2va_and_ref2va_only():
         MiniMaxH3SamplingParams(prompt="test", rollout=True, task=task)
     with pytest.raises(ValueError, match="t2va or ref2va"):
         MiniMaxH3SamplingParams(prompt="test", rollout=True, task="fl2va")
+
+
+@pytest.mark.parametrize("return_denoising_env", [True, False])
+def test_zero_step_rollout_short_circuits_before_dit_and_exports_uncut_schedules(
+    single_sp_rank, return_denoising_env
+):
+    """stop_step_index=-1 exits inside record_minimax_h3_rollout_env with both
+    streams' initial noise and uncut sigma/timestep schedules, without running any
+    DiT step or needing a loaded transformer."""
+    from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
+        ZeroStepRolloutComplete,
+    )
+
+    sigmas_video = [1.0, 0.7, 0.4, 0.0]
+    sigmas_audio = [1.0, 0.8, 0.3, 0.0]
+    initial_video_rows = torch.randn(4, 96)
+    initial_audio_rows = torch.randn(3, 32)
+    batch = _rollout_request(
+        rollout_extra_streams=(AUDIO_STREAM,),
+        rollout_sde_type="sde",
+        rollout_noise_level=0.7,
+        rollout_return_denoising_env=return_denoising_env,
+        rollout_return_generated_output=False,
+        rollout_stop_step_index=-1,
+    )
+    pipeline_config = MiniMaxH3PipelineConfig()
+    with pytest.raises(ZeroStepRolloutComplete):
+        with rollout_scope(batch):
+            cut_v, cut_a = prepare_minimax_h3_rollout(
+                batch,
+                sigmas_video=sigmas_video,
+                sigmas_audio=sigmas_audio,
+                initial_video_rows=initial_video_rows,
+                initial_audio_rows=initial_audio_rows,
+                device=torch.device("cpu"),
+                pipeline_config=pipeline_config,
+            )
+            assert cut_v == [1.0]
+            assert cut_a == [1.0]
+            record_minimax_h3_rollout_env(
+                batch,
+                text_embeddings=torch.zeros(3, 8),
+                packed={},
+                token_tags=torch.zeros(3, dtype=torch.long),
+                reference_visual_rows=None,
+                reference_audio_rows=None,
+                imgvid_noise_aug=0.0,
+                audio_noise_aug=0.0,
+                pipeline_config=pipeline_config,
+            )
+            raise AssertionError("zero-step rollout must exit before the DiT loop")
+
+    data = batch.rollout_trajectory_data
+    assert data is not None
+    assert (data.denoising_env is not None) is return_denoising_env
+    for stream, expected_rows, expected_sigmas in (
+        (PRIMARY_STREAM, initial_video_rows, sigmas_video),
+        (AUDIO_STREAM, initial_audio_rows, sigmas_audio),
+    ):
+        traj = data.streams[stream].dit_trajectory
+        assert torch.equal(traj.latents[0, 0], expected_rows)
+        assert traj.sigmas.tolist() == pytest.approx([expected_sigmas[0]])
+        assert traj.uncut_sigmas.tolist() == pytest.approx(expected_sigmas)
+        assert traj.uncut_timesteps.tolist() == pytest.approx(
+            [s * 1000.0 for s in expected_sigmas[:-1]]
+        )
+
+
+@pytest.mark.parametrize("return_denoising_env", [True, False])
+def test_zero_step_rollout_full_loop_stage_short_circuits_before_dit(
+    single_sp_rank, return_denoising_env
+):
+    """MiniMaxH3DenoisingStage._run_full_loop must publish and short-circuit on
+    rollout_stop_step_index=-1 before _begin_dit_use or touching any model attr."""
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.constants import (
+        MINIMAX_H3_DENOISE_STATE_EXTRA_KEY,
+        MINIMAX_H3_SIGMAS_EXTRA_KEY,
+        MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY,
+    )
+
+    class _BareUntouchedDiT(torch.nn.Module):
+        def forward(self, *args, **kwargs):
+            raise AssertionError("DiT must not be called on rollout_stop_step_index=-1")
+
+    sigmas_video = [1.0, 0.7, 0.4, 0.0]
+    sigmas_audio = [1.0, 0.8, 0.3, 0.0]
+    latent_t, latent_h, latent_w, audio_t = 2, 4, 4, 3
+    initial_video_rows = torch.randn(latent_t * (latent_h // 2) * (latent_w // 2), 96)
+    initial_audio_rows = torch.randn(audio_t, 32)
+    batch = _rollout_request(
+        rollout_extra_streams=(AUDIO_STREAM,),
+        rollout_sde_type="sde",
+        rollout_noise_level=0.7,
+        rollout_return_denoising_env=return_denoising_env,
+        rollout_return_generated_output=False,
+        rollout_stop_step_index=-1,
+    )
+    batch.timesteps = torch.tensor([1000.0, 700.0, 400.0])
+    batch.prompt_embeds = [torch.zeros(1, 3, 8)]
+    batch.image_embeds = []
+    batch.num_inference_steps = 3
+    batch.guidance_scale = 1.0
+    batch.eta = 0.0
+    batch.do_classifier_free_guidance = False
+    batch.negative_prompt_embeds = None
+    batch.extra[MINIMAX_H3_TEXT_EMBEDDINGS_EXTRA_KEY] = {
+        "positive": {
+            "hidden_states": torch.randn(3, 8),
+            "text_len": 3,
+            "text_token_tags": torch.zeros(3, dtype=torch.long),
+        }
+    }
+    batch.extra[MINIMAX_H3_DENOISE_STATE_EXTRA_KEY] = {
+        "latent_t": latent_t,
+        "latent_h": latent_h,
+        "latent_w": latent_w,
+        "audio_t": audio_t,
+        "initial_video_rows": initial_video_rows,
+        "initial_audio_rows": initial_audio_rows,
+    }
+    batch.extra[MINIMAX_H3_SIGMAS_EXTRA_KEY] = {
+        "video": sigmas_video,
+        "audio": sigmas_audio,
+    }
+
+    pipeline_config = MiniMaxH3PipelineConfig()
+    server_args = SimpleNamespace(
+        pipeline_config=pipeline_config,
+        enable_layerwise_nvtx_marker=False,
+        comfyui_mode=False,
+        component_attention_backends={},
+        attention_backend=None,
+        attention_backend_config={},
+        ring_degree=1,
+        enable_breakable_cuda_graph=False,
+        enable_torch_compile=False,
+        cache_dit_config=None,
+        dit_layerwise_offload=False,
+        resolve_component_attention_backend=lambda _name: (None, None),
+    )
+    stage = MiniMaxH3DenoisingStage.__new__(MiniMaxH3DenoisingStage)
+    stage.transformer = _BareUntouchedDiT()
+    stage.transformer_2 = None
+    stage.server_args = server_args
+    stage.stochastic_sampling = False
+    stage._offloaded_dit_modules_for_compile = []
+    stage._component_residency_manager = None
+    stage._cache_dit_enabled = False
+    stage._cache_dit_active_key = None
+    stage._current_batch_is_warmup = False
+    stage._current_use_nvtx = False
+    stage._registered_stage_name = "denoising"
+    stage._begin_dit_use = Mock(
+        side_effect=AssertionError("_begin_dit_use must not run on 0-step rollout")
+    )
+
+    with (
+        patch.object(
+            denoising.current_platform,
+            "get_local_torch_device",
+            return_value=torch.device("cpu"),
+        ),
+        patch.object(denoising.current_platform, "is_npu", return_value=False),
+        patch.object(denoising, "_build_cube_attn_metadata", return_value=None),
+    ):
+        result = stage(batch, server_args)
+
+    assert result is batch
+    stage._begin_dit_use.assert_not_called()
+    data = batch.rollout_trajectory_data
+    assert data is not None
+    assert (data.denoising_env is not None) is return_denoising_env
+    for stream, expected_rows, expected_sigmas in (
+        (PRIMARY_STREAM, initial_video_rows, sigmas_video),
+        (AUDIO_STREAM, initial_audio_rows, sigmas_audio),
+    ):
+        traj = data.streams[stream].dit_trajectory
+        assert torch.equal(traj.latents[0, 0], expected_rows)
+        assert traj.sigmas.tolist() == pytest.approx([expected_sigmas[0]])
+        assert traj.uncut_sigmas.tolist() == pytest.approx(expected_sigmas)
+        assert traj.uncut_timesteps.tolist() == pytest.approx(
+            [s * 1000.0 for s in expected_sigmas[:-1]]
+        )

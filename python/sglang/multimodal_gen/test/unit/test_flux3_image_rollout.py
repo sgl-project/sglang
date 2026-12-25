@@ -115,6 +115,7 @@ def _make_server_args(package_config):
         component_precisions={},
         output_path=None,
         comfyui_mode=False,
+        enable_layerwise_nvtx_marker=False,
     )
 
 
@@ -374,6 +375,87 @@ def test_stop_step_cuts_schedule_and_lands_on_x0(cpu_stage_env, stop_step_index)
     assert stream.rollout_debug_tensors.rollout_noise_std_devs[
         0, 0
     ].item() == pytest.approx(expected_step0_std, rel=1e-5)
+
+
+@pytest.mark.parametrize("return_denoising_env", [True, False])
+def test_zero_step_rollout_short_circuits_flux3_before_dit(
+    cpu_stage_env, return_denoising_env
+):
+    """stop_step_index=-1 exits Flux3ImageDenoiseStage via rollout_hooks before
+    acquiring or calling the DiT (including its rope module)."""
+    package = _make_package_config(steps=4, alpha=3.0)
+    server_args = _make_server_args(package)
+    req = _make_request(
+        rollout=True,
+        steps=4,
+        rollout_sde_type="sde",
+        rollout_noise_level=0.7,
+        rollout_return_denoising_env=return_denoising_env,
+        rollout_return_dit_trajectory=True,
+        rollout_return_generated_output=False,
+        rollout_stop_step_index=-1,
+    )
+
+    class _ExplodingDiT(torch.nn.Module):
+        def rope(self, *args, **kwargs):
+            raise AssertionError("DiT rope must not run on rollout_stop_step_index=-1")
+
+        def forward(self, *args, **kwargs):
+            raise AssertionError("DiT must not run on rollout_stop_step_index=-1")
+
+    stage = _make_stage(_ExplodingDiT(), package, server_args)
+    stage.server_args = server_args
+    stage(req, server_args)
+
+    data = req.rollout_trajectory_data
+    assert data is not None
+    assert (data.denoising_env is not None) is return_denoising_env
+    full_schedule = build_timesteps(4, 3.0)
+    traj = data.streams[PRIMARY_STREAM].dit_trajectory
+    assert traj.latents.shape == (1, 1, 4, 4)
+    assert traj.sigmas.tolist() == pytest.approx([full_schedule[0].item()])
+    assert traj.uncut_sigmas.tolist() == pytest.approx(full_schedule.tolist())
+    assert traj.uncut_timesteps.tolist() == pytest.approx(
+        (full_schedule[:-1] * 1000.0).tolist()
+    )
+
+
+def test_zero_step_rollout_grouped_requests_flux3(cpu_stage_env):
+    """Grouped FLUX.3 0-step rollout requests route through PipelineStage.__call__
+    so ZeroStepRolloutComplete is caught instead of escaping."""
+    package = _make_package_config(steps=4, alpha=3.0)
+    server_args = _make_server_args(package)
+    reqs = [
+        _make_request(
+            rollout=True,
+            steps=4,
+            seed=seed,
+            rollout_sde_type="sde",
+            rollout_noise_level=0.7,
+            rollout_return_denoising_env=True,
+            rollout_return_dit_trajectory=True,
+            rollout_return_generated_output=False,
+            rollout_stop_step_index=-1,
+        )
+        for seed in (11, 12)
+    ]
+
+    class _ExplodingDiT(torch.nn.Module):
+        def rope(self, *args, **kwargs):
+            raise AssertionError("DiT rope must not run on rollout_stop_step_index=-1")
+
+        def forward(self, *args, **kwargs):
+            raise AssertionError("DiT must not run on rollout_stop_step_index=-1")
+
+    stage = _make_stage(_ExplodingDiT(), package, server_args)
+    stage.server_args = server_args
+    results = stage.run_grouped_requests(reqs, server_args)
+    assert len(results) == 2
+    for res in results:
+        assert res.rollout_trajectory_data is not None
+        assert res.rollout_trajectory_data.denoising_env is not None
+        traj = res.rollout_trajectory_data.streams[PRIMARY_STREAM].dit_trajectory
+        assert traj.uncut_sigmas is not None and len(traj.uncut_sigmas) == 5
 
 
 def test_cfg_off_transition_seam(cpu_stage_env, monkeypatch):

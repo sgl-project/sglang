@@ -190,7 +190,15 @@ def record_minimax_h3_rollout_env(
     that pins any exports both kinds, an absent kind as an empty tensor: the
     replay writes both whenever it sees one.
     """
-    if not (batch.rollout and batch.rollout_return_denoising_env):
+    if not batch.rollout:
+        return
+    if not batch.rollout_return_denoising_env:
+        init_rollout_env_if_enabled(
+            batch=batch,
+            pos_cond_kwargs=None,
+            neg_cond_kwargs=None,
+            pipeline_config=pipeline_config,
+        )
         return
     env = {
         "encoder_hidden_states": text_embeddings,
