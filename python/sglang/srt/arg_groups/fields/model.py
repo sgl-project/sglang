@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 from types import MappingProxyType
 from typing import (
     Dict,
@@ -425,9 +426,12 @@ class Model(msgspec.Struct):
         "Disable mmap while loading weight using safetensors.",
     ] = False
     weight_loader_prefetch_checkpoints: A[
-        bool,
-        "Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems (NFS/Lustre) from N*checkpoint to 1*checkpoint. Recommended for models on network storage. When enabled, multi-threaded safetensors loading is disabled by default to avoid I/O oversubscription with the prefetch threads; set enable_multithread_load=true in --model-loader-extra-config to keep multi-threaded loading (e.g. on local NVMe where prefetch is a no-op).",
-    ] = False
+        Optional[bool],
+        Arg(
+            help="Prefetch checkpoint files into OS page cache before loading. Each rank prefetches a fraction of the shards, reducing total network I/O on shared filesystems from N*checkpoint to 1*checkpoint. When unset, auto-enables on shared filesystems when the checkpoint fits in available RAM; pass --weight-loader-prefetch-checkpoints or --no-weight-loader-prefetch-checkpoints to override. When enabled, multi-threaded safetensors loading is disabled by default; set enable_multithread_load=true in --model-loader-extra-config to keep it.",
+            action=argparse.BooleanOptionalAction,
+        ),
+    ] = None
     weight_loader_prefetch_num_threads: A[
         int, "Number of threads per rank for checkpoint prefetching (default: 4)."
     ] = 4
