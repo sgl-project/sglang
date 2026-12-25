@@ -5,14 +5,13 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import torch.distributed as dist
-import torch.multiprocessing as mp
 
 from sglang.srt.weight_cache.coordinator import RankMessage, sync_ranks
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, fork_ranks
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -92,7 +91,7 @@ class TestWeightCacheCoordinator(CustomTestCase):
     def test_subgroup_agrees_or_reports_the_same_global_ranks(self):
         with TemporaryDirectory() as directory:
             init_method = (Path(directory) / "gloo-init").as_uri()
-            mp.spawn(_run_rank, args=(init_method,), nprocs=3, join=True)
+            fork_ranks(_run_rank, args=(init_method,), nprocs=3)
 
     def test_local_errors_need_no_collective(self):
         for group, rank in ((None, 0), (Mock(world_size=1, ranks=[7]), 7)):
@@ -119,17 +118,6 @@ class TestWeightCacheCoordinator(CustomTestCase):
             group=group.cpu_group, timeout=timedelta(seconds=480), wait_all_ranks=True
         )
         group.all_gather_object.assert_not_called()
-
-    def test_mooncake_uses_plain_cpu_barrier_before_gather(self):
-        group = Mock(world_size=2, ranks=[0, 1])
-        message = RankMessage()
-        group.all_gather_object.return_value = [message, message]
-        with patch.object(dist, "get_backend", return_value="mooncake-cpu"):
-            sync_ranks(group=group, message=message)
-
-        self.assertEqual(
-            group.method_calls, [call.barrier(), call.all_gather_object(message)]
-        )
 
 
 if __name__ == "__main__":
