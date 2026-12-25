@@ -8,7 +8,12 @@ import requests
 from PIL import Image, UnidentifiedImageError
 
 from sglang.srt.multimodal.audio_from_video import AudioContainerDecodeError
-from sglang.srt.multimodal.media_io import ImageData, ImageDecodeError, VideoData
+from sglang.srt.multimodal.media_io import (
+    ImageData,
+    ImageDecodeError,
+    ImageTooWideError,
+    VideoData,
+)
 
 
 def _source_description(data):
@@ -44,6 +49,8 @@ def media_load_error(error_type, modality, data, error):
         detail = "Image exceeds the decompression bomb limit"
     elif isinstance(error, AudioContainerDecodeError):
         detail = str(AudioContainerDecodeError())
+    elif isinstance(error, ImageTooWideError):
+        detail = str(error)
     elif isinstance(error, ImageDecodeError):
         detail = "Could not decode image"
         if isinstance(error.__cause__, UnidentifiedImageError):
