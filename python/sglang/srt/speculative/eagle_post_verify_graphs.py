@@ -36,6 +36,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.speculative.eagle_utils import eagle_sample
+from sglang.srt.utils.log_utils import print_warning_once
 
 if TYPE_CHECKING:
     from sglang.kernels.plugin_kernels.megakernel.spec import LocalKeysFn
@@ -45,6 +46,11 @@ logger = logging.getLogger(__name__)
 
 # Eager rounds per post-verify key before its graphs are captured.
 _NUM_WARMUP = 2
+# Bound on post-verify graph sets (key x verify logits buffer); a batch past it runs
+# SGLang's eager path. Main's 64 while the pool grows per key: not presized, or a
+# capture outgrew the presize.
+_MAX_POST_VERIFY_STATES = 256
+_MAX_UNPRESIZED_POST_VERIFY_STATES = 64
 # SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD: a round's inputs and its forced length staged in one launch.
 _ONE_LAUNCH_LOAD = envs.SGLANG_OPT_SPEC_POST_VERIFY_ONE_LAUNCH_LOAD.get()
 
@@ -414,8 +420,7 @@ class _PostVerifyGraphs:
         # verify draws too; once per round, whatever else uses the global RNG
         self._sim_rng = sim_rng
         self._states: dict[tuple, SimpleNamespace] = {}
-        # graph sets (key x verify logits buffer) kept; a new key past it runs eagerly
-        self._max_states = envs.SGLANG_POST_VERIFY_MAX_GRAPH_KEYS.get()
+        self._max_states = _MAX_POST_VERIFY_STATES
         self._pool = None
         # slot -> bytes the first sampled key's capture takes and frees
         self.presize: Optional[Callable] = None
@@ -433,6 +438,9 @@ class _PostVerifyGraphs:
         state = self._states.get(key)
         if state is None:
             if len(self._states) >= self._max_states:
+                print_warning_once(
+                    f"{len(self._states)} post-verify graph keys: new ones run eagerly"
+                )
                 return None
             state = self._states[key] = SimpleNamespace(
                 warmups=0, turn=0, slots=[None, None]
@@ -570,6 +578,8 @@ class _PostVerifyGraphs:
             # once, at the first dense sampled key: greedy, compact top-k and
             # shard-local bodies need no vocab-wide sampling scratch
             presize, self.presize = self.presize(slot), None
+            if not presize:
+                self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
         graph = torch.cuda.CUDAGraph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(
@@ -583,7 +593,11 @@ class _PostVerifyGraphs:
                         presize, dtype=torch.uint8, device=slot.device
                     )
                     del scratch
+                reserved = _large_pool_reserved()
                 _copy_outputs(slot.outputs, self._body(slot))
+                if self.presize is None and _large_pool_reserved() > reserved:
+                    # e.g. a larger adaptive draft, or a padded sharded body's gather
+                    self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
         # Captured after the main graph in the same pool and replayed after it.
         commit_graph = torch.cuda.CUDAGraph()
         self._side_stream.wait_stream(torch.cuda.current_stream())
@@ -600,6 +614,10 @@ class _PostVerifyGraphs:
             "Captured the EAGLE post-verify graphs for batch size %d",
             slot.num_requests,
         )
+
+
+def _large_pool_reserved() -> int:
+    return torch.cuda.memory_stats()["reserved_bytes.large_pool.current"]
 
 
 def _copy_outputs(dsts: tuple, srcs: tuple) -> None:

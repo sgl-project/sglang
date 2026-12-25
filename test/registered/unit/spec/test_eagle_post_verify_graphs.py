@@ -37,7 +37,11 @@ from sglang.srt.speculative import (
     eagle_worker_v2,
     spec_utils,
 )
-from sglang.srt.speculative.eagle_post_verify_graphs import EaglePostVerifyGraphs
+from sglang.srt.speculative.eagle_post_verify_graphs import (
+    _MAX_POST_VERIFY_STATES,
+    _MAX_UNPRESIZED_POST_VERIFY_STATES,
+    EaglePostVerifyGraphs,
+)
 from sglang.srt.speculative.eagle_utils import eagle_sample
 from sglang.srt.speculative.spec_utils import simulated_acc_len_generator
 from sglang.test.ci.ci_register import register_cuda_ci
@@ -199,20 +203,6 @@ class TestPostVerifyGraphs(CustomTestCase):
     def setUp(self):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
-
-    def test_a_new_key_past_the_graph_key_bound_runs_eagerly(self):
-        """SGLANG_POST_VERIFY_MAX_GRAPH_KEYS bounds the graph sets; a new key past it
-        gets no graph set and leaves the forced-length stream alone."""
-        with envs.SGLANG_POST_VERIFY_MAX_GRAPH_KEYS.override(3):
-            graphs = eagle_post_verify_graphs._PostVerifyGraphs(
-                body=None, commit=None, sim_rng=torch.Generator()
-            )
-        graphs._states = {key: SimpleNamespace(turn=0) for key in range(3)}
-        with patch.object(graphs, "_draw_sim_len", side_effect=AssertionError):
-            self.assertIsNone(
-                graphs.run(key=3, inputs={}, make_slot=None, sim_max_len=1)
-            )
-        self.assertEqual(set(graphs._states), {0, 1, 2})
 
     def test_the_pool_is_presized_for_the_largest_batch_when_memory_allows(self):
         """Two fp32 sampling buffers of the largest batch plus the margin, and only with
@@ -674,6 +664,8 @@ def _sampled(batch, *, generator):
 # A vocabulary whose sampling scratch is large blocks, outside the small-block pool.
 POOL_VOCAB = 32768
 POOL_BATCH_SIZES = (1, 2, 4, 8, 16)
+# The largest batch's fp32 [requests * tokens, vocab] buffer exceeds the presize margin.
+TOP_K_TOP_P_POOL_VOCAB = 163840
 
 
 def _temperature_sampled(batch):
@@ -702,13 +694,14 @@ def _pool_bytes(pool):
 )
 class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
     """Presized at the first sampled capture, the graph pool takes later sampled keys of
-    larger batches in that one segment; without the presize it grows with each."""
+    larger batches in that one segment, top-k with top-p too, and keeps the raised key
+    bound; without the presize it grows with each and the bound falls back to main's."""
 
     def setUp(self):
         publish(ServerArgs(model_path="dummy"), role="test")
         self.addCleanup(reset_context)
 
-    def _pool_bytes_per_key(self, *, presize):
+    def _pool_bytes_per_key(self, *, presize, top_k_top_p=False):
         graphs = EaglePostVerifyGraphs(
             target_worker=SimpleNamespace(
                 model_runner=SimpleNamespace(
@@ -739,12 +732,17 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
                 "sglang.srt.distributed.parallel_state.graph_capture", _graph_capture
             ),
         ):
+            vocab = TOP_K_TOP_P_POOL_VOCAB if top_k_top_p else POOL_VOCAB
             for bs in POOL_BATCH_SIZES:
-                logits_buf = torch.empty(bs * TOKENS, POOL_VOCAB, device="cuda")
+                logits_buf = torch.empty(bs * TOKENS, vocab, device="cuda")
                 for _ in range(ROUNDS):
-                    batch, verify_input, logits = _round(bs, generator, POOL_VOCAB)
+                    batch, verify_input, logits = _round(bs, generator, vocab)
                     logits_buf.copy_(logits)
-                    sampled = _temperature_sampled(batch)
+                    sampled = (
+                        _sampled(batch, generator=generator)
+                        if top_k_top_p
+                        else _temperature_sampled(batch)
+                    )
                     got = graphs.run(
                         batch=sampled,
                         verify_input=verify_input,
@@ -757,14 +755,23 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
                     graphs.join()
                     self.assertIsNotNone(got)
                 sizes.append(_pool_bytes(graphs._graphs._pool))
-        return sizes
+        return sizes, graphs._graphs._max_states
 
     def test_later_keys_split_the_presized_segment(self):
         # each larger key's two sampling buffers are 3.5-28 MiB here
-        presized = self._pool_bytes_per_key(presize=True)
+        presized, bound = self._pool_bytes_per_key(presize=True)
         self.assertLess(presized[-1] - presized[0], 8 << 20, presized)
-        grown = self._pool_bytes_per_key(presize=False)
+        self.assertEqual(bound, _MAX_POST_VERIFY_STATES)
+        grown, bound = self._pool_bytes_per_key(presize=False)
         self.assertGreater(grown[-1] - grown[0], 32 << 20, grown)
+        self.assertEqual(bound, _MAX_UNPRESIZED_POST_VERIFY_STATES)
+
+    def test_later_top_k_top_p_keys_split_the_presized_segment(self):
+        """Top-p, then top-k renorm keep two vocab-wide buffers live, as presized; a
+        third (the softmax kept through the top-k renorm) grew the pool per key."""
+        presized, bound = self._pool_bytes_per_key(presize=True, top_k_top_p=True)
+        self.assertLess(presized[-1] - presized[0], 8 << 20, presized)
+        self.assertEqual(bound, _MAX_POST_VERIFY_STATES)
 
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")

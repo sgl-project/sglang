@@ -2052,11 +2052,6 @@ class Envs:
     # Experimental: capture the EAGLE verify's sampling, acceptance and state commit
     # in CUDA graphs (speculative/eagle_post_verify_graphs.py).
     SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH = EnvBool(_nv_mega_default)
-    # Post-verify graph sets (one per batch size, sampling mode, ...) kept before a new
-    # key runs eagerly. Raising it grows the graph pool outside memory planning: a new
-    # largest sampled batch adds a segment unless presized, and a dense top-k/top-p one
-    # (about 1.5x the scratch) above about 2/3 of the presized batch adds one anyway.
-    SGLANG_POST_VERIFY_MAX_GRAPH_KEYS = EnvInt(64)
     # Let an unchanged top-k-1 EAGLE round read the previous round's top-1 and hidden
     # rows where the draft-extend graph left them instead of relaying copies.
     SGLANG_OPT_SPEC_RELAY_IN_PLACE = EnvBool(_nv_mega_default)
