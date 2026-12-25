@@ -278,7 +278,6 @@ class TestGDNKernelResolution(CustomTestCase):
                     launch=launch(verify_backend="custom"), model=facts, platform=SM90
                 )
                 self.assertIs(backends.verify, verify)
-                self.assertIs(backends.verify_substituted, runs_gdn_kernels)
                 # The backend the runner builds is the one the facts describe.
                 runner = object()
                 backend = attention_registry._create_linear_attention_backend(
@@ -448,7 +447,7 @@ class TestGDNKernelDispatcher(CustomTestCase):
 
 
 class TestLosslessVerifyDefault(CustomTestCase):
-    """Tuple replay needs an explicit Triton verify and a supported chain."""
+    """Tuple replay needs a resolved Triton verify and a supported chain."""
 
     @staticmethod
     def _resolve(
@@ -485,7 +484,7 @@ class TestLosslessVerifyDefault(CustomTestCase):
                 {ModelRole.TARGET: ModelExecutionConfig(linear_attn_backends=backends)}
             )
             enabled = KVCacheConfigurator._linear_lossless_verify_enabled(fake)
-            return enabled, backends.verify_substituted
+            return enabled, backends.verify
 
     def test_on_for_linear_chain_triton_verify(self):
         for name, kwargs in (
@@ -499,49 +498,50 @@ class TestLosslessVerifyDefault(CustomTestCase):
                     linear_attn_verify_backend="triton",
                 ),
             ),
+            (
+                "triton in place of flashinfer verify",
+                dict(linear_attn_verify_backend="flashinfer"),
+            ),
+            (
+                "triton in place of flashinfer verify, no kernel on the GPU",
+                dict(linear_attn_decode_backend="flashinfer", capability=(12, 0)),
+            ),
         ):
             with self.subTest(name):
-                enabled, substituted = self._resolve(**kwargs)
+                enabled, verify = self._resolve(**kwargs)
                 self.assertTrue(enabled)
-                self.assertFalse(substituted)
+                self.assertIs(verify, B.TRITON)
 
     def test_off_where_unsupported(self):
-        for name, kwargs, substituted in (
+        for name, kwargs, verify in (
             ("no speculative decoding", dict(spec=False), None),
             ("not GDN", dict(gdn=False), None),
             ("other platform", dict(platform=dict(is_cuda=False, is_hip=False)), None),
             ("tree verify", dict(speculative_eagle_topk=4), None),
             ("replayssm", dict(enable_linear_replayssm=True), None),
             ("replayssm spec", dict(enable_linear_replayssm_spec=True), None),
-            ("flashinfer decode", dict(linear_attn_decode_backend="flashinfer"), False),
+            (
+                "flashinfer decode",
+                dict(linear_attn_decode_backend="flashinfer"),
+                B.FLASHINFER,
+            ),
             (
                 "flashinfer verify",
                 dict(
                     linear_attn_decode_backend="flashinfer",
                     linear_attn_verify_backend="flashinfer",
                 ),
-                False,
-            ),
-            # A substituted Triton verify keeps the snapshots.
-            (
-                "triton in place of flashinfer verify",
-                dict(linear_attn_verify_backend="flashinfer"),
-                True,
-            ),
-            (
-                "triton in place of flashinfer verify, no kernel on the GPU",
-                dict(linear_attn_decode_backend="flashinfer", capability=(12, 0)),
-                True,
+                B.FLASHINFER,
             ),
             ("unified memory", dict(enable_unified_memory=True), None),
             ("ragged verify", dict(ragged="compact"), None),
             ("amd monokernel", dict(enable_amd_monokernel=True), None),
         ):
             with self.subTest(name):
-                enabled, actual_substituted = self._resolve(**kwargs)
+                enabled, actual_verify = self._resolve(**kwargs)
                 self.assertFalse(enabled)
-                if substituted is not None:
-                    self.assertIs(actual_substituted, substituted)
+                if verify is not None:
+                    self.assertIs(actual_verify, verify)
 
 
 class TestCuteDSLDeterministicTrackingGuard(CustomTestCase):
