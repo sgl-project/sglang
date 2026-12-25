@@ -51,6 +51,7 @@ class DFlashQuaRotConfig:
     rotation_path: str
     hidden_size: int
     target_model_path: str
+    mode: str = "auto"
 
 
 _config: ContextVar[Optional[DFlashQuaRotConfig]] = ContextVar(
@@ -211,14 +212,14 @@ def _read_json_dict(path: Path) -> Optional[dict]:
     return None
 
 
-def _try_fetch_hf_draft_file(
+def _try_fetch_hf_repo_file(
     *,
     repo_id: str,
     filename: str,
     revision: Optional[str] = None,
     download_dir: Optional[str] = None,
 ) -> tuple[Optional[Path], str]:
-    """Fetch a single metadata/rotation file for a Hub draft repo.
+    """Fetch a single metadata/rotation file for a Hub repo.
 
     Returns ``(path, "found")``, ``(None, "not_found")`` when the remote repo
     confirms the file does not exist, or ``(None, "unavailable")`` when offline,
@@ -254,7 +255,7 @@ def _try_fetch_hf_draft_file(
         return None, "not_found"
     except Exception as exc:
         logger.debug(
-            "Could not fetch %s for draft repo %s from Hub: %s",
+            "Could not fetch %s for repo %s from Hub: %s",
             filename,
             repo_id,
             exc,
@@ -331,7 +332,7 @@ def _inspect_draft_quarot_state(
     elif is_local_dir:
         return "unrotated"
     else:
-        fetched_desc, desc_status = _try_fetch_hf_draft_file(
+        fetched_desc, desc_status = _try_fetch_hf_repo_file(
             repo_id=model_path_str,
             filename="quant_model_description.json",
             revision=revision,
@@ -381,7 +382,7 @@ def _inspect_draft_quarot_state(
             except FileNotFoundError:
                 draft_rot_path = None
         if draft_rot_path is None:
-            fetched_rot, rot_status = _try_fetch_hf_draft_file(
+            fetched_rot, rot_status = _try_fetch_hf_repo_file(
                 repo_id=model_path_str,
                 filename=Path(candidate_rel).as_posix(),
                 revision=revision,
@@ -408,21 +409,6 @@ def _inspect_draft_quarot_state(
     if torch.allclose(q_draft_fp32, q_target_fp32, atol=1e-4, rtol=1e-4):
         return "aligned"
     return "mismatched"
-
-
-def _resolve_global_rotation_relpath(
-    description: dict, target_path: Path
-) -> Optional[str]:
-    explicit_rel = _extract_explicit_global_rotation_relpath(description)
-    if explicit_rel is not None:
-        return explicit_rel
-    # Official ModelSlim checkpoints (e.g. GLM-5.3 W8A8) may export
-    # is_rot_used=True with an empty "optional": {} dict while placing the
-    # matrix at optional/quarot.safetensors.
-    fallback = target_path / _DEFAULT_QUAROT_RELPATH
-    if fallback.is_file():
-        return _DEFAULT_QUAROT_RELPATH
-    return None
 
 
 def build_dflash_quarot_config(
@@ -463,37 +449,72 @@ def build_dflash_quarot_config(
     if type(width) is not int or width <= 0:
         raise ValueError("DFlash QuaRot target hidden_size must be a positive integer")
 
+    target_model_path_str = getattr(target_model_config, "model_path", None)
+    target_is_local_dir = (
+        isinstance(target_model_path_str, str)
+        and bool(target_model_path_str)
+        and Path(target_model_path_str).is_dir()
+    )
+    target_revision = getattr(target_model_config, "revision", None)
     target_path = _resolve_local_model_dir(
         target_model_config, download_dir=download_dir
     )
-    if target_path is None:
-        if parsed_mode == "on":
-            raise FileNotFoundError(
-                f"Could not resolve QuaRot target model path {target_model_config.model_path!r}"
-            )
-        logger.warning(
-            "Could not resolve local snapshot for QuaRot target %s; "
-            "DFlash QuaRot correction is disabled.",
-            target_model_config.model_path,
+    explicit_rel = _extract_explicit_global_rotation_relpath(description)
+    candidate_rel = explicit_rel or _DEFAULT_QUAROT_RELPATH
+
+    rotation_path: Optional[Path] = None
+    if target_path is not None:
+        try:
+            rotation_path = _resolve_safe_rotation_path(target_path, candidate_rel)
+        except FileNotFoundError:
+            rotation_path = None
+
+    if (
+        rotation_path is None
+        and not target_is_local_dir
+        and isinstance(target_model_path_str, str)
+        and target_model_path_str
+    ):
+        fetched_rot, rot_status = _try_fetch_hf_repo_file(
+            repo_id=target_model_path_str,
+            filename=Path(candidate_rel).as_posix(),
+            revision=target_revision,
+            download_dir=download_dir,
         )
-        return None
-    relative_path = _resolve_global_rotation_relpath(description, target_path)
-    if relative_path is None:
+        if rot_status == "found" and fetched_rot is not None:
+            rotation_path = fetched_rot.resolve(strict=True)
+            if target_path is None:
+                rel_depth = len(Path(candidate_rel).parts)
+                if len(fetched_rot.parents) >= rel_depth:
+                    target_path = fetched_rot.parents[rel_depth - 1].resolve(
+                        strict=False
+                    )
+                else:
+                    target_path = fetched_rot.parent.resolve(strict=False)
+
+    if rotation_path is None:
         if parsed_mode == "on":
+            if target_path is None:
+                raise FileNotFoundError(
+                    f"Could not resolve QuaRot target model path {target_model_path_str!r}"
+                )
+            if explicit_rel is not None:
+                raise FileNotFoundError(
+                    f"QuaRot global_rotation file not found: {target_path / explicit_rel}"
+                )
             raise ValueError(
                 "DFlash QuaRot target declares is_rot_used=True but has no "
                 "global_rotation path in quant_model_description.json and no "
                 f"{_DEFAULT_QUAROT_RELPATH} file under {target_path}."
             )
         logger.warning(
-            "Target ModelSlim checkpoint declares is_rot_used=True, but no "
-            "global_rotation safetensors was found under %s; DFlash QuaRot "
-            "correction is disabled.",
-            target_path,
+            "Target ModelSlim checkpoint %s declares is_rot_used=True, but "
+            "global_rotation artifact %s could not be found locally or fetched; "
+            "DFlash QuaRot correction is disabled.",
+            target_model_path_str,
+            candidate_rel,
         )
         return None
-
-    rotation_path = _resolve_safe_rotation_path(target_path, relative_path)
 
     with safe_open(str(rotation_path), framework="pt", device="cpu") as reader:
         if "global_rotation" not in reader.keys():
@@ -541,6 +562,7 @@ def build_dflash_quarot_config(
         rotation_path=str(rotation_path),
         hidden_size=width,
         target_model_path=str(target_path),
+        mode=parsed_mode,
     )
 
 

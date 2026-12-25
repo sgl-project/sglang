@@ -1525,6 +1525,20 @@ class DFlashDraftModel(nn.Module):
         self._fc_is_quantized = self.quantizable and _is_linear_quantized(
             quant_config, fc_prefix
         )
+        if self._dflash_quarot_config is not None and self._fc_is_quantized:
+            if getattr(self._dflash_quarot_config, "mode", "auto") == "on":
+                raise ValueError(
+                    "DFlash QuaRot correction does not support quantized draft "
+                    "`fc` weights (floating-point fc.weight is required for "
+                    "load-time Q folding). Set SGLANG_NPU_DFLASH_QUAROT=off to "
+                    "disable."
+                )
+            logger.warning(
+                "Disabling automatic DFlash QuaRot adaptation because the "
+                "draft `fc` layer is quantized (load-time Q folding requires "
+                "a floating-point fc.weight)."
+            )
+            self._dflash_quarot_config = None
         # [start, end) fc output columns this rank computes; None = replicated fc.
         self.fc_tp_columns = self._resolve_fc_tp_columns()
         self._fc_ag_comm = None
@@ -1958,13 +1972,30 @@ class DFlashDraftModel(nn.Module):
                         )
                     quarot_config = getattr(self, "_dflash_quarot_config", None)
                     if quarot_config is not None:
-                        from sglang.srt.hardware_backend.npu.dflash_quarot import (
-                            fold_dflash_quarot_fc,
-                        )
+                        if (
+                            getattr(self, "_fc_is_quantized", False)
+                            or not loaded_weight.is_floating_point()
+                        ):
+                            if getattr(quarot_config, "mode", "auto") == "on":
+                                raise ValueError(
+                                    "DFlash QuaRot correction does not support "
+                                    "quantized or non-floating draft fc.weight."
+                                )
+                            logger.warning(
+                                "Disabling automatic DFlash QuaRot adaptation "
+                                "because draft fc.weight is quantized/non-floating "
+                                "(dtype=%s).",
+                                loaded_weight.dtype,
+                            )
+                            self._dflash_quarot_config = None
+                        else:
+                            from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                                fold_dflash_quarot_fc,
+                            )
 
-                        loaded_weight = fold_dflash_quarot_fc(
-                            loaded_weight, quarot_config
-                        )
+                            loaded_weight = fold_dflash_quarot_fc(
+                                loaded_weight, quarot_config
+                            )
                 if resolved_name.startswith(domino_weights) and tuple(
                     loaded_weight.shape
                 ) != tuple(param.shape):
@@ -2084,16 +2115,33 @@ class DFlashDraftModel(nn.Module):
         """Loaders that bypass load_weights call this directly."""
         quarot_config = getattr(self, "_dflash_quarot_config", None)
         if quarot_config is not None:
-            from sglang.srt.hardware_backend.npu.dflash_quarot import (
-                load_dflash_quarot_matrix,
-            )
-
             fc_weight = self.fc.weight
-            self._quarot_q = load_dflash_quarot_matrix(
-                quarot_config,
-                device=fc_weight.device,
-                dtype=fc_weight.dtype,
-            )
+            if (
+                getattr(self, "_fc_is_quantized", False)
+                or not fc_weight.is_floating_point()
+            ):
+                if getattr(quarot_config, "mode", "auto") == "on":
+                    raise ValueError(
+                        "DFlash QuaRot correction does not support quantized "
+                        "or non-floating draft fc.weight."
+                    )
+                logger.warning(
+                    "Disabling automatic DFlash QuaRot adaptation because "
+                    "draft fc.weight is quantized/non-floating (dtype=%s).",
+                    fc_weight.dtype,
+                )
+                self._dflash_quarot_config = None
+                self._quarot_q = None
+            else:
+                from sglang.srt.hardware_backend.npu.dflash_quarot import (
+                    load_dflash_quarot_matrix,
+                )
+
+                self._quarot_q = load_dflash_quarot_matrix(
+                    quarot_config,
+                    device=fc_weight.device,
+                    dtype=fc_weight.dtype,
+                )
         self._checkpoint_loaded = True
         for layer in self.layers:
             if isinstance(layer.self_attn, DFlashMLAAttention):

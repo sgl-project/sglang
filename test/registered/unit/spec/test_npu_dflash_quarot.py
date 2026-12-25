@@ -715,6 +715,170 @@ class TestNpuDFlashQuaRot(CustomTestCase):
         self.assertTrue(torch.equal(model.unrotate_target_embeds(x), x))
         self.assertTrue(torch.equal(model.rotate_hidden_for_target_lm_head(x), x))
 
+    def test_uncached_hub_target_rotation_fetches_or_skips_in_auto_mode(self):
+        from huggingface_hub.utils import LocalEntryNotFoundError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # Hub target snapshot has cached shards, but optional/quarot.safetensors
+            # has not been downloaded into the snapshot yet.
+            target_snap = Path(tmp) / "target_snap_cached_shards"
+            target_snap.mkdir()
+            save_file(
+                {"dummy": torch.zeros((2, 2))},
+                str(target_snap / "model-00001-of-00001.safetensors"),
+            )
+
+            remote_target = Path(tmp) / "remote_target"
+            (remote_target / "optional").mkdir(parents=True)
+            q = _random_orthogonal(16, seed=61)
+            save_file(
+                {"global_rotation": q},
+                str(remote_target / "optional" / "quarot.safetensors"),
+            )
+
+            desc_explicit = {
+                "is_rot_used": True,
+                "optional": {
+                    "quarot": {
+                        "rotation_map": {
+                            "global_rotation": "optional/quarot.safetensors"
+                        }
+                    }
+                },
+            }
+            target_cfg = SimpleNamespace(
+                model_path="org/quarot-target-hub",
+                revision="rev-t",
+                hf_text_config=SimpleNamespace(hidden_size=16),
+            )
+            target_model = SimpleNamespace(
+                quant_config=SimpleNamespace(
+                    get_name=lambda: "modelslim",
+                    quant_description=desc_explicit,
+                )
+            )
+
+            # 1. Online: fetches the uncached target rotation artifact cleanly.
+            def fake_fetch_target(*, repo_id, filename, **kwargs):
+                dst = target_snap / filename
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes((remote_target / filename).read_bytes())
+                return str(dst)
+
+            with (
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(target_snap),
+                ),
+                patch(
+                    "huggingface_hub.hf_hub_download",
+                    side_effect=fake_fetch_target,
+                ) as mock_dl,
+            ):
+                cfg = build_dflash_quarot_config(
+                    device="npu:0",
+                    mode="auto",
+                    target_model_config=target_cfg,
+                    target_model=target_model,
+                    download_dir=str(Path(tmp) / "custom_cache"),
+                )
+            self.assertIsNotNone(cfg)
+            self.assertEqual(
+                Path(cfg.rotation_path),
+                (target_snap / "optional" / "quarot.safetensors").resolve(),
+            )
+            mock_dl.assert_called_once_with(
+                repo_id="org/quarot-target-hub",
+                filename="optional/quarot.safetensors",
+                revision="rev-t",
+                local_files_only=False,
+                cache_dir=str(Path(tmp) / "custom_cache"),
+            )
+
+            # 2. Offline/unavailable when uncached: auto skips instead of raising
+            # FileNotFoundError, while explicit mode="on" raises FileNotFoundError.
+            target_snap_offline = Path(tmp) / "target_snap_offline"
+            target_snap_offline.mkdir()
+            save_file(
+                {"dummy": torch.zeros((2, 2))},
+                str(target_snap_offline / "model-00001-of-00001.safetensors"),
+            )
+            with (
+                patch(
+                    "huggingface_hub.snapshot_download",
+                    return_value=str(target_snap_offline),
+                ),
+                patch(
+                    "huggingface_hub.hf_hub_download",
+                    side_effect=LocalEntryNotFoundError("offline"),
+                ),
+            ):
+                self.assertIsNone(
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="auto",
+                        target_model_config=target_cfg,
+                        target_model=target_model,
+                    )
+                )
+                with self.assertRaises(FileNotFoundError):
+                    build_dflash_quarot_config(
+                        device="npu:0",
+                        mode="on",
+                        target_model_config=target_cfg,
+                        target_model=target_model,
+                    )
+
+    def test_quantized_fc_draft_disables_auto_quarot_and_rejects_forced_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            h, k = 16, 2
+            q = _random_orthogonal(h, seed=83)
+            q_path = Path(tmp) / "quarot.safetensors"
+            save_file({"global_rotation": q}, str(q_path))
+
+            def _make_quant_fc_draft(mode: str):
+                model = DFlash2DraftModel.__new__(DFlash2DraftModel)
+                nn.Module.__init__(model)
+                model.config = SimpleNamespace(hidden_size=h)
+                model.target_hidden_size = h
+                model.num_context_features = k
+                model._fc_is_quantized = True
+                model.fc_tp_columns = None
+                model.use_hc = False
+                model.own_lm_head = None
+                model.corrector = None
+                model.mask_embedding = None
+                model._checkpoint_loaded = False
+                model._own_lm_head_loaded = False
+                model._ora_precision = None
+                model.projector_type = None
+                model.layers = nn.ModuleList()
+                model.fc = nn.Module()
+                model.fc.weight = nn.Parameter(
+                    torch.zeros((h, k * h), dtype=torch.int8),
+                    requires_grad=False,
+                )
+                model.register_buffer("_quarot_q", None, persistent=False)
+                model._dflash_quarot_config = DFlashQuaRotConfig(
+                    str(q_path), h, tmp, mode=mode
+                )
+                return model
+
+            int8_weight = torch.randint(-10, 10, (h, k * h), dtype=torch.int8)
+
+            # In auto mode: quantized INT8 fc.weight loads without raising, and
+            # QuaRot adaptation is cleanly disabled (no partial _quarot_q).
+            auto_model = _make_quant_fc_draft(mode="auto")
+            auto_model.load_weights([("fc.weight", int8_weight)])
+            self.assertIsNone(auto_model._dflash_quarot_config)
+            self.assertIsNone(auto_model._quarot_q)
+            self.assertTrue(torch.equal(auto_model.fc.weight.data, int8_weight))
+
+            # In explicit on mode: quantized fc.weight fails fast with ValueError.
+            on_model = _make_quant_fc_draft(mode="on")
+            with self.assertRaises(ValueError):
+                on_model.load_weights([("fc.weight", int8_weight)])
+
 
 if __name__ == "__main__":
     unittest.main()
