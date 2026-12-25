@@ -1703,9 +1703,9 @@ class IndexerKPool(MultiPlatformOp):
                         raise
                     _indexer_qpath.BROKEN = True
                     logger.warning("SGLANG_OPT_INDEXER_QPATH_FUSED disabled: %r", e)
-            if fuse_qpath:  # the Hadamard was deferred
-                query = rotate_activation(query)
-            q_fp8_, q_scale_ = act_quant(query, self.block_size, self.scale_fmt)
+            # the Hadamard was deferred when fuse_qpath; a new name keeps `query` a closure read
+            q = rotate_activation(query) if fuse_qpath else query
+            q_fp8_, q_scale_ = act_quant(q, self.block_size, self.scale_fmt)
             return q_fp8_, self._resolve_head_gate_weights(x, q_scale_, head_weights)
 
         pool = get_token_to_kv_pool()
