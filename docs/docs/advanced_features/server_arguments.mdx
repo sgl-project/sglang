@@ -641,7 +641,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-prefill-delayer`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable prefill delayer for DP attention to reduce idle time.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Delay prefill to align DP ranks or batch bursts. Requires `--pp-size` 1 on aggregate and prefill workers. Ignored on decode workers.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
@@ -671,7 +671,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--prefill-delayer-mode`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`legacy`: delay by slot / queue triggers inside the prefill adder. `coalesce`: negotiate once a pass after the waiting queue is ranked; hold prefill for `--prefill-decode-interval` passes after any DP rank prefilled (while decode exists), then until every rank has prefill work and the group's pending tokens fill `--prefill-delayer-fill-ratio` of the chunk, bounded by stall / TTFT / KV-pressure releases. In coalesce mode the delayer owns `--prefill-decode-interval`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`legacy` uses slot and queue triggers and requires overlap scheduling. `coalesce` negotiates once per pass, enforcing `--prefill-decode-interval` while decoding, then waiting for DP alignment and `--prefill-delayer-fill-ratio` subject to stall, TTFT and KV pressure limits. It also batches bursts on disaggregated prefill workers with `--pp-size` 1, early decode allocation and no optimistic prefill. Sparse arrivals may see higher TTFT.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`legacy`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>legacy</code>, <code>coalesce</code></td>
     </tr>

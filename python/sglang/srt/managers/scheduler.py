@@ -1720,11 +1720,6 @@ class Scheduler(
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
-        self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
-        self._prefill_decode_interval_remaining = 0
-        self.prefill_decode_interval_min_bs = (
-            get_schedule().prefill_decode_interval_min_bs
-        )
         uses_transformers_backend = (
             get_resolved_model_impl(self.model_config) == ModelImpl.TRANSFORMERS
         )
@@ -1857,6 +1852,12 @@ class Scheduler(
         )
 
     def init_prefill_delayer(self):
+        # A role switch may transfer interval ownership back from the coalescer.
+        self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
+        self._prefill_decode_interval_remaining = 0
+        self.prefill_decode_interval_min_bs = (
+            get_schedule().prefill_decode_interval_min_bs
+        )
         self.prefill_delayer: Optional[PrefillDelayer] = None
         self.prefill_bs_tracker = RecentPrefillBatchSizeTracker(
             window_size=envs.SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE.get()
@@ -1886,7 +1887,6 @@ class Scheduler(
                     # prefill flag; the scheduler-side deferral would skip its
                     # per-pass gather on some passes.
                     self.prefill_decode_interval = 0
-                    self._prefill_decode_interval_remaining = 0
 
     def init_priority_preemption(self):
         # NOTE: preemption is enabled by default for priority scheduling.
@@ -7412,8 +7412,8 @@ class Scheduler(
             # Held responses are released by polling, not by a socket event:
             # keep polling, and yield the GIL to the completion's worker.
             time.sleep(0)
-        else:
-            # sleep until next event
+        elif self.prefill_delayer is None or not self.prefill_delayer.is_holding:
+            # Even an empty DP rank must join the next gather during a hold.
             self.maybe_sleep_on_idle()
         self.metrics_reporter.record_scheduler_idle()
 

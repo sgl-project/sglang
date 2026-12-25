@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from sglang.srt import runtime_context as rc  # noqa: E402
+from sglang.srt.configs.model_config import ModelImpl
 from sglang.srt.disaggregation import role_switch  # noqa: E402
 from sglang.srt.disaggregation.mode import DisaggregationMode  # noqa: E402
 from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
@@ -19,6 +20,7 @@ from sglang.srt.managers.scheduler_components.request_list import (  # noqa: E40
 )
 from sglang.srt.server_args import ServerArgs  # noqa: E402
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
@@ -27,6 +29,131 @@ def _switch_role(scheduler, role, **options):
     return Scheduler.handle_pd_role_switch(
         scheduler, PdRoleSwitchReqInput(new_role=role, **options)
     )
+
+
+class _DelayerScheduler:
+    """Idle PD worker with real role lookup, teardown and delayer initialization."""
+
+    disaggregation_mode = Scheduler.disaggregation_mode
+    init_prefill_delayer = Scheduler.init_prefill_delayer
+    _abort_chunked = Scheduler._abort_chunked
+
+    def __init__(self, server_args):
+        self.server_args = server_args
+        self._pd_role_switch_in_progress = False
+        self._pd_role_switch_unhealthy = False
+        self._event_loop_should_restart = False
+        self.disagg_decode_prealloc_queue = object()
+        self.disable_radix_cache = True
+        self.gc_controller = MagicMock()
+        self.tp_worker = MagicMock()
+        self.init_disaggregation = MagicMock()
+        self.model_config = SimpleNamespace(
+            _resolved_model_impl=ModelImpl.SGLANG, is_multimodal=False
+        )
+        self.max_prefill_tokens = rc.get_schedule().max_prefill_tokens
+        Scheduler.init_chunked_prefill(self)
+        self.metrics_reporter = SimpleNamespace(enable_metrics=False)
+        self.init_prefill_delayer()
+
+    def is_fully_idle(self):
+        return True
+
+    def request_lists(self):
+        return {}
+
+
+class TestPrefillDelayerRoleSwitch(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(
+            patch.object(role_switch.CommonKVReceiver, "close_all_sockets")
+        )
+
+    def test_incompatible_prefill_preserves_decode_worker(self):
+        """Preflight and live switches must reject before releasing decode resources."""
+        for mode, pp_size, max_tokens, reason in (
+            ("legacy", 1, 1024, "requires overlap scheduling"),
+            ("coalesce", 2, 1024, "requires --pp-size 1"),
+            ("legacy", 2, 1024, "requires --pp-size 1"),
+            ("coalesce", 1, 0, "positive prefill token budget"),
+            ("coalesce", 1, -1, "positive prefill token budget"),
+        ):
+            for prepare_only in (True, False):
+                with (
+                    self.subTest(
+                        mode=mode,
+                        pp_size=pp_size,
+                        max_tokens=max_tokens,
+                        prepare_only=prepare_only,
+                    ),
+                    published_topology(
+                        disaggregation_mode="decode",
+                        enable_pd_role_switch=True,
+                        enable_prefill_delayer=True,
+                        prefill_delayer_mode=mode,
+                        disable_overlap_schedule=True,
+                        pp_size=pp_size,
+                        chunked_prefill_size=-1,
+                        max_prefill_tokens=max_tokens,
+                    ) as args,
+                    rc.get_parallel().override(
+                        tp_group=SimpleNamespace(cpu_group=None)
+                    ),
+                ):
+                    s = _DelayerScheduler(args)
+                    queue = s.disagg_decode_prealloc_queue
+                    result = _switch_role(s, "prefill", prepare_only=prepare_only)
+                    self.assertIs(s.disagg_decode_prealloc_queue, queue)
+                    self.assertFalse(result.success)
+                    self.assertTrue(result.safe_to_restore)
+                    self.assertIn(reason, result.message)
+                    self.assertEqual(s.disaggregation_mode, DisaggregationMode.DECODE)
+                    self.assertFalse(s._pd_role_switch_unhealthy)
+                    self.assertFalse(s._event_loop_should_restart)
+
+    def test_coalescing_follows_role_switches(self):
+        """A new prefill role owns the interval, while decode has no delayer."""
+        with (
+            published_topology(
+                disaggregation_mode="decode",
+                enable_pd_role_switch=True,
+                enable_prefill_delayer=True,
+                prefill_delayer_mode="coalesce",
+                disable_overlap_schedule=True,
+                chunked_prefill_size=-1,
+                max_prefill_tokens=1024,
+                prefill_delayer_stall_ticks=1,
+                prefill_decode_interval=2,
+            ) as args,
+            rc.get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)),
+            patch(
+                "sglang.srt.managers.prefill_delayer.all_gather_single",
+                lambda output, local, group: output.copy_(local),
+            ),
+        ):
+            s = _DelayerScheduler(args)
+            for role in ("prefill", "decode", "prefill"):
+                result = _switch_role(s, role)
+                self.assertTrue(result.success, result.message)
+                if role == "decode":
+                    self.assertIsNone(s.prefill_delayer)
+                    self.assertEqual(s.prefill_decode_interval, 2)
+                    continue
+                self.assertIsNotNone(s.prefill_delayer)
+                self.assertEqual(s.prefill_decode_interval, 0)
+                decision = s.prefill_delayer.negotiate_coalesce(
+                    local_prefillable=True,
+                    running_batch=0,
+                    pending_tokens=100,
+                    waiting_queue_len=1,
+                    partial=False,
+                    token_usage=0.0,
+                )
+                self.assertEqual(
+                    (decision.output_allow, decision.output_reason),
+                    (False, "fill_wait"),
+                )
 
 
 class TestHandlePdRoleSwitch(unittest.TestCase):

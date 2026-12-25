@@ -4,6 +4,7 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.prefill_delayer import PrefillDelayer
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -33,6 +34,104 @@ def _all_gather_over_tp(output, local, group=None):
 
 
 class TestPrefillDelayerGather(CustomTestCase):
+    def _negotiate(
+        self, *, rank=0, partial=False, kv_high=False, non_overlap=False, **cfg
+    ):
+        tp_group = SimpleNamespace(
+            cpu_group=object(), device_group=object(), device="cpu"
+        )
+
+        def gather(output, local, group):
+            self.assertIs(group, tp_group.cpu_group)
+            self.assertEqual(local.device.type, "cpu")
+            rows = output.view(get_parallel().tp_size, local.numel())
+            rows.copy_(local)
+            if partial or kv_high:
+                # In the two-rank scenarios only rank 1 signals a release.
+                rows[1 - rank, 4:] = (
+                    torch.tensor([partial, kv_high]) if rank == 0 else 0
+                )
+
+        with (
+            published_topology(
+                ranks=dict(world_rank=rank),
+                pp_size=1,
+                disaggregation_mode="prefill",
+                enable_prefill_delayer=True,
+                prefill_delayer_mode="coalesce",
+                disable_overlap_schedule=non_overlap,
+                **cfg,
+            ),
+            get_parallel().override(tp_group=tp_group),
+            envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.override(
+                non_overlap
+            ),
+            patch("sglang.srt.managers.prefill_delayer.all_gather_single", gather),
+        ):
+            delayer = PrefillDelayer(
+                max_delay_passes=4, token_usage_low_watermark=None, chunk_tokens=1024
+            )
+            result = delayer.negotiate_coalesce(
+                local_prefillable=True,
+                running_batch=0,
+                pending_tokens=100,
+                waiting_queue_len=1,
+                partial=rank == 1 and partial,
+                token_usage=0.9 if rank == 1 and kv_high else 0.0,
+            )
+            return result.output_allow, result.output_reason
+
+    def test_non_overlap_prefill_uses_cpu_gather(self):
+        """Even with overlap NCCL enabled, a non-overlap worker can hold on CPU."""
+        self.assertEqual(
+            self._negotiate(tp_size=2, non_overlap=True), (False, "fill_wait")
+        )
+
+    def test_legacy_still_requires_overlap(self):
+        """Non-overlap workers must opt into coalescing to use the delayer."""
+        with (
+            published_topology(
+                disable_overlap_schedule=True, prefill_delayer_mode="legacy"
+            ),
+            get_parallel().override(tp_group=SimpleNamespace(cpu_group=None)),
+            self.assertRaisesRegex(AssertionError, "legacy mode"),
+        ):
+            PrefillDelayer(max_delay_passes=4, token_usage_low_watermark=None)
+
+    def test_disagg_prefill_holds_across_topologies(self):
+        """A prefill-only group can wait for a burst without any running decode."""
+        for name, topology in TOPOLOGIES.items():
+            with self.subTest(name):
+                self.assertEqual(self._negotiate(**topology), (False, "fill_wait"))
+
+    def test_disagg_prefill_dp_release(self):
+        """Both ranks must release when only one has a continuation or high KV."""
+        for reason in ("partial", "kv_high"):
+            for rank in (0, 1):
+                with self.subTest(reason=reason, rank=rank):
+                    decision = self._negotiate(
+                        tp_size=2,
+                        attn_dp_size=2,
+                        rank=rank,
+                        partial=reason == "partial",
+                        kv_high=reason == "kv_high",
+                    )
+                    self.assertEqual(decision, (True, reason))
+
+    def test_bootstrap_policies_skip_coalescing(self):
+        """Optimistic prefill and deferred allocation must not wait for a burst."""
+        for attempts, policy in (
+            (1, "early"),
+            (0, "prefill_start"),
+            (0, "prefill_complete"),
+        ):
+            with self.subTest(policy=policy):
+                decision = self._negotiate(
+                    optimistic_prefill_attempts=attempts,
+                    disaggregation_decode_allocation_policy=policy,
+                )
+                self.assertEqual(decision, (True, "no_decode"))
+
     def test_gather_returns_the_first_rank_of_each_dp_group(self):
         for name, topology in TOPOLOGIES.items():
             with (

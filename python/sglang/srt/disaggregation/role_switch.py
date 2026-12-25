@@ -18,7 +18,13 @@ from sglang.srt.managers.scheduler_components.request_list import (
     ListKind,
     assert_empty,
 )
-from sglang.srt.runtime_context import get_context, get_device, get_disagg
+from sglang.srt.runtime_context import (
+    get_context,
+    get_device,
+    get_disagg,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.utils import get_available_gpu_memory
 
 if TYPE_CHECKING:
@@ -144,6 +150,8 @@ def handle_pd_role_switch(
             scheduler.gc_controller.on_cache_reset()
             get_context().override("role_switch.flip", disaggregation_mode=new_role)
             scheduler.init_disaggregation()
+            if get_schedule().enable_prefill_delayer:
+                scheduler.init_prefill_delayer()
         except Exception as e:
             scheduler._pd_role_switch_unhealthy = True
             logger.critical(
@@ -186,6 +194,15 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
     """
     sa = scheduler.server_args
     km = _current_kv_manager(scheduler)
+    schedule = get_schedule()
+    # Decode ignores the delayer flag. Check it before tearing down decode.
+    will_enable_delayer = new_role == "prefill" and schedule.enable_prefill_delayer
+    invalid_coalesce_budget = False
+    if will_enable_delayer and schedule.prefill_delayer_mode == "coalesce":
+        # Use the same effective chunk size as Scheduler.init_prefill_delayer.
+        chunk_tokens = scheduler.chunked_prefill_size or scheduler.max_prefill_tokens
+        invalid_coalesce_budget = chunk_tokens is None or chunk_tokens <= 0
+
     # (failed?, safe to restore routing?, lazy message)
     checks = (
         (
@@ -214,6 +231,28 @@ def _reject_reason(scheduler: Scheduler, new_role: str) -> Optional[Tuple[str, b
             scheduler.disaggregation_mode == DisaggregationMode.NULL,
             True,
             lambda: "instance is not running in PD disaggregation mode",
+        ),
+        (
+            will_enable_delayer and get_parallel().pp_size > 1,
+            True,
+            lambda: "--enable-prefill-delayer requires --pp-size 1",
+        ),
+        (
+            will_enable_delayer
+            and schedule.prefill_delayer_mode != "coalesce"
+            and schedule.disable_overlap_schedule,
+            True,
+            lambda: (
+                "--enable-prefill-delayer in legacy mode requires overlap scheduling"
+            ),
+        ),
+        (
+            invalid_coalesce_budget,
+            True,
+            lambda: (
+                "--prefill-delayer-mode coalesce requires a positive prefill token "
+                "budget from --chunked-prefill-size or --max-prefill-tokens"
+            ),
         ),
         (
             km is not None and not km.supports_role_switch,

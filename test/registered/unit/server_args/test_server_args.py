@@ -4339,6 +4339,7 @@ class TestPipelineParallelCompat(CustomTestCase):
             speculative_algorithm=None,
             enable_multi_layer_eagle=False,
             disaggregation_mode="prefill",
+            enable_prefill_delayer=False,
             min_free_slots_delay=None,
             scheduler_recv_interval=1,
             enable_return_routed_experts=False,
@@ -4349,6 +4350,22 @@ class TestPipelineParallelCompat(CustomTestCase):
     def test_overlap_schedule_must_be_off(self):
         with self.assertRaisesRegex(AssertionError, "overlap schedule"):
             check_pipeline_parallel_compat(self._cfg(disable_overlap_schedule=False))
+
+    def test_prefill_delayer_only_ignored_on_decode(self):
+        """Pipeline stages cannot negotiate prefill independently. Decode skips it."""
+        for mode in ("null", "prefill"):
+            with (
+                self.subTest(mode=mode),
+                self.assertRaisesRegex(
+                    ValueError, "--enable-prefill-delayer requires --pp-size 1"
+                ),
+            ):
+                check_pipeline_parallel_compat(
+                    self._cfg(enable_prefill_delayer=True, disaggregation_mode=mode)
+                )
+        check_pipeline_parallel_compat(
+            self._cfg(enable_prefill_delayer=True, disaggregation_mode="decode")
+        )
 
     def test_scheduler_recv_interval_must_be_one(self):
         with self.assertRaisesRegex(AssertionError, "--scheduler-recv-interval"):

@@ -332,6 +332,11 @@ def check_pipeline_parallel_compat(cfg: Any) -> None:
     assert cfg.disable_overlap_schedule, (
         "Pipeline parallelism is not compatible with overlap schedule"
     )
+    if cfg.enable_prefill_delayer and cfg.disaggregation_mode != "decode":
+        raise ValueError(
+            "--enable-prefill-delayer requires --pp-size 1 because "
+            "prefill decisions are not synchronized across pipeline stages."
+        )
     if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
         assert cfg.disaggregation_mode == "prefill", (
             f"Pipeline parallel {cfg.speculative_algorithm} requires "

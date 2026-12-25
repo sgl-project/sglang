@@ -25,7 +25,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -265,6 +265,55 @@ class TestPrefillDecodeIntervalMinBsCollectives(CustomTestCase):
         # ranks count the same delayed pass.
         self.assertEqual(ranks[1].admitted, [])
         self.assertEqual([d._curr_state.delayed_count for d in delayers], [1, 1])
+        self.assertTrue(all(d.is_holding for d in delayers))
+        self._run_round_after_extend(ranks, running_sizes=[3, 3])
+        self.assertFalse(any(d.is_holding for d in delayers))
+
+    def test_idle_peer_polls_until_coalescing_releases(self):
+        """An empty rank must rejoin the next gather without waiting for input."""
+        with (
+            get_schedule().override(prefill_delayer_mode="coalesce"),
+            get_disagg().override(disaggregation_mode="prefill"),
+        ):
+            delayers = [
+                PrefillDelayer(4, None, chunk_tokens=1024, decode_interval=1)
+                for _ in range(2)
+            ]
+        scheduler = Mock(prefill_delayer=delayers[0], enable_unified_memory=False)
+        scheduler.is_fully_idle.return_value = True
+        scheduler.deferred_responses.has_pending.return_value = False
+        decisions = [None, None]
+
+        def step(rank, ready, running):
+            decisions[rank] = delayers[rank].negotiate_coalesce(
+                local_prefillable=ready,
+                running_batch=running,
+                pending_tokens=100 if ready else 0,
+                waiting_queue_len=int(ready),
+                partial=False,
+                token_usage=0.0,
+            )
+
+        for delayer in delayers:
+            delayer.arm_decode_interval()
+        for reason, local, peer, running, holding in (
+            ("interval", False, True, 1, True),
+            ("align", False, True, 0, True),
+            ("fill_wait", True, True, 0, True),
+            ("", False, False, 0, False),
+        ):
+            with self.subTest(reason=reason):
+                errors = self.group.run(
+                    [lambda: step(0, local, 0), lambda: step(1, peer, running)]
+                )
+                self.assertEqual(errors, [None, None])
+                self.assertEqual([d.output_reason for d in decisions], [reason] * 2)
+                if not local:
+                    sleeps = []
+                    scheduler.maybe_sleep_on_idle = lambda: sleeps.append("idle")
+                    Scheduler.on_idle.__wrapped__(scheduler)
+                    self.assertEqual(sleeps, [] if holding else ["idle"])
+                self.assertEqual([d.is_holding for d in delayers], [holding] * 2)
 
     def test_min_bs_zero_ranks_defer_together_without_delayer_gather(self):
         ranks = [

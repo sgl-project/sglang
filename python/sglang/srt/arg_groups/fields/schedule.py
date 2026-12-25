@@ -278,7 +278,9 @@ class Schedule(msgspec.Struct):
     # Prefill delayer
     # -------------------------------------------------------------------------
     enable_prefill_delayer: A[
-        bool, "Enable prefill delayer for DP attention to reduce idle time."
+        bool,
+        "Delay prefill to align DP ranks or batch bursts. Requires --pp-size 1 "
+        "on aggregate and prefill workers. Ignored on decode workers.",
     ] = False
     prefill_delayer_max_delay_passes: A[
         int,
@@ -318,13 +320,12 @@ class Schedule(msgspec.Struct):
         str,
         Arg(
             help=(
-                "'legacy': delay by slot / queue triggers inside the prefill adder. "
-                "'coalesce': negotiate once a pass after the waiting queue is ranked; "
-                "hold prefill for --prefill-decode-interval passes after any DP rank "
-                "prefilled (while decode exists), then until every rank has prefill "
-                "work and the group's pending tokens fill --prefill-delayer-fill-ratio "
-                "of the chunk, bounded by stall / TTFT / KV-pressure releases. "
-                "In coalesce mode the delayer owns --prefill-decode-interval."
+                "'legacy' uses slot and queue triggers and requires overlap scheduling. "
+                "'coalesce' negotiates once per pass, enforcing --prefill-decode-interval "
+                "while decoding, then waiting for DP alignment and --prefill-delayer-fill-ratio "
+                "subject to stall, TTFT and KV pressure limits. It also batches bursts "
+                "on disaggregated prefill workers with --pp-size 1, early decode "
+                "allocation and no optimistic prefill. Sparse arrivals may see higher TTFT."
             ),
             choices=["legacy", "coalesce"],
         ),

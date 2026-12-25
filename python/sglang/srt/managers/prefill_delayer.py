@@ -10,6 +10,7 @@ import torch
 from sglang.srt.distributed.utils import all_gather_single
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
+    get_disagg,
     get_parallel,
     get_schedule,
 )
@@ -97,6 +98,7 @@ class CoalesceParams:
     fill_ratio: float = 0.9
     stall_ticks: int = 10
     ttft_ticks: int = 200
+    coalesce_disagg_prefill: bool = False
 
     @property
     def partial_ticks(self) -> int:
@@ -162,7 +164,10 @@ def decide_coalesce(
     if remaining > 0 and running_decode > 0:
         return hold("interval", count=False)
     if running_decode == 0:
-        return fire("no_decode")
+        if not params.coalesce_disagg_prefill or group_queue == 0:
+            return fire("no_decode")
+        if any(partial):
+            return fire("partial")
     if any(k and f for k, f in zip(kv_high, prefillable)):
         return fire("kv_high")
     if state.hold_ticks >= params.ttft_ticks:
@@ -217,10 +222,16 @@ class PrefillDelayer:
         self.attn_dp_enabled = parallel.attn_dp_enabled
         dp_size_dim = self.num_dp_ranks if self.attn_dp_enabled else 1
 
-        # As the DP-attention all-gather does when the env flag is on, ride the
-        # NCCL device group on `device` instead of gloo on CPU. Overlap
-        # scheduling is always on here (asserted below).
-        use_nccl = envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
+        schedule = get_schedule()
+        self.coalesce = schedule.prefill_delayer_mode == "coalesce"
+        assert self.coalesce or not schedule.disable_overlap_schedule, (
+            "To use PrefillDelayer in legacy mode, disable_overlap_schedule must be False."
+        )
+        # Gather on CPU unless the overlap scheduler opts into NCCL.
+        use_nccl = (
+            not schedule.disable_overlap_schedule
+            and envs.SGLANG_NCCL_ALL_GATHER_IN_OVERLAP_SCHEDULER_SYNC_BATCH.get()
+        )
         tp_group = parallel.tp_group
         if use_nccl:
             self._gather_group = tp_group.device_group
@@ -242,13 +253,19 @@ class PrefillDelayer:
         self._metrics_collector = metrics_collector
 
         self._curr_state: Optional[_State] = None
+        self._holding = False
         self.skip_first_delayer = True
 
-        schedule = get_schedule()
-        self.coalesce = schedule.prefill_delayer_mode == "coalesce"
         if self.coalesce:
             assert chunk_tokens is not None and chunk_tokens > 0, (
                 "--prefill-delayer-mode coalesce needs a chunked prefill size"
+            )
+            disagg = get_disagg()
+            coalesce_disagg_prefill = (
+                disagg.disaggregation_mode == "prefill"
+                and parallel.pp_size == 1
+                and disagg.optimistic_prefill_attempts == 0
+                and disagg.disaggregation_decode_allocation_policy == "early"
             )
             self._coalesce_params = CoalesceParams(
                 dp_size=dp_size_dim,
@@ -257,6 +274,7 @@ class PrefillDelayer:
                 fill_ratio=schedule.prefill_delayer_fill_ratio,
                 stall_ticks=schedule.prefill_delayer_stall_ticks,
                 ttft_ticks=schedule.prefill_delayer_ttft_ticks,
+                coalesce_disagg_prefill=coalesce_disagg_prefill,
             )
             self._kv_high_watermark = schedule.prefill_delayer_kv_high_watermark
             self._coalesce_state = CoalesceState()
@@ -269,9 +287,10 @@ class PrefillDelayer:
             )
             logger.info(f"PrefillDelayer coalesce mode: {self._coalesce_params}")
 
-        assert not get_schedule().disable_overlap_schedule, (
-            "To use PrefillDelayer, disable_overlap_schedule must be False."
-        )
+    @property
+    def is_holding(self) -> bool:
+        """The last negotiation held prefill, including uncounted interval passes."""
+        return self._holding
 
     def _negotiate_should_allow_prefill(
         self,
@@ -292,6 +311,7 @@ class PrefillDelayer:
             waiting_queue_len=waiting_queue_len,
         )
         self._curr_state = out.next_state
+        self._holding = not out.output_allow
         return out
 
     # (Almost) pure function, do not modify self state
@@ -554,6 +574,7 @@ class PrefillDelayer:
             kv_high=cols[5],
         )
         self._coalesce_armed = False
+        self._holding = not allow
         return _NegotiateOutput(
             next_state=None,
             input_estimation="coalesce",

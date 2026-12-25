@@ -206,6 +206,7 @@ def test_held_responses_do_not_change_idle_state():
 @pytest.mark.parametrize("state", ["batch", "busy", "idle", "paused"])
 def test_scheduler_polls_until_a_held_response_completes(state):
     scheduler = MagicMock()
+    scheduler.prefill_delayer = None
     scheduler.output_streamer = _scheduler().output_streamer
     scheduler.deferred_responses = DeferredResponses(
         output_streamer=scheduler.output_streamer,
