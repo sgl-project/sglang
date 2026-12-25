@@ -3,10 +3,13 @@ switch (model, architecture, determinism, DCP, KV and model dtypes) and the per-
 rule (gated decode only, at every batch size)."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
 
+from sglang.srt.configs.inkling2 import INKLING2_ARCHS
+from sglang.srt.layers.attention import triton_backend_hip
 from sglang.srt.layers.attention.triton_backend_hip import (
     should_use_split_decode,
     takes_split_decode,
@@ -46,6 +49,38 @@ def test_should_use_split_decode():
     assert _enabled(kv_cache_dtype=torch.float16) is False
     # one dtype, but not 16-bit: a float32 model with its float32 cache
     assert _enabled(kv_cache_dtype=torch.float32, model_dtype=torch.float32) is False
+
+
+def _init_switch(arch, **runner_dtypes):
+    """use_split_decode as init_inkling2_state sets it on gfx950, for a runner of the
+    given architecture (with only the dtypes given) and a backend with the fields it
+    reads."""
+    backend = SimpleNamespace(
+        use_mla=False,
+        enable_deterministic=False,
+        static_kv_splits=False,
+        split_tile_size=None,
+        max_kv_splits=8,
+        dcp_size=1,
+        window_lengths={},
+    )
+    runner = SimpleNamespace(
+        is_draft_worker=False,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[arch])),
+        **runner_dtypes,
+    )
+    with patch.object(triton_backend_hip, "is_gfx95_supported", return_value=True):
+        triton_backend_hip.init_inkling2_state(backend, runner, max_bs=4)
+    return backend.use_split_decode
+
+
+def test_init_switch_reads_the_dtypes_only_for_inkling2():
+    """Other runners need not carry kv_cache_dtype / dtype: DSpark's TritonAttnBackend
+    stand-ins build without them."""
+    assert _init_switch("DSparkDraftModel") is False
+    bf16 = dict(kv_cache_dtype=torch.bfloat16, dtype=torch.bfloat16)
+    assert _init_switch(INKLING2_ARCHS[0], **bf16) is True
+    assert _init_switch(INKLING2_ARCHS[0], **bf16 | dict(dtype=torch.float16)) is False
 
 
 @pytest.mark.parametrize("window", [None, -1, 512])

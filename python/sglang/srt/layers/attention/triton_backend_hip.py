@@ -122,8 +122,10 @@ def init_inkling2_state(backend, model_runner, max_bs) -> None:
         # KV splits of 32 keys, up to 128 per request (swept on MI350X)
         backend.decode_split_min_tokens = _DECODE_SPLIT_MIN_TOKENS
         backend.max_kv_splits = max(backend.max_kv_splits, _DECODE_SPLIT_MAX)
-    backend.use_split_decode = should_use_split_decode(
-        is_inkling2=arch.startswith(INKLING2_ARCHS),
+    is_inkling2 = arch.startswith(INKLING2_ARCHS)
+    # only Inkling2 reads the runner's dtypes: other runners need not carry them
+    backend.use_split_decode = is_inkling2 and should_use_split_decode(
+        is_inkling2=is_inkling2,
         is_gfx95=is_gfx95_supported(),
         deterministic=backend.enable_deterministic,
         dcp_size=backend.dcp_size,
