@@ -61,7 +61,9 @@ def output_rank_video_path(
         return None
     save_file_path = batch.output_file_path(1, 0)
     if device is not None:
-        from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+        from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+            CudaVideoEncoder,
+        )
 
         if not CudaVideoEncoder.can_open(
             save_file_path,

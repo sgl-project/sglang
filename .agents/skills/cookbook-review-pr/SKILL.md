@@ -32,7 +32,7 @@ than restating.
 - A cookbook PR should only touch: `docs/src/snippets/configs/<vendor>/*.jsx`
   (config + benchmarks), `docs/cookbook/**/*.mdx`, `docs/docs.json`,
   `docs/src/snippets/cookbook/model-index.jsx` (generated),
-  `docs/cookbook/<category>/intro.mdx` (vendor card), `docs/cards/logos/<vendor>.png`
+  `docs/src/snippets/cookbook/provider-marks.jsx` and `docs/cards/providers/*`
   (new vendor only). Flag stray files (`settings.local.json`, lockfiles, IDE configs).
 - Pages must be `.mdx`, not `.md`. Files end with a trailing newline. Check commit history
   for unrelated commits accidentally included.
@@ -208,10 +208,10 @@ Skip this section for a wrapped-legacy config (§2) — its commands come from
 - New page → `docs/docs.json` updated: under the right vendor group inside
   `navigation` → Cookbook → Autoregressive Models, root-relative, **no `.mdx`**:
   `cookbook/<category>/<Vendor>/<Model>`.
-- Homepage `<Card href>` in `docs/cookbook/<category>/intro.mdx` points to the vendor's
-  flagship; new vendors get a new `<Card>` + a logo at `docs/cards/logos/<vendor>.png` —
-  **940×525 RGBA transparent, icon-only (no wordmark)**, lowercase filename, tracked via
-  `git add -f` (`*.png` is gitignored repo-wide). Card order matches the `docs.json` nav order.
+- Category overviews (`docs/cookbook/autoregressive/intro.mdx`, `docs/cookbook/diffusion/intro.mdx`)
+  render from `model-index.jsx` and `provider-marks.jsx`. New vendors register their transparent mark
+  in `docs/src/snippets/cookbook/provider-marks.jsx` with artwork under `docs/cards/providers/`
+  (track PNGs via `git add -f` since `*.png` is gitignored repo-wide).
 - Don't change `docs/cookbook/intro.mdx` for individual model adds (top-level only).
 
 ### 9. Links & factual

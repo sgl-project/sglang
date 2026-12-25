@@ -48,19 +48,17 @@ class _StreamEncoderUnavailableError(RuntimeError):
 
 # ---------------------------------------------------------------------------
 # Isolated media-encoder adapter
-#
-# On `main` these helpers live in `runtime/entrypoints/utils.py` and
-# `runtime/postprocess/nvenc_video_encoder.py`. Once #59725 lands
-# (`runtime/postprocess/video/`), update only this adapter block.
 # ---------------------------------------------------------------------------
 def _get_cuda_video_encoder_cls():
-    from sglang.multimodal_gen.runtime.entrypoints.utils import CudaVideoEncoder
+    from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
+        CudaVideoEncoder,
+    )
 
     return CudaVideoEncoder
 
 
 def _get_nvenc_video_encoder_cls():
-    from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+    from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
         NvencVideoEncoder,
     )
 
@@ -68,7 +66,7 @@ def _get_nvenc_video_encoder_cls():
 
 
 def _mux_audio_into_mp4(**kwargs) -> None:
-    from sglang.multimodal_gen.runtime.entrypoints.utils import (
+    from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
         _maybe_mux_audio_into_mp4,
     )
 

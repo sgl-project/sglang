@@ -867,7 +867,7 @@ def test_encode_while_decoding_probe_open_spawns_no_thread(tmp_path):
     fake_encoder = Mock()
     stream = EncodeWhileDecoding(save_path, req, use_nvenc=False)
     with patch(
-        "sglang.multimodal_gen.runtime.entrypoints.utils.CudaVideoEncoder.open",
+        "sglang.multimodal_gen.runtime.postprocess.video.encoder.CudaVideoEncoder.open",
         return_value=fake_encoder,
     ) as open_cuda:
         assert stream._open(torch.zeros((3, 2, 8, 8))) is fake_encoder
