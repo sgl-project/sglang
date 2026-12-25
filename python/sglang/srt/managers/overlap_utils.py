@@ -253,15 +253,29 @@ class ConfidenceRelay(msgspec.Struct):
         )
         if _is_cuda or _is_npu:
             depth = CONFIDENCE_RELAY_RING_DEPTH
-            self.conf_ring = torch.empty(
-                (depth, self.req_pool_size, gamma),
-                dtype=torch.float32,
-                pin_memory=True,
-            )
-            self.gen_ring = torch.zeros((depth, self.req_pool_size), dtype=torch.int64)
-            self.copy_done = [
-                torch.get_device_module(self.device).Event() for _ in range(depth)
-            ]
+            try:
+                self.conf_ring = torch.empty(
+                    (depth, self.req_pool_size, gamma),
+                    dtype=torch.float32,
+                    pin_memory=True,
+                )
+            except (torch.OutOfMemoryError, RuntimeError):
+                if not _is_npu:
+                    raise
+                logger.warning(
+                    "NPU pinned host allocation failed for ConfidenceRelay; "
+                    "falling back to pageable D2H sync."
+                )
+                self.conf_ring = None
+                self.gen_ring = None
+                self.copy_done = None
+            else:
+                self.gen_ring = torch.zeros(
+                    (depth, self.req_pool_size), dtype=torch.int64
+                )
+                self.copy_done = [
+                    torch.get_device_module(self.device).Event() for _ in range(depth)
+                ]
 
     def scatter(self, indices: torch.Tensor, confidence: torch.Tensor) -> None:
         if not self.initialized:
@@ -275,7 +289,12 @@ class ConfidenceRelay(msgspec.Struct):
         self.confidence_buf[indices] = confidence.to(self.confidence_buf.dtype)
 
     def issue_ring_copy(self, *, stream, publish_ready) -> None:
-        if not self.initialized or stream is None or publish_ready is None:
+        if (
+            not self.initialized
+            or stream is None
+            or publish_ready is None
+            or self.conf_ring is None
+        ):
             return
         slot = self.ring_pos % CONFIDENCE_RELAY_RING_DEPTH
         stream.wait_event(publish_ready)
@@ -297,7 +316,7 @@ class ConfidenceRelay(msgspec.Struct):
         if fi is None or fi.shape[0] == 0:
             return None
 
-        if stream is None or publish_ready is None:
+        if stream is None or publish_ready is None or self.conf_ring is None:
             idx = batch.req_pool_indices
             idx_cpu = batch.req_pool_indices_cpu
             return ResolvedConfidence(
@@ -365,12 +384,23 @@ class FutureMap:
         # CUDA and NPU update the pinned seq-lens mirror after publish
         # on a private D2H stream, independently of the schedule stream.
         if _is_cuda or _is_npu:
-            self.new_seq_lens_cpu_pinned = torch.empty(
-                (self.req_pool_size,), dtype=torch.int64, pin_memory=True
-            )
-            self.fwd_prepare_d2h_stream = torch.get_device_module(self.device).Stream(
-                priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
-            )
+            try:
+                self.new_seq_lens_cpu_pinned = torch.empty(
+                    (self.req_pool_size,), dtype=torch.int64, pin_memory=True
+                )
+            except (torch.OutOfMemoryError, RuntimeError):
+                if not _is_npu:
+                    raise
+                logger.warning(
+                    "NPU pinned host allocation failed for FutureMap; "
+                    "falling back to pageable D2H sync."
+                )
+                self.new_seq_lens_cpu_pinned = None
+                self.fwd_prepare_d2h_stream = None
+            else:
+                self.fwd_prepare_d2h_stream = torch.get_device_module(
+                    self.device
+                ).Stream(priority=envs.SGLANG_PLB_STREAM_PRIORITY.get())
         else:
             self.new_seq_lens_cpu_pinned = None
             self.fwd_prepare_d2h_stream = None

@@ -317,16 +317,19 @@ def _video_frames(
             selected = torch.linspace(0, total - 1, requested).long().tolist()
         else:
             selected = list(range(total))
-        frames = [video[index] for index in selected]
-        # VideoDecoderWrapper returns HWC even for CUDA tensors. Preserve that
-        # contract instead of guessing from heights that can be 1, 3, or 4.
+        # VideoDecoderWrapper returns NHWC even for CUDA tensors. Batch sampled
+        # indices in a single pass via get_frames_at() so fallback readers
+        # (PyAV / decord) do not reopen and decode from frame 0 per sample.
         if isinstance(video, VideoDecoderWrapper):
+            batch = video.get_frames_at(selected)
             frames = [
                 _image_to_uint8(
-                    frame, keep_device=config.use_gpu_preprocess, channel_last=True
+                    batch[i], keep_device=config.use_gpu_preprocess, channel_last=True
                 )
-                for frame in frames
+                for i in range(len(selected))
             ]
+        else:
+            frames = [video[index] for index in selected]
         source_indices = list(selected)
         while len(frames) < factor:
             frames.append(frames[-1])
