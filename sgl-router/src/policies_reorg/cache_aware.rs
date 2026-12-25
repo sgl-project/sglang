@@ -108,7 +108,7 @@ pub struct ColdReservation {
 }
 
 impl ColdReservation {
-    /// The DP rank `cold_striped` chose, when pod and rank stripe together.
+    /// The DP rank whose guard is held, when the pick striped ranks.
     pub fn dp_rank(&self) -> Option<u32> {
         self.rank.as_ref().map(|(rank, _)| *rank)
     }
@@ -290,7 +290,7 @@ impl CacheAwarePolicy {
     /// replicas stripe a cold burst deterministically instead of colliding.
     ///
     /// When `allow_dp_striping` is true and every engine in `pool` has uniform
-    /// `dp_ranks() > 1`, stripes across the unified `P × D` `(pod, rank)`
+    /// `dp_ranks() > 1`, stripes across the unified `P x D` `(pod, rank)`
     /// bijection; otherwise `d = 1` reduces bit-for-bit to Pod-level striping.
     fn cold_striped(
         &self,
@@ -314,7 +314,7 @@ impl CacheAwarePolicy {
         let n = p * d;
         // When D is a multiple of replica_count (e.g. R=2 or R=4 rolling-update
         // surge on D=4), shift each replica's starting pod so replicas do not
-        // collide on Pod 0 while preserving an exact P × D bijection.
+        // collide on Pod 0 while preserving an exact P x D bijection.
         let pod_shift = if d > 1 && d.is_multiple_of(count) {
             index * p / count
         } else {
@@ -573,9 +573,14 @@ impl Policy for CacheAwarePolicy {
             };
             // A cold prefill (no usable prefix anywhere) with known replica
             // coordinates stripes deterministically on Router-local load alone.
+            // A remote index that returns no signal may be down rather than
+            // cold: keep the load-aware fallback there. The local tree always
+            // answers, so a missing signal only means an untokenized request,
+            // which still stripes.
             if matches!(request.stage, Stage::Prefill | Stage::Plain)
                 && affinity.is_none()
                 && pool.len() > 1
+                && (matches!(*self.source, CacheSource::Local(_)) || signal.is_some())
             {
                 let allow_dp_striping = request.stage == Stage::Prefill
                     && matches!(*self.source, CacheSource::Local(_))

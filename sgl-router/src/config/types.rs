@@ -205,7 +205,9 @@ pub enum DecodePolicyKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DpRankPolicy {
     /// Fewest local in-flight requests. For PD decode with fresh reports from
-    /// all ranks, sample up to eight and minimize reported plus recent requests.
+    /// all ranks, scan every rank and minimize reported requests plus
+    /// replica-scaled unreported dispatches minus local completions, with a
+    /// replica-staggered tie-break.
     #[default]
     #[value(name = "least_in_flight")]
     LeastInFlight,

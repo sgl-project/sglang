@@ -45,7 +45,7 @@ fn prefill_load_key(load: &EngineReportedSchedulingLoad) -> (u64, u64, u64) {
 
 /// Queue time to rank by. With no estimate, nothing waiting is a zero queue
 /// and waiting work is unknown, ranked after every engine the Router can model.
-pub(crate) fn prefill_queue_ms(load: &EngineReportedSchedulingLoad) -> f64 {
+fn prefill_queue_ms(load: &EngineReportedSchedulingLoad) -> f64 {
     match load.estimated_prefill_queue_ms {
         Some(ms) => ms,
         None if load.num_waiting_uncached_tokens == 0 => 0.0,
@@ -55,7 +55,7 @@ pub(crate) fn prefill_queue_ms(load: &EngineReportedSchedulingLoad) -> f64 {
 
 /// Lower queue time first, then the V3 load tuple.
 /// Must stay a total order: `slice::sort_by` panics on a comparator that is not.
-pub(crate) fn compare_prefill_load(
+fn compare_prefill_load(
     left: &EngineReportedSchedulingLoad,
     right: &EngineReportedSchedulingLoad,
 ) -> Ordering {

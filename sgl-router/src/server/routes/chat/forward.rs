@@ -938,6 +938,26 @@ fn prompt_dp_rank(
     rank
 }
 
+/// Resolve this replica's `(index, count)` coordinates for decode rank striping:
+/// explicit `--replica-index`/`--replica-count` take precedence; otherwise fall
+/// back to peer-discovered coordinates (`--kv-peer-selector`).
+fn decode_replica_coordinates(ctx: &AppContext) -> Option<(usize, usize)> {
+    if let Some((index, count)) = ctx
+        .config
+        .model
+        .affinity
+        .as_ref()
+        .and_then(|a| a.replica_index.zip(a.replica_count))
+    {
+        return (index < count).then_some((index, count));
+    }
+    ctx.kv_index
+        .as_deref()
+        .and_then(|idx| idx.peers().position())
+        .filter(|p| p.ordinal < p.count)
+        .map(|p| (p.ordinal, p.count))
+}
+
 /// Allow for the publisher's one-second heartbeat, but never compare a partial set.
 fn live_decode_rank(ctx: &AppContext, worker: &Worker, now: Instant) -> Option<u32> {
     let n = worker.dp_ranks() as usize;
@@ -946,21 +966,38 @@ fn live_decode_rank(ctx: &AppContext, worker: &Worker, now: Instant) -> Option<u
         now,
         Some((n, Duration::from_millis(1500))),
     );
-    // A complete set has at least two ranks, so the sample always yields a rank.
+    // A complete set has at least two ranks, so the full scan always yields a rank.
     ctx.metrics
         .record_live_decode_rank(rows.as_ref().err().copied());
     let rows = rows.ok()?;
 
-    // Random sample order also breaks ties independently across routers.
-    let recent = now.checked_sub(Duration::from_millis(150));
-    rand::seq::index::sample(&mut rand::thread_rng(), n, n.min(8))
-        .into_iter()
-        .map(|i| &rows[i])
+    // Full-scan every rank using a phase-locked, replica-staggered tie-break and
+    // scale this replica's unreported dispatches by the replica count so
+    // independent routers do not herd onto the same ZMQ minimum between updates.
+    let (start, count) = match decode_replica_coordinates(ctx) {
+        Some((index, count)) => {
+            let sum_reqs: u64 = rows
+                .iter()
+                .map(|row| row.num_reqs)
+                .fold(0u64, u64::wrapping_add);
+            let start = (((sum_reqs % n as u64) as usize) + index.saturating_mul(n) / count) % n;
+            (start, count)
+        }
+        None => (rand::random::<usize>() % n, 1),
+    };
+    let count_i64 = i64::try_from(count).unwrap_or(i64::MAX);
+
+    (0..n)
+        .map(|offset| &rows[(start + offset) % n])
         .min_by_key(|row| {
-            // Cover bursts between reports without recounting old dispatches during quiet heartbeats.
-            let since = row.at.max(recent.unwrap_or(row.at));
-            let sent = worker.dp_rank_dispatched_since(row.rank, since);
-            row.num_reqs.saturating_add(sent as u64)
+            let sent = i64::try_from(worker.dp_rank_dispatched_since(row.rank, row.at))
+                .unwrap_or(i64::MAX);
+            let done =
+                i64::try_from(worker.dp_rank_completed_since(row.rank, row.at)).unwrap_or(i64::MAX);
+            i64::try_from(row.num_reqs)
+                .unwrap_or(i64::MAX)
+                .saturating_add(sent.saturating_mul(count_i64))
+                .saturating_sub(done)
         })
         .map(|row| row.rank)
 }
@@ -1650,13 +1687,110 @@ mod tests {
         );
         table.set(&w.url, 1, decode_load(1), at);
         assert_eq!(live_decode_rank(&ctx, &w, now), Some(1));
-        let later = now + Duration::from_millis(151);
-        assert_eq!(live_decode_rank(&ctx, &w, later), Some(0));
+        // Unreported dispatches stay counted across the full 1,500 ms freshness window
+        // until a newer snapshot supersedes them.
+        let later = now + Duration::from_millis(800);
+        assert_eq!(live_decode_rank(&ctx, &w, later), Some(1));
         let next = now + Duration::from_millis(1);
         table.set(&w.url, 0, decode_load(0), next);
         assert_eq!(live_decode_rank(&ctx, &w, next), Some(0));
         drop(guards);
         assert_eq!(w.dp_rank_dispatched_since(0, at), 0);
+        assert_eq!(w.dp_rank_completed_since(0, at), 0);
+    }
+
+    #[tokio::test]
+    async fn live_decode_rank_full_scan_scales_by_replica_count_and_staggers_ties() {
+        use crate::state::kv_events::KvEventIndex;
+
+        let make_ctx = |replica: Option<(usize, usize)>| {
+            let mut ctx = AppContext::stub();
+            if let Some((index, count)) = replica {
+                ctx.config.model.affinity = Some(crate::config::AffinityConfig {
+                    replica_index: Some(index),
+                    replica_count: Some(count),
+                    ..Default::default()
+                });
+            }
+            ctx
+        };
+
+        // 1. Uniform snapshot across 32 ranks: 3 replicas pick disjoint staggered ranks
+        // shifted by `sum_num_reqs % 32`.
+        let w = worker(WorkerMode::Decode, false, 32);
+        let pre_guard = rank_guard(&w, 12, DpRankPolicy::LeastInFlight);
+        std::thread::sleep(Duration::from_millis(5));
+        let at = Instant::now();
+        let now = at + Duration::from_millis(10);
+
+        let picks: Vec<_> = (0..3)
+            .map(|index| {
+                let ctx = make_ctx(Some((index, 3)));
+                for rank in 0..32 {
+                    ctx.engine_reported_load
+                        .set(&w.url, rank, decode_load(29), at);
+                }
+                live_decode_rank(&ctx, &w, now)
+            })
+            .collect();
+        // sum_num_reqs = 32 * 30 = 960 (0 mod 32) -> offsets 0, 10, 21.
+        assert_eq!(picks, vec![Some(0), Some(10), Some(21)]);
+
+        // Raising one rank by +1 shifts the phase-locked rotation by +1 across all replicas.
+        let shifted: Vec<_> = (0..3)
+            .map(|index| {
+                let ctx = make_ctx(Some((index, 3)));
+                for rank in 0..32 {
+                    let waiting = if rank == 5 { 30 } else { 29 };
+                    ctx.engine_reported_load
+                        .set(&w.url, rank, decode_load(waiting), at);
+                }
+                live_decode_rank(&ctx, &w, now)
+            })
+            .collect();
+        assert_eq!(shifted, vec![Some(1), Some(11), Some(22)]);
+
+        // Priority 2: peer-discovered coordinates match explicit replica coordinates.
+        let mut peer_ctx = make_ctx(None);
+        let index = KvEventIndex::new();
+        index.peers().seed_static_at(
+            vec![
+                "http://127.0.0.1:9000".into(),
+                "http://127.0.0.1:9002".into(),
+            ],
+            "127.0.0.1",
+            9001,
+        );
+        peer_ctx.kv_index = index.snapshot_source();
+        for rank in 0..32 {
+            peer_ctx
+                .engine_reported_load
+                .set(&w.url, rank, decode_load(29), at);
+        }
+        assert_eq!(live_decode_rank(&peer_ctx, &w, now), Some(10));
+
+        // 2. Scaling unreported dispatches by replica_count prevents herding on a -2 rank:
+        // rank 5 starts at 28 vs 30; after 1 local dispatch its score is 28 + 3*1 = 31 > 30.
+        let ctx = make_ctx(Some((0, 3)));
+        for rank in 0..32 {
+            let waiting = if rank == 5 { 27 } else { 29 };
+            ctx.engine_reported_load
+                .set(&w.url, rank, decode_load(waiting), at);
+        }
+        assert_eq!(live_decode_rank(&ctx, &w, now), Some(5));
+        let _post_guard = rank_guard(&w, 5, DpRankPolicy::LeastInFlight);
+        assert_ne!(live_decode_rank(&ctx, &w, Instant::now()), Some(5));
+
+        // 3. Releasing a pre-existing guard after `at` decrements rank 12's score (30 - 1 = 29)
+        // so it is preferred immediately.
+        for rank in 0..32 {
+            ctx.engine_reported_load
+                .set(&w.url, rank, decode_load(29), at);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+        drop(pre_guard);
+        assert_eq!(w.dp_rank_completed_since(12, at), 1);
+        assert_eq!(live_decode_rank(&ctx, &w, Instant::now()), Some(12));
     }
 
     /// Skipping decode needs the operator's flag and a prefill engine that

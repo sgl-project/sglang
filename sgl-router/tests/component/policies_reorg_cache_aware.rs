@@ -261,7 +261,7 @@ async fn cold_prefill_coordinate_priority_and_unpositioned_fallback() {
 
 /// Three replicas stripe cold prefills across `(pod, rank)` deterministically
 /// regardless of pool ordering, hitting exact 1.000x balance across all 24 DPs
-/// (6 pods × 4 DP) and all 12 DPs (3 pods × 4 DP) via both explicit CLI flags
+/// (6 pods x 4 DP) and all 12 DPs (3 pods x 4 DP) via both explicit CLI flags
 /// and `PeerRegistry` fallback. Warm hits and keyed misses never emit a cold
 /// DP rank or advance the striping cursor.
 #[tokio::test]
@@ -351,8 +351,8 @@ async fn cold_prefill_stripes_pods_and_ranks_deterministically_across_replicas()
 }
 
 /// When `dp_size` is a multiple of `replica_count` (e.g. `R=2` or `R=4` surge
-/// on 6 pods × 4 DP), `pod_shift` decorrelates starting pods (`R/R` distinct
-/// first pods) while preserving an exact `P × D` bijection (`1.000x` balance).
+/// on 6 pods x 4 DP), `pod_shift` decorrelates starting pods (`R/R` distinct
+/// first pods) while preserving an exact `P x D` bijection (`1.000x` balance).
 #[tokio::test]
 async fn cold_prefill_pod_shift_decorrelates_divisible_replica_counts() {
     let model = ModelId("m".into());
@@ -410,7 +410,7 @@ async fn cold_prefill_pod_shift_decorrelates_divisible_replica_counts() {
 
 /// Cold striping reads only synchronous Router-local in-flight load (pod load
 /// primary, DP rank load tie-breaker), skips locally busy pods/ranks without
-/// remapping slots, and never consults `EngineReportedLoadSnapshot` — even when
+/// remapping slots, and never consults `EngineReportedLoadSnapshot` -- even when
 /// the table is empty or carries adversarial/stale snapshots.
 #[tokio::test]
 async fn cold_striping_uses_router_local_load_only_and_ignores_engine_snapshots() {
@@ -467,6 +467,87 @@ async fn cold_striping_uses_router_local_load_only_and_ignores_engine_snapshots(
     assert_eq!(counts[0].iter().sum::<usize>(), 2, "{counts:?}");
     assert_eq!(counts[2].iter().sum::<usize>(), 2, "{counts:?}");
     assert_eq!(counts[3].iter().sum::<usize>(), 2, "{counts:?}");
+}
+
+/// `reserve_cold_guards` claims the picked slot's load guards inside the
+/// pick, so a second cold pick before any dispatch already sees the first
+/// pick's occupancy (the pick-to-dispatch race the reservation closes).
+/// Re-picking on the same memo releases the replaced reservation's guards --
+/// the state a bucket's version-group retry leaves behind -- and taking then
+/// dropping the reservation releases the rest.
+#[tokio::test]
+async fn cold_reservation_counts_at_pick_time_and_releases_on_replace_and_drop() {
+    let model = ModelId("m".into());
+    let engines = prefill_engines(3);
+    let policy = CacheAwarePolicy::new(
+        local(&[]),
+        EngineReportedLoadTable::new(),
+        AffinityConfig {
+            replica_index: Some(0),
+            replica_count: Some(1),
+            ..config()
+        },
+    )
+    .unwrap();
+    // With p0 busy, both picks' minimum is decided by load, not the cursor:
+    // without the reservation the second pick would also see p1 idle.
+    let _busy = engines[0].load_guard();
+    let mut memo = PrefixMemo::default();
+    memo.reserve_cold_guards = true;
+    memo.allow_cold_dp_striping = true;
+    let req = PickRequest {
+        prefix: Some(&memo),
+        stage: Stage::Prefill,
+        ..request(&model)
+    };
+    let first = policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(first.reason, "cold_indexed_striping");
+    assert_eq!(first.engine.id.0, "p1");
+    assert_eq!(engines[1].router_inflight_load(), 1);
+    // The reservation stays on the memo, so read the chosen rank off the guard.
+    let rank = (0..4)
+        .find(|&r| engines[1].dp_rank_inflight(r) == 1)
+        .expect("first cold pick holds a rank guard");
+
+    let second = policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(second.engine.id.0, "p2");
+    let second_rank = (0..4)
+        .find(|&r| engines[2].dp_rank_inflight(r) == 1)
+        .expect("second cold pick holds a rank guard");
+    // Replacing the reservation released the first pick's guards.
+    assert_eq!(engines[1].router_inflight_load(), 0);
+    assert_eq!(engines[1].dp_rank_inflight(rank), 0);
+    assert_eq!(engines[2].router_inflight_load(), 1);
+
+    let reservation = memo.take_cold_reservation().expect("second pick reserved");
+    assert_eq!(reservation.dp_rank(), Some(second_rank));
+    assert!(
+        memo.take_cold_reservation().is_none(),
+        "take empties the memo"
+    );
+    assert_eq!(
+        engines[2].router_inflight_load(),
+        1,
+        "take hands the guards off"
+    );
+    drop(reservation);
+    assert_eq!(engines[2].router_inflight_load(), 0);
+    assert_eq!(engines[2].dp_rank_inflight(second_rank), 0);
+
+    // With reservations off, picks leave no occupancy behind.
+    let memo = PrefixMemo::default();
+    let req = PickRequest {
+        prefix: Some(&memo),
+        stage: Stage::Prefill,
+        ..request(&model)
+    };
+    let third = policy.pick(&engines, &req).await.unwrap();
+    assert_eq!(third.reason, "cold_indexed_striping");
+    assert!(memo.take_cold_reservation().is_none());
+    assert!(engines
+        .iter()
+        .skip(1)
+        .all(|e| e.router_inflight_load() == 0));
 }
 
 #[tokio::test]
