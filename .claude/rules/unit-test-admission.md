@@ -1,3 +1,9 @@
+---
+paths:
+  - "test/**/*.py"
+  - "python/sglang/multimodal_gen/test/**/*.py"
+---
+
 # Unit Test Admission Criteria
 
 Default to **no new unit test**. When a change is straightforward, or integration

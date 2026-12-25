@@ -24,7 +24,8 @@ other agents should read the matching files below before editing).
 
 Read every rule matching the files or task you touch:
 
-- **Always**: [unit-test-admission.md](.claude/rules/unit-test-admission.md) (whether and how to add unit tests), [modify-component-must-read.md](.claude/rules/modify-component-must-read.md) (mandatory skills before editing speculative, `Scheduler`/`TokenizerManager`/`ModelRunner`, env vars, `rust/sglang-processor`, kernels, or scripted runtime), [cookbook-first.md](.claude/rules/cookbook-first.md) (serving/benchmarking models), [prefer-sgl-eval.md](.claude/rules/prefer-sgl-eval.md) (accuracy evals).
+- **Always**: [modify-component-must-read.md](.claude/rules/modify-component-must-read.md) (mandatory skills before editing speculative, `Scheduler`/`TokenizerManager`/`ModelRunner`, env vars, `rust/sglang-processor`, kernels, or scripted runtime), [cookbook-first.md](.claude/rules/cookbook-first.md) (serving/benchmarking models), [prefer-sgl-eval.md](.claude/rules/prefer-sgl-eval.md) (accuracy evals).
+- **Tests (`test/**/*.py`, `python/sglang/multimodal_gen/test/**/*.py`)**: [unit-test-admission.md](.claude/rules/unit-test-admission.md) (admission rubric, counterexamples, and good examples).
 - **Python (`**/*.py`)**: [general-code-style.md](.claude/rules/general-code-style.md), [no-dataclasses.md](.claude/rules/no-dataclasses.md), [no-getattr-defensive.md](.claude/rules/no-getattr-defensive.md), [forward-batch-init-new-purity.md](.claude/rules/forward-batch-init-new-purity.md), [schedule-batch-out-of-place-mutation.md](.claude/rules/schedule-batch-out-of-place-mutation.md) (`python/sglang/srt/**/*.py`).
 - **Comments (`*.py`, `*.cu`, `*.cuh`, `*.cpp`, `*.h`, `*.rs`)**: [comment-style.md](.claude/rules/comment-style.md).
 - **Kernel benchmarks (`**/bench_*.py`, `benchmark/kernels/**`)**: [kernel-benchmark.md](.claude/rules/kernel-benchmark.md).
