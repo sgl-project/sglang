@@ -261,6 +261,18 @@ class UnifiedCacheLinker(ABC):
             self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
         )
 
+    def publish_generation(self) -> int | None:
+        return None
+
+    @contextmanager
+    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
+        """Hook wrapping the device free of evicted keys.
+
+        Linkers that publish inserted KV may use it to drop their catalog
+        entries before the free runs, keeping the free off the host-copy path.
+        """
+        yield
+
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
         return None
@@ -545,6 +557,15 @@ class UnifiedCacheLinkerWrapper:
         self.metrics = cache.metrics_collector
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
+
+    @contextmanager
+    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
+        if max_gen is None:
+            with self.cache_linker.unpublishing_evicted_keys(keys):
+                yield
+        else:
+            with self.cache_linker.unpublishing_evicted_keys(keys, max_gen=max_gen):
+                yield
 
     @property
     def layer_done_counter(self) -> object:

@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -338,6 +339,23 @@ class SupernodeLinker(UnifiedCacheLinker):
             )
             fallback_future = None
         return _join_transfers(peer_future, fallback_future)
+
+    def publish_generation(self) -> int | None:
+        if self.peer_tier is None:
+            return None
+        return self.peer_tier.guard.current_gen()
+
+    @contextmanager
+    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
+        if self.peer_tier is None:
+            yield
+            return
+        if max_gen is None:
+            with self.peer_tier.guard.unpublishing_keys(keys):
+                yield
+        else:
+            with self.peer_tier.guard.unpublishing_keys(keys, max_gen=max_gen):
+                yield
 
     def publish_inserted_kv(self, transfers: list[PoolTransfer]) -> Future[None] | None:
         if self.peer_tier is None:
