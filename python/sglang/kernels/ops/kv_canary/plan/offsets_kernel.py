@@ -44,6 +44,7 @@ def launch_plan_offsets_kernel(
     verify_capacity: int,
     observations: Optional[torch.Tensor] = None,
     num_tokens: int = 2**31 - 1,
+    require_exact_writes: bool = False,
     rows: PhysicalRows | None = None,
     row_layout: torch.Tensor | None = None,
     first: int = 1,
@@ -122,6 +123,7 @@ def launch_plan_offsets_kernel(
         num_tokens,
         bs,
         BS_BLOCK=triton.next_power_of_2(max(1, bs)),
+        REQUIRE_EXACT_WRITES=require_exact_writes,
         SWA_WINDOW=int(swa_window_size),
         VERIFY_CAPACITY=verify_capacity,
         REQ_POOL_IDX_PADDING=REQ_POOL_IDX_PADDING,
@@ -264,6 +266,7 @@ def _plan_offsets_kernel(
     bs,
     # Compile-time constants.
     BS_BLOCK: tl.constexpr,
+    REQUIRE_EXACT_WRITES: tl.constexpr,
     SWA_WINDOW: tl.constexpr,
     VERIFY_CAPACITY: tl.constexpr,
     REQ_POOL_IDX_PADDING: tl.constexpr,
@@ -319,6 +322,8 @@ def _plan_offsets_kernel(
     write_exclusive, total_write = _exclusive_offsets_and_total(write_lens)
 
     invalid = (tl.sum(malformed.to(tl.int32), 0) > 0) | (total_write > num_tokens)
+    if REQUIRE_EXACT_WRITES:
+        invalid = invalid | (total_write < num_tokens)
     # A malformed lane can shift all later writes. Do not stamp a partial plan.
     total_write = tl.where(invalid, 0, total_write)
     write_exclusive = tl.where(invalid, 0, write_exclusive)

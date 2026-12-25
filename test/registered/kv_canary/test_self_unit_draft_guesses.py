@@ -156,6 +156,7 @@ class _OnRealKernels(CustomTestCase):
             ),
             extend_prefix_lens=torch.tensor([prefix], device=device),
             extend_seq_lens=torch.tensor([n], device=device),
+            global_num_token_non_padded_cpu=n,
             req_all_ids_flat=torch.tensor(tokens[:num_known], dtype=torch.int64),
             req_all_ids_lens=torch.tensor([num_known], dtype=torch.int64),
         )

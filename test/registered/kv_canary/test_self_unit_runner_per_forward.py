@@ -203,6 +203,7 @@ def _request_a_batch(*, mode: ForwardMode, prefix_len: int, rows, tokens):
             torch.tensor([prefix_len], device=device) if extend else None
         ),
         extend_seq_lens=torch.tensor([num_tokens], device=device) if extend else None,
+        global_num_token_non_padded_cpu=num_tokens,
         sampling_info=SimpleNamespace(
             temperatures=torch.ones(1, dtype=torch.float32, device=device),
             top_ps=torch.ones(1, dtype=torch.float32, device=device),

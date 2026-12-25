@@ -5,14 +5,28 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from sglang.srt.model_executor.forward_mode import ForwardMode
+
 if TYPE_CHECKING:
     from sglang.srt.kv_canary.single_forward_manager.data import ForwardWorkspace
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+def live_extend_token_count(forward_batch: ForwardBatch) -> int | None:
+    """DP can pad extend_num_tokens. Use attention's original count, even for
+    zero live tokens on an idle rank. Other modes retain their physical layout.
+    """
+    if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+        return None
+    live = forward_batch.global_num_token_non_padded_cpu
+    if live is None or live < 0:
+        raise ValueError(f"kv-canary: invalid live extend token count={live}")
+    return live
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlanInput:
-    """One launch's inputs. Only the request vectors have a padded tail.
+    """One launch's inputs. Ordinary prefill and mixed token vectors exclude padding.
 
     Save tokens and positions before the model can rewrite them in place.
     The write destinations are borrowed until the per-band rows are saved.
@@ -24,6 +38,8 @@ class PlanInput:
     input_ids: torch.Tensor
     positions: torch.Tensor
     out_cache_loc: torch.Tensor
+    # A packed prefill must account for every row. Decode graphs can have spare rows.
+    require_exact_writes: bool = False
 
     @classmethod
     def snapshot(
@@ -34,6 +50,7 @@ class PlanInput:
             forward_batch.positions,
             forward_batch.out_cache_loc,
         )
+        live = live_extend_token_count(forward_batch)
         for name, tensor in (
             ("input_ids", ids),
             ("positions", pos),
@@ -43,10 +60,18 @@ class PlanInput:
                 raise TypeError(
                     f"kv-canary: forward_batch.{name} must have dtype torch.int32 or torch.int64, got {tensor.dtype}"
                 )
-            if tensor.numel() > workspace.saved_inputs.shape[1]:
+            if live is not None and live > tensor.numel():
+                raise ValueError(
+                    f"kv-canary: forward_batch.{name} has {tensor.numel()} elements, "
+                    f"fewer than live extend token count={live}"
+                )
+            required = live if live is not None else tensor.numel()
+            if required > workspace.saved_inputs.shape[1]:
                 raise ValueError(
                     f"kv-canary: forward_batch.{name} exceeds the write capacity"
                 )
+        if live is not None:
+            ids, pos, loc = ids[:live], pos[:live], loc[:live]
         plan = cls(
             req_pool_indices=workspace.req_pool_indices,
             prefix_lens=workspace.prefix_lens,
@@ -54,6 +79,7 @@ class PlanInput:
             input_ids=workspace.saved_inputs[0, : ids.numel()],
             positions=workspace.saved_inputs[1, : pos.numel()],
             out_cache_loc=loc.contiguous(),
+            require_exact_writes=live is not None,
         )
         plan.fill_from_forward_batch(forward_batch=forward_batch)
         plan.input_ids.copy_(ids)

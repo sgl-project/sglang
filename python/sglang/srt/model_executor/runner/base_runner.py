@@ -800,6 +800,8 @@ class BaseRunner(ABC):
             return_logprob=False,
             positions=positions,
             extend_num_tokens=extend_num_tokens,
+            # Dummy EXTEND runs bypass ForwardBatch.init_new and have no token padding.
+            global_num_token_non_padded_cpu=extend_num_tokens,
             extend_seq_lens=extend_seq_lens,
             extend_prefix_lens=extend_prefix_lens,
             extend_start_loc=extend_start_loc,

@@ -17,7 +17,7 @@ from sglang.kernels.ops.kvcache.physical_ids import PhysicalRows
 from sglang.srt.kv_canary.config import CanaryConfig
 from sglang.srt.kv_canary.draft_guesses import label_tokens
 from sglang.srt.kv_canary.endpoint import CanaryEndpoint
-from sglang.srt.kv_canary.plan_input import PlanInput
+from sglang.srt.kv_canary.plan_input import PlanInput, live_extend_token_count
 from sglang.srt.kv_canary.runner.enable_warner import CanaryEnableWarner
 from sglang.srt.kv_canary.runner.kernel_launcher import (
     invoke_plan,
@@ -169,7 +169,9 @@ class SingleForwardManager:
         )
 
         bs = int(maybe_inaccurate_forward_batch.batch_size)
-        num_tokens = int(maybe_inaccurate_forward_batch.positions.shape[0])
+        num_tokens = live_extend_token_count(maybe_inaccurate_forward_batch)
+        if num_tokens is None:
+            num_tokens = int(maybe_inaccurate_forward_batch.positions.shape[0])
         if bs > self._write_req_capacity:
             raise RuntimeError(
                 f"kv-canary: forward_batch.batch_size={bs} exceeds pre-allocated "

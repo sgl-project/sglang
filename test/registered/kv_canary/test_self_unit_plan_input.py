@@ -168,6 +168,46 @@ class TestSelfUnitPlanInput(CustomTestCase):
         self.assertEqual(plan.req_pool_indices[:3].tolist(), [0, 5, 0])
         self.assertEqual(plan.req_pool_indices.dtype, torch.int64)
 
+    def test_snapshot_excludes_padding_and_rejects_incomplete_inputs(self):
+        work = ForwardWorkspace.allocate(
+            num_bands=1,
+            verify_capacity=16,
+            write_req_capacity=2,
+            write_entry_capacity=8,
+            device=self.device,
+        )
+        work.saved_inputs.fill_(-1)
+        rows = torch.arange(16, device=self.device)
+        fb = make_forward_batch(
+            self.device,
+            is_extend=True,
+            extend_seq_lens=torch.tensor([3, 1], device=self.device),
+            extend_prefix_lens=torch.tensor([0, 5], device=self.device),
+            input_ids=rows + 200,
+            positions=rows,
+            out_cache_loc=rows + 10,
+            global_num_token_non_padded_cpu=4,
+        )
+        fb.extend_num_tokens = 8  # DP pads to 8, then the graph bucket pads to 16.
+        snap = PlanInput.snapshot(fb, work)
+        for name in ("input_ids", "positions", "out_cache_loc"):
+            with self.subTest(name=name):
+                tensor = getattr(fb, name)
+                self.assertTrue(torch.equal(getattr(snap, name), tensor[:4]))
+                short = SimpleNamespace(**vars(fb))
+                setattr(short, name, tensor[:3])
+                with self.assertRaisesRegex(ValueError, name):
+                    PlanInput.snapshot(short, work)
+        self.assertTrue((work.saved_inputs[:, 4:] == -1).all().item())
+
+        for count in (None, -1):
+            fb.global_num_token_non_padded_cpu = count
+            with (
+                self.subTest(count=count),
+                self.assertRaisesRegex(ValueError, "live extend token count"),
+            ):
+                PlanInput.snapshot(fb, work)
+
 
 if __name__ == "__main__":
     unittest.main()
