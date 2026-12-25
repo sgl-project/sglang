@@ -814,8 +814,9 @@ class PrefillBootstrapQueue:
             # An MLA draft keeps one replicated latent per rank, so its pages are
             # copied whole; only a head-sharded draft publishes a head count.
             if not is_mla_backend(draft_kv_pool):
+                # The first draft runner owns this pool (primary_draft_kv_pool).
                 kv_args.draft_total_kv_head_num = (
-                    self.scheduler.draft_worker._draft_model_runners()[
+                    self.scheduler.draft_worker.draft_model_runners()[
                         0
                     ].model_config.get_total_num_kv_heads()
                 )
