@@ -16,13 +16,17 @@ import torch
 from huggingface_hub.errors import GatedRepoError
 
 import sglang.srt.model_loader.weight_utils as weight_utils
+from sglang.srt.layers.linear import QKVParallelLinear
 from sglang.srt.model_loader.weight_utils import (
     _load_pt_file,
     download_safetensors_index_file_from_hf,
     filter_duplicate_safetensors_files,
     gguf_quant_weights_iterator,
 )
+from sglang.srt.runtime_context import SpawnRanks, reset_context
+from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.parallel_groups import publish
 from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -372,6 +376,53 @@ class TestShardedWeightLoaderSize(CustomTestCase):
         with patch.object(weight_utils, "get_parallel", return_value=parallel):
             loader = weight_utils.sharded_weight_loader(0)
         _sharded_load(loader, rows=16)
+
+
+class TestQKVParallelLinearLoaderSize(CustomTestCase):
+    """A q, k or v projection loads through QKVParallelLinear, not
+    sharded_weight_loader: a checkpoint one wider than the shards is refused
+    there too (the issue's q_proj)."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(model_path="dummy", device="cpu", tp_size=2),
+            role="test",
+            ranks=SpawnRanks(world_rank=1),
+        )
+
+    def _load(self, kv_heads, rows):
+        # 4 query heads of size 2 over TP 2: 4 query rows per rank, 8 in all.
+        qkv = QKVParallelLinear(8, 2, 4, kv_heads, bias=False)
+        for name, count in rows.items():
+            weight = torch.arange(count * 8, dtype=torch.float32).reshape(count, 8)
+            qkv.weight.weight_loader(qkv.weight, weight, name)
+        return qkv
+
+    def test_wider_projection_is_rejected(self):
+        # 4 kv heads split over TP 2 (8 rows in all); 1 kv head replicated on
+        # both ranks (2 rows).
+        for kv_heads, name, rows, held in (
+            (4, "q", 12, "2 x 4"),
+            (4, "k", 10, "2 x 4"),
+            (4, "v", 10, "2 x 4"),
+            (1, "k", 4, "1 x 2"),
+        ):
+            with self.subTest(kv_heads=kv_heads, name=name):
+                with self.assertRaisesRegex(ValueError, f"more than the {held}"):
+                    self._load(kv_heads, {name: rows})
+
+    def test_exact_projections_load(self):
+        for kv_heads, kv_rows in ((4, 8), (1, 2)):
+            with self.subTest(kv_heads=kv_heads):
+                qkv = self._load(kv_heads, {"q": 8, "k": kv_rows, "v": kv_rows})
+                self.assertTrue(
+                    torch.equal(
+                        qkv.weight.data[:4],
+                        torch.arange(32, 64, dtype=torch.float32).reshape(4, 8),
+                    )
+                )
 
 
 if __name__ == "__main__":

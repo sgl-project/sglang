@@ -1497,9 +1497,27 @@ class QKVParallelLinear(ColumnParallelLinear):
             param_data = param_data.narrow(output_dim, shard_offset, shard_size)
             if loaded_shard_id == "q":
                 shard_id = tp_rank
+                num_shards = tp_size
             else:
                 shard_id = kv_tp_rank // self.num_kv_head_replicas
+                num_shards = kv_tp_size // self.num_kv_head_replicas
             start_idx = shard_id * shard_size
+
+            # A wider checkpoint would load without error, each rank dropping
+            # the rows past its own window. Packed, bitsandbytes and
+            # presharded weights do not map shard sizes to checkpoint rows.
+            if (
+                packed_dim != output_dim
+                and not use_bitsandbytes_4bit
+                and not self.use_presharded_weights
+                and loaded_weight.size(output_dim) > num_shards * shard_size
+            ):
+                raise ValueError(
+                    f"Checkpoint tensor for the {loaded_shard_id} projection has "
+                    f"{loaded_weight.size(output_dim)} entries along dim "
+                    f"{output_dim}, more than the {num_shards} x {shard_size} "
+                    "the parameter shards hold."
+                )
 
             if _is_cpu:
                 from sglang.srt.model_loader.weight_utils import (
