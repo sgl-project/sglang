@@ -349,7 +349,10 @@ class GraniteToolCallDetector(BaseFormatDetector):
                 typed = self._coerce(
                     value, pname, schema_map, self._active_func, root_schema
                 )
-                piece = f"{json.dumps(pname)}: {json.dumps(typed, ensure_ascii=False)}"
+                piece = (
+                    f"{json.dumps(pname, ensure_ascii=False)}: "
+                    f"{json.dumps(typed, ensure_ascii=False)}"
+                )
                 if self._params_emitted > 0:
                     piece = f", {piece}"
 

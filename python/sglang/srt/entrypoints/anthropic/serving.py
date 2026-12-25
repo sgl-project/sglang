@@ -1138,7 +1138,9 @@ class AnthropicServing:
                         "type": "function",
                         "function": {
                             "name": block.name or "",
-                            "arguments": json.dumps(block.input or {}),
+                            "arguments": json.dumps(
+                                block.input or {}, ensure_ascii=False
+                            ),
                         },
                     }
                     tool_calls.append(tool_call)
