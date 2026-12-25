@@ -1,6 +1,7 @@
 from typing import Dict, Tuple, Type
 
 from sglang.benchmark.datasets.agentic_trace import AgenticTraceDataset
+from sglang.benchmark.datasets.audio import AudioDataset
 from sglang.benchmark.datasets.common import BaseDataset, DatasetRow
 from sglang.benchmark.datasets.custom import CustomDataset
 from sglang.benchmark.datasets.generated_shared_prefix import (
@@ -27,10 +28,23 @@ DATASET_MAPPING: Dict[str, Type[BaseDataset]] = {
     "generated-shared-prefix": GeneratedSharedPrefixDataset,
     "mmmu": MMMUDataset,
     "image": ImageDataset,
+    "audio": AudioDataset,
+    "random-audio": AudioDataset,
     "mooncake": MooncakeDataset,
     "longbench_v2": LongBenchV2Dataset,
     "speed-bench": SpeedBenchDataset,
 }
+
+_AUDIO_RESULT_KEYS = (
+    "random_input_len",
+    "random_output_len",
+    "random_range_ratio",
+    "audio_count",
+    "audio_duration",
+    "audio_sample_rate",
+    "audio_content",
+    "random_audio_count",
+)
 
 DATASET_RESULT_ARG_KEYS: Dict[str, Tuple[str, ...]] = {
     "agentic-trace": ("sharegpt_output_len",),
@@ -52,6 +66,8 @@ DATASET_RESULT_ARG_KEYS: Dict[str, Tuple[str, ...]] = {
         "gsp_zipf_alpha",
     ),
     "mmmu": ("random_output_len",),
+    "audio": _AUDIO_RESULT_KEYS,
+    "random-audio": _AUDIO_RESULT_KEYS,
     "image": ("random_input_len", "random_output_len", "random_range_ratio"),
 }
 

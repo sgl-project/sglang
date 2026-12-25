@@ -119,7 +119,7 @@ def __getattr__(name: str):
     return getattr(importlib.import_module(module), name)
 
 
-_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu"}
+_EMBEDDING_UNSUPPORTED_DATASETS = {"image", "mmmu", "audio", "random-audio"}
 
 
 async def get_request(
@@ -306,6 +306,7 @@ async def benchmark(
         output_len=min(test_request.output_len, 32),
         lora_name=lora_name,
         image_data=test_request.image_data,
+        audio_data=test_request.audio_data,
         extra_request_body=extra_request_body,
         args=args,
     )
@@ -425,6 +426,7 @@ async def benchmark(
             output_len=request.output_len,
             lora_name=lora_name,
             image_data=request.image_data,
+            audio_data=request.audio_data,
             extra_request_body=merged_extra_body,
             timestamp=request.timestamp,
             routing_key=request.routing_key,
@@ -579,6 +581,12 @@ async def benchmark(
                 f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_"
                 f"{args.random_output_len}_{args.image_count}imgs_"
                 f"{args.image_resolution}.jsonl"
+            )
+        elif args.dataset_name in ("audio", "random-audio"):
+            output_file_name = (
+                f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_"
+                f"{args.random_output_len}_{args.audio_count}auds_"
+                f"{args.audio_duration}s.jsonl"
             )
         elif args.dataset_name.startswith("random"):
             output_file_name = f"{args.backend}_{now}_{args.num_prompts}_{args.random_input_len}_{args.random_output_len}.jsonl"
