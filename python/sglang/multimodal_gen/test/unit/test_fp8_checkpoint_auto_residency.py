@@ -6,12 +6,12 @@ from unittest.mock import patch
 import torch
 from safetensors.torch import save_file as safetensors_save_file
 
+from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
+    QwenImagePipelineConfig,
+)
 from sglang.multimodal_gen.runtime.loader.utils import (
     ComponentWeightSize,
     checkpoint_component_sizes,
-)
-from sglang.multimodal_gen.configs.pipeline_configs.qwen_image import (
-    QwenImagePipelineConfig,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.server_args.auto_tune import (
