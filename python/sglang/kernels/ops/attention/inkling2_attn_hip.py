@@ -615,8 +615,45 @@ def _t2_part(b, kvh, split, nb, nkv, SPLITS: tl.constexpr, S_BASE: tl.constexpr)
     return tl.where(split < S_BASE, lo, hi)
 
 
+# Long-KV verify split geometry (_t2_geometry): a request takes the base split count up
+# to base * VERIFY_LONG_KV_SPLIT_KEYS keys and doubles it at each further multiple, up
+# to VERIFY_LONG_KV_MAX_SPLITS. VERIFY_LONG_KV_SPLIT_KEYS is the kernels' TARGET.
+VERIFY_LONG_KV_SPLIT_KEYS = 8192
+VERIFY_LONG_KV_MAX_SPLITS = 128
+
+
+def long_kv_verify_splits(context_len, base_splits):
+    """Splits per request that the long-KV verify launches for prefixes of up to
+    context_len keys: base_splits, doubled while a split would hold more than
+    VERIFY_LONG_KV_SPLIT_KEYS keys, up to VERIFY_LONG_KV_MAX_SPLITS. The grid and the
+    partial buffers are sized by it, so a shorter context needs less workspace; None
+    (unknown) takes the most. A longer prefix is still reduced in full: its splits
+    just hold more keys."""
+    splits = base_splits
+    while splits < VERIFY_LONG_KV_MAX_SPLITS and (
+        context_len is None or splits * VERIFY_LONG_KV_SPLIT_KEYS < context_len
+    ):
+        splits *= 2
+    return splits
+
+
 # Extends up to this many tokens per request take rel_verify_attention.
 REL_VERIFY_MAX_EXTEND = 16
+
+
+def _verify_launch(window, batch, kv_heads, gfx950):
+    """Launch shape of rel_verify_attention: (splits, block_n, split kernel kwargs,
+    combine kernel kwargs)."""
+    # Swept on MI350X (8-token verify, 8k-128k prefixes): long full-attention
+    # prefixes at small batch want more splits and wider key tiles.
+    small = window < 0 and batch * kv_heads <= 4
+    # gfx950: 16x16 MFMA in the split kernel, 2-warp combine, and 16 splits on window
+    # layers (a window lists at most its window's keys, so 32 splits half-fill).
+    tuned = gfx950 and not small
+    splits = 128 if small else (16 if tuned and window >= 0 else 32)
+    split_kw = {"matrix_instr_nonkdim": 16} if tuned else {}
+    combine_kw = {"num_warps": 2} if tuned else {}
+    return splits, 64 if small else 32, split_kw, combine_kw
 
 
 def rel_verify_attention(
@@ -638,6 +675,7 @@ def rel_verify_attention(
     page_size=1,
     causal=True,
     gate_sink=None,
+    context_len=None,
 ):
     """rel_extend_attention for short extends (MTP verify): split-KV over the prefix,
     all query heads of a KV head in one tile. Same arguments and results. The grid is
@@ -645,7 +683,10 @@ def rel_verify_attention(
     prefix (MIN_CHUNK keys each at least) contribute an empty partial.
     causal=False makes the extend's own keys bidirectional (MTP draft blocks).
     gate_sink=(gate, sinks, y) also writes gate_sink(o, gate, lse, sinks) into y
-    (tokens, heads * d), bitwise, from the same reduction."""
+    (tokens, heads * d), bitwise, from the same reduction.
+    context_len is the most keys a prefix can hold (the server's context length): with
+    SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV it bounds the splits, and so the partial
+    buffers, of the global layers; None takes the kernels' most."""
     if causal and is_gfx95_supported():
         if window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_GLOBAL_K1.get():
             from sglang.kernels.ops.attention.inkling2_attn_hip_small_batch import (
@@ -669,22 +710,16 @@ def rel_verify_attention(
     lp = triton.next_power_of_2(max_extend_len)
     bm = max(16, triton.next_power_of_2(group * lp))
     batch = qo_indptr.shape[0] - 1
-    # Swept on MI350X (8-token verify, 8k-128k prefixes): long full-attention
-    # prefixes at small batch want more splits and wider key tiles.
-    small = window < 0 and batch * kv_heads <= 4
-    # gfx950: 16x16 MFMA in the split kernel, 2-warp combine, and 16 splits on window
-    # layers (a window lists at most its window's keys, so 32 splits half-fill).
-    tuned = is_gfx95_supported() and not small
-    splits = 128 if small else (16 if tuned and window >= 0 else 32)
-    split_kw = {"matrix_instr_nonkdim": 16} if tuned else {}
-    combine_kw = {"num_warps": 2} if tuned else {}
-    block_n = 64 if small else 32
+    splits, block_n, split_kw, combine_kw = _verify_launch(
+        window, batch, kv_heads, is_gfx95_supported()
+    )
     t2_kw, t2_combine_kw = {}, {}
-    if tuned and window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.get():
+    # The long-KV split runs on gfx950's tuned launch, the one with split kernel options.
+    if split_kw and window < 0 and envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV.get():
         # Each request picks its split count from the live KV length within
-        # this fixed graph grid.
+        # this fixed graph grid, sized for the longest prefix the server admits.
         base_splits = splits
-        splits = 128
+        splits = long_kv_verify_splits(context_len, base_splits)
         t2_kw = dict(T2=True, S_BASE=base_splits, SKEW=batch % 2 == 0)
         lstages = envs.SGLANG_OPT_INKLING2_ROCM_VERIFY_LONG_KV_LSTAGES.get()
         if lstages > 0:
