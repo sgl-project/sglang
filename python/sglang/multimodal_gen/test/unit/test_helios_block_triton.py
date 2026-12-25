@@ -7,6 +7,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_GELU,
+    HELIOS_GATED_RESIDUAL,
+)
 from sglang.kernels.ops.diffusion.norm.helios_block_triton import (
     can_use_helios_block_triton,
     helios_cross_residual_and_modulated_norm_,
@@ -16,8 +20,6 @@ from sglang.kernels.ops.diffusion.norm.helios_block_triton import (
     helios_two_span_layernorm_scale_shift,
 )
 from sglang.multimodal_gen.runtime.models.dits.helios import (
-    FUSED_LINEAR_GELU,
-    HELIOS_GATED_RESIDUAL,
     HeliosOutputNorm,
     _HeliosGELUMLP,
 )
