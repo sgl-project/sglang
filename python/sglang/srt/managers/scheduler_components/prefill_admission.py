@@ -257,6 +257,7 @@ class PrefillAdder:
         max_prefill_bs: int = 0,
         max_running_requests: Optional[int] = None,
         prefill_max_requests: Optional[int] = None,
+        max_prefill_mm_patch_tokens: Optional[int] = None,
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor] = None,
         block_tokens: Optional[int] = None,
         waiting_queue_len: int = 0,
@@ -367,6 +368,7 @@ class PrefillAdder:
             else self.logical_page_size
         )
         self.prefill_max_requests = prefill_max_requests
+        self.remaining_mm_patches = max_prefill_mm_patch_tokens
         self.prefill_delayer_single_pass = prefill_delayer_single_pass
         self.max_prefill_bs = max_prefill_bs
         # Snapshot of scheduler waiting_queue length at the start of this
@@ -423,7 +425,21 @@ class PrefillAdder:
             req, min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
         )
 
+    def mm_patches_fit(
+        self, req: Req, start: int = 0, end: Optional[int] = None
+    ) -> bool:
+        return (
+            self.remaining_mm_patches is None
+            or req.multimodal_inputs is None
+            or req.multimodal_inputs.vit_patch_tokens(start, end)
+            <= self.remaining_mm_patches
+        )
+
     def _admit(self, req: Req) -> None:
+        if self.remaining_mm_patches is not None and req.multimodal_inputs is not None:
+            self.remaining_mm_patches -= req.multimodal_inputs.vit_patch_tokens(
+                req.prefix_len, req.extend_end
+            )
         self.can_run_list.append(req)
         self.counted_reqs.append(req)
 
@@ -1096,6 +1112,19 @@ class PrefillAdder:
                 self._defer_staged(req, plan)
                 return _REJECTED[plan.result]
 
+            if (
+                self.remaining_mm_patches is not None
+                and req.multimodal_inputs is not None
+            ):
+                # A host load-back can change the prefix after shape selection.
+                end = (
+                    None
+                    if req.needs_host_load_back()
+                    else admission.prefix_len + admission.extend_len
+                )
+                if not self.mm_patches_fit(req, admission.prefix_len, end):
+                    return _REJECTED[AddReqResult.OTHER]
+
             # A rejected candidate must not report prefillable or queue H2D.
             if not self._prefill_delayer_allows():
                 return _REJECTED[AddReqResult.OTHER]
@@ -1518,6 +1547,10 @@ class PrefillAdder:
         """Preempt running requests if the priority threshold is met and releasing
         them makes room; True once committed. A demand-priced budget needs ``req``
         prepared (matched, staged) and releases at least ``min_victims``."""
+        # The prefix has not been matched yet. Use the whole request as an
+        # upper bound before evicting a decode request for this candidate.
+        if not self.mm_patches_fit(req):
+            return False
         if self.chunked_req_waits or self._at_prefill_request_limit():
             # The pass admits no one more; preempting would gain nothing.
             return False

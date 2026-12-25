@@ -214,7 +214,7 @@ class MLUAttentionBackend(AttentionBackend):
         bs = forward_batch.batch_size
         key = (mode, bs)
         state = self.decode_cuda_graph_metadata
-        if in_capture:
+        if in_capture and key not in state:
             # Decode and grouped verify use one KV metadata row per request.
             # Draft extend and ungrouped verify use one row per query token.
             uses_expanded_kv_rows = not (
