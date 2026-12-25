@@ -1,29 +1,38 @@
 """MXFP8 (fp8 e4m3 + E8M0 group-32 scales) PLE table of Qwen4-Exp.
 
-Covers the table detection from the compressed-tensors target map, the
-dequantizing lookup (single rank and a TP shard that masks foreign rows), and
-the checkpoint loader copying `shard_N.weight` / `shard_N.weight_scale` rows
-into the right local rows.
+Covers compressed-tensors MXFP8 embedding method selection, the dequantizing
+lookup through ``VocabParallelEmbedding`` (single rank and a TP shard that
+masks foreign rows), unsupported quantized table wrappers, and the checkpoint
+loader copying `shard_N.weight` / `shard_N.weight_scale` rows into the right
+local rows.
 """
 
+import contextlib
 import types
 import unittest
 from unittest import mock
 
 import torch
 import torch.nn as nn
-from compressed_tensors.quantization import QuantizationType
+from compressed_tensors.quantization import QuantizationStrategy, QuantizationType
 
 from sglang.srt.layers import vocab_parallel_embedding as vpe
 from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors import (
     CompressedTensorsConfig,
 )
-from sglang.srt.models.qwen4_exp import (
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors_mxfp8_embedding import (
+    CompressedTensorsMxfp8EmbeddingMethod,
+    is_mxfp8_embedding_weight,
+)
+from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_mxfp8 import (
     MXFP8_GROUP_SIZE,
+)
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptMixedPrecisionConfig
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.models.qwen4_exp import (
     Qwen4ExpForConditionalGeneration,
-    Qwen4ExpMxfp8Embedding,
     Qwen4ExpNGramEmbedding,
-    _ple_table_is_mxfp8,
+    _uses_scalar_ple_weight_scale,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -34,28 +43,76 @@ PREFIX = "model.layers.1.ple.ple_embedding.ngram_embedding"
 DIM = 64
 
 
-def _ct_config(prefix, type_=QuantizationType.FLOAT, num_bits=8, group_size=32):
-    weights = types.SimpleNamespace(
-        type=type_, num_bits=num_bits, group_size=group_size
+def _weights(
+    type_=QuantizationType.FLOAT,
+    num_bits=8,
+    group_size=32,
+    strategy=QuantizationStrategy.GROUP,
+    symmetric=True,
+    dynamic=False,
+    scale_dtype=torch.uint8,
+):
+    return types.SimpleNamespace(
+        type=type_,
+        num_bits=num_bits,
+        group_size=group_size,
+        strategy=strategy,
+        symmetric=symmetric,
+        dynamic=dynamic,
+        scale_dtype=scale_dtype,
     )
-    config = mock.Mock(spec=CompressedTensorsConfig)
-    config.target_scheme_map = {prefix: {"weights": weights}}
-    return config
 
 
-def _tp_embedding(vocab, tp_rank=0, tp_size=1, dim=DIM):
+def _ct_config(
+    prefix=PREFIX,
+    quant_format="mxfp8-quantized",
+    group_format=None,
+    ignore=(),
+    **weight_kwargs,
+):
+    return CompressedTensorsConfig(
+        target_scheme_map={
+            prefix: {
+                "weights": _weights(**weight_kwargs),
+                "format": group_format,
+            }
+        },
+        ignore=list(ignore),
+        quant_format=quant_format,
+        sparsity_scheme_map={},
+        sparsity_ignore_list=[],
+    )
+
+
+def _tp_embedding(vocab, tp_rank=0, tp_size=1, dim=DIM, quant_config=None):
     group = types.SimpleNamespace(tp_rank=tp_rank, tp_size=tp_size)
+    if quant_config is None:
+        quant_config = _ct_config()
     with (
         mock.patch.object(vpe, "get_parallel", return_value=group),
         mock.patch.object(vpe, "_resolve_linear_group", return_value=None),
     ):
-        return Qwen4ExpMxfp8Embedding(
+        return VocabParallelEmbedding(
             vocab,
             dim,
-            params_dtype=torch.float8_e4m3fn,
+            params_dtype=torch.bfloat16,
             output_dtype=torch.bfloat16,
             padding_size=1,
+            quant_config=quant_config,
+            prefix=PREFIX,
         )
+
+
+def _embed_local_shard(emb, ids, tp_rank=0, tp_size=1):
+    group = types.SimpleNamespace(tp_rank=tp_rank, tp_size=tp_size, tp_group=None)
+    with (
+        mock.patch.object(vpe, "get_parallel", return_value=group),
+        mock.patch.object(
+            vpe, "use_symmetric_memory", lambda *a, **k: contextlib.nullcontext()
+        ),
+        mock.patch.object(vpe, "is_allocation_symmetric", return_value=False),
+    ):
+        return emb._embed_local_shard(ids)
 
 
 def _random_table(rows, dim=DIM):
@@ -70,30 +127,102 @@ def _dequant_reference(values, scales):
     return (grouped * factor).reshape(values.shape)
 
 
-class TestPleTableIsMxfp8(CustomTestCase):
-    def test_group32_fp8_target_is_mxfp8(self):
-        self.assertTrue(_ple_table_is_mxfp8(_ct_config(PREFIX), PREFIX))
+class TestMxfp8EmbeddingSelection(CustomTestCase):
+    def test_group32_fp8_target_selects_embedding_method(self):
+        config = _ct_config()
+        layer = mock.Mock(spec=VocabParallelEmbedding)
+        method = config.get_quant_method(layer, PREFIX)
+        self.assertIsInstance(method, CompressedTensorsMxfp8EmbeddingMethod)
 
-    def test_other_group_size_is_not(self):
-        config = _ct_config(PREFIX, group_size=128)
-        self.assertFalse(_ple_table_is_mxfp8(config, PREFIX))
-
-    def test_other_bits_or_type_is_not(self):
-        self.assertFalse(_ple_table_is_mxfp8(_ct_config(PREFIX, num_bits=4), PREFIX))
-        self.assertFalse(
-            _ple_table_is_mxfp8(_ct_config(PREFIX, type_=QuantizationType.INT), PREFIX)
+    def test_group32_fp8_without_scale_dtype_is_mxfp8(self):
+        config = _ct_config(scale_dtype=None)
+        layer = mock.Mock(spec=VocabParallelEmbedding)
+        self.assertIsInstance(
+            config.get_quant_method(layer, PREFIX),
+            CompressedTensorsMxfp8EmbeddingMethod,
         )
 
-    def test_untargeted_prefix_is_not(self):
-        self.assertFalse(_ple_table_is_mxfp8(_ct_config("other.prefix"), PREFIX))
+    def test_group_format_wins_over_mixed_precision_top_level(self):
+        layer = mock.Mock(spec=VocabParallelEmbedding)
+        mixed = _ct_config(
+            quant_format="mixed-precision", group_format="mxfp8-quantized"
+        )
+        self.assertIsInstance(
+            mixed.get_quant_method(layer, PREFIX),
+            CompressedTensorsMxfp8EmbeddingMethod,
+        )
+        mixed_fp8 = _ct_config(
+            quant_format="mixed-precision", group_format="float-quantized"
+        )
+        self.assertIsNone(mixed_fp8.get_quant_method(layer, PREFIX))
 
-    def test_no_or_foreign_quant_config_is_not(self):
-        self.assertFalse(_ple_table_is_mxfp8(None, PREFIX))
-        self.assertFalse(_ple_table_is_mxfp8(mock.Mock(), PREFIX))
+    def test_other_group_size_is_not_mxfp8(self):
+        self.assertFalse(
+            is_mxfp8_embedding_weight(_weights(group_size=128), "mxfp8-quantized")
+        )
+        config = _ct_config(group_size=128)
+        layer = mock.Mock(spec=VocabParallelEmbedding)
+        self.assertIsNone(config.get_quant_method(layer, PREFIX))
+
+    def test_other_bits_or_type_is_not_mxfp8(self):
+        self.assertFalse(
+            is_mxfp8_embedding_weight(_weights(num_bits=4), "mxfp8-quantized")
+        )
+        self.assertFalse(
+            is_mxfp8_embedding_weight(
+                _weights(type_=QuantizationType.INT), "mxfp8-quantized"
+            )
+        )
+        self.assertFalse(is_mxfp8_embedding_weight(None, "mxfp8-quantized"))
+        for kwargs in ({"num_bits": 4}, {"type_": QuantizationType.INT}):
+            config = _ct_config(**kwargs)
+            layer = mock.Mock(spec=VocabParallelEmbedding)
+            self.assertIsNone(config.get_quant_method(layer, PREFIX))
+
+    def test_grouped_fp8_with_float_scales_is_not_mxfp8(self):
+        # Ordinary grouped FP8 has the same type/group size but floating-point
+        # scales, so decoding it as UE8M0 would corrupt the table.
+        for quant_format, scale_dtype in (
+            ("float-quantized", torch.float32),
+            ("mxfp8-quantized", torch.float32),
+        ):
+            with self.subTest(quant_format=quant_format, scale_dtype=scale_dtype):
+                self.assertFalse(
+                    is_mxfp8_embedding_weight(
+                        _weights(scale_dtype=scale_dtype), quant_format
+                    )
+                )
+                config = _ct_config(quant_format=quant_format, scale_dtype=scale_dtype)
+                layer = mock.Mock(spec=VocabParallelEmbedding)
+                self.assertIsNone(config.get_quant_method(layer, PREFIX))
+
+    def test_non_group_or_asymmetric_mxfp8_weights_are_not_mxfp8(self):
+        for kwargs in (
+            {"strategy": QuantizationStrategy.CHANNEL},
+            {"symmetric": False},
+            {"dynamic": True},
+        ):
+            with self.subTest(kwargs=kwargs):
+                self.assertFalse(
+                    is_mxfp8_embedding_weight(_weights(**kwargs), "mxfp8-quantized")
+                )
+                config = _ct_config(**kwargs)
+                layer = mock.Mock(spec=VocabParallelEmbedding)
+                self.assertIsNone(config.get_quant_method(layer, PREFIX))
+
+    def test_untargeted_prefix_is_not_mxfp8(self):
+        config = _ct_config(prefix="other.prefix")
+        layer = mock.Mock(spec=VocabParallelEmbedding)
+        self.assertIsNone(config.get_quant_method(layer, PREFIX))
+
+    def test_ignored_target_is_not_mxfp8(self):
+        config = _ct_config(ignore=[PREFIX])
+        layer = mock.Mock(spec=VocabParallelEmbedding)
+        self.assertIsNone(config.get_quant_method(layer, PREFIX))
 
 
 class TestMxfp8Embedding(CustomTestCase):
-    def test_hicache_engram_rejected(self):
+    def test_hicache_engram_rejected_without_quantized_rows(self):
         config = types.SimpleNamespace(
             ngram_size=2,
             heads_per_ngram=1,
@@ -101,12 +230,25 @@ class TestMxfp8Embedding(CustomTestCase):
             ngram_vocab_size_base=16,
             make_ngram_vocab_size_divisible_by=1,
             eos_token_id=0,
+            ple_embedding_dtype="bfloat16",
             ple_offload_embedding=False,
         )
+        memory = types.SimpleNamespace(enable_hi_engram=True, hi_engram_config=None)
+        group = types.SimpleNamespace(
+            tp_rank=0, tp_size=1, attn_dp_size=1, tp_group=None
+        )
+        create_storage = mock.Mock()
         with (
+            mock.patch("sglang.srt.models.qwen4_exp.get_memory", return_value=memory),
             mock.patch(
-                "sglang.srt.models.qwen4_exp.get_memory",
-                return_value=types.SimpleNamespace(enable_hi_engram=True),
+                "sglang.srt.mem_cache.engram.embedding.get_memory",
+                return_value=memory,
+            ),
+            mock.patch.object(vpe, "get_parallel", return_value=group),
+            mock.patch.object(vpe, "_resolve_linear_group", return_value=None),
+            mock.patch(
+                "sglang.srt.mem_cache.engram.embedding.create_storage",
+                create_storage,
             ),
             mock.patch(
                 "sglang.srt.models.qwen4_exp._use_attn_tp_ngram", return_value=False
@@ -116,22 +258,110 @@ class TestMxfp8Embedding(CustomTestCase):
                 return_value=False,
             ),
         ):
-            with self.assertRaisesRegex(NotImplementedError, "HiCache Engram"):
+            with self.assertRaisesRegex(
+                ValueError, "HiCache Engram requires an uncompressed row tensor"
+            ):
                 Qwen4ExpNGramEmbedding(
                     config,
                     embedding_dim=DIM,
-                    quant_config=_ct_config(PREFIX),
+                    quant_config=_ct_config(),
+                    prefix=PREFIX.removesuffix(".ngram_embedding"),
+                )
+        create_storage.assert_not_called()
+
+    def test_host_offload_rejects_quantized_table(self):
+        config = types.SimpleNamespace(
+            ngram_size=2,
+            heads_per_ngram=1,
+            vocab_size=16,
+            ngram_vocab_size_base=16,
+            make_ngram_vocab_size_divisible_by=1,
+            eos_token_id=0,
+            ple_embedding_dtype="bfloat16",
+            ple_offload_embedding=True,
+        )
+        memory = types.SimpleNamespace(enable_hi_engram=False)
+        group = types.SimpleNamespace(
+            tp_rank=0, tp_size=1, attn_dp_size=1, tp_group=None
+        )
+        with (
+            mock.patch("sglang.srt.models.qwen4_exp.get_memory", return_value=memory),
+            mock.patch.object(vpe, "get_parallel", return_value=group),
+            mock.patch.object(vpe, "_resolve_linear_group", return_value=None),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp._use_attn_tp_ngram", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp.is_dp_attention_enabled",
+                return_value=False,
+            ),
+        ):
+            with self.assertRaisesRegex(
+                NotImplementedError,
+                "PLE embedding offload requires an unquantized embedding table",
+            ):
+                Qwen4ExpNGramEmbedding(
+                    config,
+                    embedding_dim=DIM,
+                    quant_config=_ct_config(),
                     prefix=PREFIX.removesuffix(".ngram_embedding"),
                 )
 
-    def test_scale_buffer_defaults_to_unit_scale(self):
+    def test_other_quantized_embedding_does_not_add_scalar_scale(self):
+        config = types.SimpleNamespace(
+            ngram_size=2,
+            heads_per_ngram=1,
+            vocab_size=16,
+            ngram_vocab_size_base=16,
+            make_ngram_vocab_size_divisible_by=1,
+            eos_token_id=0,
+            ple_embedding_dtype="bfloat16",
+            ple_offload_embedding=False,
+        )
+        quant_config = ModelOptMixedPrecisionConfig.from_config(
+            {
+                "quant_algo": "MIXED_PRECISION",
+                "quantized_layers": {PREFIX: {"quant_algo": "NVFP4", "group_size": 16}},
+                "packed_modules_mapping": {},
+            }
+        )
+        memory = types.SimpleNamespace(enable_hi_engram=False)
+        group = types.SimpleNamespace(
+            tp_rank=0, tp_size=1, attn_dp_size=1, tp_group=None
+        )
+        with (
+            mock.patch("sglang.srt.models.qwen4_exp.get_memory", return_value=memory),
+            mock.patch.object(vpe, "get_parallel", return_value=group),
+            mock.patch.object(vpe, "_resolve_linear_group", return_value=None),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp._use_attn_tp_ngram", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp.is_dp_attention_enabled",
+                return_value=False,
+            ),
+        ):
+            ple = Qwen4ExpNGramEmbedding(
+                config,
+                embedding_dim=DIM,
+                quant_config=quant_config,
+                prefix=PREFIX.removesuffix(".ngram_embedding"),
+            )
+        embedding = ple.ngram_embedding
+        self.assertFalse(_uses_scalar_ple_weight_scale(embedding.quant_method))
+        self.assertEqual(embedding.weight_scale.shape[1], DIM // 16)
+        self.assertGreater(embedding.weight_scale.shape[0], 1)
+
+    def test_scale_parameter_defaults_to_unit_scale(self):
         emb = _tp_embedding(8)
+        self.assertIsInstance(emb.quant_method, CompressedTensorsMxfp8EmbeddingMethod)
         self.assertEqual(emb.weight.dtype, torch.float8_e4m3fn)
+        self.assertEqual(emb.weight_scale.dtype, torch.uint8)
         self.assertEqual(tuple(emb.weight_scale.shape), (8, DIM // MXFP8_GROUP_SIZE))
         self.assertTrue(bool((emb.weight_scale == 127).all()))
 
     def test_dim_must_be_a_multiple_of_the_group(self):
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "MXFP8 embedding dimension"):
             _tp_embedding(8, dim=48)
 
     def test_lookup_matches_dequantized_reference(self):
@@ -139,9 +369,9 @@ class TestMxfp8Embedding(CustomTestCase):
         emb = _tp_embedding(16)
         values, scales = _random_table(16)
         emb.weight.data.copy_(values)
-        emb.weight_scale.copy_(scales)
+        emb.weight_scale.data.copy_(scales)
         ids = torch.tensor([[0, 5, 15], [3, 3, 9]])
-        out = emb._embed_local_shard(ids)
+        out = _embed_local_shard(emb, ids)
         self.assertEqual(out.dtype, torch.bfloat16)
         expected = _dequant_reference(values, scales)[ids].to(torch.bfloat16)
         self.assertTrue(torch.equal(out, expected))
@@ -152,9 +382,9 @@ class TestMxfp8Embedding(CustomTestCase):
         self.assertEqual(emb.shard_indices.org_vocab_start_index, 8)
         values, scales = _random_table(8)
         emb.weight.data.copy_(values)
-        emb.weight_scale.copy_(scales)
+        emb.weight_scale.data.copy_(scales)
         ids = torch.tensor([1, 8, 15])
-        out = emb._embed_local_shard(ids)
+        out = _embed_local_shard(emb, ids, tp_rank=1, tp_size=2)
         reference = _dequant_reference(values, scales).to(torch.bfloat16)
         self.assertTrue(bool((out[0] == 0).all()))
         self.assertTrue(torch.equal(out[1], reference[0]))

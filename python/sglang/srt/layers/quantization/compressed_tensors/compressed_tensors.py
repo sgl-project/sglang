@@ -41,6 +41,10 @@ from sglang.srt.layers.quantization.base_config import (
     QuantizeMethodBase,
     SchemeLinearMethodMixin,
 )
+from sglang.srt.layers.quantization.compressed_tensors.compressed_tensors_mxfp8_embedding import (
+    CompressedTensorsMxfp8EmbeddingMethod,
+    is_mxfp8_embedding_weight,
+)
 from sglang.srt.layers.quantization.compressed_tensors.schemes import (
     WNA16_SUPPORTED_BITS,
     CompressedTensorsLinearScheme,
@@ -255,7 +259,10 @@ class CompressedTensorsConfig(QuantizationConfig):
             layer.scheme = scheme
             return CompressedTensorsLinearMethod(self)
 
-        from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
+        from sglang.srt.layers.vocab_parallel_embedding import (
+            ParallelLMHead,
+            VocabParallelEmbedding,
+        )
 
         if isinstance(layer, ParallelLMHead):
             scheme = self.get_lm_head_scheme(layer=layer, layer_name=prefix)
@@ -264,6 +271,11 @@ class CompressedTensorsConfig(QuantizationConfig):
                 return None
             layer.scheme = scheme
             return CompressedTensorsLinearMethod(self)
+
+        if isinstance(layer, VocabParallelEmbedding):
+            if self._is_mxfp8_embedding(prefix):
+                return CompressedTensorsMxfp8EmbeddingMethod()
+            return None
 
         from sglang.srt.layers.radix_attention import RadixAttention
 
@@ -1353,6 +1365,32 @@ class CompressedTensorsConfig(QuantizationConfig):
             self._check_scheme_supported(scheme.get_min_capability())
         logger.debug("Using scheme: %s for %s", scheme.__class__.__name__, layer_name)
         return scheme
+
+    def _is_mxfp8_embedding(self, layer_name: Optional[str]) -> bool:
+        """Whether ``layer_name`` names an MXFP8 embedding table target."""
+        if not layer_name or not self.target_scheme_map:
+            return False
+        if should_ignore_layer(
+            layer_name,
+            ignore=self.ignore,
+            fused_mapping=self.packed_modules_mapping,
+        ):
+            return False
+        matched_target = next(
+            (
+                target
+                for target in self.target_scheme_map
+                if check_equal_or_regex_match(layer_name=layer_name, targets=[target])
+            ),
+            None,
+        )
+        if matched_target is None:
+            return False
+        scheme = self.target_scheme_map[matched_target]
+        return is_mxfp8_embedding_weight(
+            scheme.get("weights"),
+            scheme.get("format") or self.quant_format,
+        )
 
     def get_lm_head_scheme(
         self, layer: torch.nn.Module, layer_name: Optional[str] = None
