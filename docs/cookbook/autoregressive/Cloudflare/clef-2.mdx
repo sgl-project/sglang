@@ -1,0 +1,289 @@
+---
+title: Clef-2
+description: "Deploy Cloudflare's Clef-2 multimodal decision model (Qwen4-35B-A3B MoE backbone) with SGLang for BF16 text, JSON, and image decisions on one NVIDIA H200."
+tag: NEW
+modalities: [text]
+capabilities: [vlm, moe]
+use_cases: [decision-making]
+---
+
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#text">Text</a><a href="/cookbook/browse/by-modality?tag=vlm">VLM</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=decision-making">Decision Scoring</a></div>
+
+import { Deployment } from "/src/snippets/_deployment.jsx"
+import { config } from "/src/snippets/configs/Cloudflare/clef-2.jsx"
+import { benchmarks } from "/src/snippets/configs/Cloudflare/clef-2-benchmarks.jsx"
+
+## Deployment
+
+[Install SGLang](/docs/get-started/install) from source or pull `lmsysorg/sglang:dev`, then pick Python or Docker below for one H200 in BF16 (TP=1, `--trust-remote-code`). See the [Cloudflare/clef-2 model card](https://huggingface.co/Cloudflare/clef-2) for architecture and license details, and the [Clef cookbook](/cookbook/autoregressive/Cloudflare/clef) for earlier Qwen3.5 and Qwen3.8 dense variants.
+
+<Deployment config={config} benchmarks={benchmarks} />
+
+## Benchmarks
+
+### Accuracy
+
+Measured through `/v1/systemone` on one NVIDIA H200 in BF16 (TP=1, default PLE host offloading). [Decision Index](https://github.com/apolinario/decision-index/blob/9eb2dbe2a358004c8782c66e40a83ac07b953fec/docs/suite.md) GSM8K runs all 1,319 problems in 4-choice and 10-choice formats (2,638 requests per edition), and Belebele evaluates all 900 `eng_Latn` items.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "34%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "18%"}} />
+    <col style={{width: "30%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px"}}>Benchmark</th>
+      <th style={{textAlign: "right", padding: "10px 12px"}}>Reported</th>
+      <th style={{textAlign: "right", padding: "10px 12px"}}>SGLang H200</th>
+      <th style={{textAlign: "left", padding: "10px 12px"}}>Track breakdown</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}>GSM8K (Decision Index 0.3)</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}><a href="https://huggingface.co/Cloudflare/clef-2#decision-index">84.2%</a></td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>84.57%</td>
+      <td style={{padding: "9px 12px"}}>4-choice 89.69%, 10-choice 79.45% (2,638 reqs)</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 12px"}}>GSM8K (Decision Index 0.2.1)</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>N/A</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>91.43%</td>
+      <td style={{padding: "9px 12px"}}>4-choice 93.71%, 10-choice 89.16% (2,638 reqs)</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}>Belebele (<code>eng_Latn</code>)</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>N/A</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>96.00%</td>
+      <td style={{padding: "9px 12px"}}>864 / 900 correct (4-choice)</td>
+    </tr>
+  </tbody>
+</table>
+
+### Throughput and latency on H200
+
+Sustained `/v1/systemone` performance on one NVIDIA H200 in BF16 (TP=1, default PLE host offloading, 66.88 GB GPU weights) after warmup.
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "28%"}} />
+    <col style={{width: "14%"}} />
+    <col style={{width: "12%"}} />
+    <col style={{width: "16%"}} />
+    <col style={{width: "15%"}} />
+    <col style={{width: "15%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px"}}>Workload</th>
+      <th style={{textAlign: "right", padding: "10px 12px"}}>Tokens</th>
+      <th style={{textAlign: "right", padding: "10px 12px"}}>Conc.</th>
+      <th style={{textAlign: "right", padding: "10px 12px"}}>Throughput</th>
+      <th style={{textAlign: "right", padding: "10px 12px"}}>p50 (ms)</th>
+      <th style={{textAlign: "right", padding: "10px 12px"}}>p95 (ms)</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}>Short text, 1 question</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>157</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>1</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>8.92 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>112.00</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>112.61</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 12px"}}>Short text, 1 question</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>157</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>16</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>68.85 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>231.58</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>236.65</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}>Short text, 1 question</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>157</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>64</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>161.72 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>384.41</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>498.14</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 12px"}}>1K state, 4 questions</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>1,655</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>1</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>8.11 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>122.04</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>127.56</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}>1K state, 4 questions</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>1,655</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>16</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>25.06 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>636.70</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>749.83</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 12px"}}>8K state, 1 question</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>10,005</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>1</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>3.85 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>258.96</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>262.62</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}>8K state, 1 question</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>10,005</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>4</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>4.10 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>972.72</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>976.20</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.05)"}}>
+      <td style={{padding: "9px 12px"}}>1024x768 PNG, 1 question</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>928</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>1</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>7.76 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>128.25</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>132.30</td>
+    </tr>
+    <tr style={{backgroundColor: "rgba(255,255,255,0.02)"}}>
+      <td style={{padding: "9px 12px"}}>1024x768 PNG, 1 question</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>928</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>16</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>29.86 req/s</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>540.88</td>
+      <td style={{textAlign: "right", padding: "9px 12px"}}>588.67</td>
+    </tr>
+  </tbody>
+</table>
+
+## Request examples
+
+Send requests to `/v1/systemone` with text or JSON `state`, optional `images`, and `questions` (`choice`, `noul`, or `score`). See the [decision models API reference](/docs/supported-models/decision_models#system-one-compatible-api) for the full schema.
+
+### Text and JSON decisions
+
+<Accordion title="JSON incident triage example (Python)">
+
+```python Example
+import requests
+
+response = requests.post(
+    "http://localhost:30000/v1/systemone",
+    json={
+        "model": "Cloudflare/clef-2",
+        "state": {
+            "ticket_id": "INC-4091",
+            "customer_tier": "enterprise",
+            "region": "us-east",
+            "summary": "Production payment webhook returning HTTP 500 for 100% of checkout attempts since 14:02 UTC.",
+            "error_rate_pct": 100,
+            "affected_merchants": 340,
+        },
+        "questions": {
+            "team": {
+                "type": "choice",
+                "instructions": "Which team owns the response?",
+                "criteria": {
+                    "payments_infra": "Checkout APIs, webhooks, and transaction processing",
+                    "billing": "Invoices and subscription renewals",
+                    "docs": "Developer documentation and tutorials",
+                    "legal": None,
+                },
+            },
+            "page_oncall": {
+                "type": "noul",
+                "instructions": "Should the on-call engineer be paged immediately?",
+                "criteria": {"false": None},
+            },
+            "severity": {
+                "type": "score",
+                "instructions": "Rate incident severity from 0 (none) to 3 (critical outage).",
+                "criteria": [
+                    "No customer impact",
+                    "Minor cosmetic issue",
+                    "Degraded non-critical workflow",
+                    "Full production checkout outage",
+                ],
+            },
+        },
+    },
+    timeout=60,
+)
+response.raise_for_status()
+data = response.json()
+answers = data["answers"]
+print("Team:", answers["team"]["choice"], round(answers["team"]["probabilities"]["payments_infra"], 6))
+print("Page on-call:", round(answers["page_oncall"]["noul"], 6))
+print("Severity:", round(answers["severity"]["score"], 6))
+print("Usage:", data["usage"])
+```
+
+</Accordion>
+
+<Accordion title="Example Output">
+
+Captured with `Cloudflare/clef-2` on one H200 in BF16. Probabilities can vary slightly with hardware and numerical backend.
+
+```text Output
+Team: payments_infra 0.997307
+Page on-call: 0.993307
+Severity: 2.997742
+Usage: {'input_tokens': 433, 'output_tokens': 0}
+```
+
+</Accordion>
+
+### Image decisions
+
+<Accordion title="Image decision example (Python)">
+
+```python Example
+import base64
+from pathlib import Path
+import requests
+
+image_b64 = base64.b64encode(Path("panel.png").read_bytes()).decode("ascii")
+
+response = requests.post(
+    "http://localhost:30000/v1/systemone",
+    json={
+        "model": "Cloudflare/clef-2",
+        "state": "Examine the 4:3 panel image.",
+        "images": [{"url": image_b64}],
+        "questions": {
+            "border_color": {
+                "type": "choice",
+                "instructions": "What color frames the white center rectangle?",
+                "criteria": {
+                    "blue": "Blue border",
+                    "red": "Red border",
+                    "green": "Green border",
+                    "yellow": "Yellow border",
+                },
+            },
+            "has_center_box": {
+                "type": "noul",
+                "instructions": "Is there a white rectangle in the middle of the image?",
+            },
+        },
+    },
+    timeout=60,
+)
+response.raise_for_status()
+print(response.json()["answers"])
+```
+
+</Accordion>
+
+## Limitations
+
+- Clef-2 serves `/v1/systemone` only and rejects `/v1/decisions`, `/encode`, `/generate`, and `/v1/chat/completions`.
+- Keep TP=1 and PP=1. Startup rejects higher tensor or pipeline parallelism because the joint schema head reads full LM head rows, and SGLang automatically sets QSA `page_size=64` while disabling radix caching, chunked prefill, and CUDA graphs.
+- Always pass `--trust-remote-code` for the checkpoint's custom Qwen4 tokenizer and multimodal processor.
+- On CUDA BF16, SGLang keeps the Qwen4 per-layer embedding table in pinned host RAM (`ple_offload_embedding=True`, 66.88 GB GPU weights, 1.31M KV tokens on H200). Pass `--no-ple-offload-embedding` to keep all weights on GPU (104.96 GB weights, 294K KV tokens).
+- Prompts are capped at 16,384 tokens (or lower with `--context-length` or `--max-prefill-tokens`). The server truncates `state` to preserve questions and images, and rejects requests whose schema and images exceed the budget. Send images as HTTP(S) URLs, base64 PNG or JPEG strings, or MIME-prefixed data URLs.

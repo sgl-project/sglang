@@ -84,6 +84,35 @@ def run(queue, polls):
 
 
 class TestPrefillBootstrapReservedReqs(unittest.TestCase):
+    def test_optimistic_prefill_at_protected_window_boundary(self):
+        """Only a branch beyond the protected prefix needs the write-through
+        handoff to wait for bootstrap. A protected branch can proceed."""
+        queue, (req,) = bootstrap_queue([KVPoll.Bootstrapping], 1)
+        queue.scheduler.tree_cache = object()
+        policy = SimpleNamespace(
+            optimistic_prefill_attempts=1,
+            disaggregation_decode_allocation_policy="bootstrap",
+        )
+        req.kv.cache_protected_len = 16
+        with (
+            patch("sglang.srt.disaggregation.prefill.get_disagg", return_value=policy),
+            patch(
+                "sglang.srt.disaggregation.prefill._uses_write_through_cache"
+            ) as write_through,
+        ):
+            for enabled in (False, True):
+                write_through.return_value = enabled
+                for branch in (None, 15, 16, 17):
+                    with self.subTest(write_through=enabled, branch=branch):
+                        req.swa_branching_seqlen = branch
+                        self.assertEqual(
+                            queue.can_prefill_before_bootstrap(req),
+                            not (enabled and branch == 17),
+                        )
+            req.swa_branching_seqlen = None
+            req.prefill_attempt_count = 1
+            self.assertFalse(queue.can_prefill_before_bootstrap(req))
+
     def test_counts_only_reserved_requests_left_without_a_buffer(self):
         """Two requests decode reserved for wait on the one free buffer; one
         decode has not answered for is not prefill's backlog."""

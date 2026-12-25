@@ -135,7 +135,7 @@ def _unservable_reasons(draft: Any) -> list[str]:
 
 
 def init_eagle_megakernel(*, draft_worker: Any) -> Optional[EagleMegakernel]:
-    """With --enable-nvidia-megakernel, SGLang's side of the entries the draft's
+    """With --enable-megakernel, SGLang's side of the entries the draft's
     megakernel offers; called once the pools and both attention backends exist, before
     any graph is captured."""
     if not megakernel_enabled() or not _offers_eagle_entries(
