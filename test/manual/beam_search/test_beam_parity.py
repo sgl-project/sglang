@@ -150,6 +150,38 @@ class TestBeamParity(CustomTestCase):
     def test_default_returns_one_sequence(self):
         self.assertEqual(len(self._generate_beams(beam_width=10)), 1)
 
+    def test_finished_beam_caches_only_the_prompt(self):
+        def generate(ids):
+            response = requests.post(
+                f"{self.base_url}/generate",
+                json={
+                    "input_ids": ids,
+                    "sampling_params": {
+                        "beam_width": self.parity_beam_widths[0],
+                        "max_new_tokens": 3,
+                        "ignore_eos": True,
+                    },
+                },
+                timeout=120,
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        requests.post(
+            f"{self.base_url}/flush_cache?timeout=30", timeout=60
+        ).raise_for_status()
+        prompt = [11, 17, 23, 25, 54, 18]
+        self.assertEqual(generate(prompt)["meta_info"]["cached_tokens"], 0)
+        # Reuse part of the first prompt, then cache the new last token.
+        changed = prompt[:-1] + [19]
+        warm = generate(changed)
+        self.assertEqual(warm["meta_info"]["cached_tokens"], len(prompt) - 1)
+        self.assertEqual(len(warm["output_ids"]), 3)
+        # Repeat the winning branch as input, leaving an extra token to avoid
+        # the usual last-token exclusion when looking up the prefix.
+        probe = generate(changed + warm["output_ids"] + [13])
+        self.assertEqual(probe["meta_info"]["cached_tokens"], len(changed))
+
 
 class TestBeamParityDecodeGraph(TestBeamParity):
     # At 2 beams eager shared-context attention returns none of HF's beams for
