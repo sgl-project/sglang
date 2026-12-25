@@ -2708,7 +2708,14 @@ class ModelConfig:
         bf16_q_b_proj = any(
             name.endswith(".self_attn.q_b_proj") for name in draft_excluded
         )
-        if bf16_experts and bf16_q_b_proj:
+        # A module can also carry a quark scheme through layer_quant_config,
+        # whose keys may be fnmatch patterns; keep the quark draft when any key
+        # names a draft layer or is a pattern that could.
+        quark_draft_module = any(
+            name.startswith(draft_prefixes) or any(c in name for c in "*?[")
+            for name in (quant_cfg or {}).get("layer_quant_config") or ()
+        )
+        if bf16_experts and bf16_q_b_proj and not quark_draft_module:
             logger.info_once(
                 "Draft mxfp4 over quark: the checkpoint excludes the draft's MoE "
                 f"experts from quantization ({bf16_experts[:3]}), so they are "
@@ -2718,10 +2725,11 @@ class ModelConfig:
             logger.info_once(
                 f"Draft mxfp4 over quark: the exclude entries under {draft_prefixes} "
                 f"cover the MoE experts: {bool(bf16_experts)}, the Q projection: "
-                f"{bf16_q_b_proj}. The draft keeps the checkpoint's quark schemes "
-                "unless both are BF16."
+                f"{bf16_q_b_proj}; a quark layer_quant_config entry names the "
+                f"draft: {quark_draft_module}. The draft keeps the checkpoint's "
+                "quark schemes unless its whole layer is BF16."
             )
-        return bool(bf16_experts and bf16_q_b_proj)
+        return bool(bf16_experts and bf16_q_b_proj and not quark_draft_module)
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _verify_quantization(self) -> None:

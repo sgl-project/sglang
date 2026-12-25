@@ -322,6 +322,38 @@ class TestDraftModelConfig(CustomTestCase):
                         expected,
                     )
 
+    def test_online_mxfp4_moe_draft_rejects_a_quark_layer_quant_config(self):
+        """quark can also quantize a module through layer_quant_config, which
+        the exclude list does not show. GLM-5.2 MXFP4 ships an empty one;
+        GLM-5.3 MXFP4 names seven layer-78 projections there."""
+        config = self._mxfp4_draft_config()
+        bf16_layer = [
+            "model.layers.78.mlp.experts.0.gate_proj",
+            "model.layers.78.self_attn.q_b_proj",
+        ]
+        cases = [
+            ({}, True),
+            (None, True),
+            ({"model.layers.23.self_attn.o_proj": {}}, True),
+            ({"model.layers.78.self_attn.o_proj": {}}, False),
+            ({"*.self_attn.o_proj": {}}, False),
+        ]
+        with mock.patch(
+            "sglang.srt.configs.model_config.is_gfx95_supported", return_value=True
+        ):
+            for layer_quant_config, expected in cases:
+                with self.subTest(layer_quant_config=layer_quant_config):
+                    self.assertEqual(
+                        config._is_online_mxfp4_moe_draft(
+                            "quark",
+                            {
+                                "exclude": bf16_layer,
+                                "layer_quant_config": layer_quant_config,
+                            },
+                        ),
+                        expected,
+                    )
+
     def test_online_mxfp4_moe_draft_reads_only_the_draft_layers(self):
         """The draft shares the target's checkpoint config, so a target-layer
         expert exclusion must not route an already-quantized draft into the
