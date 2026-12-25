@@ -1489,26 +1489,29 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.weight_scale = Parameter(
                     layer.weight_scale.data, requires_grad=False
                 )
-                if (
+                is_static_activation = (
                     hasattr(self.quant_config, "activation_scheme")
                     and self.quant_config.activation_scheme == "static"
                 ) or (
                     hasattr(self.quant_config, "linear_activation_scheme")
                     and self.quant_config.linear_activation_scheme == "static"
-                ):
+                )
+                if is_static_activation:
                     layer.input_scale = Parameter(
                         layer.input_scale.data, requires_grad=False
                     )
 
-                # On SM120 (Blackwell RTX 50) the per-tensor FP8 path dispatches
-                # to the fast cudnn/nvjet SM120 kernel, which beats the
-                # channelwise cutlass GemmUniversal by ~1.2-2.7x across the
-                # decode/prefill M range (matches vLLM's per-tensor SM120
-                # choice). Requantize per-channel -> per-tensor (max scale)
-                # there instead.
+                # On SM120, per-tensor torch._scaled_mm beats channelwise
+                # CUTLASS, but apply_fp8_linear only takes it for static
+                # per-tensor activations and 16-aligned N, K (otherwise dynamic
+                # activations hit the FP32 fallback and unaligned dims lose the
+                # Triton fallback).
                 use_sm120_fp8_pertensor = (
                     self.cutlass_fp8_supported
                     and not self.use_marlin
+                    and is_static_activation
+                    and layer.weight.shape[0] % 16 == 0
+                    and layer.weight.shape[1] % 16 == 0
                     and get_device_capability()[0] == 12
                 )
                 # cutlass sgl-kernel and marlin only support per-channel scale; aiter supports per-channel scale
@@ -1565,16 +1568,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 layer.weight = Parameter(weight.t(), requires_grad=False)
                 layer.weight_scale = Parameter(weight_scale, requires_grad=False)
                 # input_scale is None when the per-token path above dropped it.
-                if (
-                    (
-                        hasattr(self.quant_config, "activation_scheme")
-                        and self.quant_config.activation_scheme == "static"
-                    )
-                    or (
-                        hasattr(self.quant_config, "linear_activation_scheme")
-                        and self.quant_config.linear_activation_scheme == "static"
-                    )
-                ) and layer.input_scale is not None:
+                if is_static_activation and layer.input_scale is not None:
                     layer.input_scale = Parameter(
                         layer.input_scale.max(), requires_grad=False
                     )

@@ -693,7 +693,10 @@ def test_pool_configurator_only_merges_dspark_target_cache(
         patch.object(
             config_mod,
             "get_spec",
-            return_value=SimpleNamespace(speculative_algorithm="DSPARK"),
+            return_value=SimpleNamespace(
+                speculative_algorithm="DSPARK",
+                speculative_dflash_draft_kv_ring=False,
+            ),
         ),
     ):
         if hybrid:

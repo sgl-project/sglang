@@ -1,9 +1,9 @@
 ---
 title: "Speculative Decoding"
 metatags:
-    description: "SGLang speculative decoding: EAGLE-2/EAGLE-3, MTP, UNO, DFLASH, draft model configuration, and overlap-scheduler guidance."
+    description: "SGLang speculative decoding: EAGLE-2/EAGLE-3, MTP, UNO, DFLASH, CLOVER, draft model configuration, and overlap-scheduler guidance."
 ---
-SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3, MTP, UNO, DFLASH, classic draft-model decoding, and an NGRAM-based variant. Our implementation aims to maximize speed and efficiency and is considered to be among the fastest in open-source LLM engines.
+SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3, MTP, UNO, DFLASH, CLOVER, classic draft-model decoding, and an NGRAM-based variant. Our implementation aims to maximize speed and efficiency and is considered to be among the fastest in open-source LLM engines.
 
 ## Summary
 
@@ -19,6 +19,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - [UNO decoding](#uno-decoding)
 - [DFlash Decoding](#dflash-decoding)
   - [XPress refinement](#xpress-refinement)
+- [Clover autoregressive verification](#clover-autoregressive-verification)
 - [Standalone Speculative Decoding (Small Draft Model)](#standalone-speculative-decoding-small-draft-model)
 - [Speculative Decoding V2 (Overlap Scheduler)](#speculative-decoding-v2-overlap-scheduler)
 - [Ngram Speculative Decoding](#ngram-speculative-decoding)
@@ -37,6 +38,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
 - **You have a UNO adapter for the target model**: Use **UNO** with `--speculative-algorithm UNO` and `--uno-lora-path ...`.
 - **You have a DFlash draft checkpoint**: Use **DFLASH** with `--speculative-algorithm DFLASH` and `--speculative-draft-model-path ...`.
 - **You have an XPress draft checkpoint**: Use the DFLASH algorithm with that checkpoint; its refiner runs automatically.
+- **You have a CloverMoeModelLM checkpoint**: Use **CLOVER** with `--speculative-algorithm CLOVER` with no separate draft model.
 - **You have a smaller draft LLM**: Use **STANDALONE** (`--speculative-algorithm STANDALONE`).
 - **No extra model available**: Use **NGRAM** (`--speculative-algorithm NGRAM`, CUDA, CPU, XPU, or Ascend NPU).
 
@@ -108,6 +110,13 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Yes</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--speculative-algorithm DFLASH"}</code> + <code>{"--speculative-draft-model-path ..."}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA DP attention requires <code>{"--enable-dp-lm-head"}</code> and <code>attn_cp_size == 1</code>; <code>pp_size == 1</code></td>
+    </tr>
+<tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>CLOVER</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Shared-model preview with autoregressive verification</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--speculative-algorithm CLOVER"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CloverMoeModelLM checkpoints only, CUDA Hopper/Blackwell BF16, <code>pp_size == 1</code>, approximate acceptance</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>STANDALONE</td>
@@ -898,6 +907,66 @@ decoding and block verification can produce different logits due to attention
 kernel selection, which can change greedy outputs at near-ties. Throughput and acceptance baselines must be
 measured on the deployment GPU; no unmeasured speedup is assumed.
 
+## Clover autoregressive verification
+
+Clover uses one `CloverMoeModelLM` checkpoint such as [`Diffuspace/Clover-35B-A3B-Preview`](https://huggingface.co/Diffuspace/Clover-35B-A3B-Preview) for both draft generation and target verification. Its noncausal preview pathway proposes a block of tokens, the autoregressive pathway verifies them, and SGLang commits only the accepted prefix plus one bonus token without a separate draft checkpoint. For full deployment recipes, Playground knobs, and parser examples, see the [Clover-35B-A3B-Preview cookbook](/cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview).
+
+Clover checkpoints require an explicit `--speculative-algorithm CLOVER`. Selecting another algorithm or omitting it fails at startup. The 35B BF16 weights take roughly 69 GB on disk, fitting one NVIDIA H200 (141 GB) GPU. Blackwell SM100 single-GPU and two-GPU 80 GB H100 (`--tp 2`) fits are permitted by startup checks and remain unverified end-to-end here.
+
+```bash Command
+sglang serve \
+    --model-path Diffuspace/Clover-35B-A3B-Preview \
+    --speculative-algorithm CLOVER \
+    --host 0.0.0.0 \
+    --port 30000
+```
+
+**Send a request:**
+
+```python Example
+import openai
+
+client = openai.Client(base_url="http://127.0.0.1:30000/v1", api_key="None")
+
+response = client.chat.completions.create(
+    model="Diffuspace/Clover-35B-A3B-Preview",
+    messages=[
+        {"role": "user", "content": "What is block diffusion language modeling?"},
+    ],
+    max_tokens=256,
+)
+
+print(response.choices[0].message.content)
+```
+
+`--speculative-num-draft-tokens` controls the preview and verification width. It defaults to the checkpoint's `block_size`, and an explicit value must be at least 2 and divide that checkpoint block size. For example, a checkpoint with `block_size: 32` accepts widths 2, 4, 8, 16, and 32. Decode CUDA graphs capture automatically, and you can narrow captured batch sizes with `--cuda-graph-bs-decode` (for example `--cuda-graph-bs-decode 1 2 4`) when tightening memory.
+
+### Acceptance rules
+
+Select the rule with `--speculative-clover-accept-rule`:
+
+- `threshold` is the default. It is the typical-acceptance rule from [Medusa](https://arxiv.org/abs/2401.10774): a proposal is accepted when its target probability is at least `min(ratio, delta * exp(-entropy))` and greater than zero. Configure the ceiling and entropy-scaled factor with `--speculative-clover-accept-ratio` (default `1.0`) and `--speculative-clover-accept-delta` (default `0.6`, matching the reference Clover serving implementation). Because `delta * exp(-entropy)` never exceeds `delta`, the ratio only binds when set below `delta`, leaving the default `1.0` inactive at the default `delta` of `0.6`.
+- `exact` accepts only proposals matching the penalty-adjusted target verify argmax, stopping at the first mismatch.
+
+<Warning>
+Neither rule is distribution-preserving stochastic speculative sampling. Draft generation uses argmax, while temperature, top-k, and top-p apply only to bonus-token sampling. Exact greedy AR equivalence additionally requires identical target-logit processing.
+</Warning>
+
+Clover requires `min_new_tokens=0` because its block sampler does not apply position-dependent EOS masking.
+
+Clover sets preferred sampling defaults of `presence_penalty=0.9` and `repetition_penalty=1.05`, and enables soft ending biases through request `custom_params`: `dllm_length_penalty=10.0` (ramping from `dllm_length_penalty_start=8192` over `dllm_length_penalty_window=8192` response tokens, skipped when `ignore_eos=True`) and `dllm_think_end_bias=10.0` (ramping from `dllm_think_end_start=4096` over `dllm_think_end_window=4096` tokens on `dllm_think_end_token_id`, resolved from `generation_config.json` or a single-token `</think>` encoding). Bias values must be finite in `[0, 10000]`, start values must be integers `>= 0`, and window values must be integers `>= 1`. When `dllm_think_end_bias > 0`, requests without a resolvable single `dllm_think_end_token_id` abort. Output penalties and custom biases apply in speculative rounds only. To disable all four defaults, set `presence_penalty=0`, `repetition_penalty=1.0`, and request `custom_params` of `{"dllm_length_penalty": 0, "dllm_think_end_bias": 0}`. Explicit server or request preferences take precedence over these defaults.
+
+### Requirements and limitations
+
+- Requires CUDA compute capability 9.x or 10.x (Hopper or Blackwell) and BF16. Other GPUs and dtypes are rejected at startup. Current end-to-end validation covers NVIDIA H200 GPUs.
+- Uses FlashInfer for full attention and Triton or FlashInfer for linear attention on Hopper SM90 (including `--linear-attn-verify-backend`). On Blackwell SM100, use Triton for linear decode and verification because FlashInfer linear decode and verify requires BF16 recurrent state while Clover uses float32 state.
+- Requires pipeline parallel size 1. Attention DP/CP, DCP, `--enable-waterfill`, and all-to-all MoE backends are gated. EP is supported only with the Triton MoE runner (auto-selected when `--ep > 1`), and EPLB is unsupported.
+- Does not support quantized checkpoints, LoRA, two-batch overlap (`--enable-two-batch-overlap`), `torch.compile`, adaptive speculation, ReplaySSM or MIS (`--enable-linear-replayssm`, `--enable-linear-replayssm-spec`, `--enable-mis`), a separate dLLM algorithm, PD disaggregation, HiCache, or watermarking.
+- Does not support `min_p`, structured-output constraints, logit bias, logprobs, `return_sampling_mask`, returned hidden states or routed experts, custom logit processors, `input_embeds`, or `positional_embed_overrides`.
+- Disables the overlap scheduler and mixed chunked prefill, fixes one speculative step with top-k 1, resets an unset `--max-running-requests` to `48` (with a warning, override explicitly with `--max-running-requests`), and overrides `mamba_radix_cache_strategy` to `no_buffer` (when `--disable-radix-cache` is set) or `extra_buffer` (otherwise). Explicit step, top-k, mixed chunked prefill, and conflicting `mamba_radix_cache_strategy` values are overridden with a warning.
+
+---
+
 ## Standalone Speculative Decoding (Small Draft Model)
 
 Besides EAGLE/MTP, SGLang also supports **token-level speculative decoding** using a smaller **draft model**. Enable it with `--speculative-algorithm STANDALONE` and provide a draft model via `--speculative-draft-model-path`.
@@ -1163,7 +1232,7 @@ When the draft model has MoE layers, `--speculative-moe-runner-backend` and `--s
 | EAGLE, EAGLE3 (including MTP checkpoints run with `EAGLE`), FROZEN_KV_MTP, STANDALONE | `--speculative-moe-runner-backend` | `--speculative-moe-a2a-backend` |
 | Multi-layer EAGLE (`--enable-multi-layer-eagle`, enabled automatically for some models such as MiMo-V2 and Step-3.5) | `--speculative-moe-runner-backend` | the target's `--moe-a2a-backend`; `--speculative-moe-a2a-backend` does not apply |
 | DFLASH, DSPARK (including Inkling2 MTP drafts) | the target's | the target's |
-| NGRAM, UNO, DFLY | no draft model | no draft model |
+| NGRAM, UNO, DFLY, CLOVER | no draft model | no draft model |
 
 For the entries above that use a `--speculative-moe-*` flag, an unset flag gives the draft the target's resolved value, with these exceptions: a `flashinfer_megamoe` target runner gives the draft `flashinfer_trtllm` (draft layers are usually unquantized), a `lora_*` target runner gives the draft `auto` (the draft carries no adapters), and a `flashinfer_megamoe` target all-to-all gives the draft `none`. Entries that use the target's backend keep the target's choice unchanged, with none of these exceptions. Some model defaults set the draft's backends themselves, and DSpark with DP attention requires the draft all-to-all to equal the target's.
 
@@ -1197,7 +1266,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-algorithm"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Algorithm to use: <code>UNO</code>, <code>DFLASH</code>, <code>CLOVER</code>, <code>EAGLE</code>, <code>EAGLE3</code>, <code>STANDALONE</code>, <code>NGRAM</code>, <code>NEXTN</code> (alias of <code>EAGLE</code>)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-draft-model-path"}</code></td>
@@ -1239,7 +1308,7 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-num-draft-tokens"}</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>None</code> (auto-chosen when omitted)</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum number of draft tokens for verification. Some algorithms auto-tune it; UNO requires it and uses it as linear width or tree verification width <code>V</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum number of draft tokens for verification. Some algorithms auto-tune it. UNO requires it as linear width or tree verification width <code>V</code>. CLOVER defaults to the checkpoint <code>block_size</code> and requires an explicit value <code>{">= 2"}</code> that divides <code>block_size</code>.</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-dflash-block-size"}</code></td>
@@ -1357,6 +1426,45 @@ Below is a comprehensive list of all speculative decoding parameters available i
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>10,000,000</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cache capacity</td>
+    </tr>
+  </tbody>
+</table>
+
+### Clover-specific parameters
+
+<table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
+  <colgroup>
+    <col style={{width: "24%"}} />
+    <col style={{width: "16%"}} />
+    <col style={{width: "16%"}} />
+    <col style={{width: "44%"}} />
+  </colgroup>
+  <thead>
+    <tr style={{borderBottom: "2px solid #d55816"}}>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Parameter</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Type</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.02)"}}>Default</th>
+      <th style={{textAlign: "left", padding: "10px 12px", fontWeight: 700, whiteSpace: "nowrap", backgroundColor: "rgba(255,255,255,0.05)"}}>Description</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-clover-accept-rule"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>str</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"\"threshold\""}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Draft acceptance rule: <code>threshold</code> (Medusa typical-acceptance probability rule) or <code>exact</code> (penalty-adjusted verify argmax match)</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-clover-accept-ratio"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>float</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1.0</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Ceiling (finite float in <code>[0, 1]</code>) for Clover's <code>threshold</code> rule. Binds only when below <code>delta * exp(-entropy)</code>, leaving the <code>1.0</code> default inactive at the default <code>delta</code> of <code>0.6</code>.</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>{"--speculative-clover-accept-delta"}</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>float</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.6</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Entropy scale factor (finite float <code>{">= 0"}</code>) in <code>min(ratio, delta * exp(-entropy))</code> for Clover's <code>threshold</code> rule</td>
     </tr>
   </tbody>
 </table>

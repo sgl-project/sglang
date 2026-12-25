@@ -229,6 +229,12 @@ for _mod, _fn, _backend, _caps in [
 ]:
     register_op(f"attention.{_fn}", _backend, _caps, module=_mod)
 del _mod, _fn, _backend, _caps
+register_op(
+    "attention.fill_dspark_ring_window_buffer_hip",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    module="dspark_ring_window_hip",
+)
 # Called through ops.attention.kda_fused_decode_gfx950, which checks for gfx950.
 register_op(
     "attention.kda_decode_gfx950",
@@ -625,4 +631,11 @@ register_op(
     "attention.sparse_gqa_prefill_sm120",
     KernelBackend.JIT,
     frozenset({CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}),
+)
+
+register_op(
+    "attention.clover_local_memory_triton",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    module="clover_gdn_triton",
 )

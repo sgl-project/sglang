@@ -30,14 +30,6 @@ NOPE_ROPE_BYTES = DIM_NOPE + DIM_ROPE * 2  # 576
 PADDED_SCALE_PER_TOKEN = NUM_SCALE_TILES + 1  # 8
 
 
-def _check_out(out: torch.Tensor) -> None:
-    # An fp8 ``out`` is a plain e4m3 workspace with an implicit unit scale: the
-    # gathers dequantize in fp32 and cast once at the store.
-    assert out.dtype in (torch.bfloat16, fp8_dtype), out.dtype
-    if out.dtype == fp8_dtype and fp8_loads_from_bytes():
-        raise RuntimeError("An FP8 KV workspace requires native FP8 stores (SM89+)")
-
-
 def dequantize_k_cache_paged_dsv4(
     quant_k_cache: torch.Tensor,
     page_table_1_flattened: torch.Tensor,
@@ -51,8 +43,8 @@ def dequantize_k_cache_paged_dsv4(
         quant_k_cache: (num_pages, bytes_per_page_padded) uint8.
         page_table_1_flattened: (num_tokens,) int — token IDs into the cache.
         page_size: number of tokens per page.
-        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 or e4m3
-            destination; an e4m3 ``out`` holds the values cast once with unit scale.
+        out: optional (num_tokens, 1, DIM_NOPE + DIM_ROPE) bf16 destination.
+            V4.1 layouts also accept a unit-scale E4M3 workspace.
             May be a slice of a larger workspace; the kernel uses out.stride(0)
             so contiguous-along-dim-0 slices work.
         layout: the cache's :class:`KVLayout`.
@@ -95,9 +87,7 @@ def dequantize_k_cache_paged_dsv4(
         )
     else:
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
-    _check_out(out)
-    if num_tokens == 0:
-        return out
+        assert out.dtype == torch.bfloat16
 
     tokens_per_prog = 4
     _dequantize_k_cache_paged_kernel[(triton.cdiv(num_tokens, tokens_per_prog),)](
@@ -132,8 +122,8 @@ def dequantize_k_cache_paged_v41(
     """Dequantize a V4.1 paged cache (fp8 ``V41`` / ``V41_NEW`` or fp4 ``V41_FP4`` / ``V41_FP4_NEW``) for a list
     of token IDs into ``(num_tokens, 1, 512)`` bf16.
 
-    Bit-exact with the pure-torch dequantizer of these formats. ``out`` may be
-    e4m3, as in :func:`dequantize_k_cache_paged_dsv4`.
+    BF16 is bit-exact with the pure-torch dequantizer. For MegaAttention, an
+    E4M3 ``out`` stores the dequantized values directly with unit scale.
     """
     layout = KVLayout.parse(layout)
     assert layout.encoding in (KVLayout.V41, KVLayout.V41_FP4), layout
@@ -173,7 +163,9 @@ def dequantize_k_cache_paged_v41(
         )
     else:
         assert out.shape == (num_tokens, 1, DIM_NOPE + DIM_ROPE)
-    _check_out(out)
+        assert out.dtype in (torch.bfloat16, fp8_dtype), out.dtype
+        if out.dtype == fp8_dtype and fp8_loads_from_bytes():
+            raise RuntimeError("An FP8 KV workspace requires native FP8 stores (SM89+)")
     if num_tokens == 0:
         return out
 
@@ -349,10 +341,9 @@ def _dequantize_k_cache_paged_kernel(
     rope_offs = tl.arange(0, DIM_ROPE)
     bf16_off = (token_data_base[:, None] + DIM_NOPE) // 2 + rope_offs[None, :]
     rope_data = tl.load(buf_bf16_ptr + bf16_off, mask=tmask[:, None], other=0.0)
-    # A bf16 workspace keeps the cache's rope bits unchanged; an fp8 one casts them.
     tl.store(
         output_ptr + out_row_base[:, None] + DIM_NOPE + rope_offs[None, :],
-        rope_data.to(output_ptr.dtype.element_ty),
+        rope_data,
         mask=tmask[:, None],
     )
 

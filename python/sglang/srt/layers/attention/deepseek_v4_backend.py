@@ -177,7 +177,6 @@ _is_xpu = is_xpu()
 
 logger = logging.getLogger(__name__)
 
-
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
 PAGE_INDEX_ALIGNED_SIZE = 64
@@ -4918,7 +4917,6 @@ class DeepseekV4AttnBackend(
             cos_sin_cache is not None
             and self._fp8_mega_prefill
             and q_flat.shape[1] == 64
-            and not use_cutedsl_h16
         )
         ws_dtype = fp8_dtype if use_fp8_ws else torch.bfloat16
         if compress_ratio == 0:
@@ -4943,11 +4941,9 @@ class DeepseekV4AttnBackend(
             if reuse_compressed:
                 workspace = self.shared_compressed_prefill_workspaces[
                     compress_ratio
-                ].get(n_compressed + cache.swa_token_ids.shape[0], dtype=ws_dtype)
+                ].get(n_compressed + cache.swa_token_ids.shape[0])
                 compressed_slice = workspace[:n_compressed]
             else:
-                # Layers sharing a kv_source reuse its dequant: no later layer writes
-                # that cache, and graph replay keeps the layer order.
                 workspace, compressed_filled = (
                     self.sparse_prefill_kv_buffer.get_with_head(
                         n_compressed + cache.swa_token_ids.shape[0],
@@ -4955,7 +4951,6 @@ class DeepseekV4AttnBackend(
                             extra_k_cache.data_ptr(),
                             flat_token_ids.data_ptr(),
                             n_compressed,
-                            ws_dtype,
                         ),
                         dtype=ws_dtype,
                     )
@@ -4968,7 +4963,7 @@ class DeepseekV4AttnBackend(
             source_key = None
             if reuse_compressed:
                 source_layer = token_to_kv_pool.source_layer_of(layer_id)
-                source_key = (source_layer, workspace.data_ptr(), ws_dtype)
+                source_key = (source_layer, workspace.data_ptr())
                 gather = cache.compressed[compress_ratio]
             # A source layer may have just updated its cache in place. Consumer
             # layers only reuse the compressed prefix; their top-k and SWA stay live.
