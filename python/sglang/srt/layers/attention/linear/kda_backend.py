@@ -358,10 +358,11 @@ class KDAKernelDispatcher:
         self.supports_packed_decode_safe_gate = getattr(
             self.decode_kernel, "supports_packed_decode_safe_gate", False
         )
-        # FlashInfer and both Triton extends (chunk_kda, the gfx950 HIP kernel) read
-        # q/k/v as contiguous [tokens, dim] planes; the prefill conv writes them so.
-        self.extend_takes_qkv_planes = (
-            prefill_backend.is_flashinfer() or self.extend_kernel is triton_kernel
+        # FlashInfer and both GPU Triton extends (chunk_kda, the gfx950 HIP kernel)
+        # read q/k/v as contiguous [tokens, dim] planes; the prefill conv writes them
+        # so. The CPU conv writes interleaved q/k/v only.
+        self.extend_takes_qkv_planes = prefill_backend.is_flashinfer() or (
+            self.extend_kernel is triton_kernel and not is_cpu()
         )
 
         rank0_log(
