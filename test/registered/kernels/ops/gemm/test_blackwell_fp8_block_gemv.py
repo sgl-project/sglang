@@ -332,22 +332,36 @@ def test_sm103_dense_o_proj_w8a16_dispatch_and_parity(monkeypatch, n, k, max_m):
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=1e-3)
 
     # Also validate wide dynamic-range finite FP16-safe activations (large magnitude, tiny
-    # positive values, and exact zero row) on the config-switching shapes.
+    # positive values, and an exact zero row at index 3) on the config-switching shapes.
     if (n, k) in ((5120, 2048), (5120, 4096)):
         x_edge = torch.zeros((9, k), device="cuda", dtype=torch.bfloat16)
         x_edge[0].fill_(128.0)
         x_edge[1].fill_(-128.0)
         x_edge[2].fill_(1e-3)
-        x_edge[3:] = x[:6]
+        # Keep row 3 strictly zero so both M=8 and M=9 verify exact zero-row preservation.
+        x_edge[4:] = x[:5]
         for m_cur in (8, 9):
             ref_e = (x_edge[:m_cur].double() @ eff_w.T).bfloat16()
             out_e = dsv3_fused_a_gemm_fp8(x_edge[:m_cur], w, ws)
+            assert torch.count_nonzero(out_e[3]).item() == 0
             torch.testing.assert_close(out_e, ref_e, rtol=2e-2, atol=2e-2)
 
-    layer = SimpleNamespace(weight=w, weight_scale_inv=ws)
+    layer = SimpleNamespace(
+        weight=w, weight_scale_inv=ws, bias=None, small_m_w8a16=True
+    )
     monkeypatch.setattr(dispatch, "_DEVICE_SM", 103)
+    assert dispatch.fp8_small_m_max_tokens(layer) == max_m
     assert dispatch.fp8_small_m_linear(layer, x[:max_m]) is not None
     assert dispatch.fp8_small_m_linear(layer, x[: max_m + 1]) is None
+
+    # Upstream BF16 preference must agree with the per-shape small-M token budget.
+    from sglang.srt.layers.quantization import fp8_activation
+
+    monkeypatch.setattr(
+        fp8_activation, "get_forward", lambda: SimpleNamespace(sp_active=False)
+    )
+    assert fp8_activation.deepgemm_prefers_bf16_input(layer, max_m)
+    assert not fp8_activation.deepgemm_prefers_bf16_input(layer, max_m + 1)
 
 
 if __name__ == "__main__":
