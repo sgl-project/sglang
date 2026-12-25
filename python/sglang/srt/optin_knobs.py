@@ -1,0 +1,58 @@
+"""Opt-in serving paths for Qwen3.8-Flash-Next, resolved once at import.
+
+The switches are defined, documented and parsed in ``sglang.srt.environ``
+(``SGLANG_OPTIN_*``); this module only snapshots them so hot paths read a plain
+attribute. Re-import (``importlib.reload``) to pick up a change.
+"""
+
+from sglang.srt.environ import envs
+
+_HC_FUSED_SITE_DEFAULT_ROWS = 20
+_HC_FUSED_SITE_MAX_ROWS_LIMIT = 128
+
+
+def _hc_fused_site_rows() -> int:
+    """Row cap of the fused decode HC site, 0 when off."""
+    value = envs.SGLANG_OPTIN_HC_FUSED_DECODE_SITE.get()
+    if value == 1:
+        return _HC_FUSED_SITE_DEFAULT_ROWS
+    if value == 0 or 2 <= value <= _HC_FUSED_SITE_MAX_ROWS_LIMIT:
+        return value
+    raise ValueError(
+        "SGLANG_OPTIN_HC_FUSED_DECODE_SITE must be 0 (off), 1 (on, up to "
+        f"{_HC_FUSED_SITE_DEFAULT_ROWS} rows) or 2-{_HC_FUSED_SITE_MAX_ROWS_LIMIT} "
+        f"(on, up to that many rows); got {value}"
+    )
+
+
+TWO_LAUNCH_GREEDY_VERIFY = envs.SGLANG_OPTIN_TWO_LAUNCH_GREEDY_VERIFY.get()
+QSA_PREFILL_INDEXER_SPLIT_K = envs.SGLANG_OPTIN_QSA_PREFILL_INDEXER_SPLIT_K.get()
+QSA_VERIFY_INDEXER_GROUPED = envs.SGLANG_OPTIN_QSA_VERIFY_INDEXER_GROUPED.get()
+HC_FUSED_MIX_PREFETCH = envs.SGLANG_OPTIN_HC_FUSED_MIX_PREFETCH.get()
+LEAN_VERIFY_GLUE = envs.SGLANG_OPTIN_LEAN_VERIFY_GLUE.get()
+FAST_TOPK_ILP4 = envs.SGLANG_OPTIN_FAST_TOPK_ILP4.get()
+FAST_TOPK_EXACT_OVERFLOW = envs.SGLANG_OPTIN_FAST_TOPK_EXACT_OVERFLOW.get()
+# The split top-512 kernel is exact by key, so it follows FAST_TOPK_EXACT_OVERFLOW unless opted out.
+FAST_TOPK_SPLIT_512 = (
+    FAST_TOPK_EXACT_OVERFLOW and not envs.SGLANG_OPTIN_FAST_TOPK_NO_SPLIT_512.get()
+)
+GDN_VERIFY_STRIDED_VIEWS = envs.SGLANG_OPTIN_GDN_VERIFY_STRIDED_VIEWS.get()
+QSA_VERIFY_INDEXER_256_CTAS = envs.SGLANG_OPTIN_QSA_VERIFY_INDEXER_256_CTAS.get()
+QSA_DECODE_INDEXER_256_CTAS_PER_ROW = (
+    envs.SGLANG_OPTIN_QSA_DECODE_INDEXER_256_CTAS_PER_ROW.get()
+)
+QSA_VERIFY_INDEXER_256_THREADS = envs.SGLANG_OPTIN_QSA_VERIFY_INDEXER_256_THREADS.get()
+QSA_PREFILL_READ_FP8_POOL = envs.SGLANG_OPTIN_QSA_PREFILL_READ_FP8_POOL.get()
+QSA_PREFILL_POOL_PIPELINED = envs.SGLANG_OPTIN_QSA_PREFILL_POOL_PIPELINED.get()
+QSA_VERIFY_INDEXER_HIP_PIPE = envs.SGLANG_OPTIN_QSA_VERIFY_INDEXER_HIP_PIPE.get()
+QSA_DRAFT_EXTEND_INDEXER_GROUPED = (
+    envs.SGLANG_OPTIN_QSA_DRAFT_EXTEND_INDEXER_GROUPED.get()
+)
+HC_PREFILL_AITER_GATED_RESIDUAL = (
+    envs.SGLANG_OPTIN_HC_PREFILL_AITER_GATED_RESIDUAL.get()
+)
+HC_FUSED_DECODE_SITE_MAX_ROWS = _hc_fused_site_rows()
+HC_FUSED_DECODE_SITE = HC_FUSED_DECODE_SITE_MAX_ROWS > 0
+HICACHE_ASYNC_EVICT_ACK = envs.SGLANG_OPTIN_HICACHE_ASYNC_EVICT_ACK.get()
+GDN_REPLAYSSM_LAZY_COMMIT = envs.SGLANG_OPTIN_GDN_REPLAYSSM_LAZY_COMMIT.get()
+ATTN_GATE_FP8_OPROJ_INPUT = envs.SGLANG_OPTIN_ATTN_GATE_FP8_OPROJ_INPUT.get()
