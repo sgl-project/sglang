@@ -197,6 +197,7 @@ async fn dispatch<T: Transport>(
         cold_reservation: None,
         prefill: Arc::clone(&workers.prefill),
         decode: workers.decode.clone(),
+        local_prefill: workers.local_prefill,
         track_dispatch_timestamps: workers.track_dispatch_timestamps,
     };
     let first = dispatch_once(

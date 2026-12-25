@@ -521,6 +521,8 @@ async fn select_workers(
             // The decode worker gains the prompt, so it takes the prefix credit.
             record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &decode.url);
             return Ok(SelectedWorkers {
+                cold_prefill_dp_rank: None,
+                cold_reservation: None,
                 prefill: decode,
                 decode: None,
                 local_prefill: true,
