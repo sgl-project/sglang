@@ -121,9 +121,9 @@ def to_rgb(image: Image.Image) -> Image.Image:
     return image.convert("RGB")
 
 
-def patchify_image(image, args):
+def resize_pil_image(image, args):
+    """Resize and pad an RGB image using the checkpoint's letterbox grid."""
     p = args.vision_patch_size
-    image = to_rgb(image)
     plan, n_llm_h, n_llm_w = _plan_image_resize(image.width, image.height, args)
     best_height, best_width = plan["height"], plan["width"]
     n_vit_h, n_vit_w = best_height // p, best_width // p
@@ -135,6 +135,12 @@ def patchify_image(image, args):
     else:
         image = Image.new("RGB", (best_width, best_height), (127, 127, 127))
         image.paste(resized, (plan["left"], plan["top"]))
+    return image, n_vit_h, n_vit_w, n_llm_h, n_llm_w
+
+
+def patchify_image(image, args):
+    p = args.vision_patch_size
+    image, n_vit_h, n_vit_w, n_llm_h, n_llm_w = resize_pil_image(to_rgb(image), args)
     x = torch.from_numpy(np.asarray(image, dtype=np.float32)).permute(2, 0, 1) / 255
     x = ((x - 0.5) / 0.5).to(torch.bfloat16)
     patches = (
@@ -177,9 +183,11 @@ def _plan_image_resize(image_width, image_height, args):
 
 
 def prepare_image(image, args):
-    image = to_rgb(image)
-    plan, lh, lw = _plan_image_resize(image.width, image.height, args)
-    return np.array(image, dtype=np.uint8), plan, lh, lw
+    """Accept a PIL image or decoded HWC uint8 RGB pixels."""
+    pixels = image if isinstance(image, np.ndarray) else np.array(to_rgb(image))
+    height, width, _ = pixels.shape
+    plan, lh, lw = _plan_image_resize(width, height, args)
+    return pixels, plan, lh, lw
 
 
 def patchify_image_rust(image, args, *, resize_patchify):

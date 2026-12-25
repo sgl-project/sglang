@@ -18,6 +18,7 @@ from sglang.srt.multimodal.deepseek_v41_image_processing import (
     materialize_image_gpu,
     patchify_image,
     plan_image_grid,
+    prepare_image,
     prepare_image_gpu,
     unpack_patches,
 )
@@ -74,6 +75,14 @@ class TestDeepseekV41ImageResize(CustomTestCase):
         vision_min_pixels=295936,
         vision_max_wh_ratio=None,
     )
+
+    def test_decoded_rgb_reuses_pixels_and_pil_resize_plan(self):
+        image = Image.new("RGB", (73, 41), (10, 120, 200))
+        pixels, plan, lh, lw = prepare_image(image, self.config)
+        decoded, *actual = prepare_image(pixels, self.config)
+        self.assertIs(decoded, pixels)
+        self.assertEqual(actual, [plan, lh, lw])
+        self.assertGreater(plan["width"], plan["height"])
 
     def test_narrow_image_retains_one_pixel_of_content(self):
         for size in ((1, 50_000), (100_000, 1)):
