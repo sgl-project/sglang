@@ -1112,6 +1112,7 @@ class PrefillAdder:
                 self._defer_staged(req, plan)
                 return _REJECTED[plan.result]
 
+            admission = plan.admission
             if (
                 self.remaining_mm_patches is not None
                 and req.multimodal_inputs is not None
@@ -1130,7 +1131,6 @@ class PrefillAdder:
                 return _REJECTED[AddReqResult.OTHER]
 
             total_tokens, state_slots = plan.total_tokens, plan.state_slots
-            admission = plan.admission
             if not self.memory_budget.prepare_state_slots(state_slots):
                 return _REJECTED[AddReqResult.NO_TOKEN]
 
