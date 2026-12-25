@@ -9,6 +9,7 @@ import torch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.allocator.page_interleave import PageInterleavePoolAllocator
 from sglang.srt.mem_cache.kv.alloc.chain import ChainAllocator, ChainRoles
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillWrite
 from sglang.srt.mem_cache.kv.layout.mla import MLASubPoolSpec
 from sglang.srt.mem_cache.kv.layout.state import MambaSubPoolSpec
 from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
@@ -180,10 +181,13 @@ class TestDcpLogicalCapacity(CustomTestCase):
                 self.assertEqual(info[4:6], expected)
                 self.assertTrue(
                     budget.can_allocate_prefill(
-                        paged_input=budget.ceil_paged_tokens(info[5]) + page_size,
-                        extend_input_len=info[5],
-                        max_new_tokens=0,
-                        chunk_limit=None,
+                        budget.price(
+                            PrefillWrite(
+                                extend_input_len=info[5],
+                                max_new_tokens=0,
+                                chunk_limit=None,
+                            )
+                        )
                     )
                 )
 

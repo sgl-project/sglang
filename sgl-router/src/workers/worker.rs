@@ -5,7 +5,7 @@ use crate::discovery::{ModelId, WorkerId, WorkerMode};
 use crate::health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use sglang_api_types::api::v1::sglang_service_client::SglangServiceClient;
 use sglang_processor::openai::OpenAiSettings;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -139,24 +139,29 @@ fn parse_bootstrap_host(url: &str) -> String {
     "localhost".to_string()
 }
 
+/// Retention window for recently released slot timestamps. Must exceed the
+/// live-decode freshness TTL (1,500 ms) so completion credits cover the full
+/// inter-snapshot interval while bounding per-rank history to O(QPS * 2s).
+const RELEASE_RETENTION: Duration = Duration::from_secs(2);
+
 /// Tracks each in-flight slot with an acquisition timestamp so a routing
 /// policy can ask how many slots were claimed recently
-/// ([`count_acquired_since`](SlotRegistry::count_acquired_since)). The
+/// ([`count_acquired_since`](SlotRegistry::count_acquired_since)) or completed
+/// recently ([`count_released_since`](SlotRegistry::count_released_since)). The
 /// registry is separate from [`Worker::active_requests`]: ordinary load
 /// tracking stays lock-free, while policies that correct an engine snapshot
 /// explicitly opt into timestamp tracking.
 #[derive(Debug, Default)]
 pub struct SlotRegistry {
     slots: Mutex<HashMap<u64, Instant>>,
+    /// `(acquired_at, released_at)` for slots released within [`RELEASE_RETENTION`].
+    released: Mutex<VecDeque<(Instant, Instant)>>,
     next_id: AtomicU64,
 }
 
 impl SlotRegistry {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            slots: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(0),
-        })
+        Arc::new(Self::default())
     }
 
     /// Records one timestamped slot and returns its identity.
@@ -166,9 +171,26 @@ impl SlotRegistry {
         id
     }
 
-    /// Releases timestamped slot `id`.
+    /// Releases timestamped slot `id` and records its completion timestamp.
     fn release(&self, id: u64) {
-        self.slots.lock().unwrap().remove(&id);
+        let Some(acquired_at) = self.slots.lock().unwrap().remove(&id) else {
+            return;
+        };
+        let mut released = self.released.lock().unwrap();
+        Self::record_release(&mut released, acquired_at, Instant::now());
+    }
+
+    fn record_release(
+        released: &mut VecDeque<(Instant, Instant)>,
+        acquired_at: Instant,
+        now: Instant,
+    ) {
+        if let Some(cutoff) = now.checked_sub(RELEASE_RETENTION) {
+            while released.front().is_some_and(|&(_, rel)| rel < cutoff) {
+                released.pop_front();
+            }
+        }
+        released.push_back((acquired_at, now));
     }
 
     /// Count of currently-claimed slots acquired at or after `since`. Used to
@@ -184,6 +206,22 @@ impl SlotRegistry {
             .unwrap()
             .values()
             .filter(|&&t| t >= since)
+            .count()
+    }
+
+    /// Count of slots acquired before `since` that were released at or after
+    /// `since`. Pairs with [`Self::count_acquired_since`] when adjusting an
+    /// engine snapshot captured at `since`: requests already in flight before
+    /// `since` that finished afterward have left the engine since the snapshot,
+    /// whereas requests both acquired and released after `since` were never in
+    /// the snapshot (and are already absent from `count_acquired_since`).
+    pub fn count_released_since(&self, since: Instant) -> usize {
+        let released = self.released.lock().unwrap();
+        released
+            .iter()
+            .rev()
+            .take_while(|&&(_, rel)| rel >= since)
+            .filter(|&&(acq, _)| acq < since)
             .count()
     }
 }
@@ -251,6 +289,7 @@ pub struct Worker {
     /// Timestamped ledger for requests whose policy reads Engine Load;
     /// answers [`Worker::slots_acquired_since`].
     slots: Arc<SlotRegistry>,
+    last_prefill_spill: Arc<parking_lot::Mutex<Option<Instant>>>,
     /// Hostname parsed from `url` at construction time and cached.
     /// Used as the `bootstrap_host` field on PD-disagg requests so the
     /// prefill engine can match incoming KV-transfer requests from
@@ -324,6 +363,7 @@ impl Worker {
             breaker,
             active_requests,
             slots,
+            last_prefill_spill: Arc::default(),
             bootstrap_host,
             bootstrap_port: spec.bootstrap_port,
             pooled_at: tokio::time::Instant::now(),
@@ -333,7 +373,7 @@ impl Worker {
             dp_rank_slots: (0..dp_ranks.max(1))
                 .map(|_| SlotRegistry::default())
                 .collect(),
-            dp_rank_turn: AtomicUsize::new(0),
+            dp_rank_turn: AtomicUsize::new(rand::random()),
             openai,
             supports_inline_system,
             prefill_answers_alone,
@@ -410,6 +450,13 @@ impl Worker {
         }
         self.active_requests = Arc::clone(&prev.active_requests);
         self.slots = Arc::clone(&prev.slots);
+        self.last_prefill_spill = Arc::clone(&prev.last_prefill_spill);
+        // Per-rank counters too, while the engine has as many ranks: rank
+        // guards still in flight release into these arrays.
+        if prev.dp_ranks() == self.dp_ranks() {
+            self.dp_rank_inflight = Arc::clone(&prev.dp_rank_inflight);
+            self.dp_rank_slots = Arc::clone(&prev.dp_rank_slots);
+        }
     }
 
     /// A prefill whose bootstrap port `/server_info` has not reported.
@@ -494,6 +541,27 @@ impl Worker {
     /// after `since`.
     pub fn dp_rank_dispatched_since(&self, rank: u32, since: Instant) -> usize {
         self.dp_rank_slots[rank as usize].count_acquired_since(since)
+    }
+
+    /// Stamped requests on `rank` that were already in flight before `since`
+    /// and completed at or after `since`; 0 for a rank this worker does not
+    /// have. Pairs with [`Self::dp_rank_dispatched_since`] to credit local
+    /// completions not yet reflected in an engine snapshot.
+    pub fn dp_rank_completed_since(&self, rank: u32, since: Instant) -> usize {
+        self.dp_rank_slots
+            .get(rank as usize)
+            .map_or(0, |slots| slots.count_released_since(since))
+    }
+
+    /// Reserve at selection time so concurrent picks cannot all spill onto
+    /// the same queue before dispatch. Wait for every rank to report again.
+    pub(crate) fn try_prefill_spill(&self, captured_at: Instant) -> bool {
+        let mut last = self.last_prefill_spill.lock();
+        if last.is_some_and(|at| at >= captured_at) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
     }
 
     pub fn router_inflight_load(&self) -> usize {
@@ -755,6 +823,12 @@ mod tests {
     }
 
     #[test]
+    fn dp_rank_turn_starts_independently_per_worker() {
+        let first = test_worker().next_dp_rank_turn();
+        assert!((0..4).any(|_| test_worker().next_dp_rank_turn() != first));
+    }
+
+    #[test]
     fn slots_acquired_since_excludes_earlier_slots() {
         let w = test_worker();
         let _g_old = w.timestamped_load_guard();
@@ -791,5 +865,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         let cutoff = Instant::now();
         assert_eq!(w.slots_acquired_since(cutoff), 0);
+    }
+
+    #[test]
+    fn slot_registry_prunes_old_releases() {
+        let reg = SlotRegistry::default();
+        let t0 = Instant::now();
+        let since = t0 + Duration::from_millis(500);
+        {
+            let mut released = reg.released.lock().unwrap();
+            // Released before `since`: excluded from `count_released_since(since)`.
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_millis(200));
+            // Acquired before `since` and released after `since`: counted.
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_millis(800));
+            // Both acquired and released after `since`: excluded to avoid double-subtraction.
+            SlotRegistry::record_release(
+                &mut released,
+                t0 + Duration::from_millis(600),
+                t0 + Duration::from_millis(900),
+            );
+        }
+        assert_eq!(reg.count_released_since(since), 1);
+        assert_eq!(reg.released.lock().unwrap().len(), 3);
+
+        // Recording a release past the retention window prunes all three older entries.
+        {
+            let mut released = reg.released.lock().unwrap();
+            SlotRegistry::record_release(&mut released, t0, t0 + Duration::from_secs(3));
+        }
+        assert_eq!(reg.released.lock().unwrap().len(), 1);
+        assert_eq!(reg.count_released_since(since), 1);
+        assert_eq!(reg.count_released_since(t0 + Duration::from_secs(4)), 0);
     }
 }

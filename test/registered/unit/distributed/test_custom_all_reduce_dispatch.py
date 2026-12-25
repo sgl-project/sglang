@@ -22,10 +22,10 @@ from sglang.srt.distributed.device_communicators.configs.custom_all_reduce_v2 im
     Route,
 )
 from sglang.srt.environ import envs
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_amd_ci(est_time=5, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 class TestRocmCustomAllReduceDispatch(CustomTestCase):

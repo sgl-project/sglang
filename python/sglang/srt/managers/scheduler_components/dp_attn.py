@@ -1168,6 +1168,7 @@ class SchedulerDPAttnAdapter:
             self.tree_cache,
             self.model_config,
             self.spec_algorithm,
+            device=self.model_runner.device,
         )
         idle_batch.prepare_for_idle()
         return idle_batch
