@@ -1,4 +1,4 @@
-"""CPU tests for the vector-width gate that routes act-and-mul to the JIT kernel."""
+"""Act-and-mul gates: JIT vector width and sgl_kernel 16-byte alignment."""
 
 import unittest
 from types import SimpleNamespace
@@ -54,6 +54,49 @@ class TestJitActVectorGate(CustomTestCase):
                 self.assertEqual(
                     self._supported(capability, hidden_size, dtype), expected
                 )
+
+
+class TestSglKernelActAlignmentGate(CustomTestCase):
+    def test_input_row_must_be_a_multiple_of_16_bytes(self):
+        """sgl_kernel silu/gelu_*_and_mul reject rows whose byte width is not a
+        multiple of 16; those shapes must not be routed to that fallback."""
+        cases = [
+            (torch.bfloat16, 2050, False),
+            (torch.float16, 2050, False),
+            (torch.float16, 2, False),
+            (torch.float32, 2049, False),
+            (torch.float32, 1, False),
+            (torch.bfloat16, 1368, True),
+            (torch.bfloat16, 8, True),
+            (torch.float32, 4, True),
+            (torch.float32, 2048, True),
+        ]
+        for dtype, hidden, expected in cases:
+            with self.subTest(dtype=dtype, hidden=hidden):
+                x = torch.randn(2, 2 * hidden, dtype=dtype)
+                out = torch.empty(2, hidden, dtype=dtype)
+                self.assertEqual(activation._sgl_kernel_act_supported(x, out), expected)
+
+    def test_unaligned_offset_view_is_not_kernel_ready(self):
+        """A contiguous slice can still start at a non-16-byte address, which
+        sgl_kernel CUDA rejects even when the row width is aligned."""
+        dtype = torch.bfloat16
+        hidden = 256
+        storage = torch.randn(2 * hidden + 1, dtype=dtype)
+        x = storage[1:].view(1, 2 * hidden)
+        out = torch.empty(1, hidden, dtype=dtype)
+        self.assertTrue(x.is_contiguous())
+        self.assertNotEqual(x.data_ptr() % 16, 0)
+        self.assertFalse(activation._act_and_mul_kernel_ready(x, out))
+        self.assertFalse(activation._sgl_kernel_act_supported(x, out))
+
+    def test_noncontiguous_input_is_not_kernel_ready(self):
+        hidden = 256
+        x = torch.randn(2 * hidden, 4, dtype=torch.bfloat16).transpose(0, 1)
+        out = torch.empty(4, hidden, dtype=torch.bfloat16)
+        self.assertFalse(x.is_contiguous())
+        self.assertFalse(activation._act_and_mul_kernel_ready(x, out))
+        self.assertFalse(activation._sgl_kernel_act_supported(x, out))
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@
 
 import logging
 import math
+from functools import partial
 from typing import Optional
 
 import torch
@@ -58,10 +59,12 @@ _use_aiter = use_aiter()
 # The jit act-and-mul kernel requires the per-rank hidden size to be a
 # multiple of the vector width (kMaxVecBytes/dtype: 32B on SM100+, else 16B --
 # RuntimeCheck "hidden size must be divisible by vector size" in
-# kernels/jit/csrc/elementwise/activation.cuh). Route unaligned shapes to the
-# sgl_kernel implementation (e.g. DeepSeek-V2-Lite dense 10944/8 = 1368 at
-# tp8, 1368 % 16 != 0).
+# kernels/jit/csrc/elementwise/activation.cuh). Shapes the JIT kernel cannot
+# take go to sgl_kernel when that path's 16-byte vectorization requirements
+# hold (e.g. DeepSeek-V2-Lite dense 10944/8 = 1368 at tp8, 1368 % 16 != 0);
+# otherwise the native PyTorch implementation is used.
 _jit_act_max_vec_bytes: Optional[int] = None
+_ACT_AND_MUL_ALIGN_BYTES = 16
 
 
 def _jit_act_supported(out: torch.Tensor) -> bool:
@@ -69,6 +72,36 @@ def _jit_act_supported(out: torch.Tensor) -> bool:
     if _jit_act_max_vec_bytes is None:
         _jit_act_max_vec_bytes = current_arch().cuda.max_vec_bytes
     return out.shape[-1] % (_jit_act_max_vec_bytes // out.dtype.itemsize) == 0
+
+
+def _act_and_mul_kernel_ready(input: torch.Tensor, out: torch.Tensor) -> bool:
+    # Both the JIT and sgl_kernel act-and-mul kernels issue vector loads over
+    # packed rows. JIT TensorMatcher requires contiguous tensors; sgl_kernel
+    # CUDA checks 16-byte input/output pointer alignment
+    # (csrc/elementwise/activation.cu).
+    return (
+        input.is_contiguous()
+        and out.is_contiguous()
+        and input.data_ptr() % _ACT_AND_MUL_ALIGN_BYTES == 0
+        and out.data_ptr() % _ACT_AND_MUL_ALIGN_BYTES == 0
+    )
+
+
+def _sgl_kernel_act_supported(input: torch.Tensor, out: torch.Tensor) -> bool:
+    # sgl_kernel Python wrappers raise ValueError unless the full input row is
+    # a multiple of 16 bytes (sgl_kernel/elementwise.py). Combined with the
+    # pointer/contiguity checks above, this matches every precondition those
+    # kernels enforce before launch.
+    return (
+        _act_and_mul_kernel_ready(input, out)
+        and input.shape[-1] * input.dtype.itemsize % _ACT_AND_MUL_ALIGN_BYTES == 0
+    )
+
+
+def _native_act_and_mul(act_fn, input: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
+    d = input.shape[-1] // 2
+    out.copy_(act_fn(input[..., :d]) * input[..., d:])
+    return out
 
 
 if _is_cuda:
@@ -89,20 +122,39 @@ if _is_cuda:
         silu_and_mul as _jit_silu_and_mul,
     )
 
-    def _act_and_mul(jit_fn, sgl_fn, input: torch.Tensor, out=None) -> torch.Tensor:
+    def _act_and_mul(
+        jit_fn, sgl_fn, act_fn, input: torch.Tensor, out=None
+    ) -> torch.Tensor:
         if out is None:
             out = input.new_empty(*input.shape[:-1], input.shape[-1] // 2)
-        (jit_fn if _jit_act_supported(out) else sgl_fn)(input, out)
+        if _act_and_mul_kernel_ready(input, out) and _jit_act_supported(out):
+            jit_fn(input, out)
+        elif _sgl_kernel_act_supported(input, out):
+            sgl_fn(input, out)
+        else:
+            _native_act_and_mul(act_fn, input, out)
         return out
 
     def silu_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
-        return _act_and_mul(_jit_silu_and_mul, _sgl_silu_and_mul, input, out)
+        return _act_and_mul(_jit_silu_and_mul, _sgl_silu_and_mul, F.silu, input, out)
 
     def gelu_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
-        return _act_and_mul(_jit_gelu_and_mul, _sgl_gelu_and_mul, input, out)
+        return _act_and_mul(
+            _jit_gelu_and_mul,
+            _sgl_gelu_and_mul,
+            partial(F.gelu, approximate="none"),
+            input,
+            out,
+        )
 
     def gelu_tanh_and_mul(input: torch.Tensor, out=None) -> torch.Tensor:
-        return _act_and_mul(_jit_gelu_tanh_and_mul, _sgl_gelu_tanh_and_mul, input, out)
+        return _act_and_mul(
+            _jit_gelu_tanh_and_mul,
+            _sgl_gelu_tanh_and_mul,
+            partial(F.gelu, approximate="tanh"),
+            input,
+            out,
+        )
 
 elif _is_xpu:
     from sgl_kernel import gelu_and_mul, gelu_tanh_and_mul, silu_and_mul
