@@ -91,7 +91,7 @@ def should_use_zmq() -> bool:
     ) or envs.SGLANG_LOAD_SNAPSHOT_USE_ZMQ.get()
 
 
-_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens"})
+_LOAD_AWARE_METHODS = frozenset({"total_requests", "total_tokens", "prefill_tokens"})
 
 
 def _tokenizer_load_snapshot_owner_caller() -> str:
@@ -810,6 +810,9 @@ class ZmqLoadSnapshotWriter:
 
 
 class ShmLoadSnapshotReader:
+    # A controller can select a more specific wire type on its own reader.
+    decode_snapshot = snapshot_decoder.decode
+
     def __init__(self, path: str, dp_size: int):
         self.path = path
         self.dp_size = dp_size
@@ -883,7 +886,7 @@ class ShmLoadSnapshotReader:
         payload_start = offset + SLOT_LEN_STRUCT.size
         payload_end = payload_start + payload_len
         try:
-            return snapshot_decoder.decode(self.mmap[payload_start:payload_end])
+            return self.decode_snapshot(self.mmap[payload_start:payload_end])
         except Exception as e:
             logger.debug("load snapshot decode failed for rank %s: %s", dp_rank, e)
             return None
@@ -917,6 +920,8 @@ class ZmqShmLoadSnapshotReader:
     first drains the PULL socket into SHM so callers always see fresh data.
     """
 
+    decode_snapshot = ShmLoadSnapshotReader.decode_snapshot
+
     def __init__(self, endpoint: str, shm_path: str, dp_size: int):
         import zmq as _zmq
 
@@ -946,7 +951,7 @@ class ZmqShmLoadSnapshotReader:
             except self._zmq.Again:
                 break
             try:
-                snapshot = snapshot_decoder.decode(data)
+                snapshot = self.decode_snapshot(data)
                 if 0 <= snapshot.dp_rank < self.dp_size:
                     latest[snapshot.dp_rank] = snapshot
             except Exception as e:

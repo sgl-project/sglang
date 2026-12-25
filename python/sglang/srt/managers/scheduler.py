@@ -3273,7 +3273,15 @@ class Scheduler(
 
     def init_request_receiver(self) -> None:
         receiver_factory = SchedulerRequestReceiver
-        if self.uocr_runtime is not None:
+        if (
+            get_parallel().num_dp_ranks > 1
+            and is_scheduler_io_rank()
+            and get_parallel().load_balance_method.lower() == "prefill_tokens"
+        ):
+            from sglang.srt.managers.prefill_tokens_lb import bind_scheduler
+
+            receiver_factory = bind_scheduler(self)
+        elif self.uocr_runtime is not None:
             receiver_factory = partial(
                 self.uocr_runtime.create_request_receiver,
                 parallel=get_parallel(),
