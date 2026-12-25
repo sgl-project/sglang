@@ -90,7 +90,12 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
 
         from sglang.kernels.ops.moe import fmoe_dsr1_l64_gfx942 as l64
         from sglang.srt.models.deepseek_common.amd import deepseek_v2_hip_moe as hm
+        from sglang.srt.runtime_context import get_context, get_parallel
 
+        cls.enterClassContext(get_context().override_server_args(model_path="dummy"))
+        cls.enterClassContext(
+            get_parallel().override(tp_size=1, attn_dp_size=1, tp_group=None)
+        )
         cls.l64, cls.hm = l64, hm
         cls._switch = mock.patch.object(hm, "_FMOE_DSR1_L64", True)
         cls._switch.start()
@@ -125,6 +130,7 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
                 w2_weight_scale_inv=cls.s2,
             ),
             routed_scaling_factor=RSF,
+            topk=types.SimpleNamespace(enable_waterfill=False),
         )
 
     @classmethod
@@ -304,6 +310,74 @@ class TestFmoeDsr1L64Gfx942(CustomTestCase):
                 self.assertTrue(
                     torch.equal(outs[k].view(torch.int16), ref[k].view(torch.int16)), k
                 )
+
+    def test_layer_returns_its_output(self):
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+        layer = types.SimpleNamespace(
+            **vars(self.moe),
+            shared_experts=None,
+            reduce_results=False,
+            _fuse_shared_experts_inside_sbo=False,
+            _finalize_normal_output=lambda output, shared: output,
+        )
+        x, want = self._x(3), object()
+        with mock.patch.object(
+            self.hm, "fmoe_dsr1_l64_output", return_value=want
+        ) as fused:
+            self.assertIs(DeepseekV2MoE.forward_normal(layer, x), want)
+        fused.assert_called_once_with(layer, x)
+
+    def test_current_path_when_topk_does_more(self):
+        from sglang.srt.configs.shared_experts import SharedExpertsConfig
+        from sglang.srt.eplb.expert_location import ExpertLocationMetadata
+        from sglang.srt.layers.moe.topk import TopK, TopKOutputFormat
+        from sglang.srt.runtime_context import get_context, get_resources
+
+        moe = self.moe
+        phys = torch.randperm(E - 1, device="cuda").unsqueeze(0)
+        to_phys = phys.argsort(dim=-1)
+        meta = ExpertLocationMetadata._init_raw(
+            ep_size=1,
+            physical_to_logical_map=phys,
+            logical_to_all_physical_map=to_phys.unsqueeze(-1),
+            moe_ep_rank=0,
+        )
+        remap = dict(init_expert_location="map.json", ep_dispatch_algorithm="dynamic")
+        for args, hit in (
+            ({}, True),
+            (remap, False),
+            (dict(expert_distribution_recorder_mode="stat"), False),
+            (dict(enable_return_routed_experts=True), False),
+        ):
+            with (
+                self.subTest(args=args),
+                get_context().override_server_args(model_path="dummy", **args),
+                mock.patch.object(get_resources(), "expert_location_metadata", meta),
+            ):
+                topk = TopK(
+                    top_k=TOPK - 1,
+                    layer_id=0,
+                    use_grouped_topk=True,
+                    num_expert_group=8,
+                    topk_group=4,
+                    renormalize=True,
+                    correction_bias=moe.gate.e_score_correction_bias,
+                    scoring_func="sigmoid",
+                    routed_scaling_factor=RSF,
+                    shared_experts=SharedExpertsConfig(num_fused_shared_experts=1),
+                    output_format=TopKOutputFormat.STANDARD,
+                )
+                x = self._x(3)
+                with mock.patch.object(moe, "topk", topk, create=True):
+                    out = self.hm.fmoe_dsr1_l64_output(moe, x)
+                self.assertEqual(out is not None, hit)
+                if args is remap:
+                    ids = topk(x, moe.gate(x)).topk_ids[:, : TOPK - 1].long()
+                    with get_context().override_server_args(model_path="dummy"):
+                        plain = topk(x, moe.gate(x)).topk_ids[:, : TOPK - 1].long()
+                    self.assertTrue(torch.equal(ids, to_phys[0][plain]))
+                    self.assertFalse(torch.equal(ids, plain))
 
     def test_python_O(self):
         want = self._ours(self._x(11))[0].cpu()
