@@ -41,6 +41,8 @@ class K2V3Detector(BaseFormatDetector):
     _TOOL_CALL_END = "</ifm|tool_call>"
 
     _ARG_KEY_START = "<ifm|arg_key>"
+    _ARG_VALUE_START = "<ifm|arg_value>"
+    _ARG_VALUE_END = "</ifm|arg_value>"
 
     _THINK_PAIRS = (
         ("<ifm|think>", "</ifm|think>"),
@@ -90,10 +92,13 @@ class K2V3Detector(BaseFormatDetector):
         # Canonical template output wraps all calls in one group. Whitespace
         # inside that wrapper is formatting, while the prefix immediately
         # before it (notably the newline after </ifm|think>) is user-visible.
+        first_call_start = working.find(self._TOOL_CALL_START)
         group_start = working.find(self._TOOL_CALLS_START)
-        if group_start != -1:
+        if group_start != -1 and (
+            first_call_start == -1 or group_start < first_call_start
+        ):
             group_body_start = group_start + len(self._TOOL_CALLS_START)
-            group_end = working.find(self._TOOL_CALLS_END, group_body_start)
+            group_end = self._find_tool_calls_end(working, group_body_start)
             if group_end != -1:
                 parsed_group = self._parse_complete_region(
                     working[group_body_start:group_end], tools
@@ -124,7 +129,7 @@ class K2V3Detector(BaseFormatDetector):
 
             normal_parts.append(working[cursor:start])
             body_start = start + len(self._TOOL_CALL_START)
-            end = working.find(self._TOOL_CALL_END, body_start)
+            end = self._find_tool_call_end(working, body_start)
             if end == -1:
                 # Preserve an unterminated block verbatim instead of silently
                 # dropping the model's output.
@@ -206,7 +211,7 @@ class K2V3Detector(BaseFormatDetector):
             self._buffer = self._buffer[start:]
 
             body_start = len(self._TOOL_CALL_START)
-            end = self._buffer.find(self._TOOL_CALL_END, body_start)
+            end = self._find_tool_call_end(self._buffer, body_start)
             if end == -1:
                 if flush:
                     normal_parts.append(self._buffer)
@@ -243,7 +248,7 @@ class K2V3Detector(BaseFormatDetector):
             if text[cursor:start].strip():
                 return None
             body_start = start + len(self._TOOL_CALL_START)
-            end = text.find(self._TOOL_CALL_END, body_start)
+            end = self._find_tool_call_end(text, body_start)
             if end == -1:
                 return None
             block_calls = self._parse_block(text[body_start:end], tools)
@@ -312,6 +317,83 @@ class K2V3Detector(BaseFormatDetector):
             if marker.startswith(text[-size:]):
                 return size
         return 0
+
+    @classmethod
+    def _find_json_tool_call_end(cls, text: str, start: int) -> int:
+        """Find ``</ifm|tool_call>`` outside JSON double-quoted string literals."""
+
+        in_string = False
+        escaped = False
+        end_tag = cls._TOOL_CALL_END
+        first_end_char = end_tag[0]
+        idx = start
+        text_len = len(text)
+        while idx < text_len:
+            ch = text[idx]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == '"':
+                    in_string = False
+            else:
+                if ch == '"':
+                    in_string = True
+                elif ch == first_end_char and text.startswith(end_tag, idx):
+                    return idx
+            idx += 1
+        return -1
+
+    @classmethod
+    def _find_xml_tool_call_end(cls, text: str, start: int) -> int:
+        """Find ``</ifm|tool_call>`` outside ``<ifm|arg_value>...</ifm|arg_value>``."""
+
+        cursor = start
+        while True:
+            end_pos = text.find(cls._TOOL_CALL_END, cursor)
+            if end_pos == -1:
+                return -1
+            val_start = text.find(cls._ARG_VALUE_START, cursor)
+            if val_start == -1 or end_pos < val_start:
+                return end_pos
+            val_body = val_start + len(cls._ARG_VALUE_START)
+            val_end = text.find(cls._ARG_VALUE_END, val_body)
+            if val_end == -1:
+                return -1
+            cursor = val_end + len(cls._ARG_VALUE_END)
+
+    @classmethod
+    def _find_tool_call_end(cls, text: str, body_start: int) -> int:
+        """Find the closing ``</ifm|tool_call>`` for a block body at ``body_start``."""
+
+        idx = body_start
+        text_len = len(text)
+        while idx < text_len and text[idx].isspace():
+            idx += 1
+        if idx >= text_len:
+            return -1
+        if text[idx] in ("{", "["):
+            return cls._find_json_tool_call_end(text, idx)
+        return cls._find_xml_tool_call_end(text, body_start)
+
+    @classmethod
+    def _find_tool_calls_end(cls, text: str, group_body_start: int) -> int:
+        """Find ``</ifm|tool_calls>`` outside inner ``<ifm|tool_call>`` blocks."""
+
+        cursor = group_body_start
+        while True:
+            group_end = text.find(cls._TOOL_CALLS_END, cursor)
+            if group_end == -1:
+                return -1
+            call_start = text.find(cls._TOOL_CALL_START, cursor)
+            if call_start == -1 or group_end < call_start:
+                return group_end
+            call_body_start = call_start + len(cls._TOOL_CALL_START)
+            call_end = cls._find_tool_call_end(text, call_body_start)
+            if call_end == -1:
+                return -1
+            cursor = call_end + len(cls._TOOL_CALL_END)
 
     @classmethod
     def _strip_group_tokens(cls, text: str) -> str:
