@@ -223,7 +223,9 @@ class TestCompressWriteDecode(CustomTestCase):
         pool = _FakePool(index_page_size=32)
         metadata = _indexer(_make_metadata())
         forward_batch = _forward_batch(
-            req_pool_indices=torch.tensor([0, 1]), out_cache_loc=torch.tensor([0, 1])
+            req_pool_indices=torch.tensor([0, 1]),
+            req_pool_indices_cpu=None,
+            out_cache_loc=torch.tensor([0, 1]),
         )
         kernel = MagicMock()
         mem_cache_mod = _module(
@@ -318,6 +320,7 @@ def _make_forward_batch(mode, **overrides) -> Any:
     forward_batch = SimpleNamespace(
         batch_size=2,
         req_pool_indices=torch.tensor([0, 1]),
+        req_pool_indices_cpu=None,
         forward_mode=mode,
         seq_lens=torch.tensor([4, 5], dtype=torch.int32),
         seq_lens_cpu=torch.tensor([4, 5]),
@@ -350,7 +353,7 @@ class TestInit(CustomTestCase):
             self.use_paged_mtp = False
             self.use_fias_v2_bsnd = False
             self.use_quant_flash_attn = False
-            self.needs_cpu_seq_lens = True
+            self.needs_cpu_seq_lens = False
 
         with patch.object(AscendAttnBackend, "__init__", _base_init):
             return AscendDSAAttnBackend(model_runner)
@@ -359,7 +362,7 @@ class TestInit(CustomTestCase):
         backend = self._build(page_size=128, kpool=1)
         self.assertEqual(backend.page_size, 128)
         self.assertEqual(backend.dsa_index_kpool, 1)
-        self.assertTrue(backend.needs_cpu_seq_lens)
+        self.assertFalse(backend.needs_cpu_seq_lens)
 
     def test_kpool_divides_page_size(self):
         backend = self._build(page_size=128, kpool=4)
@@ -535,28 +538,35 @@ class TestInitializeDsaMetadata(CustomTestCase):
 
     def test_capture_allocates_padded_page_table(self):
         backend = _make_backend(kpool=1, page_size=1)
-        metadata = AscendDSAForwardMetadata(
+        base_metadata = AscendDSAForwardMetadata(
             page_size=1,
-            block_tables=torch.zeros(2, 64, dtype=torch.int32),
-            cache_lens_int32=torch.zeros(2, dtype=torch.int32),
+            block_tables=torch.full((2, 64), -99, dtype=torch.int32),
             actual_seq_lengths_q=torch.tensor([1, 2], dtype=torch.int32),
         )
-        metadata.real_page_table = metadata.block_tables
-        backend.graph_mode = True
-        backend._update_dsa_metadata(
-            _make_forward_batch(ForwardMode.DECODE), metadata, in_capture=True
-        )
-        self.assertIsNotNone(metadata.real_page_table)
-        self.assertEqual(metadata.real_page_table.shape, (2, 64))
+        with patch.object(
+            AscendAttnBackend,
+            "_init_cuda_graph_metadata",
+            MagicMock(return_value=base_metadata),
+        ) as base_init:
+            backend.init_forward_metadata_out_graph(
+                _make_forward_batch(ForwardMode.DECODE), in_capture=True
+            )
+        base_init.assert_called_once()
+        self.assertFalse(base_init.call_args.kwargs["capture_cpu_seq_lens"])
+        self.assertTrue(backend.graph_mode)
+        self.assertIs(backend.forward_metadata, base_metadata)
+        self.assertIs(base_metadata.real_page_table, base_metadata.block_tables)
+        self.assertEqual(base_metadata.real_page_table.shape, (2, 64))
         self.assertTrue(
             torch.equal(
-                metadata.real_page_table[:, :5],
+                base_metadata.real_page_table[:, :5],
                 backend.req_to_token[:2, :5],
             )
         )
         self.assertTrue(
             torch.equal(
-                metadata.real_page_table[:, 5:], torch.zeros(2, 59, dtype=torch.int32)
+                base_metadata.real_page_table[:, 5:],
+                torch.zeros(2, 59, dtype=torch.int32),
             )
         )
 

@@ -246,7 +246,7 @@ def _kpool_cpu_plan(
     extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
     if isinstance(extend_seq_lens_cpu, torch.Tensor):
         extend_seq_lens_cpu = extend_seq_lens_cpu.tolist()
-    req_pool_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
+    req_pool_indices_cpu = forward_batch.req_pool_indices_cpu
     if build_ragged_metadata:
         seq_lens_cpu = forward_batch.seq_lens_cpu.tolist()
         if req_pool_indices_cpu is None:
@@ -645,7 +645,7 @@ def init_kpool_extend_metadata(
             topk_transform_method,
         )
     else:
-        req_indices_cpu = getattr(forward_batch, "req_pool_indices_cpu", None)
+        req_indices_cpu = forward_batch.req_pool_indices_cpu
         req_indices = (
             forward_batch.req_pool_indices
             if req_indices_cpu is None or req_indices_cpu.device.type != "cpu"
