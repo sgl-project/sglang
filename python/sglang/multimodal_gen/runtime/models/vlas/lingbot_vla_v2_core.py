@@ -21,7 +21,13 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 )
 from transformers.vision_utils import get_vision_position_ids
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate, tensors_equal
 from sglang.multimodal_gen.configs.sample.sampling_params import quality_allows
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
+
+_LINGBOT_VLA_ROPE = BitExactFusionGate("LingBot-VLA-2.0 FP32 RoPE", per_signature=True)
 
 
 @dataclass(frozen=True)
@@ -38,6 +44,30 @@ class ExpertConfig:
     release_cuda_experts: bool = False
     release_cuda_norm: bool = False
     is_robotwin: bool = False
+
+
+def _rotary_pos_emb(q, k, cos, sin):
+    """``apply_rotary_pos_emb(..., unsqueeze_dim=2)`` behind a verified fast path."""
+    if (
+        not torch.compiler.is_compiling()
+        and not _LINGBOT_VLA_ROPE.disabled
+        and q.is_cuda
+        and torch.version.hip is None
+    ):
+        from sglang.kernels.ops.diffusion import (
+            can_use_fused_lingbot_vla_rope_fp32,
+            fused_lingbot_vla_rope_fp32,
+        )
+
+        if can_use_fused_lingbot_vla_rope_fp32(q, k, cos, sin):
+            return _LINGBOT_VLA_ROPE.run(
+                lambda: fused_lingbot_vla_rope_fp32(q, k, cos, sin),
+                lambda: apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=2),
+                sig=(q.device, q.shape, k.shape),
+                equal=tensors_equal,
+                logger=logger,
+            )
+    return apply_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=2)
 
 
 def _attention(q, k, v, mask):
@@ -260,7 +290,7 @@ class PrefixModel(nn.Module):
             k = a.k_norm(a.k_proj(x).view(shape))
             v = a.v_proj(x).view(shape)
             # The released decoder promotes Q/K/V before RoPE and eager attention.
-            q, k = apply_rotary_pos_emb(q.float(), k.float(), cos, sin, unsqueeze_dim=2)
+            q, k = _rotary_pos_emb(q.float(), k.float(), cos, sin)
             v = v.float()
             kv.append((k, v))
             if index + 1 < len(lm.layers):
@@ -424,12 +454,8 @@ class ActionLayer(nn.Module):
         x = self.input_layernorm(hidden, time)
         shape = (*x.shape[:2], -1, self.head_dim)
         a = self.self_attn
-        q, k = apply_rotary_pos_emb(
-            a.q_proj(x).view(shape).float(),
-            a.k_proj(x).view(shape).float(),
-            cos,
-            sin,
-            unsqueeze_dim=2,
+        q, k = _rotary_pos_emb(
+            a.q_proj(x).view(shape).float(), a.k_proj(x).view(shape).float(), cos, sin
         )
         keys = torch.cat((kv[0], k), dim=1)
         values = torch.cat((kv[1], a.v_proj(x).view(shape).float()), dim=1)

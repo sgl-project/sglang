@@ -272,6 +272,8 @@ _EXPORTS: dict[str, str] = {
     "try_winograd_conv3d": "conv.winograd_conv3d_triton",
     "magi2_moe_bf16_ranked": "gemm.magi2_moe_triton",
     "magi2_moe_ranked_supported": "gemm.magi2_moe_triton",
+    "can_use_fused_lingbot_vla_rope_fp32": "rope.lingbot_vla_rope_fp32",
+    "fused_lingbot_vla_rope_fp32": "rope.lingbot_vla_rope_fp32",
     # Data movement: bitwise identical to the aten chains they replace
     "can_use_fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
     "fused_causal_conv3d_cat_pad_cuda": "sglang.kernels.kda_kernels.causal_conv3d_cat_pad_jit",
@@ -541,6 +543,7 @@ _register(
     spec.CUDA_SM90_PLUS,
     op="qwen_qkv_epilogue",
 )
+_register("fused_lingbot_vla_rope_fp32", KernelBackend.TRITON)
 _register(
     "ltx2_qknorm_split_rope_cuda",
     KernelBackend.KDA,
