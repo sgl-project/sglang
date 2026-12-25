@@ -74,6 +74,8 @@ References:
 
 The video VAE runs its neighborhood attention on [NATTEN](https://natten.org) when it is installed. NATTEN is not a dependency of `sglang[diffusion]`; without it the VAE uses a compiled FlexAttention fallback with the same windows (actions stay at the bf16 rounding level). The fallback compiles on the first request (about 3 s on H200) and is then no slower than NATTEN for this single-frame encode (24 ms vs. 36 ms per request on H200). To use NATTEN, pick the wheel that matches your torch and CUDA versions from [whl.natten.org](https://whl.natten.org/).
 
+On Intel Arc Pro B-Series GPUs (BMG), `black-forest-labs/flux-3-action-droid` runs with the default single-GPU command via automatic Intel XPU detection (FP8r packages require an SM89+ CUDA GPU).
+
 On Intel Xeon CPUs:
 
 ```bash Command
