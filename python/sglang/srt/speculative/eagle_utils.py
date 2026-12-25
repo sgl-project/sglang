@@ -678,7 +678,7 @@ def _verify_sampling_mode(
 ) -> tuple[bool, bool]:
     """``(greedy, sparse)`` for EAGLE verify. UNO's compact target sampler needs
     no platform sampling kernel, so it wins over the platform greedy fallback
-    (XPU would otherwise commit argmax for sampled requests)."""
+    (CPU and XPU would otherwise commit argmax for sampled requests)."""
     sparse = not is_all_greedy and sparse_uno_eligible
     greedy = not sparse and _verify_uses_greedy(
         is_all_greedy=is_all_greedy,
@@ -700,7 +700,7 @@ def _can_use_sparse_uno_tree_target_sampling(
     from sglang.srt.speculative.uno_utils import _SPARSE_TOP_K_LIMIT
 
     return bool(
-        (_is_cuda or _is_xpu)
+        (_is_cuda or _is_xpu or _is_cpu)
         and max_top_k <= _SPARSE_TOP_K_LIMIT
         and not sampling_info.facts.seeded
         and not sampling_info.facts.need_min_p
