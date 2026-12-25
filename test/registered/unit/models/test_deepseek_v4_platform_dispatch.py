@@ -124,7 +124,7 @@ class TestPlatformDispatch(unittest.TestCase):
         cann = Mock(return_value=residual)
         fallback = Mock(return_value=residual)
         stub = ModuleType("sgl_kernel_npu.operators.hyper_conn")
-        stub.mhc_post_dpskv4 = cann
+        stub.mhc_post = cann
         with (
             patch.object(mhc, "_model_ops", SimpleNamespace(mhc=npu_mhc)),
             patch.object(npu_mhc, "is_npu_arch35", return_value=False),
@@ -132,9 +132,15 @@ class TestPlatformDispatch(unittest.TestCase):
             patch.dict(sys.modules, {"sgl_kernel_npu.operators.hyper_conn": stub}),
         ):
             self.assertIs(mhc.post(cfg, x, residual, post_mix, comb), residual)
-            cann.assert_called_once_with(x, residual, post_mix, comb)
+            cann.assert_called_once_with(residual, comb, x, post_mix)
             cann.reset_mock()
             fallback.assert_not_called()
+
+            cfg.pre_from_prev = False
+            self.assertIs(mhc.post(cfg, x, residual, post_mix, comb), residual)
+            cann.assert_called_once_with(residual, comb, x, post_mix)
+            cann.reset_mock()
+            cfg.pre_from_prev = True
 
             invalid_dtype = (x.float(), residual.float(), post_mix, comb)
             mismatched_dtype = (x.half(), residual, post_mix, comb)

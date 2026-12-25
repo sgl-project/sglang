@@ -71,9 +71,9 @@ def post(
         and x.dtype == residual.dtype
         and x.dtype in (torch.float16, torch.bfloat16)
     ):
-        from sgl_kernel_npu.operators.hyper_conn import mhc_post_dpskv4
+        from sgl_kernel_npu.operators.hyper_conn import mhc_post
 
-        return mhc_post_dpskv4(x, residual, post_mix, comb)
+        return mhc_post(residual, comb, x, post_mix)
     return post_torch(x, residual, post_mix, comb)
 
 
