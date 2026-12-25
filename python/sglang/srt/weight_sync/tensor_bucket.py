@@ -51,7 +51,11 @@ class FlattenedTensorBucket:
             flattened_tensors: List[torch.Tensor] = [None] * len(named_tensors)
 
             for i, (name, tensor) in enumerate(named_tensors):
-                flattened = tensor.flatten().view(torch.uint8)
+                if current_idx % tensor.dtype.itemsize:
+                    raise ValueError(
+                        f"Unaligned tensor {name}: byte offset {current_idx}, dtype {tensor.dtype}"
+                    )
+                flattened = tensor.reshape(-1).contiguous().view(torch.uint8)
                 flattened_tensors[i] = flattened
 
                 # Store metadata
