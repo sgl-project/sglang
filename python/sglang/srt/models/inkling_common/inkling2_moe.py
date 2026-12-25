@@ -1,3 +1,4 @@
+import logging
 import math
 from functools import partial
 from itertools import groupby
@@ -82,6 +83,8 @@ from sglang.srt.runtime_context import (
 )
 
 BF16_COMBINE_MIN_TOKENS = 512
+
+logger = logging.getLogger(__name__)
 
 
 def _capped_swiglu(gate_up, gammas, gate_cap, up_cap, offsets=None):
@@ -322,6 +325,30 @@ class Inkling2Experts(nn.Module):
         # SM90 and SM120 experts run through Marlin.
         self.use_marlin = platform.is_sm90 or (
             platform.is_sm120 and not self.native_sm120
+        )
+        # State the kernel family forward() dispatches to, in its precedence
+        # order (hip -> native SM120 -> Marlin -> routed). use_marlin is also set
+        # for unquantized experts, which skip the Marlin repack, so gate on quantized.
+        kernel = (
+            "hip"
+            if self.uses_hip_path()
+            else "native_sm120"
+            if self.native_sm120
+            else "marlin"
+            if self.use_marlin and bool(quantized)
+            else "routed"
+        )
+        weights = (
+            "nvfp4"
+            if dtype == torch.uint8
+            else "mxfp8"
+            if dtype == torch.float8_e4m3fn
+            else str(dtype)
+        )
+        logger.info_once(
+            f"Inkling2 routed MoE kernel backend: {kernel} "
+            f"(weights={weights}, a2a_backend={self.moe_a2a_backend.value}, "
+            f"ep_size={self.ep_size})"
         )
 
     def _empty_weight(self, shape, dtype):
