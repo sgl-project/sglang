@@ -778,8 +778,10 @@ def _glm_tp4_splitk(
         return None
     if key not in _glm_tp4_compiled:
         if torch.cuda.is_current_stream_capturing():
+            logger.warning("BF16 GEMM: GLM TP4 key %s first seen under capture; stock path", key)
             return None
         _glm_tp4_compiled.add(key)
+        logger.info("BF16 GEMM: GLM TP4 key %s -> warp split-K %s", key, tactic)
     x_2d = x.view(-1, x.shape[-1])
     if out is None:
         out = torch.empty((m, key[1]), dtype=x.dtype, device=x.device)
