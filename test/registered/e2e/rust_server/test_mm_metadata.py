@@ -19,17 +19,18 @@ register_cuda_ci(est_time=240, stage="extra-a", runner_config="1-gpu-small")
 
 
 def blue_video():
-    # four frames at the native sampling rate give two temporal patches
+    # VP8 uses libvpx, so the metadata test also runs on workers without NVDEC.
+    # Four frames at the native sampling rate give two temporal patches.
     buf = io.BytesIO()
-    with av.open(buf, "w", format="mp4") as container:
-        stream = container.add_stream("libx264", rate=2)
+    with av.open(buf, "w", format="webm") as container:
+        stream = container.add_stream("libvpx", rate=2)
         stream.width, stream.height = 448, 224
         stream.pix_fmt = "yuv420p"
         rgb = np.full((224, 448, 3), (0, 0, 255), dtype=np.uint8)
         for _ in range(4):
             container.mux(stream.encode(av.VideoFrame.from_ndarray(rgb, "rgb24")))
         container.mux(stream.encode())
-    return "data:video/mp4;base64," + base64.b64encode(buf.getvalue()).decode()
+    return "data:video/webm;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
 def silence(samples):
