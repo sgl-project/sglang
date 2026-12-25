@@ -1300,6 +1300,10 @@ class ExecOverlap(msgspec.Struct):
         float,
         "The threshold of token distribution between two batches in micro-batch-overlap, determines whether to two-batch-overlap or two-chunk-overlap. Set to 0 denote disable two-chunk-overlap.",
     ] = 0.48
+    tbo_min_extend_tokens: A[
+        int,
+        "On plain TP for Qwen3-MoE, two-batch overlap splits eager extend and mixed batches of at least this many tokens. Decode and verify batches run whole. This mode requires PP and attention CP sizes of 1 and does not support returning auxiliary hidden states.",
+    ] = 2048
 
 
 class ExecOffload(msgspec.Struct):

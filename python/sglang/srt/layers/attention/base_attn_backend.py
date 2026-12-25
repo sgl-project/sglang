@@ -113,6 +113,7 @@ class AttentionBackend(ABC):
     prefill_attention_backend_str: Optional[str] = None
     decode_attention_backend_str: Optional[str] = None
 
+    tbo_supports_cuda_graph: bool = True
     supports_ragged_verify_graph: bool = False
     supports_retained_recurrent_state: bool = False
     # Bind-time cap on the window sub-pools one runner's layers attend through.
