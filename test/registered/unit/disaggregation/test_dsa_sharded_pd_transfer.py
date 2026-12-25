@@ -232,11 +232,12 @@ class TestDSANIXLShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
         mgr._peers = {"decode": peer}
         src_by_key = dict(zip(mgr._local_keys.state[0], src))
         dst_by_key = dict(zip(peer.keys.state[0], dst))
-        byte_count = 0
+        byte_count = writes = 0
 
         # Apply exactly the byte ranges submitted to the transport.
         def transfer_copies(got_peer, copies):
-            nonlocal byte_count
+            nonlocal byte_count, writes
+            writes += 1
             self.assertIs(got_peer, peer)
             for copy in copies:
                 s_buf = src_by_key[copy.src].reshape(-1)
@@ -246,11 +247,10 @@ class TestDSANIXLShardedPDTransfer(_FragmentedPagesTestMixin, CustomTestCase):
                     self.assertTrue(0 <= d <= d_buf.size - n)
                     d_buf[d : d + n] = s_buf[s : s + n]
                     byte_count += n
-            return [SimpleNamespace(xfer=object(), result=None, error=None)]
 
         mgr._transfer_copies = transfer_copies
-        handles = list(mgr.maybe_send_extra(peer, [logical], [dst_pages]))
-        self.assertEqual(len(handles), int(np.any(logical % size == rank)))
+        mgr.maybe_send_extra(peer, [logical], [dst_pages])
+        self.assertEqual(writes, int(np.any(logical % size == rank)))
         return byte_count
 
 

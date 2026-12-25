@@ -13,7 +13,7 @@ from sglang.srt.disaggregation.nixl.packed import (
     PackedKVSender,
     packed_page_indices,
 )
-from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
+from sglang.srt.disaggregation.nixl.transport import NixlTransport
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -133,7 +133,7 @@ _BUFFER_KEY = NixlBufferKey(BufferKind.STAGING, 0)
 _DST_KEYS = (NixlBufferKey(BufferKind.KV, 0), NixlBufferKey(BufferKind.KV, 1))
 
 
-def _packer(buffer_bytes, transfer_results, failed_handles=()):
+def _packer(buffer_bytes, transfer_results):
     """A PackedKVSender over a NixlTransport with a fake agent and no GPU: the
     gather is a mock."""
     agent = _PackAgent(transfer_results)
@@ -152,19 +152,16 @@ def _packer(buffer_bytes, transfer_results, failed_handles=()):
     packer.transport = transport
     packer.layout = "kv_pack:0"
     packer.gpu_id = 0
-    packer.inflight = None
     packer.buffer = SimpleNamespace(
-        get_size=lambda: buffer_bytes, get_ptr=lambda: 0x1000
+        nixl_poisoned=False, get_size=lambda: buffer_bytes, get_ptr=lambda: 0x1000
     )
     packer._buffer_key = _BUFFER_KEY
     packer._gather = Mock()
-    packer.await_handles = Mock(
-        side_effect=lambda hs, failure_seen: (True, hs[0].xfer in failed_handles)
-    )
+    agent.check_xfer_state = Mock(return_value="DONE")
     return packer, remote, agent
 
 
-def _send(packer, remote, *, num_pages, handles=None):
+def _send(packer, remote, *, num_pages):
     pages = np.arange(num_pages, dtype=np.int64)
     packer.send(
         remote=remote,
@@ -178,7 +175,6 @@ def _send(packer, remote, *, num_pages, handles=None):
         page_size=4,
         head_offset_bytes=0,
         dst_num_slots=64,
-        handles=[] if handles is None else handles,
     )
 
 
@@ -193,29 +189,26 @@ class TestPackedKVSender(CustomTestCase):
         self.assertEqual(agent.prepped, ["", "decode-0", "decode-0"])
         self.assertEqual(agent.dst_dlists, ["dlist2", "dlist3"])
 
-    def test_a_failed_post_does_not_fail_the_next_room(self):
-        packer, remote, agent = _packer(1024, ["ERR", "DONE"], failed_handles={"h0"})
-        with self.assertRaises(RuntimeError):
+    def test_failed_creation_leaves_scratch_available(self):
+        packer, remote, agent = _packer(1024, ["DONE"])
+        create = agent.make_prepped_xfer
+        agent.make_prepped_xfer = lambda *args: None
+        with self.assertRaisesRegex(RuntimeError, "create"):
             _send(packer, remote, num_pages=2)
-        # The next room on this worker reaches a healthy peer and must succeed.
+        agent.make_prepped_xfer = create
         _send(packer, remote, num_pages=2)
-        self.assertEqual(len(agent.posted), 2)
-        self.assertIsNone(packer.inflight)
+        self.assertEqual(agent.posted, [("h0", 4)])
 
-    def test_a_failed_batch_fails_its_own_room(self):
-        packer, remote, _ = _packer(1024, ["DONE", "DONE"], failed_handles={"h0"})
-        with self.assertRaises(RuntimeError):
-            _send(packer, remote, num_pages=6)
-
-    def test_an_unsettled_leftover_blocks_reuse_of_the_buffer(self):
-        packer, remote, _ = _packer(1024, ["DONE"])
-        stale = NixlHandle(xfer="stale")
-        packer.inflight = stale
-        packer.await_handles = Mock(return_value=(False, False))
-        with self.assertRaises(RuntimeError):
-            _send(packer, remote, num_pages=2)
-        self.assertIs(packer.inflight, stale)
-        packer._gather.assert_not_called()
+    def test_uncertain_write_blocks_next_gather(self):
+        for post in ("ERR", "PROC"):
+            with self.subTest(post=post):
+                packer, remote, agent = _packer(1024, [post])
+                agent.check_xfer_state.return_value = "ERR"
+                with self.assertRaises(RuntimeError):
+                    _send(packer, remote, num_pages=6)
+                with self.assertRaisesRegex(RuntimeError, "unsafe"):
+                    _send(packer, remote, num_pages=2)
+                self.assertEqual(packer._gather.call_count, 1)
 
 
 if __name__ == "__main__":

@@ -38,13 +38,13 @@ from sglang.srt.disaggregation.nixl.conn import (
 from sglang.srt.disaggregation.nixl.peer import KVXferPreparedSegment
 from sglang.srt.disaggregation.nixl.peer_info import TransferInfo
 from sglang.srt.disaggregation.nixl.transport import (
-    NixlHandle,
+    NixlTransferError,
     NixlTransport,
     Registration,
 )
 from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
 from sglang.srt.disaggregation.nixl.wire.legacy import GUARD
-from sglang.srt.disaggregation.transport.base import Result, Status
+from sglang.srt.disaggregation.transport.base import Copy, Status
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.nixl_utils import (
@@ -54,8 +54,6 @@ from sglang.test.nixl_utils import (
     nixl_registration,
 )
 from sglang.test.test_utils import CustomTestCase
-
-DONE = Result(Status.DONE)
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -152,7 +150,7 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 self.assertFalse(mgr._prepared_state_plans)
                 agent.prep_xfer_dlist.assert_not_called()
                 with self.assertRaisesRegex(RuntimeError, "stride mismatch"):
-                    list(mgr.maybe_send_extra(peer, [[1]], [[2]]))
+                    mgr.maybe_send_extra(peer, [[1]], [[2]])
                 agent.transfer.assert_not_called()
 
     def test_mamba_skips_unregistered_destination_state_tensor(self):
@@ -186,7 +184,8 @@ class TestNixlEmptyStateTransfer(CustomTestCase):
                 )
                 peer = mgr._peers["decode"]
                 self.assertEqual(peer.state_registered, ((True, False),))
-                list(mgr.maybe_send_extra(peer, [[3]], [[5]]))
+
+                mgr.maybe_send_extra(peer, [[3]], [[5]])
 
                 src, dst = agent.get_xfer_descs_calls
                 np.testing.assert_array_equal(src[0], [[0x10000 + 3 * width, width, 0]])
@@ -259,13 +258,7 @@ class TestNixlDraftRingTransfer(CustomTestCase):
                 state_item_lens=dst_lens or [[16, 16], [4]],
             ),
         )
-        return list(
-            mgr.maybe_send_extra(
-                peer=peer,
-                prefill_state_indices=[src_rows, [1]],
-                dst_state_indices=[dst_rows, [2]],
-            )
-        )
+        mgr.maybe_send_extra(peer, [src_rows, [1]], [dst_rows, [2]])
 
     def test_wrapped_rows_and_floor_use_each_peers_physical_indices(self):
         """Neither wrapped ring rows nor the single-buffer floor may be split as MHA KV."""
@@ -376,11 +369,10 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.failure_records = {}
         mgr.send_kv_status_message = MagicMock()
 
-        def status(_handle):
-            mgr.update_status(room, KVPoll.Failed)
-            return DONE
-
-        mgr.transport = SimpleNamespace(status=status)
+        mgr.agent = MagicMock()
+        mgr.agent.transfer.return_value = "PROC"
+        mgr.agent.check_xfer_state.return_value = "DONE"
+        mgr.transport = NixlTransport(agent=mgr.agent)
         return mgr
 
     def _make_chunk(self, room, prefill_kv_indices, is_last_chunk):
@@ -436,23 +428,20 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr = self._make_manager(37, peer)
         mgr.transport.is_loaded = MagicMock(return_value=True)
         mgr._num_slots_src = 4
-        posted = NixlHandle(xfer=object())
-        mgr.transport.write_prepared = MagicMock(
-            side_effect=[[posted], [NixlHandle(error=RuntimeError("create failed"))]]
-        )
-        events = MagicMock()
-        mgr.transport.status = events.poll
-        events.poll.side_effect = [Result(Status.PENDING), DONE]
-        mgr.conclude_failure = events.fail
+
+        events = []
+
+        def submit(*, src_layout, **kwargs):
+            events.append(src_layout)
+            if src_layout == "DRAM":
+                raise RuntimeError("create failed")
+            mgr.transport._transfer_sync(src_layout)
+
+        mgr.transport.write_prepared = submit
+        mgr.agent.check_xfer_state = lambda h: events.append("done") or "DONE"
         self._run_worker_once(mgr, self._make_chunk(37, [1], is_last_chunk=False))
-        self.assertEqual(
-            events.mock_calls,
-            [
-                call.poll(posted),
-                call.poll(posted),
-                call.fail(bootstrap_room=37, failure_reason="create failed"),
-            ],
-        )
+        self.assertEqual(events, ["VRAM", "done", "DRAM"])
+        self.assertIn("create failed", mgr.failure_records[37])
 
     def test_cached_layout_rejection_blocks_aux_only_transfer(self):
         peer = msgspec.structs.replace(
@@ -537,10 +526,9 @@ class TestNixlTransferWorker(CustomTestCase):
         mgr.transfer_infos[22] = {healthy_peer: _transfer_info(22, "healthy")}
         mgr.request_status[22] = KVPoll.WaitingForInput
         mgr.req_to_decode_prefix_len[22] = 4
-        mgr.transport.status = MagicMock(return_value=DONE)
         mgr.send_kv_status_message = MagicMock()
-        mgr.send_kvcache = MagicMock(return_value=["kv_handle"])
-        mgr.send_aux = MagicMock(return_value=["aux_handle"])
+        mgr.send_kvcache = MagicMock()
+        mgr.send_aux = MagicMock()
         chunks = [self._make_chunk(room, [1], True) for room in (21, 22)]
         queue = SimpleNamespace(get=MagicMock(side_effect=[*chunks, SystemExit()]))
 
@@ -571,35 +559,25 @@ class TestNixlTransferWorker(CustomTestCase):
         )
         self.assertEqual(mgr._staging_outstanding.get(21, 0), 0)
 
-    def test_given_last_chunk_aborts_mid_transfer_when_worker_finishes_then_failed_status_is_preserved(
-        self,
-    ):
-        room = 21
-        mgr = self._make_manager(room)
-        mgr.send_aux = MagicMock(return_value=["aux_handle"])
-        chunk = self._make_chunk(room, [], is_last_chunk=True)
+    def test_abort_mid_transfer_preserves_failure_until_last_chunk(self):
+        for last in (False, True):
+            with self.subTest(last=last):
+                room = 21
+                mgr = self._make_manager(room)
 
-        self._run_worker_once(mgr, chunk)
+                def abort(*args):
+                    mgr.update_status(room, KVPoll.Failed)
 
-        self.assertEqual(mgr.request_status[room], KVPoll.Failed)
-        self.assertNotIn(room, mgr.transfer_infos)
-        self.assertNotIn(room, mgr.req_to_decode_prefix_len)
-        mgr.send_aux.assert_called_once()
-
-    def test_given_non_last_chunk_aborts_mid_transfer_when_worker_finishes_then_failed_status_is_preserved(
-        self,
-    ):
-        room = 22
-        mgr = self._make_manager(room)
-        mgr.send_kvcache = MagicMock(return_value=["kv_handle"])
-        chunk = self._make_chunk(room, [1], is_last_chunk=False)
-
-        self._run_worker_once(mgr, chunk)
-
-        self.assertEqual(mgr.request_status[room], KVPoll.Failed)
-        self.assertIn(room, mgr.transfer_infos)
-        self.assertIn(room, mgr.req_to_decode_prefix_len)
-        mgr.send_kvcache.assert_called_once()
+                mgr.send_aux = MagicMock(side_effect=abort)
+                mgr.send_kvcache = MagicMock(side_effect=abort)
+                self._run_worker_once(
+                    mgr, self._make_chunk(room, [] if last else [1], last)
+                )
+                self.assertEqual(mgr.request_status[room], KVPoll.Failed)
+                self.assertEqual(room in mgr.transfer_infos, not last)
+                self.assertEqual(room in mgr.req_to_decode_prefix_len, not last)
+                self.assertEqual(mgr.send_aux.call_count, int(last))
+                self.assertEqual(mgr.send_kvcache.call_count, int(not last))
 
     def _make_cp_tp_prefill(self, room, peer, *, peer_only, n=4):
         """Prefill TP rank 1 under CP-TP group sharing, with attention TP 1."""
@@ -614,7 +592,7 @@ class TestNixlTransferWorker(CustomTestCase):
         req.required_dst_info_num = n
         return mgr, req
 
-    def test_kv_sharded_completion_waits_for_handles(self):
+    def test_kv_sharded_state_and_aux_writers(self):
         # Without peer_only every rank sends its state, and the rank-matched
         # one alone the aux row.
         for peer_only, decode_tp_rank, sends_state, sends_aux in (
@@ -632,25 +610,8 @@ class TestNixlTransferWorker(CustomTestCase):
                 )
                 mgr, req = self._make_cp_tp_prefill(room, peer, peer_only=peer_only)
                 req.dst_state_indices = [[2]]
-                mgr.maybe_send_extra = MagicMock(return_value=["state_handle"])
-                mgr.send_aux = MagicMock(return_value=["aux_handle"])
-                mgr.conclude_transfer = MagicMock(wraps=mgr.conclude_transfer)
-                mgr.conclude_failure = MagicMock(wraps=mgr.conclude_failure)
-                mgr._reload_invalidated_peers = MagicMock()
-                polls = defaultdict(int)
-                notification_counts_at_poll = []
-
-                def status(handle):
-                    notification_counts_at_poll.append(
-                        mgr.send_kv_status_message.call_count
-                    )
-                    mgr.conclude_transfer.assert_not_called()
-                    polls[handle] += 1
-                    if polls[handle] < (3 if handle == "state_handle" else 2):
-                        return Result(Status.PENDING)
-                    return DONE
-
-                mgr.transport.status = status
+                mgr.maybe_send_extra = MagicMock()
+                mgr.send_aux = MagicMock()
                 chunk = self._make_chunk(room, [], is_last_chunk=True)
                 chunk.state_indices = [[1]]
 
@@ -658,17 +619,6 @@ class TestNixlTransferWorker(CustomTestCase):
 
                 self.assertEqual(mgr.maybe_send_extra.call_count, int(sends_state))
                 self.assertEqual(mgr.send_aux.call_count, int(sends_aux))
-                sent = {"state_handle": sends_state, "aux_handle": sends_aux}
-                self.assertEqual(
-                    set(polls),
-                    {handle for handle, was_sent in sent.items() if was_sent},
-                )
-                self.assertTrue(all(count >= 2 for count in polls.values()))
-                self.assertEqual(notification_counts_at_poll, [0] * sum(polls.values()))
-                mgr.conclude_transfer.assert_called_once()
-                self.assertEqual(
-                    mgr.conclude_transfer.call_args.kwargs["status"], KVPoll.Success
-                )
                 mgr.send_kv_status_message.assert_called_once_with(
                     targets=[("127.0.0.1", 5555)],
                     bootstrap_room=room,
@@ -676,7 +626,6 @@ class TestNixlTransferWorker(CustomTestCase):
                     failure_reason=None,
                 )
                 self.assertEqual(mgr.request_status[room], KVPoll.Success)
-                mgr.conclude_failure.assert_not_called()
 
     def test_kv_sharded_pairing_mismatch_fails_the_room_on_every_rank(self):
         # Prefill rank 1 is not decode rank 0's peer, so it would send nothing
@@ -693,9 +642,9 @@ class TestNixlTransferWorker(CustomTestCase):
                 peer = self._worker_peer(attn_tp_size=decode_tp_size)
                 mgr, info = self._make_cp_tp_prefill(room, peer, peer_only=True)
                 info.required_dst_info_num = required_dst_info_num
-                mgr.send_kvcache = MagicMock(return_value="kv_handle")
-                mgr.send_aux = MagicMock(return_value="aux_handle")
-                mgr.maybe_send_extra = MagicMock(return_value=["state_handle"])
+                mgr.send_kvcache = MagicMock()
+                mgr.send_aux = MagicMock()
+                mgr.maybe_send_extra = MagicMock()
                 mgr._reload_invalidated_peers = MagicMock()
 
                 self._run_worker_once(mgr, self._make_chunk(room, [1], True))
@@ -711,7 +660,9 @@ class TestNixlTransferWorker(CustomTestCase):
                 mgr.send_aux.assert_not_called()
                 mgr.maybe_send_extra.assert_not_called()
 
-    def test_dcp_destinations_use_disjoint_pack_regions_before_window_barrier(self):
+    def test_dcp_destinations_share_packed_sources_only_within_each_rank_and_window(
+        self,
+    ):
         room = 23
         mgr = self._make_manager(room)
         agents = ("agent0a", "agent0b", "agent1")
@@ -750,7 +701,9 @@ class TestNixlTransferWorker(CustomTestCase):
             aux_data_ptrs=[0],
             aux_item_lens=[64],
         )
-        mgr._dcp_pack_buffers = [SimpleNamespace(get_size=lambda: 16)]
+        mgr._dcp_pack_buffers = [
+            SimpleNamespace(get_size=lambda: 16, nixl_poisoned=False)
+        ]
         mgr._dcp_pack_max_tokens = 4
 
         packs = [
@@ -764,17 +717,8 @@ class TestNixlTransferWorker(CustomTestCase):
 
         def send_kvcache_dcp(*args, **kwargs):
             submitted.append((args[0].agent_name, args[-1]))
-            # One handle per transfer part; the worker extends its handle list.
-            return [f"handle-{args[0].agent_name}"]
 
-        mgr.send_kvcache_dcp = MagicMock(side_effect=send_kvcache_dcp)
-        submitted_counts_at_poll = []
-
-        def status(_handle):
-            submitted_counts_at_poll.append(len(submitted))
-            return DONE
-
-        mgr.transport = SimpleNamespace(status=status)
+        mgr.send_kvcache_dcp = send_kvcache_dcp
         # Two pages, two windows of one page each.
         chunk = self._make_chunk(room, [1, 5], is_last_chunk=False)
         chunk.num_kv_tokens = 8
@@ -800,51 +744,23 @@ class TestNixlTransferWorker(CustomTestCase):
                 ("agent1", packs[3]),
             ],
         )
-        # Each window settles before the next repacks; the chunk barrier
-        # polls every handle again.
-        self.assertEqual(submitted_counts_at_poll, [3] * 3 + [6] * 9)
 
-    def test_success_is_sent_after_kv_aux_and_state_handles_complete(self):
-        room = 24
-        mgr = self._make_manager(room, self._worker_peer(with_state=True))
-        events = []
-        mgr.send_kvcache = MagicMock(return_value=["kv"])
-        mgr.maybe_send_extra = MagicMock(return_value=["state0", "state1"])
-        mgr.send_aux = MagicMock(return_value=["aux"])
-        mgr.transport.status = lambda handle: events.append(handle) or DONE
-        mgr.send_kv_status_message.side_effect = lambda **kwargs: events.append(
-            kwargs["status"]
-        )
-        chunk = self._make_chunk(room, [1], is_last_chunk=True)
-        chunk.state_indices = [[0]]
-
-        self._run_worker_once(mgr, chunk)
-
-        self.assertEqual(events, ["kv", "state0", "state1", "aux", KVPoll.Success])
-        self.assertEqual(
-            mgr.send_kv_status_message.call_args.kwargs["targets"],
-            [("127.0.0.1", 5555)],
-        )
-        self.assertNotIn(room, mgr.transfer_infos)
-
-    def test_packed_kv_from_this_worker_settles_before_success(self):
-        """Prefill TP < decode TP with packing on: the worker posts through its own packer, then settles."""
+    def test_packed_kv_uses_worker_local_packer_before_aux(self):
         room = 26
         mgr = self._make_manager(room, self._worker_peer(attn_tp_size=2))
         mgr.enable_kv_packing = True
-        mgr._kv_packers = ["packer0", "packer1"]
-        mgr._cp_slice_pack_buffers = [SimpleNamespace(), SimpleNamespace()]
+        mgr._kv_packers = [
+            None,
+            SimpleNamespace(buffer=SimpleNamespace(nixl_poisoned=False)),
+        ]
+        mgr._cp_slice_pack_buffers = [
+            SimpleNamespace(nixl_poisoned=False) for _ in range(2)
+        ]
         mgr.state_tp_size = 2
         events = []
 
-        def send_packed(*, packer, peer, src_pages, dst_pages, handles):
-            events.append(packer)
-            handles.append("packed")
-
-        mgr._send_packed_kvcache = MagicMock(side_effect=send_packed)
-        mgr.send_kvcache_slice = MagicMock(side_effect=AssertionError("slice path"))
-        mgr.send_aux = MagicMock(return_value=["aux"])
-        mgr.transport.status = lambda handle: events.append(handle) or DONE
+        mgr._send_packed_kvcache = lambda **kw: events.append(kw["packer"])
+        mgr.send_aux = lambda *args: events.append("aux")
         mgr.send_kv_status_message.side_effect = lambda **kwargs: events.append(
             kwargs["status"]
         )
@@ -859,7 +775,58 @@ class TestNixlTransferWorker(CustomTestCase):
         with self.assertRaises(SystemExit):
             mgr.transfer_worker(queue, worker_index=1)
 
-        self.assertEqual(events, ["packer1", "packed", "aux", KVPoll.Success])
+        self.assertIs(events[0], mgr._kv_packers[1])
+        self.assertEqual(events[1:], ["aux", KVPoll.Success])
+
+    def test_poisoned_packer_falls_back_for_next_peer_kv_and_swa(self):
+        """A failed packed write must not strand the next peer on this worker."""
+        bad, good = [
+            self._worker_peer(name, with_state=True, attn_tp_size=2)
+            for name in ("bad", "good")
+        ]
+        mgr = self._make_manager(26, bad)
+        mgr.enable_kv_packing = True
+        mgr._kv_packers = [SimpleNamespace(buffer=SimpleNamespace(nixl_poisoned=False))]
+        mgr._deferred_ack_targets = {}
+        mgr._deferred_ack_poisoned_rooms = set()
+        mgr._prepared_state_plans = {}
+        mgr.kv_args.state_types = [StateType.SWA]
+        mgr.kv_args.state_data_ptrs = [[1]]
+        mgr.kv_args.state_item_lens = [[8]]
+        mgr.kv_args.state_layer_ids = [[0]]
+        mgr._local_keys = good.keys
+        mgr._peers["good"] = good
+        mgr.request_status[27] = KVPoll.WaitingForInput
+        req = _transfer_info(27, "good")
+        req.dst_state_indices = [[2]]
+        mgr.transfer_infos[27] = {good: req}
+        events = []
+
+        def fail(*, packer, peer, **kwargs):
+            events.append(("packed", peer.agent_name))
+            packer.buffer.nixl_poisoned = True
+            raise NixlTransferError("disconnect")
+
+        mgr._send_packed_kvcache = fail
+        mgr.send_kvcache_slice = lambda peer, *a: events.append(("kv", peer.agent_name))
+        mgr._send_swa_state_slice = lambda peer, **kw: events.append(
+            ("swa", peer.agent_name)
+        )
+        mgr.send_aux = lambda peer, *a: events.append(("aux", peer.agent_name))
+        first = self._make_chunk(26, [1], True)
+        second = self._make_chunk(27, [1], True)
+        second.state_indices = [[1]]
+        queue = SimpleNamespace(
+            get=MagicMock(side_effect=[first, second, SystemExit()])
+        )
+        with self.assertRaises(SystemExit):
+            mgr.transfer_worker(queue)
+        self.assertEqual(mgr.request_status[26], KVPoll.Failed)
+        self.assertEqual(mgr.request_status[27], KVPoll.Success)
+        self.assertEqual(
+            events,
+            [("packed", "bad"), ("kv", "good"), ("swa", "good"), ("aux", "good")],
+        )
 
     def test_cp_head_slice_packing_and_fallback(self):
         for has_buffer, poisoned, state_tp, expected in [
@@ -878,14 +845,13 @@ class TestNixlTransferWorker(CustomTestCase):
                 mgr._cp_slice_pack_buffers = [buffer] if has_buffer else []
                 events = []
 
-                def send_packed(peer, src, dst, scratch, handles):
+                def send_packed(peer, src, dst, scratch):
                     self.assertIs(scratch, buffer)
-                    handles.append("packed")
+                    events.append("packed")
 
-                mgr.send_kvcache_slice_packed = MagicMock(side_effect=send_packed)
-                mgr.send_kvcache_slice = MagicMock(return_value=["slice"])
-                mgr.send_aux = MagicMock(return_value=["aux"])
-                mgr.transport.status = lambda handle: events.append(handle) or DONE
+                mgr.send_kvcache_slice_packed = send_packed
+                mgr.send_kvcache_slice = lambda *args: events.append("slice")
+                mgr.send_aux = lambda *args: events.append("aux")
                 mgr.send_kv_status_message.side_effect = lambda **kw: events.append(
                     kw["status"]
                 )
@@ -895,27 +861,6 @@ class TestNixlTransferWorker(CustomTestCase):
                 )
 
                 self.assertEqual(events, [expected, "aux", KVPoll.Success])
-                self.assertEqual(
-                    mgr.send_kvcache_slice_packed.call_count, int(expected == "packed")
-                )
-                self.assertEqual(
-                    mgr.send_kvcache_slice.call_count, int(expected == "slice")
-                )
-
-    def test_failed_handle_never_concludes_the_room(self):
-        """A FAILED write may still land, so decode is told nothing and never acked."""
-        room = 25
-        mgr = self._make_manager(room)
-        mgr._deferred_ack_targets = {}
-        mgr._deferred_ack_poisoned_rooms = set()
-        mgr.send_kvcache = MagicMock(return_value=["kv"])
-        mgr.send_aux = MagicMock(return_value=["aux"])
-        err = Result(Status.FAILED, reason="NIXL reported ERR")
-        mgr.transport.status = lambda handle: err if handle == "kv" else DONE
-        self._run_worker_once(mgr, self._make_chunk(room, [1], is_last_chunk=True))
-        self.assertEqual(mgr.request_status[room], KVPoll.Failed)
-        mgr.send_kv_status_message.assert_not_called()
-        self.assertIn(room, mgr._deferred_ack_poisoned_rooms)
 
     def _make_staging_manager(self, room):
         peer = self._worker_peer(staging=0x8000, attn_tp_size=2, staging_total_size=1)
@@ -924,12 +869,18 @@ class TestNixlTransferWorker(CustomTestCase):
             [100, 101], dtype=np.int32
         )
         mgr.enable_staging = True
-        mgr._staging_ctx = PrefillStagingContext()
-        mgr._try_create_staging_strategy = MagicMock(return_value=object())
-        mgr.transport.status = MagicMock(return_value=DONE)
-        mgr.send_aux = MagicMock(
-            side_effect=lambda peer, *args: [f"aux-{peer.agent_name}"]
+        mgr._staging_ctx = PrefillStagingContext(
+            buffers=[SimpleNamespace(nixl_poisoned=False)]
         )
+        strategy = SimpleNamespace(
+            staging_buffer=mgr._staging_ctx.buffers[0],
+            check_ready=MagicMock(return_value=(True, 0, 0, 0, 0)),
+        )
+        mgr._try_create_staging_strategy = MagicMock(return_value=strategy)
+        mgr.send_aux = MagicMock()
+        mgr.send_kvcache_staged = MagicMock()
+        mgr._deferred_ack_targets = {}
+        mgr._deferred_ack_poisoned_rooms = set()
         mgr.send_chunk_ready = MagicMock()
         return mgr
 
@@ -943,7 +894,7 @@ class TestNixlTransferWorker(CustomTestCase):
 
         queue = SimpleNamespace(get=get, put=pending.append)
         with self.assertRaises(SystemExit):
-            mgr.transfer_worker(queue, staging_buffer=object())
+            mgr.transfer_worker(queue, staging_buffer=mgr._staging_ctx.buffers[0])
 
     def test_deferred_staging_chunk_still_transfers_after_last_chunk_success(self):
         room = 27
@@ -954,15 +905,11 @@ class TestNixlTransferWorker(CustomTestCase):
         events = []
         attempts = []
 
-        def stage(_strategy, chunk, _indices, _req, _info, queue):
-            page_start = chunk.index_slice.start
+        def ready(req, page_start, num_pages, session_id):
             attempts.append(page_start)
-            if len(attempts) == 1:
-                queue.put(chunk)
-                return None, True, 0
-            return [f"kv-{page_start}"], False, page_start
+            return len(attempts) > 1, page_start, 0, 0, 0
 
-        mgr._do_staging_transfer = stage
+        mgr._try_create_staging_strategy.return_value.check_ready = ready
         mgr.send_chunk_ready.side_effect = lambda **kw: events.append(
             ("chunk", kw["chunk_idx"])
         )
@@ -976,6 +923,57 @@ class TestNixlTransferWorker(CustomTestCase):
         )
         self.assertNotIn(room, mgr.transfer_infos)
         self.assertNotIn(room, mgr._staging_outstanding)
+
+    def test_staging_failure_preserves_ready_protocol_for_next_room(self):
+        """Only an unsettled staging write needs a new source for the next room."""
+        for failed in ("stage", "aux"):
+            with self.subTest(failed=failed):
+                mgr = self._make_staging_manager(27)
+                peer = mgr._peers["agent"]
+                mgr.request_status[28] = KVPoll.WaitingForInput
+                original = mgr._staging_ctx.buffers[0]
+                spare = SimpleNamespace(nixl_poisoned=False)
+                mgr._new_staging_buffers = lambda count: [spare]
+                buffers, ready = [], []
+
+                attach_nixl_transport(
+                    mgr,
+                    mgr.agent,
+                    kv=[0x1000],
+                    aux=[0x2000],
+                    peers=["agent"],
+                    peer_kv=[0x3000],
+                    peer_aux=[0x4000],
+                    peer_layout=peer.layout,
+                )
+                peer = mgr._peers["agent"]
+                for room in (27, 28):
+                    mgr.transfer_infos[room] = {peer: _transfer_info(room, "agent")}
+
+                def stage(peer, *args, staging_buffer):
+                    buffers.append(staging_buffer)
+                    copy = Copy(
+                        mgr._local_keys.kv[0],
+                        peer.keys.kv[0],
+                        np.array([[0, 0, 1]], dtype=np.uint64),
+                    )
+                    mgr._transfer_copies(peer, [copy], scratch=staging_buffer)
+
+                mgr.send_kvcache_staged = stage
+                del mgr.send_aux  # Exercise the real aux write after staging.
+                mgr.agent.check_xfer_state.side_effect = (
+                    ["ERR", "DONE", "DONE"]
+                    if failed == "stage"
+                    else ["DONE", "ERR", "DONE", "DONE"]
+                )
+                mgr.send_chunk_ready.side_effect = lambda **kw: ready.append(kw["room"])
+                self._run_staging_worker(
+                    mgr, [self._make_chunk(r, [1], True) for r in (27, 28)]
+                )
+                self.assertEqual(mgr.request_status[27], KVPoll.Failed)
+                self.assertEqual(mgr.request_status[28], KVPoll.Success)
+                self.assertEqual(ready, [28] if failed == "stage" else [27, 28])
+                self.assertIs(buffers[1], spare if failed == "stage" else original)
 
     def test_early_send_wait_event_is_synchronized_before_the_staging_gather(self):
         """With staging on, the wait precedes the staging strategy build.
@@ -1195,6 +1193,33 @@ class TestNixlStaging(CustomTestCase):
 
 
 class TestNixlTransportWrites(CustomTestCase):
+    def test_write_all_completes_each_memory_kind_before_the_next(self):
+        """A failed first group must prevent a later group from being posted."""
+        for outcome in ("DONE", "ERR"):
+            with self.subTest(outcome=outcome):
+                agent = StagingFakeAgent()
+                transport = NixlTransport(agent=agent)
+                keys = [NixlBufferKey(BufferKind.KV, i) for i in range(2)]
+                remote = transport.import_buffers(
+                    NixlBufferDesc("decode", b"decode", [0x2000, 0x3000], [0, -1]), keys
+                )
+                transport.register(keys[0], 0x1000, 64, 0)
+                ranges = np.array([[0, 0, 16]], dtype=np.uint64)
+                events = []
+                agent.transfer = lambda h: events.append("post") or "PROC"
+                agent.check_xfer_state = lambda h: events.append(outcome) or outcome
+                handles = transport.write_all(
+                    remote, [Copy(keys[0], key, ranges) for key in keys]
+                )
+                self.assertEqual(
+                    transport.status_all(handles).status,
+                    Status.DONE if outcome == "DONE" else Status.FAILED,
+                )
+                self.assertEqual(
+                    events,
+                    ["post", "DONE"] * 2 if outcome == "DONE" else ["post", "ERR"],
+                )
+
     def test_failed_registration_is_registered_again_on_retry(self):
         """A registration NIXL rejected must not count as registered: retrying
         it has to call NIXL again rather than return as if it had succeeded."""
@@ -1416,6 +1441,7 @@ class ReloadFakeAgent:
         if generation != self.sections[name]:
             del self.sections[name]
             raise RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
+        self.completed = handle
         return "DONE"
 
 
@@ -1427,13 +1453,15 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
         self.assertTrue(
             mgr.transport.is_prepared(remote=peer.remote, layout=_KV_LAYOUT)
         )
-        (handle,) = mgr.send_kvcache(
+        self.agent.completed = None
+        mgr.send_kvcache(
             peer,
             np.array([1], dtype=np.int32),
             np.array([2], dtype=np.int32),
         )
-        self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
-        self.assertEqual(mgr.transport.status(handle).status, Status.DONE)
+        self.assertEqual(
+            self.agent.completed, ("dropped", self.agent.sections["dropped"])
+        )
 
     def _make_manager(self, peers):
         mgr = object.__new__(NixlKVManager)
@@ -1541,7 +1569,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
 
     def test_failed_room_reloads_the_invalidated_peer_for_later_rooms(self):
         """A peer invalidated mid-room must serve later rooms again, even after
-        the failed room's posted handles fail and the room is cleared."""
+        the failed room is cleared."""
         peers = ["healthy", "dropped"]
         mgr = self._make_manager(peers)
         healthy_remote = mgr._peers["healthy"].remote
@@ -1569,8 +1597,7 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
         mgr.send_kv_status_message = MagicMock()
-        # A remote disconnect while posting dropped's aux unloads the peer and
-        # leaves its KV handle posted.
+        # The peer disconnects between the KV and aux writes.
         disconnect = {"dropped"}
 
         def send_aux(peer, *args):
@@ -1578,9 +1605,9 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
                 disconnect.discard(peer.agent_name)
                 self.agent.remove_remote_agent(peer.agent_name)
                 raise RuntimeError("NIXL_ERR_REMOTE_DISCONNECT")
-            return [
-                NixlHandle(xfer=(peer.agent_name, self.agent.sections[peer.agent_name]))
-            ]
+            mgr.transport._transfer_sync(
+                (peer.agent_name, self.agent.sections[peer.agent_name])
+            )
 
         mgr.send_aux = send_aux
         # The sender clears a room as soon as it sees it failed.
@@ -1694,12 +1721,15 @@ class TestNixlInvalidatedPeerReload(CustomTestCase):
                     self._check_state_send(mgr, current, prepared=True)
 
     def _check_state_send(self, mgr, peer, *, prepared):
+        self.agent.completed = None
         with patch.object(
             mgr, "_send_prepared_states", wraps=mgr._send_prepared_states
         ) as send:
-            (handle,) = mgr.maybe_send_extra(peer, [[1]], [[2]])
+            mgr.maybe_send_extra(peer, [[1]], [[2]])
         self.assertEqual(send.call_count, int(prepared))
-        self.assertEqual(handle.xfer, ("dropped", self.agent.sections["dropped"]))
+        self.assertEqual(
+            self.agent.completed, ("dropped", self.agent.sections["dropped"])
+        )
 
 
 class TestNixlUnifiedMemory(CustomTestCase):
