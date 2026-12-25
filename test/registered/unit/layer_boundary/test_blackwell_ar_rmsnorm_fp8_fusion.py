@@ -24,6 +24,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
     PLAIN_ADD,
     Fp8Input,
     NormQuantReadout,
+    should_use_fused_ar_fp8_two_shot,
     try_fused_allreduce_residual_norm_cuda_fp8_group,
 )
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -89,6 +90,7 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
         env_disable="",
         breakable_cg=False,
         flashinfer_applies=False,
+        dumper_may_enable=False,
         kernel_fn=None,
     ):
         called = []
@@ -138,6 +140,10 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             mock.patch(
                 "sglang.srt.runtime_context.get_observability",
                 return_value=fake_obs,
+            ),
+            mock.patch(
+                "sglang.srt.debug_utils.dumper.dumper",
+                SimpleNamespace(may_enable=dumper_may_enable),
             ),
             mock.patch(
                 "sglang.kernels.fused_op.get_fused_op_backend", return_value=None
@@ -592,6 +598,262 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             self.assertEqual(q0.numel(), 0)
             self.assertEqual(s0.numel(), 0)
             self.assertEqual(len(run_calls), 3)
+
+    def test_dumper_and_instrumentation_disable_fusion_and_preserve_hooks(self):
+        """Built-in dumper.may_enable, obs_ctx.forward_hooks, and SGLANG_DISABLE_FUSED_AR_QUANT
+        must uniformly disable fusion so norm forward/pre hooks execute and can rewrite outputs."""
+        import torch.nn as nn
+
+        # 1. Direct guard check for dumper.may_enable
+        setup = self._make_setup(rows=8, hidden=5120, world_size=4)
+        res, called = self._run_with_mocks(*setup, dumper_may_enable=True)
+        self.assertIsNone(res)
+        self.assertEqual(called, [])
+
+        # 2. End-to-end layer_boundary fallback with real module/global pre+post hooks
+        for mode in ("dumper", "obs_hooks", "env_disable"):
+            norm, partial, residual, group, fb, fake_exec, fake_obs = self._make_setup(
+                rows=4, hidden=5120, world_size=4
+            )
+            if mode == "obs_hooks":
+                fake_obs.forward_hooks = ["post_attention_layernorm"]
+            counts = {"mod_pre": 0, "mod_post": 0, "glob_pre": 0, "glob_post": 0}
+            sentinel = torch.full((4, 5120), 42.0, dtype=torch.bfloat16)
+
+            def _mod_pre(m, inp):
+                counts["mod_pre"] += 1
+                return inp
+
+            def _mod_post(m, inp, out):
+                counts["mod_post"] += 1
+                return sentinel, out[1]
+
+            def _glob_pre(m, inp):
+                if m is norm:
+                    counts["glob_pre"] += 1
+                return inp
+
+            def _glob_post(m, inp, out):
+                if m is norm:
+                    counts["glob_post"] += 1
+                return out
+
+            norm.forward_cuda = lambda x, r=None, post_res=None: (
+                x.clone(),
+                (x + r) if r is not None else r,
+            )
+            norm._forward_method = norm.forward_cuda
+
+            handles = [
+                norm.register_forward_pre_hook(_mod_pre),
+                norm.register_forward_hook(_mod_post),
+                nn.modules.module.register_module_forward_pre_hook(_glob_pre),
+                nn.modules.module.register_module_forward_hook(_glob_post),
+            ]
+            fused_calls = []
+            env_patch = (
+                {"SGLANG_DISABLE_FUSED_AR_QUANT": "1"} if mode == "env_disable" else {}
+            )
+            try:
+                with (
+                    mock.patch.dict(os.environ, env_patch, clear=False),
+                    mock.patch.object(add_norm, "_is_sm100_supported", True),
+                    mock.patch.object(add_norm, "get_exec", return_value=fake_exec),
+                    mock.patch.object(
+                        add_norm, "flashinfer_ar_fusion_applies", return_value=False
+                    ),
+                    mock.patch(
+                        "sglang.srt.runtime_context.get_observability",
+                        return_value=fake_obs,
+                    ),
+                    mock.patch(
+                        "sglang.srt.debug_utils.dumper.dumper",
+                        SimpleNamespace(may_enable=(mode == "dumper")),
+                    ),
+                    mock.patch(
+                        "sglang.kernels.fused_op.get_fused_op_backend",
+                        return_value=None,
+                    ),
+                    mock.patch(
+                        "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.is_in_breakable_cuda_graph",
+                        return_value=False,
+                    ),
+                    mock.patch(
+                        "sglang.srt.batch_invariant_ops.is_batch_invariant_mode_enabled",
+                        return_value=False,
+                    ),
+                    mock.patch(
+                        "sglang.kernels.ops.communication.fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0",
+                        side_effect=lambda *a, **kw: fused_calls.append(1),
+                    ),
+                    mock.patch.object(prepare, "_sum_group", return_value=group),
+                    mock.patch.object(
+                        prepare, "attn_tp_all_reduce", side_effect=lambda x, fb, **kw: x
+                    ),
+                    mock.patch.object(
+                        torch.Tensor,
+                        "is_cuda",
+                        new_callable=mock.PropertyMock,
+                        return_value=True,
+                    ),
+                ):
+                    out, res_out = prepare._reduce_update_read(
+                        partial,
+                        residual,
+                        fb,
+                        norm,
+                        gathers_residual=False,
+                        fusions=(),
+                        group=SumGroup.ATTN_TP,
+                        read=NormQuantReadout(fp8_input=Fp8Input.TUPLE),
+                        update=PLAIN_ADD,
+                        quant_format="fp8_ue8m0",
+                    )
+                self.assertEqual(fused_calls, [])
+                self.assertEqual(
+                    counts,
+                    {"mod_pre": 1, "mod_post": 1, "glob_pre": 1, "glob_post": 1},
+                )
+                torch.testing.assert_close(out, sentinel)
+            finally:
+                for h in handles:
+                    h.remove()
+
+    def test_should_use_fused_ar_fp8_two_shot_boundaries(self):
+        # TP=2 always stays 1-shot
+        self.assertFalse(should_use_fused_ar_fp8_two_shot(2, 128, 8192))
+        # TP=4 crosses at 440 KiB => H=5120 crosses at M=44 (44*5120*2 = 450,560 >= 450,560)
+        self.assertFalse(should_use_fused_ar_fp8_two_shot(4, 43, 5120))
+        self.assertTrue(should_use_fused_ar_fp8_two_shot(4, 44, 5120))
+        # TP=8 crosses at 160 KiB => H=5120 crosses at M=16 (16*5120*2 = 163,840 >= 163,840)
+        self.assertFalse(should_use_fused_ar_fp8_two_shot(8, 15, 5120))
+        self.assertTrue(should_use_fused_ar_fp8_two_shot(8, 16, 5120))
+        self.assertFalse(should_use_fused_ar_fp8_two_shot(8, 19, 4096))
+        self.assertTrue(should_use_fused_ar_fp8_two_shot(8, 20, 4096))
+
+    def test_push_residual_out_overlap_staging_prevents_races(self):
+        """Verify push.all_reduce_residual_norm_fp8_group_quant_ue8m0 uses zero staging for
+        exact in-place and disjoint residual_out, and transparently stages forward/reverse
+        shifted overlaps as well as overlaps with partial or norm_weight."""
+        from sglang.kernels.jit.utils import cache_once
+        from sglang.kernels.ops.communication.fused_all_reduce import push
+
+        staged_flags = []
+
+        class _SimMod:
+            def run(self, comm, out_q, out_s, partial, residual, res_out, gamma, eps):
+                staged_flags.append(res_out.data_ptr())
+                # Simulate out-of-order cluster execution: write row 0 first, then read row 1.
+                # If res_out partially overlapped residual, row 1 would be corrupted here!
+                for r in range(partial.shape[0]):
+                    res_out[r].copy_(partial[r] + residual[r] + gamma * 0.0)
+
+        isolated_dispatch = cache_once(push._dispatch_ar_norm_fp8_modules.__wrapped__)
+        with (
+            mock.patch.object(push, "_dispatch_ar_norm_fp8_modules", isolated_dispatch),
+            mock.patch.object(push, "_module", return_value=_SimMod()),
+        ):
+            comm = SimpleNamespace(world_size=4)
+            rows, hidden = 4, 5120
+            partial = (
+                torch.arange(rows * hidden, dtype=torch.bfloat16).reshape(rows, hidden)
+                * 0.001
+            )
+            base_res = torch.randn((rows, hidden), dtype=torch.bfloat16)
+            gamma = torch.ones((hidden,), dtype=torch.bfloat16)
+            expected = partial + base_res
+
+            # 1. Exact in-place: zero staging
+            r_in = base_res.clone()
+            _, r_out = push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+                comm, partial, r_in, gamma, 1e-6, cluster_size=5, two_shot=False
+            )
+            self.assertIs(r_out, r_in)
+            self.assertEqual(staged_flags[-1], r_in.data_ptr())
+            torch.testing.assert_close(r_out, expected)
+
+            # 2. Disjoint residual_out: zero staging
+            r_dis = torch.empty_like(base_res)
+            _, r_out = push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+                comm,
+                partial,
+                base_res.clone(),
+                gamma,
+                1e-6,
+                cluster_size=5,
+                two_shot=False,
+                residual_out=r_dis,
+            )
+            self.assertIs(r_out, r_dis)
+            self.assertEqual(staged_flags[-1], r_dis.data_ptr())
+            torch.testing.assert_close(r_out, expected)
+
+            # 3. Forward shifted overlap: residual=buf[:-1], residual_out=buf[1:]
+            buf_fwd = torch.empty((rows + 1, hidden), dtype=torch.bfloat16)
+            buf_fwd[:-1].copy_(base_res)
+            _, r_out = push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+                comm,
+                partial,
+                buf_fwd[:-1],
+                gamma,
+                1e-6,
+                cluster_size=5,
+                two_shot=False,
+                residual_out=buf_fwd[1:],
+            )
+            self.assertEqual(r_out.data_ptr(), buf_fwd[1:].data_ptr())
+            self.assertNotEqual(staged_flags[-1], buf_fwd[1:].data_ptr())
+            torch.testing.assert_close(r_out, expected)
+
+            # 4. Reverse shifted overlap: residual=buf[1:], residual_out=buf[:-1]
+            buf_rev = torch.empty((rows + 1, hidden), dtype=torch.bfloat16)
+            buf_rev[1:].copy_(base_res)
+            _, r_out = push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+                comm,
+                partial,
+                buf_rev[1:],
+                gamma,
+                1e-6,
+                cluster_size=5,
+                two_shot=False,
+                residual_out=buf_rev[:-1],
+            )
+            self.assertEqual(r_out.data_ptr(), buf_rev[:-1].data_ptr())
+            self.assertNotEqual(staged_flags[-1], buf_rev[:-1].data_ptr())
+            torch.testing.assert_close(r_out, expected)
+
+            # 5. residual_out overlapping partial
+            p_alias = partial.clone()
+            _, r_out = push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+                comm,
+                p_alias,
+                base_res.clone(),
+                gamma,
+                1e-6,
+                cluster_size=5,
+                two_shot=False,
+                residual_out=p_alias,
+            )
+            self.assertIs(r_out, p_alias)
+            self.assertNotEqual(staged_flags[-1], p_alias.data_ptr())
+            torch.testing.assert_close(r_out, expected)
+
+            # 6. residual_out overlapping norm_weight
+            shared = torch.empty((rows, hidden), dtype=torch.bfloat16)
+            shared[0].copy_(gamma)
+            _, r_out = push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+                comm,
+                partial,
+                base_res.clone(),
+                shared[0],
+                1e-6,
+                cluster_size=5,
+                two_shot=False,
+                residual_out=shared,
+            )
+            self.assertIs(r_out, shared)
+            self.assertNotEqual(staged_flags[-1], shared.data_ptr())
+            torch.testing.assert_close(r_out, expected)
 
 
 if __name__ == "__main__":

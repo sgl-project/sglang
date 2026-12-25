@@ -29,6 +29,9 @@ from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
 from sglang.srt.layers.communication.ar_fusion import get_cluster_size
+from sglang.srt.layers.layer_boundary.residual.add_norm import (
+    should_use_fused_ar_fp8_two_shot,
+)
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.kernels.utils import multigpu_pytest_main
@@ -140,7 +143,7 @@ def _assert_bit_exact_vs_push_ref(
 def test_all_reduce_rmsnorm_fp8_group_quant_parity(hidden, rows, pack_via_smem):
     _, comm = _init()
     cluster_size = get_cluster_size(hidden)
-    two_shot = (rows >= (17 if comm.world_size == 8 else 44)) and comm.world_size > 2
+    two_shot = should_use_fused_ar_fp8_two_shot(comm.world_size, rows, hidden)
     partial = _rand(rows, hidden)
     residual = _rand(rows, hidden, same=True)
     gamma = _gamma(hidden)
@@ -349,7 +352,9 @@ def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(inplace_residual):
 
     cases = [(8, False)]
     if comm.world_size > 2:
-        cases.append((17 if comm.world_size == 8 else 64, True))
+        two_shot_rows = 16 if comm.world_size == 8 else 64
+        assert should_use_fused_ar_fp8_two_shot(comm.world_size, two_shot_rows, hidden)
+        cases.append((two_shot_rows, True))
 
     for rows, two_shot in cases:
         partial = _rand(rows, hidden)
@@ -410,6 +415,135 @@ def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(inplace_residual):
         _assert_bit_exact_vs_push_ref(q_buf, s_buf, r_buf, norm_ref, res_ref, hidden)
 
 
+def test_all_reduce_rmsnorm_fp8_overlapping_residual_out():
+    """Verify exact in-place, disjoint, forward/reverse shifted residual_out overlap,
+    and residual_out overlapping partial/norm_weight all match the reference without races."""
+    _, comm = _init()
+    hidden = 5120
+    rows = 16
+    cluster_size = get_cluster_size(hidden)
+    two_shot = should_use_fused_ar_fp8_two_shot(comm.world_size, rows, hidden)
+    partial = _rand(rows, hidden)
+    residual_base = _rand(rows, hidden, same=True)
+    gamma = _gamma(hidden)
+
+    norm_ref, res_ref = fused_all_reduce.push.all_reduce_residual_norm(
+        comm.obj,
+        partial,
+        residual_base.clone(),
+        gamma,
+        EPS,
+        cluster_size=cluster_size,
+        two_shot=two_shot,
+    )
+
+    # 1. Exact in-place
+    res_in = residual_base.clone()
+    (q, s), r_out = (
+        fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+            comm.obj,
+            partial,
+            res_in,
+            gamma,
+            EPS,
+            cluster_size=cluster_size,
+            two_shot=two_shot,
+        )
+    )
+    assert r_out.data_ptr() == res_in.data_ptr()
+    _assert_bit_exact_vs_push_ref(q, s, r_out, norm_ref, res_ref, hidden)
+
+    # 2. Disjoint output
+    res_disjoint = torch.empty_like(residual_base)
+    (q, s), r_out = (
+        fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+            comm.obj,
+            partial,
+            residual_base.clone(),
+            gamma,
+            EPS,
+            cluster_size=cluster_size,
+            two_shot=two_shot,
+            residual_out=res_disjoint,
+        )
+    )
+    assert r_out.data_ptr() == res_disjoint.data_ptr()
+    _assert_bit_exact_vs_push_ref(q, s, r_out, norm_ref, res_ref, hidden)
+
+    # 3. Forward shifted overlap: residual=buf[:-1], residual_out=buf[1:]
+    buf_fwd = torch.empty((rows + 1, hidden), dtype=torch.bfloat16, device="cuda")
+    buf_fwd[:-1].copy_(residual_base)
+    buf_fwd[-1].fill_(-7.0)
+    (q, s), r_out = (
+        fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+            comm.obj,
+            partial,
+            buf_fwd[:-1],
+            gamma,
+            EPS,
+            cluster_size=cluster_size,
+            two_shot=two_shot,
+            residual_out=buf_fwd[1:],
+        )
+    )
+    assert r_out.data_ptr() == buf_fwd[1:].data_ptr()
+    _assert_bit_exact_vs_push_ref(q, s, r_out, norm_ref, res_ref, hidden)
+
+    # 4. Reverse shifted overlap: residual=buf[1:], residual_out=buf[:-1]
+    buf_rev = torch.empty((rows + 1, hidden), dtype=torch.bfloat16, device="cuda")
+    buf_rev[1:].copy_(residual_base)
+    buf_rev[0].fill_(9.0)
+    (q, s), r_out = (
+        fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+            comm.obj,
+            partial,
+            buf_rev[1:],
+            gamma,
+            EPS,
+            cluster_size=cluster_size,
+            two_shot=two_shot,
+            residual_out=buf_rev[:-1],
+        )
+    )
+    assert r_out.data_ptr() == buf_rev[:-1].data_ptr()
+    _assert_bit_exact_vs_push_ref(q, s, r_out, norm_ref, res_ref, hidden)
+
+    # 5. residual_out aliasing partial
+    partial_alias = partial.clone()
+    (q, s), r_out = (
+        fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+            comm.obj,
+            partial_alias,
+            residual_base.clone(),
+            gamma,
+            EPS,
+            cluster_size=cluster_size,
+            two_shot=two_shot,
+            residual_out=partial_alias,
+        )
+    )
+    assert r_out.data_ptr() == partial_alias.data_ptr()
+    _assert_bit_exact_vs_push_ref(q, s, r_out, norm_ref, res_ref, hidden)
+
+    # 6. residual_out overlapping norm_weight storage (first row shares gamma)
+    shared = torch.empty((rows, hidden), dtype=torch.bfloat16, device="cuda")
+    shared[0].copy_(gamma)
+    (q, s), r_out = (
+        fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
+            comm.obj,
+            partial,
+            residual_base.clone(),
+            shared[0],
+            EPS,
+            cluster_size=cluster_size,
+            two_shot=two_shot,
+            residual_out=shared,
+        )
+    )
+    assert r_out.data_ptr() == shared.data_ptr()
+    _assert_bit_exact_vs_push_ref(q, s, r_out, norm_ref, res_ref, hidden)
+
+
 def test_all_reduce_rmsnorm_fp8_deepgemm_consumption():
     """Verify real DeepGEMM linear consumption of fused (q, packed_int32_ue8m0_s) with zero fallback."""
     deep_gemm = pytest.importorskip("deep_gemm")
@@ -442,9 +576,7 @@ def test_all_reduce_rmsnorm_fp8_deepgemm_consumption():
     assert ws_dg.dtype == torch.int32
 
     for rows in (1, 16, 44):
-        two_shot = (
-            rows >= (17 if comm.world_size == 8 else 44)
-        ) and comm.world_size > 2
+        two_shot = should_use_fused_ar_fp8_two_shot(comm.world_size, rows, hidden)
         partial = _rand(rows, hidden)
         residual = _rand(rows, hidden, same=True)
 
@@ -469,29 +601,51 @@ def test_all_reduce_rmsnorm_fp8_deepgemm_consumption():
             two_shot=two_shot,
         )
 
-        # Fused path must consume (q_got, s_got) directly without invoking activation quantizer!
-        with mock.patch.object(
-            fp8_utils,
-            "sglang_per_token_group_quant_fp8",
-            side_effect=AssertionError(
-                "DeepGEMM unexpectedly fell back to re-quantizing input!"
+        # Explicitly pin DEEP_GEMM so both pre-quantized and BF16 reference paths execute
+        # w8a8_block_fp8_matmul_deepgemm (even when small-M GEMV fast paths exist under AUTO),
+        # and verify the fused path never re-invokes activation quantization.
+        real_dg = fp8_utils.w8a8_block_fp8_matmul_deepgemm
+        dg_calls = {"count": 0}
+
+        def spy_dg(*args, **kwargs):
+            dg_calls["count"] += 1
+            return real_dg(*args, **kwargs)
+
+        with (
+            mock.patch.object(
+                fp8_utils,
+                "get_fp8_gemm_runner_backend",
+                return_value=fp8_utils.Fp8GemmRunnerBackend.DEEP_GEMM,
+            ),
+            mock.patch.object(
+                fp8_utils,
+                "w8a8_block_fp8_matmul_deepgemm",
+                side_effect=spy_dg,
             ),
         ):
-            y_fused = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
-                q_got,
+            with mock.patch.object(
+                fp8_utils,
+                "sglang_per_token_group_quant_fp8",
+                side_effect=AssertionError(
+                    "DeepGEMM unexpectedly fell back to re-quantizing input!"
+                ),
+            ):
+                y_fused = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                    q_got,
+                    weight,
+                    block_size=[128, 128],
+                    weight_scale=ws_dg,
+                    input_scale=s_got,
+                    act_scale_ue8m0=True,
+                )
+            y_ref = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
+                norm_ref,
                 weight,
                 block_size=[128, 128],
                 weight_scale=ws_dg,
-                input_scale=s_got,
                 act_scale_ue8m0=True,
             )
-        y_ref = fp8_utils.deepgemm_w8a8_block_fp8_linear_with_fallback(
-            norm_ref,
-            weight,
-            block_size=[128, 128],
-            weight_scale=ws_dg,
-            act_scale_ue8m0=True,
-        )
+        assert dg_calls["count"] == 2
         torch.testing.assert_close(y_fused, y_ref, rtol=0, atol=0)
 
 

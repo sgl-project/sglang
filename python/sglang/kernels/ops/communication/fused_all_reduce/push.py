@@ -106,6 +106,33 @@ def warm_all_reduce_residual_norm_fp8(
     )
 
 
+def _tensor_byte_span(t: torch.Tensor) -> Optional[tuple[int, int]]:
+    if t.numel() == 0:
+        return None
+    base = t.data_ptr()
+    elem = t.element_size()
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size > 1:
+            delta = (size - 1) * stride * elem
+            if delta < 0:
+                min_off += delta
+            else:
+                max_off += delta
+    return base + min_off, base + max_off + elem
+
+
+def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device:
+        return False
+    span_a = _tensor_byte_span(a)
+    span_b = _tensor_byte_span(b)
+    if span_a is None or span_b is None:
+        return False
+    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
+
+
 def all_reduce_residual_norm_fp8_group_quant_ue8m0(
     comm: Communicator,
     partial: torch.Tensor,
@@ -121,6 +148,13 @@ def all_reduce_residual_norm_fp8_group_quant_ue8m0(
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Blackwell fused ``allreduce(partial) + residual -> RMSNorm -> 1x128 UE8M0 FP8 group quant``
     emitting DeepGEMM's native TMA-aligned column-major packed ``int32`` scales.
+
+    ``residual_out`` may alias ``residual`` at the exact same address/shape/stride
+    (in-place update) or be disjoint. If ``residual_out`` partially overlaps
+    ``residual`` at a shifted offset, or overlaps ``partial``/``norm_weight``,
+    writes are transparently staged through a temporary buffer and copied back
+    after the kernel to avoid cross-cluster read/write races without diverging
+    the collective across ranks.
 
     :returns: ``((output_q, output_s), residual_out)``; ``residual_out`` defaults to ``residual``
         (updated in place).
@@ -158,16 +192,34 @@ def all_reduce_residual_norm_fp8_group_quant_ue8m0(
         use_multicast,
     )
     mod = mod_2s if two_shot else mod_1s
+
+    exact_same_residual = (
+        residual_out.device == residual.device
+        and residual_out.data_ptr() == residual.data_ptr()
+        and residual_out.shape == residual.shape
+        and residual_out.stride() == residual.stride()
+        and residual_out.dtype == residual.dtype
+    )
+    needs_staging = residual_out.is_contiguous() and (
+        (_tensors_overlap(residual_out, residual) and not exact_same_residual)
+        or _tensors_overlap(residual_out, partial)
+        or _tensors_overlap(residual_out, norm_weight)
+    )
+    kernel_residual_out = (
+        torch.empty_like(residual_out) if needs_staging else residual_out
+    )
     mod.run(
         comm,
         output_q,
         output_s,
         partial,
         residual,
-        residual_out,
+        kernel_residual_out,
         norm_weight,
         float(eps),
     )
+    if needs_staging:
+        residual_out.copy_(kernel_residual_out)
     return (output_q, output_s), residual_out
 
 
