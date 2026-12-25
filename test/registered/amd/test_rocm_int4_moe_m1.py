@@ -138,5 +138,26 @@ def test_two_tokens_use_triton(inter, monkeypatch):
     assert runs[0] == 0
 
 
+@pytest.mark.parametrize("inter", [256, 512])
+def test_bit_identical_while_gpu_is_busy(inter):
+    weights = _weights(inter)
+    ins = [_tokens(1, seed) for seed in range(8)]
+    refs = [_moe(weights, inter, *i, kernel=False) for i in ins]
+    other = torch.cuda.Stream()
+    a = torch.randn(4096, 4096, device="cuda")
+    b = torch.empty_like(a)
+    bad = torch.zeros((), dtype=torch.int64, device="cuda")
+    for _ in range(50):
+        with torch.cuda.stream(other):
+            for _ in range(8):
+                torch.mm(a, a, out=b)
+        for _ in range(5):
+            for i, ref in zip(ins, refs):
+                out = _moe(weights, inter, *i, kernel=True)
+                bad += (out.view(torch.int16) != ref.view(torch.int16)).any()
+        torch.cuda.synchronize()
+    assert int(bad) == 0
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

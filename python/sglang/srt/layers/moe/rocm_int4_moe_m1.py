@@ -72,8 +72,8 @@ def _functions(device: torch.device):
     return _state[key][1]
 
 
-def _buffers(device: torch.device, stream: int):
-    key = ("buf", device.index, stream)
+def _buffers(device: torch.device, stream: int, inter: int):
+    key = ("buf", device.index, stream, inter)
     if key not in _state:
         act = torch.zeros(_TOPK * 512 * 2, dtype=torch.int16, device=device)
         slot = torch.zeros(_SLOTS, dtype=torch.int32, device=device)
@@ -128,7 +128,7 @@ def maybe_int4_moe_m1(
     device = hidden_states.device
     stream = torch.cuda.current_stream(device).cuda_stream
     fn = _functions(device)[inter]
-    act, slot = _buffers(device, stream)
+    act, slot = _buffers(device, stream, inter)
     ids = topk_ids
     if ids.dtype != torch.int32 or not ids.is_contiguous():
         ids = ids.to(torch.int32).contiguous()
