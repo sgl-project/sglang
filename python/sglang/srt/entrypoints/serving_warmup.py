@@ -129,12 +129,19 @@ async def run_serving_warmup(tm: TokenizerManager) -> None:
             bs, bs, short_len, time.perf_counter() - tb,
         )
 
-    # 3. Leave no warmup KV resident.
-    try:
-        result = await tm.flush_cache()
-        flushed = getattr(result, "success", None)
-    except Exception as error:  # noqa: BLE001
-        flushed = f"failed: {error}"
+    # 3. Leave no warmup KV resident. The scheduler releases the last finished
+    # rows a step after their outputs arrive, and refuses a flush until then.
+    flushed = False
+    for _ in range(100):
+        try:
+            result = await tm.flush_cache()
+            flushed = bool(getattr(result, "success", False))
+        except Exception as error:  # noqa: BLE001
+            flushed = f"failed: {error}"
+            break
+        if flushed:
+            break
+        await asyncio.sleep(0.05)
     logger.info(
         "Serving warmup done in %.1f s (cache flush: %s)",
         time.perf_counter() - t_start, flushed,
