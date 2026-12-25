@@ -5,6 +5,8 @@ This script does not launch a server and uses the low-level APIs.
 It accepts server arguments (the same as launch_server.py) and benchmark arguments (e.g., batch size, input lengths).
 
 # Usage (latency test)
+## one batch with a different input length for each request:
+python -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3-8B-Instruct --batch-size 4 --skewed-input-lens 128 512 1024 2048
 ## with dummy weights:
 python -m sglang.benchmark.model_batch --model-path meta-llama/Meta-Llama-3-8B-Instruct --load-format dummy
 ## sweep through multiple data points and store (append) the results in a jsonl file:
@@ -280,10 +282,32 @@ class ModelBatchArgs(BatchRunArgs):
     profile_prefix: str = "profile"
     profile_start_step: Optional[int] = None
     profile_steps: Optional[int] = None
+    skewed_input_lens: Optional[Tuple[int, ...]] = None
+
+    def __post_init__(self):
+        lens = self.skewed_input_lens
+        if lens is None:
+            return
+        if self.prompt_filename or self.correctness_test:
+            raise ValueError("--skewed-input-lens requires synthetic latency inputs")
+        if tuple(self.batch_size) != (len(lens),) or not lens or min(lens) <= 0:
+            raise ValueError(
+                "Provide one positive length per request for one batch size"
+            )
+        if self.input_len != BatchRunArgs.input_len:
+            raise ValueError("Do not combine --input-len with --skewed-input-lens")
+        self.skewed_input_lens = tuple(lens)
 
     @classmethod
     def add_cli_args(cls, parser: argparse.ArgumentParser):
         super().add_cli_args(parser)
+        parser.add_argument(
+            "--skewed-input-lens",
+            type=int,
+            nargs="+",
+            help="Synthetic lengths in request order for a single --batch-size. "
+            "Omit --input-len. Results report the maximum as input_len and each length in input_lens.",
+        )
         parser.add_argument("--prompt-filename", type=str, default=cls.prompt_filename)
         parser.add_argument("--correctness-test", action="store_true")
         parser.add_argument("--cut-len", type=int, default=cls.cut_len)
@@ -469,8 +493,17 @@ def prepare_extend_inputs_for_correctness_test(
 
 
 def prepare_synthetic_inputs_for_latency_test(
-    batch_size, input_len, custom_inputs=None, output_len=ModelBatchArgs.output_len[0]
+    batch_size,
+    input_len,
+    custom_inputs=None,
+    output_len=ModelBatchArgs.output_len[0],
+    skewed_input_lens=None,
 ):
+    if skewed_input_lens is not None:
+        custom_inputs = [
+            np.random.randint(0, 10000, length, dtype=np.int32)
+            for length in skewed_input_lens
+        ]
     input_ids = (
         custom_inputs
         if custom_inputs
@@ -805,8 +838,20 @@ def latency_test_run_once(
     output_len,
     profile,
 ):
-    max_batch_size = model_runner.max_batch_size(input_len, output_len)
-    if batch_size > max_batch_size:
+    input_lens = None
+    if bench_args.skewed_input_lens or bench_args.prompt_filename:
+        input_lens = [len(req.origin_input_ids) for req in reqs]
+        total_input_tokens = sum(input_lens)
+        input_len = max(input_lens)
+        # Check the entire batch as one reservation against the token budget.
+        fits = (
+            model_runner.max_batch_size(total_input_tokens, batch_size * output_len)
+            >= 1
+        )
+    else:
+        total_input_tokens = input_len * batch_size
+        fits = batch_size <= model_runner.max_batch_size(input_len, output_len)
+    if not fits:
         rank_print(
             f"skipping ({batch_size}, {input_len}, {output_len}) due to max batch size limit"
         )
@@ -820,6 +865,11 @@ def latency_test_run_once(
         "input_len": input_len,
         "output_len": output_len,
     }
+
+    if input_lens is not None:
+        measurement_results.update(
+            input_lens=input_lens, total_input_tokens=total_input_tokens
+        )
 
     tot_latency = 0
 
@@ -853,7 +903,7 @@ def latency_test_run_once(
         )
 
     tot_latency += prefill_latency
-    throughput = input_len * batch_size / prefill_latency
+    throughput = total_input_tokens / prefill_latency
     rank_print(
         f"Prefill. latency: {prefill_latency:6.5f} s, throughput: {throughput:9.2f} token/s"
     )
@@ -933,7 +983,7 @@ def latency_test_run_once(
         measurement_results["median_decode_latency"] = med_decode_latency
         measurement_results["median_decode_throughput"] = med_decode_throughput
 
-    throughput = (input_len + output_len) * batch_size / tot_latency
+    throughput = (total_input_tokens + output_len * batch_size) / tot_latency
     rank_print(
         f"Total. latency: {tot_latency:6.3f} s, throughput: {throughput:9.2f} token/s"
     )
@@ -967,6 +1017,7 @@ def latency_test(
         bench_args.batch_size[0],
         bench_args.input_len[0],
         output_len=warmup_output_len,
+        skewed_input_lens=bench_args.skewed_input_lens,
     )
 
     # Warm up
@@ -1014,7 +1065,11 @@ def latency_test(
                 )
 
         reqs = prepare_synthetic_inputs_for_latency_test(
-            bs, il, bs_aligned_inputs, output_len=ol
+            bs,
+            il,
+            bs_aligned_inputs,
+            output_len=ol,
+            skewed_input_lens=bench_args.skewed_input_lens,
         )
         ret = latency_test_run_once(
             bench_args,
