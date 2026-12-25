@@ -263,7 +263,7 @@ def kernel_warmup_runs_decode(model_runner: ModelRunner) -> bool:
     mr = model_runner
     if mr.device != "cuda":
         return False
-    return (mr.is_generation and should_run_flashinfer_autotune(mr)) or (
+    return (mr.is_generation and should_run_flashinfer_tuning_pass(mr)) or (
         pp_parallel_deep_gemm_warmup_enabled(mr)
         and pp_parallel_deep_gemm_warmup_runs_decode(mr)
     )

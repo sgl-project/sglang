@@ -252,7 +252,7 @@ class TestFa4MlaDecodeWorkerCheck(CustomTestCase):
                 self.subTest(disaggregation_mode=mode),
                 _pp_deep_gemm_warmup(disagg, enabled=True),
                 patch.object(
-                    base_runner, "should_run_flashinfer_autotune", return_value=False
+                    base_runner, "should_run_flashinfer_tuning_pass", return_value=False
                 ),
             ):
                 self.assertEqual(
