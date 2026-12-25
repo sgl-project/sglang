@@ -180,6 +180,23 @@ class TestMistralDetector(CustomTestCase):
         params = json.loads(full_params)
         self.assertEqual(params["city"], "Beijing")
 
+    def test_streaming_array_argument_containing_compact_marker(self):
+        chunks = [
+            '[TOOL_CALLS] [{"name":"search",',
+            '"arguments":{"query":"Explain [ARGS]{} syntax"}}',
+            "]",
+        ]
+        calls = []
+        for chunk in chunks:
+            result = self.detector.parse_streaming_increment(chunk, self.tools)
+            self.assertEqual(result.normal_text, "")
+            calls.extend(result.calls)
+        self.assertEqual([call.name for call in calls if call.name], ["search"])
+        self.assertEqual(
+            json.loads("".join(call.parameters for call in calls)),
+            {"query": "Explain [ARGS]{} syntax"},
+        )
+
     def test_streaming_normal_text_before_tool(self):
         detector = MistralDetector()
         result = detector.parse_streaming_increment("Let me check. ", self.tools)
