@@ -742,8 +742,8 @@ class BufferModePipeline:
 
     def _start_inflight(self, node_id: NodeId, pool: PoolName) -> None:
         """Record a queued write of ``pool`` for ``node_id``. The tree core's
-        copy of the pending mark keeps the SWA window-lock split off the node
-        until the last pool's ack: the write's own D2H pin is a lock walk."""
+        copy of the pending mark keeps a request's window-lock split off the
+        node until the last pool's ack."""
         pools = self.inflight_backup_pools.setdefault(node_id, set())
         if not pools:
             self._cache.tree_core.set_buffer_backup_pending(node_id, True)

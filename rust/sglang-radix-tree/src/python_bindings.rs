@@ -1373,16 +1373,25 @@ macro_rules! __tree_core_methods {
             }
 
             /// Bump the reference count on a node's component locks; the listed
-            /// components are left untaken and recorded in the receipt.
+            /// components are left untaken and recorded in the receipt. A
+            /// request's prefix lock sets `split_window`.
             fn inc_lock_ref(
                 &self,
                 py: Python<'_>,
                 node_id: NodeId,
                 skip_lock_components: Vec<u8>,
+                split_window: bool,
             ) -> PyResult<IncLockRefResultBinding> {
                 let skip = component_set_from_py(&skip_lock_components)?;
                 let result = py
-                    .detach(|| self.core().inc_lock_ref(node_id, skip))
+                    .detach(|| {
+                        let mut core = self.core();
+                        if split_window {
+                            core.inc_prefix_lock_ref(node_id, skip)
+                        } else {
+                            core.inc_lock_ref(node_id, skip)
+                        }
+                    })
                     .map_err(node_access_error)?;
                 Ok(IncLockRefResultBinding::from_result(py, result)?)
             }
@@ -3031,14 +3040,18 @@ macro_rules! tree_core_binding {
             }
 
             /// Bump the reference count on a node's component locks.
-            #[pyo3(signature = (node_id, skip_lock_components = Vec::new()))]
+            #[pyo3(signature = (node_id, skip_lock_components = Vec::new(), split_window = false))]
             fn inc_lock_ref(
                 &self,
                 py: Python<'_>,
                 node_id: NodeId,
                 skip_lock_components: Vec<u8>,
+                split_window: bool,
             ) -> PyResult<IncLockRefResultBinding> {
-                catch_native_panic(|| self.inner.inc_lock_ref(py, node_id, skip_lock_components))
+                catch_native_panic(|| {
+                    self.inner
+                        .inc_lock_ref(py, node_id, skip_lock_components, split_window)
+                })
             }
 
             /// Pin only the FULL device values on a node's root path.

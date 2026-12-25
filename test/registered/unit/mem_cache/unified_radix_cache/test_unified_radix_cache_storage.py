@@ -1209,7 +1209,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         either core (the Python component applies it, the Rust core returns it
         with the receipt) and still pins one page-aligned window; a node whose
         buffer-mode write is pending is left whole, since that write reads all
-        of it and pins it with a lock walk of its own."""
+        of it."""
         ps = self.cfg.page_size
         window = self.cfg.sliding_window_size
         tail_size = ((window + ps - 1) // ps) * ps
@@ -1235,7 +1235,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         with mock.patch.object(
             cache, "_apply_cache_action", wraps=cache._apply_cache_action
         ) as apply_action:
-            lock_result = cache.inc_lock_ref(m.last_device_node)
+            lock = cache.lock(m.last_device_node)
         cache.sanity_check()
         # The walk split one live node of the locked path (the matched node or
         # an ancestor, by window and page size); it kept its id as the
@@ -1252,7 +1252,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertEqual(node_parent(cache, action.old_node_id), action.new_node_id)
         self.assertEqual(window_protected(cache), tail_size)
         self.assertEqual(cache.full_protected_size(), matched)
-        cache.dec_lock_ref(m.last_device_node, lock_result.to_dec_params())
+        cache.unlock(lock)
         cache.sanity_check()
         self.assertEqual(window_protected(cache), 0)
         self.assertEqual(match_prefix(cache, seq).device_prefix_len, len(seq))
@@ -1272,11 +1272,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         m = match_prefix(cache, key)
         self.assertEqual(m.device_prefix_len, parent_len)
         self.assertEqual(m.last_device_node, parent)
-        lock_result = cache.inc_lock_ref(parent)
+        lock = cache.lock(parent)
         cache.sanity_check()
         self.assertEqual(window_protected(cache), parent_len)
         self._drain_buffer_writes(cache)
-        cache.dec_lock_ref(parent, lock_result.to_dec_params())
+        cache.unlock(lock)
         cache.sanity_check()
         self.assertEqual(window_protected(cache), 0)
 
@@ -1291,7 +1291,7 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
 
     def test_buffer_backup_pin_does_not_split_the_node_it_writes(self):
         """The backup's own D2H pin is a lock walk: the node it writes must
-        keep its keys, so the SWA window split has to leave it whole."""
+        keep its keys, so the pin must not split it at the window."""
         self._skip_unsupported_hicache_test()
         storage_dir = self._make_storage_dir()
         cache, allocator, req_to_token_pool = self._build_buffer_hicache_fixture(
@@ -1312,11 +1312,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
 
     @requires_swa_only
     @requires_hicache
-    def test_buffer_backup_pin_keeps_readmitted_split_pieces_whole(self):
+    def test_request_lock_keeps_readmitted_split_pieces_whole(self):
         """A queued node split before its write stages is re-admitted as its
-        pieces (``_refresh_pending_backup_intents``). Each piece's D2H pin is a
-        lock walk, so every piece, the split's new head included, stays pending
-        until its ack and is written whole."""
+        pieces (``_refresh_pending_backup_intents``). Every piece, the split's
+        new head included, is then pending until its ack: a request's lock
+        leaves it whole, and so it is written."""
         ps = self.cfg.page_size
         tail_pages = (self.cfg.sliding_window_size + ps - 1) // ps
         head_pages = tail_pages + 4
@@ -1344,6 +1344,11 @@ class UnifiedRadixCacheStorageSuite(UnifiedRadixCacheStorageFixtures):
         self.assertFalse(cache.buffer_backup_pending(head))
         chain = self._path_chain(cache, leaf)
         before = [node_key_length(cache, n) for n in chain]
+
+        cache.buffer_pipeline._refresh_pending_backup_intents()
+        self.assertTrue(cache.buffer_backup_pending(head))
+        cache.unlock(cache.lock(head))
+        self.assertEqual([node_key_length(cache, n) for n in chain], before)
 
         kv_writes = self._drain_recording_kv_writes(cache)
         cache.sanity_check()

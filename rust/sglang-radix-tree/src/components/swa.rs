@@ -111,7 +111,7 @@ impl SwaComponent {
     /// `_maybe_split_for_window_lock`: the node keeps its id and becomes the
     /// in-window tail, so a lock receipt anchored on it stays valid. A node
     /// with a buffer-mode backup pending is left whole, as in Python: that
-    /// write reads all of it, and the backup's own pin is the walk itself.
+    /// write reads all of it.
     fn maybe_split_for_window_lock_<K: ChildKeyType>(
         &self,
         tree_core: &mut UnifiedTreeCore<K>,
@@ -126,8 +126,7 @@ impl SwaComponent {
                 node.device_lock_ref(SWA) > 0,
                 node.has_device_value(SWA),
                 // A write-through or buffer-mode backup reads the node as it is
-                // now; in buffer mode the backup's own D2H pin is this walk. The
-                // buffer pipeline mirrors its pending set onto the node.
+                // now. The buffer pipeline mirrors its pending set onto the node.
                 node.write_through_pending_id.is_some() || node.buffer_backup_pending,
                 node.key.atom_len(),
             )
@@ -1264,7 +1263,7 @@ impl<K: ChildKeyType> TreeComponent<K> for SwaComponent {
         let mut swa_uuid = None;
         // Device walks only, like Python (`window_only = not lock_host and
         // envs.SGLANG_SWA_LOCK_WINDOW_ONLY.get()`, above its loop).
-        let window_only = !lock_host && self.lock_window_only;
+        let window_only = result.split_window && !lock_host && self.lock_window_only;
 
         let mut cur = node_id;
         loop {

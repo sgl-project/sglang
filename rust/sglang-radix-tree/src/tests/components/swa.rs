@@ -2107,10 +2107,7 @@ fn acquire_lock_overshooting_the_window_stops_at_the_crossing_node() {
         /* lock_host = */ false,
     );
     // The 2-atom nodes overshoot the 3-atom window at b (2 -> 4): the walk
-    // stops there, stamps b, and leaves a untouched. With the window-only
-    // lock split on by default, b is split to its in-window tail (1 atom)
-    // before locking, so only that tail (plus c) is pinned; the split-off
-    // head of b joins a as evictable.
+    // stops there, stamps b, and leaves a untouched.
     assert_eq!(tc.arena.device_lock_ref(c, SWA), 1);
     assert_eq!(tc.arena.device_lock_ref(b, SWA), 1);
     assert_eq!(tc.arena.device_lock_ref(a, SWA), 0);
@@ -2120,8 +2117,8 @@ fn acquire_lock_overshooting_the_window_stops_at_the_crossing_node() {
     );
     assert_eq!(node_swa_uuid(&tc, b), Some(100_000_000_000_001));
     assert_eq!(node_swa_uuid(&tc, a), None);
-    assert_eq!(tc.swa_evictable_size(), 3);
-    assert_eq!(tc.swa_protected_size(), 3);
+    assert_eq!(tc.swa_evictable_size(), 2);
+    assert_eq!(tc.swa_protected_size(), 4);
 }
 
 #[test]
@@ -7330,17 +7327,20 @@ fn live_ancestor_and_leaf(
 
 /// #41580: a match that ends inside a capped window leaf leaves a node shorter
 /// than the window, so the device lock walk reaches a long live-SWA ancestor
-/// and would pin all of it. With `swa_lock_window_only` (the default) the walk
-/// splits the ancestor and pins only the page-aligned tail the window still
-/// needs; off, it pins the ancestor whole. Window 8: a 40-atom ancestor plus a
-/// 3-atom leaf pins 8 instead of 43 at page size 1, and 8 instead of 44 with a
-/// 4-atom leaf at page size 4.
+/// and would pin all of it. A request's prefix lock splits the ancestor and pins
+/// only the page-aligned tail the window still needs. It stays whole with
+/// `swa_lock_window_only` off, and under `inc_lock_ref`, whose callers protect a
+/// copy of the whole node. Window 8: a 40-atom ancestor plus a 3-atom leaf pins 8
+/// instead of 43 at page size 1, and 8 instead of 44 with a 4-atom leaf at page
+/// size 4.
 #[test]
 fn swa_lock_walk_splits_a_long_live_ancestor_to_one_window() {
     let window = 8;
     for (page_size, leaf_len) in [(1, 3), (4, 4)] {
-        for window_only in [true, false] {
-            let label = format!("page_size {page_size}, window_only {window_only}");
+        for (window_only, prefix_lock) in [(true, true), (false, true), (true, false)] {
+            let label = format!(
+                "page_size {page_size}, window_only {window_only}, prefix_lock {prefix_lock}"
+            );
             let mut tc = UnifiedTreeCore::new(
                 CacheInitParams {
                     page_size,
@@ -7355,16 +7355,19 @@ fn swa_lock_walk_splits_a_long_live_ancestor_to_one_window() {
             let total = 40 + leaf_len;
             let tail = (window - leaf_len).div_ceil(page_size) * page_size;
 
-            let receipt = tc
-                .inc_lock_ref(leaf_id, ComponentSet::EMPTY)
-                .expect("live test node");
+            let receipt = if prefix_lock {
+                tc.inc_prefix_lock_ref(leaf_id, ComponentSet::EMPTY)
+            } else {
+                tc.inc_lock_ref(leaf_id, ComponentSet::EMPTY)
+            }
+            .expect("live test node");
             assert!(receipt.cache_actions.is_empty(), "{label}");
             assert_eq!(tc.arena.device_lock_ref(leaf, SWA), 1, "{label}");
             assert_eq!(tc.arena.device_lock_ref(ancestor, SWA), 1, "{label}");
             // The ancestor keeps its id (lock receipts anchored on it stay
             // valid); with the split it is the in-window tail.
             assert_eq!(tc.arena.node(ancestor).id, ancestor_id, "{label}");
-            if window_only {
+            if window_only && prefix_lock {
                 assert_eq!(tc.arena.node(ancestor).key.atom_len(), tail, "{label}");
                 let head = tc.arena.node(ancestor).parent();
                 assert_eq!(tc.arena.node(head).key.atom_len(), 40 - tail, "{label}");
@@ -7390,10 +7393,9 @@ fn swa_lock_walk_splits_a_long_live_ancestor_to_one_window() {
     }
 }
 
-/// A buffer-mode HiCache backup pins the node it writes with `inc_lock_ref`,
-/// and that pin is a lock walk: unguarded, the walk would split the node the
-/// write is about to read, which keeps its id as the shorter tail, so the
-/// written keys stop matching it. The cache's buffer pipeline marks the node
+/// A request's prefix lock that reaches a node with a buffer-mode backup pending
+/// leaves it whole: the split node would keep its id as the shorter tail, so the
+/// written keys would stop matching it. The cache's buffer pipeline marks the node
 /// from enqueue to storage ack (`set_buffer_backup_pending`), the term Python's
 /// `_maybe_split_for_window_lock` reads from `inflight_backup_pools`.
 #[test]
@@ -7406,7 +7408,7 @@ fn swa_lock_walk_leaves_a_buffer_backup_pending_node_whole() {
     // Pending: the walk pins the node whole, which is what the write reads.
     tc.set_buffer_backup_pending(ancestor_id, true);
     let pending_pin = tc
-        .inc_lock_ref(leaf_id, ComponentSet::EMPTY)
+        .inc_prefix_lock_ref(leaf_id, ComponentSet::EMPTY)
         .expect("live test node");
     assert_eq!(tc.arena.node(ancestor).key.atom_len(), 40);
     assert_eq!(tc.swa_protected_size(), 43);
@@ -7416,7 +7418,7 @@ fn swa_lock_walk_leaves_a_buffer_backup_pending_node_whole() {
     // Acked: the same walk splits. The guard follows the flag, so this arm is
     // the unguarded behaviour on the same tree.
     tc.set_buffer_backup_pending(ancestor_id, false);
-    tc.inc_lock_ref(leaf_id, ComponentSet::EMPTY)
+    tc.inc_prefix_lock_ref(leaf_id, ComponentSet::EMPTY)
         .expect("live test node");
     assert_eq!(tc.arena.node(ancestor).key.atom_len(), 5);
     assert_eq!(tc.swa_protected_size(), 8);

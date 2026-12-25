@@ -626,10 +626,9 @@ class SWAComponent(TreeComponent):
         walk then reaches a long live ancestor (e.g. a finished request's untrimmed
         last chunk) and would pin all of it. `node` keeps its id and becomes the
         in-window tail, so a lock receipt anchored on it stays valid. A node with
-        a buffer-mode write pending is left whole: the write reads all of it, and
-        its pin is itself a lock walk. Buffer-only HiCache has every split return
-        a pending-backup action (no tree ack); it is applied here, as the leaf
-        cap forwards its own."""
+        a buffer-mode write pending is left whole: the write reads all of it.
+        Buffer-only HiCache has every split return a pending-backup action (no
+        tree ack); it is applied here, as the leaf cap forwards its own."""
         cd = node.component_data[self.component_type]
         if (
             cd.lock_ref > 0
@@ -876,7 +875,11 @@ class SWAComponent(TreeComponent):
             else self.tree_core.lru_lists[ct]
         )
 
-        window_only = not lock_host and envs.SGLANG_SWA_LOCK_WINDOW_ONLY.get()
+        window_only = (
+            result.split_window
+            and not lock_host
+            and envs.SGLANG_SWA_LOCK_WINDOW_ONLY.get()
+        )
         cur = node
         while cur != root and covered < sliding_window_size:
             if window_only:

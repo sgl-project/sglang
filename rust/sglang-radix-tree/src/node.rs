@@ -271,10 +271,9 @@ pub struct Node<K: ChildKeyType> {
     /// Queued for its demote by the running write-back eviction walk.
     pub write_back_queued: bool,
     /// A buffer-mode backup of this node is queued, staged or awaiting its
-    /// storage ack (set and cleared by the cache's buffer pipeline). The
-    /// backup's own D2H pin is a lock walk, so the SWA window-lock split
-    /// leaves the node whole while this is set; mirrors Python
-    /// `BufferModePipeline.backup_pending`.
+    /// storage ack (set and cleared by the cache's buffer pipeline). The write
+    /// reads the whole node, so a request's SWA window-lock split leaves it
+    /// alone while this is set; mirrors Python `BufferModePipeline.backup_pending`.
     pub buffer_backup_pending: bool,
     /// Load-back anchor currently reading this node's Full host slots.
     /// Auxiliary transfers are protected by their component locks.

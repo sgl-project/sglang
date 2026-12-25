@@ -761,9 +761,13 @@ class RustUnifiedTreeCore(UnifiedTreeCoreInterface):
         self,
         node_id: NodeId,
         skip_lock_components: Sequence[ComponentType] = (),
+        *,
+        split_window: bool = False,
     ) -> IncLockRefResult:
         result = self._binding.inc_lock_ref(
-            node_id, [self._ids.core(ct) for ct in skip_lock_components]
+            node_id,
+            [self._ids.core(ct) for ct in skip_lock_components],
+            split_window,
         )
         return _inc_lock_ref_result_from_binding(result, self._ids)
 

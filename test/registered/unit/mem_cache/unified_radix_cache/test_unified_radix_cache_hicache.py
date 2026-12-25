@@ -277,6 +277,35 @@ class TestUnifiedRadixCacheBatchedWriteThrough(CustomTestCase):
         self.assertIsNotNone(node_host_value(cache, c1, ComponentType.SWA))
         self.assertEqual(match_prefix(cache, seq1).host_hit_length, len(seq1))
 
+    def test_backup_pins_hold_nodes_longer_than_the_window_whole(self):
+        # A copy reads whole nodes. A pin that split one at the SWA window would
+        # leave its head with host rows still being written but no ack, no SWA
+        # lock and no storage write; only a request's own lock may split.
+        cache, allocator = self._build(cfg=self.swa_cfg)
+        leaf = self._insert(cache, allocator, list(range(1, 17)))
+        parent = node_parent(cache, leaf)
+        self.assertEqual(len(node_token_ids(cache, parent)), 12)
+        self.assertEqual(list(cache.queued_backups), [parent, leaf])
+
+        cache.flush_pending_backups()
+        # A request that reuses the prefix while the copy is in flight.
+        cache.unlock(cache.lock(parent))
+        self.assertEqual(node_parent(cache, leaf), parent)
+        self.assertEqual(len(node_token_ids(cache, parent)), 12)
+        for node in (parent, leaf):
+            self.assertEqual(cache.tree_core.get_write_through_pending_id(node), node)
+            self.assertEqual(
+                cache.tree_core.get_component_device_lock_ref(node, ComponentType.SWA),
+                1,
+            )
+        self._assert_all_backed_up(cache, [parent, leaf])
+
+        # The copy is done: the same request now pins one window of the parent.
+        lock = cache.lock(parent)
+        self.assertEqual(len(node_token_ids(cache, parent)), 4)
+        cache.unlock(lock)
+        cache.sanity_check()
+
     def test_queued_full_backed_parent_owns_its_ack_ahead_of_a_queued_child(self):
         # The parent's Full is backed but its SWA is device-only, and its own
         # incremental backup queues behind the child. Backing the child up first

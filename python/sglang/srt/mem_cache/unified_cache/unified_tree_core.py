@@ -842,13 +842,21 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
             self.joint_lru.drop_swa(node)
 
     def inc_lock_ref(
-        self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
+        self,
+        node_id: NodeId,
+        skip_lock_components: Sequence[ComponentType] = (),
+        *,
+        split_window: bool = False,
     ) -> IncLockRefResult:
         node = self.node_by_id(node_id)
         skipped = tuple(skip_lock_components)
         # The receipt records the anchor and what was locked; the paired dec
         # replays exactly that.
-        result = IncLockRefResult(node_id=node.id, skipped_lock_components=skipped)
+        result = IncLockRefResult(
+            node_id=node.id,
+            skipped_lock_components=skipped,
+            split_window=split_window,
+        )
         for component in self.components:
             if component.component_type in skipped:
                 continue

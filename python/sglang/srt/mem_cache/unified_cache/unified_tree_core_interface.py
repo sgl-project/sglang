@@ -367,11 +367,19 @@ class UnifiedTreeCoreInterface(ABC):
 
     @abstractmethod
     def inc_lock_ref(
-        self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
+        self,
+        node_id: NodeId,
+        skip_lock_components: Sequence[ComponentType] = (),
+        *,
+        split_window: bool = False,
     ) -> IncLockRefResult:
         """Bump the reference count on a node's component locks. Components in
         ``skip_lock_components`` are left untaken; the receipt records the
-        anchor node and the skipped set so the paired release mirrors them."""
+        anchor node and the skipped set so the paired release mirrors them.
+
+        ``split_window`` lets the SWA walk split a live node longer than the
+        window, so it pins one window. Only a request's prefix lock sets it: a
+        lock that protects a copy must hold the node as the copy reads it."""
         ...
 
     @abstractmethod
@@ -669,9 +677,9 @@ class UnifiedTreeCoreInterface(ABC):
     def set_buffer_backup_pending(self, node_id: NodeId, pending: bool) -> None:
         """Mirror the buffer pipeline's pending-write set onto one node.
 
-        The SWA window-lock split leaves a node whole while a buffer-mode write
-        of it is queued, staged or awaiting its ack: the write's own D2H pin is
-        a lock walk. A core that decides that split itself must be told; the
+        A request's window-lock split leaves a node whole while a buffer-mode
+        write of it is queued, staged or awaiting its ack: the write reads all
+        of it. A core that decides that split itself must be told; the
         Python core reads the cache's set directly, so it is a no-op there. An
         id no live node has is ignored."""
         ...

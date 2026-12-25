@@ -85,6 +85,8 @@ pub struct IncLockRefResult {
     /// A recorded None means the segment reaches the root; absence means no receipt.
     pub component_lock_uuids: HashMap<u8, Option<i64>>,
     pub component_host_lock_uuids: HashMap<u8, Option<i64>>,
+    /// Set by a request's prefix lock: its SWA walk may split a longer live node.
+    pub split_window: bool,
     /// Actions produced by a lock-walk split; the cache applies them after the
     /// receipt is returned, matching the Python component's immediate apply.
     pub cache_actions: CacheActions,
@@ -1235,10 +1237,39 @@ impl<K: ChildKeyType> UnifiedTreeCore<K> {
         node_id: NodeId,
         skip_lock_components: ComponentSet,
     ) -> Result<IncLockRefResult, NodeAccessError> {
+        self.acquire_lock_ref_(
+            node_id,
+            skip_lock_components,
+            /* split_window = */ false,
+        )
+    }
+
+    /// `inc_lock_ref` for a request's prefix lock: the SWA walk may split a live
+    /// node longer than the window, so it pins one window. A lock that protects
+    /// a copy must hold the node as the copy reads it and takes `inc_lock_ref`.
+    pub fn inc_prefix_lock_ref(
+        &mut self,
+        node_id: NodeId,
+        skip_lock_components: ComponentSet,
+    ) -> Result<IncLockRefResult, NodeAccessError> {
+        self.acquire_lock_ref_(
+            node_id,
+            skip_lock_components,
+            /* split_window = */ true,
+        )
+    }
+
+    fn acquire_lock_ref_(
+        &mut self,
+        node_id: NodeId,
+        skip_lock_components: ComponentSet,
+        split_window: bool,
+    ) -> Result<IncLockRefResult, NodeAccessError> {
         let node_idx = self.arena.resolve(node_id)?;
         let mut result = IncLockRefResult {
             node_id: Some(self.arena.node(node_idx).id),
             skipped_lock_components: skip_lock_components,
+            split_window,
             ..Default::default()
         };
         for i in 0..self.components.len() {
