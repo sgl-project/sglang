@@ -191,6 +191,8 @@ if _is_gfx95:
         k3_bf16_gemm_hip,
         kda_f_b_gemm_hip,
         mono_output_gate_hip,
+        sp_o_proj_full_weight_hip,
+        sp_o_proj_rows_hip,
     )
     from sglang.srt.models.kimi_k3_amd.moe import (
         KimiK3MoEHip,
@@ -2033,10 +2035,16 @@ class KimiK3MoE(nn.Module):
                     valid_token_count=valid_token_count,
                     sp_rows=True,
                 )
+            num_tokens = layernorm_sp.sp_num_tokens()
+            if (
+                _is_gfx95
+                and prefix_sum is not None
+                and self._hip.takes_row_sharded_tail(num_tokens)
+                and self._hip.shard_front(hidden_states, num_tokens)
+            ):
+                return self._hip.forward_row_front(prefix_sum, keep_shard=True)
             full = k3_sp_collective.sp_all_gather(
-                hidden_states,
-                layernorm_sp.sp_num_tokens(),
-                buffer=self._sp_gather_buffer,
+                hidden_states, num_tokens, buffer=self._sp_gather_buffer
             )
             if self.routed_expert_up_proj is None:
                 # Not a latent MoE: the output is a TP-partial sum.
@@ -3414,6 +3422,8 @@ class KimiK3DecoderLayer(nn.Module):
         # SP-MoE: with an EP a2a backend and attention TP, a MoE layer runs on
         # this rank's attention-TP shard of the rows.
         self._sp_moe = self._is_moe_layer and _shards_moe_rows()
+        # gfx950 SP: o_proj with every rank's columns; None keeps the reduce-scatter
+        self._sp_o_proj_full: Optional[torch.Tensor] = None
 
         self.all_reduce_fusion = not self._sp_moe and _fuses_attn_all_reduce(config)
 
@@ -3568,13 +3578,18 @@ class KimiK3DecoderLayer(nn.Module):
             if after_gather is not None:
                 after_gather()
             return self._attend(hidden_states, positions, forward_batch, zero_allocator)
-        # Attention takes every row, and its output is a TP-partial sum.
+        # Attention takes every row.
         rows = k3_sp_collective.sp_all_gather(
             hidden_states, layernorm_sp.sp_num_tokens(), buffer=self._sp_gather_buffer
         )
         if after_gather is not None:
             after_gather()
         with get_forward().scoped(sp_active=False):
+            if self._sp_o_proj_full is not None:
+                heads = self._attend(
+                    rows, positions, forward_batch, zero_allocator, pre_o_proj=True
+                )
+                return sp_o_proj_rows_hip(heads=heads, full_weight=self._sp_o_proj_full)
             partial = self._attend(rows, positions, forward_batch, zero_allocator)
         return k3_sp_collective.sp_reduce_scatter(partial)
 
@@ -3584,6 +3599,7 @@ class KimiK3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        pre_o_proj: bool = False,
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
@@ -3608,7 +3624,8 @@ class KimiK3DecoderLayer(nn.Module):
             attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
+        attend = self.self_attn.forward_pre_o_proj if pre_o_proj else self.self_attn
+        result = attend(
             hidden_states=hidden_states,
             positions=positions,
             forward_batch=forward_batch,
@@ -4565,6 +4582,11 @@ class KimiK3LinearForCausalLM(nn.Module):
         for layer in self.model.layers:
             if isinstance(layer, PPMissingLayer):
                 continue
+            if _is_gfx95 and layernorm_sp.layernorm_sp_enabled():
+                layer._sp_o_proj_full = bind_or_assign(
+                    layer._sp_o_proj_full,
+                    sp_o_proj_full_weight_hip(layer.self_attn.o_proj),
+                )
             if isinstance(layer.mlp, KimiK3MoE):
                 layer.mlp._merge_front_weights()
                 if layer.mlp._use_mega_moe and get_parallel().attn_cp_size > 1:
