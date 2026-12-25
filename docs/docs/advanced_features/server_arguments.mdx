@@ -393,13 +393,13 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--kv-cache-dtype-skip-layers`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Layers that keep the model data type in the KV cache while the other layers use --kv-cache-dtype. Accepts "sliding_window", or the 0-based indices of exactly the sliding-window layers of a hybrid sliding-window model. Requires --kv-cache-dtype fp8_e4m3 and the trtllm_mha attention backend on NVIDIA Blackwell (SM100).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Layers that keep the model data type in the KV cache while the other layers use `--kv-cache-dtype`. Accepts "sliding_window", or the 0-based indices of exactly the sliding-window layers of a hybrid sliding-window model. Requires `--kv-cache-dtype fp8_e4m3` and the trtllm_mha attention backend on NVIDIA Blackwell (SM100).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: Optional[List[str]]</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--indexer-kv-cache-dtype`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization recipe for the DSA lightning-indexer KV cache (Ascend NPU only). None inherits from --kv-cache-dtype: an FP8 KV cache uses block-32 MXFP8 (quant_lightning_indexer quant_mode 3), an INT8 KV cache uses the INT8 indexer (v1 npu_quant_lightning_indexer, quant_mode 0), any other KV cache dtype leaves the quantized indexer disabled. "int8" stores the indexer keys in INT8 with FP16 scales and requires a non-FP8 main KV cache; "fp8_e4m3" (quant_mode 1), "mxfp8" (quant_mode 3) and "fp4_e2m1" (quant_mode 5) require --kv-cache-dtype=fp8_e4m3.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization recipe for the DSA lightning-indexer KV cache (Ascend NPU only). None inherits from `--kv-cache-dtype`: an FP8 KV cache uses block-32 MXFP8 (quant_lightning_indexer quant_mode 3), an INT8 KV cache uses the INT8 indexer (v1 npu_quant_lightning_indexer, quant_mode 0), any other KV cache dtype leaves the quantized indexer disabled. "int8" stores the indexer keys in INT8 with FP16 scales and requires a non-FP8 main KV cache; "fp8_e4m3" (quant_mode 1), "mxfp8" (quant_mode 3) and "fp4_e2m1" (quant_mode 5) require `--kv-cache-dtype=fp8_e4m3`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int8</code>, <code>fp8_e4m3</code>, <code>mxfp8</code>, <code>fp4_e2m1</code></td>
     </tr>
@@ -541,6 +541,18 @@ Please consult the documentation below and [server_args.py](https://github.com/s
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--max-prefill-tokens`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The maximum number of tokens in a prefill batch. The real bound will be the maximum of this value and the model's maximum context length.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`16384`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--max-mm-patch-tokens-per-request`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum raw image and video ViT patches per request with a colocated vision encoder. Precomputed embeddings count as zero. Requests exceeding this limit are rejected.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--max-prefill-mm-patch-tokens`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum raw ViT patches per prefill batch with a colocated vision encoder. A request whose total exceeds this limit is rejected. A request that only exceeds the remaining batch budget waits for a later batch.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
         <tr>
@@ -1029,7 +1041,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--tokenizer-metrics-allowed-custom-labels`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The custom labels allowed for tokenizer metrics. The labels are specified via a dict in `--tokenizer-metrics-custom-labels-header` field in HTTP requests, e.g., &#123;'label1': 'value1', 'label2': 'value2'&#125; is allowed if `--tokenizer-metrics-allowed-custom-labels label1 label2` is set.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The custom labels allowed for tokenizer metrics. The labels are specified via a dict in `--tokenizer-metrics-custom-labels-header` field in HTTP requests, e.g., `{'label1': 'value1', 'label2': 'value2'}` is allowed if `--tokenizer-metrics-allowed-custom-labels label1 label2` is set.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>List[str]</td>
     </tr>
@@ -1113,7 +1125,7 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--extra-metric-labels`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The custom labels for metrics. e.g. '&#123;"label1": "value1", "label2": "value2"&#125;'</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>The custom labels for metrics. e.g. `{"label1": "value1", "label2": "value2"}`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
@@ -1750,19 +1762,19 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`EAGLE`, `EAGLE3`, `NEXTN`, `STANDALONE`, `NGRAM`, `DFLASH`, `DSPARK`, `UNO`, `CLOVER`</td>
     </tr>
         <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-rule</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-clover-accept-rule`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose how Clover accepts draft tokens. <code>threshold</code> compares the verified probability against a threshold. <code>exact</code> requires a match with the token that has the highest verify score after penalties. Neither rule provides distribution-preserving stochastic acceptance.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>threshold</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>threshold</code>, <code>exact</code></td>
     </tr>
         <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-ratio</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-clover-accept-ratio`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cap the acceptance threshold for Clover's <code>threshold</code> rule. Binds only when set below the entropy term (which never exceeds <code>delta</code>), leaving the default <code>1.0</code> inactive at the default <code>delta</code> of <code>0.6</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1.0</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Finite float in <code>[0, 1]</code></td>
     </tr>
         <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-delta</code></td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-clover-accept-delta`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Scale the entropy term in Clover's <code>threshold</code> rule. The threshold is the smaller of the ratio and <code>delta * exp(-entropy)</code>.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.6</code></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Finite non-negative float</td>
@@ -1835,19 +1847,19 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-token-map-record`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Profiling run: dump finished requests once the server is up and, at graceful shutdown, write a --speculative-token-map list of their most frequent generated token ids (plus the raw counts beside it).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Profiling run: dump finished requests once the server is up and, at graceful shutdown, write a `--speculative-token-map` list of their most frequent generated token ids (plus the raw counts beside it).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: bool</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-token-map-record-path`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where --speculative-token-map-record writes the token map list (default: speculative_token_map.pt in the working directory); the counts go beside it, with a trailing .pt replaced by .counts.pt.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where `--speculative-token-map-record` writes the token map list (default: speculative_token_map.pt in the working directory); the counts go beside it, with a trailing .pt replaced by .counts.pt.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-token-map-size`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of token ids in the list --speculative-token-map-record writes (at most the vocabulary).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of token ids in the list `--speculative-token-map-record` writes (at most the vocabulary).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`65536`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
@@ -2081,7 +2093,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mscclpp-mode`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select the transport mode for the <code>mscclpp</code> MoE A2A backend. The current SGLang integration requires <code>--ep-size</code> to equal <code>--tp-size</code>. <code>throughput</code> is reserved for future support.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Select the transport mode for the <code>mscclpp</code> MoE A2A backend. The current SGLang integration requires `--ep-size` to equal `--tp-size`. <code>throughput</code> is reserved for future support.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`latency`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>latency</code>, <code>throughput</code></td>
     </tr>
@@ -3367,13 +3379,13 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--gc-freeze-after-batches`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Once the scheduler has launched this many forward batches, collect the young garbage-collection generations and freeze the surviving objects, so full collections stop scanning the long-lived heap. Unlike --gc-freeze-on-idle-secs it needs no idle time, so it also works on a scheduler that is never idle. Frozen objects are never cycle-collected, so every this many batches after the first freeze, a full pass unfreezes the heap and runs one full collection before freezing again: this bounds the cyclic garbage kept frozen, costs one full-GC pause over the whole long-lived heap, and can trigger the --gc-warning-threshold-secs warning. This value is therefore also the full-pass period: choose one past warm-up whose batches span minutes, since a small value means frequent full-GC pauses. Each full pass walks the whole heap, frozen startup objects included, so it costs much more than a young freeze. A cache flush or PD role switch unfreezes the heap, runs one full collection and freezes it again while the queues are empty. Each rank counts its own launched batches. Set to 0 to disable.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Once the scheduler has launched this many forward batches, collect the young garbage-collection generations and freeze the surviving objects, so full collections stop scanning the long-lived heap. Unlike `--gc-freeze-on-idle-secs` it needs no idle time, so it also works on a scheduler that is never idle. Frozen objects are never cycle-collected, so every this many batches after the first freeze, a full pass unfreezes the heap and runs one full collection before freezing again: this bounds the cyclic garbage kept frozen, costs one full-GC pause over the whole long-lived heap, and can trigger the `--gc-warning-threshold-secs` warning. This value is therefore also the full-pass period: choose one past warm-up whose batches span minutes, since a small value means frequent full-GC pauses. Each full pass walks the whole heap, frozen startup objects included, so it costs much more than a young freeze. A cache flush or PD role switch unfreezes the heap, runs one full collection and freezes it again while the queues are empty. Each rank counts its own launched batches. Set to 0 to disable.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--gc-freeze-every-batches`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With --gc-freeze-after-batches, also freeze every this many batches between the full passes, so objects that became long-lived since are frozen too; a few tens to a few hundred batches keeps each freeze short. Set to 0 to freeze only at the full passes.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>With `--gc-freeze-after-batches`, also freeze every this many batches between the full passes, so objects that became long-lived since are frozen too; a few tens to a few hundred batches keeps each freeze short. Set to 0 to freeze only at the full passes.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
@@ -3727,7 +3739,7 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--modelexpress-config`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON config for ModelExpress P2P weight loading. Keys: "url" (optional gRPC host:port override), "transport" ("nixl" or "transfer_engine"). Example: '&#123;"url": "localhost:8001", "transport": "nixl"&#125;'</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>JSON config for ModelExpress P2P weight loading. Keys: "url" (optional gRPC host:port override), "transport" ("nixl" or "transfer_engine"). Example: `{"url": "localhost:8001", "transport": "nixl"}`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: str</td>
     </tr>
@@ -3834,7 +3846,7 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-decode-slots`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum number of requests whose decoded media may be held at once, whether decoding or waiting for the multimodal processor. A higher value overlaps decoding with processing at the cost of up to one more decoded set in memory per slot. <code>0</code> selects the default: the processor worker count, plus one when the processor's GPU temporaries are freed between calls. Applies to video requests of the Qwen-VL processors, Intern-S1-Pro included (2 with the CPU feature transport, 1 with CUDA IPC; not used with <code>--enable-token-space-processor</code>), and of the MiniMax-M3 processor (which preprocesses video on the CPU and so defaults to one slot per processor worker).</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Maximum number of requests whose decoded media may be held at once, whether decoding or waiting for the multimodal processor. A higher value overlaps decoding with processing at the cost of up to one more decoded set in memory per slot. <code>0</code> selects the default: the processor worker count, plus one when the processor's GPU temporaries are freed between calls. Applies to video requests of the Qwen-VL processors, Intern-S1-Pro included (2 with the CPU feature transport, 1 with CUDA IPC; not used with `--enable-token-space-processor`), and of the MiniMax-M3 processor (which preprocesses video on the CPU and so defaults to one slot per processor worker).</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
@@ -3846,7 +3858,7 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--limit-mm-data-per-request`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Limit the number of multimodal inputs per request. e.g. '&#123;"image": 1, "video": 1, "audio": 1&#125;'</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Limit the number of multimodal inputs per request. e.g. `{"image": 1, "video": 1, "audio": 1}`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: JSON / Dict</td>
     </tr>
@@ -3864,7 +3876,7 @@ This option does not disable required attention or MoE collectives, including ex
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-feature-shm-budget-mb`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MiB that multimodal features sent through <code>/dev/shm</code> (CPU feature transport) may hold at once; a request's features count until it finishes. A request that does not fit waits, and one larger than the budget runs alone. Under a budget, large multi-segment writes move off the tokenizer's event loop; a single segment and small multi-segment writes still block it. <code>0</code> selects half of <code>/dev/shm</code>, or no budget when <code>/dev/shm</code> is under 1 GiB or missing; <code>-1</code> turns the budget off. Divided across tokenizer workers. A waiting request also counts against <code>--max-queued-requests</code> per worker; that check only pre-screens, as the scheduler enforces the limit process-wide.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MiB that multimodal features sent through <code>/dev/shm</code> (CPU feature transport) may hold at once; a request's features count until it finishes. A request that does not fit waits, and one larger than the budget runs alone. Under a budget, large multi-segment writes move off the tokenizer's event loop; a single segment and small multi-segment writes still block it. <code>0</code> selects half of <code>/dev/shm</code>, or no budget when <code>/dev/shm</code> is under 1 GiB or missing; <code>-1</code> turns the budget off. Divided across tokenizer workers. A waiting request also counts against `--max-queued-requests` per worker; that check only pre-screens, as the scheduler enforces the limit process-wide.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
