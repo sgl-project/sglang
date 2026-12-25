@@ -1,0 +1,81 @@
+name: Release PyPI Nightly Wheels (NPU)
+
+on:
+  pull_request:
+  schedule:
+    - cron: '0 18 * * *'
+  workflow_dispatch:
+    inputs:
+      commit_sha:
+        description: 'Specific commit SHA to build (leave empty for latest)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build-nightly-wheel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.commit_sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python3 -m pip install \
+            "setuptools>=61.0" \
+            "setuptools-scm>=8.0" \
+            wheel build twine
+
+      - name: Build nightly sglang-npu wheel
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+
+          BUILD_STAMP="$(date -u +%Y%m%d%H%M%S)"
+          TARGET_VERSION="0.1.0.dev${BUILD_STAMP}"
+
+          mkdir -p /tmp/dist
+          python3 scripts/release/build_sglang_npu_wheel.py \
+            --version "${TARGET_VERSION}" \
+            --out-dir /tmp/dist \
+            --github-output "${GITHUB_OUTPUT}"
+
+          python3 -m twine check --strict /tmp/dist/*.whl
+
+      - name: Upload wheel to OBS
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          OBS_ACCESS_KEY: ${{ secrets.ASCEND_ARTIFCAT_PACKAGES_AK }}
+          OBS_SECRET_KEY: ${{ secrets.ASCEND_ARTIFCAT_PACKAGES_SK }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p /tmp/obsutil
+          wget -qO- \
+            https://obs-community.obs.cn-north-1.myhuaweicloud.com/obsutil/current/obsutil_linux_amd64.tar.gz \
+            | tar -xz -C /tmp/obsutil
+
+          obsutil_bin="$(find /tmp/obsutil -type f -name obsutil -print -quit)"
+          test -x "${obsutil_bin}"
+
+          "${obsutil_bin}" config \
+            -i="${OBS_ACCESS_KEY}" \
+            -k="${OBS_SECRET_KEY}" \
+            -e=https://obs.cn-southwest-2.myhuaweicloud.com
+
+          cd /tmp/dist
+          "${obsutil_bin}" cp /tmp/dist/*.whl obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/sglang-npu/ -f
