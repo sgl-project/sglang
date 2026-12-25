@@ -63,6 +63,7 @@ def _stats_kernel(
     TEMP,
     STATS,
     TARGET_S,
+    TARGET_COL_OFFSET,
     START,
     WIDTH,
     PADDED,
@@ -79,7 +80,7 @@ def _stats_kernel(
     b, i = r // SLOTS, r % SLOTS
     has_x = i < SLOTS - 1
     inv_t = 1.0 / tl.maximum(tl.load(TEMP + b), 1e-5)
-    target = TARGET + r.to(tl.int64) * TARGET_S + START
+    target = TARGET + r.to(tl.int64) * TARGET_S + TARGET_COL_OFFSET
     draft = DRAFT + (b * GAMMA + i).to(tl.int64) * PADDED
     t_m, t_s, d_m, d_s = -float("inf"), 0.0, -float("inf"), 0.0
     for k in range(0, WIDTH, BLOCK):
@@ -113,6 +114,7 @@ def _accept_kernel(
     PARTIAL,
     BS,
     TARGET_S,
+    TARGET_COL_OFFSET,
     START,
     WIDTH,
     PADDED,
@@ -170,7 +172,7 @@ def _accept_kernel(
     j = part * BLOCK + tl.arange(0, BLOCK)
     valid = j < WIDTH
     inv_t = 1.0 / tl.maximum(tl.load(TEMP + b), 1e-5)
-    t_row = TARGET + (b * SLOTS + accepted).to(tl.int64) * TARGET_S + START
+    t_row = TARGET + (b * SLOTS + accepted).to(tl.int64) * TARGET_S + TARGET_COL_OFFSET
     t = tl.load(t_row + j, valid, -float("inf")).to(tl.float32)
     d_row = DRAFT + (b * GAMMA + accepted).to(tl.int64) * PADDED
     d = tl.load(d_row + j, valid & residual, -float("inf")).to(tl.float32)
@@ -203,12 +205,13 @@ def accept_sampling_sharded(
     key: int,
     offset: torch.Tensor,
     verify_lens: Optional[torch.Tensor] = None,
+    target_sharded: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Returns (correct_len int32, bonus int64, cap_trim_lens int32), each [bs].
 
     candidates     [bs, slots]
-    target_logits  [bs * slots, vocab]
+    target_logits  [bs * slots, vocab] (or [bs * slots, shard_width] if sharded)
     draft_logits   [bs, gamma, padded]
     temperatures   [bs]
     key, offset    the draft's Philox key and its block counter
@@ -221,6 +224,7 @@ def accept_sampling_sharded(
 
     device = candidates.device
     parts = triton.cdiv(padded, _BLOCK)
+    target_col_offset = 0 if target_sharded else vocab_start
 
     # Per row, target then draft: (max logit, sum-exp, drafted token's logit)
     stats = torch.empty((bs * slots, 6), dtype=torch.float32, device=device)
@@ -231,6 +235,7 @@ def accept_sampling_sharded(
         temperatures,
         stats,
         target_logits.stride(0),
+        target_col_offset,
         vocab_start,
         width,
         padded,
@@ -259,6 +264,7 @@ def accept_sampling_sharded(
         partial,
         bs,
         target_logits.stride(0),
+        target_col_offset,
         vocab_start,
         width,
         padded,

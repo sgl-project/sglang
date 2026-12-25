@@ -13,6 +13,7 @@ from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.nvidia.dspark_runtime_binding import bind_dspark_runtime
 from sglang.srt.layers.dp_attention import get_dp_tp_group
+from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -99,6 +100,10 @@ from sglang.srt.speculative.ragged_verify import (
     RaggedVerifyMode,
     read_ragged_verify_mode,
 )
+from sglang.srt.speculative.sharded_verify import (
+    sampling_allows_vocab_shards,
+    spec_allows_vocab_shards,
+)
 from sglang.srt.speculative.spec_sampling_mask import (
     SpeculativeSamplingMaskCapture,
 )
@@ -110,6 +115,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils import (
     is_cuda,
     is_cuda_alike,
+    is_gfx95_supported,
     is_hip,
     is_npu,
 )
@@ -181,12 +187,43 @@ def _validate_dp_deepep_draft(draft_spec: DraftParallelSpec) -> None:
         )
 
 
+# Targets and TP sizes whose DSpark verify was validated on vocab-shard logits.
+_SHARDED_VERIFY_DSPARK_TARGETS = frozenset({("deepseek_v41", 4)})
+
+
+def _target_vocab_shards_refusal(
+    *,
+    tp_size: int,
+    model_type: Optional[str],
+    num_logits_processors: int,
+    simulate_acc_len: float,
+    observers_read_logits: bool,
+    verify_rule_allows: bool,
+) -> Optional[str]:
+    """Why DSpark verify on gfx95 keeps the stock gathered target logits, or None."""
+    if (model_type, tp_size) not in _SHARDED_VERIFY_DSPARK_TARGETS:
+        return f"target {model_type} at TP {tp_size} is not validated"
+    if num_logits_processors != 1:
+        return f"the target has {num_logits_processors} logits processors"
+    if simulate_acc_len > 0:
+        return "SGLANG_SIMULATE_ACC_LEN reads the gathered rows"
+    if observers_read_logits:
+        return "a verify observer reads the gathered rows"
+    if not verify_rule_allows:
+        return "rejection sampling or accept thresholds read the gathered rows"
+    return None
+
+
 class DSparkWorkerV2(BaseSpecWorker):
     """Non-last PP stages run only the target; draft state belongs to the last stage."""
 
     _rejection_noise = None
     _sim_step_raw = None
     _sim_seed_buf = None
+    # On gfx95: whether target verify keeps its logits on the vocab shards, and
+    # whether sampled rows may accept there too.
+    _target_vocab_shards = False
+    _target_temperature_keys = False
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
@@ -639,6 +676,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             device=self.device,
             simulate_acc_len=self._simulate_acc_len,
         )
+        self._target_vocab_shards = self._enable_target_vocab_shards()
 
         if self._is_pd_prefill and not self._draft_is_moe:
             with draft_model_scope():
@@ -685,6 +723,78 @@ class DSparkWorkerV2(BaseSpecWorker):
 
     def _build_verify_executor(self, **kwargs):
         return TargetVerifyExecutor(**kwargs)
+
+    def _enable_target_vocab_shards(self) -> bool:
+        """Before the target's verify graphs are captured: on a validated gfx95
+        setup, keep the target verify logits on this rank's vocab shard (every
+        verify graph then keeps it)."""
+        if not is_gfx95_supported():
+            return False
+        model = self.target_worker.model_runner.model
+        processors = [m for m in model.modules() if isinstance(m, LogitsProcessor)]
+        refusal = _target_vocab_shards_refusal(
+            tp_size=get_parallel().tp_size,
+            model_type=target_model_type(self.target_worker),
+            num_logits_processors=len(processors),
+            simulate_acc_len=self._simulate_acc_len,
+            observers_read_logits=self._observers.reads_target_logits,
+            verify_rule_allows=spec_allows_vocab_shards(get_spec()),
+        )
+        if refusal is None:
+            indices = model.lm_head.shard_indices
+            draft_shard = (
+                self.draft_model.markov_head.vocab_shard
+                if self._sharded_accept
+                else None
+            )
+            # Sampled rows run the sharded chain rule straight on the target shard.
+            self._target_temperature_keys = (
+                draft_shard is not None
+                and (draft_shard.start, draft_shard.width)
+                == (indices.org_vocab_start_index, indices.num_org_elements)
+                and not get_spec().speculative_use_block_verification
+                and self._rejection_noise is None
+            )
+            processors[0].enable_sharded_verify(
+                temperature_keys=self._target_temperature_keys,
+                require_runtime_switch=False,
+                full_logits_graphs=False,
+            )
+            if not processors[0].sharded_verify:
+                refusal = "the target gathers its logits through another group"
+        if refusal is not None:
+            self._target_temperature_keys = False
+            if self._target_tp_rank == 0:
+                logger.info("DSpark target vocab shards off: %s.", refusal)
+            return False
+        if self._target_tp_rank == 0:
+            logger.info(
+                "DSpark verify keeps the target logits on the vocab shards "
+                "(sampled rows too: %s).",
+                self._target_temperature_keys,
+            )
+        return True
+
+    def _keeps_target_vocab_shards(self, *, verify, draft_block) -> bool:
+        """Whether this verify step accepts on the target vocab shards; every TP
+        rank must decide alike, so only batch-uniform inputs are read."""
+        if not self._target_vocab_shards:
+            return False
+        info = verify.batch.sampling_info
+        # The sampling-mask capture reads the full target rows.
+        if info.sampling_mask_batch_indices is not None:
+            return False
+        temperature_rows = (
+            self._target_temperature_keys
+            and draft_block.vocab_shard is not None
+            # request seeds stay on the gathered path, as in the logits processor
+            and not info.facts.seeded
+        )
+        return sampling_allows_vocab_shards(
+            info.facts,
+            return_logprob=verify.batch.return_logprob,
+            has_local_keys=temperature_rows,
+        )
 
     @property
     def _simulated_acc_len_rng(self) -> Optional[torch.Generator]:
@@ -1391,6 +1501,20 @@ class DSparkWorkerV2(BaseSpecWorker):
             and can_run_cuda_graph
             and (run_compact or self._verify_planner.mode_value == "static")
         )
+        logits_layout = logits_output.next_token_logits_layout
+        target_shard = (
+            logits_layout.vocab
+            if logits_layout is not None and logits_layout.kind == "vocab"
+            else None
+        )
+        if target_shard is not None and not self._keeps_target_vocab_shards(
+            verify=verify, draft_block=draft_block
+        ):
+            # Before anything reads the rows. After a graph replay these are the
+            # verify rows only (for a compact replay the epilogue's strided rows);
+            # the gather writes new logits.
+            logits_output.gather_vocab_shard()
+            target_shard = None
         # run_compact scatters its rows back to (bs * chain_len), so the rows
         # line up with the verify ids on both verify paths.
         target_logits, info = verify.adjust(
@@ -1417,6 +1541,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             prefix_lens=prefix_lens,
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
+            target_shard=target_shard,
         )
         accept = verify.commit(accept, logits_output=logits_output)
         if batch.hisparse_coordinator is not None:

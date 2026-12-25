@@ -6,16 +6,29 @@ import msgspec
 import torch
 
 from sglang.kernels.ops.speculative.dspark import dspark_accept
+from sglang.srt.environ import envs
 from sglang.srt.layers import logits_processor as logits_processor_mod
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
+from sglang.srt.layers.logits_processor import (
+    VERIFY_VOCAB_SHARDS,
+    LogitsProcessor,
+    LogitsProcessorOutput,
+)
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
-from sglang.srt.speculative.dspark_components import dspark_verify
+from sglang.srt.speculative.dspark_components import dspark_verify, dspark_worker_v2
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_draft_sampler import (
     DsparkDraftSampler,
     make_draft_sampler_buffers,
 )
+from sglang.srt.speculative.dspark_components.dspark_verify import (
+    TargetVerifyExecutor,
+    TargetVerifyResult,
+)
+from sglang.srt.speculative.dspark_components.dspark_worker_v2 import DSparkWorkerV2
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -288,6 +301,280 @@ class TestAcceptSamplingPrimitives(CustomTestCase):
         self.assertEqual(captured["out_shape"], (4, 30))
         expected = shards.reshape(4, 32)[:, :30].float()
         self.assertTrue(torch.equal(got, expected))
+
+
+SHARD, STRIDE = VOCAB // 2, GAMMA + 1
+
+
+def _draft_shard():
+    return SimpleNamespace(
+        start=0, width=SHARD, gather=SimpleNamespace(gather_stacked=lambda t: t)
+    )
+
+
+class TestAcceptRoutingOnTargetShards(CustomTestCase):
+    def _accept(self, *, draft_block, facts, target_predict=None):
+        return dspark_verify.accept_draft_tokens(
+            candidates=torch.zeros(BS, STRIDE, dtype=torch.int64),
+            target_logits=torch.randn(BS * STRIDE, SHARD),
+            draft_block=draft_block,
+            sampling_info=SimpleNamespace(facts=facts),
+            draft_input=None,
+            gamma=GAMMA,
+            verify_num_draft_tokens=STRIDE,
+            target_sharded=True,
+            target_predict=target_predict,
+        )
+
+    def test_mixed_batch_reads_the_target_shard(self):
+        """Greedy rows take the shard-key tokens; sampled rows run the sharded chain
+        rule on the target shard's own columns."""
+        predict = torch.arange(BS * STRIDE)
+        lens = torch.zeros(BS, dtype=torch.int64)
+        sampled = mock.Mock(return_value=(lens, lens, lens))
+        greedy = mock.Mock(return_value=(lens, lens, lens))
+        block = DraftBlockResult(
+            draft_tokens=torch.zeros(BS, GAMMA, dtype=torch.int64),
+            corrected_logits=torch.randn(BS, GAMMA, SHARD),
+            greedy_mask=torch.tensor([True, False, False]),
+            temperatures=torch.ones(BS),
+            greedy_draft=False,
+            vocab_shard=_draft_shard(),
+            noise=SimpleNamespace(key=7, offset=torch.zeros(1, dtype=torch.int64)),
+        )
+        with (
+            mock.patch.object(dspark_verify, "accept_sampling_sharded", sampled),
+            mock.patch.object(dspark_verify.AcceptGreedy, "execute", greedy),
+        ):
+            self._accept(
+                draft_block=block,
+                facts=SamplingFacts(any_greedy=True),
+                target_predict=predict,
+            )
+        self.assertTrue(sampled.call_args.kwargs["target_sharded"])
+        self.assertIs(greedy.call_args.kwargs["target_predict"], predict)
+
+    def test_sampled_rows_need_the_draft_shard_accept(self):
+        block = DraftBlockResult(
+            draft_tokens=torch.zeros(BS, GAMMA, dtype=torch.int64),
+            corrected_logits=torch.randn(BS, GAMMA, VOCAB),
+            greedy_mask=torch.zeros(BS, dtype=torch.bool),
+            temperatures=torch.ones(BS),
+            greedy_draft=False,
+        )
+        with self.assertRaises(ValueError):
+            self._accept(draft_block=block, facts=SamplingFacts())
+
+
+def _spec(**overrides):
+    return SimpleNamespace(
+        **{
+            "speculative_use_rejection_sampling": False,
+            "speculative_use_block_verification": False,
+            "speculative_accept_threshold_single": 1.0,
+            "speculative_accept_threshold_acc": 1.0,
+            **overrides,
+        }
+    )
+
+
+class TestTargetVocabShardsSwitch(CustomTestCase):
+    def test_refusal_table(self):
+        eligible = dict(
+            tp_size=4,
+            model_type="deepseek_v41",
+            num_logits_processors=1,
+            simulate_acc_len=0.0,
+            observers_read_logits=False,
+            verify_rule_allows=True,
+        )
+        cases = {
+            "eligible": {},
+            "TP 2": dict(tp_size=2),
+            "TP 8": dict(tp_size=8),
+            "unvalidated target": dict(model_type="qwen3"),
+            "two logits processors": dict(num_logits_processors=2),
+            "simulated accept length": dict(simulate_acc_len=2.0),
+            "observer reads full rows": dict(observers_read_logits=True),
+            "rejection sampling or accept thresholds": dict(verify_rule_allows=False),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                refusal = dspark_worker_v2._target_vocab_shards_refusal(
+                    **{**eligible, **change}
+                )
+                self.assertEqual(refusal is None, not change)
+
+    def test_opt_in_keeps_shards_without_the_runtime_switch(self):
+        """On gfx95 the worker opts the target in before graph capture: shards-only
+        verify graphs, no NVIDIA runtime switch, and temperature rows only when the
+        draft shard covers the target shard's columns."""
+        tp_group = SimpleNamespace(cpu_group=None, world_size=4)
+        for gfx95, draft_width in ((True, 4), (True, 8), (False, 4)):
+            with (
+                self.subTest(gfx95=gfx95, draft_width=draft_width),
+                envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(False),
+                published_topology(tp_size=4),
+                get_parallel().override(tp_group=tp_group),
+                mock.patch.object(
+                    dspark_worker_v2, "is_gfx95_supported", return_value=gfx95
+                ),
+                mock.patch.object(
+                    dspark_worker_v2, "target_model_type", return_value="deepseek_v41"
+                ),
+                mock.patch.object(dspark_worker_v2, "get_spec", return_value=_spec()),
+            ):
+                model = torch.nn.Module()
+                model.logits_processor = LogitsProcessor(SimpleNamespace(vocab_size=16))
+                model.lm_head = SimpleNamespace(
+                    shard_indices=SimpleNamespace(
+                        org_vocab_start_index=0, num_org_elements=4
+                    )
+                )
+                worker = SimpleNamespace(
+                    target_worker=SimpleNamespace(
+                        model_runner=SimpleNamespace(model=model)
+                    ),
+                    draft_model=SimpleNamespace(
+                        markov_head=SimpleNamespace(
+                            vocab_shard=SimpleNamespace(start=0, width=draft_width)
+                        )
+                    ),
+                    _sharded_accept=True,
+                    _rejection_noise=None,
+                    _simulate_acc_len=0.0,
+                    _observers=SimpleNamespace(reads_target_logits=False),
+                    _target_tp_rank=0,
+                )
+                on = DSparkWorkerV2._enable_target_vocab_shards(worker)
+                processor = model.logits_processor
+                self.assertEqual(on, gfx95)
+                self.assertEqual(processor.sharded_verify, gfx95)
+                if gfx95:
+                    self.assertEqual(
+                        processor.verify_logits_variants, (VERIFY_VOCAB_SHARDS,)
+                    )
+                    self.assertEqual(worker._target_temperature_keys, draft_width == 4)
+
+
+def _verify_step(*, return_logprob=False, sampling_mask=None, **facts):
+    return SimpleNamespace(
+        batch=SimpleNamespace(
+            return_logprob=return_logprob,
+            sampling_info=SimpleNamespace(
+                facts=SamplingFacts(**facts),
+                sampling_mask_batch_indices=sampling_mask,
+            ),
+        )
+    )
+
+
+def _shard_worker(*, opted_in=True, temperature_keys=True):
+    return SimpleNamespace(
+        _target_vocab_shards=opted_in, _target_temperature_keys=temperature_keys
+    )
+
+
+class TestPerStepKeepOrGather(CustomTestCase):
+    def test_keep_or_gather_table(self):
+        greedy = dict(all_greedy=True, any_greedy=True)
+        cases = {
+            # name: (keeps the shards, worker kwargs, step kwargs)
+            "greedy": (True, {}, greedy),
+            "temperature": (True, {}, {}),
+            "temperature, no keys": (False, dict(temperature_keys=False), {}),
+            "greedy, no keys": (True, dict(temperature_keys=False), greedy),
+            "top-k": (False, {}, dict(need_top_k=True)),
+            "top-p": (False, {}, dict(need_top_p=True)),
+            "min-p": (False, {}, dict(need_min_p=True)),
+            "seeded": (False, {}, dict(seeded=True)),
+            "greedy, seeded": (True, {}, dict(seeded=True, **greedy)),
+            "penalties": (False, {}, dict(penalties=True)),
+            "grammar": (False, {}, dict(grammar=True, **greedy)),
+            "logprobs": (False, {}, dict(return_logprob=True, **greedy)),
+            "sampling mask": (False, {}, dict(sampling_mask=torch.zeros(1), **greedy)),
+            "not opted in": (False, dict(opted_in=False), greedy),
+        }
+        draft_block = SimpleNamespace(vocab_shard=_draft_shard())
+        for name, (want, worker_kwargs, step_kwargs) in cases.items():
+            with self.subTest(name):
+                got = DSparkWorkerV2._keeps_target_vocab_shards(
+                    _shard_worker(**worker_kwargs),
+                    verify=_verify_step(**step_kwargs),
+                    draft_block=draft_block,
+                )
+                self.assertEqual(got, want)
+
+    def test_a_step_after_a_compact_replay_gathers_the_strided_rows(self):
+        """After a shards-only compact graph replay the verify rows are the epilogue's
+        shard-width strided buffer; a step that needs full rows gathers exactly those
+        bs * stride rows into new FP32 logits and never writes the buffer."""
+        torch.manual_seed(0)
+        rows = BS * STRIDE
+        full = torch.randn(rows, VOCAB)
+        strided = torch.full(((BS + 1) * STRIDE, SHARD), 3.0)
+        strided[:rows] = full[:, :SHARD]
+        strided_before = strided.clone()
+        layout = LogitsLayout(
+            kind="vocab",
+            group="tp",
+            vocab=VocabSlice(start=0, valid=SHARD, vocab_size=VOCAB),
+        )
+        replay = TargetVerifyResult(
+            # the replay's compact rows hold other values than the strided buffer
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=torch.full((rows, SHARD), -7.0),
+                hidden_states=torch.zeros(rows, 4),
+                next_token_logits_layout=layout,
+            ),
+            can_run_cuda_graph=True,
+        )
+        executor = SimpleNamespace(
+            verify_num_draft_tokens=STRIDE,
+            verify_epilogue=SimpleNamespace(
+                begin_step=lambda verify_lens, armed: None,
+                strided_logits=strided,
+                strided_hidden=torch.zeros((BS + 1) * STRIDE, 4),
+            ),
+            _run_ragged=lambda **kwargs: replay,
+        )
+        target_verify, _ = TargetVerifyExecutor.run_compact(
+            executor,
+            batch=None,
+            layout=SimpleNamespace(
+                is_full_block=lambda stride: True,
+                verify_lens=torch.full((BS,), STRIDE),
+            ),
+            draft_block_ids=torch.zeros(BS, 1, dtype=torch.int64),
+            draft_tokens=torch.zeros(BS, GAMMA, dtype=torch.int64),
+            bs=BS,
+            device="cpu",
+            verify_window=SimpleNamespace(
+                positions_2d=torch.zeros(BS, STRIDE, dtype=torch.int64),
+                verify_cache_loc=torch.zeros(rows, dtype=torch.int64),
+                iteration_ids=None,
+            ),
+        )
+        logits_output = target_verify.logits_output
+
+        class _TwoRanks:
+            world_size = 2
+
+            def all_gather_into_tensor(self, out, local):
+                out.copy_(torch.cat([local, full[:, SHARD:].reshape(-1)]))
+
+        with mock.patch.object(LogitsLayout, "process_group", return_value=_TwoRanks()):
+            keeps = DSparkWorkerV2._keeps_target_vocab_shards(
+                _shard_worker(),
+                verify=_verify_step(return_logprob=True, all_greedy=True),
+                draft_block=SimpleNamespace(vocab_shard=_draft_shard()),
+            )
+            # what the verify step does for a step that does not keep the shards
+            logits_output.gather_vocab_shard()
+        self.assertFalse(keeps)
+        self.assertIsNone(logits_output.next_token_logits_layout)
+        self.assertTrue(torch.equal(logits_output.next_token_logits, full))
+        self.assertTrue(torch.equal(strided, strided_before))
 
 
 if __name__ == "__main__":

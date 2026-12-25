@@ -4,13 +4,17 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
 from sglang.srt.layers.logits_processor import (
+    VERIFY_LOGITS_VARIANTS,
+    VERIFY_VOCAB_SHARDS,
     LogitsMetadata,
     LogitsProcessor,
     LogitsProcessorOutput,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
@@ -229,6 +233,35 @@ class TestLogitsLayout(CustomTestCase):
         )
         self.assertTrue(torch.isfinite(gathered).all().item())
         self.assertTrue(torch.equal(gathered, torch.cat([s0, s1], dim=1)))
+
+    def test_sharded_verify_opt_in_options(self):
+        """A consumer may opt in without the NVIDIA runtime switch and ask for
+        shards-only verify graphs; the default opt-in still needs the switch and
+        captures both logits formats."""
+        cases = {
+            # name: (switch, opt-in kwargs, want sharded_verify, want variants)
+            "default, switch off": (False, {}, False, None),
+            "default, switch on": (True, {}, True, VERIFY_LOGITS_VARIANTS),
+            "no switch needed": (
+                False,
+                dict(require_runtime_switch=False, full_logits_graphs=False),
+                True,
+                (VERIFY_VOCAB_SHARDS,),
+            ),
+        }
+        tp_group = SimpleNamespace(cpu_group=None, world_size=2)
+        for name, (switch, kwargs, want, variants) in cases.items():
+            with (
+                self.subTest(name),
+                envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION.override(switch),
+                published_topology(tp_size=2),
+                get_parallel().override(tp_group=tp_group),
+            ):
+                lp = LogitsProcessor(SimpleNamespace(vocab_size=16))
+                lp.enable_sharded_verify(**kwargs)
+                self.assertEqual(lp.sharded_verify, want)
+                if want:
+                    self.assertEqual(lp.verify_logits_variants, variants)
 
 
 if __name__ == "__main__":

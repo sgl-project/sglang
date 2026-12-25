@@ -43,6 +43,7 @@ from sglang.srt.managers.overlap_utils import (
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingFacts
 from sglang.srt.sampling.verify_accept import BlockAccept
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
@@ -54,6 +55,7 @@ from sglang.srt.speculative.dspark_components.dspark_kv_inject import (
 )
 from sglang.srt.speculative.dspark_components.dspark_planner import VerifyWindow
 from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
+from sglang.srt.speculative.sharded_verify import VocabShard, sharded_target_tokens
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
@@ -294,17 +296,28 @@ class TargetVerifyExecutor:
         prefix_lens: torch.Tensor,
         draft_tokens: torch.Tensor,
         simulate_bonus_sampling_info=None,
+        target_shard: Optional[VocabShard] = None,
     ) -> BlockAccept:
         """Produce the per-request accept outcome after target verify.
 
         Folded path: the accept/finalize/out-token kernels already ran inside
         the target-verify cuda graph (DsparkVerifyEpilogue); read its buffers.
         Eager path: run them here. Both apply the SGLANG_SIMULATE_ACC_LEN
-        override drawn by begin_simulated_step.
+        override drawn by begin_simulated_step. ``target_shard``: the vocab
+        shard ``target_logits`` holds, or None for full rows.
         """
         if folded_accept:
             return self.verify_epilogue.read_accept(bs)
 
+        target_predict = None
+        if target_shard is not None:
+            # A simulated accept reads full target rows; the opt-in refuses it.
+            assert self._simulated_num_correct_drafts is None
+            facts = sampling_info.facts
+            if facts.all_greedy or facts.any_greedy:
+                target_predict = _target_shard_tokens(
+                    logits=target_logits, vocab_shard=target_shard
+                )
         correct_len, bonus, cap_trim_lens = accept_draft_tokens(
             candidates=verify_ids_2d,
             target_logits=target_logits,
@@ -317,6 +330,8 @@ class TargetVerifyExecutor:
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
             split_group=self._split_accept_group,
+            target_sharded=target_shard is not None,
+            target_predict=target_predict,
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -803,8 +818,12 @@ class DsparkVerifyEpilogue:
             or out.hidden_states is None
         ):
             return
+        layout = out.next_token_logits_layout
+        vocab_shard = (
+            layout.vocab if layout is not None and layout.kind == "vocab" else None
+        )
         if not runner.ragged_verify_mode:
-            self._static_epilogue(out, forward_batch)
+            self._static_epilogue(out, forward_batch, vocab_shard=vocab_shard)
             return
         self(
             compact_logits=out.next_token_logits,
@@ -813,6 +832,7 @@ class DsparkVerifyEpilogue:
             seq_lens=forward_batch.seq_lens,
             req_pool_indices=forward_batch.req_pool_indices,
             bs=forward_batch.batch_size,
+            vocab_shard=vocab_shard,
         )
 
     def begin_step(self, verify_lens, armed: bool) -> None:
@@ -866,7 +886,9 @@ class DsparkVerifyEpilogue:
         self.sim_temperatures_buf[:bs].copy_(temperatures.view(-1))
         return True
 
-    def _static_epilogue(self, out, forward_batch) -> None:
+    def _static_epilogue(
+        self, out, forward_batch, vocab_shard: Optional[VocabShard] = None
+    ) -> None:
         bs = forward_batch.batch_size
         candidates = forward_batch.input_ids.view(bs, self.stride)
         accept_lens = self._accept(
@@ -874,6 +896,7 @@ class DsparkVerifyEpilogue:
             logits=out.next_token_logits,
             draft_tokens=candidates[:, 1:].contiguous(),
             seq_lens=forward_batch.seq_lens,
+            vocab_shard=vocab_shard,
         )
         committed_engram = self._commit_engram_history(
             candidates,
@@ -1065,6 +1088,7 @@ class DsparkVerifyEpilogue:
         seq_lens: torch.Tensor,
         req_pool_indices: torch.Tensor,
         bs: int,
+        vocab_shard: Optional[VocabShard] = None,
     ) -> None:
         self.strided_logits = self._ensure_out(self.strided_logits, compact_logits)
         self.strided_hidden = self._ensure_out(self.strided_hidden, compact_hidden)
@@ -1086,6 +1110,7 @@ class DsparkVerifyEpilogue:
             draft_tokens=self.draft_tokens_buf[: bs * self.gamma].view(bs, self.gamma),
             seq_lens=seq_lens,
             cutoff_verify_lens=verify_lens,
+            vocab_shard=vocab_shard,
         )
         if self.folds_commit:
             self._commit_inject(
@@ -1110,14 +1135,24 @@ class DsparkVerifyEpilogue:
         )
 
     def _accept(
-        self, *, candidates, logits, draft_tokens, seq_lens, cutoff_verify_lens=None
+        self,
+        *,
+        candidates,
+        logits,
+        draft_tokens,
+        seq_lens,
+        cutoff_verify_lens=None,
+        vocab_shard: Optional[VocabShard] = None,
     ) -> torch.Tensor:
         bs = candidates.shape[0]
+        # A simulated accept reads full target rows; the opt-in refuses it.
+        assert vocab_shard is None or self.simulated_num_correct_drafts is None
         correct_len, bonus, cap_trim_lens = AcceptGreedy.execute(
             candidates=candidates,
             target_logits=logits,
             verify_num_draft_tokens=self.stride,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=_target_shard_tokens(logits=logits, vocab_shard=vocab_shard),
         )
         if self.simulate_fold:
             # Before the TP broadcast in build_block_accept: every rank commits rank 0's draw.
@@ -1319,6 +1354,18 @@ def _accepts_on_shards(
     )
 
 
+def _target_shard_tokens(
+    *, logits: torch.Tensor, vocab_shard: Optional[VocabShard]
+) -> Optional[torch.Tensor]:
+    """The target's greedy token per verify row from vocab-shard logits, by a key
+    exchange every TP rank must enter; None for full rows."""
+    if vocab_shard is None:
+        return None
+    return sharded_target_tokens(
+        logits=logits, shard=vocab_shard, tp_group=get_parallel().tp_group
+    )
+
+
 def _whole_vocab_logits(draft_block: DraftBlockResult, vocab_size: int) -> torch.Tensor:
     logits = draft_block.corrected_logits
     shard = getattr(draft_block, "vocab_shard", None)
@@ -1384,7 +1431,12 @@ def accept_draft_tokens(
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
     split_group=None,
+    target_sharded: bool = False,
+    target_predict: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``target_sharded``: ``target_logits`` is this rank's vocab shard, over the
+    draft shard's columns. ``target_predict``: the greedy rows' target tokens
+    when already resolved (from shard keys)."""
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
     if sampling_info.facts.all_greedy:
@@ -1393,6 +1445,7 @@ def accept_draft_tokens(
             target_logits=target_logits,
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
+            target_predict=target_predict,
         )
     if _accepts_on_shards(draft_block, sampling_info.facts, block_verification):
         # Block-wise rejection scans the whole draft vocab. This kernel is the
@@ -1409,6 +1462,11 @@ def accept_draft_tokens(
             key=draft_block.noise.key,
             offset=draft_block.noise.offset,
             verify_lens=cutoff_verify_lens,
+            target_sharded=target_sharded,
+        )
+    elif target_sharded:
+        raise ValueError(
+            "DSpark: sampled rows on target vocab shards need the sharded draft accept"
         )
     elif _blockwise_rejection_applies(
         facts=sampling_info.facts,
@@ -1449,6 +1507,7 @@ def accept_draft_tokens(
         target_logits=target_logits,
         verify_num_draft_tokens=verify_num_draft_tokens,
         cutoff_verify_lens=cutoff_verify_lens,
+        target_predict=target_predict,
     )
     sampling_len, sampling_bonus, sampling_trim = sampled
     selected = SelectMixedAccept.execute(

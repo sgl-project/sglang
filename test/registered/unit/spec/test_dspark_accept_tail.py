@@ -1,11 +1,15 @@
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 from unittest.mock import Mock
 
 import msgspec
 import torch
 
+from sglang.srt.layers.logits_layout import LogitsLayout, VocabSlice
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.speculative.dspark_components import dspark_verify
 from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult
 from sglang.srt.speculative.dspark_components.dspark_verify import (
     CommitInjectCtx,
@@ -136,6 +140,138 @@ class TestAcceptTailParity(CustomTestCase):
                         None if simulated is None else torch.tensor([simulated])
                     )
                     self._run(simulated_num_correct_drafts, verify_lens)
+
+
+SHARD = VOCAB // 2
+
+
+def _greedy_executor():
+    target_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="test")
+            )
+        ),
+        random_seed=0,
+    )
+    return TargetVerifyExecutor(
+        target_worker=target_worker,
+        gamma=STRIDE - 1,
+        verify_num_draft_tokens=STRIDE,
+        model_runner=None,
+        kv_injector=None,
+        tp_sync=_RecordingTpSync(),
+    )
+
+
+class TestAcceptOnTargetShards(CustomTestCase):
+    """A verify that keeps its logits on this rank's vocab shard accepts exactly as
+    on full rows: the greedy tokens come from one key exchange, eager and in the
+    static and compact graph epilogues."""
+
+    def _eager(self, logits, target_shard):
+        candidates, _, prefix_lens = _greedy_inputs()
+        accept = _greedy_executor().accept_and_finalize(
+            folded_accept=False,
+            bs=BS,
+            verify_ids_2d=candidates,
+            target_logits=logits,
+            draft_block=DraftBlockResult(
+                draft_tokens=candidates[:, 1:].contiguous(),
+                corrected_logits=None,
+                greedy_mask=torch.ones(BS, dtype=torch.bool),
+                temperatures=torch.ones(BS),
+                greedy_draft=True,
+            ),
+            sampling_info=SamplingBatchInfo.greedy(BS, vocab_size=VOCAB, device="cpu"),
+            draft_input=None,
+            layout=None,
+            prefix_lens=prefix_lens,
+            draft_tokens=candidates[:, 1:].contiguous(),
+            target_shard=target_shard,
+        )
+        return msgspec.structs.asdict(accept)
+
+    def _graph(self, logits, layout, *, ragged):
+        candidates, _, prefix_lens = _greedy_inputs()
+        rows = BS * STRIDE
+        epilogue = DsparkVerifyEpilogue(
+            max_bs=BS + 1,
+            verify_num_draft_tokens=STRIDE,
+            device="cpu",
+            tp_sync=_RecordingTpSync(),
+        )
+        epilogue.begin_step(torch.full((BS,), STRIDE), armed=False)
+        # sized at warm-up, before capture, with the width the verify graphs output
+        epilogue.strided_logits = torch.empty((BS + 1) * STRIDE, logits.shape[1])
+        epilogue.strided_hidden = torch.empty((BS + 1) * STRIDE, 4)
+        # The compact scatter kernel is Triton only; at full verify lens it copies.
+        with mock.patch.object(
+            dspark_verify,
+            "scatter_compact_to_strided_into",
+            lambda *, compact, out, **_: out.copy_(compact),
+        ):
+            epilogue.capture_hook(
+                SimpleNamespace(
+                    model_runner=SimpleNamespace(is_draft_worker=False),
+                    ragged_verify_mode=ragged,
+                ),
+                LogitsProcessorOutput(
+                    next_token_logits=logits,
+                    hidden_states=torch.zeros(rows, 4),
+                    next_token_logits_layout=layout,
+                ),
+                SimpleNamespace(
+                    forward_mode=SimpleNamespace(is_target_verify=lambda: True),
+                    batch_size=BS,
+                    input_ids=candidates.reshape(-1),
+                    seq_lens=prefix_lens,
+                    req_pool_indices=torch.arange(BS),
+                    out_cache_loc=torch.zeros(rows, dtype=torch.int64),
+                    positions=torch.zeros(rows, dtype=torch.int64),
+                ),
+                rows,
+            )
+        return msgspec.structs.asdict(epilogue.read_accept(BS))
+
+    def test_greedy_accept_reads_the_shard_keys(self):
+        _, full, _ = _greedy_inputs()
+        shard = VocabSlice(start=0, valid=SHARD, vocab_size=VOCAB)
+        layout = LogitsLayout(kind="vocab", group="tp", vocab=shard)
+        rank0 = full[:, :SHARD].contiguous()
+
+        def exchange(*, logits, shard, tp_group):
+            # every rank's keys joined: the argmax over the full rows
+            assert logits.shape[1] == shard.valid == SHARD
+            return torch.argmax(full, dim=-1)
+
+        paths = {
+            "eager": lambda logits, on_shard: self._eager(
+                logits, shard if on_shard else None
+            ),
+            "static graph": lambda logits, on_shard: self._graph(
+                logits, layout if on_shard else None, ragged=False
+            ),
+            "compact graph": lambda logits, on_shard: self._graph(
+                logits, layout if on_shard else None, ragged=True
+            ),
+        }
+        for name, run in paths.items():
+            with self.subTest(name):
+                want = run(full, False)
+                keys = Mock(side_effect=exchange)
+                with (
+                    mock.patch.object(dspark_verify, "sharded_target_tokens", keys),
+                    mock.patch.object(
+                        dspark_verify,
+                        "get_parallel",
+                        return_value=SimpleNamespace(tp_group=None),
+                    ),
+                ):
+                    got = run(rank0, True)
+                keys.assert_called_once()
+                for field, value in want.items():
+                    self.assertTrue(torch.equal(got[field], value), field)
 
 
 class TestNativeStaticCommit(CustomTestCase):

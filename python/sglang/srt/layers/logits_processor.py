@@ -709,8 +709,7 @@ class LogitsProcessor(nn.Module):
         self.verify_lm_head = None
         self.defer_plain_gather = envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
         self._sharded_verify_eligible = (
-            _runtime_optimized_vocab_shards_enabled()
-            and self.do_tensor_parallel_all_gather
+            self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
             and not self.use_tp_lm_head_all_to_all
@@ -719,10 +718,12 @@ class LogitsProcessor(nn.Module):
         )
         # A speculative worker must explicitly opt in after establishing that
         # its verify consumer understands ``next_token_logits_layout``.
-        # UNO, DSpark, and out-of-tree consumers otherwise retain the stock
-        # full-vocabulary gather even when the runtime master switch is on.
+        # UNO, DSpark outside its validated gfx95 setup, and out-of-tree consumers
+        # otherwise retain the stock full-vocabulary gather even when the runtime
+        # master switch is on.
         self.sharded_verify = False
         self._sharded_verify_temperature_keys = False
+        self.verify_logits_variants = VERIFY_LOGITS_VARIANTS
         self.final_logit_softcapping = getattr(
             self.config, "final_logit_softcapping", None
         )
@@ -769,14 +770,29 @@ class LogitsProcessor(nn.Module):
             self.vocab_size, chunking_group=chunking_group
         )
 
-    def enable_sharded_verify(self, *, temperature_keys: bool = False) -> None:
+    def enable_sharded_verify(
+        self,
+        *,
+        temperature_keys: bool = False,
+        require_runtime_switch: bool = True,
+        full_logits_graphs: bool = True,
+    ) -> None:
         """Opt in a verify consumer that understands vocab-shard outputs.
 
         temperature_keys: the bound local key policy may serve temperature rows;
         the stock policy serves greedy rows only.
+        require_runtime_switch: opt in only under the NVIDIA runtime master switch.
+        full_logits_graphs: graph runners also capture a full-logits verify graph
+        per batch size; without it every verify graph keeps the shards and the
+        consumer gathers the rows of a batch that needs the whole vocabulary.
         """
-        self.sharded_verify = self._sharded_verify_eligible
+        self.sharded_verify = self._sharded_verify_eligible and (
+            not require_runtime_switch or _runtime_optimized_vocab_shards_enabled()
+        )
         self._sharded_verify_temperature_keys = temperature_keys
+        self.verify_logits_variants = (
+            VERIFY_LOGITS_VARIANTS if full_logits_graphs else (VERIFY_VOCAB_SHARDS,)
+        )
 
     def verify_uses_vocab_shards(self, forward_batch: ForwardBatch) -> bool:
         """Whether this target verify keeps its logits as vocabulary shards.
