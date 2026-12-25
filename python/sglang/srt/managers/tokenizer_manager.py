@@ -382,6 +382,7 @@ class ReqState:
     unsent_dp_rank: Optional[int] = None
     unsent_tokens: int = 0
     abort_sent: bool = False
+    abort_exact_only: bool = False
     # obj.input_ids was dropped after dispatch, so the request cannot be dumped.
     prompt_released: bool = False
     # Held at generate_request's pause gate; an abort_all leaves it to run
@@ -4338,15 +4339,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             logger.warning("Ignore abort_request with empty rid and abort_all=False")
             return
         state = None if abort_all else self.rid_to_state.get(rid)
-        if exact_match and not abort_all and state is None:
-            # A late cleanup must never queue an abort for a future request.
-            return
-        if not abort_all:
-            if state is not None:
-                if state.abort_sent:
-                    return
-                state.abort_sent = True
-            elif get_serving().tokenizer_worker_num == 1:
+        if state is not None:
+            # a group abort can still widen an earlier disconnect cleanup
+            if state.abort_sent and (exact_match or not state.abort_exact_only):
+                return
+        elif not abort_all:
+            if exact_match:
+                # late cleanup must never queue an abort for a future request
+                return
+            if get_serving().tokenizer_worker_num == 1:
                 # Not registered yet: the request may still be in the HTTP backlog.
                 self.pending_aborts.record(rid)
                 return
@@ -4356,12 +4357,10 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             from_non_owner=not abort_all and state is None,
             exact_match=exact_match,
         )
-        try:
-            self._dispatch_to_scheduler(req)
-        except BaseException:
-            if state is not None:
-                state.abort_sent = False
-            raise
+        self._dispatch_to_scheduler(req)
+        if state is not None:
+            state.abort_sent = True
+            state.abort_exact_only = exact_match
         if abort_all:
             # The scheduler aborts only the requests it has received. Mark the
             # rest, except those a pause holds, so they are not dispatched.
@@ -4652,7 +4651,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 live = live_request()
                 state = self.rid_to_state.get(live.rid) if live is not None else None
                 if state is not None and state.obj is live:
-                    self.abort_request(live.rid)
+                    self.abort_request(live.rid, exact_match=True)
                 return
             rids = [obj.rid] if obj.is_single else obj.rid
             for rid in rids:

@@ -3102,6 +3102,31 @@ class TestChatDisconnectAbort(CustomTestCase):
             self.assertFalse(abort.matches(other.obj.rid))
             self.assertFalse(other.abort_sent)
 
+    def test_group_abort_supersedes_exact_cleanup_once(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock()
+        self._make_streaming_state(tm, "job")
+        self._make_streaming_state(tm, "job_0")
+
+        for exact in (True, True, False, False, True):
+            tm.abort_request("job", exact_match=exact)
+
+        cleanup, group = tm._dispatch_to_scheduler.call_args_list
+        self.assertFalse(cleanup.args[0].matches("job_0"))
+        self.assertTrue(group.args[0].matches("job_0"))
+
+    def test_failed_group_abort_preserves_cleanup_for_retry(self):
+        tm = _make_tokenizer_manager(self)
+        tm._dispatch_to_scheduler = Mock(side_effect=[None, RuntimeError("send"), None])
+        state = self._make_streaming_state(tm, "job")
+        tm.abort_request("job", exact_match=True)
+        with self.assertRaisesRegex(RuntimeError, "send"):
+            tm.abort_request("job")
+        self.assertTrue(state.abort_sent)
+        tm.abort_request("job", exact_match=True)
+        tm.abort_request("job")
+        self.assertTrue(tm._dispatch_to_scheduler.call_args.args[0].matches("job_0"))
+
     def test_explicit_abort_preserves_group_and_abort_all(self):
         tm = _make_tokenizer_manager(self)
         tm._dispatch_to_scheduler = Mock()
@@ -3181,6 +3206,8 @@ class TestChatDisconnectAbort(CustomTestCase):
             with patch("asyncio.sleep", new_callable=AsyncMock):
                 await tm.create_abort_task(mine.obj, live_request=lambda: reused.obj)()
             self.assertTrue(reused.abort_sent)
+            abort = tm._dispatch_to_scheduler.call_args.args[0]
+            self.assertFalse(abort.matches("job-1"))
 
         asyncio.run(drive())
 
