@@ -118,10 +118,20 @@ def compare_kl_divergence(
     input_logprobs, output_logprobs, ACC_THRESHOLDS, model_name, test_name
 ):
     """Compare the KL divergence between input and output log probabilities."""
+    assert len(input_logprobs) == len(output_logprobs) > 0, (
+        f"Expected matching nonempty logprob batches, got "
+        f"{len(input_logprobs)} inputs and {len(output_logprobs)} outputs"
+    )
     kl_divs = []
-    for input_logprob, output_logprob in zip(input_logprobs, output_logprobs):
+    for i, (input_logprob, output_logprob) in enumerate(
+        zip(input_logprobs, output_logprobs)
+    ):
         input_logprob = np.array(input_logprob)
         output_logprob = np.array(output_logprob)
+        assert input_logprob.shape == output_logprob.shape and input_logprob.size, (
+            f"Request {i}: mismatched or empty logprob shapes "
+            f"{input_logprob.shape} and {output_logprob.shape}"
+        )
         logr = input_logprob - output_logprob
         kl_approx = (np.exp(logr) - 1) - logr
         kl_divs.append(np.mean(kl_approx))
@@ -201,14 +211,28 @@ def _get_input_logprobs(
     input_logprobs = []
     for i, result in enumerate(results):
         logprob = result["meta_info"]["input_token_logprobs"]
-        logprob = [x[0] for x in logprob][-len(output_logprobs[i]) :]
-        input_logprobs.append(logprob)
+        assert len(logprob) == len(new_input_ids[i]), (
+            f"Request {i}: got {len(logprob)} input_token_logprobs "
+            f"for {len(new_input_ids[i])} replay tokens"
+        )
+        start = len(logprob) - len(output_logprobs[i])
+        input_logprobs.append([x[0] for x in logprob[start:]])
     return input_logprobs
 
 
 def _extract_output_logprobs(result):
     """Extract output logprobs from a result."""
-    return [x[0] for x in result["meta_info"]["output_token_logprobs"]]
+    entries = result["meta_info"]["output_token_logprobs"]
+    ids = result["output_ids"]
+    # A missing first logprob would silently shorten the replay suffix.
+    assert len(entries) == len(ids) > 0, (
+        f"Got {len(entries)} output_token_logprobs for {len(ids)} generated tokens"
+    )
+    for i, (entry, token_id) in enumerate(zip(entries, ids)):
+        assert entry[1] == token_id, (
+            f"Misaligned output_token_logprobs at {i}: got {entry[1]}, expected {token_id}"
+        )
+    return [x[0] for x in entries]
 
 
 def test_input_output_logprobs_match_helper(
