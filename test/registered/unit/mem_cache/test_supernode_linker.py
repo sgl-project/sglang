@@ -715,12 +715,11 @@ class TestZeroSyncRelease(CustomTestCase):
         self.assertEqual(len(self.released), 1)
         self._assert_slot_guard_invariants(guard, PoolName.KV)
 
-    def test_outside_eviction_context_falls_back_to_host_scan(self):
+    def test_release_outside_eviction_invalidates_only_released_slots(self):
         guard = self._guard()
-        batch = torch.arange(4, dtype=torch.int64)
-        with patch.object(torch.Tensor, "cpu", autospec=True) as cpu_spy:
-            guard.release(PoolName.KV, [batch], {})
-        self.assertGreater(cpu_spy.call_count, 0)
+        guard.release(PoolName.KV, [torch.tensor([0, 2])], {})
+        self.assertEqual(set(guard.catalog), {"k1", "k3"})
+        self.assertEqual([b.tolist() for b in self.released], [[0, 2]])
         self._assert_slot_guard_invariants(guard, PoolName.KV)
 
     def test_multi_release_in_unpublishing_keys_never_double_frees_pinned_slot(self):
@@ -810,6 +809,45 @@ class TestZeroSyncRelease(CustomTestCase):
         )
         self.assertFalse(guard.deferred)
         self._assert_slot_guard_invariants(guard, pool)
+
+    def test_repeated_release_across_evictions_waits_for_drain(self):
+        """Repeated frees before drain must return a leased slot exactly once."""
+        pool = PoolName.KV
+        guard = self._guard(num_slots=2)
+        guard.pin("reader", 15.0, {pool: ["k0"]})
+        with guard.unpublishing_keys(["k0"]):
+            guard.release(pool, [torch.tensor([0])], {})
+        with guard.unpublishing_keys(["k0", "k1"]):
+            guard.release(pool, [torch.tensor([0, 1])], {})
+        self.assertEqual([b.tolist() for b in self.released], [[1]])
+        guard.unpin("reader", 15.0)
+        with guard.unpublishing_keys([]):
+            guard.release(pool, [torch.tensor([0])], {})
+        guard.release(pool, [torch.tensor([0])], {})
+        self.assertEqual([b.tolist() for b in self.released], [[1]])
+        guard.drain()
+        guard.drain()
+        self.assertEqual([b.tolist() for b in self.released], [[1], [0]])
+
+    def test_shared_slot_loses_aliases_only_on_physical_release(self):
+        """A freed slot must disappear from every alias, even without a reader."""
+        pool = PoolName.KV
+        guard = self._guard()
+        guard.publish([(pool, "a", 1, (pool, 1)), (pool, "b", 2, (pool, 2))])
+        guard.pin("reader", 15.0, {pool: ["a"]})
+        with guard.unpublishing_keys(["k0", "k1", "k2"]):
+            guard.release(pool, [torch.tensor([0])], {})
+        guard.unpin("reader", 15.0)
+        self.assertEqual(guard.restorable(["a", "b"], {pool}, set())[0], 2)
+        guard.pin("next-reader", 15.0, {pool: ["a"]})
+        with guard.unpublishing_keys(["k3"]):
+            guard.release(pool, [torch.tensor([1, 2, 3])], {})
+        self.assertFalse(guard.catalog)
+        self._assert_slot_guard_invariants(guard, pool)
+        self.assertEqual([b.tolist() for b in self.released], [[0], [2, 3]])
+        guard.unpin("next-reader", 15.0)
+        guard.drain()
+        self.assertEqual([b.tolist() for b in self.released], [[0], [2, 3], [1]])
 
     def test_unpin_between_evictions_releases_inline(self):
         pool = PoolName.MAMBA
@@ -999,8 +1037,9 @@ class TestZeroSyncRelease(CustomTestCase):
         self.addCleanup(linker.close)
         self.assertEqual(linker.publish_generation(), peer_tier.guard.current_gen())
         with linker.unpublishing_evicted_keys(["k0"]):
-            self.assertIsNotNone(peer_tier.guard._evict_deferred_by_pool)
-        self.assertIsNone(peer_tier.guard._evict_deferred_by_pool)
+            self.assertNotIn("k0", peer_tier.guard.catalog)
+        peer_tier.guard.release(PoolName.KV, [torch.tensor([1])], {})
+        self.assertNotIn("k1", peer_tier.guard.catalog)
 
     def test_pin_rejects_mismatched_deadline_identity_and_expired_deadline(self):
         guard = self._guard()
