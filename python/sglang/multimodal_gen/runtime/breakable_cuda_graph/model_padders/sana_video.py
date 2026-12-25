@@ -20,23 +20,15 @@ from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
 
 
 def is_sana_video_transformer(current_model: Any, call_kwargs: dict) -> bool:
-    encoder_hidden_states = bcg_utils.first_tensor(
-        call_kwargs.get("encoder_hidden_states")
-    )
+    if not bcg_utils.transformer_class_name_matches(current_model, "sanavideo"):
+        return False
+    embeddings = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
     return (
-        bcg_utils.transformer_class_name_matches(current_model, "sanavideo")
-        and torch.is_tensor(encoder_hidden_states)
-        and encoder_hidden_states.dim() >= 2
-        and encoder_hidden_states.shape[1]
+        embeddings is not None
+        and embeddings.ndim >= 2
+        and embeddings.shape[1]
         in (SANA_VIDEO_COMPACT_PROMPT_LENGTH, SANA_VIDEO_DEFAULT_PROMPT_LENGTH)
     )
-
-
-def keep_sana_video_prompt_shape(
-    call_kwargs: dict, _current_model: Any, _buckets: tuple[int, ...]
-) -> dict:
-    """Preserve SANA's supported 64/300 widths, including explicit width 64."""
-    return call_kwargs
 
 
 def _resize_sana_video_prompt_kwargs(
@@ -47,18 +39,12 @@ def _resize_sana_video_prompt_kwargs(
         "encoder_attention_mask",
         "encoder_hidden_states_mask",
     )
-    values = {key: call_kwargs.get(key) for key in keys}
     tensors = {}
-    for key, value in values.items():
-        if torch.is_tensor(value):
-            tensor = value
-        elif (
-            isinstance(value, (list, tuple))
-            and len(value) == 1
-            and torch.is_tensor(value[0])
-        ):
-            tensor = value[0]
-        else:
+    for key in keys:
+        tensor = call_kwargs.get(key)
+        if isinstance(tensor, (list, tuple)) and len(tensor) == 1:
+            tensor = tensor[0]
+        if not torch.is_tensor(tensor):
             return None
         tensors[key] = tensor
 
@@ -66,29 +52,22 @@ def _resize_sana_video_prompt_kwargs(
     if embeddings.ndim != 3 or embeddings.shape[1] != source:
         return None
 
-    for key in keys[1:]:
-        tensor = tensors[key]
-        if tensor.ndim != 2 or tensor.shape != embeddings.shape[:2]:
-            return None
+    if any(tensors[key].shape != embeddings.shape[:2] for key in keys[1:]):
+        return None
 
     out = dict(call_kwargs)
-    for key, value in values.items():
-        if target > source:
-            out[key] = bcg_utils.pad_nested_dim(
-                value,
-                dim=1,
-                source=source,
-                target=target,
-                value=0,
-            )
+    for key, tensor in tensors.items():
+        resized = (
+            bcg_utils.pad_tensor_dim(tensor, 1, target)
+            if target > source
+            else tensor[:, :target]
+        )
+        if isinstance(call_kwargs[key], list):
+            out[key] = [resized]
+        elif isinstance(call_kwargs[key], tuple):
+            out[key] = (resized,)
         else:
-            resized_tensor = tensors[key][:, :target]
-            if torch.is_tensor(value):
-                out[key] = resized_tensor
-            elif isinstance(value, list):
-                out[key] = [resized_tensor]
-            else:
-                out[key] = (resized_tensor,)
+            out[key] = resized
     return out
 
 
@@ -105,7 +84,7 @@ def pad_sana_video_prompt_to_default_width(call_kwargs: dict) -> dict:
 def sana_video_warmup_kwargs(call_kwargs: dict, _current_model: Any) -> dict | None:
     """Return capture kwargs for the SANA width not present in this warmup."""
     embeddings = bcg_utils.first_tensor(call_kwargs.get("encoder_hidden_states"))
-    if not torch.is_tensor(embeddings) or embeddings.ndim != 3:
+    if embeddings is None or embeddings.ndim != 3:
         return None
     if envs.SGLANG_DIFFUSION_BCG_MAX_ENTRIES == 1:
         return None
@@ -122,6 +101,6 @@ def sana_video_warmup_kwargs(call_kwargs: dict, _current_model: Any) -> dict | N
 
 bcg_utils.register_prompt_padder(
     is_sana_video_transformer,
-    keep_sana_video_prompt_shape,
+    bcg_utils.keep_prompt_shape,
     warmup_kwargs_provider=sana_video_warmup_kwargs,
 )

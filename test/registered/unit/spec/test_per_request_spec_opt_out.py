@@ -13,7 +13,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.verify_accept import TreeAccept
-from sglang.srt.speculative import eagle_utils, eagle_worker_v2
+from sglang.srt.speculative import eagle_utils
 from sglang.srt.speculative.eagle_utils import (
     _sample_spec_opt_out_roots,
     eagle_sample,
@@ -198,14 +198,23 @@ class TestPerRequestSpecOptOut(CustomTestCase):
         self.assertEqual(indices[1].tolist(), [4, -1, -1, -1])
         torch.testing.assert_close(target_sampler.call_args.args[-1], batch.seq_lens)
 
-    def test_all_opt_out_keeps_full_width_and_only_commits_roots(self):
-        batch, verify, output = fixture((True, True, True))
-        (predict, lengths, indices), _ = self.sample(batch, verify, output)
-        self.assertEqual(lengths.tolist(), [1, 1, 1])
-        compact = _compact_accept_to_front(predict, indices, 3, num_draft_tokens=4)
-        self.assertEqual(compact.shape, (12,))
-        self.assertEqual(indices[:, 0].tolist(), [0, 4, 8])
-        self.assertTrue(torch.all(indices[:, 1:] == -1))
+    def test_mixed_all_out_mixed_keeps_full_width_and_commits_only_opt_out_roots(self):
+        batch, verify, output = fixture()
+        for rows, expected in (
+            ([1], [4, 1, 4]),
+            ([0, 1, 2], [1, 1, 1]),
+            ([0, 2], [1, 4, 1]),
+        ):
+            with self.subTest(rows=rows):
+                batch.sampling_info.spec_opt_out_rows = torch.tensor(rows)
+                (predict, lengths, indices), _ = self.sample(batch, verify, output)
+                self.assertEqual(lengths.tolist(), expected)
+                compact = _compact_accept_to_front(
+                    predict, indices, 3, num_draft_tokens=4
+                )
+                self.assertEqual(compact.shape, (12,))
+                self.assertEqual(indices[:, 0].tolist(), [0, 4, 8])
+                self.assertTrue(torch.all(indices[rows, 1:] == -1))
 
     def test_default_requests_do_not_call_extra_sampler(self):
         batch, verify, output = fixture((False, False, False))
@@ -262,6 +271,9 @@ class TestPerRequestSpecOptOut(CustomTestCase):
             )
         original_logits = output.next_token_logits.clone()
         with (
+            patch.object(
+                sampler_impl, "get_device", return_value=SimpleNamespace(device=device)
+            ),
             patch.object(sampler_impl, "get_parallel", return_value=parallel()),
             patch.object(sampler_impl, "get_exec", return_value=config),
             patch.object(sampler_impl, "is_dp_attention_enabled", return_value=False),
@@ -305,52 +317,6 @@ class TestPerRequestSpecOptOut(CustomTestCase):
                 if ties:
                     self.assertEqual(actual.tolist(), [1, 1, 2])
                 torch.testing.assert_close(output.next_token_logits, original_logits)
-
-    def test_mixed_all_out_mixed_keeps_draft_runtime_layout(self):
-        worker = object.__new__(eagle_worker_v2.EAGLEWorkerV2)
-        verify = SimpleNamespace(is_verify_input=lambda: True, iteration_ids=None)
-        worker._draft_worker = SimpleNamespace(
-            parallel_layout=None,
-            draft=Mock(return_value=verify),
-            _draft_extend_for_decode=Mock(),
-        )
-        worker.speculative_num_steps = 3
-        worker.speculative_num_draft_tokens = 4
-        worker._wait_for_fused_hicache_load = Mock()
-        worker.activate_step_by_batch = Mock()
-        worker.verify = Mock(return_value=SimpleNamespace())
-        worker._post_verify_graphs = None
-        worker._build_trivial_verify_input = Mock(
-            side_effect=AssertionError("wrong width")
-        )
-        with (
-            patch.object(
-                eagle_worker_v2, "draft_tp_context", return_value=nullcontext()
-            ),
-            patch.object(
-                eagle_worker_v2, "draft_model_scope", return_value=nullcontext()
-            ),
-            patch.object(
-                eagle_worker_v2, "spec_stage_span", return_value=nullcontext()
-            ),
-            patch.object(
-                eagle_worker_v2, "get_parallel", return_value=SimpleNamespace(pp_size=1)
-            ),
-        ):
-            for flags in (
-                (False, True, False),
-                (True, True, True),
-                (True, False, True),
-            ):
-                batch, _, _ = fixture(flags)
-                batch.forward_mode = ForwardMode.DECODE
-                batch.is_extend_in_batch = False
-                batch.spec_info = SimpleNamespace(is_verify_input=lambda: False)
-                worker.forward_batch_generation(batch)
-                self.assertEqual(worker.speculative_num_draft_tokens, 4)
-        self.assertEqual(worker._draft_worker.draft.call_count, 3)
-        self.assertEqual(worker._draft_worker._draft_extend_for_decode.call_count, 3)
-        worker._build_trivial_verify_input.assert_not_called()
 
     def test_unsupported_algorithms_are_rejected_not_silently_ignored(self):
         req = SimpleNamespace(

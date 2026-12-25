@@ -14,11 +14,11 @@ from sglang.multimodal_gen.runtime.layers.quantization.weight_only_fp8 import (
     WeightOnlyFP8Linear,
     dequantize_rowwise_fp8_weight,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-    LayerwiseOffloadManager,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload_components import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.components import (
     RESIDENCY_LIFETIME_PERMANENT,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.manager import (
+    LayerwiseOffloadManager,
 )
 from sglang.test.test_utils import CustomTestCase
 
