@@ -596,8 +596,10 @@ class TestNixlUnified(CustomTestCase):
         self.assertRegex(log, r" ([1-9]\d*) of \1 bytes transferred")
 
     def _failed_xfer_log(self, run) -> str:
-        self.hicache._batch_xfer = lambda keys, key_strs, host_buffers, direction: (
-            [False] * len(key_strs)
+        self.hicache._batch_xfer = (
+            lambda keys, key_strs, host_buffers, direction, **kwargs: (
+                [False] * len(key_strs)
+            )
         )
         with self.assertLogs(
             "sglang.srt.mem_cache.storage.nixl.hicache_nixl", level="DEBUG"
@@ -658,7 +660,7 @@ class TestNixlUnified(CustomTestCase):
         """Zero-copy MLA batch_exists counts one storage key per logical key."""
         self.hicache.is_zero_copy = True
         self.hicache.is_mla_model = True
-        self.hicache.agent.query_memory = lambda *a, **kw: [object(), None]
+        self.hicache.agent.query_memory = lambda *a, **kw: [{"size": "16"}, None]
 
         self.assertEqual(self.hicache.batch_exists(["key1", "key2"]), 1)
 
@@ -667,13 +669,95 @@ class TestNixlUnified(CustomTestCase):
         self.hicache.is_zero_copy = True
         self.hicache.is_mla_model = False
         self.hicache.agent.query_memory = lambda *a, **kw: [
-            object(),
-            object(),
+            {"size": "16"},
+            {"size": "16"},
             None,
             None,
         ]
 
         self.assertEqual(self.hicache.batch_exists(["key1", "key2"]), 1)
+
+    def test_batch_exists_rejects_incomplete_files(self):
+        """Keep complete v1 pages before a torn file without reading past it."""
+        self.hicache.enable_storage_metrics = True
+        keys = ["complete", "incomplete", "later"]
+        for zero_copy in (False, True):
+            with self.subTest(zero_copy=zero_copy):
+                host = MockMemPoolHost(is_zero_copy_mode=zero_copy)
+                self.hicache.register_mem_pool_host(host)
+                self.assertEqual(
+                    self.hicache.batch_set_v1(keys, torch.arange(6)), [True] * 3
+                )
+                storage_key = (
+                    self.hicache._get_key_list_from_meta(keys)[3]
+                    if zero_copy
+                    else self.hicache._get_suffixed_key(keys[1])
+                )
+                path = self.hicache.file_manager.get_file_path(storage_key)
+                full_size = os.path.getsize(path)
+                self.assertEqual(self.hicache.batch_exists(keys), 3)
+                for size in (0, full_size - 1, full_size, full_size + 4096):
+                    with self.subTest(size=size):
+                        os.truncate(path, size)
+                        self.assertEqual(
+                            self.hicache.batch_exists(keys),
+                            1 if size == 0 else 3,
+                        )
+                        host.kv_buffer.fill_(9)
+                        self.assertEqual(
+                            self.hicache.batch_get_v1(keys, torch.arange(6)),
+                            [True, size >= full_size, size >= full_size],
+                        )
+                        stats = self.hicache.get_stats()
+                        self.assertEqual(
+                            stats.prefetch_pgs, [1 if size < full_size else 3]
+                        )
+                        if size < full_size:
+                            pages = host.kv_buffer.movedim(1 if zero_copy else 2, 0)
+                            self.assertTrue(torch.all(pages[: host.page_size] == 0))
+                            self.assertTrue(torch.all(pages[host.page_size :] == 9))
+
+    def test_batch_exists_v2_rejects_incomplete_sidecars(self):
+        """Complete KV cannot make a truncated indexer or Mamba state a hit."""
+        keys = ["sidecar-first", "sidecar-second", "sidecar-third"]
+        self.hicache.register_mem_pool_host(MockMemPoolHost(False))
+        self.assertEqual(self.hicache.batch_set_v1(keys, torch.arange(6)), [True] * 3)
+        for name, zero_copy in ((PoolName.INDEXER, False), (PoolName.MAMBA, True)):
+            with self.subTest(pool=name):
+                host = MockHybridPool(expose_zero_copy=zero_copy)
+                if zero_copy:
+                    # The temporal and convolution components need different sizes.
+                    host.conv_buffer = [torch.zeros((4, 16), dtype=torch.uint8)]
+                self.hicache.register_mem_host_pool_v2(host, name)
+                transfer = PoolTransfer(
+                    name=name, keys=keys, host_indices=torch.arange(3)
+                )
+                self.assertEqual(
+                    self.hicache.batch_set_v2([transfer]), {name: [True] * 3}
+                )
+                result = self.hicache.batch_exists_v2(keys, [transfer])
+                self.assertEqual(result.kv_hit_pages, 3)
+                multiplier = 2 if zero_copy else 1
+                storage_key = self.hicache._get_hybrid_component_keys(
+                    keys, name, multiplier
+                )[2 * multiplier - 1]
+                path = self.hicache.file_manager.get_file_path(storage_key)
+                full_size = os.path.getsize(path)
+                for size in (0, full_size - 1, full_size):
+                    with self.subTest(size=size):
+                        os.truncate(path, size)
+                        result = self.hicache.batch_exists_v2(keys, [transfer])
+                        self.assertEqual(result.kv_hit_pages, 1 if size == 0 else 3)
+                        self.assertEqual(result.extra_pool_hit_pages[PoolName.KV], 3)
+                        host.temporal_buffer.fill_(9)
+                        host.conv_buffer[0].fill_(9)
+                        self.assertEqual(
+                            self.hicache.batch_get_v2([transfer]),
+                            {name: [size >= full_size] * 3},
+                        )
+                        if size < full_size:
+                            self.assertTrue(torch.all(host.temporal_buffer == 9))
+                            self.assertTrue(torch.all(host.conv_buffer[0] == 9))
 
     def test_dsa_indexer_bounce_round_trip_preserves_every_byte(self):
         """Index pages must survive copy fallback when the main KV dtype is bf16."""
@@ -1580,7 +1664,7 @@ class _ODirectDisk:
         self.files: dict[str, bytes] = {}
         self.refused: list[tuple[str, int, int]] = []
 
-    def transfer(self, keys, key_strs, host_buffers, direction):
+    def transfer(self, keys, key_strs, host_buffers, direction, **kwargs):
         results = []
         for key, (addr, size) in zip(key_strs, host_buffers):
             if addr % 4096 or size % 4096:
@@ -1948,8 +2032,10 @@ class TestNixlStorageMetrics(CustomTestCase):
         mock_host = MockMemPoolHost(is_zero_copy_mode=False)
         self.hicache.register_mem_pool_host(mock_host)
         self.hicache.register_mem_host_pool_v2(MockHybridPool(), PoolName.MAMBA)
-        self.hicache._batch_xfer = lambda keys, key_strs, host_buffers, direction: (
-            [True] * len(key_strs)
+        self.hicache._batch_xfer = (
+            lambda keys, key_strs, host_buffers, direction, **kwargs: (
+                [True] * len(key_strs)
+            )
         )
         keys = ["metrics_k0", "metrics_k1"]
         host_indices = torch.arange(len(keys) * mock_host.page_size, dtype=torch.int64)
