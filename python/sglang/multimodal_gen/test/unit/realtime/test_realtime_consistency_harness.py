@@ -8,8 +8,8 @@ import msgspec.msgpack
 import numpy as np
 import pytest
 
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.realtime.video import RAW_RGB_CONTENT_TYPE
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.test.server import test_server_common
 from sglang.multimodal_gen.test.server.realtime_consistency import (
     build_realtime_event_payload,

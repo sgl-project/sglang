@@ -7,15 +7,17 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from sglang.multimodal_gen.runtime.managers.memory_managers import host_memory_budget
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget import (
+    host as host_memory_budget,
+)
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
+    MIN_HOST_RESERVE_BYTES,
+    HostPinBudget,
+)
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentResidencyManager,
     ComponentUse,
     ResidencyState,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
-    MIN_HOST_RESERVE_BYTES,
-    HostPinBudget,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,

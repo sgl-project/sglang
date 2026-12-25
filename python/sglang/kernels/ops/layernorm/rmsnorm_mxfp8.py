@@ -43,6 +43,8 @@ def _rmsnorm_mxfp8_kernel(
     BLOCK: tl.constexpr,
     GROUPS: tl.constexpr,
     ORDER_8WARP: tl.constexpr,
+    CAST_X: tl.constexpr,
+    WRITE_Y: tl.constexpr,
     USE_GDC: tl.constexpr = False,
 ):
     if USE_GDC:
@@ -58,8 +60,12 @@ def _rmsnorm_mxfp8_kernel(
         else:
             ss = tl.sum(v * v, 0)
         inv = tl.rsqrt(ss / K + EPS)
-        y = (v * inv * weight).to(tl.bfloat16)
-        tl.store(Y + row * K + h, y, h < K)
+        normalized = v * inv
+        if CAST_X:
+            normalized = normalized.to(tl.bfloat16).to(tl.float32)
+        y = (normalized * weight).to(tl.bfloat16)
+        if WRITE_Y:
+            tl.store(Y + row * K + h, y, h < K)
         mxfp8_epilogue(y, row, Q, S, K, BLOCK, GROUPS, 0, GROUPS)
     else:
         # Padding scale entries are disjoint from the live rows above.
@@ -76,13 +82,22 @@ def _num_warps(m: int, block: int) -> int:
 
 
 def rmsnorm_mxfp8(
-    x: torch.Tensor, weight: torch.Tensor, eps: float
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """RMSNorm returning ``(y_bf16, y_q, y_sf)`` with the same MXFP8 epilogue."""
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    cast_x_before_out_mul: bool = False,
+    return_bf16: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """RMSNorm returning ``(y_bf16, y_q, y_sf)`` with optional BF16 output."""
     m, k = x.shape
     assert m > 0 and k % 128 == 0
     assert x.dtype == weight.dtype == torch.bfloat16 and x.stride(1) == 1
-    y = torch.empty_like(x, memory_format=torch.contiguous_format)
+    y = (
+        torch.empty_like(x, memory_format=torch.contiguous_format)
+        if return_bf16
+        else None
+    )
     q = torch.empty((m, k), dtype=torch.float8_e4m3fn, device=x.device)
     s = torch.empty(
         (k // 32) * triton.cdiv(m, 128) * 128, dtype=torch.uint8, device=x.device
@@ -103,6 +118,8 @@ def rmsnorm_mxfp8(
         BLOCK=block,
         GROUPS=k // 32,
         ORDER_8WARP=num_warps != 8,
+        CAST_X=cast_x_before_out_mul,
+        WRITE_Y=return_bf16,
         num_warps=num_warps,
         enable_fp_fusion=False,
         **pdl_kwargs,

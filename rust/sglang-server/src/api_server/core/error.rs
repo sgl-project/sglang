@@ -4,7 +4,10 @@
 use http::StatusCode;
 use sglang_api_types::api::v1 as api;
 
+use std::sync::Arc;
+
 use super::CoreOutput;
+use crate::message::finish_reason::AbortReason;
 use crate::multi_modality::worker::MediaError;
 
 /// Python's stream error frame `type` for a `ValueError`.
@@ -46,6 +49,12 @@ pub(crate) enum CoreError {
     #[error("{0}")]
     Overloaded(String),
 
+    /// MM family admission, or a full MM queue when `SGLANG_MM_QUEUE_FULL_SHED`
+    /// is on. HTTP answers 429 where `Overloaded` answers 503, so a router
+    /// does not count expected backpressure toward ejecting the engine.
+    #[error("{0}")]
+    Shed(String),
+
     #[error("{0}")]
     Cancelled(String),
 
@@ -79,12 +88,32 @@ pub(crate) enum CoreError {
         output: Box<CoreOutput>,
     },
 
+    /// A media failure the processor answers as a scheduler abort, refused
+    /// before the request reached the scheduler.
+    #[error("{}", .0.client_message())]
+    Rejected(Arc<AbortReason>),
+
     /// The runtime replied with an unexpected or malformed result.
     #[error("{0}")]
     InvalidResponse(String),
 
     #[error("{0}")]
     Internal(String),
+}
+
+/// The semantic category of a failure the scheduler or a processor reports
+/// as an HTTP status.
+pub(crate) fn kind_from_http_status(status: u16) -> CoreErrorKind {
+    match status {
+        404 => CoreErrorKind::NotFound,
+        408 | 504 => CoreErrorKind::DeadlineExceeded,
+        412 => CoreErrorKind::FailedPrecondition,
+        413 | 429 => CoreErrorKind::ResourceExhausted,
+        499 => CoreErrorKind::Cancelled,
+        502 | 503 => CoreErrorKind::Unavailable,
+        400..=499 => CoreErrorKind::InvalidArgument,
+        _ => CoreErrorKind::Internal,
+    }
 }
 
 /// A media failure keeps Python's class and message, whether admission or the
@@ -94,6 +123,7 @@ impl From<MediaError> for CoreError {
         match error {
             MediaError::Client(message) => Self::InvalidArgument(message),
             MediaError::Server(message) => Self::Internal(message),
+            MediaError::Status(abort) => Self::Rejected(abort),
         }
     }
 }
@@ -105,11 +135,12 @@ impl CoreError {
         match self {
             Self::InvalidArgument(_) => CoreErrorKind::InvalidArgument,
             Self::Unavailable => CoreErrorKind::Unavailable,
-            Self::Overloaded(_) => CoreErrorKind::ResourceExhausted,
+            Self::Overloaded(_) | Self::Shed(_) => CoreErrorKind::ResourceExhausted,
             Self::Cancelled(_) => CoreErrorKind::Cancelled,
             Self::DeadlineExceeded(_) => CoreErrorKind::DeadlineExceeded,
             Self::ResponseTruncated => CoreErrorKind::Internal,
             Self::RuntimeRejected { kind, .. } => *kind,
+            Self::Rejected(abort) => kind_from_http_status(abort.http_status().as_u16()),
             Self::InvalidResponse(_) | Self::Internal(_) => CoreErrorKind::Internal,
         }
     }
@@ -122,18 +153,8 @@ impl CoreError {
         legacy_http_status: u16,
         output: CoreOutput,
     ) -> Self {
-        let kind = match legacy_http_status {
-            404 => CoreErrorKind::NotFound,
-            408 | 504 => CoreErrorKind::DeadlineExceeded,
-            412 => CoreErrorKind::FailedPrecondition,
-            413 | 429 => CoreErrorKind::ResourceExhausted,
-            499 => CoreErrorKind::Cancelled,
-            502 | 503 => CoreErrorKind::Unavailable,
-            400..=499 => CoreErrorKind::InvalidArgument,
-            _ => CoreErrorKind::Internal,
-        };
         Self::RuntimeRejected {
-            kind,
+            kind: kind_from_http_status(legacy_http_status),
             message,
             legacy_http_status,
             output: Box::new(output),
@@ -190,12 +211,18 @@ impl CoreError {
     /// The HTTP status for this failure. Response bodies and stream framing
     /// remain the responsibility of each HTTP API surface.
     pub(crate) fn http_status(&self) -> StatusCode {
-        if let CoreError::RuntimeRejected {
-            legacy_http_status, ..
-        } = self
-        {
-            return StatusCode::from_u16(*legacy_http_status)
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        match self {
+            CoreError::RuntimeRejected {
+                legacy_http_status, ..
+            } => {
+                return StatusCode::from_u16(*legacy_http_status)
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            }
+            CoreError::Rejected(abort) => return abort.http_status(),
+            _ => {}
+        }
+        if let CoreError::Shed(_) = self {
+            return StatusCode::TOO_MANY_REQUESTS;
         }
 
         match self.kind() {
@@ -230,6 +257,10 @@ mod tests {
         assert_eq!(
             CoreError::Overloaded("full".into()).http_status(),
             StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            CoreError::Shed("near full".into()).http_status(),
+            StatusCode::TOO_MANY_REQUESTS
         );
         assert_eq!(
             CoreError::Cancelled("gone".into()).http_status().as_u16(),
@@ -278,6 +309,12 @@ mod tests {
             (
                 CoreError::Overloaded("full".into()),
                 503,
+                "invalid_request_error",
+                false,
+            ),
+            (
+                CoreError::Shed("near full".into()),
+                429,
                 "invalid_request_error",
                 false,
             ),

@@ -61,7 +61,7 @@ def _slots(pos: torch.Tensor, table_row: torch.Tensor, span: int) -> torch.Tenso
     return table_row[pos // span].long() * span + pos % span
 
 
-def _gather(scores, world):
+def _gather_candidates(scores, world):
     """(global lengths, every rank's local top-k scores concatenated as
     all_gather(dim=0) returns them, every rank's local positions)."""
     rows = len(scores)
@@ -89,7 +89,7 @@ def _gather(scores, world):
 def _dcp_topk(scores, world, table, span):
     """Every rank's own winners of the global top-k, combined into [rows, TOPK] slots."""
     rows = len(scores)
-    lens, gathered, positions = _gather(scores, world)
+    lens, gathered, positions = _gather_candidates(scores, world)
     owned = []
     for rank in range(world):
         out = torch.full((rows, TOPK), -7, dtype=torch.int32, device="cuda")
@@ -137,7 +137,7 @@ def test_selects_the_global_topk_slots(single_block):
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
 @pytest.mark.parametrize("world", [2, 8])
 def test_localized_slots_match_localize_compact(world):
-    """The compaction fused into the global select returns bit for bit what
+    """The compaction fused into the global select writes bit for bit what
     dcp_global_slots_hip and then dcp_localize_compact return, ties included."""
     span = PAGE * world
     gen = torch.Generator().manual_seed(world * 11)
@@ -150,7 +150,7 @@ def test_localized_slots_match_localize_compact(world):
     ]
     rows = len(scores)
     table = _page_table(rows, -(-max(s.numel() for s in scores) // span), gen)
-    lens, gathered, positions = _gather(scores, world)
+    lens, gathered, positions = _gather_candidates(scores, world)
     for rank in range(world):
         slots = torch.full((rows, TOPK), -7, dtype=torch.int32, device="cuda")
         dcp_global_slots_hip(
@@ -168,20 +168,11 @@ def test_localized_slots_match_localize_compact(world):
             rank,
             TOPK=TOPK,
         )
-        got_slots = torch.full_like(slots, -7)
+        got = torch.full_like(slots, -7)
         got_lens = torch.full_like(want_lens, -7)
-        got = dcp_global_slots_localized_hip(
-            gathered,
-            positions[rank],
-            lens,
-            table,
-            got_slots,
-            got_lens,
-            span,
-            world,
-            rank,
+        dcp_global_slots_localized_hip(
+            gathered, positions[rank], lens, table, got, got_lens, span, world, rank
         )
-        assert torch.equal(got_slots, slots), f"rank {rank}"
         assert torch.equal(got, want), f"rank {rank}"
         assert torch.equal(got_lens, want_lens), f"rank {rank}"
 

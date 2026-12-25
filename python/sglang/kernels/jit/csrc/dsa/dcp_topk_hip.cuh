@@ -460,14 +460,14 @@ __global__ __launch_bounds__(kThreads) void dcp_local_merge_kernel(
       });
 }
 
-// dsa_dcp_sharded._localize_compact_kernel on the block's slots (LDS `sl`, all kTopK written): this
-// rank's rows (slot % kWorld == rank, as slot // kWorld) first in slot order, -1 after, and their count.
-// Thread t takes slots 2t and 2t + 1, so one exclusive scan of the owned counts gives every rank.
+// dsa_dcp_sharded._localize_compact_kernel on the block's kTopK LDS slots: this rank's rows
+// (slot % kWorld == rank, as slot // kWorld) first in slot order, -1 after, and their count.
 template <int kWorld>
-SGL_DEVICE void localize_compact(const int32_t* sl, int rank, Smem& sm, int32_t* lo, int32_t* lens, int64_t row) {
+SGL_DEVICE void
+localize_compact(const int32_t* slots, int rank, Smem& sm, int32_t* local_row, int32_t* lens, int64_t row) {
   static_assert(kTopK == 2 * kThreads, "two slots a thread");
   const int e0 = 2 * static_cast<int>(threadIdx.x);
-  const int32_t x0 = sl[e0], x1 = sl[e0 + 1];
+  const int32_t x0 = slots[e0], x1 = slots[e0 + 1];
   const uint32_t own0 = (x0 >= 0 && x0 % kWorld == rank) ? 1u : 0u;
   const uint32_t own1 = (x1 >= 0 && x1 % kWorld == rank) ? 1u : 0u;
   uint32_t before, unused_b, n, unused_t;
@@ -475,12 +475,12 @@ SGL_DEVICE void localize_compact(const int32_t* sl, int rank, Smem& sm, int32_t*
   const uint32_t d0 = own0 ? before : n + e0 - before;
   const uint32_t b1 = before + own0;
   const uint32_t d1 = own1 ? b1 : n + (e0 + 1) - b1;
-  lo[d0] = own0 ? x0 / kWorld : -1;
-  lo[d1] = own1 ? x1 / kWorld : -1;
+  local_row[d0] = own0 ? x0 / kWorld : -1;
+  local_row[d1] = own1 ? x1 / kWorld : -1;
   if (threadIdx.x == 0) lens[row] = static_cast<int32_t>(n);
 }
 
-template <int kWorld, bool kLocalize = false>
+template <int kWorld, bool kLocalize>
 __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     const float* __restrict__ gathered,
     const int32_t* __restrict__ positions,
@@ -491,11 +491,10 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
     int64_t page_table_stride,
     int span,
     int32_t* __restrict__ out,
-    int32_t* __restrict__ local_out = nullptr,
-    int32_t* __restrict__ local_lens = nullptr) {
+    int32_t* __restrict__ local_lens) {
   using Keys = CandidateKeys<kWorld>;
   __shared__ Smem sm;
-  __shared__ int32_t sl[kLocalize ? kTopK : 1];
+  __shared__ int32_t slots[kLocalize ? kTopK : 1];
   const int tid = threadIdx.x;
   const int row = blockIdx.x;
   const int len = global_lens[row];
@@ -526,21 +525,28 @@ __global__ __launch_bounds__(kThreads) void dcp_global_slots_kernel(
       sm,
       [&](uint32_t e, uint32_t, int j) {
         const int c = j * kThreads + tid;
-        int32_t v = -1;
+        int32_t slot = -1;
         if (c / kTopK == rank) {
           const int p = pos[c % kTopK];
-          v = pt[p / span] * span + p % span;
+          slot = pt[p / span] * span + p % span;
         }
-        o[e] = v;
-        if constexpr (kLocalize) sl[e] = v;
+        if constexpr (kLocalize) {
+          slots[e] = slot;
+        } else {
+          o[e] = slot;
+        }
       },
       [&](int e) {
-        o[e] = -1;
-        if constexpr (kLocalize) sl[e] = -1;
+        if constexpr (kLocalize) {
+          slots[e] = -1;
+        } else {
+          o[e] = -1;
+        }
       });
   if constexpr (kLocalize) {
+    // the uncompacted slots never leave LDS; out gets only this rank's compacted rows
     lds_barrier();
-    localize_compact<kWorld>(sl, rank, sm, local_out + static_cast<int64_t>(row) * kTopK, local_lens, row);
+    localize_compact<kWorld>(slots, rank, sm, o, local_lens, row);
   }
 }
 
@@ -665,7 +671,7 @@ struct DcpGlobalSlotsHip {
     RuntimeCheck(out.size(1) == kTopK && out.is_contiguous(), "out must be a dense [rows, 2048]");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), kThreads, out.device())(
-        dcp_global_slots_kernel<kWorld>,
+        dcp_global_slots_kernel<kWorld, false>,
         static_cast<const float*>(gathered.data_ptr()),
         static_cast<const int32_t*>(positions.data_ptr()),
         static_cast<int>(rows),
@@ -675,21 +681,20 @@ struct DcpGlobalSlotsHip {
         page_table.stride(0),
         static_cast<int>(span),
         static_cast<int32_t*>(out.data_ptr()),
-        static_cast<int32_t*>(nullptr),
         static_cast<int32_t*>(nullptr));
   }
 };
 
 template <int kWorld>
 struct DcpGlobalSlotsLocalizedHip {
-  // DcpGlobalSlotsHip, then dsa_dcp_sharded.dcp_localize_compact of its slots, in one launch.
+  // DcpGlobalSlotsHip's slots, compacted as dsa_dcp_sharded.dcp_localize_compact does, in one
+  // launch: out gets this rank's local rows (slot // world), -1 after.
   static void
   run(const tvm::ffi::TensorView gathered,
       const tvm::ffi::TensorView positions,
       const tvm::ffi::TensorView global_lens,
       const tvm::ffi::TensorView page_table,
       const tvm::ffi::TensorView out,
-      const tvm::ffi::TensorView local_out,
       const tvm::ffi::TensorView local_lens,
       const int64_t span,
       const int64_t rank) {
@@ -706,9 +711,6 @@ struct DcpGlobalSlotsLocalizedHip {
     RuntimeCheck(global_lens.size(0) >= rows, "one length per row");
     RuntimeCheck(page_table.stride(1) == 1 && page_table.size(0) >= rows, "page table rows must be contiguous");
     RuntimeCheck(out.size(1) == kTopK && out.is_contiguous(), "out must be a dense [rows, 2048]");
-    RuntimeCheck(
-        local_out.size(0) == rows && local_out.size(1) == kTopK && local_out.is_contiguous(),
-        "local_out must be a dense [rows, 2048]");
     RuntimeCheck(local_lens.size(0) >= rows && local_lens.is_contiguous(), "one local length per row");
     if (rows == 0) return;
     LaunchKernel(static_cast<uint32_t>(rows), kThreads, out.device())(
@@ -722,7 +724,6 @@ struct DcpGlobalSlotsLocalizedHip {
         page_table.stride(0),
         static_cast<int>(span),
         static_cast<int32_t*>(out.data_ptr()),
-        static_cast<int32_t*>(local_out.data_ptr()),
         static_cast<int32_t*>(local_lens.data_ptr()));
   }
 };

@@ -45,6 +45,11 @@ class ExternalLinker(UnifiedCacheLinker):
     finish_layer_wise_loading = offload = noop
     num_completed_offloads = pop_completed_offload = reset = close = noop
 
+class AsyncPrefetchLinker(ExternalLinker):
+    load_mode = "prefetch"
+    prefetch_async_lookup = True
+
+
 class AbstractLinker(UnifiedCacheLinker):
     pass
 
@@ -210,6 +215,21 @@ class TestExternalLinkerFactory(unittest.TestCase):
         self.assertEqual(
             _CONFIG["linker_extra_config"]["nested"]["directory"], "/tmp/kv"
         )
+
+    def test_omitted_load_options_preserve_linker_defaults(self):
+        """When load_mode / prefetch_async_lookup are omitted from config JSON,
+        factory construction must preserve the linker subclass's own defaults."""
+        linker = self._create(linker="AsyncPrefetchLinker")
+        self.assertEqual(linker.load_mode, "prefetch")
+        self.assertTrue(linker.prefetch_async_lookup)
+
+        overridden = self._create(
+            linker="AsyncPrefetchLinker",
+            load_mode="layer_wise",
+            prefetch_async_lookup=False,
+        )
+        self.assertEqual(overridden.load_mode, "layer_wise")
+        self.assertFalse(overridden.prefetch_async_lookup)
 
     def test_invalid_class(self):
         for name in ("Missing", "not_a_class", "AbstractLinker"):
