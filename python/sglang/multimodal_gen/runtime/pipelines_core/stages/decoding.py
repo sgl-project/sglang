@@ -11,6 +11,11 @@ from contextlib import nullcontext
 import torch
 import torch.nn as nn
 
+from sglang.kernels.ops.diffusion import (
+    BitExactFusionGate,
+    can_use_unit_range_norm,
+    unit_range_norm,
+)
 from sglang.multimodal_gen import envs as diffusion_envs
 from sglang.multimodal_gen.runtime.distributed import (
     get_decode_parallel_world_size,
@@ -122,7 +127,12 @@ def _ensure_tensor_decode_output(decode_output):
     return decode_output
 
 
-def _to_unit_range(image: torch.Tensor, *, in_place: bool = False) -> torch.Tensor:
+_UNIT_RANGE_GATE = BitExactFusionGate(
+    "Decoding unit-range normalize", per_signature=True
+)
+
+
+def _to_unit_range_eager(image: torch.Tensor, *, in_place: bool) -> torch.Tensor:
     if in_place:
         # A VAE can return inference tensors even when offload hooks require
         # the surrounding stage to run with inference mode disabled.
@@ -130,6 +140,52 @@ def _to_unit_range(image: torch.Tensor, *, in_place: bool = False) -> torch.Tens
         with context:
             return image.div_(2).add_(0.5).clamp_(0, 1)
     return (image / 2 + 0.5).clamp(0, 1)
+
+
+def _to_unit_range_bitexact(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.dtype != b.dtype or a.shape != b.shape:
+        return False
+    return torch.equal(a.view(torch.uint8), b.view(torch.uint8))
+
+
+def _to_unit_range_fused(
+    image: torch.Tensor, sig: tuple, *, in_place: bool
+) -> torch.Tensor:
+    # A VAE can return inference tensors even when offload hooks require the
+    # surrounding stage to run with inference mode disabled.
+    context = torch.inference_mode() if image.is_inference() else nullcontext()
+    if _UNIT_RANGE_GATE.is_verified(sig):
+        try:
+            with context:
+                return unit_range_norm(image, out=image if in_place else None)
+        except Exception as exc:
+            _UNIT_RANGE_GATE.on_exception(exc, logger=logger)
+            return _to_unit_range_eager(image, in_place=in_place)
+    # First sight: keep the eager result before the fused write can clobber it.
+    with context:
+        try:
+            reference = _to_unit_range_eager(image.clone(), in_place=True)
+        except Exception as exc:
+            # The verification copy can exceed device memory; the eager path
+            # does not need it, so fall back instead of failing the request.
+            _UNIT_RANGE_GATE.on_exception(exc, logger=logger)
+            return _to_unit_range_eager(image, in_place=in_place)
+        try:
+            out = unit_range_norm(image, out=image if in_place else None)
+        except Exception as exc:
+            _UNIT_RANGE_GATE.on_exception(exc, logger=logger)
+            return _to_unit_range_eager(image, in_place=in_place)
+    return _UNIT_RANGE_GATE.accept_or_fallback(
+        out, reference, sig=sig, equal=_to_unit_range_bitexact, logger=logger
+    )
+
+
+def _to_unit_range(image: torch.Tensor, *, in_place: bool = False) -> torch.Tensor:
+    if can_use_unit_range_norm(image):
+        sig = (image.dtype, image.shape)
+        if _UNIT_RANGE_GATE.can_attempt(sig):
+            return _to_unit_range_fused(image, sig, in_place=in_place)
+    return _to_unit_range_eager(image, in_place=in_place)
 
 
 class DecodingStage(PipelineStage):
