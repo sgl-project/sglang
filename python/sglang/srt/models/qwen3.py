@@ -5,6 +5,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 import torch
 from torch import nn
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.qk_norm_rope import qk_norm_rope
 from sglang.kernels.ops.attention.table_qk_norm_rope import table_qk_norm_rope_
 from sglang.srt.environ import envs
@@ -20,11 +21,19 @@ from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
+from sglang.srt.layers.qk_norm import apply_qk_norm_rope, can_use_jit_qk_norm_rope
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.fp8_activation import (
     aiter_prefers_bf16_input,
     aiter_takes_fp8_group_input,
+    boundary_checks_sp_entry,
+    deepgemm_prefers_bf16_input,
+    deepgemm_takes_fp8_group_input,
     fp8_group_quant_fusion_allowed,
+    norm_read_uses_sp,
+)
+from sglang.srt.layers.quantization.silu_fp4_quant_fusion import (
+    maybe_enable_silu_fp4_quant_fusion,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.rotary_embedding import RotaryEmbedding, get_rope
@@ -40,6 +49,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import get_kv_layers
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_loader.auto_loader import STANDARD_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     maybe_remap_kv_scale_name,
@@ -47,34 +57,29 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
-from sglang.srt.models.utils import (
-    apply_qk_norm,
-    maybe_enable_silu_fp4_quant_fusion,
-)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     attention_backends,
     get_exec,
     get_parallel,
+    get_platform,
     get_spec,
     get_stream,
 )
 from sglang.srt.utils import (
-    get_bool_env_var,
     is_cuda,
     is_gfx95_supported,
-    is_hip,
     is_npu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 Qwen3Config = None
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_gfx95 = is_gfx95_supported()
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
+_use_aiter = use_aiter()
 
 _has_fused_qk_norm_mrope = False
 _has_fused_qk_norm_rope = False
@@ -97,7 +102,7 @@ if _use_aiter:
         pass
 
 if _is_npu:
-    from sgl_kernel_npu.norm.split_qkv_rmsnorm_rope import split_qkv_rmsnorm_rope
+    from sgl_kernel_npu.operators.norm import split_qkv_rmsnorm_rope
 
     from sglang.srt.hardware_backend.npu.cmo import get_cmo_stream, wait_cmo_stream
 
@@ -280,7 +285,20 @@ class Qwen3Attention(nn.Module):
             layer_id=layer_id,
             prefix=add_prefix("attn", prefix),
         )
+        if (
+            _is_npu
+            and quant_config is not None
+            and quant_config.get_name() == "modelslim"
+        ):
+            quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
         self.alt_stream = alt_stream
+        self.use_jit_qk_norm_rope = can_use_jit_qk_norm_rope(
+            self.q_norm,
+            self.k_norm,
+            self.rotary_emb,
+            self.head_dim,
+            torch.get_default_dtype(),
+        )
 
         # Qwen3 guarantees matching norm eps and full-head NeoX RoPE; these
         # CUDA head sizes also select the non-fallback RoPE implementation.
@@ -315,7 +333,7 @@ class Qwen3Attention(nn.Module):
             and quant_config is None
             and attn_tp_size == 1
             and self.head_dim == 128
-            and torch.cuda.get_device_capability()[0] == 9
+            and current_arch().is_sm(9)
             and attention_backends()[0] in ("fa3", "flashinfer")
             and get_spec().speculative_algorithm is None
             and self.rotary_emb.is_neox_style
@@ -409,15 +427,17 @@ class Qwen3Attention(nn.Module):
                 eps=self.q_norm.variance_epsilon,
             )
         else:
-            q, k = apply_qk_norm(
+            q, k = apply_qk_norm_rope(
                 q=q,
                 k=k,
                 q_norm=self.q_norm,
                 k_norm=self.k_norm,
+                rotary_emb=self.rotary_emb,
+                positions=positions,
                 head_dim=self.head_dim,
                 alt_stream=self.alt_stream,
+                use_jit=self.use_jit_qk_norm_rope,
             )
-            q, k = self.rotary_emb(positions, q, k)
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
@@ -595,8 +615,13 @@ class Qwen3DecoderLayer(nn.Module):
             (attn, self.input_layernorm),
             (ffn, self.post_attention_layernorm),
         )
-        # Resolved on the first decode: the bpreshuffle happens at weight load.
-        self._decode_quant_formats = None
+        # Both aiter on gfx95 and DeepGEMM block-FP8 on SM100+ need detection
+        # after weight loading (when preshuffle / UE8M0 scale packing finishes).
+        self._decode_quant_formats = (
+            None
+            if ((_use_aiter and _is_gfx95) or (_is_cuda and get_platform().is_sm100))
+            else ("", "")
+        )
 
     @staticmethod
     def stage_facts(config: Qwen3Config, layer_id: int):
@@ -609,36 +634,64 @@ class Qwen3DecoderLayer(nn.Module):
         )
 
     def _quant_formats(self, forward_batch: ForwardBatch, positions: torch.Tensor):
-        """quant_format for the attention and FFN input norms: "fp8" fuses the
-        1x128 fp8 quant of qkv_proj / gate_up_proj into the norm (decode only,
-        unless the linear runs this batch's rows faster on a bf16 input)."""
-        if not forward_batch.forward_mode.is_decode():
+        """quant_format for the attention and FFN input norms: fuses the 1x128
+        fp8 quant of qkv_proj / gate_up_proj into the norm (aiter gfx95 decode,
+        or Blackwell SM100/SM103 DeepGEMM decode + extend)."""
+        if self._decode_quant_formats == ("", ""):
             return "", ""
+        use_aiter_fp8 = _use_aiter and _is_gfx95
+        if use_aiter_fp8:
+            if not forward_batch.forward_mode.is_decode():
+                return "", ""
+        elif not (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_extend()
+        ):
+            return "", ""
+
         linears = (self.self_attn.qkv_proj, self.mlp.gate_up_proj)
         if self._decode_quant_formats is None:
-            self._decode_quant_formats = tuple(
-                "fp8"
-                if _use_aiter
-                and _is_gfx95
-                and aiter_takes_fp8_group_input(linear)
-                # The GEMM returns bf16 for a pre-quantized input.
-                and linear.params_dtype == torch.bfloat16
-                else ""
-                for linear in linears
-            )
+            if use_aiter_fp8:
+                self._decode_quant_formats = tuple(
+                    "fp8"
+                    if aiter_takes_fp8_group_input(linear)
+                    # The GEMM returns bf16 for a pre-quantized input.
+                    and linear.params_dtype == torch.bfloat16
+                    else ""
+                    for linear in linears
+                )
+            else:
+                self._decode_quant_formats = tuple(
+                    "fp8_ue8m0"
+                    if deepgemm_takes_fp8_group_input(linear)
+                    and linear.params_dtype == torch.bfloat16
+                    else ""
+                    for linear in linears
+                )
+                self._checks_sp_entry = boundary_checks_sp_entry(self.attn_boundary)
         if not any(self._decode_quant_formats) or not fp8_group_quant_fusion_allowed():
             return "", ""
         # The layer input may be an opaque OwedOutput; positions has one entry
         # per token (in its last dim under M-RoPE).
         num_tokens = positions.shape[-1]
-        # A read that the input moves after (attention DP, scattered rows)
-        # cannot hand on the quantized input.
+        if not use_aiter_fp8 and norm_read_uses_sp(
+            getattr(self, "_checks_sp_entry", False),
+            forward_batch.forward_mode,
+            num_tokens,
+        ):
+            return "", ""
+        # A read that the input moves after (attention DP, scattered rows,
+        # layer-norm SP) cannot hand on the quantized input.
         return tuple(
             (
                 quant
                 if quant
                 and boundary.reads_quantized(forward_batch)
-                and not aiter_prefers_bf16_input(linear, num_tokens)
+                and not (
+                    aiter_prefers_bf16_input(linear, num_tokens)
+                    if use_aiter_fp8
+                    else deepgemm_prefers_bf16_input(linear, num_tokens)
+                )
                 else ""
             )
             for quant, boundary, linear in zip(
@@ -758,6 +811,9 @@ class Qwen3Model(Qwen2Model):
 
 
 class Qwen3ForCausalLM(nn.Module):
+    # Startup weight-loading overlap; a subclass does not inherit it.
+    supports_startup_weight_overlap = True
+
     # BitandBytes specific attributes
     default_bitsandbytes_target_modules = [
         ".gate_proj.",
@@ -862,14 +918,7 @@ class Qwen3ForCausalLM(nn.Module):
 
     @supports_quantized_rl_reload
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            ("qkv_proj", "q_proj", "q"),
-            ("qkv_proj", "k_proj", "k"),
-            ("qkv_proj", "v_proj", "v"),
-            ("gate_up_proj", "gate_proj", 0),
-            ("gate_up_proj", "up_proj", 1),
-        ]
+        stacked_params_mapping = STANDARD_STACKED_MAPPING.mappings
 
         params_dict = dict(self.named_parameters())
         for name, loaded_weight in weights:
@@ -908,7 +957,7 @@ class Qwen3ForCausalLM(nn.Module):
                 continue
             if name.startswith("model.vision_tower") and name not in params_dict:
                 continue
-            if "scale" in name:
+            if "scale" in name or (_is_npu and ".fa_" in name):
                 name = maybe_remap_kv_scale_name(name, params_dict)
                 if name is None:
                     continue

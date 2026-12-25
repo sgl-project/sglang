@@ -20,7 +20,7 @@ from flashinfer import trtllm_fp4_block_scale_moe
 from sglang.srt.utils import is_sm100_supported
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=12, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=20, stage="base-b", runner_config="4-gpu-b200")
 
 if not is_sm100_supported():
     pytest.skip(
@@ -121,6 +121,7 @@ def _build_method(num_experts, hidden, inter, precision):
     method.use_marlin = False
     method.use_deep_gemm = False
     method.use_mega_moe = False
+    method.use_aiter_moe = False
     method.num_experts = num_experts
     method.with_bias = False
     method.hidden_size = hidden

@@ -5,7 +5,7 @@ metatags:
     description: "SGLang Docker development: VSCode dev container, remote tunnels, debugger setup, nsys profiling."
 ---
 
-The `lmsysorg/sglang:dev` image is a nightly build from `main` with additional development tools and dependencies for modifying and testing SGLang. For running models without a development environment, use the stable or nightly images described in the [Installation guide](/docs/get-started/install).
+The `lmsysorg/sglang-nightly:dev` image is a nightly build from `main` with additional development tools and dependencies for modifying and testing SGLang. For running models without a development environment, use the stable or nightly images described in the [Installation guide](/docs/get-started/install).
 
 ## Setup VSCode on a Remote Host
 (Optional - you can skip this step if you plan to run sglang dev container locally)
@@ -55,14 +55,16 @@ Now when you run `sglang.launch_server` in the VSCode terminal or start debuggin
 
 The following startup command is an example for internal development by the SGLang team. You can **modify or add directory mappings as needed**, especially for model weight downloads, to prevent repeated downloads by different Docker containers.
 
-❗️ **Note on RDMA**
+<Note>
+**Note on RDMA**
 
-    1. `--network host` and `--privileged` are required by RDMA. If you don't need RDMA, you can remove them but keeping them there does not harm. Thus, we enable these two flags by default in the commands below.
-    2. You may need to set `NCCL_IB_GID_INDEX` if you are using RoCE, for example: `export NCCL_IB_GID_INDEX=3`.
+1. `--network host` and `--privileged` are required by RDMA. If you don't need RDMA, you can remove them, though keeping them enabled does not harm. Both flags are included by default in the commands below.
+2. You may need to set `NCCL_IB_GID_INDEX` if you are using RoCE, for example: `export NCCL_IB_GID_INDEX=3`.
+</Note>
 
 ```bash Command
 # Change the name to yours
-docker run -itd --shm-size 32g --gpus all -v <volumes-to-mount> --ipc=host --network=host --privileged --name sglang_dev lmsysorg/sglang:dev /bin/zsh
+docker run -itd --shm-size 32g --gpus all -v <volumes-to-mount> --ipc=host --network=host --privileged --name sglang_dev lmsysorg/sglang-nightly:dev /bin/zsh
 docker exec -it sglang_dev /bin/zsh
 ```
 Some useful volumes to mount are:
@@ -71,12 +73,12 @@ Some useful volumes to mount are:
 
 Example 1: Monting local cache folder `/opt/dlami/nvme/.cache` but not the SGLang repo. Use this when you prefer to manually transfer local code changes to the devcontainer.
 ```bash Command
-docker run -itd --shm-size 32g --gpus all -v /opt/dlami/nvme/.cache:/root/.cache --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang:dev /bin/zsh
+docker run -itd --shm-size 32g --gpus all -v /opt/dlami/nvme/.cache:/root/.cache --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang-nightly:dev /bin/zsh
 docker exec -it sglang_zhyncs /bin/zsh
 ```
 Example 2: Mounting both HuggingFace cache and local SGLang repo. Local code changes are automatically synced to the devcontainer as the SGLang is installed in editable mode in the dev image.
 ```bash Command
-docker run -itd --shm-size 32g --gpus all -v $HOME/.cache/huggingface/:/root/.cache/huggingface -v $HOME/src/sglang:/sgl-workspace/sglang --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang:dev /bin/zsh
+docker run -itd --shm-size 32g --gpus all -v $HOME/.cache/huggingface/:/root/.cache/huggingface -v $HOME/src/sglang:/sgl-workspace/sglang --ipc=host --network=host --privileged --name sglang_zhyncs lmsysorg/sglang-nightly:dev /bin/zsh
 docker exec -it sglang_zhyncs /bin/zsh
 ```
 ## Debug SGLang with VSCode Debugger
@@ -111,7 +113,7 @@ docker exec -it sglang_zhyncs /bin/zsh
 ```bash Command
 # Change batch size, input, output and add `disable-cuda-graph` (for easier analysis)
 # e.g. DeepSeek V3
-nsys profile -o deepseek_v3 python3 -m sglang.benchmark.one_batch --batch-size 1 --input 128 --output 256 --model deepseek-ai/DeepSeek-V3 --trust-remote-code --tp 8 --disable-cuda-graph
+nsys profile -o deepseek_v3 python3 -m sglang.benchmark.model_batch --batch-size 1 --input 128 --output 256 --model deepseek-ai/DeepSeek-V3 --trust-remote-code --tp 8 --disable-decode-cuda-graph --disable-prefill-cuda-graph
 ```
 
 ## Evaluation

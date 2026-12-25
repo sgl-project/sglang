@@ -9,7 +9,7 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
-from sglang.kernels.ops.attention.unlimited_ocr_dash.page2d_rope import (
+from sglang.kernels.ops.attention.unlimited_ocr_dash.dispatch import (
     apply_page2d_rope_pair,
 )
 from sglang.srt.configs.unlimited_ocr import UnlimitedVLConfig
@@ -397,17 +397,6 @@ class UnlimitedOCRV2ForCausalLM(UnlimitedOCRForCausalLM):
             ]
         ):
             return super()._encode_ocr1_features(images)
-
-    def _process_image_input(self, mm_items: List[MultimodalDataItem]) -> torch.Tensor:
-        """Batch matching crop geometries; encode mixed geometries separately."""
-        if (
-            len(mm_items) == 1
-            or len({tuple(item.images_crop.shape) for item in mm_items}) == 1
-        ):
-            return super()._process_image_input(mm_items)
-        encode_one = super()._process_image_input
-        features = [encode_one([item]) for item in mm_items]
-        return torch.cat(features, dim=0)
 
     # SAM's relative-position bias is about 0.4 GiB per 1024px image; cap
     # vision batches at eight to bound memory.

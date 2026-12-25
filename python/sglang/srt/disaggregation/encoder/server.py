@@ -4,7 +4,6 @@ import ctypes
 import hashlib
 import logging
 import os
-import pickle
 import time
 import traceback
 from abc import ABC, abstractmethod
@@ -21,7 +20,7 @@ import zmq.asyncio
 from sglang.srt.configs.device_config import DeviceConfig
 from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+from sglang.srt.constants import is_health_check_request
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
@@ -30,8 +29,10 @@ from sglang.srt.disaggregation.encoder.preprocessor import (
 )
 from sglang.srt.disaggregation.encoder.receiver import (
     EmbeddingData,
+    is_epd_accelerator,
     video_meta_attrs_for,
 )
+from sglang.srt.disaggregation.encoder.wire import async_sock_recv
 from sglang.srt.distributed.parallel_state import (
     create_custom_parallel_group,
     get_default_distributed_backend,
@@ -44,11 +45,7 @@ from sglang.srt.layers.dp_attention import (
     init_dp_gathered_buffer,
     initialize_dp_attention_flags,
 )
-from sglang.srt.managers.io_struct import (
-    ProfileReq,
-    ProfileReqType,
-    async_sock_recv,
-)
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
 from sglang.srt.model_executor.model_runner_components.load_model_utils import (
@@ -61,9 +58,10 @@ from sglang.srt.multimodal.encoder_preprocessing import (
     get_encoder_preprocessed_items,
     resolve_encoder_media_processor_config,
 )
-from sglang.srt.multimodal.media_io import configure_media_url_security
+from sglang.srt.multimodal.media_io import configure_worker_media_policy
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.observability.metrics_collector import EncoderMetricsCollector
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     assert_published,
     get_device,
@@ -75,6 +73,8 @@ from sglang.srt.runtime_context import (
     publish,
 )
 from sglang.srt.server_args import ServerArgs
+from sglang.srt.utils.media_collectives import gather_errors
+from sglang.srt.utils.media_wire import encode_media
 from sglang.srt.utils.network import (
     NetworkAddress,
     config_socket,
@@ -83,10 +83,6 @@ from sglang.srt.utils.network import (
 )
 
 logger = logging.getLogger(__name__)
-
-
-def is_health_check_request(rid: Optional[str]) -> bool:
-    return isinstance(rid, str) and rid.startswith(HEALTH_CHECK_RID_PREFIX)
 
 
 rid_lock = asyncio.Lock()
@@ -120,8 +116,8 @@ ENCODER_MAX_BATCH_SIZE_EXPLICIT = envs.SGLANG_ENCODER_MAX_BATCH_SIZE.is_set()
 ENCODER_REQ_TIMEOUT = envs.SGLANG_ENCODER_REQ_TIMEOUT.get()
 
 
-async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
-    """Keep task-owned resources live until cancellation reaches a safe point."""
+async def await_task_completion_on_cancel(task: asyncio.Future, operation: str):
+    """Keep resources live until the shielded operation reaches a safe point."""
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -139,13 +135,6 @@ async def await_task_completion_on_cancel(task: asyncio.Task, operation: str):
                 exc_info=task.exception(),
             )
         raise
-
-
-async def _await_transfer_completion(awaitable, operation: str):
-    """Do not let cancellation outlive a zero-copy transfer using its buffer."""
-    return await await_task_completion_on_cancel(
-        asyncio.ensure_future(awaitable), operation
-    )
 
 
 class EncoderMetaRegistry:
@@ -348,7 +337,7 @@ def _preprocess_layout_digest(ctx: EncodeContext) -> tuple[int, int]:
         tuple(ctx.preprocess_result.token_counts),
         normalize(ctx.preprocess_result.grid_thw),
     )
-    digest = hashlib.blake2b(pickle.dumps(signature), digest_size=16).digest()
+    digest = hashlib.blake2b(encode_media(signature), digest_size=16).digest()
     return (
         int.from_bytes(digest[:8], byteorder="little", signed=True),
         int.from_bytes(digest[8:], byteorder="little", signed=True),
@@ -404,7 +393,7 @@ class TensorWrapper:
 
     def __init__(self, tensor):
         # Ensure tensor is on CPU and contiguous
-        if tensor.is_cuda:
+        if is_epd_accelerator(tensor.device):
             tensor = tensor.cpu()
         if not tensor.is_contiguous():
             tensor = tensor.contiguous()
@@ -500,14 +489,7 @@ def _get_mm_feature(mm_inputs, modality):
 
 
 def _normalize_aux_value(val):
-    """Normalize aux values to pickle types compatible with safe_pickle_loads.
-
-    HF multimodal processors (e.g. Qwen3-VL/Omni) emit numpy arrays for
-    fields like ``video_timestamps`` / ``second_per_grid_ts``. ``numpy.*`` is
-    not in SafeUnpickler's allowlist, so the receiver would refuse to load
-    those payloads. Convert numpy values to torch tensors (numeric) or plain
-    Python lists (object dtype) before pickling.
-    """
+    """Keep numeric arrays as tensors and normalize object arrays to lists."""
     if val is None:
         return None
     if isinstance(val, np.ndarray):
@@ -529,7 +511,7 @@ def _build_mm_aux_data(mm_inputs, model_type=None):
         attr: _normalize_aux_value(mm_inputs.get(attr))
         for attr in video_meta_attrs_for(model_type)
     }
-    if model_type == "kimi_k3":
+    if model_type in ("kimi_k3", "kimi_k31"):
         aux["original_image_sizes"] = _normalize_aux_value(
             mm_inputs.get("original_image_sizes")
         )
@@ -551,17 +533,10 @@ class MMEncoder:
         argument."""
         assert_published(server_args, role="encoder")
         logger.info(f"init MMEncoder {rank}/{get_parallel().tp_size}")
-        self.server_args = server_args
-        configure_media_url_security(
-            get_mm().allowed_media_domains,
-            get_mm().media_url_max_file_size_mb,
-        )
+        configure_worker_media_policy(get_mm())
         self.transfer_backend = get_disagg().encoder_transfer_backend
         self.use_mooncake = self.transfer_backend == "mooncake"
         self.rank = rank
-        # DP rank for metric labels; overridden by runtime.run_dp_worker.
-        # 0 in the single-instance (non-DP) path.
-        self.dp_rank = 0
         self.profiler = EncoderProfiler(rank)
 
         self.model_config = ModelConfig.from_server_args(
@@ -1342,8 +1317,8 @@ class MMEncoder:
             return statuses
 
         errors = (
-            tp_group.all_gather_object(
-                str(local_error) if local_error is not None else None
+            gather_errors(
+                tp_group, str(local_error) if local_error is not None else None
             )
             if tp_group.world_size > 1
             else [str(local_error)]
@@ -1586,7 +1561,8 @@ class MMEncoder:
                         copied += n
                 offset += num_tokens
 
-            torch.cuda.current_stream(self.device).synchronize()
+            if is_epd_accelerator(self.device):
+                current_platform.synchronize()
             return mm_embedding
         finally:
             if hit_view_hashes:
@@ -1636,7 +1612,8 @@ class MMEncoder:
             offset += num_tokens
 
         self.mm_global_cache.wait_load_to_device(copy_handles)
-        torch.cuda.current_stream(mm_embedding.device).synchronize()
+        if is_epd_accelerator(mm_embedding.device):
+            current_platform.synchronize()
         return mm_embedding
 
     async def _compute_global_cache_embedding(
@@ -1923,11 +1900,9 @@ class MMEncoder:
         self,
         embedding: torch.Tensor,
         mm_data: EmbeddingData,
+        url: str,
         session_id=None,
         buffer_address=None,
-        prefill_host=None,
-        embedding_port=None,
-        url=None,
     ):
         if get_disagg().encoder_transfer_backend == "mooncake":
             # Encode is synchronous, so mm_data was staged before /encode returned.
@@ -1993,27 +1968,18 @@ class MMEncoder:
             # Sibling ranks re-read mm_data here; meta_registry owns the release.
 
         # Send ack/data
-        if url is not None:
-            endpoint = NetworkAddress.parse(url).to_tcp()
-        else:
-            endpoint = NetworkAddress(prefill_host, embedding_port).to_tcp()
+        endpoint = NetworkAddress.parse(url).to_tcp()
         logger.info(f"{endpoint = }")
 
-        # Serialize data
-        if get_disagg().encoder_transfer_backend == "mooncake":
-            # Mooncake already pushed the embedding via RDMA;
-            new_mm_data = mm_data.copy_without_embedding()
-            serialized_data = pickle.dumps(new_mm_data)
-            buffer = None
-        else:
-            new_mm_data = mm_data.copy_without_embedding()
-            if new_mm_data.error_msg is not None:
-                buffer = None
-                serialized_data = pickle.dumps(new_mm_data)
-            else:
-                embedding_tensor = TensorWrapper(mm_data.embedding)
-                serialized_data = pickle.dumps(new_mm_data)
-                buffer = embedding_tensor.__buffer__()
+        # Only metadata crosses the control socket. Mooncake already wrote the embedding.
+        serialized_data = mm_data.encode_metadata()
+        buffer = None
+        if (
+            get_disagg().encoder_transfer_backend != "mooncake"
+            and mm_data.error_msg is None
+        ):
+            embedding_tensor = TensorWrapper(mm_data.embedding)
+            buffer = embedding_tensor.__buffer__()
 
         transfer_start = time.perf_counter()
         if self.transfer_backend == "zmq_to_scheduler" and url is not None:
@@ -2050,8 +2016,10 @@ class MMEncoder:
             # Queue sends in order under the lock, then wait for buffer
             # ownership independently so libzmq can pipeline the connection.
             try:
-                await _await_transfer_completion(
-                    asyncio.to_thread(tracker.wait, self.send_timeout),
+                await await_task_completion_on_cancel(
+                    asyncio.get_running_loop().run_in_executor(
+                        None, tracker.wait, self.send_timeout
+                    ),
                     f"ZMQ transfer for req_id={mm_data.req_id}",
                 )
             except Exception:
@@ -2088,7 +2056,7 @@ class MMEncoder:
             finally:
                 sock.close(linger=5000)
 
-        await _await_transfer_completion(
+        await await_task_completion_on_cancel(
             asyncio.get_running_loop().run_in_executor(self.executor, send_with_socket),
             f"ZMQ transfer for req_id={mm_data.req_id}",
         )
@@ -2109,8 +2077,11 @@ class MMEncoder:
         size: int,
     ) -> int:
         """Keep the send active until its blocking transfer stops using the MR."""
-        return await _await_transfer_completion(
-            asyncio.to_thread(
+        # Event-loop shutdown cancels all Tasks, including shielded Tasks.
+        # Await the executor Future directly to keep the MR live until completion.
+        return await await_task_completion_on_cancel(
+            asyncio.get_running_loop().run_in_executor(
+                None,
                 self.engine.transfer_sync,
                 session_id,
                 source_address,
@@ -2205,10 +2176,10 @@ class MMEncoder:
                 item_offset = item_end
                 token_offset += num_tokens
 
-            # transfer_sync bypasses CUDA streams, so GPU writes (forward and the
-            # per-request clones) must land before /send reads the buffers.
-            if keep_on_gpu and mm_embedding.is_cuda:
-                torch.cuda.current_stream(mm_embedding.device).synchronize()
+            # transfer_sync bypasses device streams, so device writes (forward and
+            # the per-request clones) must land before /send reads the buffers.
+            if keep_on_gpu and is_epd_accelerator(mm_embedding.device):
+                current_platform.synchronize()
             self._stage_embedding_batch(staged_embeddings)
             return results
         except BaseException:
@@ -2266,9 +2237,8 @@ class MMEncoder:
             )
             mm_embedding = await self._compute_embedding(ctx, keep_on_gpu=keep_on_gpu)
 
-            if self.profiler is not None:
-                for _ in requests:
-                    self.profiler.step()
+            for _ in requests:
+                self.profiler.step()
 
             return self._stage_embeddings(
                 ctx, requests, mm_embedding, keep_on_gpu=keep_on_gpu
@@ -2504,8 +2474,6 @@ async def run_encoder(
 async def _handle_encoder_worker_request(encoder: MMEncoder, request):
     if isinstance(request, ProfileReq):
         if request.req_type == ProfileReqType.START_PROFILE:
-            if encoder.profiler is None:
-                encoder.profiler = EncoderProfiler(encoder.rank)
             encoder.profiler.start(request)
         else:
             encoder.profiler.stop()
