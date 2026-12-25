@@ -628,6 +628,12 @@ register_op(
     spec.CUDA_ONLY,
     module="router_gemv",
 )
+register_op(
+    "gemm.router_gemm_bf16x3",
+    KernelBackend.CUTILE,
+    frozenset({CapabilityRequirement.cuda(min_sm=(9, 0), max_sm=(10, 9))}),
+    target="sglang.kernels.ops.gemm.router_gemm_cutile:router_gemm_bf16x3_cutile",
+)
 
 
 # Muse Spark on gfx950 (MI355X): Triton kernels the ROCm Muse Spark model and the aiter /
