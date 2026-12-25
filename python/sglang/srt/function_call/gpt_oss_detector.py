@@ -211,12 +211,8 @@ class GptOssDetector(BaseFormatDetector):
         full_function_name = match.group(1)
         json_content = match.group(2)
 
-        # Extract function name (last part after .)
-        function_name = (
-            full_function_name.split(".")[-1]
-            if "." in full_function_name
-            else full_function_name
-        )
+        # Tool names may contain dots, so only the namespace prefix is removed.
+        function_name = full_function_name.removeprefix("functions.")
 
         # Check if tool exists
         if function_name not in tool_indices:
