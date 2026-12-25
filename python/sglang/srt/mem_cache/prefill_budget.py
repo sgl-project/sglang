@@ -45,7 +45,10 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.mem_cache.allocation import retire_window
 from sglang.srt.mem_cache.allocator.swa import is_swa_req_ring
-from sglang.srt.mem_cache.base_prefix_cache import evictable_by_sub_pool
+from sglang.srt.mem_cache.base_prefix_cache import (
+    evictable_by_sub_pool,
+    tree_retirement_page_size,
+)
 from sglang.srt.mem_cache.capacity import reclaim_for_load_back
 from sglang.srt.mem_cache.kv.alloc.demand import (
     DemandPurpose,
@@ -56,6 +59,7 @@ from sglang.srt.mem_cache.kv.alloc.demand import (
     chunk_granule,
     demand_inputs,
     largest_fitting_chunk,
+    retained_window_tokens,
     running_window_pricing,
     window_retirement,
 )
@@ -649,10 +653,18 @@ class SWAPrefillBudget(PrefillBudget):
     ):
         if self.req_ring:
             return self.allocator.swa_ring_cost_tokens
+        window = self.tree_cache.sliding_window_size
+        tree_page = tree_retirement_page_size(self.tree_cache)
+        if tree_page is not None and window:
+            # Retiring whole tree pages keeps up to the retained window plus one
+            # tree page; the estimate adds one allocator page itself.
+            window = (
+                retained_window_tokens(window, tree_page) + tree_page - self.page_size
+            )
         return estimate_swa_kv_tokens(
             extend_input_len,
             max_new_tokens,
-            sliding_window_size=self.tree_cache.sliding_window_size,
+            sliding_window_size=window,
             page_size=self.page_size,
             allocation_limit=chunk_limit,
             host_hit_length=_single_window_tokens(window_host_hit_lengths),
