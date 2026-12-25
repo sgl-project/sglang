@@ -578,8 +578,6 @@ class _PostVerifyGraphs:
             # once, at the first dense sampled key: greedy, compact top-k and
             # shard-local bodies need no vocab-wide sampling scratch
             presize, self.presize = self.presize(slot), None
-            if not presize:
-                self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
         graph = torch.cuda.CUDAGraph()
         with graph_capture(stream=torch.cuda.current_stream()) as ctx:
             with torch.cuda.graph(
@@ -595,9 +593,12 @@ class _PostVerifyGraphs:
                     del scratch
                 reserved = _large_pool_reserved()
                 _copy_outputs(slot.outputs, self._body(slot))
-                if self.presize is None and _large_pool_reserved() > reserved:
-                    # e.g. a larger adaptive draft, or a padded sharded body's gather
-                    self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
+                grew = _large_pool_reserved() > reserved
+        # e.g. no presize, a larger adaptive draft, or a padded sharded body's gather
+        if self._max_states > _MAX_UNPRESIZED_POST_VERIFY_STATES and _on_any_tp_rank(
+            grew
+        ):
+            self._max_states = _MAX_UNPRESIZED_POST_VERIFY_STATES
         # Captured after the main graph in the same pool and replayed after it.
         commit_graph = torch.cuda.CUDAGraph()
         self._side_stream.wait_stream(torch.cuda.current_stream())
@@ -618,6 +619,20 @@ class _PostVerifyGraphs:
 
 def _large_pool_reserved() -> int:
     return torch.cuda.memory_stats()["reserved_bytes.large_pool.current"]
+
+
+def _on_any_tp_rank(flag: bool) -> bool:
+    """So every TP rank keeps one key bound: a key one rank captures and another runs
+    eagerly hangs the capture's collectives."""
+    from sglang.srt.runtime_context import get_parallel
+
+    if get_parallel().tp_size == 1:
+        return flag
+    flag = torch.tensor([flag], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        flag, op=torch.distributed.ReduceOp.MAX, group=get_parallel().tp_group.cpu_group
+    )
+    return bool(flag.item())
 
 
 def _copy_outputs(dsts: tuple, srcs: tuple) -> None:

@@ -716,6 +716,7 @@ class TestPresizedPoolHoldsLaterKeys(CustomTestCase):
             graphs._graphs.presize = None
         generator = torch.Generator(device="cuda").manual_seed(0)
         parallel = SimpleNamespace(
+            tp_size=1,
             tp_group=SimpleNamespace(world_size=1),
             attn_tp_group=SimpleNamespace(world_size=1),
         )
@@ -982,6 +983,9 @@ class TestRetainedOutputsSurviveTheNextReplay(CustomTestCase):
     def setUp(self):
         from sglang.srt.speculative.eagle_post_verify_graphs import _PostVerifyGraphs
 
+        publish(ServerArgs(model_path="dummy"), role="test")
+        self.addCleanup(reset_context)
+
         def body(slot):
             bs = slot.num_requests
             out = torch.empty(bs, dtype=torch.int32, device="cuda")
@@ -1109,6 +1113,7 @@ class TestAsyncHostCopyReadsItsOwnRound(CustomTestCase):
             spec_algorithm=SpeculativeAlgorithm.EAGLE,
         )
         parallel = SimpleNamespace(
+            tp_size=1,
             tp_group=SimpleNamespace(world_size=1),
             attn_tp_group=SimpleNamespace(world_size=1),
         )
