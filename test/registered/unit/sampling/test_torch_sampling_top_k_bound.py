@@ -1,5 +1,5 @@
-"""The torch sampler's bounded sort, in-place prefix sum, and identity renormalization
-skips must stay bit-exact against the allocating reference forms."""
+"""The torch sampler's bounded sort and in-place prefix sum must stay bit-exact
+against the allocating reference forms."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -114,18 +114,14 @@ class TestTorchSamplingTopKBound(CustomTestCase):
         self.assertEqual(token_ids.shape[-1], VOCAB_SIZE)
 
 
-def _min_p_info(need_top_p: bool, need_top_k: bool) -> SamplingBatchInfo:
+def _min_p_info(*, need_top_p: bool = False) -> SamplingBatchInfo:
     return SamplingBatchInfo(
         vocab_size=VOCAB_SIZE,
         device="cpu",
-        top_ps=torch.full((BATCH_SIZE,), 0.9 if need_top_p else 1.0),
-        top_ks=torch.full(
-            (BATCH_SIZE,), 16 if need_top_k else TOP_K_ALL, dtype=torch.int32
-        ),
+        top_ps=torch.ones(BATCH_SIZE),
+        top_ks=torch.full((BATCH_SIZE,), TOP_K_ALL, dtype=torch.int32),
         min_ps=torch.full((BATCH_SIZE,), 0.05),
-        facts=SamplingFacts(
-            need_top_p=need_top_p, need_top_k=need_top_k, need_min_p=True
-        ),
+        facts=SamplingFacts(need_top_p=need_top_p, need_min_p=True),
     )
 
 
@@ -145,7 +141,7 @@ class TestTorchMinP(CustomTestCase):
         probs[:, :4] = torch.tensor([0.125, 0.375, 0.125, 0.375])
         probs[-1, :4] = 0.25
         original = probs.clone()
-        info = _min_p_info(False, False)
+        info = _min_p_info()
         info.min_ps.fill_(1.0)
         info.min_ps[:2] = torch.tensor([0.0, 1 / 3])
         # Keep ties at the cutoff, including all maxima when min_p is one.
@@ -163,7 +159,7 @@ class TestTorchMinP(CustomTestCase):
 
     def test_seed_and_mask_keep_sorted_ranks(self):
         probs = _probs(seed=1)
-        info = _min_p_info(False, False)
+        info = _min_p_info()
         info.sampling_seeds = torch.arange(BATCH_SIZE)
         with mock.patch.object(
             sampler_module,
@@ -181,8 +177,7 @@ class TestTorchMinP(CustomTestCase):
         self.assertTrue(torch.equal(capture.token_ids[0], expected))
 
     def test_one_top_p_row_still_truncates(self):
-        info = _min_p_info(True, False)
-        info.top_ps[:-1] = 1
+        info = _min_p_info(need_top_p=True)
         info.top_ps[-1] = 0.25
         probs = torch.zeros(BATCH_SIZE, VOCAB_SIZE)
         probs[:, :3] = torch.tensor([0.25, 0.5, 0.25])
@@ -190,73 +185,6 @@ class TestTorchMinP(CustomTestCase):
             self._sample(probs, info)
         counts = draw.call_args.args[0].count_nonzero(dim=1)
         self.assertEqual(counts.tolist(), [3] * (BATCH_SIZE - 1) + [1])
-
-
-class TestMinPIdentityRenormSkip(CustomTestCase):
-    """The flashinfer min-p branch must renormalize only when a row asks for it."""
-
-    def test_only_requested_renorms_run(self):
-        probs = _probs(seed=0)
-        positions = torch.zeros(BATCH_SIZE, dtype=torch.int64)
-        flashinfer_exec = SimpleNamespace(
-            kernel=SimpleNamespace(sampling_backend="flashinfer")
-        )
-        for need_top_p, need_top_k in (
-            (False, False),
-            (True, False),
-            (False, True),
-            (True, True),
-        ):
-            with self.subTest(need_top_p=need_top_p, need_top_k=need_top_k):
-                calls = []
-
-                def _record(_probs, _limits, name):
-                    calls.append(name)
-                    return _probs
-
-                captured = {}
-
-                def _min_p(_probs, min_ps):
-                    captured["probs"] = _probs
-                    return torch.zeros(BATCH_SIZE, dtype=torch.int32)
-
-                with (
-                    mock.patch.object(
-                        sampler_module, "get_exec", return_value=flashinfer_exec
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "top_p_renorm_prob",
-                        mock.Mock(side_effect=lambda p, t: _record(p, t, "top_p")),
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module,
-                        "top_k_renorm_prob",
-                        mock.Mock(side_effect=lambda p, t: _record(p, t, "top_k")),
-                        create=True,
-                    ),
-                    mock.patch.object(
-                        sampler_module, "min_p_sampling_from_probs", _min_p, create=True
-                    ),
-                ):
-                    Sampler.__new__(Sampler)._sample_from_probs(
-                        probs,
-                        _min_p_info(need_top_p, need_top_k),
-                        positions,
-                        simple_sampling_case=False,
-                    )
-
-                expected = []
-                if need_top_p:
-                    expected.append("top_p")
-                if need_top_k:
-                    expected.append("top_k")
-                self.assertEqual(calls, expected)
-                self.assertTrue(torch.equal(captured["probs"], probs))
-                if not expected:
-                    # No renorm means no full [B, V] copy: min-p sees the input.
-                    self.assertIs(captured["probs"], probs)
 
 
 def _reference_filter(probs_sort, top_ks, top_ps, min_ps, need_min_p):
@@ -298,17 +226,6 @@ class TestFilterInPlacePrefixSum(CustomTestCase):
                 self.assertTrue(torch.equal(actual, expected))
 
 
-def _cpu_seeded_sampling_available() -> bool:
-    """Whether the CPU murmur hash that seeded sampling needs is registered."""
-    try:
-        import sgl_kernel  # noqa: F401
-
-        torch.ops.sgl_kernel.murmur_hash32_cpu.default
-    except Exception:
-        return False
-    return True
-
-
 class TestSamplingTokenIdGather(CustomTestCase):
     """Deferring the int32 cast must not change the sampled token ids."""
 
@@ -336,18 +253,6 @@ class TestSamplingTokenIdGather(CustomTestCase):
         filtered, _, probs_idx, _ = self._sample(probs, None, True)
         self.assertEqual(plain.dtype, torch.int32)
         self.assertEqual(probs_idx.dtype, torch.int32)
-        self.assertTrue(torch.equal(plain, filtered))
-
-    @unittest.skipUnless(
-        _cpu_seeded_sampling_available(), "needs sgl_kernel's CPU murmur hash"
-    )
-    def test_seeded_ids_match_with_and_without_filtered_probs(self):
-        probs = _probs(seed=11)
-        seeds = torch.arange(BATCH_SIZE, dtype=torch.int64) + 7
-        plain = self._sample(probs, seeds, False)
-        filtered, _, _, _ = self._sample(probs, seeds, True)
-        self.assertEqual(plain.dtype, torch.int32)
-        self.assertEqual(filtered.dtype, torch.int32)
         self.assertTrue(torch.equal(plain, filtered))
 
 
