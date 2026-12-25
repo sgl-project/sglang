@@ -1943,7 +1943,7 @@ class MQALayer(MqaAttentionBase):
         positions: torch.Tensor,
         q_out: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        q, _ = self._project_q_b(q)
+        q, _ = self._project_q_b(q) if _is_npu else self.wq_b(q)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if self.use_mega_attention:
             return q
@@ -2359,10 +2359,12 @@ class MQALayer(MqaAttentionBase):
                     self.q_norm.variance_epsilon,
                     e8m0=q_lora_e8m0,
                 )
-                q, _ = self._project_q_b(q_for_wqb)
+                q, _ = (
+                    self._project_q_b(q_for_wqb) if _is_npu else self.wq_b(q_for_wqb)
+                )
             else:
                 q_lora = self.q_norm(q_lora)
-                q, _ = self._project_q_b(q_lora)
+                q, _ = self._project_q_b(q_lora) if _is_npu else self.wq_b(q_lora)
 
             kv = (
                 qkv_a[..., self.q_lora_rank :]
@@ -2503,11 +2505,15 @@ class MQALayer(MqaAttentionBase):
                     self.q_norm.variance_epsilon,
                     e8m0=q_lora_e8m0,
                 )
-                q, _ = self._project_q_b(q_for_wqb)
+                q, _ = (
+                    self._project_q_b(q_for_wqb) if _is_npu else self.wq_b(q_for_wqb)
+                )
                 q_lora_quant = q_for_wqb
             else:
                 q_lora, q_for_wqb = self._normalize_q_lora(q_lora)
-                q, _ = self._project_q_b(q_for_wqb)
+                q, _ = (
+                    self._project_q_b(q_for_wqb) if _is_npu else self.wq_b(q_for_wqb)
+                )
 
             kv = (
                 qkv_a[..., self.q_lora_rank :]

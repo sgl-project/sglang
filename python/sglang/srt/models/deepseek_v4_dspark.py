@@ -197,7 +197,7 @@ class DSparkAttention(MqaAttentionBase):
     ) -> torch.Tensor:
         q, _ = self.wq_a(x)
         _, q_for_wqb = self._normalize_q_lora(q)
-        q, _ = self._project_q_b(q_for_wqb)
+        q, _ = self._project_q_b(q_for_wqb) if _is_npu else self.wq_b(q_for_wqb)
         q = q.view(-1, self.n_local_heads, self.head_dim)
         if _model_ops is not None:
             return _model_ops.rope.draft_query_rope(
