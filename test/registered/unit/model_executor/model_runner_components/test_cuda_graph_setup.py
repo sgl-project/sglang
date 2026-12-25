@@ -100,34 +100,35 @@ def test_cp_decode_dispatch_capture_buckets(
 @pytest.mark.parametrize("width", [1, 6])
 @pytest.mark.parametrize("gathered_buffer_required", [None, False, True])
 @pytest.mark.parametrize(
-    "arch,cp_size,dispatch,overrides,expected",
+    "arch,cp_size,mode,overrides,expected",
     [
         # V4 CP sets moe_dense_tp_size=1, so its decode runners report a
         # gathered buffer; with the dispatch active that gather spans one rank.
-        ("DeepseekV4ForCausalLM", 8, True, {}, {1: [1, 2, 4, 8], 6: [1, 2, 4, 8]}),
+        ("DeepseekV4ForCausalLM", 8, "tp", {}, {1: [1, 2, 4, 8], 6: [1, 2, 4, 8]}),
         (
             "DeepseekV4ForCausalLMDSpark",
             8,
-            True,
+            "tp",
             {},
             {1: [1, 2, 4, 8], 6: [1, 2, 4, 8]},
         ),
-        ("DeepseekV4ForCausalLM", 8, False, {}, {1: [8], 6: [4, 8]}),
+        ("DeepseekV4ForCausalLM", 8, None, {}, {1: [8], 6: [4, 8]}),
+        ("DeepseekV4ForCausalLM", 8, "dp", {}, {1: [8], 6: [4, 8]}),
         # The dispatch needs attn_cp_size == tp_size; at CP4 attention TP is 2,
         # so a gathered buffer keeps its attn_tp_size * cp_size alignment.
-        ("DeepseekV4ForCausalLM", 4, True, {}, {1: [4, 8], 6: [2, 4, 8]}),
-        ("DeepseekV4ForCausalLM", 8, True, {"enable_lora": True}, {1: [8], 6: [4, 8]}),
+        ("DeepseekV4ForCausalLM", 4, "tp", {}, {1: [4, 8], 6: [2, 4, 8]}),
+        ("DeepseekV4ForCausalLM", 8, "tp", {"enable_lora": True}, {1: [8], 6: [4, 8]}),
         (
             "DeepseekV4ForCausalLM",
             8,
-            True,
+            "tp",
             {"enable_layernorm_sp": True},
             {1: [8], 6: [4, 8]},
         ),
     ],
 )
 def test_cp_decode_dispatch_capture_buckets_deepseek_v4(
-    width, gathered_buffer_required, arch, cp_size, dispatch, overrides, expected
+    width, gathered_buffer_required, arch, cp_size, mode, overrides, expected
 ):
     from sglang.srt.layers.dp_attention import get_cuda_graph_batch_size_alignment
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
@@ -148,7 +149,7 @@ def test_cp_decode_dispatch_capture_buckets_deepseek_v4(
         tp_size=8,
         attn_cp_size=cp_size,
         enable_prefill_cp=True,
-        enable_cp_decode_attn_tp=dispatch,
+        cp_decode_attn_mode=mode,
         cp_strategy="interleave",
         moe_dense_tp_size=1,
         device="cuda",
