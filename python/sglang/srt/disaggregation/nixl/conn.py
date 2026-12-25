@@ -601,8 +601,16 @@ class NixlKVManager(StagingManagerMixin, CommonKVManager):
             )
 
     def _prepared_state_component_indices(self, backend: str) -> frozenset[int]:
-        if get_device().device != "cuda" or backend != "UCX":
+        if backend != "UCX":
             return frozenset()
+        if get_device().device != "cuda":
+            from sglang.srt.platforms import current_platform
+
+            if not (
+                current_platform.is_out_of_tree()
+                and current_platform.capabilities.supports_nixl_prepared_state
+            ):
+                return frozenset()
         if self.pp_size != 1 or self.attn_cp_size != 1 or self.dcp_size != 1:
             return frozenset()
         return frozenset(

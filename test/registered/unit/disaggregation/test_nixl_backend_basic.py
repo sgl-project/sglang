@@ -105,6 +105,67 @@ class FakeStagingAllocator:
     ALLOC_OVERSIZED = -2
 
 
+class TestNixlPreparedStateSupport(CustomTestCase):
+    def _indices(
+        self, device, *, oot=False, enabled=False, backend="UCX", pp=1, dcp=1, cp=1
+    ):
+        manager = NixlKVManager.__new__(NixlKVManager)
+        manager.pp_size = pp
+        manager.dcp_size = dcp
+        manager.attn_cp_size = cp
+        manager.kv_args = SimpleNamespace(
+            state_types=[StateType.DSA, StateType.SWA, StateType.MAMBA]
+        )
+        platform = SimpleNamespace(
+            is_out_of_tree=lambda: oot,
+            capabilities=SimpleNamespace(supports_nixl_prepared_state=enabled),
+        )
+        with (
+            patch(
+                "sglang.srt.disaggregation.nixl.conn.get_device",
+                return_value=SimpleNamespace(device=device),
+            ),
+            patch("sglang.srt.platforms._current_platform", platform),
+        ):
+            return manager._prepared_state_component_indices(backend)
+
+    def test_cuda_does_not_require_opt_in(self):
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                self.assertEqual(self._indices("cuda", enabled=enabled), {0, 1, 2})
+
+    def test_fast_paths_skip_platform_resolution(self):
+        manager = NixlKVManager.__new__(NixlKVManager)
+        manager.pp_size = manager.attn_cp_size = manager.dcp_size = 1
+        manager.kv_args = SimpleNamespace(state_types=[StateType.DSA])
+        with (
+            patch("sglang.srt.platforms._current_platform", None),
+            patch("sglang.srt.platforms._resolve_platform") as resolve,
+            patch("sglang.srt.disaggregation.nixl.conn.get_device") as device,
+        ):
+            self.assertEqual(
+                manager._prepared_state_component_indices("LIBFABRIC"), frozenset()
+            )
+            device.assert_not_called()
+            device.return_value = SimpleNamespace(device="cuda")
+            self.assertEqual(manager._prepared_state_component_indices("UCX"), {0})
+            resolve.assert_not_called()
+
+    def test_other_in_tree_devices_ignore_opt_in(self):
+        for device in ("xpu", "npu", "cpu", "hip"):
+            with self.subTest(device=device):
+                self.assertEqual(self._indices(device, enabled=True), frozenset())
+
+    def test_out_of_tree_requires_opt_in_and_supported_layout(self):
+        self.assertEqual(self._indices("custom", oot=True), frozenset())
+        self.assertEqual(self._indices("custom", oot=True, enabled=True), {0, 1, 2})
+        for args in (dict(backend="LIBFABRIC"), dict(pp=2), dict(dcp=2), dict(cp=2)):
+            with self.subTest(**args):
+                self.assertEqual(
+                    self._indices("custom", oot=True, enabled=True, **args), frozenset()
+                )
+
+
 class TestNixlEmptyStateTransfer(CustomTestCase):
     def _manager(self) -> NixlKVManager:
         mgr = object.__new__(NixlKVManager)

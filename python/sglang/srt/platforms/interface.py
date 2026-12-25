@@ -77,6 +77,10 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     through core's ``_build_mha_kv_pool``, so ``--prefill-only-disable-kv-cache``
     can swap in ``NoOpMHATokenToKVPool``. Read for out-of-tree platforms;
     in-tree devices qualify by construction.
+    ``supports_nixl_prepared_state``: only read for out-of-tree platforms.
+    CUDA already supports prepared state transfers. Opt in only if NIXL's
+    UCX backend can register device VRAM descriptors and prepare them with
+    ``prep_xfer_dlist``.
     """
 
     supports_triton: bool = False
@@ -87,6 +91,7 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     supports_megakernel: bool = False
     supports_flashinfer: bool = False
     prefill_only_noop_kv_pool: bool = False
+    supports_nixl_prepared_state: bool = False
 
 
 class SRTPlatform(DeviceMixin):
