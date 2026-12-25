@@ -32,9 +32,8 @@ on:
         default: false
 
 env:
-  # The CANN images a3/a5 PR jobs use; /rerun-test reads the a3 image from here.
+  # The CANN image a3 jobs install the PR into; /rerun-test reads it from here.
   NPU_A3_PR_IMAGE: swr.cn-southwest-2.myhuaweicloud.com/base_image/ascend-ci/cann:9.2.0-a3-ubuntu22.04-py3.12
-  NPU_A5_PR_IMAGE: swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:main-cann9.2.0-950
 
 concurrency:
   group: pr-test-npu-${{ inputs.coverage_mode == true && 'coverage-' || '' }}${{ inputs.ref || github.ref }}
@@ -128,14 +127,12 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       CANN_image_a3: ${{ steps.set-vars.outputs.CANN_image_a3 }}
-      CANN_image_a5: ${{ steps.set-vars.outputs.CANN_image_a5 }}
     steps:
       # When triggered by PR, no inputs parameters are used. The latest community code is tested by default.
       - name: Set image config
         id: set-vars
         run: |
           echo "CANN_image_a3=${NPU_A3_PR_IMAGE}" >> $GITHUB_OUTPUT
-          echo "CANN_image_a5=${NPU_A5_PR_IMAGE}" >> $GITHUB_OUTPUT
 
   # Stage-A gate: CPU-only unit tests. The NPU attention-backend UTs stub out
   # torch_npu / sgl_kernel_npu before importing, so a hosted runner suffices.
@@ -391,28 +388,6 @@ jobs:
       only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_16_npu_a3 }}
       use_coverage_runner: ${{ inputs.coverage_mode == true }}
     secrets: inherit
-
-  # A5 (arch35) extra block: tests registered nightly=True in the dedicated
-  # extra-b-test-4-npu-a5 suite. Runs the PR checkout via PYTHONPATH inside the
-  # prebuilt A5 image (same environment as nightly-acc-test-4-npu-a5).
-  extra-b-test-4-npu-a5:
-    needs: [check-changes, pr-gate, pr-gate-extra, set-image-config, recommend-tests-from-coverage]
-    if: >-
-      ${{ !failure() && !cancelled() &&
-      (inputs.coverage_mode == true || needs.check-changes.outputs.main_package == 'true') &&
-      needs.pr-gate-extra.outputs.opted-in != 'false' &&
-      needs.recommend-tests-from-coverage.outputs.should_run_extra_b_test_4_npu_a5 != 'false' }}
-    uses: ./.github/workflows/_npu-single-node-test-stage.yml
-    with:
-      ref: ${{ inputs.ref || '' }}
-      runner: linux-amd64-a5-4
-      image: ${{ needs.set-image-config.outputs.CANN_image_a5 }}
-      test_type: 'accuracy'
-      test_suite: extra-b-test-4-npu-a5
-      collect_nightly_tests: true
-      partitions: '{"size":1,"arr":[0]}'
-      test_timeout_minutes: '10'
-      only_tests: ${{ needs.recommend-tests-from-coverage.outputs.only_tests_extra_b_test_4_npu_a5 }}
 
   multimodal-gen-test-1-npu-a3:
     needs:
@@ -857,8 +832,6 @@ jobs:
       should_run_extra_c_perf_test_2_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_perf_test_2_npu_a3 }}
       only_tests_extra_c_perf_test_16_npu_a3: ${{ steps.bucket-tests.outputs.only_tests_extra_c_perf_test_16_npu_a3 }}
       should_run_extra_c_perf_test_16_npu_a3: ${{ steps.bucket-tests.outputs.should_run_extra_c_perf_test_16_npu_a3 }}
-      only_tests_extra_b_test_4_npu_a5: ${{ steps.bucket-tests.outputs.only_tests_extra_b_test_4_npu_a5 }}
-      should_run_extra_b_test_4_npu_a5: ${{ steps.bucket-tests.outputs.should_run_extra_b_test_4_npu_a5 }}
       # Diffusion jobs keep their own gate: the safety gate can force a full
       # run while precision mode is on.
       extra_should_run_multimodal_gen_test_1_npu_a3: ${{ steps.bucket-tests.outputs.extra_should_run_multimodal_gen_test_1_npu_a3 }}
@@ -925,15 +898,6 @@ jobs:
           source-dir: ${{ github.workspace }}/outputs/covstub
           map-file: ${{ github.workspace }}/test_case_map.json
 
-      # Temporarily run only the registered test files changed by this PR.
-      # Cleared recommendations keep precision mode on, while bucketing still
-      # adds every changed registered test file to its suite bucket.
-      - name: Limit PR run to submitted test files
-        if: ${{ !cancelled() }}
-        run: |
-          : > recommended_pytest_paths.txt
-          echo "Temporarily ignoring coverage recommendations; only changed registered test files will be selected."
-
       - name: Export changed-file list for bucketing
         continue-on-error: true
         if: ${{ !cancelled() }}
@@ -978,7 +942,7 @@ jobs:
           python3 scripts/ci/npu/precise-test/bucket_recommended_tests.py \
             --recommended recommended_pytest_paths.txt \
             --changed-files pr_changed_files.txt \
-            --suites "extra-b-test-1-npu-a3,extra-b-test-2-npu-a3,extra-b-test-4-npu-a3,extra-b-test-8-npu-a3,extra-b-test-16-npu-a3,extra-b-test-4-npu-a5,extra-c-acc-test-2-npu-a3,extra-c-acc-test-16-npu-a3,extra-c-perf-test-2-npu-a3,extra-c-perf-test-16-npu-a3" \
+            --suites "extra-b-test-1-npu-a3,extra-b-test-2-npu-a3,extra-b-test-4-npu-a3,extra-b-test-8-npu-a3,extra-b-test-16-npu-a3,extra-c-acc-test-2-npu-a3,extra-c-acc-test-16-npu-a3,extra-c-perf-test-2-npu-a3,extra-c-perf-test-16-npu-a3" \
             --key-path-suites "extra-b-test-1-npu-a3,extra-b-test-2-npu-a3,extra-b-test-4-npu-a3" \
             --always-full-suites "extra-a-test-npu" \
             --extra-enabled "${{ needs.pr-gate-extra.outputs.opted-in == 'true' }}" \
@@ -1031,7 +995,6 @@ jobs:
         extra-b-test-4-npu-a3,
         extra-b-test-8-npu-a3,
         extra-b-test-16-npu-a3,
-        extra-b-test-4-npu-a5,
 
         multimodal-gen-test-1-npu-a3,
         multimodal-gen-test-4-npu-a3,
@@ -1509,7 +1472,6 @@ jobs:
         extra-b-test-4-npu-a3,
         extra-b-test-8-npu-a3,
         extra-b-test-16-npu-a3,
-        extra-b-test-4-npu-a5,
         sgl-router-build-aarch64,
 
         multimodal-gen-test-1-npu-a3,
