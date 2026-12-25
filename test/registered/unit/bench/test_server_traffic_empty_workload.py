@@ -1,0 +1,47 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock
+
+from sglang.benchmark import server_traffic
+from sglang.benchmark.datasets.sharegpt import sample_sharegpt_requests
+from sglang.benchmark.traffic_args import TrafficArgs
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestBenchServingEmptyWorkload(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_workload_reports_the_dataset(self):
+        tokenizer = Mock()
+        tokenizer.encode.return_value = [1, 2]
+        with tempfile.TemporaryDirectory() as directory:
+            dataset = Path(directory) / "sharegpt.json"
+            dataset.write_text(
+                json.dumps([{"conversations": [{"value": "Hi"}, {"value": "Hello"}]}]),
+                encoding="utf-8",
+            )
+            requests = sample_sharegpt_requests(
+                str(dataset), num_requests=1, tokenizer=tokenizer, context_len=3
+            )
+        self.assertEqual(requests, [])
+
+        for dataset_name in ("sharegpt", "mooncake"):
+            with (
+                self.subTest(dataset=dataset_name),
+                self.assertRaisesRegex(ValueError, f"No requests.*{dataset_name}"),
+            ):
+                await server_traffic.benchmark(
+                    api_url="",
+                    base_url="",
+                    model_id="dummy",
+                    tokenizer=tokenizer,
+                    input_requests=requests,
+                    extra_request_body={},
+                    args=TrafficArgs(dataset_name=dataset_name, warmup_requests=0),
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()
