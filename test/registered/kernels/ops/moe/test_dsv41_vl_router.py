@@ -14,7 +14,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=10, stage="base-b-kernel-unit", runner_config="1-gpu-large")
 # backend-specific: ROCm takes the same fused path, compiled by the HIP Triton backend.
-register_amd_ci(est_time=10, stage="jit-kernel-unit", runner_config="amd")
+register_amd_ci(est_time=10, suite="base-a-jit-kernel-unit-test-amd")
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 NUM_EXPERTS = 384
