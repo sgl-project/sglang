@@ -108,6 +108,7 @@ GROUP_STAMPS = {
     "moe_dp_group": "_MOE_DP",
     "moe_tp_group": "_MOE_TP",
     "attn_tp_group": "_ATTN_TP",
+    "dp_lane_group": "_DP_LANE",
     "attn_cp_group": "_ATTN_CP",
     "shared_experts_tp_group": "_SHARED_EXPERTS_TP",
     "lm_head_vp_group": "_LM_HEAD_VP",
@@ -123,6 +124,29 @@ class _IsolatedOverrides(CustomTestCase):
         p = get_parallel()
         self._saved_overrides = dict(p._overrides)
         p._overrides.clear()
+
+    def _clear_parallel_stamp(self):
+        parallel = get_parallel()
+        self._saved_derived = dict(parallel._stamp)
+        parallel.clear_stamp()
+        self.addCleanup(
+            lambda: (
+                parallel.clear_stamp(),
+                parallel.override_permanently(**self._saved_derived),
+            )
+        )
+
+    def _isolate_runtime_context(self):
+        parallel = get_parallel()
+        self._saved_stamp = dict(parallel._stamp)
+        self.addCleanup(
+            lambda: (
+                parallel.clear_stamp(),
+                parallel.override_permanently(**self._saved_stamp),
+            )
+        )
+        reset_context()
+        self.addCleanup(reset_context)
 
     def tearDown(self):
         p = get_parallel()
@@ -180,16 +204,7 @@ class TestSpawnIdentities(_IsolatedOverrides):
 
     def setUp(self):
         super().setUp()
-        parallel = get_parallel()
-        self._saved_stamp = dict(parallel._stamp)
-        self.addCleanup(
-            lambda: (
-                parallel.clear_stamp(),
-                parallel.override_permanently(**self._saved_stamp),
-            )
-        )
-        reset_context()
-        self.addCleanup(reset_context)
+        self._isolate_runtime_context()
 
     def test_one_rank_fixes_the_rest(self):
         publish(
@@ -250,16 +265,7 @@ class TestAttentionRanksComeFromPublish(_IsolatedOverrides):
 
     def setUp(self):
         super().setUp()
-        parallel = get_parallel()
-        self._saved_stamp = dict(parallel._stamp)
-        self.addCleanup(
-            lambda: (
-                parallel.clear_stamp(),
-                parallel.override_permanently(**self._saved_stamp),
-            )
-        )
-        reset_context()
-        self.addCleanup(reset_context)
+        self._isolate_runtime_context()
 
     def test_it_matches_the_topology_init_for_every_shape(self):
         from sglang.srt.layers.dp_attention import compute_dp_attention_world_info
@@ -318,15 +324,7 @@ class TestStampedRanks(_IsolatedOverrides):
 
     def setUp(self):
         super().setUp()
-        parallel = get_parallel()
-        self._saved_derived = dict(parallel._stamp)
-        parallel.clear_stamp()
-        self.addCleanup(
-            lambda: (
-                parallel.clear_stamp(),
-                parallel.override_permanently(**self._saved_derived),
-            )
-        )
+        self._clear_parallel_stamp()
 
     def test_the_stamp_is_the_answer(self):
         parallel = get_parallel()
@@ -455,16 +453,7 @@ class TestReadsWithoutAPublishedConfig(_IsolatedOverrides):
 
     def setUp(self):
         super().setUp()
-        parallel = get_parallel()
-        self._saved_stamp = dict(parallel._stamp)
-        self.addCleanup(
-            lambda: (
-                parallel.clear_stamp(),
-                parallel.override_permanently(**self._saved_stamp),
-            )
-        )
-        reset_context()
-        self.addCleanup(reset_context)
+        self._isolate_runtime_context()
 
     def test_a_stamped_width_reads_with_nothing_published(self):
         parallel = get_parallel()
@@ -1737,8 +1726,7 @@ class TestAdaptiveDraftBoundLifecycle(_IsolatedServerArgs):
             json.dump({"1": {"candidate_steps": steps}}, handle)
         return path
 
-    def test_republishing_recomputes_the_bound(self):
-        path = self._write_config([2])
+    def _publish_config(self, path):
         get_context().set_server_args(
             _FakeResolvedArgs(
                 speculative_num_draft_tokens=3,
@@ -1746,40 +1734,26 @@ class TestAdaptiveDraftBoundLifecycle(_IsolatedServerArgs):
                 speculative_adaptive_config=path,
             )
         )
+
+    def test_republishing_recomputes_the_bound(self):
+        path = self._write_config([2])
+        self._publish_config(path)
         self.assertEqual(max_speculative_num_draft_tokens(), 3)
 
         with open(path, "w") as handle:
             json.dump({"1": {"candidate_steps": [4]}}, handle)
         # The new publication must not retain the previous capacity.
-        get_context().set_server_args(
-            _FakeResolvedArgs(
-                speculative_num_draft_tokens=3,
-                speculative_adaptive=True,
-                speculative_adaptive_config=path,
-            )
-        )
+        self._publish_config(path)
         self.assertEqual(max_speculative_num_draft_tokens(), 5)
 
     def test_reset_clears_the_bound(self):
         path = self._write_config([2])
-        get_context().set_server_args(
-            _FakeResolvedArgs(
-                speculative_num_draft_tokens=3,
-                speculative_adaptive=True,
-                speculative_adaptive_config=path,
-            )
-        )
+        self._publish_config(path)
         self.assertEqual(max_speculative_num_draft_tokens(), 3)
         reset_context()
         with open(path, "w") as handle:
             json.dump({"1": {"candidate_steps": [6]}}, handle)
-        get_context().set_server_args(
-            _FakeResolvedArgs(
-                speculative_num_draft_tokens=3,
-                speculative_adaptive=True,
-                speculative_adaptive_config=path,
-            )
-        )
+        self._publish_config(path)
         self.assertEqual(max_speculative_num_draft_tokens(), 7)
 
 
@@ -1811,15 +1785,7 @@ class TestDerivedWidths(_IsolatedOverrides):
 
     def setUp(self):
         super().setUp()
-        parallel = get_parallel()
-        self._saved_derived = dict(parallel._stamp)
-        parallel.clear_stamp()
-        self.addCleanup(
-            lambda: (
-                parallel.clear_stamp(),
-                parallel.override_permanently(**self._saved_derived),
-            )
-        )
+        self._clear_parallel_stamp()
 
     def test_the_published_configuration_decides_the_widths(self):
         """The quotients are computed once, at publish, from the leaves.
@@ -2034,6 +2000,7 @@ class TestDerivedWidths(_IsolatedOverrides):
         ):
             mock_world_group.return_value = Mock(device_group=Mock(), local_rank=0)
             parallel_state.initialize_model_parallel()
+            self.assertIsNone(get_parallel().dp_lane_group)
             for name, global_name in GROUP_STAMPS.items():
                 built = getattr(parallel_state, global_name)
                 if built is not None:
@@ -2487,19 +2454,24 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
         group.rank_in_group = rank
         return group
 
-    def test_the_tensor_swap_states_the_draft_has_no_attention_replica(self):
-        from sglang.srt.distributed import parallel_state
-
+    def _publish_tp_group(self, attn_dp_size):
         reset_context()
         self.addCleanup(reset_context)
         publish(
-            ServerArgs(model_path="dummy", tp_size=4, attn_dp_size=2),
+            ServerArgs(model_path="dummy", tp_size=4, attn_dp_size=attn_dp_size),
             role="scheduler",
             ranks=SpawnRanks(world_rank=0, dp_rank=0),
         )
+
+    def test_the_tensor_swap_states_the_draft_has_no_attention_replica(self):
+        from sglang.srt.distributed import parallel_state
+
+        self._publish_tp_group(attn_dp_size=2)
         self.assertEqual(get_parallel().attn_dp_size, 2)
         self.assertEqual(get_parallel().attn_tp_size, 2)
 
+        lane = self._group(world_size=2, rank=0)
+        get_parallel().override_permanently(dp_lane_group=lane)
         group = self._group(world_size=2, rank=1)
         with parallel_state.patch_tensor_parallel_group(group, owns_attention=True):
             parallel = get_parallel()
@@ -2510,6 +2482,7 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
             self.assertEqual(parallel.attn_dp_rank, 0)
             self.assertEqual(parallel.attn_cp_size, 1)
             self.assertEqual(parallel.attn_cp_rank, 0)
+            self.assertIsNone(parallel.dp_lane_group)
             # The scope leaves the deployment's DP rank count alone.
             self.assertEqual(parallel.num_dp_ranks, 2)
             self.assertEqual(
@@ -2518,17 +2491,12 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
             )
         self.assertEqual(get_parallel().attn_dp_size, 2)
         self.assertEqual(get_parallel().num_dp_ranks, 2)
+        self.assertIs(get_parallel().dp_lane_group, lane)
 
     def test_a_full_width_swap_leaves_the_attention_layout_alone(self):
         from sglang.srt.distributed import parallel_state
 
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(
-            ServerArgs(model_path="dummy", tp_size=4, attn_dp_size=2),
-            role="scheduler",
-            ranks=SpawnRanks(world_rank=0, dp_rank=0),
-        )
+        self._publish_tp_group(attn_dp_size=2)
         whole_tp = self._group(world_size=4, rank=0)
         with patch.object(parallel_state, "_TP", whole_tp):
             with parallel_state.patch_tensor_parallel_group(
@@ -2546,13 +2514,7 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
         from sglang.srt.distributed import parallel_state
         from sglang.srt.layers.dp_attention import dp_gather_slot, dp_gather_width
 
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(
-            ServerArgs(model_path="dummy", tp_size=4, attn_dp_size=4),
-            role="scheduler",
-            ranks=SpawnRanks(world_rank=0, dp_rank=0),
-        )
+        self._publish_tp_group(attn_dp_size=4)
         group = self._group(world_size=1, rank=0)
         with (
             get_flags().dp.override(enabled=True),
@@ -2571,13 +2533,7 @@ class TestWhoAnswersDuringADraftScope(CustomTestCase):
         """A rank in slot 2 of a four-replica gather, inside a draft scope."""
         from sglang.srt.distributed import parallel_state
 
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(
-            ServerArgs(model_path="dummy", tp_size=4, attn_dp_size=4),
-            role="scheduler",
-            ranks=SpawnRanks(world_rank=0, dp_rank=0),
-        )
+        self._publish_tp_group(attn_dp_size=4)
         group = self._group(world_size=1, rank=0)
         outer = [
             get_flags().dp.override(enabled=True),

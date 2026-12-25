@@ -110,6 +110,8 @@ JoyEcho SP currently targets **Ulysses-only** parallelism (`ulysses_degree=2`, `
 | Guidance scale | 1.0 |
 | Seed | 12345 |
 
+Choose `8k + 1` frames to get the requested duration. For example, `--num-frames 128` rounds down to 121 frames. Both video and audio use the adjusted count.
+
 ### 4.2 Single-shot text-to-video
 
 ```bash

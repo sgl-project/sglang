@@ -13,9 +13,8 @@ Example usage:
 import os
 import unittest
 
+from sglang.test.amd.server_batch import check_server_batch, setup_server_batch
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.nightly_bench_utils import generate_simple_markdown_report
-from sglang.test.nightly_utils import NightlyBenchmarkRunner
 from sglang.test.test_utils import DEFAULT_URL_FOR_TEST, _parse_int_list_env
 
 register_amd_ci(
@@ -68,48 +67,17 @@ class TestNightlyMiniMaxM25Performance(unittest.TestCase):
             },
         }
 
-        cls.runner = NightlyBenchmarkRunner(RESULT_DIR, cls.__name__, cls.base_url)
-        cls.runner.setup_result_directory()
-        cls.runner.full_report = f"## {cls.__name__}\n"
+        setup_server_batch(cls, RESULT_DIR)
 
     def test_bench_minimax_m25(self):
         """Run benchmark for MiniMax-M2.5."""
-        old_env = {}
-        for key, value in self.model_config.get("env_vars", {}).items():
-            old_env[key] = os.environ.get(key)
-            os.environ[key] = value
-            print(f"Setting env: {key}={value}")
-
-        try:
-            result_tuple = self.runner.run_benchmark_for_model(
-                model_path=self.model_config["model_path"],
-                batch_sizes=self.batch_sizes,
-                input_lens=self.input_lens,
-                output_lens=self.output_lens,
-                other_args=self.model_config["other_args"],
-                variant=self.model_config["name"],
-                extra_bench_args=["--trust-remote-code"],
-                timeout=5400,
-            )
-            results = result_tuple[0]
-            success = result_tuple[1]
-
-            if results:
-                self.runner.full_report += (
-                    generate_simple_markdown_report(
-                        results, default_gpu_config="MI325", guard_itl=False
-                    )
-                    + "\n"
-                )
-
-            self.assertTrue(success, "Benchmark failed for MiniMax-M2.5")
-        finally:
-            for key, value in old_env.items():
-                if value is None:
-                    os.environ.pop(key, None)
-                else:
-                    os.environ[key] = value
-            self.runner.write_final_report()
+        check_server_batch(
+            self,
+            "Benchmark failed for MiniMax-M2.5",
+            timeout=5400,
+            default_gpu_config="MI325",
+            log_env=True,
+        )
 
 
 if __name__ == "__main__":

@@ -429,7 +429,7 @@ class TemplateManager:
 
             # Handle dict templates (multiple named templates)
             if isinstance(template, dict):
-                return self._select_named_template(template, tokenizer_manager)
+                return self._select_named_template(template)
 
             # Single string template
             return template
@@ -438,9 +438,7 @@ class TemplateManager:
             logger.warning(f"Error getting chat template: {e}")
             return None
 
-    def _select_named_template(
-        self, templates: Dict[str, str], tokenizer_manager: TokenizerManager
-    ) -> str:
+    def _select_named_template(self, templates: Dict[str, str]) -> str:
         if not templates:
             raise ValueError("Empty templates dict provided")
 

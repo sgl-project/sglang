@@ -30,12 +30,20 @@ from sglang.srt.runtime_context import (
     derive_attn_tp_size,
     get_platform,
 )
-from sglang.srt.utils.device import is_gfx95_supported, is_npu
+from sglang.srt.utils.device import is_gfx95_supported, is_gfx1250_supported, is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
 
 logger = logging.getLogger(__name__)
+
+
+def _is_npu_arch35() -> bool:
+    if not get_platform().is_npu:
+        return False
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+
+    return is_npu_arch35()
 
 
 def _attention_is_tensor_parallel(cfg) -> bool:
@@ -133,18 +141,6 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     """Apply DeepSeek V4 environment defaults, request limits, and validation."""
     cfg = resolving_view(server_args)
 
-    # FlashMLA sparse prefill (SGLANG_OPT_FLASHMLA_SPARSE_PREFILL, default on)
-    # currently returns incorrect output for DeepSeek-V4-Flash on ROCm/HIP
-    # (MI355X), which breaks the disaggregation nightly. Keep the previous
-    # (dense prefill) behavior on ROCm until the sparse kernel is validated
-    # there;
-    if get_platform().is_hip and not envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.is_set():
-        logger.warning(
-            "Disabling SGLANG_OPT_FLASHMLA_SPARSE_PREFILL by default on ROCm/HIP "
-            f"for {model_arch}; set it explicitly to override."
-        )
-        envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.set(False)
-
     # The kv-cache dtype default moved to the resolution pipeline
     # (arg_groups/overrides.py: _deepseek_v4_kv_cache_dtype), invoked here at
     # its legacy slot.
@@ -152,11 +148,35 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
     run_post_process_pass(server_args, _deepseek_v4_kv_cache_dtype)
     _resolve_engram_config(server_args)
 
+    # Resolve before constructing the layers: fusion hides wq_a and wkv from
+    # LoRA's later module scan, and Mega packs the attention projections.
+    attention_lora = False
+    hf_config = model_config_of(server_args).hf_config
+    if hf_config.model_type == "deepseek_v41" and (
+        cfg.enable_lora or (cfg.enable_lora is None and cfg.lora_paths)
+    ):
+        from sglang.srt.arg_groups.lora_hook import resolve_lora_targets
+        from sglang.srt.lora.lora_config import DSV41_ATTN_LORA_NAMES
+
+        targets = resolve_lora_targets(cfg, hf_config)
+        attention_lora = "all" in targets or not targets.isdisjoint(
+            DSV41_ATTN_LORA_NAMES
+        )
+        declare_resolution(
+            server_args,
+            "apply_deepseek_v4_defaults",
+            dsv41_lora_can_fuse_wqa_wkv=targets.isdisjoint(
+                {"all", "self_attn.wq_a", "self_attn.wkv"}
+            ),
+        )
+
     if cfg.dsv4_attn_backend == "auto":
         declare_resolution(
             server_args,
             "apply_deepseek_v4_defaults",
-            dsv4_attn_backend=_default_dsv4_attention_backend(server_args),
+            dsv4_attn_backend="flashmla"
+            if attention_lora
+            else _default_dsv4_attention_backend(server_args),
         )
 
     if cfg.dsv4_attn_backend == "flashmla_mega":
@@ -292,13 +312,6 @@ def validate_deepseek_v4_cp(server_args: ServerArgs) -> None:
             f"DeepSeekV4 CP supports moe_a2a_backend in {supported_a2a_backends}, "
             f"got {cfg.moe_a2a_backend!r}."
         )
-    if model_config_of(server_args).hf_config.model_type != "deepseek_v41":
-        # The CP-aware sparse prefill chunk cache is validated on V4.1 only.
-        logger.warning(
-            "Disabling SGLANG_OPT_FLASHMLA_SPARSE_PREFILL because DeepSeekV4 "
-            "context parallelism is enabled."
-        )
-        envs.SGLANG_OPT_FLASHMLA_SPARSE_PREFILL.set(False)
     logger.warning(
         f"Enable Context Parallel for DeepSeekV4, "
         f"strategy={cfg.cp_strategy}, "
@@ -339,6 +352,13 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 "--enable-encoder-swa-bounded-replay requires DeepSeek-V4.1"
             )
         return
+    # Engram gathers IDs over CP before reducing embeddings over the full TP group.
+    if is_npu() and cfg.enable_prefill_cp and cfg.attn_dp_size != 1:
+        raise ValueError(
+            "DeepSeek-V4.1 prefill CP on NPU requires --attn-dp-size 1 "
+            f"(got {cfg.attn_dp_size}). Disable --enable-prefill-cp "
+            "to use multiple attention DP replicas."
+        )
     if (
         cfg.dsv4_attn_backend == "trtllm"
         and cfg.cuda_graph_config.prefill.backend
@@ -348,13 +368,16 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
             "DeepSeek-V4.1 TRT-LLM requires --cuda-graph-backend-prefill "
             "disabled or breakable"
         )
+    # This hook runs before check_lora_server_args enables LoRA for --lora-paths.
+    lora = cfg.enable_lora or (cfg.enable_lora is None and bool(cfg.lora_paths))
     if cfg.enable_encoder_swa_bounded_replay:
         incompatible = (
             (
-                "hardware other than CUDA or gfx950",
+                "hardware other than CUDA, gfx950, or Ascend 950",
                 not (
                     get_platform().is_cuda
                     or (get_platform().is_hip and is_gfx95_supported())
+                    or _is_npu_arch35()
                 ),
             ),
             (
@@ -381,7 +404,7 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.disaggregation_mode == "prefill" and get_platform().is_hip,
             ),
             ("mixed prefill/decode", cfg.enable_mixed_chunk),
-            ("LoRA", cfg.enable_lora),
+            ("LoRA", lora),
             ("radix sessions", cfg.enable_session_radix_cache),
         )
         for feature, enabled in incompatible:
@@ -445,6 +468,14 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
 
     incompatible = (
         (
+            "LoRA without --lora-backend triton_v2",
+            lora and cfg.lora_backend != "triton_v2",
+        ),
+        (
+            "LoRA with prefill CP",
+            lora and (cfg.enable_prefill_cp or cfg.attn_cp_size != 1),
+        ),
+        (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
             and cfg.cuda_graph_config.prefill.backend != Backend.DISABLED,
@@ -461,10 +492,25 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
                 cfg.attn_dp_size == cfg.tp_size
                 and cfg.attn_cp_size == 1
                 and (
-                    (get_platform().is_hip and cfg.moe_a2a_backend == "none")
+                    get_platform().is_cuda or get_platform().is_hip or _is_npu_arch35()
+                )
+                and (
+                    cfg.moe_a2a_backend == "none"
                     or (
                         get_platform().is_cuda
-                        and cfg.moe_a2a_backend in ("none", "megamoe")
+                        # Both MegaMoE backends route each rank's own tail rows.
+                        and cfg.moe_a2a_backend in ("megamoe", "flashinfer_megamoe")
+                    )
+                    # On ROCm aiter MegaMoEv2 gathers every DP count; MegaMoEGfx1250
+                    # does not.
+                    or (
+                        get_platform().is_hip
+                        and cfg.moe_a2a_backend == "megamoe"
+                        and not is_gfx1250_supported()
+                    )
+                    or (
+                        _is_npu_arch35()
+                        and cfg.moe_a2a_backend in ("deepep", "ascend_ops")
                     )
                 )
             ),

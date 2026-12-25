@@ -54,7 +54,7 @@ Current supported optimization options are listed in the [SGLang diffusion suppo
 
 - `--vae-path`: Path to a custom VAE model or HuggingFace model ID. If not specified, the VAE will be loaded from the main model path.
 - `--num-gpus {NUM_GPUS}`: Number of GPUs to use.
-- `--tp-size {TP_SIZE}`: Tensor parallelism size (for the encoder/DiT; keep \(\leq 1\) if relying heavily on CPU offload).
+- `--tp-size {TP_SIZE}`: Tensor parallelism size (for the encoder/DiT; keep $\leq 1$ if relying heavily on CPU offload).
 - `--sp-degree {SP_SIZE}`: Sequence parallelism degree.
 - `--ulysses-degree {ULYSSES_DEGREE}`: Degree of DeepSpeed-Ulysses-style SP in USP.
 - `--ring-degree {RING_DEGREE}`: Degree of ring attention-style SP in USP.

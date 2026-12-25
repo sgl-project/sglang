@@ -52,14 +52,15 @@ pub use parser::{
 };
 #[cfg(feature = "render")]
 pub use render::{
-    ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, OneOrMany, TemplateArgs,
-    TemplateError, ThinkingTemplates, continues_final_message, extract_images, extract_videos,
+    ChatFormatter, ChatFormatterOptions, DeepSeekTokenizer, EncodedPrompt, MediaKind,
+    MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, TemplateArgs, TemplateError,
+    ThinkingTemplates, continues_final_message, extract_images, extract_videos,
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
-pub use think::ReasoningOptions;
+pub use think::{ReasoningOptions, continuation_in_reasoning};
 #[cfg(feature = "tokenizer")]
-pub use tokenizer::{DynamoTokenizer, TextTokenizer, load_tokenizer};
+pub use tokenizer::{DynamoTokenizer, TextTokenizer, TokenizerBackend, load_tokenizer};
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use tool_call::tool_call_id;
 
