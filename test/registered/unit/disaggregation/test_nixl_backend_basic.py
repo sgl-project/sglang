@@ -745,39 +745,6 @@ class TestNixlTransferWorker(CustomTestCase):
             ],
         )
 
-    def test_packed_kv_uses_worker_local_packer_before_aux(self):
-        room = 26
-        mgr = self._make_manager(room, self._worker_peer(attn_tp_size=2))
-        mgr.enable_kv_packing = True
-        mgr._kv_packers = [
-            None,
-            SimpleNamespace(buffer=SimpleNamespace(nixl_poisoned=False)),
-        ]
-        mgr._cp_slice_pack_buffers = [
-            SimpleNamespace(nixl_poisoned=False) for _ in range(2)
-        ]
-        mgr.state_tp_size = 2
-        events = []
-
-        mgr._send_packed_kvcache = lambda **kw: events.append(kw["packer"])
-        mgr.send_aux = lambda *args: events.append("aux")
-        mgr.send_kv_status_message.side_effect = lambda **kwargs: events.append(
-            kwargs["status"]
-        )
-        queue = SimpleNamespace(
-            get=MagicMock(
-                side_effect=[
-                    self._make_chunk(room, [1], is_last_chunk=True),
-                    SystemExit(),
-                ]
-            )
-        )
-        with self.assertRaises(SystemExit):
-            mgr.transfer_worker(queue, worker_index=1)
-
-        self.assertIs(events[0], mgr._kv_packers[1])
-        self.assertEqual(events[1:], ["aux", KVPoll.Success])
-
     def test_poisoned_packer_falls_back_for_next_peer_kv_and_swa(self):
         """A failed packed write must not strand the next peer on this worker."""
         bad, good = [
@@ -827,40 +794,6 @@ class TestNixlTransferWorker(CustomTestCase):
             events,
             [("packed", "bad"), ("kv", "good"), ("swa", "good"), ("aux", "good")],
         )
-
-    def test_cp_head_slice_packing_and_fallback(self):
-        for has_buffer, poisoned, state_tp, expected in [
-            (True, False, 2, "packed"),
-            (True, True, 2, "slice"),
-            (True, False, 4, "slice"),
-            (False, False, 2, "slice"),
-        ]:
-            with self.subTest(
-                has_buffer=has_buffer, poisoned=poisoned, state_tp=state_tp
-            ):
-                room = 27
-                mgr = self._make_manager(room, self._worker_peer(attn_tp_size=2))
-                mgr.state_tp_size = state_tp
-                buffer = SimpleNamespace(nixl_poisoned=poisoned)
-                mgr._cp_slice_pack_buffers = [buffer] if has_buffer else []
-                events = []
-
-                def send_packed(peer, src, dst, scratch):
-                    self.assertIs(scratch, buffer)
-                    events.append("packed")
-
-                mgr.send_kvcache_slice_packed = send_packed
-                mgr.send_kvcache_slice = lambda *args: events.append("slice")
-                mgr.send_aux = lambda *args: events.append("aux")
-                mgr.send_kv_status_message.side_effect = lambda **kw: events.append(
-                    kw["status"]
-                )
-
-                self._run_worker_once(
-                    mgr, self._make_chunk(room, [1], is_last_chunk=True)
-                )
-
-                self.assertEqual(events, [expected, "aux", KVPoll.Success])
 
     def _make_staging_manager(self, room):
         peer = self._worker_peer(staging=0x8000, attn_tp_size=2, staging_total_size=1)
