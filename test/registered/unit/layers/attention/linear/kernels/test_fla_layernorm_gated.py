@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from sglang.kernels.ops.attention.fla.layernorm_gated import RMSNorm
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
 @pytest.mark.parametrize("activation", ["swish", "silu", "sigmoid"])
@@ -77,127 +77,46 @@ def test_forward_native_rejects_an_unsupported_activation() -> None:
 
 
 @pytest.mark.parametrize("norm_before_gate", [False, True])
-def test_npu_dispatch_uses_fused_path_when_supported_and_fallback_when_legacy(
-    monkeypatch: pytest.MonkeyPatch, norm_before_gate: bool
-) -> None:
+def test_npu_gate_dispatch(monkeypatch, norm_before_gate):
     import sglang.kernels.ops.attention.fla.layernorm_gated as lg
 
-    torch.manual_seed(0)
     x = torch.randn(4, 16)
     z = torch.randn(2, 2, 16)
     weight = torch.randn(16)
     calls = []
 
-    def fake_layer_norm_fwd(
-        inp,
-        w,
-        b,
-        eps,
-        z=None,
-        group_size=None,
-        norm_before_gate=True,
-        is_rms_norm=False,
-        activation=None,
-    ):
-        calls.append((z is not None, z.shape if z is not None else None, activation))
+    def fused(inp, w, bias, eps, *, z, activation, return_stats, **kwargs):
+        assert not return_stats
+        calls.append((z.shape, activation))
         norm = RMSNorm(
-            16,
-            eps=eps,
-            group_size=group_size,
-            norm_before_gate=norm_before_gate,
-            activation=activation or "swish",
-            dtype=inp.dtype,
+            16, eps=eps, activation=activation, norm_before_gate=norm_before_gate
         )
         norm.weight.data.copy_(w)
         return norm.forward_native(inp, z), None, None
 
     monkeypatch.setattr(lg, "_is_npu", True)
-    monkeypatch.setattr(lg, "_layer_norm_fwd", fake_layer_norm_fwd, raising=False)
+    monkeypatch.setattr(lg, "_layer_norm_fwd", fused)
 
-    expected = RMSNorm(
-        16,
-        eps=1e-6,
-        norm_before_gate=norm_before_gate,
-        activation="sigmoid",
-        dtype=torch.float32,
-    )
-    expected.weight.data.copy_(weight)
-    ref = expected.forward_native(x, z)
-
-    # New sgl-kernel-npu: fused path receives reshaped 2D z and activation="sigmoid".
-    monkeypatch.setattr(
-        lg,
-        "_NPU_FUSED_GATE_ACTIVATIONS",
-        ("swish", "silu", "sigmoid"),
-        raising=False,
-    )
-    fused_out = lg.rms_norm_gated(
-        x=x,
-        weight=weight,
-        bias=None,
-        z=z,
-        eps=1e-6,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=True,
-        activation="sigmoid",
-    )
-    assert calls[-1] == (True, (4, 16), "sigmoid")
-    torch.testing.assert_close(fused_out, ref)
-
-    # "silu" must reach the fused call unchanged (not rewritten to "swish")
-    # and produce the same result as "swish".
-    silu_out = lg.rms_norm_gated(
-        x=x,
-        weight=weight,
-        bias=None,
-        z=z,
-        eps=1e-6,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=True,
-        activation="silu",
-    )
-    assert calls[-1] == (True, (4, 16), "silu")
-    swish_out = lg.rms_norm_gated(
-        x=x,
-        weight=weight,
-        bias=None,
-        z=z,
-        eps=1e-6,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=True,
-        activation="swish",
-    )
-    assert calls[-1] == (True, (4, 16), "swish")
-    torch.testing.assert_close(silu_out, swish_out)
-
-    # Legacy sgl-kernel-npu: fallback passes z=None and applies sigmoid outside.
-    monkeypatch.setattr(
-        lg, "_NPU_FUSED_GATE_ACTIVATIONS", ("swish",), raising=False
-    )
-    legacy_out = lg.rms_norm_gated(
-        x=x,
-        weight=weight,
-        bias=None,
-        z=z,
-        eps=1e-6,
-        norm_before_gate=norm_before_gate,
-        is_rms_norm=True,
-        activation="sigmoid",
-    )
-    assert calls[-1] == (False, None, None)
-    torch.testing.assert_close(legacy_out, ref)
-
-    with pytest.raises(AssertionError, match="NPU only supports"):
-        lg.rms_norm_gated(
+    def run(activation):
+        return lg.rms_norm_gated(
             x=x,
             weight=weight,
             bias=None,
             z=z,
-            eps=1e-6,
-            norm_before_gate=norm_before_gate,
+            activation=activation,
             is_rms_norm=True,
-            activation="gelu",
+            norm_before_gate=norm_before_gate,
         )
+
+    torch.testing.assert_close(run("silu"), run("swish"))
+    assert calls == [((4, 16), "silu"), ((4, 16), "swish")]
+    with pytest.raises(RuntimeError, match="sigmoid gating"):
+        run("sigmoid")
+    fused.supports_sigmoid_gate = True
+    run("sigmoid")
+    assert calls[-1] == ((4, 16), "sigmoid")
+    with pytest.raises(AssertionError):
+        run("gelu")
 
 
 if __name__ == "__main__":

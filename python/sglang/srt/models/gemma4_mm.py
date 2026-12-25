@@ -16,6 +16,7 @@
 import logging
 import re
 from array import array
+from functools import partial
 from typing import Iterable, List, Optional, Set, Tuple, Union
 
 import torch
@@ -41,6 +42,7 @@ from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -57,8 +59,12 @@ from sglang.srt.models.gemma4_causal import (
     pp_filter_load_weight,
 )
 from sglang.srt.models.gemma4_vision import Gemma4VisionEncoder
+from sglang.srt.multimodal.mm_input_validation import MultimodalInputValidator
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.runtime_context import get_parallel
+from sglang.srt.multimodal.processors.gemma4_validation import (
+    validate_gemma4_vision_inputs,
+)
+from sglang.srt.runtime_context import get_parallel, should_skip_vision_tower
 from sglang.srt.utils import cpu_has_amx_support, flatten_nested_list, is_cpu, is_xpu
 
 logger = logging.getLogger(__name__)
@@ -113,7 +119,47 @@ class Gemma4MultimodalEmbedder(nn.Module):
         return embs_proj
 
 
+def _checkpoint_tensors(model: nn.Module):
+    params_dict = dict(model.named_parameters())
+    params_dict.update(dict(model.named_buffers()))
+    non_persistent_buffers: Set[str] = set()
+    for mod_name, mod in model.named_modules():
+        for buf_name in getattr(mod, "_non_persistent_buffers_set", set()):
+            full = f"{mod_name}.{buf_name}" if mod_name else buf_name
+            non_persistent_buffers.add(full)
+    return params_dict, non_persistent_buffers
+
+
+def _log_unloaded_tensors(
+    model, params_dict, loaded_params, non_persistent_buffers, logger
+) -> None:
+    unloaded_params = params_dict.keys() - loaded_params
+    if unloaded_params:
+        param_names = set(dict(model.named_parameters()).keys())
+        buckets = {
+            logging.WARNING: (
+                "Some weights are not initialized from checkpoints",
+                lambda p: p in param_names,
+            ),
+            logging.INFO: (
+                "Persistent buffers not in checkpoint (using default init)",
+                lambda p: p not in param_names and p not in non_persistent_buffers,
+            ),
+            logging.DEBUG: (
+                "Non-persistent buffers not in checkpoint (expected)",
+                lambda p: p in non_persistent_buffers,
+            ),
+        }
+        for level, (msg, pred) in buckets.items():
+            names = sorted(p for p in unloaded_params if pred(p))
+            if names:
+                logger.log(level, "%s: %s", msg, names)
+
+
 class Gemma4ForConditionalGeneration(PreTrainedModel):
+    _VISION_WEIGHT_PREFIXES = ("vision_tower.", "embed_vision.")
+    _AUDIO_WEIGHT_PREFIXES = ("audio_tower.", "embed_audio.")
+    vision_weight_prefixes = _VISION_WEIGHT_PREFIXES + _AUDIO_WEIGHT_PREFIXES
     config_class = Gemma4Config
     """Gemma4 multimodal model for conditional generation."""
 
@@ -155,6 +201,21 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         "down_proj",
     ]
 
+    @classmethod
+    def build_mm_input_validator(
+        cls, hf_config: Gemma4Config
+    ) -> Optional[MultimodalInputValidator]:
+        if hf_config.vision_config is None:
+            return None
+        return partial(
+            validate_gemma4_vision_inputs,
+            patch_width=3 * hf_config.vision_config.patch_size**2,
+            hidden_size=hf_config.text_config.hidden_size,
+            image_dims=(2, 3),
+            video_dims=(3, 4),
+            pooling_kernel_size=hf_config.vision_config.pooling_kernel_size,
+        )
+
     def __init__(
         self,
         config: Gemma4Config,
@@ -174,7 +235,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         # at the input-embedding stage, so they live on the first PP rank only.
         # --language-model-only builds neither: multimodal requests are rejected
         # before they reach the model.
-        if config.language_model_only:
+        if should_skip_vision_tower(config):
             self.vision_tower = None
             self.embed_vision = None
             self.audio_tower = None
@@ -290,6 +351,10 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
     def get_attention_sliding_window_size(self):
         return getattr(self.config.text_config, "sliding_window", -1) - 1
 
+    def get_dflash_noise_embedding_scale(self) -> float:
+        # Same as Gemma4ForCausalLM: the draft takes the raw embedding.
+        return 1.0 / self.config.text_config.hidden_size**0.5
+
     def set_dflash_layers_to_capture(self, layer_ids: List[int]):
         if layer_ids is None:
             raise ValueError(
@@ -312,12 +377,13 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         is only enabled within each individual image group (same-item
         tokens), not across items, and only for checkpoints with
         ``use_bidirectional_attention == "vision"``; E2B/E4B keep it causal.
+        Triton, FA4, and XPU scope image attention to sliding-window layers when
+        ``sliding_layers_only`` (HF Gemma 4 keeps full-attention layers causal;
+        DiffusionGemma opts out with ``sliding_layers_only=False``).
         Triton and FA4 use causal attention for image spans split across chunks.
-        XPU passes Gemma 3's per-token image-block ids to the sgl-kernel-xpu
-        prefill, on sliding-window layers only when ``sliding_layers_only`` (HF
-        Gemma 4 keeps full-attention layers causal; DiffusionGemma does not).
-        That mask has no sliding-window variant, so sliding layers keep causal
-        image attention once the KV length exceeds the window.
+        XPU passes Gemma 3's per-token image-block ids to sgl-kernel-xpu. That
+        mask has no sliding-window variant, so sliding layers keep causal image
+        attention once the KV length exceeds the window.
 
         TODO(kpham-sgl): Guard appropriately for gemma3_mm.py:prepare_attn_masks()
         """
@@ -326,8 +392,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             != "vision"
         ):
             return
-        attn_backend = get_attn_backend()
-        prefill_backend = getattr(attn_backend, "prefill_backend", attn_backend)
+        prefill_backend = get_attn_backend().resolve(ForwardMode.EXTEND)
         if getattr(prefill_backend, "fa_impl_ver", None) == 4 or getattr(
             prefill_backend, "fa3_upgrades_to_fa4", False
         ):
@@ -366,6 +431,9 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 )
             prefill_backend.forward_metadata.image_token_ranges = ranges.to(
                 input_ids.device, non_blocking=True
+            )
+            prefill_backend.forward_metadata.image_mask_sliding_layers_only = (
+                sliding_layers_only
             )
             return
         if is_xpu():
@@ -462,9 +530,12 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                 bidirectional_attn_mask_indptr
             )
             prefill_backend.forward_metadata.custom_mask = bidirectional_attn_masks
+            prefill_backend.forward_metadata.custom_mask_sliding_layers_only = (
+                sliding_layers_only
+            )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        vt = self.vision_tower
+        vt = require_vision_tower(self.vision_tower, type(self).__name__)
 
         all_embeds = []
         for item in items:
@@ -527,7 +598,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         the batch dimension so each frame is encoded independently, then pooled
         dynamically based on the input patch count and pooling_kernel_size.
         """
-        vt = self.vision_tower
+        vt = require_vision_tower(self.vision_tower, type(self).__name__)
 
         all_embeds = []
         for item in items:
@@ -907,13 +978,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
             else []
         )
 
-        params_dict = dict(self.named_parameters())
-        params_dict.update(dict(self.named_buffers()))
-        non_persistent_buffers: Set[str] = set()
-        for mod_name, mod in self.named_modules():
-            for buf_name in getattr(mod, "_non_persistent_buffers_set", set()):
-                full = f"{mod_name}.{buf_name}" if mod_name else buf_name
-                non_persistent_buffers.add(full)
+        params_dict, non_persistent_buffers = _checkpoint_tensors(self)
 
         text_tie = getattr(self.config.text_config, "tie_word_embeddings", True)
         start_layer = self.language_model.start_layer
@@ -922,18 +987,17 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
         loaded_params: Set[str] = set()
 
         for name, loaded_weight in weights:
-            if "embed_vision.embedding." in name or "embed_audio.embedding." in name:
-                continue
-            if self.audio_tower is None and (
-                "audio_tower." in name or "embed_audio." in name
-            ):
-                continue
-            if self.vision_tower is None and (
-                "vision_tower." in name or "embed_vision." in name
-            ):
-                continue
-
             name = re.sub(r"^model\.", "", name)
+            if name.startswith(("embed_vision.embedding.", "embed_audio.embedding.")):
+                continue
+            if self.audio_tower is None and name.startswith(
+                self._AUDIO_WEIGHT_PREFIXES
+            ):
+                continue
+            if self.vision_tower is None and name.startswith(
+                self._VISION_WEIGHT_PREFIXES
+            ):
+                continue
 
             if pp_filter_load_weight(
                 name,
@@ -949,10 +1013,7 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                     "language_model.embed_tokens",
                     "language_model.per_layer_model_projection",
                     "language_model.per_layer_projection_norm",
-                    "vision_tower.",
-                    "embed_vision.",
-                    "audio_tower.",
-                    "embed_audio.",
+                    *self.vision_weight_prefixes,
                 ),
                 last_rank_only_prefixes=("language_model.norm.", "lm_head."),
             ):
@@ -1080,27 +1141,9 @@ class Gemma4ForConditionalGeneration(PreTrainedModel):
                                 loaded_params=loaded_params,
                             )
                         loaded_params.add(name)
-        unloaded_params = params_dict.keys() - loaded_params
-        if unloaded_params:
-            param_names = set(dict(self.named_parameters()).keys())
-            buckets = {
-                logging.WARNING: (
-                    "Some weights are not initialized from checkpoints",
-                    lambda p: p in param_names,
-                ),
-                logging.INFO: (
-                    "Persistent buffers not in checkpoint (using default init)",
-                    lambda p: p not in param_names and p not in non_persistent_buffers,
-                ),
-                logging.DEBUG: (
-                    "Non-persistent buffers not in checkpoint (expected)",
-                    lambda p: p in non_persistent_buffers,
-                ),
-            }
-            for level, (msg, pred) in buckets.items():
-                names = sorted(p for p in unloaded_params if pred(p))
-                if names:
-                    logger.log(level, "%s: %s", msg, names)
+        _log_unloaded_tensors(
+            self, params_dict, loaded_params, non_persistent_buffers, logger
+        )
         return loaded_params
 
     def should_apply_lora(self, module_name: str) -> bool:

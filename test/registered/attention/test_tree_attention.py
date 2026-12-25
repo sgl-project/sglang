@@ -19,7 +19,7 @@ from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=19, stage="base-b", runner_config="1-gpu-large")
 
 
 class TestSuffixLayout(CustomTestCase):
@@ -139,10 +139,12 @@ class TestTreeAttention(CustomTestCase):
 
         backend = FlashAttentionBackend.__new__(FlashAttentionBackend)
         backend.fa_impl_ver = version
+        backend.device_capability = torch.cuda.get_device_capability(q.device)
         backend.use_mla = backend.fa_skip_kv_cache = False
         backend.use_sliding_window_kv_pool = backend.is_prefill_aware_swa = False
         backend._decode_uses_static_max_seqlen_k = False
         backend.local_attn_builder = backend.full_cg_prefill_metadata = None
+        backend.mxfp8_via_bf16 = False
         backend.num_splits = backend.decode_num_splits = 1
         backend.topk = queries
         backend.flash_attn_with_kvcache = flash_attn_with_kvcache

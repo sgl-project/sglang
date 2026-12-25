@@ -53,6 +53,17 @@ pub struct EngineProfile {
     pub grpc_port: Option<u16>,
     /// The engine's chat template renders a system message after the first.
     pub supports_inline_system: bool,
+    /// A prefill engine answers a request for at most one token with no decode.
+    pub prefill_answers_alone: bool,
+    pub media_url_policy: Option<MediaUrlPolicy>,
+    pub server_info_missing: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct MediaUrlPolicy {
+    pub allowed_domains: Vec<String>,
+    pub allow_private: bool,
+    pub max_file_bytes: Option<u64>,
 }
 
 impl From<WireProtocol> for EngineProfile {
@@ -63,6 +74,9 @@ impl From<WireProtocol> for EngineProfile {
             openai: None,
             grpc_port: None,
             supports_inline_system: false,
+            prefill_answers_alone: false,
+            media_url_policy: None,
+            server_info_missing: false,
         }
     }
 }
@@ -264,6 +278,9 @@ pub struct Worker {
     dp_rank_turn: AtomicUsize,
     openai: Option<Arc<OpenAiSettings>>,
     supports_inline_system: bool,
+    prefill_answers_alone: bool,
+    media_url_policy: Option<MediaUrlPolicy>,
+    server_info_missing: bool,
 }
 
 impl Worker {
@@ -285,6 +302,9 @@ impl Worker {
             openai,
             grpc_port,
             supports_inline_system,
+            prefill_answers_alone,
+            media_url_policy,
+            server_info_missing,
         } = profile.into();
         let breaker = match cb {
             Some(cfg) => Arc::new(CircuitBreaker::with_config(cfg)),
@@ -316,6 +336,9 @@ impl Worker {
             dp_rank_turn: AtomicUsize::new(0),
             openai,
             supports_inline_system,
+            prefill_answers_alone,
+            media_url_policy,
+            server_info_missing,
         }
     }
 
@@ -323,8 +346,30 @@ impl Worker {
         self.openai.as_ref()
     }
 
+    pub(crate) fn all_support_mistral_common_thinking(workers: &[Arc<Worker>]) -> bool {
+        !workers.is_empty()
+            && workers.iter().all(|w| {
+                w.openai_settings()
+                    .is_some_and(|s| s.supports_mistral_common_thinking)
+            })
+    }
+
     pub fn supports_inline_system(&self) -> bool {
         self.supports_inline_system
+    }
+
+    pub fn media_url_policy(&self) -> Option<&MediaUrlPolicy> {
+        self.media_url_policy.as_ref()
+    }
+
+    pub(crate) fn server_info_missing(&self) -> bool {
+        self.server_info_missing
+    }
+
+    /// Whether this prefill engine answers a request for at most one token by
+    /// itself, as reported by its `/server_info`.
+    pub fn prefill_answers_alone(&self) -> bool {
+        self.prefill_answers_alone
     }
 
     pub fn services(&self) -> BTreeSet<String> {
