@@ -125,13 +125,16 @@ def test_graph_runner_failed_capture_stays_eager(fake_cuda_graph, monkeypatch):
     assert all(torch.equal(span, patches * 2) for span in spans)
 
 
-def test_graph_runner_evicts_least_recently_used_grid(fake_cuda_graph):
-    encode, _ = fake_cuda_graph
+def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):
+    encode, calls = fake_cuda_graph
     runner = DeepseekV41ViTCudaGraphRunner(
         encode, lambda *_: None, capacity=2, min_hits=1
     )
 
-    for n_w in (1, 2, 1, 3):
-        runner.run(torch.randn(n_w, 4), 1, n_w)
+    # More sizes than the capacity, in rotation: no eviction, no recapture.
+    for n_w in (1, 2, 3, 1, 2, 3, 1, 2, 3):
+        patches = torch.randn(n_w, 4)
+        assert torch.equal(runner.run(patches, 1, n_w), patches * 2)
 
-    assert list(runner.graphs) == [(1, 1), (1, 3)]
+    assert list(runner.graphs) == [(1, 1), (1, 2)]
+    assert calls == {"eager": 3, "capture": 2}
