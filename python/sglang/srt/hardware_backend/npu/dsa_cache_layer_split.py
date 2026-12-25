@@ -603,24 +603,17 @@ class LayerSplitNPUMLATokenToKVPool(NPULayerSplitMixin, NPUMLATokenToKVPool):
     def move_kv_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
         if tgt_loc.numel() == 0:
             return
-        tgt_flat = tgt_loc.view(-1).long()
-        src_flat = src_loc.view(-1).long()
-        for offset in range(self.k_buffer.shape[0]):
-            self.k_buffer[offset][tgt_flat] = self.k_buffer[offset][src_flat]
-            self.v_buffer[offset][tgt_flat] = self.v_buffer[offset][src_flat]
-        if self.index_k_buffer is not None:
-            # Index rows are pooled: token loc maps to loc // index_kpool, which
-            # matches the write plan's row space. Dedup like the base cpu-copy paths.
-            index_tgt_flat = torch.unique_consecutive(tgt_flat // self.index_kpool)
-            index_src_flat = torch.unique_consecutive(src_flat // self.index_kpool)
-            for slot in range(self.index_k_buffer.shape[0]):
-                self.index_k_buffer[slot][index_tgt_flat] = self.index_k_buffer[slot][
-                    index_src_flat
-                ]
-                if self.index_k_scale_buffer is not None:
-                    self.index_k_scale_buffer[slot][index_tgt_flat] = (
-                        self.index_k_scale_buffer[slot][index_src_flat]
-                    )
+        self._validate_move_kv_cache()
+        for kind in (KIND_KV, KIND_INDEX):
+            if kind not in self._ls_states:
+                continue
+            st = self._split_state(kind)
+            if st.pending_remote_broadcast:
+                self._finalize_pending_kind(
+                    kind, set_remote_layer_id=False, wait_works=True
+                )
+            st.remote_layer_id = None
+        super().move_kv_cache(tgt_loc, src_loc)
 
     def get_compress_tail_buf_infos(self):
         """Tail buffers, sliced to the owned layers.

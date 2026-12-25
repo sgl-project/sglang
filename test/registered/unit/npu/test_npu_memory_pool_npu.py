@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import torch
 
 from sglang.srt.hardware_backend.npu import memory_pool_npu as pool_mod
+from sglang.srt.hardware_backend.npu.kv_capability import resolve_kv_capability
 from sglang.srt.hardware_backend.npu.memory_pool_npu import (
     NPUDSATokenToKVPool,
     NPUMHATokenToKOnlyPool,
@@ -23,7 +24,9 @@ from sglang.srt.hardware_backend.npu.memory_pool_npu import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
 from sglang.srt.mem_cache.kv_cache_dtype import (
+    QUANT_MODE_MXFP4,
     QUANT_MODE_MXFP8,
+    QUANT_MODE_TOKEN_FP8,
     QUANT_MODE_TOKEN_INT8,
 )
 from sglang.srt.mem_cache.memory_pool import KVCache
@@ -1333,6 +1336,460 @@ class TestNPUMLAPoolSetBuffer(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "disabled"):
             pool.set_mla_kv_buffer(layer, loc, k_nope, k_rope)
         pool._set_kv_buffer_npu.assert_not_called()
+
+
+def _cpu_scatter_nd_update_(
+    dst: torch.Tensor, indices: torch.Tensor, src: torch.Tensor
+):
+    dst[indices.squeeze(-1).long()] = src
+
+
+def _unpack_fia_nz(cache: torch.Tensor, physical_page_size: int) -> torch.Tensor:
+    """Invert FIA NZ tile layout back to logical [layers, tokens, head_dim]."""
+    buf = (
+        cache.view(torch.uint8)
+        if cache.is_floating_point() and cache.element_size() == 1
+        else cache
+    )
+    layers = buf.shape[0]
+    head_dim = buf.shape[-1]
+    tile_size = 32 // buf.element_size()
+    num_tiles = head_dim // tile_size
+    num_pages = buf.numel() // (layers * physical_page_size * head_dim)
+    return (
+        buf.view(layers, num_pages, num_tiles, physical_page_size, tile_size)
+        .permute(0, 1, 3, 2, 4)
+        .reshape(layers, num_pages * physical_page_size, head_dim)
+    )
+
+
+class TestNPUMLAMoveKVCache(CustomTestCase):
+    def test_fia_nz_one_byte_k_and_bf16_v_roundtrip_and_overlap(self):
+        for key_dtype in (torch.int8, torch.float8_e4m3fn):
+            with self.subTest(key_dtype=key_dtype):
+                layout = SimpleNamespace(
+                    key_dtype=key_dtype, value_dtype=torch.bfloat16
+                )
+                pool = _branches_make_mla(
+                    env={"SGLANG_USE_FIA_NZ": True},
+                    modelslim_cache_layout=layout,
+                    size=16,
+                    page_size=4,
+                    kv_lora_rank=64,
+                    qk_rope_head_dim=32,
+                    layer_num=2,
+                    index_head_dim=None,
+                )
+                loc = torch.tensor([0, 1, 2, 3, 4, 5], dtype=torch.long)
+                written_k_bytes = []
+                written_v = []
+                with patch.object(
+                    pool_mod,
+                    "scatter_nd_update_",
+                    side_effect=_cpu_scatter_nd_update_,
+                    create=True,
+                ):
+                    for layer_id in range(pool.layer_num):
+                        raw = (
+                            (
+                                torch.arange(
+                                    loc.numel() * 64, dtype=torch.int64
+                                ).reshape(loc.numel(), 64)
+                                + layer_id * 37
+                                + 1
+                            )
+                            .remainder(127)
+                            .to(torch.uint8)
+                        )
+                        k = raw.view(key_dtype)
+                        v = (
+                            torch.arange(loc.numel() * 32, dtype=torch.float32).reshape(
+                                loc.numel(), 32
+                            )
+                            + layer_id * 100
+                            + 1
+                        ).to(torch.bfloat16)
+                        written_k_bytes.append(
+                            raw if key_dtype == torch.float8_e4m3fn else k
+                        )
+                        written_v.append(v)
+                        pool._set_fia_nz_kv_buffer(layer_id, loc, k, v)
+
+                # Overlapping + cross-page move: 0 -> 1, 1 -> 2, 4 -> 5.
+                pool.move_kv_cache(torch.tensor([1, 2, 5]), torch.tensor([0, 1, 4]))
+
+                unpacked_k = _unpack_fia_nz(pool.k_buffer, pool.physical_page_size)
+                unpacked_v = _unpack_fia_nz(pool.v_buffer, pool.physical_page_size)
+                for layer_id in range(pool.layer_num):
+                    for tgt_slot, src_slot in ((1, 0), (2, 1), (5, 4)):
+                        self.assertTrue(
+                            torch.equal(
+                                unpacked_k[layer_id, tgt_slot],
+                                written_k_bytes[layer_id][src_slot],
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                unpacked_v[layer_id, tgt_slot],
+                                written_v[layer_id][src_slot],
+                            )
+                        )
+                    for untouched_slot in (0, 3, 4):
+                        self.assertTrue(
+                            torch.equal(
+                                unpacked_k[layer_id, untouched_slot],
+                                written_k_bytes[layer_id][untouched_slot],
+                            )
+                        )
+                        self.assertTrue(
+                            torch.equal(
+                                unpacked_v[layer_id, untouched_slot],
+                                written_v[layer_id][untouched_slot],
+                            )
+                        )
+
+    def test_fia_nz_kpool_uses_physical_page_size(self):
+        pool = _branches_make_mla(
+            env={"SGLANG_USE_FIA_NZ": True},
+            size=32,
+            page_size=16,
+            index_kpool=4,
+            index_kpool_compress=True,
+            kv_lora_rank=32,
+            qk_rope_head_dim=16,
+            layer_num=2,
+            index_head_dim=None,
+        )
+        self.assertEqual(pool.physical_page_size, 4)
+        # Slots 0, 5, 9 lie on physical pages 0, 1, 2 within logical page 0.
+        loc = torch.tensor([0, 5, 9], dtype=torch.long)
+        written_k = []
+        written_v = []
+        with patch.object(
+            pool_mod,
+            "scatter_nd_update_",
+            side_effect=_cpu_scatter_nd_update_,
+            create=True,
+        ):
+            for layer_id in range(pool.layer_num):
+                k = (
+                    torch.arange(loc.numel() * 32, dtype=torch.float32).reshape(
+                        loc.numel(), 32
+                    )
+                    + layer_id * 500
+                    + 1
+                ).to(torch.bfloat16)
+                v = (
+                    torch.arange(loc.numel() * 16, dtype=torch.float32).reshape(
+                        loc.numel(), 16
+                    )
+                    + layer_id * 200
+                    + 1
+                ).to(torch.bfloat16)
+                written_k.append(k)
+                written_v.append(v)
+                pool._set_fia_nz_kv_buffer(layer_id, loc, k, v)
+
+        pool.move_kv_cache(torch.tensor([1, 6]), torch.tensor([5, 9]))
+
+        unpacked_k = _unpack_fia_nz(pool.k_buffer, pool.physical_page_size)
+        unpacked_v = _unpack_fia_nz(pool.v_buffer, pool.physical_page_size)
+        for layer_id in range(pool.layer_num):
+            self.assertTrue(
+                torch.equal(unpacked_k[layer_id, 1], written_k[layer_id][1])
+            )
+            self.assertTrue(
+                torch.equal(unpacked_k[layer_id, 6], written_k[layer_id][2])
+            )
+            self.assertTrue(
+                torch.equal(unpacked_v[layer_id, 1], written_v[layer_id][1])
+            )
+            self.assertTrue(
+                torch.equal(unpacked_v[layer_id, 6], written_v[layer_id][2])
+            )
+            self.assertTrue(
+                torch.equal(unpacked_k[layer_id, 0], written_k[layer_id][0])
+            )
+
+    def test_packed_fp8_dsa_and_all_quant_indexers_move_bit_exact(self):
+        cap = resolve_kv_capability(
+            kv_cache_dtype=torch.float8_e4m3fn,
+            is_arch35=True,
+            soc_name="Ascend950",
+        )
+        kv_lora_rank = 128
+        qk_rope_head_dim = 64
+        kv_cache_dim = kv_lora_rank + (kv_lora_rank // 128) * 4 + qk_rope_head_dim * 2
+        configs = [
+            (
+                "arch35_mxfp8",
+                dict(
+                    dtype=torch.float8_e4m3fn,
+                    kv_cache_dim=kv_cache_dim,
+                    kv_capability=cap,
+                    indexer_quant_mode=QUANT_MODE_MXFP8,
+                ),
+            ),
+            (
+                "arch35_token_fp8",
+                dict(
+                    dtype=torch.float8_e4m3fn,
+                    kv_cache_dim=kv_cache_dim,
+                    kv_capability=cap,
+                    indexer_quant_mode=QUANT_MODE_TOKEN_FP8,
+                ),
+            ),
+            (
+                "bf16_token_int8",
+                dict(
+                    dtype=torch.bfloat16,
+                    indexer_quant_mode=QUANT_MODE_TOKEN_INT8,
+                ),
+            ),
+        ]
+        if hasattr(torch, "float4_e2m1fn_x2"):
+            configs.append(
+                (
+                    "arch35_mxfp4",
+                    dict(
+                        dtype=torch.float8_e4m3fn,
+                        kv_cache_dim=kv_cache_dim,
+                        kv_capability=cap,
+                        indexer_quant_mode=QUANT_MODE_MXFP4,
+                    ),
+                )
+            )
+
+        for name, extra in configs:
+            with self.subTest(config=name):
+                pool = _branches_make_mla(
+                    size=64,
+                    page_size=16,
+                    kv_lora_rank=kv_lora_rank,
+                    qk_rope_head_dim=qk_rope_head_dim,
+                    index_head_dim=128,
+                    index_size=64,
+                    layer_num=2,
+                    **extra,
+                )
+                self.assertIsNotNone(pool.index_k_buffer)
+                self.assertIsNotNone(pool.index_k_scale_buffer)
+
+                k_view = (
+                    pool.k_buffer.view(torch.uint8)
+                    if pool.k_buffer.is_floating_point()
+                    and pool.k_buffer.element_size() == 1
+                    else pool.k_buffer
+                ).flatten(1, 2)
+                idx_view = (
+                    pool.index_k_buffer.view(torch.uint8)
+                    if pool.index_k_buffer.is_floating_point()
+                    and pool.index_k_buffer.element_size() == 1
+                    else pool.index_k_buffer
+                ).flatten(1, 2)
+                scale_view = pool.index_k_scale_buffer.flatten(1, 2)
+
+                for slot_idx, slot in enumerate((1, 2, 17)):
+                    for layer_id in range(pool.layer_num):
+                        base = slot_idx * 31 + layer_id * 17 + 1
+                        k_vals = (
+                            torch.arange(k_view[layer_id, slot].numel()) + base
+                        ).remainder(127)
+                        k_view[layer_id, slot] = k_vals.reshape(
+                            k_view[layer_id, slot].shape
+                        ).to(k_view.dtype)
+                        idx_vals = (
+                            torch.arange(idx_view[layer_id, slot].numel()) + base + 5
+                        ).remainder(127)
+                        idx_view[layer_id, slot] = idx_vals.reshape(
+                            idx_view[layer_id, slot].shape
+                        ).to(idx_view.dtype)
+                        sc_vals = (
+                            torch.arange(scale_view[layer_id, slot].numel()) + base + 9
+                        ).remainder(127)
+                        scale_view[layer_id, slot] = sc_vals.reshape(
+                            scale_view[layer_id, slot].shape
+                        ).to(scale_view.dtype)
+
+                expected_k = {s: k_view[:, s].clone() for s in (1, 2, 17)}
+                expected_idx = {s: idx_view[:, s].clone() for s in (1, 2, 17)}
+                expected_scale = {s: scale_view[:, s].clone() for s in (1, 2, 17)}
+
+                # Overlapping cyclic relocation across page boundaries: 1->2, 2->18, 17->1.
+                pool.move_kv_cache(torch.tensor([2, 18, 1]), torch.tensor([1, 2, 17]))
+
+                for tgt_slot, src_slot in ((2, 1), (18, 2), (1, 17)):
+                    self.assertTrue(
+                        torch.equal(k_view[:, tgt_slot], expected_k[src_slot])
+                    )
+                    self.assertTrue(
+                        torch.equal(idx_view[:, tgt_slot], expected_idx[src_slot])
+                    )
+                    self.assertTrue(
+                        torch.equal(scale_view[:, tgt_slot], expected_scale[src_slot])
+                    )
+
+    def test_kpool_compressed_indexer_rejects_move_without_mutating_kv(self):
+        pool = _branches_make_mla(
+            size=256,
+            page_size=64,
+            index_kpool=4,
+            index_kpool_compress=True,
+            index_head_dim=128,
+            index_size=256,
+            max_running_requests=4,
+            layer_num=2,
+        )
+        pool.k_buffer.fill_(1.0)
+        pool.v_buffer.fill_(2.0)
+        pool.index_k_buffer.fill_(3.0)
+        pool.k_buffer.flatten(1, 2)[:, 204] = 9.0
+        pool.index_k_buffer.flatten(1, 2)[:, 4] = 7.0
+        before_k = pool.k_buffer.clone()
+        before_v = pool.v_buffer.clone()
+        before_idx = pool.index_k_buffer.clone()
+
+        for tgt, src in ((200, 204), (4, 8)):
+            with self.subTest(tgt=tgt, src=src):
+                with self.assertRaisesRegex(NotImplementedError, "pooled index keys"):
+                    pool.move_kv_cache(torch.tensor([tgt]), torch.tensor([src]))
+                self.assertTrue(torch.equal(pool.k_buffer, before_k))
+                self.assertTrue(torch.equal(pool.v_buffer, before_v))
+                self.assertTrue(torch.equal(pool.index_k_buffer, before_idx))
+
+    def test_combined_kv_buffer_ignores_fia_nz_flag(self):
+        pool = _branches_make_mla(
+            env={"SGLANG_USE_FIA_NZ": True},
+            use_combined_kv_buffer=True,
+            size=32,
+            page_size=8,
+            kv_lora_rank=32,
+            qk_rope_head_dim=16,
+            layer_num=2,
+            index_head_dim=None,
+        )
+        flat_kv = pool.kv_buffer.flatten(1, 2)
+        for slot_idx, slot in enumerate((1, 2, 9)):
+            for layer_id in range(pool.layer_num):
+                flat_kv[layer_id, slot, 0] = (
+                    torch.arange(48, dtype=torch.float32)
+                    + slot_idx * 100
+                    + layer_id * 500
+                    + 1
+                ).to(torch.bfloat16)
+        expected = {s: flat_kv[:, s].clone() for s in (1, 2, 9)}
+        # Overlapping + cross-page move: 1->2, 2->10, 9->1.
+        pool.move_kv_cache(torch.tensor([2, 10, 1]), torch.tensor([1, 2, 9]))
+        for tgt_slot, src_slot in ((2, 1), (10, 2), (1, 9)):
+            self.assertTrue(torch.equal(flat_kv[:, tgt_slot], expected[src_slot]))
+
+    def test_npu_fast_path_dispatch_contract(self):
+        # Gate checks on CPU tensors and incompatible layouts.
+        cpu_pool = _branches_make_mla(index_head_dim=None)
+        self.assertFalse(cpu_pool._can_use_move_mla_kv_cache())
+
+        # Rope-in-KV (qk_rope_head_dim=0 -> empty v_buffer) must never enter
+        # move_mla_kv_cache, and must still relocate k_buffer cleanly via fallback.
+        rope_in_kv = _branches_make_mla(
+            size=16,
+            page_size=4,
+            kv_lora_rank=32,
+            qk_rope_head_dim=0,
+            index_head_dim=None,
+        )
+        self.assertEqual(rope_in_kv.v_buffer.numel(), 0)
+        self.assertFalse(rope_in_kv._can_use_move_mla_kv_cache())
+        flat_k = rope_in_kv.k_buffer.flatten(1, 2)
+        flat_k[0, 1] = 7.0
+        rope_in_kv.move_kv_cache(torch.tensor([5]), torch.tensor([1]))
+        self.assertTrue(torch.all(flat_k[0, 5] == 7.0))
+
+        # Gate checks simulating an NPU device.
+        fake_npu = SimpleNamespace(type="npu")
+        for label, overrides, expected in (
+            ("standard_bf16", dict(index_head_dim=None), True),
+            (
+                "empty_v_buffer",
+                dict(index_head_dim=None, qk_rope_head_dim=0),
+                False,
+            ),
+            (
+                "mixed_kv_dtypes",
+                dict(
+                    index_head_dim=None,
+                    modelslim_cache_layout=SimpleNamespace(
+                        key_dtype=torch.float16, value_dtype=torch.bfloat16
+                    ),
+                ),
+                False,
+            ),
+            (
+                "combined_kv_buffer",
+                dict(index_head_dim=None, use_combined_kv_buffer=True),
+                False,
+            ),
+            ("with_indexer", dict(index_head_dim=32), False),
+            ("zero_layers", dict(index_head_dim=None, layer_num=0), False),
+        ):
+            with self.subTest(gate=label):
+                pool = _branches_make_mla(size=16, page_size=4, **overrides)
+                k_proxy = SimpleNamespace(
+                    device=fake_npu,
+                    numel=pool.k_buffer.numel,
+                    dtype=pool.k_buffer.dtype,
+                )
+                pool.k_buffer = k_proxy
+                self.assertEqual(pool._can_use_move_mla_kv_cache(), expected)
+
+        # Verify NPU kernel call arguments satisfy sgl_kernel_npu's layout contract
+        # (page_size == k_cache.shape[2] == v_cache.shape[2] and v_cache.numel() > 0)
+        # for both index_kpool == 1 and index_kpool > 1.
+        module = types.ModuleType("sgl_kernel_npu.operators.mem_cache")
+        move_mock = MagicMock()
+        setattr(module, "move_mla_kv_cache", move_mock)
+        fake_modules = {
+            "sgl_kernel_npu": types.ModuleType("sgl_kernel_npu"),
+            "sgl_kernel_npu.operators": types.ModuleType("sgl_kernel_npu.operators"),
+            "sgl_kernel_npu.operators.mem_cache": module,
+        }
+        for kpool, use_fia_nz in ((1, False), (1, True), (4, False), (4, True)):
+            with self.subTest(index_kpool=kpool, use_fia_nz=use_fia_nz):
+                move_mock.reset_mock()
+                pool = _branches_make_mla(
+                    env={"SGLANG_USE_FIA_NZ": use_fia_nz},
+                    size=32,
+                    page_size=16,
+                    index_kpool=kpool,
+                    index_kpool_compress=kpool > 1,
+                    kv_lora_rank=32,
+                    qk_rope_head_dim=16,
+                    layer_num=2,
+                    index_head_dim=None,
+                )
+                tgt = torch.tensor([1, 6])
+                src = torch.tensor([5, 9])
+                with (
+                    patch.dict(sys.modules, fake_modules),
+                    patch.object(pool, "_can_use_move_mla_kv_cache", return_value=True),
+                ):
+                    pool.move_kv_cache(tgt, src)
+                move_mock.assert_called_once()
+                k_arg, v_arg, tgt_arg, src_arg, page_arg, nz_arg = (
+                    move_mock.call_args.args
+                )
+                self.assertEqual(page_arg, pool.physical_page_size)
+                self.assertEqual(k_arg.shape[2], page_arg)
+                self.assertEqual(v_arg.shape[2], page_arg)
+                self.assertEqual(k_arg.data_ptr(), pool.k_buffer.data_ptr())
+                self.assertEqual(v_arg.data_ptr(), pool.v_buffer.data_ptr())
+                self.assertTrue(k_arg.is_contiguous())
+                self.assertTrue(v_arg.is_contiguous())
+                self.assertGreater(v_arg.numel(), 0)
+                self.assertEqual(k_arg.numel(), pool.k_buffer.numel())
+                self.assertEqual(v_arg.numel(), pool.v_buffer.numel())
+                self.assertIs(tgt_arg, tgt)
+                self.assertIs(src_arg, src)
+                self.assertEqual(nz_arg, use_fia_nz)
 
 
 if __name__ == "__main__":

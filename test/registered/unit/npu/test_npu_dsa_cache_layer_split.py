@@ -10,6 +10,7 @@ import torch
 
 from sglang.srt.hardware_backend.npu import dsa_cache_layer_split as split_mod
 from sglang.srt.hardware_backend.npu import layer_split_mixin as mixin_mod
+from sglang.srt.hardware_backend.npu import memory_pool_npu as pool_mod
 from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
     KIND_INDEX,
     KIND_KV,
@@ -583,28 +584,215 @@ class TestIndexWrites(CustomTestCase):
 
 
 class TestMoveAndMetadata(CustomTestCase):
+    def _paged_pool(self, **overrides):
+        kwargs = dict(
+            size=8,
+            page_size=2,
+            kv_page_padding=1,
+            index_size=8,
+            index_page_size=2,
+            index_page_padding=1,
+            device="cpu",
+            indexer_layer_ids=(0, 1, 4, 5),
+            memory_saver_adapter=SimpleNamespace(region=lambda _: nullcontext()),
+        )
+        kwargs.update(overrides)
+        pool = _make_pool(**kwargs)
+        pool._ls_states = {}
+        pool._create_buffers()
+        return pool
+
     def test_move_kv_cache_empty_is_noop(self):
-        pool = _make_pool()
+        pool = self._paged_pool()
         pool.move_kv_cache(torch.zeros(0, dtype=torch.long), torch.zeros(0))
         self.assertTrue(torch.all(pool.k_buffer == 0))
 
-    def test_move_kv_cache_copies_layer_and_index(self):
-        pool = _make_pool()
-        pool.k_buffer[0][0] = 1
-        pool.v_buffer[0][0] = 2
+    def test_move_kv_cache_copies_paged_slots_without_clobbering_pages(self):
+        # 5 pages x page_size 2 = 10 slots; slot 7 >= kv_pages (5) and slot 1 < 5.
+        pool = self._paged_pool()
+        flat_k = pool.k_buffer.flatten(1, 2)
+        flat_v = pool.v_buffer.flatten(1, 2)
         self.assertIsNotNone(pool.index_k_buffer)
-        pool.index_k_buffer[0][0] = 3
-        pool.move_kv_cache(torch.tensor([5]), torch.tensor([0]))
-        self.assertTrue(torch.all(pool.k_buffer[0][5] == 1))
-        self.assertTrue(torch.all(pool.v_buffer[0][5] == 2))
-        self.assertTrue(torch.all(pool.index_k_buffer[0][5] == 3))
+        flat_idx = pool.index_k_buffer.flatten(1, 2)
 
-    def test_move_kv_cache_with_scales(self):
-        pool = _make_pool()
-        pool.index_k_scale_buffer = torch.zeros(OWNED_ROWS, ROWS)
-        pool.index_k_scale_buffer[0][0] = 4
-        pool.move_kv_cache(torch.tensor([3]), torch.tensor([0]))
-        self.assertEqual(pool.index_k_scale_buffer[0][3].item(), 4)
+        flat_k[0, 0] = 1.0
+        flat_v[0, 0] = 2.0
+        flat_idx[0, 0] = 3.0
+        flat_k[0, 6] = 11.0
+        flat_v[0, 6] = 12.0
+        flat_idx[0, 6] = 13.0
+        # Sentinels on page 1 (slots 2, 3) and page 2 (slots 4, 5) must stay intact.
+        flat_k[0, 2:6] = 99.0
+        flat_v[0, 2:6] = 88.0
+        flat_idx[0, 2:6] = 77.0
+
+        pool.move_kv_cache(torch.tensor([7, 1]), torch.tensor([6, 0]))
+
+        self.assertTrue(torch.all(flat_k[0, 7] == 11.0))
+        self.assertTrue(torch.all(flat_v[0, 7] == 12.0))
+        self.assertTrue(torch.all(flat_idx[0, 7] == 13.0))
+        self.assertTrue(torch.all(flat_k[0, 1] == 1.0))
+        self.assertTrue(torch.all(flat_v[0, 1] == 2.0))
+        self.assertTrue(torch.all(flat_idx[0, 1] == 3.0))
+        self.assertTrue(torch.all(flat_k[0, 2:6] == 99.0))
+        self.assertTrue(torch.all(flat_v[0, 2:6] == 88.0))
+        self.assertTrue(torch.all(flat_idx[0, 2:6] == 77.0))
+
+    def test_move_kv_cache_with_paged_scales_and_overlap(self):
+        pool = self._paged_pool()
+        pool.index_k_scale_buffer = torch.zeros(
+            *pool.index_k_buffer.shape[:-2], 1, dtype=torch.float32
+        )
+        flat_scale = pool.index_k_scale_buffer.flatten(1, 2)
+        flat_scale[0, 0] = 4.0
+        flat_scale[0, 1] = 5.0
+        flat_scale[0, 6] = 6.0
+        pool.move_kv_cache(torch.tensor([1, 2, 7]), torch.tensor([0, 1, 6]))
+        self.assertEqual(flat_scale[0, 1].item(), 4.0)
+        self.assertEqual(flat_scale[0, 2].item(), 5.0)
+        self.assertEqual(flat_scale[0, 7].item(), 6.0)
+
+    def test_move_kv_cache_fia_nz_uses_owned_layers_and_element_tile(self):
+        pool = self._paged_pool(
+            use_fia_nz=True,
+            store_dtype=torch.int8,
+            rope_dtype=torch.bfloat16,
+            kv_lora_rank=64,
+            kv_cache_dim=64,
+            qk_rope_head_dim=32,
+            kr_cache_dim=32,
+            size=16,
+            page_size=4,
+            index_head_dim=None,
+            indexer_layer_ids=(),
+        )
+        self.assertEqual(pool.k_buffer.shape[0], OWNED_ROWS)
+        self.assertLess(pool.k_buffer.shape[0], pool.layer_num)
+
+        def _scatter(dst, indices, src):
+            dst[indices.squeeze(-1).long()] = src
+
+        loc = torch.tensor([0, 1, 5], dtype=torch.long)
+        k_vals = (
+            torch.arange(3 * 64, dtype=torch.int64)
+            .reshape(3, 64)
+            .remainder(127)
+            .to(torch.int8)
+        )
+        v_vals = (
+            torch.arange(3 * 32, dtype=torch.float32).reshape(3, 32).to(torch.bfloat16)
+        )
+        with patch.object(
+            pool_mod, "scatter_nd_update_", side_effect=_scatter, create=True
+        ):
+            pool._set_fia_nz_kv_buffer(0, loc, k_vals, v_vals)
+
+        pool.move_kv_cache(torch.tensor([1, 6]), torch.tensor([0, 5]))
+
+        k_unpacked = (
+            pool.k_buffer[0]
+            .view(-1, 64 // 32, pool.physical_page_size, 32)
+            .permute(0, 2, 1, 3)
+            .reshape(-1, 64)
+        )
+        v_unpacked = (
+            pool.v_buffer[0]
+            .view(-1, 32 // 16, pool.physical_page_size, 16)
+            .permute(0, 2, 1, 3)
+            .reshape(-1, 32)
+        )
+        self.assertTrue(torch.equal(k_unpacked[1], k_vals[0]))
+        self.assertTrue(torch.equal(k_unpacked[6], k_vals[2]))
+        self.assertTrue(torch.equal(v_unpacked[1], v_vals[0]))
+        self.assertTrue(torch.equal(v_unpacked[6], v_vals[2]))
+
+    def test_move_kv_cache_finalizes_and_invalidates_remote_scratch(self):
+        pool = self._paged_pool()
+        kv_work = MagicMock()
+        idx_work = MagicMock()
+        kv_state = pool._split_state(KIND_KV)
+        kv_state.remote_layer_id = 5
+        kv_state.pending_remote_broadcast = True
+        kv_state.pending_remote_layer_id = 6
+        kv_state.works = [kv_work]
+        idx_state = pool._split_state(KIND_INDEX)
+        idx_state.remote_layer_id = 5
+        idx_state.pending_remote_broadcast = True
+        idx_state.pending_remote_layer_id = 6
+        idx_state.works = [idx_work]
+
+        pool.move_kv_cache(torch.tensor([1]), torch.tensor([0]))
+
+        kv_work.wait.assert_called_once()
+        idx_work.wait.assert_called_once()
+        self.assertFalse(kv_state.pending_remote_broadcast)
+        self.assertFalse(idx_state.pending_remote_broadcast)
+        self.assertIsNone(kv_state.remote_layer_id)
+        self.assertIsNone(idx_state.remote_layer_id)
+
+    def test_move_kv_cache_rejects_kpool_without_mutating_kv(self):
+        pool = self._paged_pool(
+            size=32,
+            page_size=16,
+            index_size=32,
+            index_page_size=4,
+            index_kpool=4,
+            kpool_use_compress=True,
+        )
+        pool.k_buffer.flatten(1, 2)[0, 0] = 7.0
+        before_k = pool.k_buffer.clone()
+        with self.assertRaisesRegex(NotImplementedError, "pooled index keys"):
+            pool.move_kv_cache(torch.tensor([5]), torch.tensor([0]))
+        self.assertTrue(torch.equal(pool.k_buffer, before_k))
+
+    def test_move_kv_cache_zero_owned_layers_and_zero_indexer_layers(self):
+        # Rank owns 0 layers (layer_num=2, shard_size=4, rank=3): no-op for kpool=1,
+        # consistent NotImplementedError across ranks for kpool=4.
+        zero_layer_pool = self._paged_pool(
+            layer_num=2,
+            layer_shard_size=4,
+            layer_shard_rank=3,
+            indexer_layer_ids=(0, 1),
+        )
+        self.assertEqual(zero_layer_pool.k_buffer.shape[0], 0)
+        self.assertEqual(zero_layer_pool.index_k_buffer.shape[0], 0)
+        zero_layer_pool.move_kv_cache(torch.tensor([5]), torch.tensor([0]))
+
+        zero_layer_kpool = self._paged_pool(
+            layer_num=2,
+            layer_shard_size=4,
+            layer_shard_rank=3,
+            indexer_layer_ids=(0, 1),
+            size=32,
+            page_size=16,
+            index_size=32,
+            index_page_size=4,
+            index_kpool=4,
+            kpool_use_compress=True,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "pooled index keys"):
+            zero_layer_kpool.move_kv_cache(torch.tensor([5]), torch.tensor([0]))
+
+        # Rank owns KV layers [0, 4) but 0 indexer layers (all indexers on [4, 8)).
+        zero_idx_pool = self._paged_pool(indexer_layer_ids=(4, 5))
+        self.assertEqual(zero_idx_pool.k_buffer.shape[0], OWNED_ROWS)
+        self.assertEqual(zero_idx_pool.index_k_buffer.shape[0], 0)
+        flat_k = zero_idx_pool.k_buffer.flatten(1, 2)
+        flat_k[0, 1] = 15.0
+        zero_idx_pool.move_kv_cache(torch.tensor([6]), torch.tensor([1]))
+        self.assertTrue(torch.all(flat_k[0, 6] == 15.0))
+
+        zero_idx_kpool = self._paged_pool(
+            indexer_layer_ids=(4, 5),
+            size=32,
+            page_size=16,
+            index_size=32,
+            index_page_size=4,
+            index_kpool=4,
+            kpool_use_compress=True,
+        )
+        with self.assertRaisesRegex(NotImplementedError, "pooled index keys"):
+            zero_idx_kpool.move_kv_cache(torch.tensor([6]), torch.tensor([1]))
 
     def test_transfer_layer_span_groups(self):
         pool = _make_pool()
