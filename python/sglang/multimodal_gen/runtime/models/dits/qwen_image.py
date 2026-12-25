@@ -804,9 +804,9 @@ class QwenImageCrossAttention(nn.Module):
         self.inner_kv_dim = self.inner_dim
 
         tp_size = get_tp_world_size()
-        assert self.num_heads % tp_size == 0, (
-            f"num_heads ({self.num_heads}) must be divisible by tp_size ({tp_size})"
-        )
+        assert (
+            self.num_heads % tp_size == 0
+        ), f"num_heads ({self.num_heads}) must be divisible by tp_size ({tp_size})"
         self.local_num_heads = self.num_heads // tp_size
         self._unquantized_added_qkv_is_packed = False
         self.separate_unquantized_qkv_proj = False
@@ -1147,7 +1147,7 @@ class QwenImageCrossAttention(nn.Module):
             # directly in fused QKNorm+RoPE and fused_pack_segmented_qkv,
             # avoiding 6 dense .contiguous() copies per block.
             keep_strided_qkv = (
-                self.use_fused_qkv
+                getattr(self, "use_fused_qkv", False)
                 and self.qk_norm
                 and img_cache is not None
                 and txt_cache is not None
