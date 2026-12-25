@@ -2473,6 +2473,13 @@ class ModelRunner:
             and len(forward_batch.mamba_cow_src_indices) > 0
         ):
             state = self.token_to_kv_pool_allocator.state
+            if forward_batch.mamba_cow_rows:
+                state.reset_request_rows(
+                    forward_batch.mamba_cow_rows,
+                    device=forward_batch.mamba_cow_src_indices.device,
+                    request_ids=self.runner_ids.request_ids(),
+                )
+                forward_batch.mamba_cow_rows = ()
             if state.ckpt_pool is not None:
                 # int8 checkpoints: dequantize src int8 ckpt slot into the active bf16 dst.
                 state.ckpt_pool.load_to_active(
