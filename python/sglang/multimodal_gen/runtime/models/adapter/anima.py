@@ -10,7 +10,7 @@ from sglang.multimodal_gen.configs.models.adapter.anima import (
     AnimaTextConditionerConfig,
 )
 from sglang.multimodal_gen.runtime.layers.attention import LocalAttention
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 
