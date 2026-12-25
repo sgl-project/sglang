@@ -53,7 +53,10 @@ class IntelAMXAttnBackend(AttentionBackend):
         ).shape[-1]
         self.decode_attention_fwd = torch.ops.sgl_kernel.decode_attention_cpu
         self.extend_attention_fwd = torch.ops.sgl_kernel.extend_attention_cpu
-        self.mla_extend_attention_fwd = torch.ops.sgl_kernel.mla_extend_attention_cpu
+        # None with kernels built before this op; handle_attention_intel_amx checks.
+        self.mla_extend_attention_fwd = getattr(
+            torch.ops.sgl_kernel, "mla_extend_attention_cpu", None
+        )
 
         # Number of KV splits used by decode_attention_cpu; attn_logits is
         # sized [bs, num_head, num_kv_splits, v_head_dim + 1] to match.

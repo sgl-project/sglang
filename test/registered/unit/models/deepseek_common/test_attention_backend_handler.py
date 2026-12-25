@@ -51,13 +51,16 @@ def _batch(prefix_lens, extend_lens, forward_mode=ForwardMode.EXTEND):
 class TestIntelAMXAttentionDispatch(CustomTestCase):
     def setUp(self):
         super().setUp()
-        patcher = mock.patch.object(
-            attention_backend_handler,
-            "get_exec",
-            return_value=NS(deterministic=NS(enable_deterministic_inference=False)),
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        deterministic = NS(enable_deterministic_inference=False)
+        for name, value in (
+            ("get_exec", NS(deterministic=deterministic)),
+            ("_has_mla_extend_attention_cpu", True),
+        ):
+            patcher = mock.patch.object(
+                attention_backend_handler, name, return_value=value
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.handler = AttentionBackendRegistry.get_handler("intel_amx")
 
     def test_no_cached_prefix_is_per_head(self):
@@ -108,6 +111,17 @@ class TestIntelAMXAttentionDispatch(CustomTestCase):
             self.handler(_attn(kv_b_proj_packed=False, fused_rope=True), batch),
             AttnForwardMethod.MLA_FUSED_ROPE_CPU,
         )
+
+    def test_latent_without_the_kernel(self):
+        with mock.patch.object(
+            attention_backend_handler,
+            "_has_mla_extend_attention_cpu",
+            return_value=False,
+        ):
+            self.assertEqual(
+                self.handler(_attn(), _batch(prefix_lens=[8], extend_lens=[4096])),
+                AttnForwardMethod.MLA,
+            )
 
     def test_latent_when_kv_lora_rank_equals_qk_nope_head_dim(self):
         # The backend tells the per-head layer from the latent one by head size,

@@ -1,3 +1,5 @@
+from functools import lru_cache
+
 import torch
 
 from sglang.srt.environ import envs
@@ -260,11 +262,19 @@ def handle_attention_intel_xpu(attn, forward_batch):
 _INTEL_AMX_MHA_MIN_PAIRS_PER_CACHED_KEY = 33
 
 
+@lru_cache(maxsize=1)
+def _has_mla_extend_attention_cpu() -> bool:
+    return hasattr(torch.ops.sgl_kernel, "mla_extend_attention_cpu")
+
+
 def _intel_amx_use_mha(attn, forward_batch) -> bool:
     prefix_lens = forward_batch.extend_prefix_lens_cpu
     sum_prefix_lens = sum(prefix_lens)
     if sum_prefix_lens == 0:
         return True
+    # Kernels built before this op keep the latent form.
+    if not _has_mla_extend_attention_cpu():
+        return False
     # The kernel reads the AMX-packed bf16 kv_b_proj weight; FP16, FP8 and INT8 ones
     # keep the latent form.
     if (
