@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from sglang.kernels.arch import current_arch
 from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
 from sglang.kernels.ops.diffusion import (
     build_inv_indices,
@@ -798,9 +799,9 @@ class UlyssesAttention_VSA(UlyssesAttention):
                 "K/V-gather SP does not support video sparse attention."
             )
         # Check text tokens are not supported for VSA now
-        assert replicated_q is None and replicated_k is None and replicated_v is None, (
-            "Replicated QKV is not supported for VSA now"
-        )
+        assert (
+            replicated_q is None and replicated_k is None and replicated_v is None
+        ), "Replicated QKV is not supported for VSA now"
         # Check input shapes
         assert q.dim() == 4 and k.dim() == 4 and v.dim() == 4, "Expected 4D tensors"
 
@@ -1128,9 +1129,9 @@ class USPAttention(nn.Module):
         seq = q.shape[1] + (q_prefix.shape[1] if segmented_prefix else 0)
         indices = attn_mask_meta["indices"]
         inv_indices = attn_mask_meta["inv_indices"]
-        assert inv_indices.shape[0] == bs * seq, (
-            "attn_mask_meta shape does not match attn_mask"
-        )
+        assert (
+            inv_indices.shape[0] == bs * seq
+        ), "attn_mask_meta shape does not match attn_mask"
         if indices.shape[0] == 0:
             return None
         if bs > 1 and "max_seqlen" not in attn_mask_meta:
@@ -1444,9 +1445,9 @@ class USPAttention(nn.Module):
                     inv_indices = attn_mask_meta["inv_indices"]
                     # Guard against a caller passing meta from a different
                     # mask shape (silent corruption otherwise).
-                    assert inv_indices.shape[0] == bs * seq, (
-                        "attn_mask_meta shape does not match attn_mask"
-                    )
+                    assert (
+                        inv_indices.shape[0] == bs * seq
+                    ), "attn_mask_meta shape does not match attn_mask"
                     # All-False mask: varlen rejects zero-length input.
                     # Fall through to SDPA which handles it via broadcast.
                     # (Joint attention with an image side is always non-empty
@@ -1636,9 +1637,9 @@ class USPAttention(nn.Module):
                             # Zero-copy tail path: run varlen FA straight over
                             # the padded layout, each row split into
                             # [valid | pad] segments (no repacking).
-                            assert cu_tail.numel() == 2 * bs + 1, (
-                                "cu_seqlens_tail does not match the batch size"
-                            )
+                            assert (
+                                cu_tail.numel() == 2 * bs + 1
+                            ), "cu_seqlens_tail does not match the batch size"
                             out = flash_attn_varlen_func(
                                 q=q.reshape(bs * seq, *q.shape[2:]),
                                 k=k.reshape(bs * seq, *k.shape[2:]),
@@ -3158,6 +3159,55 @@ def _can_capture_dense_attention(attn_layer, args: tuple, kwargs: dict) -> bool:
         and (mode is True or _captures_cudnn_attention(attn_layer, *args, **kwargs))
     ):
         return True
+
+    # On Hopper SM90 CUDA, dense FlashAttention v3 executes a single
+    # deterministic kernel with no host syncs or dynamic allocations, so
+    # explicit capture_dense_attention=True opt-ins (e.g. LTX-2, Sana) can
+    # stay inside the captured CUDA graph segment instead of breaking on
+    # every attention layer.
+    if (
+        mode is True
+        and current_platform.is_cuda()
+        and current_arch().is_sm(9, 0)
+        and _safe_sequence_parallel_world_size() == 1
+        and attn_layer.backend == AttentionBackendEnum.FA
+        and not isinstance(attn_layer, UlyssesAttention_VSA)
+    ):
+        from sglang.multimodal_gen.runtime.layers.attention.backends import (
+            flash_attn as _fa_mod,
+        )
+
+        attn_impl = getattr(attn_layer, "attn_impl", None)
+        if (
+            isinstance(attn_impl, _fa_mod.FlashAttentionImpl)
+            and _fa_mod.fa_ver == 3
+            and not attn_impl._request_skip_softmax_threshold()[0]
+        ):
+            has_extra_pos_args = len(args) > 3 and any(a is not None for a in args[3:])
+            has_dynamic_or_masked_kwargs = any(
+                kwargs.get(key) is not None
+                for key in (
+                    "attn_mask",
+                    "attn_mask_meta",
+                    "seq_lens",
+                    "replicated_q",
+                    "replicated_k",
+                    "replicated_v",
+                    "q_prefix",
+                    "k_prefix",
+                    "v_prefix",
+                )
+            ) or any(
+                bool(kwargs.get(key))
+                for key in (
+                    "num_replicated_prefix",
+                    "num_replicated_suffix",
+                    "num_replicated_kv_prefix",
+                    "qkv_pre_all_to_all",
+                )
+            )
+            if not has_extra_pos_args and not has_dynamic_or_masked_kwargs:
+                return True
 
     # On Ascend NPU, torch_npu's SDPA spawns an internal sub-stream that does
     # not join back to the capture stream (CANN error 107025), so TORCH_SDPA
