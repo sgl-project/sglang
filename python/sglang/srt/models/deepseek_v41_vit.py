@@ -1,6 +1,6 @@
 """DeepSeek-V4.1 vision tower and aligner."""
 
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import torch
 import torch.nn.functional as F
@@ -13,7 +13,7 @@ from sglang.srt.layers.attention.vision import (
 )
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.multimodal.vision_geometry_cache import BoundedVisionGeometryCache
-from sglang.srt.utils.device import get_compiler_backend
+from sglang.srt.utils.device import get_compiler_backend, is_hip
 
 
 def _rms_norm(dim: int) -> RMSNorm:
@@ -23,8 +23,14 @@ def _rms_norm(dim: int) -> RMSNorm:
 
 # The encoder's norms, rotary and gated activation run in fp32 and cost several
 # eager kernels each; compiled, each is one kernel. dynamic=True keeps one graph
-# across image sizes.
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+# across image sizes. ROCm only: compiled fp32 rounding differs from eager, and
+# only ROCm has been measured.
+_compile_on_rocm = partial(
+    torch.compile, dynamic=True, backend=get_compiler_backend(), disable=not is_hip()
+)
+
+
+@_compile_on_rocm
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     # RMSNorm.forward_native's arithmetic.
     dtype = x.dtype
@@ -47,14 +53,14 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
     return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+@_compile_on_rocm
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     dtype = x.dtype
     x1, x2 = x.float().chunk(2, dim=-1)
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], dim=-1).to(dtype)
 
 
-@torch.compile(dynamic=True, backend=get_compiler_backend())
+@_compile_on_rocm
 def silu_and_mul(x: torch.Tensor) -> torch.Tensor:
     gate, up = x.chunk(2, dim=-1)
     return F.silu(gate) * up

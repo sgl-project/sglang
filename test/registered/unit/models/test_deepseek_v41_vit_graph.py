@@ -44,7 +44,9 @@ def test_rms_norm_matches_module():
     torch.nn.init.normal_(norm.weight)
     x = torch.randn(5, 16, dtype=torch.bfloat16)
 
-    out = rms_norm._torchdynamo_orig_callable(x, norm.weight, norm.variance_epsilon)
+    # Compiled on ROCm only; check the Python function on every platform.
+    python_fn = getattr(rms_norm, "_torchdynamo_orig_callable", rms_norm)
+    out = python_fn(x, norm.weight, norm.variance_epsilon)
 
     assert out.dtype == x.dtype
     assert torch.equal(out, norm.forward_native(x))
