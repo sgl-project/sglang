@@ -197,7 +197,8 @@ jobs:
           mi325='"linux-mi325-gpu-8.fabric"'
           runners=$mi35x
           if [[ "$AMD_ARCH" == "mi325" ]]; then
-            # The rocm720 image (Ubuntu 22.04) cannot load the MI325 nodes' NIC libraries.
+            # Not rocm720: the job fails on MI35x too (sgl-router needs GLIBC_2.39), so it
+            # has not been tested with the MI325 nodes' current NIC library.
             if [[ -z "$ROCM_VERSION" || "$ROCM_VERSION" == "rocm10" || "$ROCM_VERSION" == "rocm724" ]]; then
               runners=$mi325
             else
