@@ -1069,9 +1069,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-renderer"
-version = "12.0.2"
+version = "12.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cb486413859028173150e2c2760af606926c1ea4cd5a68e316ede05e130db6a"
+checksum = "5c4a98da9649c26da43c3b63be2e6dd0afc6fb09334a6b214b90d116caf1f633"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1090,9 +1090,9 @@ dependencies = [
 
 [[package]]
 name = "dynamo-tokenizers"
-version = "5.0.0"
+version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5c569b8239b8dd5be09d01a976b7782c6404c42b2f97ec39945c6ffb8473515"
+checksum = "820f6002c63698e91c4d51dafa968e0e047155a4809a79bf6f6b68d0405c2c79"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -1103,7 +1103,6 @@ dependencies = [
  "fastokens",
  "moka",
  "prost",
- "rayon",
  "rustc-hash 1.1.0",
  "sentencepiece",
  "serde",
