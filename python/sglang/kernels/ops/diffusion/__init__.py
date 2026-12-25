@@ -333,6 +333,7 @@ _EXPORTS: dict[str, str] = {
     "can_use_ln_modulate": "sites.fused_ln_modulate_site",
     "fused_ln_modulate": "sites.fused_ln_modulate_site",
     "HELIOS_GATED_RESIDUAL": "sites.gated_residual_site",
+    "KANDINSKY6_FUSED_OPS": "sites.kandinsky6_fused_site",
     "LINGBOT_VIDEO_GATED_RESIDUAL": "sites.gated_residual_site",
     "try_gated_residual": "sites.gated_residual_site",
     "HUNYUAN_QKNORM": "sites.hunyuan_qknorm_site",

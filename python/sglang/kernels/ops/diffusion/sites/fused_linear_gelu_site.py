@@ -68,6 +68,21 @@ def fused_linear_gelu_tanh(
     return out.view(*x.shape[:-1], weight.shape[0])
 
 
+_ZERO_BIAS_CACHE: dict[tuple[torch.device, torch.dtype, int], torch.Tensor] = {}
+
+
+def get_fused_linear_gelu_zero_bias(
+    device: torch.device, dtype: torch.dtype, out_features: int
+) -> torch.Tensor:
+    """Return a cached zero bias vector so bias-free linears can use cublasLt GELU+bias."""
+    key = (device, dtype, out_features)
+    buf = _ZERO_BIAS_CACHE.get(key)
+    if buf is None:
+        buf = torch.zeros(out_features, dtype=dtype, device=device)
+        _ZERO_BIAS_CACHE[key] = buf
+    return buf
+
+
 def _is_unquantized(linear: Any) -> bool:
     """True iff ``linear`` carries plain, unquantized weights."""
     # Quantized checkpoints can leave selected layers unquantized via their
@@ -112,15 +127,15 @@ def _static_reject_reason(linear: Any) -> str | None:
         return "multi-rank gather_output"
     weight = getattr(linear, "weight", None)
     bias = getattr(linear, "bias", None)
-    if weight is None or bias is None:
-        return "missing bias or non-2D weight"
+    if weight is None:
+        return "missing or non-2D weight"
     # A layerwise-offloaded weight is a shared (1,) placeholder whenever its
     # layer is not on the device, so only the shape is judged at use time.
     if weight.dim() != 2 and not getattr(weight, "_sglang_layerwise_offloaded", False):
-        return "missing bias or non-2D weight"
+        return "missing or non-2D weight"
     if weight.dtype not in (torch.bfloat16, torch.float16):
         return f"non-half weight dtype {weight.dtype}"
-    if bias.dtype != weight.dtype:
+    if bias is not None and bias.dtype != weight.dtype:
         return f"bias dtype {bias.dtype} != weight dtype {weight.dtype}"
     return None
 
