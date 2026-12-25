@@ -630,6 +630,7 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
+    "hybrid_cache_checkpoint_policy",
     "moe_topk_norm_calibration",
     "moe_k_train",
 )

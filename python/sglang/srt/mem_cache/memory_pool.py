@@ -1469,12 +1469,9 @@ class MambaPool:
 
         return build_conv_slot_descriptor(self.mamba_cache.conv)
 
-    def _should_fuse_slot_ops(self) -> bool:
-        return self._conv_fuse_ok and not envs.SGLANG_DISABLE_FUSED_MAMBA_SLOT_OPS.get()
-
     def _warmup_fused_copy_slot_kernel(self) -> None:
         """Warm the cache-hit-only fused COW kernel during pool initialization."""
-        if not self._should_fuse_slot_ops() or self.mamba_cache.conv[0].shape[1] < 2:
+        if not self._conv_fuse_ok or self.mamba_cache.conv[0].shape[1] < 2:
             return
         from sglang.srt.mem_cache.mamba_slot_fused import (
             warmup_fused_copy_conv_slots,
@@ -1492,7 +1489,7 @@ class MambaPool:
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
-        if self._should_fuse_slot_ops():
+        if self._conv_fuse_ok:
             from sglang.srt.mem_cache.mamba_slot_fused import fused_clear_conv_slots
 
             fused_clear_conv_slots(self._conv_slot_desc, idx64)
@@ -1546,7 +1543,7 @@ class MambaPool:
                 f"(write_pos==0), got {src_wp.tolist()} for src "
                 f"{src_indices.tolist()}"
             )
-        if self._should_fuse_slot_ops():
+        if self._conv_fuse_ok:
             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
 
             if envs.SGLANG_DEBUG_MEMORY_POOL.get():
@@ -4560,8 +4557,7 @@ class MHATokenToKVPoolMXFP8(MHATokenToKVPool):
         idx = layer_id - self.start_layer
 
         if k_scale is None or v_scale is None:
-            # Fused path (SGLANG_OPT_INKLING_MXFP8_FUSED_QUANT_STORE): the layer
-            # hands us bf16 K/V and one kernel quantizes + scatters the fp8
+            # For bf16 K/V, one kernel quantizes and scatters the FP8
             # payload and the interleaved UE8M0 scales.
             if not self.mxfp8_sf_interleaved or cache_k.dtype == self.store_dtype:
                 raise ValueError("MXFP8 KV cache requires K and V scale tensors.")
@@ -7261,6 +7257,8 @@ def get_minimax_sparse_index_dtype(
 
 
 class MiniMaxSparseKVPool(KVCache):
+    use_minimax_fused_kv_index_store = _is_cuda
+
     def __init__(
         self,
         size: int,
@@ -7288,9 +7286,6 @@ class MiniMaxSparseKVPool(KVCache):
         self.page_size = page_size
         self.dtype = dtype
         self.device = device
-        self.use_minimax_fused_kv_index_store = (
-            envs.SGLANG_OPT_USE_MINIMAX_FUSED_KV_INDEX_STORE.get()
-        )
 
         local_dense_layer_ids = [
             lid for lid in dense_layer_ids if start_layer <= lid < end_layer
@@ -7616,7 +7611,6 @@ class MiniMaxSparseKVPool(KVCache):
         )
         return (
             self.use_minimax_fused_kv_index_store
-            and _is_cuda
             and (raw_copy or fp8_cast)
             # Uniform head byte size collapses head_dim + dtype into one constant.
             and main.dtype == index_pool.dtype
