@@ -33,6 +33,7 @@ from sglang.srt.hardware_backend.npu.attention.dsv4_prefill_graph import (
     Dsv4PrefillGraphMetadata,
     Dsv41PrefillGraphMetadata,
 )
+from sglang.srt.hardware_backend.npu.dsv4.dsv4_kv_layout import uses_full_bf16
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_rope import Dsv4NpuRoPE, rope_cos_sin
 from sglang.srt.hardware_backend.npu.dsv4.npu_request_window import (
     NPURequestWindowController,
@@ -3209,6 +3210,7 @@ class DeepseekV4AscendAttnBackend(
     LowRatioCompressAscendBackendMixin,
 ):
     supports_prefill_cuda_graph_max_context_size = True
+    _uses_v4_kernel_metadata = True
 
     _DSV4_CP_LOCAL_FIELDS = (
         "actual_seq_lengths_q",
@@ -3242,6 +3244,19 @@ class DeepseekV4AscendAttnBackend(
 
     supports_ragged_verify_graph = True
     _is_dsv41_a3_dspark_draft = False
+
+    def __new__(cls, model_runner=None, *args, **kwargs):
+        if (
+            cls is DeepseekV4AscendAttnBackend
+            and model_runner is not None
+            and uses_full_bf16(model_runner.model_config.hf_config)
+        ):
+            from sglang.srt.hardware_backend.npu.attention.dsv4_bf16_backend import (
+                BF16AscendAttnBackend,
+            )
+
+            return super().__new__(BF16AscendAttnBackend)
+        return super().__new__(cls)
 
     def __init__(
         self,
@@ -3946,6 +3961,9 @@ class DeepseekV4AscendAttnBackend(
                     device=device,
                 )
 
+        if not self._uses_v4_kernel_metadata:
+            return
+
         # Sizes come from the V4 kernels' ABI rather than from probing synthetic
         # inputs. c1a/c4a/c128a/li_quant serve the V4 kernels; V4.1 sizes its own
         # buffers through the ds41 probes.
@@ -4190,18 +4208,19 @@ class DeepseekV4AscendAttnBackend(
             metadata.positions_cmp_padding_c128 = torch.zeros(
                 c128_pad, dtype=torch.int64, device=device
             )
-            # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
-            metadata.kernel_metadata.update(
-                {
-                    "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
-                    "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
-                    "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
-                    "li_quant_metadata": self.graph_metadata[
-                        "kernel_metadata_li_quant"
-                    ],
-                }
-            )
-            metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
+            if self._uses_v4_kernel_metadata:
+                # c1a/c4a/c128a/li_quant are the V4 kernels' metadata buffers only.
+                metadata.kernel_metadata.update(
+                    {
+                        "c1a_metadata": self.graph_metadata["kernel_metadata_c1a"],
+                        "c4a_metadata": self.graph_metadata["kernel_metadata_c4a"],
+                        "c128a_metadata": self.graph_metadata["kernel_metadata_c128a"],
+                        "li_quant_metadata": self.graph_metadata[
+                            "kernel_metadata_li_quant"
+                        ],
+                    }
+                )
+                metadata.c4_topk_indices = self.graph_metadata["c4_topk_indices"][:T, :]
         elif self.is_draft_worker:
             # Draft worker decode graphs run the SWA kernels only; c1a is the
             # one dispatch table they read. Replay refreshes it in place via
@@ -4218,7 +4237,13 @@ class DeepseekV4AscendAttnBackend(
                 graph_shape=(n_tok, tokens_per_req),
             )
         if getattr(metadata, "request_window_layout", None) is None:
-            metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
+            if self._uses_v4_kernel_metadata:
+                metadata.swa_loc = torch.zeros(n_tok, dtype=torch.int64, device=device)
+            else:
+                # BF16 capture has no live writes. Slot zero is valid on A5.
+                metadata.swa_loc = torch.full(
+                    (n_tok,), -1, dtype=torch.int64, device=device
+                )
 
         if self._dsv4_has_low_ratio:
             # The live-row mask the captured graphs read; filled per replay by
