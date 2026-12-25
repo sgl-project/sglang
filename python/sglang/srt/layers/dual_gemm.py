@@ -24,6 +24,11 @@ QUACK_SWIGLU = "quack_swiglu"
 # QuACK's default config loses to the decode dual GEMM / cuBLAS, and E2E TTFT
 # was neutral at 512-1024 tokens (Qwen3-8B, B200).
 QUACK_PREFILL_MIN_TOKENS = 2048
+# A narrow gate_up (MoE shared experts, TP-sharded MLPs) also needs this many gate_up
+# outputs per call (tokens x columns per rank). Measured on B200 and B300 (hidden
+# 2048-5120, 256-2048 columns): QuACK loses to cuBLAS + silu_and_mul at 2M outputs
+# and wins at 4M.
+QUACK_PREFILL_MIN_OUTPUTS = 1 << 22
 
 
 def _is_prefill_forward() -> bool:
@@ -98,7 +103,10 @@ class DualGemm:
         # SM100 / SM90: QuACK takes prefill-sized EXTEND / MIXED batches; the rest keep
         # self.mode. None turns it off.
         self.quack_prefill_min_tokens: Optional[int] = (
-            QUACK_PREFILL_MIN_TOKENS
+            max(
+                QUACK_PREFILL_MIN_TOKENS,
+                -(-QUACK_PREFILL_MIN_OUTPUTS // gate_up_proj.output_size_per_partition),
+            )
             if self._quack_prefill_eligible(gate_up_proj)
             else None
         )
