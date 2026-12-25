@@ -171,6 +171,8 @@ class TestEmbedFailedRequest(CustomTestCase):
         for error, sizes, contained in (
             (out_of_memory, {}, True),
             (out_of_memory, two_ranks, False),
+            (MemoryError(), two_ranks, False),
+            (RuntimeError("can't allocate memory"), two_ranks, False),
             (ValueError("bad"), two_ranks, True),
             (ValueError("bad"), dict(pp_size=2), False),
             (torch.AcceleratorError("illegal memory access", 700), {}, False),

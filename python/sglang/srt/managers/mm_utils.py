@@ -42,7 +42,6 @@ from sglang.srt.managers.req_types import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.multimodal.cache.digest import structured_digest, structured_digests
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.serving_preprocessing import is_cuda_out_of_memory
 from sglang.srt.multimodal.transport import determine_tensor_transport_mode
 from sglang.srt.multimodal.transport.cuda_ipc import CudaIpcTensorTransportProxy
 from sglang.srt.multimodal.transport.host_copy import (
@@ -788,8 +787,11 @@ def _can_fail_single_mm_request(error: Exception) -> bool:
         return False
     if parallel.attn_tp_size * parallel.attn_cp_size == 1:
         return True
-    # One rank can run out of memory alone, and a DP encoder splits the items.
-    return not (is_cuda_out_of_memory(error) or get_mm().mm_enable_dp_encoder)
+    # One rank can run out of memory or files alone, and a DP encoder splits the
+    # items.
+    if isinstance(error, (MemoryError, OSError)) or "memory" in str(error).lower():
+        return False
+    return not get_mm().mm_enable_dp_encoder
 
 
 def _embed_mm_requests_separately(
