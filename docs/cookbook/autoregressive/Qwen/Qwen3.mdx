@@ -514,7 +514,7 @@ For basic API usage and request examples, please refer to:
 Qwen3-235B-A22B supports reasoning mode. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-235B-A22B-Thinking-2507 \
   --reasoning-parser qwen3 \
   --tp 8 \
@@ -603,7 +603,7 @@ Thus, 15% of 240 is **36**.
 Qwen3 supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-235B-A22B-Thinking-2507 \
   --reasoning-parser qwen3 \
   --tool-call-parser qwen \
@@ -788,7 +788,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation on 
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --tp 8
 ```
@@ -966,7 +966,7 @@ Max ITL (ms):                            577.70
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model Qwen/Qwen3-235B-A22B-Instruct-2507 \
   --tp 8
 ```

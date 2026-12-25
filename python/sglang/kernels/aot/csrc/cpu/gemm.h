@@ -72,18 +72,25 @@ enum class CPUActMethod : int {
   silu_and_mul = 0,
   swiglu = 1,
   gelu_and_mul = 2,
+  silu_and_mul_clamp = 3,
+  relu2 = 4,
 };
 
 // swiglu is selected by its (alpha, limit) parameters rather than by name and
-// takes precedence; the name is still validated, so it cannot pass silently.
-inline CPUActMethod act_method_from_string(const std::optional<std::string>& activation, bool has_swiglu_params) {
+// takes precedence; limit alone selects clamped silu_and_mul.
+inline CPUActMethod
+act_method_from_string(const std::optional<std::string>& activation, bool has_alpha, bool has_limit) {
   const bool unnamed_or_silu = !activation.has_value() || activation.value() == "silu";
-  if (has_swiglu_params) {
+  if (has_alpha && has_limit) {
     TORCH_CHECK(
         unnamed_or_silu || activation.value() == "swiglu",
         "Unsupported activation with clamped swiglu parameters: ",
         activation.value());
     return CPUActMethod::swiglu;
+  }
+  if (!has_alpha && has_limit) {
+    TORCH_CHECK(unnamed_or_silu, "Unsupported activation with clamp limit: ", activation.value());
+    return CPUActMethod::silu_and_mul_clamp;
   }
   if (unnamed_or_silu) {
     return CPUActMethod::silu_and_mul;
@@ -91,7 +98,10 @@ inline CPUActMethod act_method_from_string(const std::optional<std::string>& act
   if (activation.value() == "gelu") {
     return CPUActMethod::gelu_and_mul;
   }
-  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu");
+  if (activation.value() == "relu2") {
+    return CPUActMethod::relu2;
+  }
+  TORCH_CHECK(false, "Unsupported activation: ", activation.value(), ". Supported: silu, gelu, relu2");
 }
 
 enum class CPUQuantMethod : int64_t {
@@ -263,12 +273,14 @@ struct BrgemmPostOp {
       int64_t M,
       int64_t N,
       int64_t ld_dst,
-      int64_t ld_src) {
+      int64_t ld_src,
+      float scale_bias = 1.0f) {
     using bVec = at::vec::Vectorized<out_t>;
     using fVec = at::vec::Vectorized<float>;
     constexpr int kVecSize = bVec::size();
-    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] * scale_bias : 1.0f;
     const fVec vscale(scalar_scale);
+    const fVec vscale_bias(scale_bias);
 
     for (int64_t m = 0; m < M; ++m) {
       out_t* out_row = dst + m * ld_dst;
@@ -279,8 +291,8 @@ struct BrgemmPostOp {
         auto [v0, v1] = load_float_vec2(in_row + d);
         if constexpr (scale_mode == PostOpScale::PerChannel) {
           auto [s0, s1] = load_float_vec2(scale + d);
-          v0 = v0 * s0;
-          v1 = v1 * s1;
+          v0 = v0 * (s0 * vscale_bias);
+          v1 = v1 * (s1 * vscale_bias);
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           v0 = v0 * vscale;
           v1 = v1 * vscale;
@@ -295,7 +307,7 @@ struct BrgemmPostOp {
       for (; d < N; ++d) {
         float val = in_row[d];
         if constexpr (scale_mode == PostOpScale::PerChannel) {
-          val *= scale[d];
+          val *= scale[d] * scale_bias;
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           val *= scalar_scale;
         }
@@ -318,14 +330,16 @@ struct BrgemmPostOp<float, scale_mode, has_bias> {
       int64_t M,
       int64_t N,
       int64_t ld_dst,
-      int64_t /*ld_src*/) {
+      int64_t /*ld_src*/,
+      float scale_bias = 1.0f) {
     if constexpr (scale_mode == PostOpScale::None && !has_bias) {
       return;
     }
     using fVec = at::vec::Vectorized<float>;
     constexpr int kVecSize = fVec::size();
-    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] : 1.0f;
+    const float scalar_scale = (scale_mode == PostOpScale::PerTensor) ? scale[0] * scale_bias : 1.0f;
     const fVec vscale(scalar_scale);
+    const fVec vscale_bias(scale_bias);
 
     for (int64_t m = 0; m < M; ++m) {
       float* row = dst + m * ld_dst;
@@ -334,7 +348,7 @@ struct BrgemmPostOp<float, scale_mode, has_bias> {
       for (; d <= N - kVecSize; d += kVecSize) {
         fVec v = fVec::loadu(row + d);
         if constexpr (scale_mode == PostOpScale::PerChannel) {
-          v = v * fVec::loadu(scale + d);
+          v = v * (fVec::loadu(scale + d) * vscale_bias);
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           v = v * vscale;
         }
@@ -346,7 +360,7 @@ struct BrgemmPostOp<float, scale_mode, has_bias> {
       for (; d < N; ++d) {
         float val = row[d];
         if constexpr (scale_mode == PostOpScale::PerChannel) {
-          val *= scale[d];
+          val *= scale[d] * scale_bias;
         } else if constexpr (scale_mode == PostOpScale::PerTensor) {
           val *= scalar_scale;
         }
@@ -372,7 +386,8 @@ inline void brgemm_with_post_op(
     int64_t K,
     int64_t lda,
     int64_t ldb,
-    int64_t ldc) {
+    int64_t ldc,
+    float scale_bias = 1.0f) {
   constexpr int64_t BLOCK_N = block_size_n();
   float* acc = nullptr;
   int64_t ld_acc = BLOCK_N;
@@ -383,7 +398,7 @@ inline void brgemm_with_post_op(
     acc = Ctmp;
   }
   at::native::cpublas::brgemm(M, N, K, lda, ldb, ld_acc, /* add_C */ false, A, B, acc);
-  BrgemmPostOp<out_t, scale_mode, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc);
+  BrgemmPostOp<out_t, scale_mode, has_bias>::apply(C, acc, scale, bias, M, N, ldc, ld_acc, scale_bias);
 }
 
 // pack weight to vnni format
@@ -591,7 +606,9 @@ void shared_expert_fp8_kernel_impl(
     float routed_scaling_factor,
     int64_t M,
     int64_t N,
-    int64_t K);
+    int64_t K,
+    bool has_limit,
+    float limit);
 
 // tinygemm interface
 template <typename scalar_t>
