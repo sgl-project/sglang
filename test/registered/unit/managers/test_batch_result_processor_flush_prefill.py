@@ -136,7 +136,9 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
     kwargs = _processor_kwargs(
         token_to_kv_pool_allocator=allocator,
         tree_cache=SimpleNamespace(
-            lease_checkpoint_state_slots=lambda reqs: nullcontext()
+            lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         ),
         hisparse_coordinator=hisparse_coordinator,
         request_retirer=release_only_retirer(
@@ -174,7 +176,6 @@ def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
-        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
         if decode_reqs is None:
             cls(**kwargs).process_batch_result_prefill(batch, result)

@@ -781,6 +781,9 @@ COSMOS3_NANO_CI_sampling_params = DiffusionSamplingParams(
         "num_inference_steps": 35,
         "seed": 0,
         "max_sequence_length": 128,
+        # Exercise the default lossless serving path (ragged batched CFG matches
+        # the golden at >46 dB PSNR / >0.9999 SSIM).
+        "quality": "lossless",
         "extra_args": {
             "guardrails": False,
             "use_resolution_template": False,
