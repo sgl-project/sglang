@@ -20,11 +20,12 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.lora.backend.triton_backend import TritonLoRABackend
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
 register_cuda_ci(est_time=12, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=15, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 def _verify_batch(bs: int, draft_token_num: int) -> SimpleNamespace:
@@ -39,9 +40,9 @@ def _verify_batch(bs: int, draft_token_num: int) -> SimpleNamespace:
 
 
 class TestLoRASpecVerifyBatchInfo(CustomTestCase):
-    def _backend(self, max_loras_per_batch: int = 2) -> TritonLoRABackend:
+    def _backend(self, max_device_loras: int = 2) -> TritonLoRABackend:
         return TritonLoRABackend(
-            max_loras_per_batch=max_loras_per_batch, device=torch.device("cuda")
+            max_device_loras=max_device_loras, device=torch.device("cuda")
         )
 
     def _prepare(self, backend, forward_batch, use_cuda_graph: bool):

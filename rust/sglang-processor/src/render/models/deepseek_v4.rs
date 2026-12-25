@@ -3,21 +3,22 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use deepseek_recipe::openai::ChatCompletionRequest;
-use deepseek_recipe::request::{ConversionOptions, ProtocolRequest};
+use deepseek_recipe::request::{ConversationRequest, ConversionOptions, ProtocolRequest};
+use deepseek_recipe_core::multimodal::ImageSource;
 use deepseek_recipe_core::special_tokens::SpecialTokensMap;
 use deepseek_recipe_encoding::PromptEncoding;
 use deepseek_recipe_encoding::v4::dsv4::DeepseekV4Encoding;
 use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
 use dynamo_renderer::{RenderedPrompt, RenderedSegment};
 use serde_json::{Map, Value, json};
-use tokenizers::{AddedVocabulary, Tokenizer};
+use tokenizers::pipeline::{EncodeOptions, Token, Tokenizer};
 
-use super::pydantic_dump::pydantic_bool;
-use super::schema_types::normalize_json_schema_types;
+use super::pydantic_dump::{continues_final_message, function_dump, pydantic_bool};
 use crate::py::python_json_compact;
-use crate::render::reasoning::{requested_effort, requested_thinking};
+use crate::render::reasoning::{EFFORT_TIERS, requested_effort, requested_thinking};
 
 /// The checkpoint tokenizer's image token; recipe's bundled tokenizer spells it `<｜image｜>`.
 const IMAGE_TOKEN: &str = "<｜deepseek_image｜>";
@@ -42,36 +43,103 @@ const BUDGET_TIER_LINE: &str = "Reasoning Effort: 75";
 /// The checkpoint tokenizer, encoding a rendered prompt as SGLang does: special
 /// segments with the added vocabulary, plain text without it (recipe's
 /// `PromptTokenizer`), and a task's continuation prefix with it (`encode_text`).
+#[derive(Clone)]
 pub struct DeepSeekTokenizer {
-    full: Tokenizer,
+    full: Arc<Tokenizer>,
     plain: Tokenizer,
+    #[cfg(feature = "tokenizer")]
+    fast_plain: FastPlain,
+}
+
+// Keep the checkpoint format for fastokens. Canonicalizing for tokenizers
+// 1.x can rewrite ByteLevel into different pipeline components.
+#[cfg(feature = "tokenizer")]
+#[derive(Clone)]
+enum FastPlain {
+    Checkpoint(Arc<str>),
+    Enabled(Arc<fastokens::Tokenizer>),
 }
 
 impl DeepSeekTokenizer {
     /// From the checkpoint's `tokenizer.json` text.
     pub fn from_json(tokenizer_json: &str) -> Result<Self, String> {
-        let full = Tokenizer::from_bytes(tokenizer_json.as_bytes())
+        let mut config: Value = serde_json::from_str(tokenizer_json)
             .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
-        let mut plain = full.clone();
-        plain.with_added_vocabulary(AddedVocabulary::new());
-        Ok(Self { full, plain })
+        tokenizers::canonicalize_value(&mut config)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let canonical = serde_json::to_string(&config)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let full = tokenizers::from_json(&canonical)
+            .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+        let plain = if full.get_added_vocabulary().is_empty() {
+            full.clone()
+        } else {
+            if let Some(object) = config.as_object_mut() {
+                object.insert("added_tokens".into(), Value::Array(Vec::new()));
+            }
+            let stripped = serde_json::to_string(&config)
+                .map_err(|error| format!("invalid tokenizer.json: {error}"))?;
+            tokenizers::from_json(&stripped)
+                .map_err(|error| format!("invalid tokenizer.json: {error}"))?
+        };
+        Ok(Self {
+            full: Arc::new(full),
+            plain,
+            #[cfg(feature = "tokenizer")]
+            fast_plain: FastPlain::Checkpoint(Arc::from(tokenizer_json)),
+        })
+    }
+
+    #[cfg(feature = "tokenizer")]
+    pub(in crate::render) fn enable_fastokens(&mut self) -> Result<(), String> {
+        let FastPlain::Checkpoint(json) = &self.fast_plain else {
+            return Ok(());
+        };
+        let mut spec: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+        // Match the plain recipe tokenizer even for non-special added tokens.
+        spec["added_tokens"] = json!([]);
+        if !crate::tokenizer::bpe_covers_input(&spec) {
+            return Err("fastokens needs an UNK token or full byte coverage for BPE".into());
+        }
+        let fast = fastokens::Tokenizer::from_json(spec).map_err(|e| e.to_string())?;
+        self.fast_plain = FastPlain::Enabled(Arc::new(fast));
+        Ok(())
+    }
+
+    /// The tokenizer with its added vocabulary, which output parsing decodes with.
+    #[cfg(feature = "openai")]
+    pub(crate) fn full(&self) -> &Arc<Tokenizer> {
+        &self.full
     }
 
     pub(crate) fn encode(&self, prompt: &RenderedPrompt) -> Result<Vec<u32>, String> {
         let segments = prompt
             .encode_segments()
             .ok_or("a DeepSeek prompt is segmented")?;
+        let options = EncodeOptions::no_specials()
+            .without_padding()
+            .without_truncation();
         let mut ids = Vec::new();
+        let mut tokens = Vec::new();
         for segment in segments {
+            #[cfg(feature = "tokenizer")]
+            if !segment.allow_special
+                && let FastPlain::Enabled(fast) = &self.fast_plain
+                && let Ok(encoded) = fast.encode_with_special_tokens(segment.text, false)
+            {
+                ids.extend(encoded);
+                continue;
+            }
             let tokenizer = if segment.allow_special {
-                &self.full
+                &*self.full
             } else {
                 &self.plain
             };
-            let encoding = tokenizer
-                .encode_fast(segment.text, false)
+            tokens.clear();
+            tokenizer
+                .encode_into(segment.text, &options, &mut tokens)
                 .map_err(|error| error.to_string())?;
-            ids.extend_from_slice(encoding.get_ids());
+            ids.extend(tokens.iter().map(|token| Token::id(*token)));
         }
         Ok(ids)
     }
@@ -83,34 +151,25 @@ impl std::fmt::Debug for DeepSeekTokenizer {
     }
 }
 
-/// Render an SGLang chat request body for DeepSeek-V4 (`v41` false) or V4.1.
+/// Render an SGLang chat request body for DeepSeek-V4 (`v41` false) or V4.1,
+/// with its image sources in placeholder order.
 pub(crate) fn render(
     v41: bool,
     request: Value,
     defaults: &HashMap<String, Value>,
-) -> Result<RenderedPrompt, String> {
+) -> Result<(RenderedPrompt, Vec<String>), String> {
     let thinking = thinking(&request, defaults);
     let (effort, budget) = effort(v41, &request, defaults)?;
-    let task = request
-        .get("task")
-        .filter(|task| !task.is_null())
-        .map(|task| task.as_str().ok_or("task must be a string"))
-        .transpose()?;
-    let mut continue_final = request
-        .get("continue_final_message")
-        .map_or(Ok(false), pydantic_bool)?;
+    let task = task(&request)?;
+    let mut continue_final = continues_final_message(&request)?;
 
     let mut messages = match &request["messages"] {
         Value::Array(messages) => messages.clone(),
         _ => return Err("messages must be an array".into()),
     };
-    // Pydantic lowercases message roles.
-    for message in &mut messages {
-        if let Some(role) = message["role"].as_str() {
-            message["role"] = role.to_lowercase().into();
-        }
-    }
-    // SGLang's trailing-assistant rule, as `_handle_last_assistant_message`.
+    messages.iter_mut().for_each(normalize_message);
+    // SGLang's trailing-assistant rule, as `_handle_last_assistant_message`; the
+    // turn's tool calls are discarded.
     let mut task_prefix = None;
     if let Some(content) = messages
         .last()
@@ -125,6 +184,8 @@ pub(crate) fn render(
             messages.pop();
             task_prefix = Some(content);
             continue_final = false;
+        } else if let Some(last) = messages.last_mut().and_then(Value::as_object_mut) {
+            last.remove("tool_calls");
         }
     }
 
@@ -140,43 +201,31 @@ pub(crate) fn render(
         }
     }
     pre_normalize(&mut body, thinking, continue_final)?;
-    body.insert(
-        "model".into(),
-        if v41 {
-            "DeepSeek-V4.1-Flash"
-        } else {
-            "DeepSeek-V4-Pro"
-        }
-        .into(),
-    );
+    body.insert("model".into(), model_name(v41).into());
     if budget.is_some() {
         body.insert("reasoning_effort".into(), BUDGET_TIER.into());
     } else if let Some(effort) = effort {
         body.insert("reasoning_effort".into(), effort.into());
     }
 
-    let request: ChatCompletionRequest = serde_json::from_value(Value::Object(body))
-        .map_err(|error| format!("invalid request body: {error}"))?;
-    let tokens = || SpecialTokensMap {
-        image: IMAGE_TOKEN.into(),
-        ..SpecialTokensMap::default()
-    };
-    let converted = request
-        .convert(ConversionOptions::default().with_special_tokens(tokens()))
-        .map_err(|error| error.to_string())?;
+    let converted = convert(body)?;
     let rendered = if v41 {
         DeepseekV41Encoding::new()
-            .with_special_tokens(tokens())
+            .with_special_tokens(special_tokens())
             .render_conversation(&converted.conversation)
     } else {
         DeepseekV4Encoding::new()
-            .with_special_tokens(tokens())
+            .with_special_tokens(special_tokens())
             .render_conversation(&converted.conversation)
     };
-    // The processor serves text only; SGLang rejects images on a text-only server.
-    if !rendered.image_sources.is_empty() {
-        return Err("image input is not supported for this model".into());
-    }
+    // `deepseek_recipe_renderer.py`: `source.url or source.data_url`.
+    let images = (rendered.image_sources.into_iter())
+        .map(|source| match source {
+            ImageSource::Url { url, .. } => Ok(url),
+            ImageSource::DataUrl { data_url, .. } => Ok(data_url),
+            ImageSource::Bytes { .. } => Err("image bytes are not a chat image source"),
+        })
+        .collect::<Result<_, _>>()?;
     let mut segments = segments(&rendered.prompt, &rendered.special_ranges);
     if let Some(budget) = budget.filter(|_| thinking) {
         replace_effort_budget(&mut segments, budget)?;
@@ -188,7 +237,111 @@ pub(crate) fn render(
         // `encode_text`: the checkpoint tokenizer with its special tokens.
         segments.push(RenderedSegment::new(prefix, true));
     }
-    Ok(RenderedPrompt::segmented(segments))
+    Ok((RenderedPrompt::segmented(segments), images))
+}
+
+/// `DeepSeekRecipe.parse_start`: where output parsing begins after the prompt
+/// `render` builds for these settings, `None` when the output is answer only.
+/// `continued` is the final assistant message the prompt continues.
+#[cfg(feature = "openai")]
+pub(crate) fn parse_start(
+    v41: bool,
+    thinking: bool,
+    task: Option<&str>,
+    continued: Option<&Value>,
+) -> Result<Option<deepseek_recipe::stream::ThinkingInitialStage>, String> {
+    use deepseek_recipe::stream::ThinkingInitialStage;
+
+    if !thinking || task.is_some_and(|task| !TASKS_AFTER_HEADER.contains(&task)) {
+        return Ok(None);
+    }
+    let Some(continued) = continued else {
+        return Ok(Some(ThinkingInitialStage::ReasoningStart));
+    };
+    if task.is_some() {
+        // The continued prefix follows the task token.
+        return Ok(Some(ThinkingInitialStage::ContentContinuation));
+    }
+    let mut body = Map::new();
+    body.insert(
+        "messages".into(),
+        json!([{"role": "user", "content": ""}, continued]),
+    );
+    pre_normalize(&mut body, true, true)?;
+    body.insert("model".into(), model_name(v41).into());
+    Ok(convert(body)?.parsing_options.thinking_initial_stage)
+}
+
+/// `_trailing_assistant_turn` under `continue_final_message`: the final
+/// assistant message with text content that the prompt continues, without its
+/// tool calls.
+#[cfg(feature = "openai")]
+pub(crate) fn continued_message(request: &Value) -> Result<Option<Value>, String> {
+    if !continues_final_message(request)? {
+        return Ok(None);
+    }
+    let Some(mut last) = request["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .filter(|last| last.is_object())
+        .cloned()
+    else {
+        return Ok(None);
+    };
+    normalize_message(&mut last);
+    if last["role"] != "assistant" || !last["content"].is_string() {
+        return Ok(None);
+    }
+    if let Some(last) = last.as_object_mut() {
+        last.remove("tool_calls");
+    }
+    Ok(Some(last))
+}
+
+/// A message as `_process_messages` renders it: Pydantic lowercases the role,
+/// and a null content is "".
+fn normalize_message(message: &mut Value) {
+    if let Some(role) = message["role"].as_str() {
+        message["role"] = role.to_lowercase().into();
+    }
+    if message.get("content").is_none_or(Value::is_null) {
+        message["content"] = "".into();
+    }
+}
+
+/// The request's `task`, when it names one.
+pub(crate) fn task(request: &Value) -> Result<Option<&str>, String> {
+    match request.get("task") {
+        None | Some(Value::Null) => Ok(None),
+        Some(task) => task
+            .as_str()
+            .map(Some)
+            .ok_or("task must be a string".into()),
+    }
+}
+
+fn model_name(v41: bool) -> &'static str {
+    if v41 {
+        "DeepSeek-V4.1-Flash"
+    } else {
+        "DeepSeek-V4-Pro"
+    }
+}
+
+pub(crate) fn special_tokens() -> SpecialTokensMap {
+    SpecialTokensMap {
+        image: IMAGE_TOKEN.into(),
+        ..SpecialTokensMap::default()
+    }
+}
+
+/// recipe's conversion of a pre-normalized Chat Completions body.
+fn convert(body: Map<String, Value>) -> Result<ConversationRequest, String> {
+    let request: ChatCompletionRequest = serde_json::from_value(Value::Object(body))
+        .map_err(|error| format!("invalid request body: {error}"))?;
+    request
+        .convert(ConversionOptions::default().with_special_tokens(special_tokens()))
+        .map_err(|error| error.to_string())
 }
 
 /// `serving_chat.py`: kwargs `thinking` wins, then what `reasoning` and the
@@ -218,14 +371,14 @@ fn effort(
 ) -> Result<(Option<String>, Option<u32>), String> {
     let requested = Some(&request["chat_template_kwargs"]["reasoning_effort"])
         .filter(|effort| !effort.is_null())
-        .cloned()
+        .map(numeric_effort)
         // pydantic's `Literal[...] | float` coerces numeric request efforts to floats.
         .or_else(|| requested_effort(request).map(request_effort_value))
         .or_else(|| {
             defaults
                 .get("reasoning_effort")
                 .filter(|effort| !effort.is_null())
-                .cloned()
+                .map(numeric_effort)
         })
         .filter(|effort| effort != "none")
         .or_else(|| env_effort(v41));
@@ -245,18 +398,14 @@ fn request_effort_value(effort: &Value) -> Value {
         Value::String(text) => text
             .parse::<f64>()
             .ok()
-            .filter(|_| !TIERS.contains(&text.as_str()))
+            .filter(|_| !EFFORT_TIERS.contains(&text.as_str()))
             .map_or_else(|| effort.clone(), |value| json!(value)),
         Value::Number(number) => number.as_f64().map_or_else(|| effort.clone(), |v| json!(v)),
         _ => effort.clone(),
     }
 }
 
-const TIERS: [&str; 8] = [
-    "none", "minimal", "low", "medium", "high", "xhigh", "ultra", "max",
-];
-
-/// `SGLANG_DSV4_REASONING_EFFORT` / `SGLANG_DSV41_REASONING_EFFORT`: digits are a budget.
+/// `SGLANG_DSV4_REASONING_EFFORT` / `SGLANG_DSV41_REASONING_EFFORT`.
 fn env_effort(v41: bool) -> Option<Value> {
     let name = if v41 {
         "SGLANG_DSV41_REASONING_EFFORT"
@@ -265,13 +414,25 @@ fn env_effort(v41: bool) -> Option<Value> {
     };
     let raw = std::env::var(name).ok()?;
     let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
+    (!raw.is_empty()).then(|| numeric_effort(&raw.into()))
+}
+
+/// `serving_deepseek_recipe._numeric_effort`: a numeric string effort ("30",
+/// "0.3") as the number it spells.
+fn numeric_effort(effort: &Value) -> Value {
+    let Some(text) = effort.as_str().map(str::trim) else {
+        return effort.clone();
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    match text.split_once('.') {
+        None if digits(text) => text
+            .parse::<u64>()
+            .map_or_else(|_| effort.clone(), |n| json!(n)),
+        Some((whole, fraction)) if digits(whole) && digits(fraction) => text
+            .parse::<f64>()
+            .map_or_else(|_| effort.clone(), |n| json!(n)),
+        _ => effort.clone(),
     }
-    Some(match raw.parse::<u64>() {
-        Ok(budget) if raw.chars().all(|c| c.is_ascii_digit()) => json!(budget),
-        _ => raw.into(),
-    })
 }
 
 /// `deepseek_recipe_renderer.parse_effort_budget`.
@@ -326,33 +487,10 @@ fn handler_tools(request: &Value) -> Result<Option<Vec<Value>>, String> {
         .map(Some)
 }
 
-/// `Tool.model_dump()` after `_validate_request` normalizes the schema types,
-/// with the null fields `serving_deepseek_recipe` strips left out.
+/// `Tool.model_dump()`, with the null fields `serving_deepseek_recipe` strips left out.
 fn tool_dump(tool: &Value) -> Result<Value, String> {
-    let source = &tool["function"];
-    let name = source["name"]
-        .as_str()
-        .ok_or("tool function requires name")?;
-    let mut function = Map::new();
-    if let Some(description) = source.get("description").filter(|d| !d.is_null()) {
-        function.insert("description".into(), description.clone());
-    }
-    function.insert("name".into(), name.into());
-    if let Some(parameters) = source.get("parameters").filter(|p| !p.is_null()) {
-        let mut parameters = parameters.clone();
-        normalize_json_schema_types(&mut parameters);
-        function.insert("parameters".into(), parameters);
-    }
-    let strict = source.get("strict").map_or(Ok(false), pydantic_bool)?;
-    function.insert("strict".into(), strict.into());
-    // `Tool._propagate_defer_loading` copies the tool's flag into the function.
-    if let Some(defer) = [source.get("defer_loading"), tool.get("defer_loading")]
-        .into_iter()
-        .flatten()
-        .find(|value| !value.is_null())
-    {
-        function.insert("defer_loading".into(), pydantic_bool(defer)?.into());
-    }
+    let mut function = function_dump(tool)?;
+    function.retain(|_, value| !value.is_null());
     let mut dump = Map::new();
     dump.insert(
         "type".into(),
@@ -489,4 +627,59 @@ fn attach_task(
     }
     segments.push(RenderedSegment::new(token, true));
     Ok(())
+}
+
+#[cfg(all(test, feature = "tokenizer"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastokens_preserves_byte_level_plain_text() {
+        let spec = json!({
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false,
+                              "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "Ġ": 1, "a": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": " a", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": false
+            }]
+        });
+        let mut tokenizer = DeepSeekTokenizer::from_json(&spec.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![RenderedSegment::new(" a", false)]);
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+        tokenizer.enable_fastokens().unwrap();
+        tokenizer.enable_fastokens().unwrap();
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn fastokens_keeps_recipe_segment_boundaries() {
+        // "ab" is added vocabulary. The ordinary segment must still split it
+        // into two base tokens, even when the user types the control spelling.
+        let tokenizer_json = json!({
+            "model": {
+                "type": "BPE", "unk_token": "[UNK]",
+                "vocab": {"[UNK]": 0, "a": 1, "b": 2}, "merges": []
+            },
+            "added_tokens": [{
+                "id": 3, "content": "ab", "single_word": false, "lstrip": false,
+                "rstrip": false, "normalized": false, "special": true
+            }]
+        });
+        let mut tokenizer = DeepSeekTokenizer::from_json(&tokenizer_json.to_string()).unwrap();
+        let prompt = RenderedPrompt::segmented(vec![
+            RenderedSegment::new("ab", true),
+            RenderedSegment::new("ab", false),
+            RenderedSegment::new("ab", true),
+        ]);
+        let reference = tokenizer.encode(&prompt).unwrap();
+        assert_eq!(reference, [3, 1, 2, 3]);
+
+        tokenizer.enable_fastokens().unwrap();
+        assert!(matches!(tokenizer.fast_plain, FastPlain::Enabled(_)));
+        assert_eq!(tokenizer.encode(&prompt).unwrap(), reference);
+    }
 }

@@ -5,15 +5,22 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable
 
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import (
+    DisaggregationMode,
+    current_disaggregation_mode,
+)
 from sglang.srt.managers.load_snapshot import (
     DisaggregationMetrics,
+    IntakeCounter,
     LoadSnapshot,
     LoRAMetrics,
     MemoryMetrics,
+    PrefetchLoadStats,
     QueueMetrics,
     SpeculativeMetrics,
 )
+from sglang.srt.managers.scheduler_components.request_list import ListKind
+from sglang.srt.mem_cache.common import prefill_load_tokens
 from sglang.srt.runtime_context import get_lora, get_parallel
 
 if TYPE_CHECKING:
@@ -23,19 +30,21 @@ if TYPE_CHECKING:
     from sglang.srt.managers.tp_worker import BaseTpWorker
     from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
     from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
-    from sglang.srt.server_args import ServerArgs
+    from sglang.srt.observability.metrics_collector import StorageMetricsCollector
     from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 logger = logging.getLogger(__name__)
 
 
+# What an inquirer wired to no receiver reports: nothing.
+_NOTHING_RECEIVED = IntakeCounter()
+
+
 @dataclass(kw_only=True, slots=True, frozen=True)
 class SchedulerLoadInquirer:
-    disaggregation_mode: DisaggregationMode
-    server_args: ServerArgs
     max_total_num_tokens: int
-    max_running_requests: int
+    get_max_running_requests: Callable[[], int]
     pool_stats_observer: SchedulerPoolStatsObserver
     tp_worker: BaseTpWorker
     token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator
@@ -46,18 +55,25 @@ class SchedulerLoadInquirer:
     get_recent_cache_hit_rate: Callable
     get_stats: Callable
     get_chunked_req: Callable
-    get_disagg_prefill_bootstrap_queue: Callable
-    get_disagg_prefill_inflight_queue: Callable
+    get_request_lists: Callable
     get_disagg_decode_prealloc_queue: Callable
-    get_disagg_decode_transfer_queue: Callable
+    get_disagg_prefill_bootstrap_queue: Callable
     get_spec_total_num_accept_tokens: Callable
     get_spec_total_num_forward_ct: Callable
     get_total_prefill_uncached_tokens: Callable
     get_total_prefill_busy_us: Callable
     get_decode_moment_totals: Callable
+    get_total_prefill_steps: Callable[[], int] | None = None
     get_waiting_storage_span: (
         Callable[[CacheRequestHandle], tuple[int, int] | None] | None
     ) = None
+    # The requests taken in from the frontend (``SchedulerRequestReceiver``).
+    get_received: Callable[[], IntakeCounter] | None = None
+    get_storage_metrics_collector: (
+        Callable[[], StorageMetricsCollector | None] | None
+    ) = None
+    get_gpu_cache_eviction_age_s: Callable[[], float | None] | None = None
+    get_prefetch_load_stats: Callable[[], PrefetchLoadStats] | None = None
 
     def _get_num_pending_tokens(self, chunk_deduct: int = 0) -> int:
         """Get the total number of tokens pending prefill.
@@ -81,26 +97,41 @@ class SchedulerLoadInquirer:
 
     def get_num_waiting_uncached_tokens(self) -> int:
         """Estimate input tokens waiting for prefill compute."""
-        if self.disaggregation_mode == DisaggregationMode.DECODE:
+        mode = current_disaggregation_mode()
+        if mode == DisaggregationMode.DECODE:
             return 0
         waiting_queue_prefix_matched = self.waiting_queue_prefix_matched()
         cache_miss_rate = 1.0 - self.get_recent_cache_hit_rate()
         num_tokens = 0
         for req in self.get_waiting_queue():
             if waiting_queue_prefix_matched:
-                matched = req.num_matched_prefix_tokens
-                uncached = max(0, req.seqlen - matched)
+                span = None
                 if self.get_waiting_storage_span is not None:
                     span = self.get_waiting_storage_span(req.cache_request_handle)
-                    if span is not None:
-                        storage_tokens = max(
-                            0, min(span[1], req.seqlen) - max(span[0], matched)
-                        )
-                        uncached -= storage_tokens
+                uncached = prefill_load_tokens(
+                    req.seqlen, req.num_matched_prefix_tokens, span
+                )
             else:
                 # The historical hit rate already includes admitted storage hits.
                 uncached = int(req.seqlen * cache_miss_rate)
             num_tokens += uncached
+        if mode == DisaggregationMode.PREFILL:
+            for req in self.get_request_lists()[ListKind.PD_BOOTSTRAP]:
+                span = (
+                    self.get_waiting_storage_span(req.cache_request_handle)
+                    if self.get_waiting_storage_span is not None
+                    else None
+                )
+                if span is not None or req.num_matched_prefix_tokens > 0:
+                    uncached = prefill_load_tokens(
+                        req.seqlen, req.num_matched_prefix_tokens, span
+                    )
+                else:
+                    # Bootstrap requests are not prefix-matched until moved to
+                    # waiting_queue unless storage/linker prefetch ran; estimate
+                    # uncached tokens via recent miss rate instead of full seqlen.
+                    uncached = int(req.seqlen * cache_miss_rate)
+                num_tokens += uncached
         cr = self.get_chunked_req()
         if cr is not None:
             num_tokens += max(0, cr.seqlen - cr.prefix_len)
@@ -111,19 +142,19 @@ class SchedulerLoadInquirer:
         stats = self.get_stats()
         num_running_reqs = len(self.get_running_batch().reqs)
 
+        lists = self.get_request_lists()
         waiting_queues = [self.get_waiting_queue()]
         pending_token_queues = [self.get_waiting_queue()]
         awaiting_kv_tokens = 0
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
-            prefill_bootstrap_queue = self.get_disagg_prefill_bootstrap_queue().queue
+        mode = current_disaggregation_mode()
+        if mode == DisaggregationMode.PREFILL:
+            prefill_bootstrap_queue = lists[ListKind.PD_BOOTSTRAP]
             waiting_queues.append(prefill_bootstrap_queue)
             pending_token_queues.append(prefill_bootstrap_queue)
-        elif self.disaggregation_mode == DisaggregationMode.DECODE:
-            decode_prealloc_queue = self.get_disagg_decode_prealloc_queue().queue
-            decode_transfer_queue = self.get_disagg_decode_transfer_queue().queue
-            decode_retracted_queue = (
-                self.get_disagg_decode_prealloc_queue().retracted_queue
-            )
+        elif mode == DisaggregationMode.DECODE:
+            decode_prealloc_queue = lists[ListKind.PD_PREALLOC]
+            decode_transfer_queue = lists[ListKind.PD_RECEIVING]
+            decode_retracted_queue = lists[ListKind.PD_RETRACTED]
             waiting_queues.append(decode_prealloc_queue)
             waiting_queues.append(decode_transfer_queue)
             waiting_queues.append(decode_retracted_queue)
@@ -145,6 +176,12 @@ class SchedulerLoadInquirer:
         num_total_tokens = num_used_tokens + sum(
             req.seqlen for queue in pending_token_queues for req in queue
         )
+        # A chunked request is in no queue, so count the part of its prompt not yet
+        # in num_used_tokens; prefix_len lags the chunk just run until the next pass.
+        chunked_req = self.get_chunked_req()
+        if chunked_req is not None:
+            held = max(chunked_req.prefix_len, chunked_req.kv.kv_allocated_len)
+            num_total_tokens += max(0, chunked_req.seqlen - held)
         num_active_tokens = max(0, num_total_tokens - awaiting_kv_tokens)
 
         memory = None
@@ -182,28 +219,40 @@ class SchedulerLoadInquirer:
             )
 
         mode_str = "null"
-        prefill_bootstrap = prefill_inflight = 0
+        prefill_bootstrap = prefill_inflight = prefill_bootstrap_reserved = 0
         decode_prealloc = decode_transfer = decode_retracted = 0
         decode_prealloc_ready = 0
         num_prealloc_ready_tokens = 0
-        if self.disaggregation_mode == DisaggregationMode.PREFILL:
+        decode_host_pool_blocked = decode_host_staged_landed = 0
+        mode = current_disaggregation_mode()
+        if mode == DisaggregationMode.PREFILL:
             mode_str = "prefill"
-            prefill_bootstrap = len(self.get_disagg_prefill_bootstrap_queue().queue)
-            prefill_inflight = len(self.get_disagg_prefill_inflight_queue())
-        elif self.disaggregation_mode == DisaggregationMode.DECODE:
-            mode_str = "decode"
-            decode_prealloc = len(self.get_disagg_decode_prealloc_queue().queue)
-            decode_transfer = len(self.get_disagg_decode_transfer_queue().queue)
-            decode_retracted = len(
-                self.get_disagg_decode_prealloc_queue().retracted_queue
+            prefill_bootstrap = len(lists[ListKind.PD_BOOTSTRAP]) + len(
+                lists[ListKind.PD_ROOM_WAITERS]
             )
+            prefill_inflight = len(lists[ListKind.PD_SENDING])
+            prefill_bootstrap_reserved = (
+                self.get_disagg_prefill_bootstrap_queue().num_reserved_reqs
+            )
+        elif mode == DisaggregationMode.DECODE:
+            mode_str = "decode"
+            decode_prealloc = len(lists[ListKind.PD_PREALLOC])
+            decode_transfer = len(lists[ListKind.PD_RECEIVING])
+            decode_retracted = len(lists[ListKind.PD_RETRACTED])
+            prealloc_queue = self.get_disagg_decode_prealloc_queue()
             ready_reqs = [
                 decode_req.req
-                for decode_req in self.get_disagg_decode_prealloc_queue().queue
+                for decode_req in prealloc_queue.queue.items()
                 if decode_req.waiting_for_input
             ]
             decode_prealloc_ready = len(ready_reqs)
             num_prealloc_ready_tokens = sum(req.seqlen for req in ready_reqs)
+            decode_host_pool_blocked = int(
+                prealloc_queue.host_pool_blocked and decode_prealloc_ready > 0
+            )
+            decode_host_staged_landed = (
+                prealloc_queue.transfer_queue.num_host_staged_landed
+            )
         disaggregation = DisaggregationMetrics(
             mode=mode_str,
             prefill_bootstrap_queue_reqs=prefill_bootstrap,
@@ -213,6 +262,9 @@ class SchedulerLoadInquirer:
             decode_retracted_queue_reqs=decode_retracted,
             kv_transfer_speed_gb_s=stats.kv_transfer_speed_gb_s,
             kv_transfer_latency_ms=stats.kv_transfer_latency_ms,
+            decode_host_pool_blocked=decode_host_pool_blocked,
+            decode_host_staged_landed_reqs=decode_host_staged_landed,
+            prefill_bootstrap_reserved_reqs=prefill_bootstrap_reserved,
         )
 
         queues = QueueMetrics(
@@ -225,6 +277,30 @@ class SchedulerLoadInquirer:
 
         totals = self.get_decode_moment_totals()
         decode_moments = list(totals) if totals[0] > 0 else None
+        received = (
+            self.get_received() if self.get_received is not None else _NOTHING_RECEIVED
+        )
+
+        storage_hit_tokens = storage_unfulfilled_tokens = None
+        backuped_tokens = backup_dropped_tokens = None
+        storage = (
+            self.get_storage_metrics_collector()
+            if self.get_storage_metrics_collector is not None
+            else None
+        )
+        if storage is not None:
+            storage_hit_tokens = storage.total_storage_prefetch_hit_tokens
+            storage_unfulfilled_tokens = dict(
+                storage.total_storage_prefetch_unfulfilled_tokens
+            )
+            backuped_tokens = storage.total_backuped_tokens
+            backup_dropped_tokens = storage.total_backup_dropped_tokens
+
+        pf = (
+            self.get_prefetch_load_stats()
+            if self.get_prefetch_load_stats is not None
+            else PrefetchLoadStats()
+        )
 
         return LoadSnapshot(
             dp_rank=int(get_parallel().dp_rank)
@@ -239,10 +315,13 @@ class SchedulerLoadInquirer:
             num_active_tokens=num_active_tokens,
             num_prealloc_ready_tokens=num_prealloc_ready_tokens,
             max_total_num_tokens=self.max_total_num_tokens,
-            max_running_requests=self.max_running_requests,
+            max_running_requests=self.get_max_running_requests(),
             token_usage=round(kv_token_usage, 4),
             gen_throughput=round(stats.gen_throughput, 2),
             cache_hit_rate=round(stats.cache_hit_rate, 4),
+            # Unrounded: the frontend scales unreceived tokens by it, as
+            # get_num_waiting_uncached_tokens scales waiting ones.
+            recent_cache_hit_rate=self.get_recent_cache_hit_rate(),
             utilization=round(stats.utilization, 4),
             memory=memory,
             speculative=speculative,
@@ -251,5 +330,23 @@ class SchedulerLoadInquirer:
             queues=queues,
             total_prefill_uncached_tokens=self.get_total_prefill_uncached_tokens(),
             total_prefill_busy_us=self.get_total_prefill_busy_us(),
+            total_received_reqs=received.reqs,
+            total_received_tokens=received.tokens,
+            total_storage_prefetch_hit_tokens=storage_hit_tokens,
+            total_storage_prefetch_unfulfilled_tokens=storage_unfulfilled_tokens,
+            total_backuped_tokens=backuped_tokens,
+            total_backup_dropped_tokens=backup_dropped_tokens,
+            gpu_cache_eviction_age_s=(
+                self.get_gpu_cache_eviction_age_s()
+                if self.get_gpu_cache_eviction_age_s is not None
+                else None
+            ),
+            total_prefill_steps=self.get_total_prefill_steps()
+            if self.get_total_prefill_steps
+            else 0,
+            num_waiting_prefetch_tokens=pf.num_waiting_prefetch_tokens,
+            total_prefetch_tokens=pf.total_prefetch_tokens,
+            total_prefetch_busy_us=pf.total_prefetch_busy_us,
+            total_prefetch_reqs=pf.total_prefetch_reqs,
             decode_moments=decode_moments,
         )

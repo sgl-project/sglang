@@ -31,7 +31,6 @@ backend:
       data-parallel-size: 16
 
 runtime:
-  image: lmsysorg/sglang-rocm:v0.5.15.post1-rocm720-mi35x-20260715
   attention_backend: dsv4
   # RoCE HCAs (8/node) for mori MoE all-to-all AND the P->D KV transfer.
   ib_devices: rdma0,rdma1,rdma2,rdma3,rdma4,rdma5,rdma6,rdma7
@@ -66,7 +65,10 @@ runtime:
     # weights are half the size, and the FP8 MTP recipe already runs at 0.85.
     prefill_mem_fraction_static: 0.85
     decode_mem_fraction_static: 0.85
-    prefill_chunked_prefill_size: 131072
+    # The two-stage FP8 MoE uses a BF16 intermediate [rows, 6, 3072].
+    # Keep it below 2 GiB. With 131072 padded rows on gfx950, valid
+    # outputs starting at row 14564 can be zero. Size dispatch to match.
+    prefill_chunked_prefill_size: 32768
     prefill_max_running_requests: 1024
     decode_max_running_requests: 1024
     common_extra_flags: "--moe-dense-tp-size 1 --enable-dp-lm-head --decode-log-interval 100 --watchdog-timeout 3600 --load-balance-method round_robin"
@@ -79,14 +81,14 @@ runtime:
     prefill_extra_env:
       MORI_MAX_DISPATCH_TOKENS_PREFILL: 8192
       MORI_MAX_DISPATCH_TOKENS_DECODE: 256
-      SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK: 16384
+      SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK: 4096  # 32768 / DP8
     decode_extra_env:
       MORI_MAX_DISPATCH_TOKENS_DECODE: 64
       MORI_MOE_MAX_INPUT_TOKENS_DECODE: 332
       SGLANG_MORI_NUM_MAX_DISPATCH_TOKENS_PER_RANK: 128
 
 bench:
-  # bench_serving --max-concurrency sweep; one result JSON per concurrency.
+  # server_traffic --max-concurrency sweep; one result JSON per concurrency.
   concurrencies: [1, 8, 16, 32, 64, 128, 256]
   num_prompts_factor: 4      # num-prompts = concurrency * factor
   random_range_ratio: 1.0

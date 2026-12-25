@@ -11,7 +11,6 @@ from sglang.kernels.ops.attention.dsa.metadata import (
     fused_dsa_draft_extend_metadata,
     fused_dsa_target_verify_metadata,
 )
-from sglang.srt.environ import envs
 from sglang.srt.utils import is_cuda, is_hip
 
 if TYPE_CHECKING:
@@ -22,7 +21,7 @@ if TYPE_CHECKING:
         DeepseekSparseAttnBackend,
         DSAMetadata,
     )
-    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+    from sglang.srt.model_executor.forward_mode import ForwardMode
 
 _is_hip = is_hip()
 
@@ -39,13 +38,10 @@ class DSAMetadataManagementMixin:
     experimental_kpool_metadata_fusion = False
 
     def _init_kpool_metadata_fusion(self):
-        requested = envs.SGLANG_EXPERIMENTAL_DSA_KPOOL_METADATA_FUSION.get()
         supported = kpool_metadata_fusion_supported(
             self.dsa_index_kpool, self.physical_page_size, self.dsa_index_topk
         )
-        self.experimental_kpool_metadata_fusion = (
-            requested and supported and is_cuda() and not is_hip()
-        )
+        self.experimental_kpool_metadata_fusion = supported and (is_cuda() or _is_hip)
         self._fused_decode_metadata = fused_dsa_decode_metadata
         self._fused_verify_metadata = fused_dsa_target_verify_metadata
         self._fused_draft_extend_metadata = fused_dsa_draft_extend_metadata
@@ -72,7 +68,7 @@ class DSAMetadataManagementMixin:
             logger.info(
                 "DSA KPool metadata fusion enabled (pool=%d)", self.dsa_index_kpool
             )
-        elif requested and self.dsa_index_kpool > 1:
+        elif self.dsa_index_kpool > 1:
             logger.warning(
                 "DSA KPool metadata fusion unsupported for this platform/geometry; retaining ordinary metadata"
             )
@@ -82,7 +78,7 @@ class DSAMetadataManagementMixin:
         fused_kernel_succeeded = False
 
         # Use fused CUDA kernel for all copy operations
-        if not _is_hip:
+        if is_cuda() or _is_hip:
             try:
                 from sglang.kernels.ops.attention.dsa.fused_metadata_copy import (
                     fused_metadata_copy_cuda,
@@ -162,20 +158,23 @@ class DSAMetadataManagementMixin:
             metadata.cache_seqlens_int32.copy_(precomputed.cache_seqlens)
             metadata.cu_seqlens_k[1:].copy_(precomputed.cu_seqlens_k[1:])
 
-            # Mode-specific copy logic
+            # Mode-specific copy logic; a graph that drops the wide table has no
+            # page_table_1 and takes its pages from real_page_table below.
             if forward_mode.is_decode_or_idle():
                 # Decode mode
-                metadata.page_table_1[:, : precomputed.max_len].copy_(
-                    precomputed.page_indices
-                )
+                if metadata.page_table_1 is not None:
+                    metadata.page_table_1[:, : precomputed.max_len].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
                 # seqlens_expanded is same as cache_seqlens (already copied)
 
             elif forward_mode.is_target_verify():
                 # Target verify mode
-                metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
-                    precomputed.page_indices
-                )
+                if metadata.page_table_1 is not None:
+                    metadata.page_table_1[:, : precomputed.max_seqlen_k].copy_(
+                        precomputed.page_indices
+                    )
                 metadata.dsa_seqlens_expanded.copy_(precomputed.seqlens_expanded)
                 metadata.dsa_cache_seqlens_int32.copy_(precomputed.dsa_cache_seqlens)
 
@@ -240,12 +239,11 @@ class DSAMetadataManagementMixin:
         metadata = self.decode_cuda_graph_metadata.get(bs)
         src_metadata = src_backend.decode_cuda_graph_metadata.get(bs)
         if (
-            # The derived-copy body below is CUDA-only; any other platform
-            # must take the full recompute, not a partial copy that would
-            # leave the DeepGEMM schedule / top-k plan / kpool metadata
-            # stale.
-            not is_cuda()
-            or _is_hip
+            # The derived-copy body below covers CUDA and HIP (HIP has no
+            # DeepGEMM schedule / top-k plan); any other platform must take
+            # the full recompute, not a partial copy that would leave its
+            # derived metadata stale.
+            not (is_cuda() or _is_hip)
             or not forward_mode.is_decode_or_idle()
             or metadata is None
             or src_metadata is None
@@ -287,7 +285,7 @@ class DSAMetadataManagementMixin:
         self, metadata: DSAMetadata, src_metadata: DSAMetadata
     ) -> None:
         """Copy KPool metadata derived from identical inputs from a sibling."""
-        if self.dsa_index_kpool <= 1 or not is_cuda():
+        if self.dsa_index_kpool <= 1 or not (is_cuda() or _is_hip):
             return
 
         if metadata.pooled_cache_seqlens_int32 is not None:
