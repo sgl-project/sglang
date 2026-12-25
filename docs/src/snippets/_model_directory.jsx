@@ -31,9 +31,42 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
   const [tagRowMetrics, setTagRowMetrics] = useState({ width: 260, font: "" });
   const [mobileSelectOpen, setMobileSelectOpen] = useState(false);
   const [mobileSelectIdx, setMobileSelectIdx] = useState(0);
+  const [mobileSelectPlaceTop, setMobileSelectPlaceTop] = useState(false);
+  const [mobileSelectMenuMaxH, setMobileSelectMenuMaxH] = useState(280);
+  const [suggestPlaceTop, setSuggestPlaceTop] = useState(false);
+  const [suggestMenuMaxH, setSuggestMenuMaxH] = useState(260);
   const dirRef = useRef(null);
+  const searchInputRef = useRef(null);
   const mobileSelectWrapRef = useRef(null);
   const mobileSelectTriggerRef = useRef(null);
+  const getTopSafeInset = () => {
+    if (typeof document === "undefined") return 12;
+    const nav = document.getElementById("navbar");
+    const navBottom = nav ? Math.max(0, nav.getBoundingClientRect().bottom) : 0;
+    return Math.max(12, Math.ceil(navBottom) + 8);
+  };
+  const syncMobileMenuLayout = (optionCount) => {
+    const trig = mobileSelectTriggerRef.current;
+    if (!trig || typeof window === "undefined") return;
+    const r = trig.getBoundingClientRect();
+    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    const spaceAbove = Math.max(0, r.top - getTopSafeInset());
+    const estH = Math.min(280, Math.max(1, optionCount) * 38 + 10);
+    const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+    setMobileSelectPlaceTop(placeTop);
+    setMobileSelectMenuMaxH(Math.max(88, Math.min(280, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+  };
+  const syncSuggestLayout = () => {
+    const inp = searchInputRef.current;
+    if (!inp || typeof window === "undefined") return;
+    const r = inp.getBoundingClientRect();
+    const spaceBelow = Math.max(0, window.innerHeight - r.bottom - 12);
+    const spaceAbove = Math.max(0, r.top - getTopSafeInset());
+    const estH = 260;
+    const placeTop = spaceBelow < estH && spaceAbove > spaceBelow;
+    setSuggestPlaceTop(placeTop);
+    setSuggestMenuMaxH(Math.max(96, Math.min(288, Math.floor(placeTop ? spaceAbove : spaceBelow))));
+  };
   const popoverTimerRef = useRef(null);
   const popoverStateRef = useRef(popoverState);
   popoverStateRef.current = popoverState;
@@ -55,13 +88,31 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
         }
       }
     };
+    const onResize = () => {
+      const menu = document.getElementById("sgc-dir-mobile-menu");
+      const count = menu ? menu.querySelectorAll("[role=\"option\"]").length : 8;
+      syncMobileMenuLayout(count);
+    };
     document.addEventListener("pointerdown", onPointerDown);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onResize);
     };
   }, [mobileSelectOpen]);
+
+  useEffect(() => {
+    if (!suggestOpen || !query.trim()) return;
+    syncSuggestLayout();
+    window.addEventListener("resize", syncSuggestLayout);
+    window.addEventListener("scroll", syncSuggestLayout, true);
+    return () => {
+      window.removeEventListener("resize", syncSuggestLayout);
+      window.removeEventListener("scroll", syncSuggestLayout, true);
+    };
+  }, [suggestOpen, query]);
 
   useEffect(() => {
     if (!mobileSelectOpen) return;
@@ -572,18 +623,18 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                     <span className="sgc-model-card-vendor">{m.vendor}</span>
                     <svg
                       className="sgc-model-card-arrow"
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 16 16"
                       fill="none"
                       stroke="currentColor"
-                      strokeWidth="2"
+                      strokeWidth="1.25"
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       aria-hidden="true"
                     >
-                      <path d="M5 12h14" />
-                      <path d="m12 5 7 7-7 7" />
+                      <path d="M3.25 8h9.5" />
+                      <path d="M8.75 4 12.75 8l-4 4" />
                     </svg>
                   </span>
                   <span className="sgc-model-card-title">{m.title}</span>
@@ -847,9 +898,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
         <div className="sgc-dir-empty">
           <div className="sgc-dir-empty-title">No matching models</div>
           <button type="button" className="sgc-dir-btn" onClick={resetAll}>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
-              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-              <path d="M3 3v5h5" />
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+              <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
+              <path d="M3.45 2.75v2.63h2.63" />
             </svg>
             <span>Reset filters</span>
           </button>
@@ -939,12 +990,12 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                   >
                     <span>{showAllText ? "Show fewer Text models" : `Show all ${list.length} Text models (${remaining} more)`}</span>
                     <svg
-                      width="12"
-                      height="12"
-                      viewBox="0 0 24 24"
+                      width="13"
+                      height="13"
+                      viewBox="0 0 16 16"
                       fill="none"
                       stroke="currentColor"
-                      strokeWidth="2"
+                      strokeWidth="1.25"
                       strokeLinecap="round"
                       strokeLinejoin="round"
                       aria-hidden="true"
@@ -955,7 +1006,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                         transition: "transform 150ms ease",
                       }}
                     >
-                      <path d="m6 9 6 6 6-6" />
+                      <path d="M4.5 6.25 8 9.75l3.5-3.5" />
                     </svg>
                   </button>
                 </div>
@@ -983,20 +1034,21 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
           </label>
           <svg
             className="sgc-dir-search-icon"
-            width="15"
-            height="15"
-            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            viewBox="0 0 16 16"
             fill="none"
             stroke="currentColor"
-            strokeWidth="2"
+            strokeWidth="1.25"
             strokeLinecap="round"
             strokeLinejoin="round"
             aria-hidden="true"
           >
-            <circle cx="11" cy="11" r="8" />
-            <path d="m21 21-4.3-4.3" />
+            <circle cx="7.25" cy="7.25" r="4.25" />
+            <path d="M10.35 10.35 13.25 13.25" />
           </svg>
           <input
+            ref={searchInputRef}
             id="sgc-dir-search"
             type="search"
             className="sgc-dir-search"
@@ -1038,14 +1090,21 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                 if (input) input.focus();
               }}
             >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M18 6 6 18" />
-                <path d="m6 6 12 12" />
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M4.25 4.25 11.75 11.75" />
+                <path d="M11.75 4.25 4.25 11.75" />
               </svg>
             </button>
           ) : null}
           {suggestions.length ? (
-            <div id="sgc-dir-options" role="listbox" aria-label="Search suggestions" className="sgc-dir-options">
+            <div
+              id="sgc-dir-options"
+              role="listbox"
+              aria-label="Search suggestions"
+              className="sgc-dir-options"
+              data-placement={suggestPlaceTop ? "top" : "bottom"}
+              style={{ maxHeight: `${suggestMenuMaxH}px` }}
+            >
               {["Tags", "Models"].map((group) => {
                 const items = suggestions.filter((item) => group === "Tags" ? item.tag : item.href);
                 return items.length ? (
@@ -1073,9 +1132,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
               <button key={tag.id} type="button" className="sgc-pill" data-active="true" aria-label={`Remove ${tag.terms[0]} filter`}
                 onClick={() => navigate(hash, filters.filter((f) => f.id !== tag.id))}>
                 <span>{tag.terms[0]}</span>
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                  <path d="M18 6 6 18" />
-                  <path d="m6 6 12 12" />
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M4.25 4.25 11.75 11.75" />
+                  <path d="M11.75 4.25 4.25 11.75" />
                 </svg>
               </button>
             ))}
@@ -1083,7 +1142,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
         )}
 
         <div className="sgc-dir-row">
-          <span className="sgc-dir-label">{isUseCases ? "Use case" : "Modality"}</span>
+          <span className="sgc-dir-label"><span>{isUseCases ? "Use case" : "Modality"}</span></span>
           {(() => {
             const mobileVal = roleModality
               ? (roleModality === "action" ? "action-policies" : "world-models-and-simulation")
@@ -1097,6 +1156,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
             const currentIdx = Math.max(0, mobileOptions.findIndex((opt) => opt.value === mobileVal));
             const currentOpt = mobileOptions[currentIdx] || mobileOptions[0];
             const openMobileMenu = () => {
+              syncMobileMenuLayout(mobileOptions.length);
               setMobileSelectIdx(currentIdx);
               setMobileSelectOpen(true);
             };
@@ -1121,7 +1181,7 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                   role="combobox"
                   aria-haspopup="listbox"
                   aria-expanded={mobileSelectOpen}
-                  aria-controls="sgc-dir-mobile-menu"
+                  aria-controls={mobileSelectOpen ? "sgc-dir-mobile-menu" : undefined}
                   aria-activedescendant={mobileSelectOpen ? `sgc-dir-mobile-opt-${mobileSelectIdx}` : undefined}
                   aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
                   onClick={() => {
@@ -1154,17 +1214,17 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                   <span className="sgc-dir-mobile-select-value">{currentOpt ? currentOpt.label : ""}</span>
                   <svg
                     className="sgc-dir-mobile-select-chevron"
-                    width="12"
-                    height="12"
-                    viewBox="0 0 24 24"
+                    width="13"
+                    height="13"
+                    viewBox="0 0 16 16"
                     fill="none"
                     stroke="currentColor"
-                    strokeWidth="2"
+                    strokeWidth="1.25"
                     strokeLinecap="round"
                     strokeLinejoin="round"
                     aria-hidden="true"
                   >
-                    <path d="m6 9 6 6 6-6" />
+                    <path d="M4.5 6.25 8 9.75l3.5-3.5" />
                   </svg>
                 </button>
                 {mobileSelectOpen ? (
@@ -1173,6 +1233,8 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                     role="listbox"
                     aria-label={isUseCases ? "Filter by use case" : "Filter by output modality"}
                     className="sgc-dir-mobile-select-menu"
+                    data-placement={mobileSelectPlaceTop ? "top" : "bottom"}
+                    style={{ maxHeight: `${mobileSelectMenuMaxH}px` }}
                   >
                     {mobileOptions.map((opt, idx) => {
                       const active = opt.value === mobileVal;
@@ -1195,17 +1257,17 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
                           {active ? (
                             <svg
                               className="sgc-dir-mobile-select-check"
-                              width="13"
-                              height="13"
-                              viewBox="0 0 24 24"
+                              width="14"
+                              height="14"
+                              viewBox="0 0 16 16"
                               fill="none"
                               stroke="currentColor"
-                              strokeWidth="2.1"
+                              strokeWidth="1.3"
                               strokeLinecap="round"
                               strokeLinejoin="round"
                               aria-hidden="true"
                             >
-                              <path d="M20 6 9 17l-5-5" />
+                              <path d="M2.75 8.4 6.2 11.85 13.25 4.15" />
                             </svg>
                           ) : null}
                         </button>
@@ -1250,9 +1312,9 @@ export const ModelDirectory = ({ index, mode = "modalities", section }) => {
         </div>
         {hasFilters ? (
           <button type="button" className="sgc-dir-link" onClick={resetAll}>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
-              <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-              <path d="M3 3v5h5" />
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{ display: "block", flexShrink: 0 }}>
+              <path d="M3.45 5.38A5.25 5.25 0 1 1 2.75 8" />
+              <path d="M3.45 2.75v2.63h2.63" />
             </svg>
             <span>Reset filters</span>
           </button>
