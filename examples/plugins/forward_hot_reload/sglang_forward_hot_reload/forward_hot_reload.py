@@ -224,8 +224,8 @@ def _slot(runner) -> ForwardSlot:
 
 
 def _has_prefill_graph(runner) -> bool:
-    graph = getattr(runner, "prefill_cuda_graph_runner", None)
-    return graph not in (None, getattr(runner, "eager_runner", None))
+    graph = runner.prefill_cuda_graph_runner
+    return graph is not None and graph is not runner.eager_runner
 
 
 @contextlib.contextmanager
@@ -413,7 +413,8 @@ def _preflight(scheduler, runner, slot, *, prefill_graphs=False):
         )
     if slot.broken:
         raise RuntimeError("an earlier swap left this engine without a known forward")
-    if not scheduler.is_fully_idle():
+    # Match Scheduler.flush_cache: retracted requests may wait without KV.
+    if not scheduler.is_fully_idle(ignore_waiting=scheduler.pause_state.paused):
         raise RuntimeError(BUSY_REFUSAL)
     return slot.active
 
