@@ -1067,12 +1067,14 @@ def _static_state_entries(
             )
         )
 
-    def add_dsa_index_state(dsa_pool) -> None:
+    def add_dsa_index_state(dsa_pool, *, hybrid_pool=None) -> None:
         """``dsa_pool``'s index cache and kpool tail, the draft's appended."""
         pools = [dsa_pool]
         if isinstance(draft_token_to_kv_pool, DSATokenToKVPool):
             pools.append(draft_token_to_kv_pool)
         index_infos = [pool.get_state_buf_infos() for pool in pools]
+        if hybrid_pool is not None:
+            index_infos[0] = hybrid_pool.drop_borrowed_layers(index_infos[0])
         tail_infos = [pool.get_compress_tail_buf_infos() for pool in pools]
         add(StateType.DSA, *(sum(parts, []) for parts in zip(*index_infos)))
         tail_ptrs, tail_lens, tail_item_lens = (
@@ -1161,7 +1163,9 @@ def _static_state_entries(
                 # The index cache stays with the full-attention sub-pool; the
                 # window state above carries no indexer rows.
                 if isinstance(token_to_kv_pool.full_kv_pool, DSATokenToKVPool):
-                    add_dsa_index_state(token_to_kv_pool.full_kv_pool)
+                    add_dsa_index_state(
+                        token_to_kv_pool.full_kv_pool, hybrid_pool=token_to_kv_pool
+                    )
             # unified_kv: the SWA ring lives in the unified buffers (no separate
             # swa_kv_pool) and is addressed per-row, so ship it as SWA_RING.
             if getattr(token_to_kv_pool, "_unified_kv", False) and hasattr(

@@ -400,8 +400,17 @@ def _validate_loop_pipeline(cfg, reject) -> None:
         ),
         (
             "--disaggregation-mode",
-            None if cfg.disaggregation_mode == "null" else cfg.disaggregation_mode,
-            "KV transfer does not skip a stage's copies of an earlier stage's KV",
+            "decode" if cfg.disaggregation_mode == "decode" else None,
+            "a decode stage would receive no KV for its copies of an earlier "
+            "stage's layers",
+        ),
+        (
+            "--disaggregation-transfer-backend",
+            None
+            if cfg.disaggregation_mode == "null"
+            or cfg.disaggregation_transfer_backend in ("mooncake", "fake")
+            else cfg.disaggregation_transfer_backend,
+            "only the Mooncake sender takes a stage with no full-length KV",
         ),
         (
             "--disable-hybrid-swa-memory",

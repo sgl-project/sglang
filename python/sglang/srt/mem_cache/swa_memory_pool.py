@@ -1,5 +1,5 @@
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import torch
 
@@ -85,6 +85,7 @@ class SWAKVPool(BaseSWAKVPool):
         swa_kv_pool_kwargs: Optional[dict] = None,
         enable_memory_saver: bool = False,
         swa_dtype: Optional[torch.dtype] = None,
+        borrowed_full_layer_ids: Sequence[int] = (),
         **kwargs,
     ):
         self.size = size
@@ -99,9 +100,15 @@ class SWAKVPool(BaseSWAKVPool):
         self.swa_layer_nums = len(swa_attention_layer_ids)
         self.full_layer_nums = len(full_attention_layer_ids)
         self.layer_num = self.full_layer_nums + self.swa_layer_nums
-        # Layer ids are global under pipeline parallelism; start at this stage's first.
+        # An earlier pipeline stage runs these, the first of full_attention_layer_ids.
+        self.num_borrowed_full_layers = len(borrowed_full_layer_ids)
+        # Layer ids are global under pipeline parallelism; start at the first this stage runs.
         self.start_layer = min(
-            [*swa_attention_layer_ids, *full_attention_layer_ids], default=0
+            [
+                *swa_attention_layer_ids,
+                *full_attention_layer_ids[self.num_borrowed_full_layers :],
+            ],
+            default=0,
         )
         self.page_size = page_size
         self.layer_transfer_counter = None
@@ -267,14 +274,13 @@ class SWAKVPool(BaseSWAKVPool):
         )
 
     def get_contiguous_buf_infos(self):
-        full_kv_data_ptrs, full_kv_data_lens, full_kv_item_lens = (
-            self.full_kv_pool.get_contiguous_buf_infos()
-        )
-        return (
-            full_kv_data_ptrs,
-            full_kv_data_lens,
-            full_kv_item_lens,
-        )
+        return self.drop_borrowed_layers(self.full_kv_pool.get_contiguous_buf_infos())
+
+    def drop_borrowed_layers(self, buf_infos):
+        """Per-layer transfer entries of the full sub-pool without the layers whose
+        KV the stage running them sends."""
+        first = self.num_borrowed_full_layers
+        return tuple(entries[first:] for entries in buf_infos)
 
     def get_kv_scale_buf_infos(self):
         return self.full_kv_pool.get_kv_scale_buf_infos()

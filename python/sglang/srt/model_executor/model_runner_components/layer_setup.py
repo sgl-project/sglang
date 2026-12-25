@@ -148,6 +148,8 @@ class ModelLayerInfo(msgspec.Struct, frozen=True, kw_only=True):
     # Global ids of the layers this runner owns; None when the model has no split.
     swa_attention_layer_ids: Optional[list[int]] = None
     full_attention_layer_ids: Optional[list[int]] = None
+    # Those of full_attention_layer_ids another stage runs; this one holds a copy.
+    borrowed_layer_ids: tuple[int, ...] = ()
     # Owns the single block at layer_id == draft_model_idx, not a [start, end) slice.
     draft_owns_its_depth: bool = False
 
@@ -183,9 +185,16 @@ def resolve_layer_indices(
         if draft_owns_its_depth
         else range(pp_range.start_layer, pp_range.end_layer)
     )
+    # A stage cut inside a repeated loop keeps KV for the first-cycle layers its
+    # later cycles attend, which an earlier stage runs.
+    borrowed_layer_ids = glm_loop_borrowed_prefix_slots(
+        model_config.hf_config, start=owned_layers.start, end=owned_layers.stop
+    )
     swa_attention_layer_ids, full_attention_layer_ids = (
         _resolve_local_hybrid_swa_layer_ids(
-            model_config=model_config, owned_layers=owned_layers
+            model_config=model_config,
+            owned_layers=owned_layers,
+            borrowed_layer_ids=borrowed_layer_ids,
         )
     )
 
@@ -195,6 +204,7 @@ def resolve_layer_indices(
         num_effective_layers=num_effective_layers,
         swa_attention_layer_ids=swa_attention_layer_ids,
         full_attention_layer_ids=full_attention_layer_ids,
+        borrowed_layer_ids=borrowed_layer_ids,
         draft_owns_its_depth=draft_owns_its_depth,
     )
 
@@ -226,20 +236,16 @@ def _resolve_local_hybrid_swa_layer_ids(
     *,
     model_config: ModelConfig,
     owned_layers: range,
+    borrowed_layer_ids: tuple[int, ...],
 ) -> tuple[Optional[list[int]], Optional[list[int]]]:
     if model_config.swa_attention_layer_ids is None:
         return None, None
-    # A stage cut inside a repeated loop keeps KV for the first-cycle layers its
-    # later cycles attend, which an earlier stage runs.
-    borrowed = glm_loop_borrowed_prefix_slots(
-        model_config.hf_config, start=owned_layers.start, end=owned_layers.stop
-    )
     return (
         [i for i in model_config.swa_attention_layer_ids if i in owned_layers],
         [
             i
             for i in model_config.full_attention_layer_ids
-            if i in owned_layers or i in borrowed
+            if i in owned_layers or i in borrowed_layer_ids
         ],
     )
 

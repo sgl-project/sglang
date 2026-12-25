@@ -93,6 +93,7 @@ def make_server_args(**overrides):
         swa_full_tokens_ratio=None,
         disable_hybrid_swa_memory=False,
         disaggregation_mode="null",
+        disaggregation_transfer_backend="mooncake",
         enable_unified_memory=False,
         enable_hisparse=False,
         enable_dynamic_chunking=False,
@@ -359,6 +360,14 @@ class TestGlmLoopServerArgs(CustomTestCase):
 
     def test_one_gpu_stages_may_cut_the_loop(self):
         resolve_and_validate(make_server_args(pp_size=8), make_hf_config())
+        resolve_and_validate(
+            make_server_args(
+                pp_size=8,
+                disaggregation_mode="prefill",
+                disaggregation_transfer_backend="mooncake",
+            ),
+            make_hf_config(),
+        )
 
     def test_a_pipeline_that_cuts_the_loop_defaults_to_eager(self):
         """The loop hand-off has no graph input buffers; a decode graph would
@@ -416,7 +425,12 @@ class TestGlmLoopServerArgs(CustomTestCase):
             for overrides in (
                 dict(pp_size=2, tp_size=2),
                 dict(pp_size=2, speculative_algorithm="NEXTN"),
-                dict(pp_size=2, disaggregation_mode="prefill"),
+                dict(pp_size=2, disaggregation_mode="decode"),
+                dict(
+                    pp_size=2,
+                    disaggregation_mode="prefill",
+                    disaggregation_transfer_backend="nixl",
+                ),
                 dict(pp_size=2, disable_hybrid_swa_memory=True),
                 dict(pp_size=2, enable_hierarchical_cache=True),
                 dict(

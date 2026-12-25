@@ -3136,6 +3136,7 @@ class KVCacheConfigurator:
             head_dim=0,
             swa_attention_layer_ids=self.layer_info.swa_attention_layer_ids,
             full_attention_layer_ids=self.layer_info.full_attention_layer_ids,
+            borrowed_full_layer_ids=self.layer_info.borrowed_layer_ids,
             device=self.device,
             full_kv_pool_class=full_pool_class,
             swa_kv_pool_class=mla_pool_class,

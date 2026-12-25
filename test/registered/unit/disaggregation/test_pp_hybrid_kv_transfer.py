@@ -1,11 +1,17 @@
 """Unit tests for full-attention KV transfer with prefill pp_size > 1 on
 hybrid-linear models and NPU MLA pools."""
 
+import itertools
 import unittest
 from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.configs.glm_loop import (
+    GlmLoopTextConfig,
+    expand_glm_loop_config,
+    glm_loop_window_slots,
+)
 from sglang.srt.disaggregation.base.conn import KVArgs, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager
@@ -16,13 +22,23 @@ from sglang.srt.disaggregation.prefill import (
 from sglang.srt.disaggregation.utils import (
     build_kv_layer_ids,
     build_transfer_entry_pairs,
+    get_kv_transfer_buf_infos,
     setup_state_kv_args,
 )
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.router import PlainPoolRouter
-from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MLATokenToKVPool
+from sglang.srt.mem_cache.memory_pool import (
+    DSATokenToKVPool,
+    HybridLinearKVPool,
+    MLATokenToKVPool,
+)
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.model_runner_components.layer_setup import (
+    resolve_layer_indices,
+)
+from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.mori_stub import mori_stub
@@ -227,6 +243,7 @@ class TestSwaHybridStageOffsets(CustomTestCase):
 class _RecordingKVManager:
     get_mha_kv_ptrs_with_pp = CommonKVManager.get_mha_kv_ptrs_with_pp
     get_mla_kv_ptrs_with_pp = CommonKVManager.get_mla_kv_ptrs_with_pp
+    _mla_kv_entry_span_with_pp = CommonKVManager._mla_kv_entry_span_with_pp
     _generic_entry_pairs = MooncakeKVManager._generic_entry_pairs
     _transfer_copies = MooncakeKVManager._transfer_copies
 
@@ -251,6 +268,148 @@ class _RecordingKVManager:
     def _record(self, session, blocks):
         self.blocks.extend(blocks)
         return 0
+
+
+def _loop_model_config():
+    config = GlmLoopTextConfig(
+        architectures=["GlmLoopForConditionalGeneration"],
+        num_hidden_layers=9,
+        loop_prelude_layers=3,
+        loop_layers=4,
+        loop_cycles=2,
+        loop_coda_layers=2,
+        loop_swa_window=128,
+        layer_types=["indexed_attention"] * 9,
+        mlp_layer_types=["dense"] * 2 + ["sparse"] * 7,
+    )
+    num_slots = expand_glm_loop_config(config).effective_layers
+    window = glm_loop_window_slots(config)
+    return SimpleNamespace(
+        hf_config=config,
+        hf_text_config=config,
+        num_hidden_layers=num_slots,
+        num_attention_layers=num_slots,
+        num_nextn_predict_layers=None,
+        swa_attention_layer_ids=list(window),
+        full_attention_layer_ids=[i for i in range(num_slots) if i not in window],
+    )
+
+
+class _LoopStagePeer:
+    """One pipeline stage's real hybrid pool and the entries it registers, each
+    entry named by the layer whose buffer it points at."""
+
+    def __init__(self, *, model_config, start: int, end: int):
+        layers = resolve_layer_indices(
+            model=SimpleNamespace(start_layer=start, end_layer=end),
+            model_config=model_config,
+            is_draft_worker=False,
+        )
+        common = dict(
+            page_size=64,
+            kv_lora_rank=8,
+            qk_rope_head_dim=8,
+            device="cpu",
+            enable_memory_saver=False,
+        )
+        self.pool = SWAKVPool(
+            size=64,
+            size_swa=64,
+            page_size=64,
+            dtype=torch.bfloat16,
+            head_num=0,
+            head_dim=0,
+            swa_attention_layer_ids=layers.swa_attention_layer_ids,
+            full_attention_layer_ids=layers.full_attention_layer_ids,
+            borrowed_full_layer_ids=layers.borrowed_layer_ids,
+            device="cpu",
+            full_kv_pool_class=DSATokenToKVPool,
+            swa_kv_pool_class=MLATokenToKVPool,
+            full_kv_pool_kwargs=dict(**common, index_head_dim=128, kv_cache_dim=16),
+            swa_kv_pool_kwargs=common,
+        )
+        self.owned = range(start, end)
+        self.borrowed = layers.borrowed_layer_ids
+        full, swa = self.pool.full_kv_pool, self.pool.swa_kv_pool
+        layer_of = {
+            buffer.data_ptr(): layer_id
+            for buffers, layer_ids in (
+                (full.kv_buffer, layers.full_attention_layer_ids),
+                (full.index_key_cache.buffer, layers.full_attention_layer_ids),
+                (swa.kv_buffer, layers.swa_attention_layer_ids),
+            )
+            for buffer, layer_id in zip(buffers, layer_ids, strict=True)
+        }
+        storage = StaticKVStorage(
+            None,
+            SimpleNamespace(storage=None, state=None, get_kvcache=lambda: self.pool),
+            num_hidden_layers=model_config.num_hidden_layers,
+        )
+        kv_args = KVArgs()
+        setup_state_kv_args(kv_args, storage)
+        self.entries = {
+            state_type: [layer_of[ptr] for ptr in ptrs]
+            for state_type, ptrs in (
+                (None, get_kv_transfer_buf_infos(storage)[0]),
+                *zip(kv_args.state_types, kv_args.state_data_ptrs, strict=True),
+            )
+        }
+
+
+class TestLoopStageTransfer(CustomTestCase):
+    """Derived property: a stage cut inside a repeated loop holds copies of the
+    first-pass layers its later-pass layers read. The stage that runs a layer is
+    the one that sends it, so over any split each decode buffer is written once,
+    from the same layer's buffer, for the KV, the index keys and the window."""
+
+    def setUp(self):
+        self.enterContext(get_parallel().override(attn_dcp_size=1))
+
+    def test_every_decode_entry_is_written_once_by_the_stage_running_it(self):
+        model_config = _loop_model_config()
+        num_slots = model_config.num_hidden_layers
+        decode = _LoopStagePeer(model_config=model_config, start=0, end=num_slots)
+        borrowed_by_split = {}
+        for cuts in itertools.combinations(range(1, num_slots), 2):
+            bounds = list(zip((0, *cuts), (*cuts, num_slots)))
+            written = {state_type: [] for state_type in decode.entries}
+            borrowed_by_split[cuts] = 0
+            for start, end in bounds:
+                stage = _LoopStagePeer(model_config=model_config, start=start, end=end)
+                borrowed_by_split[cuts] += len(stage.borrowed)
+                self.assertEqual(list(stage.entries), list(decode.entries))
+                manager = _RecordingKVManager(
+                    prefill_start_layer=None, pp_size=len(bounds)
+                )
+                manager.is_mla_backend = True
+                manager.kv_args = SimpleNamespace()
+                _set_stage_list_offsets(
+                    manager.kv_args,
+                    pool=stage.pool,
+                    model_config=model_config,
+                    layer_shard_enabled=False,
+                )
+                for state_type, src in stage.entries.items():
+                    dst = decode.entries[state_type]
+                    pairs = manager._generic_entry_pairs(
+                        num_src_entries=len(src),
+                        num_dst_entries=len(dst),
+                        item_lens=[16] * len(src),
+                        dst_item_lens=None,
+                        state_type=state_type,
+                        force_flat=False,
+                        src_layer_ids=None,
+                        dst_layer_ids=None,
+                    )
+                    with self.subTest(stage=(start, end), state_type=state_type):
+                        self.assertEqual(
+                            [src[i] for i, _, _ in pairs],
+                            [dst[j] for _, j, _ in pairs],
+                        )
+                    written[state_type] += [dst[j] for _, j, _ in pairs]
+            with self.subTest(cuts=cuts):
+                self.assertEqual(written, decode.entries)
+        self.assertTrue(any(borrowed_by_split.values()))
 
 
 class TestMambaSlotTransfer(CustomTestCase):
