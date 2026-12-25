@@ -158,7 +158,7 @@ def test_hub_policy_respects_server_revision(tmp_path, monkeypatch, robotwin, re
         return str(tmp_path / filename)
 
     monkeypatch.setattr(
-        "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils.hf_hub_download",
+        "sglang.multimodal_gen.runtime.loader.weights.hub.hf_hub_download",
         download,
     )
     args.pipeline_config.validate_server_args(args)

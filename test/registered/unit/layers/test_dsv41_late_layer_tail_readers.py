@@ -11,6 +11,7 @@ from sglang.kernels.ops.attention.dsv4.attn_metadata_kernels import (
     late_layer_tail_layout,
 )
 from sglang.kernels.ops.quantization.mxfp8_amd_gfx95 import Mxfp8Activation
+from sglang.srt.arg_groups import deepseek_v4_hook
 from sglang.srt.layers.attention import deepseek_v4_backend
 from sglang.srt.layers.attention.deepseek_v4_backend import (
     SWA_WINDOW,
@@ -19,7 +20,11 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
 )
 from sglang.srt.layers.moe import MoeA2ABackend
 from sglang.srt.model_executor import forward_batch_info
-from sglang.srt.model_executor.cuda_graph_config import CudaGraphConfig, PhaseConfig
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.forward_batch_info import (
     ForwardBatch,
     compute_local_num_token_non_padded,
@@ -31,7 +36,12 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     rebind_eager_tail_moe_counts,
 )
 from sglang.srt.models.deepseek_v4 import DeepseekV4Model
-from sglang.srt.runtime_context import get_context, get_flags, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_flags,
+    get_parallel,
+    override_platform,
+)
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -325,6 +335,92 @@ class TestLateLayerRowsUnderDpAttention(CustomTestCase):
             ):
                 counts = late_layer_dp_counts(fb, local_rows, in_graph=False)
             self.assertEqual(counts, [SWA_WINDOW, 0])
+
+
+class TestDecoderReplayDpAdmission(CustomTestCase):
+    """Decoder SWA bounded replay under attention DP needs every rank's late-layer
+    row count wired into the MoE path, which TP MoE and MegaMoE have."""
+
+    def _validate(self, *, platform, a2a, replay=True, gfx1250=False):
+        view = SimpleNamespace(
+            dsv4_attn_backend="dsv4",
+            cuda_graph_config=SimpleNamespace(
+                prefill=SimpleNamespace(backend=Backend.DISABLED)
+            ),
+            enable_encoder_swa_bounded_replay=False,
+            enable_lora=False,
+            lora_paths=None,
+            speculative_algorithm="DSPARK",
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            pp_size=1,
+            disaggregation_mode="null",
+            tp_size=4,
+            attn_dp_size=4,
+            attn_cp_size=1,
+            dcp_size=1,
+            enable_prefill_cp=False,
+            enable_return_hidden_states=False,
+            ep_join_mode=None,
+            moe_a2a_backend=a2a,
+            enable_decoder_swa_bounded_replay=replay,
+        )
+        model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(model_type="deepseek_v41")
+        )
+        with (
+            override_platform(
+                is_cuda=platform == "cuda",
+                is_hip=platform == "rocm",
+                is_npu=False,
+                is_musa=False,
+            ),
+            patch.object(deepseek_v4_hook, "resolving_view", return_value=view),
+            patch.object(
+                deepseek_v4_hook, "model_config_of", return_value=model_config
+            ),
+            patch.object(deepseek_v4_hook, "declare_resolution") as declare,
+            patch.object(
+                deepseek_v4_hook, "is_gfx1250_supported", return_value=gfx1250
+            ),
+            patch(
+                "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
+                return_value=False,
+            ),
+        ):
+            deepseek_v4_hook.validate_deepseek_v41_features(object())
+        if declare.call_args is None:
+            return None
+        return declare.call_args.kwargs["enable_decoder_swa_bounded_replay"]
+
+    def test_supported_moe_paths_admit_dp(self):
+        for platform in ("rocm", "cuda"):
+            for a2a in ("none", "megamoe"):
+                with self.subTest(platform=platform, a2a=a2a):
+                    self._validate(platform=platform, a2a=a2a)
+                    self.assertTrue(
+                        self._validate(platform=platform, a2a=a2a, replay=None)
+                    )
+
+    def test_other_rocm_moe_paths_refuse_dp(self):
+        with self.assertRaisesRegex(ValueError, "DP attention other than"):
+            self._validate(platform="rocm", a2a="mori")
+        self.assertFalse(self._validate(platform="rocm", a2a="mori", replay=None))
+
+    def test_gfx1250_megamoe_refuses_dp(self):
+        # MegaMoEGfx1250 does not gather every DP count the way MegaMoEv2 does.
+        with self.assertRaisesRegex(ValueError, "DP attention other than"):
+            self._validate(platform="rocm", a2a="megamoe", gfx1250=True)
+        self.assertFalse(
+            self._validate(platform="rocm", a2a="megamoe", replay=None, gfx1250=True)
+        )
+        self.assertTrue(
+            self._validate(platform="rocm", a2a="none", replay=None, gfx1250=True)
+        )
+        # The arch of the launching host says nothing about a CUDA platform.
+        self.assertTrue(
+            self._validate(platform="cuda", a2a="megamoe", replay=None, gfx1250=True)
+        )
 
 
 class TestDSV4LateLayerTailLowRatioRows(CustomTestCase):

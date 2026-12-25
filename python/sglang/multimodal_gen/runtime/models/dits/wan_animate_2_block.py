@@ -18,10 +18,10 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from sglang.multimodal_gen.runtime.distributed import (
     get_sp_world_size,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _usp_input_all_to_all_qkv as _sp_gather_qkv,
 )
-from sglang.multimodal_gen.runtime.layers.usp import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _usp_output_all_to_all,
 )
 from sglang.multimodal_gen.runtime.models.dits.wanvideo import WanTransformerBlock
