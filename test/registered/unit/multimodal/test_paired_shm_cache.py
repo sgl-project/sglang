@@ -239,6 +239,11 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
                 assert torch.equal(r.resolve(ref), t)
         self._rel(ls)
 
+    def _writer(self, budget_bytes: int) -> ShmFeatureWriter:
+        w = ShmFeatureWriter(budget_bytes=budget_bytes)
+        self.addCleanup(w.shutdown)
+        return w
+
     async def _wr(self, w: ShmFeatureWriter, s, req, **kw):
         cl, pend = [], []
         try:
@@ -721,7 +726,7 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
         ta, tb, tc, td, te = (_tensor(51 + i, (64, 96)) for i in range(5))
         one_t = _tensor(56, (32, 32))
         s = self._sender(max_budget_bytes=128 << 10, admission=ADMIT_ALL)
-        w = ShmFeatureWriter(budget_bytes=32 << 10)
+        w = self._writer(32 << 10)
 
         def wr(pairs, rid, **kw):
             return self._wr(w, s, _req(pairs, rid), **kw)
@@ -780,7 +785,7 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
         """A mixed budget waiter flushed while queued re-waits if needed and never refills receiver."""
         s, r = self._sender(admission=ADMIT_ALL), self._receiver()
         ta, tu = _tensor(61, (64, 48)), _tensor(62, (64, 64))
-        w = ShmFeatureWriter(budget_bytes=32 << 10)
+        w = self._writer(32 << 10)
         with self._mm_shm_env(r):
             self._warm(s, r, [(61, ta)])
             sg = s.generation
@@ -818,7 +823,7 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
         s, r = self._sender(admission=ADMIT_ALL), self._receiver()
         ta, tb, tc = (_tensor(71 + i, (32, 64)) for i in range(3))
         tu = _tensor(74, (64, 64))
-        w = ShmFeatureWriter(budget_bytes=16 << 10)
+        w = self._writer(16 << 10)
         with self._mm_shm_env(r):
             self._warm(s, r, [(71, ta), (72, tb)])
             blk = w.budget.try_acquire(16 << 10)
@@ -861,7 +866,7 @@ class TestPairedShmFeatureCache(unittest.IsolatedAsyncioTestCase):
         s = self._sender(max_budget_bytes=128 << 10, admission=ADMIT_ALL)
         ta, tcold = _tensor(81, (64, 48)), _tensor(82, (64, 48))
         tu0, tu1 = _tensor(83, (64, 40)), _tensor(84, (64, 40))
-        w = ShmFeatureWriter(budget_bytes=32 << 10)
+        w = self._writer(32 << 10)
         with self._mm_shm_env():
             self._warm(s, None, [(81, ta)])
             gen = s.generation
