@@ -271,6 +271,7 @@ _WIDTH_AND_GROUP = (
     ("tp_size", "tp_group"),
     ("pp_size", "pp_group"),
     ("attn_tp_size", "attn_tp_group"),
+    ("attn_dp_size", "dp_lane_group"),
     ("attn_cp_size", "attn_cp_group"),
     ("moe_ep_size", "moe_ep_group"),
 )
@@ -637,6 +638,8 @@ class MoeFlags(_FlagGroupBase):
     # Whether the user passed runner_backend.
     runner_backend_explicit: bool = False
     deepep_mode: Any = None
+    mscclpp_mode: Any = None
+    mscclpp_ep_layout: Any = None
     deepep_config: str | None = None
     moe_ascend_ops_config: Any = None
     tbo_enabled: bool | None = None
@@ -789,6 +792,9 @@ class ForwardFlags:
         "attn_tp_sequence_sharded": False,
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
+        # One-shot NPU router contract: TopK emits valid, distinct expert ids on
+        # every row (including zero-weight padded rows). Consumed by ascend_ops.
+        "npu_moe_valid_topk_ids": False,
         # The batch of the current model forward, published by ModelRunner so
         # the EP dispatcher can derive an Ascend allgather row layout lazily.
         "forward_batch": None,
@@ -815,6 +821,7 @@ class ForwardFlags:
             "sp_active",
             "attn_tp_sequence_sharded",
             "moe_input_attn_tp_sliced",
+            "npu_moe_valid_topk_ids",
         }
     )
 
@@ -2378,6 +2385,7 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     resolved_range, _reason = resolve_load_pub_range(
         kv_endpoint=cfg.endpoint,
         replay_endpoint=cfg.replay_endpoint,
+        snapshot_endpoint=cfg.snapshot_endpoint,
         dp_size=num_dp_ranks_of(resolved),
         load_publish_endpoint=resolved.load_publish_endpoint,
     )
@@ -2387,4 +2395,7 @@ def describe_kv_events_publisher(server_args: Any) -> Optional[dict]:
     resolved_replay = parse_advertisable_tcp(cfg.replay_endpoint)
     if resolved_replay is not None:
         descriptor["replay_endpoint_port_base"] = resolved_replay[1]
+    resolved_snapshot = parse_advertisable_tcp(cfg.snapshot_endpoint)
+    if resolved_snapshot is not None:
+        descriptor["snapshot_endpoint_port_base"] = resolved_snapshot[1]
     return descriptor
