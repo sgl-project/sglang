@@ -2385,6 +2385,11 @@ class Envs:
     SGLANG_OPT_DEEPGEMM_HC_PRENORM = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_PRE = EnvBool(True)
     SGLANG_OPT_USE_TILELANG_MHC_POST = EnvBool(True)
+    # Route the DeepSeek-V4.1 hyper-connection statistics + reduce/Sinkhorn
+    # boundary through the VibeCUDA ``hc_stats_sinkhorn`` JIT backend on
+    # SM100/SM103 instead of the default ``hc_mix_stats_sinkhorn*`` path.
+    # Off by default so the existing backend stays the serving default.
+    SGLANG_OPT_VIBECUDA_HC_STATS_SINKHORN = EnvBool(False)
     SGLANG_OPT_USE_FLASHINFER_MHC = EnvBool(False)
     # SM103a (Blackwell) Early-PDL fused mHC post-combine-norm decode kernel.
     SGLANG_OPT_USE_EARLY_PDL_MHC_POST = EnvBoolWithAlias(
