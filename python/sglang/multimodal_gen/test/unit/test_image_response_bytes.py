@@ -9,12 +9,13 @@ from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import imageio
 import numpy as np
 import pytest
 import torch
 import zmq
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -23,6 +24,12 @@ from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime.disaggregation.transport.codec import unpack_tensors
 from sglang.multimodal_gen.runtime.entrypoints.openai import image_api
 from sglang.multimodal_gen.runtime.entrypoints.openai import utils as openai_utils
+from sglang.multimodal_gen.runtime.entrypoints.openai import video_progress
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_privacy import (
+    MediaGatewayMiddleware,
+    validate_gateway_payload,
+)
+from sglang.multimodal_gen.runtime.entrypoints.openai.stores import GenerationJobStore
 from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
     async_scheduler_client,
 )
@@ -33,10 +40,7 @@ from sglang.multimodal_gen.runtime.entrypoints.utils import (
 )
 from sglang.multimodal_gen.runtime.managers.gpu_worker import GPUWorker
 from sglang.multimodal_gen.runtime.managers.scheduler import Scheduler
-from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
-    OutputBatch,
-    Req,
-)
+from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch, Req
 from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
     RolloutTrajectoryData,
 )
@@ -442,6 +446,8 @@ def test_image_response_publishes_only_successful_outputs(
         return
     assert response.status_code == 200, response.text
     assert response.headers["content-type"] == "application/json"
+    assert "status" not in response.json()
+    assert "progress" not in response.json()
     image_api.ImageResponse.model_validate_json(response.content)
     (item,) = response.json()["data"]
     if response_format == "b64_json":
@@ -456,3 +462,204 @@ def test_image_response_publishes_only_successful_outputs(
         or sampling_cls is image_api.GlmImageSamplingParams
     )
     assert captured["save_output"] is persistent
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "response_format", "persistent", "outcome"),
+    [
+        ("generations", "b64_json", False, "completed"),
+        ("edits", "url", True, "completed"),
+        ("edits", "b64_json", False, "failed"),
+        ("edits", "b64_json", False, "cancelled"),
+    ],
+)
+def test_async_image_job_progress_and_result(
+    monkeypatch, tmp_path, endpoint, response_format, persistent, outcome
+):
+    """A submitted job owns its uploads until completion and reports aggregate
+    progress without publishing partial or cross-tenant results."""
+    output_path = str(tmp_path / "outputs") if persistent else None
+    monkeypatch.setattr(
+        image_api,
+        "get_global_server_args",
+        lambda: SimpleNamespace(output_path=output_path, input_save_path=None),
+    )
+    monkeypatch.setattr(
+        image_api, "resolve_sampling_params_cls", lambda _: SamplingParams
+    )
+    monkeypatch.setattr(image_api, "maybe_enhance_prompt", AsyncMock(return_value="p"))
+    monkeypatch.setattr(image_api.cloud_storage, "is_enabled", lambda: False)
+    monkeypatch.setattr(
+        openai_utils,
+        "get_global_server_args",
+        lambda: SimpleNamespace(batching_max_size=1),
+    )
+    store = GenerationJobStore()
+    tracker = video_progress.JobProgressTracker()
+    monkeypatch.setattr(image_api, "IMAGE_STORE", store)
+    monkeypatch.setattr(video_progress, "IMAGE_STORE", store)
+    monkeypatch.setattr(image_api, "IMAGE_PROGRESS", tracker)
+    monkeypatch.setattr(video_progress, "IMAGE_PROGRESS", tracker)
+
+    def build(request_id, **kwargs):
+        return SamplingParams(
+            request_id=request_id,
+            prompt=kwargs["prompt"],
+            data_type=DataType.IMAGE,
+            num_outputs_per_prompt=kwargs["num_outputs_per_prompt"],
+            output_path=kwargs["output_path"],
+            output_file_name=kwargs["output_file_name"],
+            save_output=kwargs["save_output"],
+            return_image_bytes=kwargs["return_image_bytes"],
+            image_path=kwargs.get("image_path"),
+        )
+
+    monkeypatch.setattr(image_api, "_build_request_sampling_params", build)
+    monkeypatch.setattr(
+        image_api,
+        "prepare_request",
+        lambda sampling_params, **_: Req(sampling_params=sampling_params),
+    )
+    png = BytesIO()
+    Image.fromarray(_frame(3)).save(png, format="PNG")
+    png = png.getvalue()
+    app = FastAPI()
+    app.include_router(
+        image_api.router, dependencies=[Depends(validate_gateway_payload)]
+    )
+    gateway_key = "a" * 64
+    app.add_middleware(MediaGatewayMiddleware, key=gateway_key.encode())
+    owner = {"X-SGLang-Gateway-Key": gateway_key, "X-SGLang-Tenant": "owner"}
+    other = {**owner, "X-SGLang-Tenant": "other"}
+
+    async def run():
+        submitted = asyncio.Event()
+        release = asyncio.Event()
+        dispatched = []
+
+        async def generate(batches):
+            (batch,) = batches
+            dispatched.append(batch)
+            submitted.set()
+            await release.wait()
+            if endpoint == "edits":
+                assert os.path.isfile(batch.image_path[0])
+            paths = [str(batch.output_file_path(2, index)) for index in range(2)]
+            if batch.save_output:
+                os.makedirs(batch.output_path, exist_ok=True)
+                for path in paths:
+                    with open(path, "wb") as file:
+                        file.write(png)
+            return OutputBatch(
+                output_file_paths=paths,
+                output_image_bytes=[png, png] if batch.return_image_bytes else None,
+                error="private backend error" if outcome == "failed" else None,
+            )
+
+        monkeypatch.setattr(async_scheduler_client, "forward", generate)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            try:
+                fields = {
+                    "prompt": "p",
+                    "n": 2,
+                    "response_format": response_format,
+                    "async_mode": True,
+                }
+                if endpoint == "generations":
+                    response = await client.post(
+                        "/v1/images/generations", json=fields, headers=owner
+                    )
+                else:
+                    response = await client.post(
+                        "/v1/images/edits",
+                        data={**fields, "async_mode": "true"},
+                        files={"image": ("reference.png", png, "image/png")},
+                        headers=owner,
+                    )
+                assert response.status_code == 202, response.text
+                job = response.json()
+                assert (job["status"], job["progress"], job["data"]) == (
+                    "queued",
+                    0,
+                    [],
+                )
+                request_id = job["id"]
+                route = f"/v1/images/{request_id}"
+                await asyncio.wait_for(submitted.wait(), timeout=5)
+                (batch,) = dispatched
+                assert batch.report_progress and batch.num_outputs_per_prompt == 2
+                assert batch.request_id == request_id
+                assert (await client.get(route, headers=other)).status_code == 404
+                assert (await client.delete(route, headers=other)).status_code == 404
+                assert (await client.delete(route, headers=owner)).status_code == 409
+                assert (
+                    await client.get(f"{route}/content", headers=owner)
+                ).status_code == 404
+                if endpoint == "edits":
+                    assert os.path.isfile(batch.image_path[0])
+
+                # Sequential outputs report child IDs. The listener averages
+                # their work and must never report 100 before the result exists.
+                await video_progress.apply_scheduler_progress(f"{request_id}:0", 2, 4)
+                status = (await client.get(route, headers=owner)).json()
+                assert (status["status"], status["progress"]) == ("in_progress", 25)
+                await video_progress.apply_scheduler_progress(f"{request_id}:1", 4, 4)
+                await video_progress.apply_scheduler_progress(f"{request_id}:0", 1, 4)
+                assert (await client.get(route, headers=owner)).json()["progress"] == 75
+                await video_progress.apply_scheduler_progress(f"{request_id}:0", 4, 4)
+                assert (await client.get(route, headers=owner)).json()["progress"] == 99
+
+                task = image_api._IMAGE_JOBS.tasks[request_id]
+                if outcome == "cancelled":
+                    await asyncio.wait_for(image_api.shutdown_image_jobs(), timeout=5)
+                    assert task.cancelled()
+                else:
+                    release.set()
+                    await asyncio.wait_for(task, timeout=5)
+                status = (await client.get(route, headers=owner)).json()
+                assert tracker.update(request_id, 1, 2) is None
+                if outcome != "completed":
+                    assert status["status"] == "failed"
+                    message = (
+                        "Image generation interrupted"
+                        if outcome == "cancelled"
+                        else "Image generation failed"
+                    )
+                    assert status["error"] == {"message": message}
+                    assert status["data"] == []
+                    assert (
+                        await client.get(f"{route}/content", headers=owner)
+                    ).status_code == 404
+                else:
+                    assert (status["status"], status["progress"]) == ("completed", 100)
+                    assert len(status["data"]) == 2
+                    for index, item in enumerate(status["data"]):
+                        if response_format == "b64_json":
+                            assert base64.b64decode(item["b64_json"]) == png
+                        else:
+                            assert item["url"] == f"{route}/content?variant={index}"
+                            download = await client.get(item["url"], headers=owner)
+                            assert download.content == png
+                    assert (await client.get(route, headers=other)).status_code == 404
+                await video_progress.apply_scheduler_progress(request_id, 1, 2)
+                assert (await client.get(route, headers=owner)).json() == status
+                assert (await client.delete(route, headers=other)).status_code == 404
+                assert (await client.delete(route, headers=owner)).status_code == 204
+                assert (await client.get(route, headers=owner)).status_code == 404
+                assert (await client.delete(route, headers=owner)).status_code == 404
+                if persistent:
+                    assert all(
+                        os.path.exists(batch.output_file_path(2, index))
+                        for index in range(2)
+                    )
+                if endpoint == "edits":
+                    assert not os.path.exists(batch.image_path[0])
+                if not persistent:
+                    assert not os.path.exists(batch.output_path)
+            finally:
+                release.set()
+                await image_api.shutdown_image_jobs()
+
+    asyncio.run(run())
