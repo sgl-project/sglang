@@ -27,7 +27,6 @@ from sglang.srt.batch_overlap.two_batch_overlap import model_forward_stages
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
-from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
 from sglang.srt.hf_transformers import get_rope_config
@@ -87,23 +86,23 @@ from sglang.srt.models.deepseek_common.utils import (
     fuse_qkv_a_proj_tensors,
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
+from sglang.srt.models.utils import configure_dflash_capture
 from sglang.srt.runtime_context import get_exec, get_parallel, get_stream
 from sglang.srt.utils import (
     BumpAllocator,
     LazyValue,
     is_cuda,
     is_gfx95_supported,
-    is_hip,
     is_npu,
     is_xpu,
 )
+from sglang.srt.utils.aiter import use_aiter
 
 _is_cuda = is_cuda()
 _is_gfx95_supported = is_gfx95_supported()
-_is_hip = is_hip()
 _is_npu = is_npu()
 _is_xpu = is_xpu()
-_use_aiter = envs.SGLANG_USE_AITER.get() and _is_hip
+_use_aiter = use_aiter()
 
 
 class Glm4MoeLiteMLP(nn.Module):
@@ -260,6 +259,7 @@ class Glm4MoeLiteSparseMoeBlock(nn.Module):
                 if get_moe_a2a_backend().is_deepep()
                 or get_moe_a2a_backend().is_ascend_ops()
                 or get_moe_a2a_backend().is_mooncake()
+                or get_moe_a2a_backend().is_mscclpp()
                 or should_use_flashinfer_cutlass_moe_fp4_allgather()
                 else "tp",
             )
@@ -831,13 +831,7 @@ class Glm4MoeLiteForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
     def prepare_context_parallel_metadata_for_dcp(
         self,

@@ -650,6 +650,85 @@ def test_causal_conv1d_update_dedup_window_matches_per_token(
     torch.testing.assert_close(out_tile[real], out_ref[real], rtol=rtol, atol=atol)
 
 
+@pytest.mark.parametrize("window_axis_first", [False, True])
+def test_causal_conv1d_update_window_in_request_entry(window_axis_first):
+    """A verify window that is one part of a multi-part, multi-layer request
+    entry is written at arbitrary rows exactly as a contiguous window; a padded
+    row, whose window row is the row-0 sink, writes nothing."""
+    from sglang.srt.mem_cache.kv.decl import TensorPartDecl
+    from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
+
+    device = get_device()
+    torch.manual_seed(0)
+    itype = torch.bfloat16
+    batch, seqlen, dim, width, num_slots, units, layer = 4, 4, 1000, 4, 16, 7, 1
+    x = torch.randn(batch, seqlen, dim, device=device, dtype=itype).transpose(1, 2)
+    weight = torch.randn(dim, width, device=device, dtype=itype)
+    bias = torch.randn(dim, device=device, dtype=itype)
+    conv_state = torch.randn(num_slots, dim, width - 1, device=device, dtype=itype)
+    conv_state_indices = torch.tensor([5, PAD_SLOT_ID, 2, 9], device=device).int()
+    rows = torch.tensor([6, 0, 1, 3], device=device, dtype=torch.int32)
+
+    # KDA keeps its window as [T, K - 1, dim] and hands the kernel a transpose.
+    window_shape = (width - 1, dim) if window_axis_first else (dim, width - 1)
+    layout = TensorEntryLayout(
+        (
+            TensorPartDecl(
+                name="ssm",
+                shape=(seqlen, 2, 8, 8),
+                dtype=torch.float32,
+                layer_ids=(0, 1),
+            ),
+            TensorPartDecl(
+                name="window",
+                shape=(seqlen, *window_shape),
+                dtype=itype,
+                layer_ids=(0, 1),
+            ),
+        )
+    )
+    raw = torch.randint(
+        0, 256, (units * layout.entry_bytes,), device=device, dtype=torch.uint8
+    )
+    part = layout.views(raw, units)["window"][layer]
+    window = part.transpose(-1, -2) if window_axis_first else part
+    dense = torch.zeros(units, seqlen, dim, width - 1, device=device, dtype=itype)
+    raw_before = raw.clone()
+
+    def run(intermediate_conv_window):
+        state = conv_state.clone()
+        out = causal_conv1d_update(
+            x,
+            state,
+            weight,
+            bias,
+            activation="silu",
+            conv_state_indices=conv_state_indices,
+            intermediate_conv_window=intermediate_conv_window,
+            intermediate_state_indices=rows,
+            pad_slot_id=PAD_SLOT_ID,
+        )
+        return out, state
+
+    out, state = run(window)
+    out_ref, state_ref = run(dense)
+
+    real = conv_state_indices != PAD_SLOT_ID
+    live = rows[real].long()
+    assert torch.equal(window[live], dense[live])
+    assert torch.equal(out[real], out_ref[real])
+    assert torch.equal(state, state_ref)
+    # Only this layer's window bytes of the live rows changed.
+    before, after = raw_before.view(units, -1), raw.view(units, -1)
+    part_bytes = layout.layer_strides["window"]
+    begin = layout.offsets["window"] + layer * part_bytes
+    assert torch.equal(after[:, :begin], before[:, :begin])
+    assert torch.equal(after[:, begin + part_bytes :], before[:, begin + part_bytes :])
+    dead = torch.ones(units, dtype=torch.bool, device=device)
+    dead[live] = False
+    assert torch.equal(after[dead], before[dead])
+
+
 def test_causal_conv1d_oot_dispatch(monkeypatch):
     from sglang.kernels import fused_op
 
@@ -709,6 +788,37 @@ def test_causal_conv1d_flydsl_dispatch(monkeypatch):
     monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
     assert conv() is triton_out
     assert _CAUSAL_CONV1D_OP._forward_method == _CAUSAL_CONV1D_OP.forward_triton
+
+
+def test_causal_conv1d_flydsl_off_in_batch_invariant_mode(monkeypatch):
+    """The FlyDSL switch depends on the batch's total size, so in batch-invariant mode
+    a prefill that would take FlyDSL stays on Triton."""
+    from sglang.kernels import fused_op
+
+    flydsl_out, triton_out = torch.empty(1), torch.empty(2)
+    monkeypatch.setattr(fused_op, "_oot_dispatch_key", lambda: None)
+    monkeypatch.setattr(fused_op, "_platform", lambda: PlatformInfo(device_type="hip"))
+    monkeypatch.setattr(fused_op, "_forced_backend", None)
+    monkeypatch.setattr(
+        causal_conv1d_triton,
+        "_flydsl_causal_conv1d",
+        lambda: Mock(return_value=flydsl_out),
+    )
+    monkeypatch.setattr(
+        causal_conv1d_triton, "_causal_conv1d_fn_triton", Mock(return_value=triton_out)
+    )
+    monkeypatch.setattr(_CAUSAL_CONV1D_OP, "_forward_method", None)
+    state = torch.zeros(1, 4, 3)
+    x = torch.empty(1024, 4096, dtype=torch.bfloat16).T
+
+    def conv():
+        return causal_conv1d_fn(x, state, None, state, state, [1])
+
+    assert conv() is flydsl_out
+    monkeypatch.setattr(
+        causal_conv1d_triton, "is_batch_invariant_mode_enabled", lambda: True
+    )
+    assert conv() is triton_out
 
 
 @pytest.mark.parametrize("seq_lens", [[1024], [5, 300, 1, 64, 2048]])

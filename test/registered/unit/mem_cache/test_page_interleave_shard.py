@@ -114,7 +114,6 @@ from sglang.srt.mem_cache.page_interleave_pool import (
     PageInterleaveKVPoolMixin,
     PageInterleaveMHATokenToKVPool,
     PageInterleaveMLATokenToKVPool,
-    _multicast_gather_supported,
     _symmetric_scratch_layout,
 )
 from sglang.srt.mem_cache.pool_host import PoolEntry
@@ -234,37 +233,6 @@ class TestPageShardScratchSizing(CustomTestCase):
 
 
 class TestZeroSmScratchLayout(CustomTestCase):
-    @contextmanager
-    def _support(self, *, multicast, same_node):
-        with (
-            envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.override(True),
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.is_cuda",
-                return_value=True,
-            ),
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.has_multicast_support",
-                return_value=multicast,
-            ) as has_multicast,
-            unittest.mock.patch(
-                "sglang.srt.mem_cache.page_interleave_pool.in_the_same_node_as",
-                return_value=same_node,
-            ) as in_same_node,
-        ):
-            yield has_multicast, in_same_node
-
-    @staticmethod
-    def _supported(cpu_group=None, **kwargs):
-        return _multicast_gather_supported(
-            **{
-                "memory_saver_enabled": False,
-                "custom_mem_pool": None,
-                "shard_group": SimpleNamespace(cpu_group=cpu_group),
-                "device": torch.device("cuda", 3),
-                **kwargs,
-            }
-        )
-
     def test_slot_tensors_are_window_aligned_and_disjoint(self):
         """Both slots share one symmetric buffer: every tensor must start on
         a 4 KiB boundary and no two tensors may overlap."""
@@ -659,6 +627,169 @@ class TestClassedAllocator(CustomTestCase):
         self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
         alloc.debug_check_classes()
 
+    @staticmethod
+    def _class_page_sets(alloc):
+        return [
+            sorted(
+                torch.cat((alloc.class_free_pages[r], *alloc.class_staged_pages[r]))
+                .cpu()
+                .tolist()
+            )
+            for r in range(N)
+        ]
+
+    def test_rotation_base_free_matches_loc_owners(self):
+        """The row's host rotation base types every freed page's owner, so the
+        sync-free split frees exactly the pages, per class, that the
+        loc-derived split would: aligned and mid-page tails, runs shorter and
+        longer than one rotation, alone or grouped."""
+        cases = [
+            (0, 6 * PS),
+            (2 * PS, 9 * PS + 3),
+            (PS, 2 * PS),
+            (3 * PS, 3 * PS + 9),
+            (4 * PS, 11 * PS),
+        ]
+        for need_sort, grouped, (start, end) in product(
+            (False, True), (False, True), cases
+        ):
+            with self.subTest(
+                need_sort=need_sort, grouped=grouped, start=start, end=end
+            ):
+                typed, reference = (
+                    _make_allocator(need_sort=need_sort) for _ in range(2)
+                )
+                typed_row, reference_row = (
+                    _alloc_extend(alloc, 0, 11 * PS, rotation_base=3)
+                    for alloc in (typed, reference)
+                )
+                real_free_pages = typed._free_pages
+
+                def typed_only(pages, start_class=None):
+                    assert start_class is not None, "loc-derived owners"
+                    return real_free_pages(pages, start_class)
+
+                with unittest.mock.patch.object(
+                    typed, "_free_pages", side_effect=typed_only
+                ):
+                    if grouped:
+                        typed.free_group_begin()
+                    typed.free_segment(
+                        typed_row[start:end], start_pos=start, rotation_base=3
+                    )
+                    if grouped:
+                        typed.free_group_end()
+                reference.free_segment(reference_row[start:end], start_pos=start)
+                typed.debug_check_classes()
+                self.assertEqual(
+                    typed.class_free_page_counts(), reference.class_free_page_counts()
+                )
+                self.assertEqual(
+                    self._class_page_sets(typed), self._class_page_sets(reference)
+                )
+
+    def test_grouped_rotation_base_frees_hold_until_group_end(self):
+        for need_sort in (False, True):
+            with self.subTest(need_sort=need_sort):
+                alloc = _make_allocator(need_sort=need_sort)
+                row = _alloc_extend(alloc, 0, 6 * PS, rotation_base=1)
+                other = _alloc_extend(alloc, 0, 3 * PS + 5, rotation_base=2)
+                untyped = _alloc_extend(alloc, 0, 2 * PS, rotation_base=0)
+                before = alloc.class_free_page_counts()
+                alloc.free_group_begin()
+                alloc.free_segments(
+                    [(row[: 2 * PS], 0), (row[2 * PS :], 2 * PS)], rotation_base=1
+                )
+                alloc.free_segment(other, start_pos=0, rotation_base=2)
+                alloc.free_segment(untyped, start_pos=0)
+                self.assertEqual(alloc.class_free_page_counts(), before)
+                # The pages were taken at the call: rewriting the rows is safe.
+                for t in (row, other, untyped):
+                    t.zero_()
+                alloc.free_group_end()
+                self.assertEqual(alloc.class_free_page_counts(), [32] * N)
+                free_pages = alloc.get_all_free_pages()
+                self.assertEqual(len(torch.unique(free_pages)), free_pages.numel())
+                alloc.debug_check_classes()
+
+    def test_stale_rotation_base_fails_loud_in_debug(self):
+        alloc = _make_allocator()
+        alloc.debug_mode = True
+        row = _alloc_extend(alloc, 0, 2 * PS, rotation_base=2)
+        with self.assertRaisesRegex(AssertionError, "another owner"):
+            alloc.free_segment(row, start_pos=0, rotation_base=3)
+
+
+class TestReleaseByRotationBase(CustomTestCase):
+    """Request releases pass the row's host rotation base down to the sharded
+    allocator, so freeing the row's own pages reads nothing back."""
+
+    def _tree(self):
+        allocator = _make_allocator(pages_per_rank=8)
+        req_pool = ReqToTokenPool(
+            size=8, row_width=256, device="cpu", enable_memory_saver=False
+        )
+        tree = UnifiedRadixCache(
+            CacheInitParams(
+                disable=False,
+                req_to_token_pool=req_pool,
+                token_to_kv_pool_allocator=allocator,
+                page_size=PS,
+                eviction_policy="lru",
+                tree_slots=tree_slots_of((ComponentType.FULL,)),
+                tree_core_backend="python",
+            )
+        )
+        return tree, allocator
+
+    def _row(self, tree, allocator, n, base):
+        req = _GraftReq(range(n))
+        req.kv_rotation_base = base
+        tree.req_to_token_pool.req_to_token[0, :n] = _alloc_extend(
+            allocator, 0, n, rotation_base=base
+        )
+        return req
+
+    def test_free_kv_row_types_pages_by_the_rotation_base(self):
+        tree, allocator = self._tree()
+        n = 3 * PS + 5
+        req = self._row(tree, allocator, n, base=2)
+        real_free_pages = allocator._free_pages
+        start_classes = []
+
+        def spy(pages, start_class=None):
+            start_classes.append(start_class)
+            return real_free_pages(pages, start_class)
+
+        with unittest.mock.patch.object(allocator, "_free_pages", side_effect=spy):
+            tree.free_kv_row(req.kv, [(PS, n)], rotation_base=req.kv_rotation_base)
+        # Position-page 1 of a base-2 chain is owned by class 3.
+        self.assertEqual(start_classes, [3])
+        # Page 0 (class 2) is still held; pages 1-3 are back with classes 3, 0, 1.
+        self.assertEqual(allocator.class_free_page_counts(), [8, 8, 7, 8])
+        allocator.debug_check_classes()
+
+    def test_release_rejects_a_base_out_of_sync_with_last_node(self):
+        from sglang.srt.mem_cache.common import release_kv_cache
+
+        tree, allocator = self._tree()
+        tokens = list(range(2 * PS))
+        _insert(
+            tree,
+            tokens,
+            rotation_base=1,
+            value=_alloc_extend(allocator, 0, len(tokens), rotation_base=1),
+        )
+        matched = tree.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
+        req = _GraftReq(tokens + [7] * 4)
+        req.last_node = matched.last_device_node
+        req.kv_rotation_base = 2
+        req.kv.set_row_len(len(req.fill_ids))
+        req.owned_kv_len = lambda: len(req.fill_ids)
+        req.skip_radix_cache_insert = False
+        with self.assertRaisesRegex(AssertionError, "out of sync"):
+            release_kv_cache(req, tree, checkpoint=False)
+
 
 class TestEvictUntilAllocatable(CustomTestCase):
     """The evict-then-allocate contract under min-class accounting: one
@@ -902,6 +1033,7 @@ class _GraftReq:
         self.kv_rotation_base = None
         self.lock = None
         self.finished_reason = None
+        self.finished_len = None
         self.session = None
         self.session_id = None
 
@@ -944,13 +1076,13 @@ class TestRotationGraftDecline(_TreeCoreBackendCase):
         real_free_segments = allocator.free_segments
         real_free_segment = allocator.free_segment
 
-        def spy_segments(segments):
+        def spy_segments(segments, **kwargs):
             freed.extend(torch.as_tensor(seg).clone() for seg, _start in segments)
-            return real_free_segments(segments)
+            return real_free_segments(segments, **kwargs)
 
-        def spy_segment(free_index, start_pos):
+        def spy_segment(free_index, start_pos, **kwargs):
             freed.append(torch.as_tensor(free_index).clone())
-            return real_free_segment(free_index, start_pos=start_pos)
+            return real_free_segment(free_index, start_pos=start_pos, **kwargs)
 
         allocator.free_segments = spy_segments
         allocator.free_segment = spy_segment
@@ -1344,18 +1476,36 @@ class TestScratchTranslation(CustomTestCase):
 
 
 class TestWritePlan(CustomTestCase):
-    def test_partial_tail_page_may_own_nothing(self):
+    def _stub(self):
         spec = _make_spec(shard_rank=3)
-        stub = SimpleNamespace()
+        stub = PageInterleaveKVPoolMixin()
         stub.placement = PageInterleavePlacement(spec)
         stub.shard_rank = 3
         stub._epoch = 1
+        stub._shard_extend_active = True
         stub._write_plan_key = stub._write_plan = None
+        return stub
+
+    def test_partial_tail_page_may_own_nothing(self):
         # 10 tokens: all inside owner-0's page of the group.
         loc = torch.arange(8 * GS, 8 * GS + 10)
-        owned_idx, local_rows = PageInterleaveKVPoolMixin._get_write_plan(stub, loc)
-        self.assertEqual(owned_idx.numel(), 0)
-        self.assertEqual(local_rows.numel(), 0)
+        self.assertTrue(
+            torch.equal(self._stub()._get_write_plan(loc), torch.zeros_like(loc))
+        )
+
+    def test_reused_locations(self):
+        pool = self._stub()
+        loc = torch.arange(5 * GS, 6 * GS)
+        rows = pool._get_write_plan(loc)
+        expected = torch.zeros_like(loc)
+        expected[-PS:] = torch.arange(5 * PS, 6 * PS)
+        self.assertTrue(torch.equal(rows, expected))
+        self.assertIs(rows, pool._get_write_plan(loc))
+        pool._epoch += 1
+        self.assertIsNot(rows, pool._get_write_plan(loc))
+        pool.end_shard_extend()
+        loc.zero_()
+        self.assertTrue(torch.equal(pool._get_write_plan(loc), torch.zeros_like(loc)))
 
 
 class TestShardedPoolFootprint(CustomTestCase):
@@ -1576,6 +1726,16 @@ def _whole_pages(indices):
 class TestShardedHostSlots(CustomTestCase):
     """Host slots share the device's widened space and owner classes, so a
     backup's host pages land on the ranks that hold its device pages."""
+
+    def test_component_only_backup_needs_no_full_page_owner(self):
+        pool = _host_pool(0)
+        before = pool.available_size()
+        slots = pool.alloc(0)
+        self.assertEqual(slots.numel(), 0)
+        self.assertEqual(slots.dtype, torch.int64)
+        self.assertEqual(pool.available_size(), before)
+        with self.assertRaises(AssertionError):
+            pool.alloc(PS)
 
     def test_rows_stay_per_rank_and_the_index_space_widens(self):
         pool = _host_pool(shard_rank=1)
@@ -2215,6 +2375,73 @@ class TestRotationPhase(_TreeCoreBackendCase):
         self.assertEqual(self._phase(tree, list(range(8))), 2)
         self.assertEqual(self._phase(tree, list(range(12))), 2 + 2)
         self.assertEqual(self._phase(tree, probe), 2 + 2)
+
+
+def _sharded_unified_tree(pages_per_rank=8):
+    """A UnifiedRadixCache over the sharded allocator; the tree core comes
+    from the backend override."""
+    allocator = _make_allocator(pages_per_rank=pages_per_rank)
+    tree = UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=ReqToTokenPool(
+                size=8, row_width=256, device="cpu", enable_memory_saver=False
+            ),
+            token_to_kv_pool_allocator=allocator,
+            page_size=PS,
+            eviction_policy="lru",
+            tree_slots=tree_slots_of((ComponentType.FULL,)),
+        )
+    )
+    return tree, allocator
+
+
+@contextmanager
+def _spy_free_pages(allocator):
+    """Record (pages, start class) for every page run the allocator frees."""
+    freed = []
+    real_free_pages = allocator._free_pages
+
+    def spy(pages, start_class=None):
+        freed.append((len(pages), start_class))
+        return real_free_pages(pages, start_class)
+
+    with unittest.mock.patch.object(allocator, "_free_pages", side_effect=spy):
+        yield freed
+
+
+@parameterized_class(("tree_core_backend",), [("python",), ("rust",)])
+class TestTreeFreesCarryRotationPhase(_TreeCoreBackendCase):
+    """The tree's own frees (an insert's duplicate pages, evicted values) carry
+    their first page's rotation phase, so the sharded allocator returns every
+    page to its owner class without reading anything back."""
+
+    def test_tree_frees_type_pages_by_rotation_phase(self):
+        tree, allocator = _sharded_unified_tree()
+        base = 1
+        first = list(range(3 * PS))
+        _insert(
+            tree,
+            first,
+            rotation_base=base,
+            value=_alloc_extend(allocator, 0, 3 * PS, rotation_base=base),
+        )
+        # A second request computed the first two pages again under the same
+        # base and adds one of its own: its insert splits the cached node and
+        # frees the request's two duplicate pages.
+        second = first[: 2 * PS] + [7] * PS
+        row = _alloc_extend(allocator, 0, 3 * PS, rotation_base=base)
+        with _spy_free_pages(allocator) as freed:
+            _insert(tree, second, rotation_base=base, value=row)
+            dup_frees = list(freed)
+            tree.evict_for_alloc(KVDemand(full_tokens=allocator.size))
+        # Duplicates start at position-page 0 of a base-1 chain: class 1.
+        self.assertEqual(dup_frees, [(2, 1)])
+        # The two 1-page leaves sit at position-page 2 (class 3); their
+        # shared 2-page parent at position-page 0 (class 1).
+        self.assertEqual(sorted(freed), [(1, 3), (1, 3), (2, 1), (2, 1)])
+        self.assertEqual(allocator.class_free_page_counts(), [8] * N)
+        allocator.debug_check_classes()
 
 
 class TestGatherWaitsForLayerLoad(CustomTestCase):

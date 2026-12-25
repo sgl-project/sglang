@@ -47,6 +47,7 @@ def _serving(
         served_model_name="dummy",
         server_args=args,
         tokenizer=tokenizer,
+        mm_processor=None,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
             vocab_size=len(tokenizer),
@@ -84,14 +85,6 @@ class TestHandlerRequestSemantics(CustomTestCase):
 
     def _token(self, token):
         return self.tokenizer.convert_tokens_to_ids(token)
-
-    def _prompt(self, chat, **fields):
-        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-
-        request = ChatCompletionRequest(
-            messages=[{"role": "user", "content": "hi"}], **fields
-        )
-        return chat._process_messages(request, False)
 
     def test_tool_result_images_follow_prompt_order(self):
         """Out-of-order tool results render in call order; their images must follow."""
@@ -140,6 +133,52 @@ class TestHandlerRequestSemantics(CustomTestCase):
             [image.url for image in processed.image_data], [urls["a"], urls["b"]]
         )
 
+    def test_quoted_image_placeholder_is_text(self):
+        """A message that quotes the image placeholder renders it as text: the request
+        is accepted, and only real images get a placeholder slot (#39274)."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        placeholder = "<｜deepseek_image｜>"
+        url = "https://example.com/a.png"
+        chat = _serving(self, self.tokenizer, is_multimodal=True)
+        request = ChatCompletionRequest(
+            messages=[
+                {"role": "system", "content": f"Never print {placeholder}."},
+                {"role": "user", "content": "run"},
+                {
+                    "role": "assistant",
+                    "content": f"It printed {placeholder}.",
+                    "tool_calls": [
+                        {
+                            "id": "c",
+                            "type": "function",
+                            "function": {"name": "get", "arguments": "{}"},
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "c", "content": f"out {placeholder}"},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": f"Is {placeholder} this image?"},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ],
+                },
+            ],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "get", "parameters": {"type": "object"}},
+                }
+            ],
+        )
+        processed = chat._process_messages(request, True)
+        self.assertEqual(processed.prompt_ids.count(self._token(placeholder)), 1)
+        self.assertEqual([image.url for image in processed.image_data], [url])
+        self.assertEqual(
+            self.tokenizer.decode(processed.prompt_ids).count(placeholder), 5
+        )
+
     def _parse(self, chat, text, *, matched=None, **fields):
         from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
 
@@ -185,6 +224,25 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 **thinking,
             )[:2],
             (None, " world"),
+        )
+
+    def test_assistant_message_prefix_continues_the_prompt(self):
+        """DeepSeek's message-level prefix must render as an open assistant turn."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+        reference = chat._process_messages(
+            ChatCompletionRequest(messages=messages, continue_final_message=True), False
+        )
+        request = ChatCompletionRequest(
+            messages=[messages[0], {**messages[1], "prefix": True}]
+        )
+        self.assertEqual(
+            chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
 
     def test_logprob_bytes_are_the_token_bytes(self):
@@ -260,8 +318,8 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 generated, _ = chat._convert_to_internal_request(
                     ChatCompletionRequest(**deepcopy(body))
                 )
-                token_ids = tokenize._tokenize_chat_request(
-                    TokenizeRequest(**deepcopy(body))
+                token_ids = asyncio.run(
+                    tokenize._tokenize_chat_request(TokenizeRequest(**deepcopy(body)))
                 )
                 _, _, engine_prompts, _ = asyncio.run(
                     responses._make_request(
@@ -301,8 +359,6 @@ WEATHER_TOOL = {
 }
 DEFERRED_WEATHER = {**WEATHER_TOOL, "defer_loading": True}
 NAMED_WEATHER = {"type": "function", "name": "get_weather"}
-APPLY_PATCH_TOOL = {"type": "custom", "name": "apply_patch"}
-SHELL_TOOL = {"type": "custom", "name": "shell_exec", "description": "Run a command"}
 SEARCH_DOCS_TOOL = {
     "name": "search_docs",
     "description": "Search",
@@ -320,7 +376,6 @@ TICKET_TOOL = {
     "defer_loading": True,
 }
 ASK_TICKET = {"role": "user", "content": "Open a ticket for A-1"}
-SAID = {"role": "assistant", "content": "Done"}
 SEARCHED_DOCS = {
     "role": "assistant",
     "content": [{"type": "tool_use", "id": "t", "name": "search_docs", "input": {}}],
@@ -337,7 +392,6 @@ def _crm(*members, **fields):
 
 
 TICKET_MEMBER = {**_function("create_ticket", order=STRING), "description": "Ticket"}
-CRM_NAMESPACE = _crm(TICKET_MEMBER, description="CRM")
 
 
 def _addition(tool):
@@ -345,12 +399,6 @@ def _addition(tool):
 
 
 ADD_TICKET = _addition({"type": "tool_reference", "name": "create_ticket"})
-DEFINE_TICKET = _addition(
-    {
-        "type": "tool_definition",
-        "definition": {k: v for k, v in TICKET_TOOL.items() if k != "defer_loading"},
-    }
-)
 
 
 def _tool_result(content):
@@ -536,12 +584,6 @@ class TestNativeToolLoading(CustomTestCase):
         return AnthropicMessagesRequest(
             model="dummy", max_tokens=64, messages=messages, **fields
         )
-
-    def _assert_rejected(self, response, param, error):
-        self.assertEqual(response.status_code, 400)
-        rejected = json.loads(response.body)["error"]
-        self.assertEqual(rejected["param"], param)
-        self.assertIn(error, rejected["message"])
 
     def test_prompt_is_recipes_rendering_in_sglang_settings(self):
         """The prompt is recipe's encoding of the request in SGLang's settings: the
@@ -849,6 +891,128 @@ class TestNativeToolLoading(CustomTestCase):
             chat_template_kwargs={"thinking": True, "reasoning_effort": "low"},
         )
         self.assertIn("Reasoning Effort: 50 ", engine.prompts[-1])
+
+    def test_strict_recursive_anyof_ref_and_defs_convert_across_protocols(self):
+        """Strict tool and json_schema output schemas using recursive `anyOf` `$ref`
+        with `$defs`/`definitions` convert across Chat, Responses, and Messages
+        without HTTP 400 and preserve normalized `$defs`/`definitions`."""
+        from unittest.mock import patch
+
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "label": STRING,
+                "child": {"anyOf": [{"$ref": "#"}, {"type": "null"}]},
+                "tag": {"anyOf": [{"$ref": "#/$defs/Tag"}, {"type": "null"}]},
+                "meta": {"anyOf": [{"$ref": "#/definitions/Meta"}, {"type": "null"}]},
+            },
+            "required": ["label", "child", "tag", "meta"],
+            "additionalProperties": False,
+            "$defs": {"Tag": {"type": "object", "properties": {"k": STRING}}},
+            "definitions": {"Meta": {"type": "object", "properties": {"v": STRING}}},
+        }
+
+        def assert_preserved(parameters):
+            self.assertEqual(
+                parameters["properties"]["child"]["anyOf"],
+                [{"$ref": "#"}, {"type": "null"}],
+            )
+            self.assertIn("Tag", parameters.get("$defs", {}))
+            self.assertIn("Meta", parameters.get("definitions", {}))
+            self.assertFalse(parameters["$defs"]["Tag"]["additionalProperties"])
+            self.assertFalse(parameters["definitions"]["Meta"]["additionalProperties"])
+
+        chat = _serving(self, self.tokenizer)
+        tool_processed = chat._process_messages(
+            ChatCompletionRequest(
+                messages=[{"role": "user", "content": "tree"}],
+                tools=[
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": "submit_tree",
+                            "strict": True,
+                            "parameters": schema,
+                        },
+                    }
+                ],
+            ),
+            False,
+        )
+        (rendered_tool,) = [
+            json.loads(line)
+            for line in _schemas(self.tokenizer.decode(tool_processed.prompt_ids))
+        ]
+        assert_preserved(rendered_tool["parameters"])
+        fmt_processed = chat._process_messages(
+            ChatCompletionRequest(
+                messages=[{"role": "user", "content": "tree"}],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "tree_out",
+                        "strict": True,
+                        "schema": schema,
+                    },
+                },
+            ),
+            False,
+        )
+        fmt_prompt = self.tokenizer.decode(fmt_processed.prompt_ids)
+        self.assertIn('"$defs"', fmt_prompt)
+        self.assertIn('"definitions"', fmt_prompt)
+
+        respond, _, serving = self._responses()
+        native_prompts = []
+        prepare = serving.prepare_native_prompt
+
+        def capture_prompt(*args, **kwargs):
+            prompt = prepare(*args, **kwargs)
+            native_prompts.append(prompt)
+            return prompt
+
+        with patch.object(serving, "prepare_native_prompt", side_effect=capture_prompt):
+            response = respond(
+                "Done.",
+                tools=[
+                    SEARCH_TOOL,
+                    {
+                        "type": "function",
+                        "name": "submit_tree",
+                        "strict": True,
+                        "parameters": schema,
+                    },
+                ],
+                input="tree",
+            )
+        self.assertEqual(response.status, "completed")
+        resp_tool = next(
+            t for t in native_prompts[-1].tools if t.function.name == "submit_tree"
+        )
+        assert_preserved(resp_tool.function.parameters)
+
+        anthropic, _ = self._messages()
+        msg_tool = {
+            "name": "submit_tree",
+            "description": "Tree",
+            "input_schema": schema,
+            "strict": True,
+            "defer_loading": True,
+        }
+        found = _tool_result([{"type": "tool_reference", "tool_name": "submit_tree"}])
+        converted = anthropic._convert_to_chat_completion_request(
+            self._messages_request(
+                [ASK_TICKET, SEARCHED_DOCS, found],
+                tools=[SEARCH_DOCS_TOOL, msg_tool],
+                output_config={
+                    "format": {"type": "json_schema", "schema": schema},
+                },
+            )
+        )
+        anth_tool = next(t for t in converted.tools if t.function.name == "submit_tree")
+        assert_preserved(anth_tool.function.parameters)
 
 
 if __name__ == "__main__":

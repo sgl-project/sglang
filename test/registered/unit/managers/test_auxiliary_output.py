@@ -58,14 +58,6 @@ class DeviceOutput:
         return {"values": self.values}
 
 
-class HostOnlyDeviceOutput:
-    def __init__(self, values: torch.Tensor):
-        self.values = values
-
-    def copy_to_host(self, copy_tensor):
-        return HostOutput(copy_tensor(self.values))
-
-
 class Observer:
     def __init__(self):
         self.received_tensors = None
@@ -211,6 +203,7 @@ def test_disaggregated_prefill_consumes_auxiliary_output_after_commit(
         disagg_prefill_transfer_queue=IndexedReqList(ListKind.PD_SENDING),
         prefill_launched_reqs=KeyedReqList(ListKind.PREFILL_LAUNCHED),
         checkpoint_disagg_prefill=Mock(),
+        disagg_prefill_early_send_on=False,
         send_kv=steps.send_kv,
         metrics_reporter=SimpleNamespace(report_prefill_stats=Mock()),
         maybe_send_health_check_signal=Mock(),
@@ -404,22 +397,6 @@ def test_auxiliary_commit_discards_samples_outside_the_visible_output():
     )
 
     assert commits == [None]
-
-
-def test_auxiliary_output_consumes_only_newly_visible_tokens():
-    req = SimpleNamespace(output_ids=[10, 11, 12], finished_len=2)
-    output = Mock()
-    batch = SimpleNamespace(reqs=[req])
-
-    SchedulerBatchResultProcessor.consume_auxiliary_output(
-        batch,
-        output,
-        output_starts=[1],
-    )
-
-    commits = output.consume.call_args.args[1]
-    assert commits[0].output_index == 1
-    assert commits[0].token_ids == (11,)
 
 
 if __name__ == "__main__":

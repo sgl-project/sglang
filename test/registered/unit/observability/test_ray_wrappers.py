@@ -163,6 +163,7 @@ class TestTokenizerLatencyAccounting(_TokenizerCollectorCase):
             finished=False,
             time_stats=SimpleNamespace(
                 get_first_token_latency=lambda: 0.2,
+                since_prefill_received=0.0,
                 get_interval=lambda: 0.2,
                 get_e2e_latency=lambda: 1.0,
                 get_time_per_output_token=lambda completion_tokens: None,

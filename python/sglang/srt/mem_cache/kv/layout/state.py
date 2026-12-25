@@ -12,10 +12,14 @@ import torch
 
 from sglang.srt.environ import InvariantCheckLevel
 from sglang.srt.mem_cache.device_pool_info import MambaStateBufferInfo
-from sglang.srt.mem_cache.kv.decl import StateReplay, TensorPartDecl
+from sglang.srt.mem_cache.kv.decl import (
+    DraftPartDecl,
+    StateGeometry,
+    StateReplay,
+    TensorPartDecl,
+)
 from sglang.srt.mem_cache.kv.layout.base import HostPoolOptions, SubPoolSpec
 from sglang.srt.mem_cache.kv.layout.parts import TensorEntryLayout
-from sglang.srt.mem_cache.layout.fused_draft import DraftStateRegion
 from sglang.srt.mem_cache.layout.token_major import (
     align_entry_bytes,
     align_part_offset,
@@ -45,21 +49,26 @@ def _prod(iterable) -> int:
     return out
 
 
-def state_entry_layout(parts) -> TensorEntryLayout:
+def state_entry_layout(parts, *, address_granule: int = 1) -> TensorEntryLayout:
     """The temporal-state ABI shared by target and fused draft entries.
 
     CuTe GDN/KDA prefill requires 16-element state strides; FlashInfer KDA
     additionally requires a 32-byte base. Align every temporal layer and slot,
     including when other state payloads are appended. Inner channel strides
-    remain the model geometry's responsibility.
+    remain the model geometry's responsibility. ``address_granule`` (bytes)
+    further places every temporal row a whole number of granules from the
+    backing storage's first byte, so that one pool view with that slot stride
+    addresses them all (see ``ADDRESS_GRANULE_BYTES``); it asks nothing of the
+    backing's address.
     """
     temporal = next(part for part in parts if part.name == "temporal")
-    alignments = (
-        {"temporal": max(32, 16 * temporal.dtype.itemsize)}
-        if temporal.row_bytes
-        else {}
+    if not temporal.row_bytes:
+        return TensorEntryLayout(parts)
+    return TensorEntryLayout(
+        parts,
+        row_alignments={"temporal": max(32, 16 * temporal.dtype.itemsize)},
+        offset_alignments={"temporal": address_granule},
     )
-    return TensorEntryLayout(parts, row_alignments=alignments)
 
 
 def _as_widest_words(rows: torch.Tensor) -> torch.Tensor:
@@ -78,11 +87,40 @@ def _as_widest_words(rows: torch.Tensor) -> torch.Tensor:
     return rows
 
 
+def draft_state_entry_layout(
+    part: DraftPartDecl, *, address_granule: int = 1
+) -> TensorEntryLayout:
+    """A fused draft's state block: one conv row per stream and one temporal
+    row per lane, laid out as the host's own block."""
+    geometry = part.geometry
+    layers = tuple(range(part.lane_num))
+    return state_entry_layout(
+        (
+            *(
+                TensorPartDecl(
+                    name=f"conv.{i}",
+                    shape=shape,
+                    dtype=geometry.conv_dtype,
+                    layer_ids=layers,
+                )
+                for i, shape in enumerate(geometry.conv_state_shapes)
+            ),
+            TensorPartDecl(
+                name="temporal",
+                shape=geometry.temporal_state_shape,
+                dtype=geometry.temporal_dtype,
+                layer_ids=layers,
+            ),
+        ),
+        address_granule=address_granule,
+    )
+
+
 @dataclass(frozen=True, kw_only=True)
 class MambaSubPoolSpec(SubPoolSpec):
     """Per-slot layout of one Mamba-shaped sub-pool.
 
-    With `draft_region` (a `DraftStateRegion`) set, the draft's state block
+    With `draft_part` (a state geometry) set, the draft's state block
     follows the host's inside every slot's entry:
 
         [ conv[0] x L | ... | temporal x L | draft conv[0] x Ld | ... | pad ]
@@ -97,15 +135,16 @@ class MambaSubPoolSpec(SubPoolSpec):
     conv_slice_axis: int = 0
     extra_parts: Tuple[TensorPartDecl, ...] = ()
     replay: Optional[StateReplay] = None
+    # Bytes every temporal row (target and fused draft) is aligned to.
+    address_granule: int = 1
 
     def __post_init__(self):
         super().__post_init__()
         assert len(self.conv_state_shapes) > 0, "conv_state_shapes must be non-empty"
-        if self.draft_region is not None:
-            assert isinstance(self.draft_region, DraftStateRegion), (
-                "mamba state entries carry a draft STATE region, never dense K/V rows"
+        if self.draft_part is not None:
+            assert isinstance(self.draft_part.geometry, StateGeometry), (
+                "mamba state entries carry a draft STATE part, never dense K/V rows"
             )
-            self.draft_region.validate()
 
     def conv_row_bytes(self, idx: int) -> int:
         return _prod(self.conv_state_shapes[idx]) * self.conv_dtype.itemsize
@@ -137,7 +176,14 @@ class MambaSubPoolSpec(SubPoolSpec):
                     slice_axis=0,
                 ),
                 *self.extra_parts,
-            )
+            ),
+            address_granule=self.address_granule,
+        )
+
+    def draft_entry_layout(self) -> TensorEntryLayout:
+        assert self.draft_part is not None
+        return draft_state_entry_layout(
+            self.draft_part, address_granule=self.address_granule
         )
 
     def host_entry_bytes(self) -> int:
@@ -145,20 +191,20 @@ class MambaSubPoolSpec(SubPoolSpec):
 
     def draft_offset_in_entry(self) -> int:
         """Byte offset of the fused draft state block inside one slot's entry."""
-        assert self.draft_region is not None
-        alignment = self.draft_region.entry_layout().alignment
+        assert self.draft_part is not None
+        alignment = self.draft_entry_layout().alignment
         offset = align_part_offset(self.host_entry_bytes())
         return -(-offset // alignment) * alignment
 
     def entry_bytes(self) -> int:
-        if self.draft_region is None:
+        if self.draft_part is None:
             return self.host_entry_bytes()
         alignment = math.lcm(
             self.entry_layout().alignment,
-            self.draft_region.entry_layout().alignment,
+            self.draft_entry_layout().alignment,
         )
         size = align_entry_bytes(
-            self.draft_offset_in_entry() + self.draft_region.entry_bytes()
+            self.draft_offset_in_entry() + self.draft_entry_layout().entry_bytes
         )
         return -(-size // alignment) * alignment
 
@@ -187,18 +233,18 @@ class MambaSubPoolSpec(SubPoolSpec):
     def draft_views(self, arena) -> Tuple[List[torch.Tensor], torch.Tensor]:
         """Per-layer conv and temporal views of the draft state block fused
         into this sub-pool's entries: the same slots, the same ids."""
-        region = self.draft_region
-        assert isinstance(region, DraftStateRegion), (
-            f"sub-pool {self.name!r} carries no fused draft state region"
+        part = self.draft_part
+        assert part is not None and isinstance(part.geometry, StateGeometry), (
+            f"sub-pool {self.name!r} carries no fused draft state part"
         )
-        views = region.entry_layout().views(
+        views = self.draft_entry_layout().views(
             arena.raw,
             arena.extent_entries(self.name),
             entry_bytes=self.entry_bytes(),
             offset_bytes=self.draft_offset_in_entry(),
         )
         return (
-            [views[f"conv.{i}"] for i in range(len(region.state.conv_state_shapes))],
+            [views[f"conv.{i}"] for i in range(len(part.geometry.conv_state_shapes))],
             views["temporal"],
         )
 
@@ -211,7 +257,8 @@ class StateView:
     their virtual-to-physical tables are the chain allocator's state band.
 
     The speculative-decoding work space (per draft token, per running request)
-    is not per slot, so it lives beside the arena.
+    is not per slot: it is request-sub-pool entries in the same arena, indexed
+    by request unit, passed in as ``request_parts``.
     """
 
     # The state containers the attention backends read (`mamba_cache`).
@@ -232,10 +279,17 @@ class StateView:
     replayssm_is_kda = False
     enable_linear_replayssm_spec = False
     replayssm_spec_fold = False
+    replayssm_is_mamba2 = False
     replayssm_request_ring = False
     replayssm_spec_write_pos = None
     replayssm_cache_base = None
     replayssm_is_flush = None
+    # Verify scratch is request parts in the arena, its rows request units
+    # (set per view when it holds them); never batch positions.
+    verify_scratch_by_request_unit = False
+    # Fused accept's zero-based accepted-draft count per request unit, None
+    # without verify scratch.
+    accept_count = None
 
     def __init__(
         self,
@@ -249,7 +303,7 @@ class StateView:
         intermediate_conv_window: Optional[List[torch.Tensor]] = None,
     ):
         assert spec.layer_num == len(mamba_layer_ids)
-        self._has_draft_parts = spec.draft_region is not None
+        self._has_draft_parts = spec.draft_part is not None
         self._arena = arena
         self._sub_pool_name = spec.name
         self._entry_bytes = spec.entry_bytes()
@@ -274,9 +328,9 @@ class StateView:
             self.extra_views[part.name].movedim(part.row_axis, 0)
             for part in spec.extra_parts
         )
-        if spec.draft_region is not None:
+        if spec.draft_part is not None:
             begin = spec.draft_offset_in_entry()
-            end = begin + spec.draft_region.entry_bytes()
+            end = begin + draft_state_entry_layout(spec.draft_part).entry_bytes
             self._checkpoint_extra_buffers += (arena.entries(spec.name)[:, begin:end],)
         for part in spec.extra_parts:
             self.extra_views[part.name].select(part.row_axis, 0).fill_(part.reset_value)
@@ -315,6 +369,9 @@ class StateView:
             # Parts a request owns (the GDN and KDA speculative rings) are indexed
             # by the request row's unit, the rest by state slot.
             self.replayssm_request_ring = "replayssm_d" in request_parts
+        if intermediate_conv_window is not None:
+            self.verify_scratch_by_request_unit = True
+            self.accept_count = request_parts.get("accept_count")
         if intermediate_conv_window is None:
             self.mamba_cache = self.State(
                 conv=list(conv_views), temporal=temporal_view, **ring_fields
@@ -506,21 +563,21 @@ class DraftStateView(StateView):
         spec: MambaSubPoolSpec,
         layer_lanes: "dict[int, int]",
     ):
-        region = spec.draft_region
-        assert isinstance(region, DraftStateRegion), (
-            f"sub-pool {spec.name!r} carries no fused draft state region"
+        part = spec.draft_part
+        assert part is not None and isinstance(part.geometry, StateGeometry), (
+            f"sub-pool {spec.name!r} carries no fused draft state part"
         )
         layer_ids = sorted(layer_lanes)
         assert layer_ids, "a fused draft state view binds at least one layer"
         lanes = [layer_lanes[layer_id] for layer_id in layer_ids]
         # A runner's lanes are one contiguous range, so its layers are one
-        # strided slice of the region's views (a gather would copy).
+        # strided slice of the part's views (a gather would copy).
         start = lanes[0]
         assert lanes == list(range(start, start + len(lanes))) and (
-            0 <= start and start + len(lanes) <= region.lane_num
+            0 <= start and start + len(lanes) <= part.lane_num
         ), (
             f"draft state lanes {lanes} must be a contiguous range within "
-            f"{region.lane_num}"
+            f"{part.lane_num}"
         )
         stop = start + len(lanes)
         conv_views, temporal_view = spec.draft_views(arena)

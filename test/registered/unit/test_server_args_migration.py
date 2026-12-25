@@ -10,10 +10,12 @@ import io
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from sglang.srt.arg_groups.choices import REMOVED_CHOICES
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.parallel_hook import handle_shared_experts_tp
 from sglang.srt.multimodal.media_io import (
     configure_media_url_security,
 )
@@ -161,12 +163,27 @@ class TestServerArgsAnnotatedCli(CustomTestCase):
                     " ".join(stderr.getvalue().split()),
                 )
 
+    def test_kda_dwdp_size_alias_sets_dense_dwdp_size(self):
+        args = self.parser.parse_args(["--model", "dummy", "--kda-dwdp-size", "8"])
+        self.assertEqual(ServerArgs.from_cli_args(args).dense_dwdp_size, 8)
+
+    def test_shared_experts_attn_tp_sets_attention_tp_size(self):
+        argv = ["--model", "dummy", "--tp-size", "8", "--attn-dp-size", "2"]
+        argv += ["--moe-a2a-backend", "deepep", "--enable-shared-experts-attn-tp"]
+        server_args = ServerArgs.from_cli_args(self.parser.parse_args(argv))
+        server_args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["KimiK3ForConditionalGeneration"])
+        )
+        handle_shared_experts_tp(server_args)
+        self.assertEqual(resolution_result(server_args, "shared_experts_tp_size"), 4)
+
     def test_each_deprecation_shape_does_its_job(self):
         """Four `Deprecated*Action` shapes, on a throwaway parser.
 
         `ServerArgs` registers `DeprecatedAction` with `error_message=` (the
-        removed flags, covered above) and `DeprecatedAliasStoreAction`
-        (`--mamba-max-states-per-path`). The other shapes are kept for the
+        removed flags, covered above), `DeprecatedAliasStoreAction`
+        (`--mamba-max-states-per-path`) and `DeprecatedStoreTrueAction`
+        (`--enable-shared-experts-attn-tp`). The other shapes are kept for the
         next flag that needs them, which makes this the only thing standing
         between them and silent rot -- and it doubles as the worked example of
         which shape to reach for.
