@@ -6,7 +6,7 @@ images (camera-name -> [B,3,H,W] float tensor in [-1,1]), image_masks
 (camera-name -> [B] bool), tokens/token_masks ([B,L]), and noise ([B,T,D]).
 Use the checkpoint's actual preprocessing/tokenizer and robot normalization.
 Use --dummy-calibration explicitly for synthetic pipeline checks. Dataset errors
-never silently fall back to synthetic inputs. See the accompanying README.
+never silently fall back to synthetic inputs.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from sglang.multimodal_gen.runtime.vla.pi05_quantization import (
+from sglang.multimodal_gen.runtime.vla.pi05.quantization import (
     DEFAULT_COMPONENTS,
     replace_projections,
 )

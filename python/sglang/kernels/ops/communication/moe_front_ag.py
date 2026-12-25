@@ -3,8 +3,8 @@
 Each rank multicast-stores its ``[M, N / world]`` block into every peer's
 CustomAllReduceV2 push workspace, where a Lamport spin assembles the full
 ``[M, N]`` rows. Needs
-:func:`sglang.kernels.ops.communication.all_reduce_residual.register_comm` once
-beforehand (the same registration the push all-reduce uses).
+:func:`sglang.kernels.ops.communication.kimi_k3_comm.register_comm` once
+beforehand.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.kernels.ops.communication.all_reduce_residual import _COMM_MAP
+from sglang.kernels.ops.communication.kimi_k3_comm import get_comm
 from sglang.srt.utils.custom_op import register_custom_op
 
 if TYPE_CHECKING:
@@ -49,9 +49,7 @@ def _jit_module(n_local: int, world_size: int, block: int) -> Module:
 def _moe_front_all_gather_op(
     world_size: int, local: torch.Tensor, out: torch.Tensor, block: int
 ) -> None:
-    _jit_module(local.shape[1], world_size, block).run(
-        _COMM_MAP[world_size], local, out
-    )
+    _jit_module(local.shape[1], world_size, block).run(get_comm(world_size), local, out)
 
 
 def moe_front_all_gather(
