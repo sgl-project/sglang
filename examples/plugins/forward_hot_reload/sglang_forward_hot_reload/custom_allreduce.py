@@ -15,8 +15,14 @@ capture.
 import contextlib
 import os
 import sys
+from typing import Protocol, runtime_checkable
 
 REGISTERED_OPT_IN = "SGLANG_FORWARD_HOT_RELOAD_REGISTERED_CUSTOM_AR"
+
+
+@runtime_checkable
+class _SwitchableCapture(Protocol):
+    enable_register_for_capturing: bool
 
 
 def _comms() -> list:
@@ -26,9 +32,12 @@ def _comms() -> list:
     if parallel_state is None:
         return []
     comms = []
-    for ref in tuple(getattr(parallel_state, "_groups", {}).values()):
-        comm = getattr(ref(), "ca_comm", None)
-        if comm is None or getattr(comm, "disabled", True):
+    for ref in tuple(parallel_state._groups.values()):
+        group = ref()
+        if group is None:
+            continue
+        comm = group.ca_comm
+        if comm is None or comm.disabled:
             continue
         if not any(comm is seen for seen in comms):
             comms.append(comm)
@@ -43,7 +52,7 @@ def capture_mode() -> str | None:
         return None
     if os.environ.get(REGISTERED_OPT_IN) == "1":
         return "registered"
-    if all(hasattr(comm, "enable_register_for_capturing") for comm in comms):
+    if all(isinstance(comm, _SwitchableCapture) for comm in comms):
         return "copy_in"
     return "registered"
 
@@ -53,7 +62,7 @@ def copy_in():
     """Capture custom all-reduce through its init-time input buffer while open."""
     comms = []
     if os.environ.get(REGISTERED_OPT_IN) != "1":
-        comms = [c for c in _comms() if hasattr(c, "enable_register_for_capturing")]
+        comms = [c for c in _comms() if isinstance(c, _SwitchableCapture)]
     previous = [comm.enable_register_for_capturing for comm in comms]
     try:
         for comm in comms:

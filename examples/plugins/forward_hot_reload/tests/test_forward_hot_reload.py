@@ -211,6 +211,16 @@ def join(rank, root):
     )
 
 
+def topology(
+    *, dp=1, attn_dp=1, ep=1, pp=1, local=False, backend=None, maximum=None, join=None
+):
+    parallel = types.SimpleNamespace(
+        dp_size=dp, attn_dp_size=attn_dp, ep_size=ep, pp_size=pp, max_ep_size=maximum
+    )
+    moe = types.SimpleNamespace(elastic_ep_backend=backend, ep_join_mode=join)
+    return parallel, moe, local
+
+
 def enter_patches(stack, **environ):
     """The patches every rank runs under."""
     stack.enter_context(patch("torch.cuda.synchronize"))
@@ -222,13 +232,7 @@ def enter_patches(stack, **environ):
     stack.enter_context(
         patch.dict(os.environ, {"SGLANG_FORWARD_HOT_RELOAD": "1", **environ})
     )
-    stack.enter_context(
-        patch.object(
-            fhr,
-            "_parallel",
-            return_value=types.SimpleNamespace(num_dp_ranks=1, pp_size=1),
-        )
-    )
+    stack.enter_context(patch.object(fhr, "_topology", return_value=topology()))
     stack.enter_context(patch.object(fhr, "_graph_config", return_value=GRAPH_CONFIG))
 
 
@@ -428,15 +432,6 @@ def rank_main(rank, root):
             assert torch._forward_hot_reload_test_patch is False
             assert runner.forward_hot_reload_slot.broken
 
-            # Ranks agree within their TP group only: more than one DP rank is
-            # refused.
-            runner, scheduler = engine()
-            dp = types.SimpleNamespace(num_dp_ranks=2, pp_size=1)
-            with patch.object(fhr, "_parallel", return_value=dp):
-                with case.assertRaisesRegex(RuntimeError, "tensor parallelism only"):
-                    load(scheduler, "plain")
-            assert runner.replay(x).item() == 6
-
             # A prefill CUDA graph would skip the swapped forward.
             runner, scheduler = engine()
             runner.prefill_cuda_graph_runner = object()
@@ -450,6 +445,39 @@ def rank_main(rank, root):
             with case.assertRaisesRegex(RuntimeError, "SGLANG_FORWARD_HOT_RELOAD=1"):
                 load(scheduler, "plain")
             assert runner.replay(x).item() == 6
+    finally:
+        dist.destroy_process_group()
+
+
+def parallel_rank_main(rank, root):
+    root = Path(root)
+    join(rank, root)
+    case = unittest.TestCase()
+    x = torch.tensor([[2.0]])
+    try:
+        with contextlib.ExitStack() as stack:
+            enter_patches(stack)
+            load = _loader(root, rank)
+            for attn_dp, ep in ((2, 1), (1, 2), (2, 2)):
+                runner, scheduler = engine()
+                original = runner.model.forward
+                fhr._topology.return_value = topology(attn_dp=attn_dp, ep=ep)
+                scheduler.is_fully_idle = lambda: rank == 0
+                with case.assertRaisesRegex(RuntimeError, fhr.BUSY_REFUSAL):
+                    load(scheduler, "plain")
+                assert runner.model.forward == original and runner.replay(x).item() == 6
+                assert "forward_hot_reload_slot" not in vars(runner)
+
+                scheduler.is_fully_idle = lambda: True
+                runner.fail_once = rank == 1
+                with case.assertRaisesRegex(RuntimeError, "kept the previous forward"):
+                    load(scheduler, "plain")
+                assert runner.model.forward == original and runner.replay(x).item() == 6
+                out = load(scheduler, "plain")
+                assert out["attn_dp_size"] == attn_dp and out["ep_size"] == ep
+                assert len(out["calls"]) == 2 and runner.replay(x).item() == 7
+                fhr.restore_forward(scheduler)
+                assert runner.replay(x).item() == 6
     finally:
         dist.destroy_process_group()
 
@@ -605,6 +633,30 @@ class TestForwardHotReload(unittest.TestCase):
 
     def test_every_rank_agrees_and_rolls_back_together(self):
         self._on_two_ranks(rank_main)
+
+    def test_attention_dp_and_ep_agree_on_busy_peers_and_rollbacks(self):
+        self._on_two_ranks(parallel_rank_main)
+
+    def test_unsupported_topologies_refuse_before_tp_communication(self):
+        for config, reason in (
+            (topology(attn_dp=2, local=True), "global control broadcast"),
+            (topology(dp=2), "replica DP"),
+            (topology(pp=2), "pipeline parallelism"),
+            (topology(backend="nixl"), "elastic EP"),
+            (topology(maximum=4), "elastic EP"),
+            (topology(join="recover"), "elastic EP"),
+        ):
+            with (
+                self.subTest(config=config),
+                patch.object(fhr, "_topology", return_value=config),
+            ):
+                # No peers or process group are available to a local RPC.
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    fhr.hot_reload_forward(None, path="unused", sha256="unused")
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    fhr.restore_forward(None)
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    fhr.set_recapture_shapes(None)
 
     def test_recapture_shapes_hold_for_every_later_swap(self):
         self._on_two_ranks(shapes_rank_main)

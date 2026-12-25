@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 _registered = False
 
 
+class _PreCollectiveRefusal(RuntimeError):
+    """A topology or backend rejection that every rank decides identically."""
+
+
 def register() -> None:
     """SGLang ``sglang.srt.plugins`` entry point, called before serving.
 
@@ -53,10 +57,8 @@ def register() -> None:
 def _rpc_hook(original, scheduler, recv_req):
     """Handle namespaced plugin methods, delegate all other RPCs to Core.
 
-    Mirror the upstream ``Scheduler.handle_rpc_request`` contract:
-    error aggregation uses the same control collective and the result is a
-    ``RpcReqOutput``. Do not catch BaseException: fail-stop on an unrecoverable
-    graph/rollback failure is intentional.
+    Aggregate rank-local errors like Scheduler.handle_rpc_request.
+    SystemExit must escape on an unrecoverable capture or rollback failure.
     """
     handler_name = RPC_METHOD_TO_HANDLER.get(recv_req.method)
     if handler_name is None:
@@ -74,6 +76,9 @@ def _rpc_hook(original, scheduler, recv_req):
         getattr(forward_hot_reload, handler_name)(
             scheduler, **(recv_req.parameters or {})
         )
+    except _PreCollectiveRefusal as exc:
+        # The control gather itself may be unsafe on this topology or backend.
+        return RpcReqOutput(success=False, message=str(exc))
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
         logger.error("Hot reload plugin RPC %s failed: %s", recv_req.method, error)

@@ -38,7 +38,13 @@ from sglang.srt.managers.scheduler import Scheduler  # noqa: E402
 from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP, load_plugins  # noqa: E402
 from sglang.srt.plugins.hook_registry import HookRegistry  # noqa: E402
-from sglang.srt.runtime_context import get_parallel  # noqa: E402
+from sglang.srt.runtime_context import (  # noqa: E402
+    SpawnRanks,
+    create_context,
+    get_parallel,
+    use_context,
+)
+from sglang.srt.server_args import ServerArgs  # noqa: E402
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
@@ -114,7 +120,7 @@ def _scheduler(graph: _DecodeGraph, tp_group):
 
 
 @contextlib.contextmanager
-def _tp_rank(rank: int, directory: str):
+def _tp_rank(rank: int, directory: str, *, attn_dp_size=1, ep_size=1):
     """Join a two-rank gloo world as one TP rank; yield its scheduler and graph."""
     dist.init_process_group(
         backend="gloo",
@@ -125,14 +131,13 @@ def _tp_rank(rank: int, directory: str):
     tp_group = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD)
     graph = _DecodeGraph()
     try:
+        args = ServerArgs(
+            model_path="dummy", tp_size=2, attn_dp_size=attn_dp_size, ep_size=ep_size
+        )
+        context = create_context(args, role="test", ranks=SpawnRanks(world_rank=rank))
         with (
-            get_parallel().override(
-                attn_dp_enabled=False,
-                attn_dp_size=1,
-                num_dp_ranks=1,
-                pp_size=1,
-                tp_group=tp_group,
-            ),
+            use_context(context),
+            get_parallel().override(tp_group=tp_group),
             # The plugin synchronizes the device around a recapture; CPU CI has none.
             patch("torch.cuda.synchronize"),
         ):
@@ -193,6 +198,53 @@ def _refused_reloads(rank: int, directory: str) -> None:
         assert graph.replay() == 7
 
 
+def _attention_dp_ep(rank: int, directory: str) -> None:
+    from sglang_forward_hot_reload import BUSY_REFUSAL
+
+    candidate = _candidate(directory)
+    reload = "plugin_forward_hot_reload"
+    with _tp_rank(rank, directory, attn_dp_size=2, ep_size=2) as (scheduler, graph):
+        original = graph.model.forward
+        scheduler.is_fully_idle.return_value = get_parallel().attn_dp_rank == 0
+        out = _rpc(scheduler, reload, **candidate)
+        assert not out.success and BUSY_REFUSAL in out.message, out.message
+        assert graph.model.forward == original and graph.replay() == 6
+
+        scheduler.is_fully_idle.return_value = True
+        graph.reject_next_capture = get_parallel().moe_ep_rank == 1
+        out = _rpc(scheduler, reload, **candidate)
+        assert not out.success and "capture rejected" in out.message, out.message
+        assert graph.model.forward == original and graph.replay() == 6
+
+        out = _rpc(scheduler, reload, status_dir=directory, **candidate)
+        assert out.success and graph.replay() == 7, out.message
+        report = json.loads((Path(directory) / f"rank-{rank}.json").read_text())
+        assert report["attn_dp_size"] == report["ep_size"] == 2, report
+        assert len(report["calls"]) == 2, report
+        out = _rpc(scheduler, "plugin_restore_forward")
+        assert out.success and graph.replay() == 6, out.message
+
+        # Reporting happens after TP consensus. Only the RPC gather can
+        # propagate a rank-local write failure to the other shard.
+        status = str(Path(directory) / "missing") if rank == 1 else directory
+        out = _rpc(scheduler, "plugin_restore_forward", status_dir=status)
+        assert not out.success and "FileNotFoundError" in out.message, out.message
+
+        # Only one shard receives the local RPC this step. The other exits
+        # without joining a TP collective.
+        if rank == 0:
+            shard = SimpleNamespace(world_size=1)
+            with get_parallel().override(
+                enable_dp_attention_local_control_broadcast=True,
+                attn_tp_group=shard,
+                attn_cp_group=shard,
+            ):
+                out = _rpc(scheduler, reload, **candidate)
+                assert not out.success, out.message
+                assert "global control broadcast" in out.message, out.message
+                assert graph.model.forward == original and graph.replay() == 6
+
+
 def _recapture_shapes(rank: int, directory: str) -> None:
     config = SimpleNamespace(decode=SimpleNamespace(bs=[1, 2]))
     with (
@@ -228,6 +280,44 @@ class TestForwardHotReloadPlugin(CustomTestCase):
         Scheduler.handle_rpc_request, recaptures the original forward and leaves
         the configured batch sizes as they were."""
         self._run_on_two_ranks(_recapture_shapes)
+
+    def test_attention_dp_ep_agrees_across_shards_only_with_global_control(self):
+        self._run_on_two_ranks(_attention_dp_ep)
+
+    def test_unsupported_topologies_return_from_rpc_without_collectives(self):
+        def unexpected_gather(*args, **kwargs):
+            raise AssertionError("an unsupported deployment cannot join a gather")
+
+        local = dict(attn_dp_size=2, enable_dp_attention_local_control_broadcast=True)
+        graph = _DecodeGraph()
+        scheduler = _scheduler(graph, tp_group=SimpleNamespace(cpu_group=None))
+        with (
+            _plugin_loaded(),
+            patch.object(dist, "get_world_size", return_value=2),
+            patch.object(dist, "all_gather_object", unexpected_gather),
+            patch(
+                "sglang.srt.managers.scheduler.control_request_all_gather_object",
+                unexpected_gather,
+            ),
+        ):
+            for fields, reason in (
+                (dict(pp_size=2), "pipeline parallelism"),
+                (dict(dp_size=2), "replica DP"),
+                (local, "global control broadcast"),
+                (dict(elastic_ep_backend="nixl"), "elastic EP"),
+                ({}, "needs a Gloo TP CPU group"),
+            ):
+                args = ServerArgs(model_path="dummy", tp_size=2, **fields)
+                backend = "gloo" if fields else "non-gloo"
+                with (
+                    self.subTest(fields=fields),
+                    use_context(create_context(args, role="test")),
+                    patch.object(dist, "get_backend", return_value=backend),
+                ):
+                    out = _rpc(scheduler, "plugin_restore_forward")
+                    self.assertFalse(out.success)
+                    self.assertIn(reason, out.message)
+                    self.assertEqual(graph.replay(), 6)
 
     def test_control_calls_cross_the_messagepack_ipc(self):
         """A multimodal model carries RPCs over MessagePack, which takes only
