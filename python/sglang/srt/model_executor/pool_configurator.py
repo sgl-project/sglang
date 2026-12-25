@@ -447,7 +447,18 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                     # host-expanded logical IDs.  Account for the entire dense
                     # address space that KVCacheConfigurator allocates below.
                     draft_loc_space_scale = parse_hisparse_config().host_to_device_ratio
-                if is_deepseek_dsa(kvc.model_config.hf_config):
+                from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+
+                if uses_sparse_mqa(kvc.model_config.hf_config):
+                    from sglang.srt.mem_cache.sparse_mqa_kv_pool import (
+                        SparseMqaTokenToKVPool,
+                    )
+
+                    # The repeated MTP block owns one KV layer, even at depth three.
+                    self._cell_size += SparseMqaTokenToKVPool.bytes_per_token(
+                        dtype=_eagle_draft_kv_cache_dtype(kvc), num_layers=1
+                    )
+                elif is_deepseek_dsa(kvc.model_config.hf_config):
                     draft_kv_cache_dtype = _eagle_draft_kv_cache_dtype(kvc)
                     if (
                         self._fused_sparse_kv
@@ -586,6 +597,14 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
         if dcp_size is None:
             dcp_size = get_parallel().attn_dcp_size
 
+        from sglang.srt.configs.nemotron_shortcut import uses_sparse_mqa
+
+        if uses_sparse_mqa(model_config.hf_config):
+            from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+            return SparseMqaTokenToKVPool.bytes_per_token(
+                dtype=kv_cache_dtype, num_layers=effective_num_layers
+            )
         if kvc.modelslim_cache_layout is not None:
             cell_size = (
                 kvc.modelslim_cache_layout.bytes_per_token * effective_num_layers
