@@ -250,17 +250,16 @@ def gdp_verify_flashinfer(
             initial=initial_state_indices,
             dest=ssm_state_indices,
         )
-    elif initial_state_indices is not None and ssm_state_indices is not None:
-        base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
-        flat[base] = ssm_states[slots.clamp(min=0).long()]
-        initial = initial_state_indices
-        destinations = ssm_state_indices
     else:
         base = scratch_rows[:batch].to(torch.int64) * num_draft_tokens
         flat[base] = ssm_states[slots.clamp(min=0).long()]
-        steps = torch.arange(num_draft_tokens, device=base.device)
-        initial = torch.where(slots >= 0, base, -1).to(torch.int32)
-        destinations = (base[:, None] + steps).to(torch.int32)
+        if initial_state_indices is not None and ssm_state_indices is not None:
+            initial = initial_state_indices
+            destinations = ssm_state_indices
+        else:
+            steps = torch.arange(num_draft_tokens, device=base.device)
+            initial = torch.where(slots >= 0, base, -1).to(torch.int32)
+            destinations = (base[:, None] + steps).to(torch.int32)
     out, _ = cake_gated_delta_product_mtp(
         q=query.view(batch, num_draft_tokens, num_heads, head_k_dim),
         k=key.view(batch, num_draft_tokens, n, num_heads, head_k_dim),
@@ -423,17 +422,44 @@ class GDPAttnBackend(MambaAttnBackendBase):
         )
         self.track_plan: Optional[GDPTrackPlan] = None
         self._verify_plan: Optional[_GDPVerifyPlan] = None
-        self._verify_max_bs: int = self.verify_intermediate_state_indices.shape[0]
-        self._verify_buf_device: torch.device = (
-            self.verify_intermediate_state_indices.device
-        )
         self._verify_scratch_rows_buf: Optional[torch.Tensor] = None
         self._verify_seed_dst_buf: Optional[torch.Tensor] = None
         self._verify_init_idx_buf: Optional[torch.Tensor] = None
         self._verify_ssm_idx_flat_buf: Optional[torch.Tensor] = None
         self._verify_steps_buf: Optional[torch.Tensor] = None
         self._verify_neg_one: Optional[torch.Tensor] = None
-        self._verify_max_draft_tokens: int = 0
+
+    def _ensure_verify_buffers(self, num_draft_tokens: int) -> bool:
+        need_batch_bufs = self._verify_init_idx_buf is None
+        need_step_bufs = (
+            self._verify_steps_buf is None
+            or num_draft_tokens > self._verify_steps_buf.numel()
+        )
+        if not need_batch_bufs and not need_step_bufs:
+            return True
+        device = self.verify_intermediate_state_indices.device
+        if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            return False
+        max_bs = self.verify_intermediate_state_indices.shape[0]
+        if need_batch_bufs:
+            self._verify_scratch_rows_buf = torch.empty(
+                (max_bs,), dtype=torch.int32, device=device
+            )
+            self._verify_seed_dst_buf = torch.empty(
+                (max_bs,), dtype=torch.int32, device=device
+            )
+            self._verify_init_idx_buf = torch.empty(
+                (max_bs,), dtype=torch.int32, device=device
+            )
+            self._verify_neg_one = torch.tensor(-1, dtype=torch.int32, device=device)
+        if need_step_bufs:
+            self._verify_ssm_idx_flat_buf = torch.empty(
+                (max_bs * num_draft_tokens,), dtype=torch.int32, device=device
+            )
+            self._verify_steps_buf = torch.arange(
+                num_draft_tokens, dtype=torch.int32, device=device
+            )
+        return True
 
     def _prepare_verify_plan(self, forward_batch: ForwardBatch) -> None:
         self._verify_plan = None
@@ -444,45 +470,16 @@ class GDPAttnBackend(MambaAttnBackendBase):
             or self.forward_metadata.retrieve_parent_token is not None
         ):
             return
-        num_draft_tokens = int(forward_batch.spec_info.draft_token_num)
-        batch = int(forward_batch.batch_size)
-        if batch <= 0 or num_draft_tokens <= 0 or batch > self._verify_max_bs:
+        num_draft_tokens = forward_batch.spec_info.draft_token_num
+        batch = forward_batch.batch_size
+        max_bs = self.verify_intermediate_state_indices.shape[0]
+        if batch <= 0 or num_draft_tokens <= 0 or batch > max_bs:
             return
         cache_indices = self.forward_metadata.mamba_cache_indices
         if cache_indices is None or cache_indices.shape[0] < batch:
             return
-
-        if (
-            self._verify_init_idx_buf is None
-            or num_draft_tokens > self._verify_max_draft_tokens
-        ):
-            if (
-                self._verify_buf_device.type == "cuda"
-                and torch.cuda.is_current_stream_capturing()
-            ):
-                return
-            device = self._verify_buf_device
-            max_bs = self._verify_max_bs
-            if self._verify_init_idx_buf is None:
-                self._verify_scratch_rows_buf = torch.empty(
-                    (max_bs,), dtype=torch.int32, device=device
-                )
-                self._verify_seed_dst_buf = torch.empty(
-                    (max_bs,), dtype=torch.int32, device=device
-                )
-                self._verify_init_idx_buf = torch.empty(
-                    (max_bs,), dtype=torch.int32, device=device
-                )
-                self._verify_neg_one = torch.tensor(
-                    -1, dtype=torch.int32, device=device
-                )
-            self._verify_ssm_idx_flat_buf = torch.empty(
-                (max_bs * num_draft_tokens,), dtype=torch.int32, device=device
-            )
-            self._verify_steps_buf = torch.arange(
-                num_draft_tokens, dtype=torch.int32, device=device
-            )
-            self._verify_max_draft_tokens = num_draft_tokens
+        if not self._ensure_verify_buffers(num_draft_tokens):
+            return
 
         slots = cache_indices[:batch]
         scratch_src = select_verify_intermediate_state_indices(
