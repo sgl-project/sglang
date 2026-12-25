@@ -62,6 +62,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> None:
         self._decode_runner = cuda_graph_runner
         self._graphs: Dict[Any, Any] = {}
+        self._replayed_graph_keys: set[ShapeKey] = set()
         self._outputs: Dict[Any, Any] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
@@ -424,13 +425,12 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             else empty_context()
         )
         with record_ctx:
-            self._capture_one(shape_key, forward_fn, capture_inputs, post_warmup_hook)
+            self._capture_one(shape_key, forward_fn, post_warmup_hook)
 
     def _capture_one(
         self,
         shape_key: ShapeKey,
         forward_fn: Callable[[], Any],
-        capture_inputs: Optional[Any] = None,
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         import torch_npu  # noqa: F401  (verifies NPU availability)
@@ -462,12 +462,23 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             graph,
             pool=self._pool,
             stream=self._capture_stream,
-            auto_dispatch_capture=True,
+            auto_dispatch_capture=(
+                # [NPU QSA block path] QSA updates lengths in place before replay,
+                # so capture can skip the setup for CPU calls to graph.update().
+                not self._uses_npu_qsa_block_path()
+            ),
         ):
             out = forward_fn()
 
         self._graphs[shape_key] = graph
+        self._replayed_graph_keys.discard(shape_key)
         self._outputs[shape_key] = out
+
+    def _uses_npu_qsa_block_path(self) -> bool:
+        """Check whether the full-attention backend uses the NPU QSA block path."""
+        backend = getattr(self._decode_runner, "attn_backend", None)
+        full_attention = getattr(backend, "full_attn_backend", backend)
+        return getattr(full_attention, "use_npu_qsa_block_path", False)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -483,7 +494,11 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         **kwargs,
     ) -> Any:
         runner = self._decode_runner
-        if runner is not None:
+        if runner is not None and (
+            # [NPU QSA block path] The Triton fast path writes this batch's lengths
+            # in place. The fallback fills the same buffers. Skip the CPU update.
+            not self._uses_npu_qsa_block_path()
+        ):
             from sglang.srt.speculative import (
                 multi_layer_eagle_draft_extend_cuda_graph_runner as multi_layer,
             )
@@ -577,8 +592,10 @@ class NPUCudaGraphBackend(BaseGraphBackend):
     ) -> Any:
         """Rebind seq_lens on the recorded NPU graph, then replay.
 
-        NPUGraph.update must complete before replay can consume the updated
-        KV lengths. Used when the model is not deepseek-nsa.
+        The first replay waits for host updates to avoid a startup race.
+        Later replays overlap host updates with device execution, whose
+        captured external events guard consumption of the updated KV lengths.
+        Used when the model is not deepseek-nsa.
 
         Two calling conventions:
         1. (legacy) seq_lens + attr_name + attr_type:
@@ -599,8 +616,14 @@ class NPUCudaGraphBackend(BaseGraphBackend):
         update_future = self._update_executor.submit(
             graph.update, cpu_update_input=cpu_update_input
         )
-        graph.replay()
-        update_future.result()
+        if shape_key not in self._replayed_graph_keys:
+            # Finish the host update before the first replay of this graph.
+            update_future.result()
+            graph.replay()
+            self._replayed_graph_keys.add(shape_key)
+        else:
+            graph.replay()
+            update_future.result()
 
         fence = self._device_module.Event()
         fence.record()
@@ -613,6 +636,7 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             self._rebind_fence.synchronize()
             self._rebind_fence = None
         self._graphs.clear()
+        self._replayed_graph_keys.clear()
         self._outputs.clear()
         self._pool = None
         self._decode_runner = None

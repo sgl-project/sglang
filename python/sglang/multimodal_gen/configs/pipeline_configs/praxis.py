@@ -62,7 +62,7 @@ def resolve_praxis_package(
     model_path: str, *, revision: str | None = None, config_only: bool = False
 ) -> Path:
     """Local directory of a policy package, downloading it from the Hub if needed."""
-    from sglang.multimodal_gen.runtime.utils.hf_diffusers_utils import (
+    from sglang.multimodal_gen.runtime.loader.weights.hub import (
         maybe_download_model,
     )
 

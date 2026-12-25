@@ -5,8 +5,8 @@ import hashlib
 import logging
 import time
 from collections import defaultdict
-from collections.abc import Collection
-from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
+from collections.abc import Callable, Collection
+from typing import TYPE_CHECKING, Any, Iterable, Optional, Protocol, runtime_checkable
 
 import msgspec
 import torch
@@ -37,6 +37,8 @@ from sglang.srt.model_executor.graph_memory_usage import (
 from sglang.srt.model_executor.graph_shared_output import GraphSharedOutput
 from sglang.srt.model_executor.hook_manager import register_forward_hooks
 from sglang.srt.model_executor.runner import (
+    BaseCudaGraphRunner,
+    BaseRunner,
     EagerRunner,
     PrefillCudaGraphRunner,
     get_batch_sizes_to_capture,
@@ -58,7 +60,6 @@ from sglang.srt.utils import get_available_gpu_memory, log_info_on_rank0
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang.srt.model_executor.runner.base_runner import BaseRunner
 
 logger = logging.getLogger(__name__)
 _deep_gemm_layout_memory_budget_initialized = False
@@ -437,6 +438,39 @@ def release_decode_cuda_graph(
     if decode_runner is not None and decode_runner is not eager_runner:
         decode_runner.backend.cleanup()
         current_platform.synchronize()
+
+
+@runtime_checkable
+class _CleanableGraphRunner(Protocol):
+    def cleanup(self) -> None: ...
+
+
+def release_graph_runners(
+    *, runners: Iterable[Optional[BaseRunner | _CleanableGraphRunner]]
+) -> int:
+    """Free the captured graphs of every graph runner in ``runners``, once each,
+    and return how many were freed. Eager and CPU runners hold none; anything
+    else is reported, not skipped silently."""
+    cleanups: dict[int, Callable[[], None]] = {}
+    for runner in runners:
+        if isinstance(runner, BaseCudaGraphRunner):
+            cleanups[id(runner)] = runner.backend.cleanup
+        elif isinstance(runner, _CleanableGraphRunner):
+            cleanups[id(runner)] = runner.cleanup
+        elif runner is not None and not isinstance(
+            runner, (BaseRunner, CPUGraphRunner)
+        ):
+            logger.warning(
+                "Not releasing graphs held by %s: not a graph runner",
+                type(runner).__name__,
+            )
+    if not cleanups:
+        return 0
+    current_platform.synchronize()
+    for cleanup in cleanups.values():
+        cleanup()
+    current_platform.synchronize()
+    return len(cleanups)
 
 
 def drop_elastic_cuda_graph_state(
