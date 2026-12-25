@@ -3,17 +3,38 @@
 # SPDX-License-Identifier: Apache-2.0
 from dataclasses import dataclass, field
 
-from sglang.multimodal_gen.configs.sample.sampling_params import SamplingParams
+from sglang.multimodal_gen.configs.sample.sampling_params import (
+    MissingSidePolicy,
+    SamplingParams,
+)
 from sglang.multimodal_gen.configs.sample.teacache import TeaCacheParams
+
+# VAE downsampling (8) times the DiT patch size (2)
+_ZIMAGE_SIZE_MULTIPLE = 16
 
 
 @dataclass
 class ZImageSamplingParams(SamplingParams):
+    _request_size_model_name = "Z-Image"
+    # InputValidationStage derives a missing side, so derive and align it here too.
+    _request_size_missing_side = MissingSidePolicy.FILL_16_9
+
     num_inference_steps: int = 50
     num_frames: int = 1
     negative_prompt: str = ""
     guidance_scale: float = 5.0
     cfg_normalization: float | bool = True
+
+    def _request_size_multiple(self, pipeline_config) -> int | None:
+        from sglang.multimodal_gen.configs.pipeline_configs.zimage import (
+            ZImagePipelineConfig,
+        )
+
+        # The native DiT cannot split an odd latent side into 2x2 patches. The
+        # diffusers backend keeps its own size handling.
+        if not isinstance(pipeline_config, ZImagePipelineConfig):
+            return None
+        return _ZIMAGE_SIZE_MULTIPLE
 
     def should_use_classifier_free_guidance(self) -> bool:
         if self.negative_prompt is None:

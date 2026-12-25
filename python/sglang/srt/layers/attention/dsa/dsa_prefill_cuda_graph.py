@@ -18,11 +18,12 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph impo
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
 )
-from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_hip
+from sglang.srt.utils import is_cuda, is_gfx1250_supported, is_hip, is_mlu
 from sglang.srt.utils.custom_op import register_custom_op
 
 _is_cuda = is_cuda()
 _is_hip = is_hip()
+_is_mlu = is_mlu()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 GRAPH_WEIGHTS_PROJ_LORA_ERROR = (
@@ -60,9 +61,40 @@ def pcg_dsa_indexer_prefill_split(
     #
     # A quantized activation tuple (x, x_s[, x_bf16]) cannot cross the custom-op
     # schema, so the call site passes its parts separately.
-    assert _is_cuda or _is_hip, (
-        "Internal error: DSA graph dispatch is only supported on CUDA and ROCm"
+    assert _is_cuda or _is_hip or _is_mlu, (
+        "Internal error: DSA graph dispatch is only supported on CUDA, ROCm, and MLU"
     )
+    forward_context = get_tc_piecewise_forward_context()
+    forward_batch = forward_context.forward_batch
+    indexer = forward_context.dsa_indexers[layer_id]
+    # Empty buffer encodes return_indices=False for graph dispatch.
+    return_indices = topk_result.numel() != 0
+
+    # DP padding can turn an idle rank into a nonempty EXTEND batch.
+    if _is_mlu and (
+        forward_batch.forward_mode.is_idle()
+        or x.numel() == 0
+        or getattr(forward_batch, "global_num_token_non_padded_cpu", None) == 0
+    ):
+        topk_result.fill_(-1)
+        return
+    metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+
+    if _is_mlu:
+        indexer._forward_mlu_indexer(
+            x=x,
+            q_lora=q_lora,
+            positions=positions,
+            forward_batch=forward_batch,
+            layer_id=layer_id,
+            metadata=metadata,
+            return_indices=return_indices,
+            topk_result=topk_result,
+        )
+        if return_indices:
+            topk_result[metadata.attn_metadata.query_len_sum :].fill_(-1)
+        return
+
     if _is_hip and not _is_gfx1250_supported:
         from sglang.kernels.ops.quantization.act_quant_tilelang import act_quant
     else:
@@ -70,15 +102,8 @@ def pcg_dsa_indexer_prefill_split(
     if x_s is not None:
         x = (x, x_s) if x_bf16 is None else (x, x_s, x_bf16)
 
-    forward_context = get_tc_piecewise_forward_context()
-    forward_batch = forward_context.forward_batch
-    indexer = forward_context.dsa_indexers[layer_id]
-    metadata = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
-
     extend_num_tokens = forward_batch.extend_num_tokens
     in_cp = forward_batch.attn_cp_metadata is not None
-    # Empty buffer encodes return_indices=False for graph dispatch.
-    return_indices = topk_result.numel() != 0
     k_only = not return_indices or (
         indexer._should_skip_logits_computation(forward_batch)
         and not indexer.dsa_enable_prefill_cp
@@ -110,20 +135,21 @@ def pcg_dsa_indexer_prefill_split(
             num_tokens=extend_num_tokens,
         )
         indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         return
 
     # Fused path stores K and computes q_fp8 + head gate in the
     # fused kernels, sliced to the unpadded count. Single stream: the split op is
     # captured, so the dual-stream overlap is disabled.
-    if indexer.use_dsa_indexer_fusion and not in_cp:
+    # The fused rope kernels index the cache with 1-D positions only.
+    if indexer.use_dsa_indexer_fusion and positions.ndim == 1 and not in_cp:
         q_fp8, weights = indexer._fused_q_prepare_and_store(
             x,
             q_lora,
@@ -135,13 +161,13 @@ def pcg_dsa_indexer_prefill_split(
             enable_dual_stream=False,
         )
         indexer._get_topk_ragged(
-            False,
             forward_batch,
             layer_id,
             q_fp8,
             weights,
             metadata,
             topk_result,
+            x=x,
         )
         return
 
@@ -154,7 +180,11 @@ def pcg_dsa_indexer_prefill_split(
     )
     from sglang.srt.layers.attention.dsa.dsa_indexer import Indexer
 
-    if (
+    if indexer.fp4_index_k:
+        from sglang.srt.layers.attention.dsa import dsa_indexer_hip
+
+        q_fp8, weights = dsa_indexer_hip.fp4_prefill_q(indexer, query, x)
+    elif (
         _is_cuda
         and indexer.bf16_head_gate
         and indexer.skip_rope
@@ -198,13 +228,13 @@ def pcg_dsa_indexer_prefill_split(
     if not return_indices:
         return
     indexer._get_topk_ragged(
-        False,
         forward_batch,
         layer_id,
         q_fp8 if in_cp else q_fp8[:extend_num_tokens],
         weights,
         metadata,
         topk_result,
+        x=x,
     )
     if is_interleave_extend(forward_batch):
         # Interleave BCG replays a bucket-sized local shard: the top-k rows

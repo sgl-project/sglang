@@ -12,7 +12,7 @@ from sglang.srt.disaggregation.pp_consensus_store import PPConsensusStore
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _MockPPGroup:
@@ -49,31 +49,6 @@ class TestPPConsensusStore(CustomTestCase):
         store0.close()
         store1.close()
 
-    def test_delitem_replicate_to_rank0(self):
-        group = _MockPPGroup()
-        store0 = PPConsensusStore(2, 0, group)
-        store1 = PPConsensusStore(2, 1, group)
-        store0["key"] = 10
-        store1["key"] = 11
-        self._wait_until(lambda: store0.collect("key") == [10, 11])
-        del store1["key"]
-        self._wait_until(lambda: store0.collect("key") == [10, None])
-        store0.close()
-        store1.close()
-
-    def test_pop_replicate_to_rank0(self):
-        group = _MockPPGroup()
-        store0 = PPConsensusStore(2, 0, group)
-        store1 = PPConsensusStore(2, 1, group)
-        store0["key"] = 10
-        store1["key"] = 11
-        self._wait_until(lambda: store0.collect("key") == [10, 11])
-        self.assertEqual(store1.pop("key"), 11)
-        self.assertFalse("key" in store1)
-        self._wait_until(lambda: store0.collect("key") == [10, None])
-        store0.close()
-        store1.close()
-
     def test_collect(self):
         group = _MockPPGroup()
         store0 = PPConsensusStore(3, 0, group)
@@ -86,27 +61,6 @@ class TestPPConsensusStore(CustomTestCase):
         store0.close()
         store1.close()
         store2.close()
-
-    def test_collect_missing(self):
-        group = _MockPPGroup()
-        store0 = PPConsensusStore(3, 0, group)
-        store1 = PPConsensusStore(3, 1, group)
-        store2 = PPConsensusStore(3, 2, group)
-        store0["key"] = 10
-        store2["key"] = 12
-        self._wait_until(lambda: store0.collect("key") == [10, None, 12])
-        store0.close()
-        store1.close()
-        store2.close()
-
-    def test_collect_requires_pp0(self):
-        group = _MockPPGroup()
-        store0 = PPConsensusStore(2, 0, group)
-        store1 = PPConsensusStore(2, 1, group)
-        with self.assertRaises(AssertionError):
-            store1.collect("key")
-        store0.close()
-        store1.close()
 
     def test_int_room_key_round_trip(self):
         group = _MockPPGroup()

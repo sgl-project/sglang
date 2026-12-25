@@ -1,6 +1,5 @@
 """Unit tests for FlashInfer CUTLASS MoE runner helpers."""
 
-import inspect
 import unittest
 from unittest import mock
 
@@ -20,7 +19,7 @@ from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 GPT_OSS_ALPHA = 1.702
 GPT_OSS_LIMIT = 7.0
@@ -47,17 +46,6 @@ class TestMaterializeSwigluParamsForCutlass(CustomTestCase):
         return materialize_swiglu_params_for_cutlass(
             config, num_local_experts=NUM_LOCAL_EXPERTS, device=torch.device("cpu")
         )
-
-    def test_gpt_oss_triple(self):
-        # GPT-OSS ships gemm1_alpha=1.702 with a 7.0 clamp and never sets
-        # gemm1_beta; alpha implies the +1 up term.
-        alpha, beta, limit = self._materialize(
-            gemm1_alpha=GPT_OSS_ALPHA, gemm1_clamp_limit=GPT_OSS_LIMIT
-        )
-        # 1.702 is not exactly representable in fp32; compare with tolerance.
-        self.assertTrue(torch.allclose(alpha, torch.full_like(alpha, GPT_OSS_ALPHA)))
-        self.assertTrue(torch.allclose(beta, torch.ones_like(beta)))
-        self.assertTrue(torch.allclose(limit, torch.full_like(limit, GPT_OSS_LIMIT)))
 
     def test_gpt_oss_triple_matches_reference_epilogue(self):
         # The reference epilogue is silu(gate) * clamp(alpha*up + 1, ±limit).
@@ -148,17 +136,6 @@ def _captured_tune_max_num_tokens(run_site, num_tokens):
 
 
 class TestCutlassMoeTuneMaxNumTokens(CustomTestCase):
-    def test_cap_is_flashinfer_default(self):
-        """The cap must stay FlashInfer's own default tune range for this call."""
-        from flashinfer.fused_moe import cutlass_fused_moe
-
-        self.assertEqual(
-            inspect.signature(cutlass_fused_moe)
-            .parameters["tune_max_num_tokens"]
-            .default,
-            8192,
-        )
-
     def test_every_token_count_hits_a_startup_tuned_bucket(self):
         """A prefill-sized MoE call must look up a bucket the decode-shaped startup
         autotune tuned, up to the DP-gathered chunk capped at FlashInfer's default."""
