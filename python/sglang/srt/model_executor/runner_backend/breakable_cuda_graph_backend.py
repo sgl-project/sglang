@@ -18,6 +18,7 @@ No torch.compile.
 
 from __future__ import annotations
 
+import dataclasses
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
@@ -264,6 +265,25 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return {key: min(cap, t.shape[0]) for key, t in output.tensors.items()}
         if isinstance(output, (list, tuple)):
             return type(output)(self._output_rows(o, cap) for o in output)
+        if dataclasses.is_dataclass(output) and not isinstance(output, type):
+            return {
+                f.name: self._output_rows(getattr(output, f.name), cap)
+                for f in dataclasses.fields(output)
+                if getattr(output, f.name) is not None
+                and (
+                    (
+                        torch.is_tensor(getattr(output, f.name))
+                        and getattr(output, f.name).ndim >= 1
+                    )
+                    or isinstance(
+                        getattr(output, f.name), (list, tuple, PPProxyTensors)
+                    )
+                    or (
+                        dataclasses.is_dataclass(getattr(output, f.name))
+                        and not isinstance(getattr(output, f.name), type)
+                    )
+                )
+            }
         return cap
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
@@ -271,6 +291,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         if output is None:
             return None
         if torch.is_tensor(output):
+            if output.ndim == 0:
+                return output.clone()
             return output.new_empty((size, *output.shape[1:]))
         if isinstance(output, PPProxyTensors):
             return PPProxyTensors(
@@ -283,13 +305,26 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return tuple(self._alloc_full_buffer(o, size) for o in output)
         if isinstance(output, list):
             return [self._alloc_full_buffer(o, size) for o in output]
+        if dataclasses.is_dataclass(output) and not isinstance(output, type):
+            kwargs = {}
+            for f in dataclasses.fields(output):
+                val = getattr(output, f.name)
+                if (
+                    torch.is_tensor(val)
+                    or isinstance(val, (tuple, list, PPProxyTensors))
+                    or (dataclasses.is_dataclass(val) and not isinstance(val, type))
+                ):
+                    kwargs[f.name] = self._alloc_full_buffer(val, size)
+                else:
+                    kwargs[f.name] = val
+            return type(output)(**kwargs)
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _slice_output(self, output: Any, num_tokens: Any) -> Any:
         if output is None:
             return None
         if torch.is_tensor(output):
-            return output[:num_tokens]
+            return output if output.ndim == 0 else output[:num_tokens]
         if isinstance(output, PPProxyTensors):
             if isinstance(num_tokens, int):
                 num_tokens = dict.fromkeys(output.tensors, num_tokens)
@@ -302,6 +337,24 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return type(output)(
                 self._slice_output(item, rows) for item, rows in zip(output, num_tokens)
             )
+        if dataclasses.is_dataclass(output) and not isinstance(output, type):
+            kwargs = {}
+            for f in dataclasses.fields(output):
+                val = getattr(output, f.name)
+                if (
+                    torch.is_tensor(val)
+                    or isinstance(val, (tuple, list, PPProxyTensors))
+                    or (dataclasses.is_dataclass(val) and not isinstance(val, type))
+                ):
+                    rows = (
+                        num_tokens.get(f.name, num_tokens)
+                        if isinstance(num_tokens, dict)
+                        else num_tokens
+                    )
+                    kwargs[f.name] = self._slice_output(val, rows)
+                else:
+                    kwargs[f.name] = val
+            return type(output)(**kwargs)
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _copy_output_to_buffer(
@@ -315,7 +368,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 f"{type(output)} vs {type(output_buffer)}"
             )
         if torch.is_tensor(output) and torch.is_tensor(output_buffer):
-            output_buffer[:num_tokens].copy_(output[:num_tokens])
+            if output.ndim == 0:
+                output_buffer.copy_(output)
+            else:
+                output_buffer[:num_tokens].copy_(output[:num_tokens])
             return
         if isinstance(output, PPProxyTensors) and isinstance(
             output_buffer, PPProxyTensors
@@ -344,6 +400,28 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 num_tokens = [num_tokens] * len(output)
             for item, buffer, rows in zip(output, output_buffer, num_tokens):
                 self._copy_output_to_buffer(item, buffer, rows)
+            return
+        if (
+            dataclasses.is_dataclass(output)
+            and dataclasses.is_dataclass(output_buffer)
+            and type(output) is type(output_buffer)
+        ):
+            for f in dataclasses.fields(output):
+                val = getattr(output, f.name)
+                buf = getattr(output_buffer, f.name)
+                if val is None and buf is None:
+                    continue
+                if (
+                    torch.is_tensor(val)
+                    or isinstance(val, (tuple, list, PPProxyTensors))
+                    or (dataclasses.is_dataclass(val) and not isinstance(val, type))
+                ):
+                    rows = (
+                        num_tokens.get(f.name, num_tokens)
+                        if isinstance(num_tokens, dict)
+                        else num_tokens
+                    )
+                    self._copy_output_to_buffer(val, buf, rows)
             return
         raise TypeError(
             "Unsupported BCG output buffer pair: "

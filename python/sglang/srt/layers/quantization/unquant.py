@@ -1466,8 +1466,48 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             if layer.moe_runner_config.is_gated
             else intermediate_size_per_partition
         )
+        # Universal Ascend NPU DDR->HBM Tiered Expert Cache (Ascend 950PR/950DT):
+        # When enabled via SGLANG_NPU_EXPERT_CACHE_SLOTS, allocate backing expert
+        # weights in Host DDR (pinned when RAM allows) so hot experts reside in
+        # a per-layer HBM cache with 2-Hop async lookahead & ACLGraph support.
+        npu_hbm_slots = 0
+        npu_pin_host = False
+        if _is_npu and params_dtype in (torch.float16, torch.bfloat16):
+            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                get_npu_expert_cache_slots,
+                should_pin_npu_expert_weights,
+            )
+
+            npu_hbm_slots = get_npu_expert_cache_slots(
+                num_experts=num_experts,
+                hidden_size=hidden_size,
+                inter_size=intermediate_size_per_partition,
+                dtype_bytes=2,
+            )
+            if npu_hbm_slots > 0:
+                npu_pin_host = should_pin_npu_expert_weights()
+        layer._npu_expert_cache_slots = npu_hbm_slots
+
         w13_weight_n, w13_weight_k = (w13_up_dim, hidden_size)
-        if getattr(layer, "_has_host_backed_weights", False):
+        if npu_hbm_slots > 0:
+            try:
+                w13_weight_data = torch.empty(
+                    num_experts,
+                    w13_weight_n,
+                    w13_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                    pin_memory=npu_pin_host,
+                )
+            except Exception:
+                w13_weight_data = torch.empty(
+                    num_experts,
+                    w13_weight_n,
+                    w13_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                )
+        elif getattr(layer, "_has_host_backed_weights", False):
             w13_weight_data = allocate_host_backed_weight(
                 layer,
                 "w13_weight",
@@ -1499,7 +1539,25 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             hidden_size,
             intermediate_size_per_partition,
         )
-        if getattr(layer, "_has_host_backed_weights", False):
+        if npu_hbm_slots > 0:
+            try:
+                w2_weight_data = torch.empty(
+                    num_experts,
+                    w2_weight_n,
+                    w2_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                    pin_memory=npu_pin_host,
+                )
+            except Exception:
+                w2_weight_data = torch.empty(
+                    num_experts,
+                    w2_weight_n,
+                    w2_weight_k,
+                    dtype=params_dtype,
+                    device="cpu",
+                )
+        elif getattr(layer, "_has_host_backed_weights", False):
             w2_weight_data = allocate_host_backed_weight(
                 layer,
                 "w2_weight",
@@ -1527,6 +1585,23 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             set_weight_attrs(w2_weight_bias, extra_weight_attrs)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if _is_npu and getattr(layer, "_npu_expert_cache_slots", 0) > 0:
+            from sglang.srt.hardware_backend.npu.npu_expert_cache import (
+                get_npu_expert_cache_controller,
+            )
+
+            ctrl = get_npu_expert_cache_controller()
+            lid = getattr(layer, "layer_id", len(ctrl.layers))
+            dev = torch.device("npu", torch.npu.current_device())
+            layer._npu_expert_cache = ctrl.register_layer(
+                layer_id=lid,
+                host_w13=layer.w13_weight.data,
+                host_w2=layer.w2_weight.data,
+                hbm_slots=layer._npu_expert_cache_slots,
+                device=dev,
+            )
+            return
+
         if (
             aiter_unquantized_moe_preshuffle_enabled()
             and self._aiter_ck_moe_supported(layer)
