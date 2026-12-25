@@ -90,7 +90,6 @@ class TritonGDNKernel(LinearAttnKernelBase):
 
     supports_packed_decode: bool = not is_cpu() and not is_npu()
     supports_strided_target_verify_qkv: bool = True
-    supports_fused_raw_qk_prefill: bool = True
     # The shared chunk kernel writes the fp32 track snapshot; without it, prefix-cache
     # checkpoints fall back to the per-chunk states, rounded to the activation dtype.
     supports_track_state_snapshot: bool = not is_cpu() and not is_npu() and not is_xpu()
@@ -105,6 +104,12 @@ class TritonGDNKernel(LinearAttnKernelBase):
     # Per-instance pin for uses_state_checkpoints; None follows the flag. The base class
     # declares a plain attribute that callers and tests assign or patch on an instance.
     _uses_state_checkpoints_override: Optional[bool] = None
+
+    @property
+    def supports_fused_raw_qk_prefill(self) -> bool:
+        # The gfx950 Gluon chunk prefill (opt-in) normalizes q/k in-kernel and writes the
+        # packed checkpoints; the fused producer's normalized q/k go to the FLA kernel.
+        return not _gfx950_gdn_prefill_enabled()
 
     @property
     def uses_state_checkpoints(self) -> bool:

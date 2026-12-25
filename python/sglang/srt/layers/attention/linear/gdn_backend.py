@@ -1524,6 +1524,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         return metadata.prefill_state_staging
 
+    @staticmethod
+    def _prefill_has_initial_state(forward_batch: ForwardBatch) -> torch.Tensor:
+        """Per row: whether the conv resumes from the stored state."""
+        has_initial_state = forward_batch.extend_prefix_lens > 0
+        retained = getattr(forward_batch, "retained_recurrent_state", None)
+        if retained is not None:
+            has_initial_state = has_initial_state | retained
+        return has_initial_state
+
     def _convolve_prefill(
         self,
         layer: RadixLinearAttention,
@@ -1540,17 +1549,13 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if not conv_states.is_contiguous() and not is_cpu()
             else causal_conv1d_fn
         )
-        has_initial_state = forward_batch.extend_prefix_lens > 0
-        retained = getattr(forward_batch, "retained_recurrent_state", None)
-        if retained is not None:
-            has_initial_state = has_initial_state | retained
         return conv_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
             layer.bias,
             activation=layer.activation,
             conv_states=conv_states,
-            has_initial_state=has_initial_state,
+            has_initial_state=self._prefill_has_initial_state(forward_batch),
             cache_indices=cache_indices,
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
@@ -1597,7 +1602,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             forward_metadata.query_start_loc,
             forward_batch.extend_seq_lens_cpu,
             cache_indices,
-            forward_batch.extend_prefix_lens > 0,
+            self._prefill_has_initial_state(forward_batch),
             layer.A_log,
             a,
             b,

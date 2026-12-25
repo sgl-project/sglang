@@ -88,6 +88,8 @@ def _load_aiter_flydsl_gdn():
 class FlyDSLGDNKernel(TritonGDNKernel):
     """GDN prefill via AITER FlyDSL. Decode and verify stay on Triton."""
 
+    # The Qwen3.8 fused producer's normalized q/k are not validated with these kernels.
+    supports_fused_raw_qk_prefill: bool = False
     _logged_triton_fallback = False
     _indices_batch = None
 
