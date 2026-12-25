@@ -392,7 +392,7 @@ class TestHybridDraftHeterogeneousTp(CustomTestCase):
                         )
                         self.assertEqual(manager.blocks, [])
 
-    def test_invalid_draft_layout_returns_failure_from_futures(self):
+    def test_invalid_draft_layout_fails_before_any_copy(self):
         publish(ServerArgs(model_path="dummy"), role="tokenizer")
         self.addCleanup(reset_context)
         manager = _tp2_hybrid_sender(hybrid=True)

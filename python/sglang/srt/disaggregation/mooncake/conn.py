@@ -2476,7 +2476,12 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
         decode_page_indices = dst_kv_indices.reshape(-1, 1).astype(np.int64)
         tokens_per_page = np.arange(page_size, dtype=np.int64).reshape(1, -1)
 
-        def process_layer_tp_aware(src_entry, dst_entry, src_item_len, dst_item_len):
+        # Ranges depend only on the item lengths, so each distinct pair is built
+        # and checked once (the dense path has one) before any entry is sent.
+        slice_ranges_by_lens = {}
+        for src_item_len, dst_item_len in dict.fromkeys(
+            params[2:] for params in layer_params
+        ):
             src_head_len = _kv_head_width(src_item_len, page_size, src_heads_per_rank)
             if src_head_len <= 0 or src_head_len != _kv_head_width(
                 dst_item_len, page_size, dst_heads_per_rank
@@ -2505,8 +2510,6 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             src_slice_offsets = (
                 prefill_page_indices * src_item_len + src_token_slot_offsets
             ).reshape(-1)
-            if not src_slice_offsets.size:
-                return 0
             dst_slice_offsets = (
                 decode_page_indices * dst_item_len + dst_token_slot_offsets
             ).reshape(-1)
@@ -2514,6 +2517,9 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             slice_ranges[:, 0] = src_slice_offsets
             slice_ranges[:, 1] = dst_slice_offsets
             slice_ranges[:, 2] = transfer_len
+            slice_ranges_by_lens[src_item_len, dst_item_len] = slice_ranges
+
+        def process_layer_tp_aware(src_entry: int, dst_entry: int, slice_ranges) -> int:
             return self._transfer_copies(
                 peer,
                 [
@@ -2526,8 +2532,13 @@ class MooncakeKVManager(StagingManagerMixin, CommonKVManager):
             )
 
         futures = [
-            executor.submit(process_layer_tp_aware, *entry_params)
-            for entry_params in layer_params
+            executor.submit(
+                process_layer_tp_aware,
+                src_entry,
+                dst_entry,
+                slice_ranges_by_lens[src_item_len, dst_item_len],
+            )
+            for src_entry, dst_entry, src_item_len, dst_item_len in layer_params
         ]
 
         return self._await_transfer_futures(futures)
