@@ -111,6 +111,41 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts, n, k):
     assert torch.equal(run()[local], out[local])
 
 
+def test_expert_gemm_batch_invariant(monkeypatch):
+    """Under deterministic inference the experts take one tile and K order at every
+    batch size: a token's rows are bitwise the same alone and among 299 others
+    (MXFP8; NVFP4's FP32 sums are exact in any order)."""
+    from sglang.kernels.ops.moe import inkling2_experts_hip as experts_hip
+    from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
+
+    monkeypatch.setattr(experts_hip, "is_batch_invariant_mode_enabled", lambda: True)
+    torch.manual_seed(0)
+    tokens, nexp, num_experts, n, k, top_k = 300, 16, 64, 512, 1024, 8
+    w = (torch.randn(nexp, n, k, device="cuda") * 8).to(torch.float8_e4m3fn)
+    s = torch.randint(120, 130, (nexp, n, k // 32), device="cuda", dtype=torch.uint8)
+    xq = experts_sm90.fake_quantize_mxfp8(
+        torch.randn(tokens, k, device="cuda", dtype=torch.bfloat16) * 2
+    )
+    ids = torch.stack(
+        [torch.randperm(num_experts, device="cuda")[:top_k] for _ in range(tokens)]
+    ).int()
+    ids[0] = torch.arange(nexp, nexp + top_k)  # the token's experts are all local
+
+    def run(batch):
+        rows = batch * top_k
+        cfg = experts_hip.default_config(rows, num_experts)
+        route = experts_hip.route(
+            ids[:batch].flatten(), nexp, nexp, num_experts, block_m=cfg.bm
+        )
+        partials = experts_hip.expert_gemm(
+            xq[:batch], w, s, route, n, top_k, torch.float32, rows,
+            num_experts=num_experts,
+        )  # fmt: skip
+        return _sum_splits(partials, torch.float32)[:top_k]
+
+    assert torch.equal(run(1), run(tokens))
+
+
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize("tokens", [1, 40])
 def test_consumers_sum_split_k_partials(fmt, tokens):
