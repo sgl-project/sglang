@@ -64,6 +64,45 @@ def _head_gate_kernel(
         tl.store(out_ptr + offs_m * stride_om + h, s * scale, mask=mask_m)
 
 
+# SGLANG_OPT_H26_HEAD_GATE_UNROLL=1: the same kernel with K a constexpr and the K loop fully unrolled, so
+# every weight / activation load of a program is issued up front instead of one dependent load per
+# iteration (the rolled loop is load-latency bound: ~6.5 us for 32 programs x 8 iterations). The
+# arithmetic (acc += x * w in the same k0 order, then tl.sum) is unchanged: bit-exact with the rolled kernel.
+H26_UNROLL = os.environ.get("SGLANG_OPT_H26_HEAD_GATE_UNROLL", "0").strip() not in ("", "0")
+
+
+@triton.jit
+def _head_gate_kernel_unrolled(
+    x_ptr,
+    w_ptr,
+    out_ptr,
+    M,
+    stride_xm,
+    stride_wn,
+    stride_om,
+    scale,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    h = tl.program_id(0)
+    offs_m = tl.arange(0, BLOCK_M)
+    mask_m = offs_m < M
+    acc = tl.zeros((BLOCK_M, BLOCK_K), dtype=tl.float32)
+    for k0 in tl.static_range(0, K, BLOCK_K):
+        offs_k = k0 + tl.arange(0, BLOCK_K)
+        mask_k = offs_k < K
+        w = tl.load(w_ptr + h * stride_wn + offs_k, mask=mask_k, other=0.0)
+        x = tl.load(
+            x_ptr + offs_m[:, None] * stride_xm + offs_k[None, :],
+            mask=mask_m[:, None] & mask_k[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        acc += x * w[None, :].to(tl.float32)
+    s = tl.sum(acc, axis=1)
+    tl.store(out_ptr + offs_m * stride_om + h, s * scale, mask=mask_m)
+
+
 def fused_head_gate(x: torch.Tensor, weight: torch.Tensor, scale: float) -> torch.Tensor:
     """``(x.float() @ weight.float().T) * scale`` for x [M, K] (BF16/FP32), weight [N, K] FP32."""
     assert x.dim() == 2 and weight.dim() == 2 and x.shape[1] == weight.shape[1]
@@ -76,6 +115,22 @@ def fused_head_gate(x: torch.Tensor, weight: torch.Tensor, scale: float) -> torc
         return out
     block_m = max(1, triton.next_power_of_2(m))
     hpp = 1
+    if H26_UNROLL and k <= 8192:
+        _head_gate_kernel_unrolled[(n,)](
+            x,
+            w,
+            out,
+            m,
+            x.stride(0),
+            w.stride(0),
+            out.stride(0),
+            float(scale),
+            K=k,
+            BLOCK_M=block_m,
+            BLOCK_K=512 if block_m <= 8 else 256,
+            num_warps=4,
+        )
+        return out
     _head_gate_kernel[(n // hpp,)](
         x,
         w,
