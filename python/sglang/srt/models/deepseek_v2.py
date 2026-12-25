@@ -891,11 +891,8 @@ class DeepseekV2MoE(nn.Module):
             serves_fused_mxfp4=serves_fused_mxfp4,
             prefix=add_prefix("experts", prefix),
             uses_expert_location=uses_expert_location,
-            # Not Qwen3.5-specific: any block-FP8 FusedMoE layer may defer finalize.
-            enable_qwen35_fp8_deferred_finalize=(
-                envs.SGLANG_ENABLE_MOE_DEFERRED_FINALIZE.get()
-                and self.is_mistral_large_4
-            ),
+            # Mistral Large 4 can use the Qwen3.5 block-FP8 finalize path.
+            enable_qwen35_fp8_deferred_finalize=self.is_mistral_large_4,
         )
 
         if self.is_hash and not (is_nextn and is_deepseek_v4):
@@ -4011,8 +4008,10 @@ class DeepseekV2ForCausalLM(nn.Module, DeepseekV2WeightLoaderMixin):
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        from sglang.srt.platforms import current_platform
+
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):
