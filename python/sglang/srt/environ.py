@@ -2645,6 +2645,7 @@ class Envs:
     # ===================================================================
     SGLANG_OPT_USE_BF16_ROUTER_GEMM = EnvBool(True)
     SGLANG_OPT_USE_MINIMAX_DENSE_SPARSE_DECODE = EnvBool(False)
+    # Disables fmha_sm100 only. SAIL uses its own independent switch below.
     SGLANG_DISABLE_MSA = EnvBool(False)
     SGLANG_OPT_USE_MSA_DECODE_UNDER_GRAPH = EnvBool(False)
     # Kill switch for the derived fp8 attention-GEMM mode (m3_fp8_attn_gemm_enabled):
@@ -2653,6 +2654,13 @@ class Envs:
     SGLANG_DISABLE_M3_FP8_ATTN_GEMM = EnvBool(False)
     # Vision tokens per block in the ViT MLP and projector; <= 0 runs all at once.
     SGLANG_MINIMAX_VIT_TOKEN_BLOCK = EnvInt(32768)
+    # Set to 0 to disable msa_for_sail, including FP8 index-cache allocation.
+    SGLANG_SAIL_MINIMAX_M3_MSA = EnvBool(True)
+    SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_MEM_BUDGET_MB = EnvInt(256)
+    SGLANG_SAIL_MINIMAX_M3_MSA_ATTEND = EnvBool(True)
+    # None selects the device default (enabled on SM89+).
+    SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_FP8 = EnvBool(None)
+    SGLANG_SAIL_MINIMAX_M3_MSA_INDEXER_SCORE_BF16 = EnvBool(None)
     # MiniMax-M3 MXFP8 MoE experimental fusion toggles (default off; A/B only).
     SGLANG_MINIMAX_M3_FUSED_SWIGLU_MXFP8 = EnvBool(False)
     SGLANG_MINIMAX_M3_FUSED_MOE_COMBINE = EnvBool(False)

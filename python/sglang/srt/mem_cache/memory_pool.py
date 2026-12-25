@@ -121,6 +121,7 @@ from sglang.srt.utils.device import get_device_sm
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
+    from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.managers.cache_controller import LayerDoneCounter
     from sglang.srt.managers.req import Req
     from sglang.srt.mem_cache.device_pool_info import DevicePoolInfo, MHABufferInfo
@@ -7287,9 +7288,29 @@ class MHATokenToKOnlyPool(KVCache):
 
 
 def get_minimax_sparse_index_dtype(
-    *, fp8_attn_gemm: bool, kv_cache_dtype: torch.dtype, model_dtype: torch.dtype
+    *,
+    fp8_attn_gemm: bool,
+    kv_cache_dtype: torch.dtype,
+    model_dtype: torch.dtype,
+    model_config: Optional[ModelConfig] = None,
+    page_size: Optional[int] = None,
 ) -> torch.dtype:
     """Return the index-K cache dtype; the pool's cell-size estimate must match it."""
+    if current_platform.is_sail():
+        # FP8 index K requires a compatible MSA model and pool layout.
+        if model_config is None or page_size is None:
+            return model_dtype
+        from sglang.srt.hardware_backend.sail.attention.msa import (
+            get_sail_msa_index_dtype,
+        )
+
+        return get_sail_msa_index_dtype(
+            model_config,
+            page_size=page_size,
+            main_dtype=kv_cache_dtype,
+            model_dtype=model_dtype,
+        )
+
     # fp8 attn-GEMM mode runs the indexer GEMMs in fp8 too. On Hopper, fp8_e4m3 KV
     # also stores the index K in fp8 for the fp16-widened Triton decode; elsewhere
     # plain fp8 KV keeps the index K in the model dtype.

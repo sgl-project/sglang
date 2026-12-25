@@ -143,6 +143,7 @@ class TestPPUCISuite(unittest.TestCase):
                 "core/test_basic_sanity.py",
                 "core/test_basic_sanity_eagle3.py",
                 "core/test_basic_sanity_dflash.py",
+                "kernels/ops/attention/test_sail_minimax_msa_kernels.py",
                 "ppu/test_sail_attention_backends.py",
             },
             paths,
@@ -165,7 +166,10 @@ class TestPPUCISuite(unittest.TestCase):
         registrations = registry.collect_tests(
             registry.registered_test_files(str(REPO))
         )
-        self.assertEqual(runner.NIGHTLY_SUITES[ppu], ["nightly-test-1-gpu-ppu"])
+        self.assertEqual(
+            runner.NIGHTLY_SUITES[ppu],
+            ["nightly-test-1-gpu-ppu", "nightly-test-8-gpu-ppu"],
+        )
         moe_files = {
             "ppu/test_sail_qwen3_30b_a3b_bf16.py",
             "ppu/test_sail_qwen3_30b_a3b_fp8.py",
@@ -183,6 +187,12 @@ class TestPPUCISuite(unittest.TestCase):
 
         self.assertEqual(rel(pr_enabled) & moe_files, set())
         self.assertLessEqual(moe_files, rel(nightly_enabled))
+        msa_enabled, _ = runner.filter_tests(
+            registrations, ppu, ["nightly-test-8-gpu-ppu"]
+        )
+        msa = "ppu/test_sail_minimax_m31_flash.py"
+        self.assertIn(msa, rel(msa_enabled))
+        self.assertNotIn(msa, rel(pr_enabled) | rel(nightly_enabled))
 
 
 class TestPPURunnerGuard(unittest.TestCase):
