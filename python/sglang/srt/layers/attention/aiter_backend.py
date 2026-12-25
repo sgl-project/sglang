@@ -2414,7 +2414,7 @@ class AiterAttnBackend(AttentionBackend):
             self.forward_metadata.qo_indptr[:bs0],
             cu_k,
             self.forward_metadata.max_q_len,
-            int(self.forward_metadata.max_kv_len),
+            int(self.forward_metadata.batch_max_kv_len),
             softmax_scale=layer.scaling,
             causal=True,
             **self._fp8_prefill_out_args(forward_batch, layer, q_fp8.shape[0]),
@@ -5984,7 +5984,7 @@ class AiterAttnBackend(AttentionBackend):
                 and self.kv_cache_dtype == fp8_dtype
                 and not self.kv_cache_is_vectorized_5d
                 and not self.use_sliding_window_kv_pool
-                and self.forward_metadata.max_kv_len is not None
+                and self.forward_metadata.batch_max_kv_len is not None
             ):
                 o = self._forward_extend_fp8_asm_gqa_repeat(
                     q, layer, forward_batch, gqa_repeat, bs0, k_descale, v_descale

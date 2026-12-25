@@ -27,6 +27,7 @@ if _RUNNABLE:
     )
     from sglang.srt.layers.attention.aiter_backend import (
         AiterAttnBackend,
+        ForwardMetadata,
         _aiter_fp8_asm_gqa_repeat,
     )
 
@@ -45,6 +46,20 @@ class _FakeKVPool:
 
     def get_key_buffer(self, _layer_id):
         return self.k_cache
+
+
+def _prefill_metadata(
+    qo_indptr, max_q_len, batch_max_kv_len, kv_indptr=None, kv_indices=None
+):
+    # The real dataclass, so a renamed field fails here and not in a server.
+    return ForwardMetadata(
+        kv_indptr=kv_indptr,
+        kv_indices=kv_indices,
+        qo_indptr=qo_indptr,
+        kv_last_page_len=None,
+        max_q_len=max_q_len,
+        batch_max_kv_len=batch_max_kv_len,
+    )
 
 
 @unittest.skipUnless(_RUNNABLE, "requires HIP with AITER unified attention")
@@ -386,10 +401,8 @@ class TestAiterFP8AsmPrefillGQARepeat(CustomTestCase):
         # path must read the batch's own qo_indptr.
         backend.qo_indptr = torch.zeros_like(cu(extend_lens))
         backend.token_to_kv_pool = _FakeKVPool(k_cache, v_cache)
-        backend.forward_metadata = SimpleNamespace(
-            qo_indptr=cu(extend_lens),
-            max_q_len=max(extend_lens),
-            max_kv_len=max(seq_lens),
+        backend.forward_metadata = _prefill_metadata(
+            cu(extend_lens), max(extend_lens), max(seq_lens)
         )
         layer = SimpleNamespace(
             layer_id=0,
@@ -495,10 +508,10 @@ class TestAiterFP8AsmPrefillGQARepeat(CustomTestCase):
         backend.input_dtype = torch.bfloat16
         backend.q_scale = backend.k_scale = torch.ones(1, device=device)
         backend.token_to_kv_pool = _FakeKVPool(cache, cache)
-        backend.forward_metadata = SimpleNamespace(
-            qo_indptr=torch.tensor([0, num_tokens], dtype=torch.int32, device=device),
-            max_q_len=num_tokens,
-            max_kv_len=num_tokens,
+        backend.forward_metadata = _prefill_metadata(
+            torch.tensor([0, num_tokens], dtype=torch.int32, device=device),
+            num_tokens,
+            num_tokens,
         )
         layer = SimpleNamespace(
             layer_id=0,
