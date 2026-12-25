@@ -33,6 +33,7 @@ _KITS = (
 
 
 class _Core(Eagle3Base):
+    extra_args = ("--warmups", "speculative_sampling")
     env_overrides = (
         (envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY, 1),
         (envs.SGLANG_ENABLE_GRAPH_POOL_BORROW, 1),

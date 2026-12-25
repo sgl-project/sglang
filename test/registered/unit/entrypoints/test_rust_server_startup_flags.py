@@ -36,6 +36,7 @@ class _FakeListener:
         self.api_key = api_key
         self.status = status
         self.hang = hang
+        self.response = {"text": ""}
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -59,7 +60,7 @@ class _FakeListener:
                 owner.generated.append(body)
                 if owner.hang:
                     time.sleep(5)
-                self._reply(owner.status, b'{"text": ""}')
+                self._reply(owner.status, json.dumps(owner.response).encode())
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.httpd.server_address[1]
@@ -180,6 +181,25 @@ def test_warmups_run_through_the_listener_before_health_is_released(
     # Health is released only after every warmup request was answered.
     assert sent_before_release == [2]
     fail_startup.assert_not_called()
+
+
+@pytest.mark.parametrize("target_only", [1, 2])
+def test_speculative_warmup_requires_draft_verification(listener, target_only):
+    """Target-only rounds count as verify steps but cannot establish readiness."""
+    listener.response["meta_info"] = {
+        "spec_verify_ct": 2,
+        "spec_target_only_ct": target_only,
+    }
+    with envs.SGLANG_RUST_SERVER.override(True):
+        server, fail = _launch(listener.port, warmups="speculative_sampling")
+
+    assert len(listener.generated) == 1
+    if target_only == 2:
+        fail.assert_called_once()
+        server.return_value.finish_custom_warmups.assert_not_called()
+    else:
+        fail.assert_not_called()
+        server.return_value.finish_custom_warmups.assert_called_once_with()
 
 
 @pytest.mark.parametrize(

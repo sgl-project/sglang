@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import TYPE_CHECKING, List
 
@@ -8,7 +9,9 @@ import tqdm
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints.warmups.unlimited_ocr_v2 import unlimited_ocr_v2_warmup
+from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
@@ -44,6 +47,51 @@ async def execute_warmups(
             continue
         logger.info(f"Running warmup {warmup_name}")
         await _warmup_registry[warmup_name](disaggregation_mode, tokenizer_manager)
+
+
+@warmup("speculative_sampling", rust_server=True)
+async def speculative_sampling(
+    disaggregation_mode: str, tokenizer_manager: TokenizerManager
+):
+    """Exercise non-greedy draft verification before accepting traffic."""
+    if disaggregation_mode != "null":
+        raise ValueError(
+            "speculative_sampling warmup requires colocated prefill and decode"
+        )
+
+    # Each Rust listener warms its own rank. In Python, route explicitly so
+    # the load balancer cannot send multiple probes to the same worker.
+    ranks = 1 if envs.SGLANG_RUST_SERVER.get() else get_parallel().num_dp_ranks
+
+    async def warm_rank(rank: int):
+        req = GenerateReqInput(
+            input_ids=[10, 11, 12],
+            routed_dp_rank=rank if ranks > 1 else None,
+            sampling_params={
+                "temperature": 0.6,
+                "top_k": 20,
+                "top_p": 0.95,
+                "max_new_tokens": 8,
+                "ignore_eos": True,
+            },
+        )
+        meta = {}
+        async for result in tokenizer_manager.generate_request(req, None):
+            meta = result.get("meta_info") or {}
+
+        reason = meta.get("finish_reason") or {}
+        if reason.get("type") == "abort":
+            raise RuntimeError(f"speculative_sampling warmup aborted: {reason}")
+        # Target-only rounds also increment spec_verify_ct.
+        verify_ct = meta.get("spec_verify_ct") or 0
+        if verify_ct <= (meta.get("spec_target_only_ct") or 0):
+            raise RuntimeError(
+                "speculative_sampling warmup did not verify any draft tokens "
+                f"(routed_dp_rank={req.routed_dp_rank}). "
+                "Check the speculative decoding configuration."
+            )
+
+    await asyncio.gather(*(warm_rank(rank) for rank in range(ranks)))
 
 
 @warmup("whisper_autodetect")

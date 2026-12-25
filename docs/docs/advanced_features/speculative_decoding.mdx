@@ -489,6 +489,11 @@ sglang serve \
 
 For DSA-based MTP, draft workers default to the `sgl-kernel` top-k backend. Use `--speculative-dsa-topk-backend` to override the draft independently of `--dsa-topk-backend` for the target model.
 
+On NVIDIA GPUs, a greedy startup request can leave sampling and speculative verification kernels to compile on your first sampled request.
+If you serve sampled EAGLE or MTP requests with prefill and decode on the same worker, add `--warmups speculative_sampling` to the launch command.
+This runs a short top-k and top-p request on each data-parallel rank before readiness. Startup fails if a rank completes no draft verification.
+For independent servers behind a router, enable the warmup on each server. This can increase startup time and consume random numbers.
+
 **Send a request:**
 
 ```python Example
