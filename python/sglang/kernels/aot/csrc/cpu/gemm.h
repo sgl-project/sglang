@@ -714,12 +714,15 @@ struct Int4ResidualParams {
   int64_t num_groups = 0;
 
   inline Int4ResidualParams slice_rows(int64_t row_offset) const {
+    if (Bresidual == nullptr) {
+      return {};
+    }
     return {Bresidual, act_group_sums ? act_group_sums + row_offset * num_groups : nullptr, num_groups};
   }
 };
 
 // int4 w4a8 (K-block=512 scale folding + grouped asymmetric uint8 activation)
-template <typename out_t, bool has_bias, bool is_sym, bool has_residual = false>
+template <typename out_t, bool has_bias, bool is_sym>
 void tinygemm_kernel_int4_w4a8(
     const uint8_t* __restrict__ A,
     const uint8_t* __restrict__ B,
