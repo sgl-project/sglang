@@ -26,6 +26,7 @@ for _name in (
     "sgl_kernel_npu",
     "sgl_kernel_npu.operators",
     "sgl_kernel_npu.operators.attention",
+    "sgl_kernel_npu.operators.mem_cache",
 ):
     sys.modules.setdefault(_name, MagicMock(name=_name))
 import sglang.srt.utils as _utils
@@ -971,7 +972,9 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
             with self.subTest(dtype=dtype):
                 self.torch_npu.reset_mock()
                 pool = _build_pool(dtype, arch35=arch35, page_size=page_size)
-                _, quant_attn, bf16_attn = self._decode(pool, block_table=block_table)
+                _, quant_attn, bf16_attn = self._decode(
+                    pool, arch35=arch35, block_table=block_table
+                )
                 bf16_attn.assert_not_called()
                 self.assertEqual(
                     self.torch_npu.npu_dynamic_quant.call_args.kwargs["dst_type"],
@@ -980,7 +983,7 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
                 written = self.torch_npu.npu_scatter_nd_update_.call_args.args[2]
                 self.assertEqual(written.dtype, pool.store_dtype)
                 self.assertEqual(written.shape[-1], PACKED_KV_CACHE_DIM)
-                key = quant_attn.call_args.kwargs["key"]
+                key = quant_attn.call_args.kwargs["packed_kv" if arch35 else "key"]
                 self.assertEqual(key.dtype, dtype)
                 self.assertEqual(key.shape[-1], PACKED_KV_CACHE_DIM)
                 self.assertIs(quant_attn.call_args.kwargs["block_table"], block_table)
@@ -999,11 +1002,16 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         packed_kv = torch.empty((2, 128, 1, PACKED_KV_CACHE_DIM), dtype=FP8)
         indices = torch.zeros((2, 1, 8), dtype=torch.int32)
         kernel_output = torch.empty_like(query)
-        with patch(
-            "sglang.srt.hardware_backend.npu.attention.ascend_backend."
-            "kv_quant_sparse_flash_attention_torch_npu",
-            return_value=kernel_output,
-        ) as quant_attn:
+        with (
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.ascend_backend.is_npu_arch35",
+                return_value=True,
+            ),
+            patch(
+                "sgl_kernel_npu.operators.attention.kv_quant_sparse_flash_attention",
+                return_value=(kernel_output, None, None),
+            ) as quant_attn,
+        ):
             output = AscendAttnBackend._forward_fp8_sparse(
                 backend,
                 query,
@@ -1019,13 +1027,12 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
 
         kwargs = quant_attn.call_args.kwargs
         self.assertIs(kwargs["block_table"], plan_table)
-        self.assertIs(kwargs["key"], packed_kv)
-        self.assertIs(kwargs["value"], packed_kv)
+        self.assertIs(kwargs["packed_kv"], packed_kv)
         self.assertIs(kwargs["sparse_indices"], indices)
-        self.assertEqual(kwargs["tile_size"], 128)
-        torch.testing.assert_close(
-            kwargs["query"], torch.cat((query, query_rope), dim=-1)
-        )
+        self.assertIs(kwargs["query"], query)
+        self.assertIs(kwargs["query_rope"], query_rope)
+        self.assertEqual(kwargs["sparse_mode"], 3)
+        self.assertFalse(kwargs["return_softmax_lse"])
         torch.testing.assert_close(
             kwargs["actual_seq_lengths_query"], torch.tensor([1, 2], dtype=torch.int32)
         )
@@ -1049,12 +1056,13 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
                 pool.start_layer = 0
                 pool.use_mla = True
                 self.assertFalse(hasattr(pool, "store_dtype"))
-                _, quant_attn, bf16_attn = self._decode(pool)
+                _, quant_attn, bf16_attn = self._decode(pool, arch35=arch35)
                 bf16_attn.assert_not_called()
-                key = quant_attn.call_args.kwargs["key"]
+                key = quant_attn.call_args.kwargs["packed_kv" if arch35 else "key"]
                 self.assertEqual(key.dtype, dtype)
                 self.assertEqual(key.shape[-1], PACKED_KV_CACHE_DIM)
-                self.assertIs(quant_attn.call_args.kwargs["value"], key)
+                if not arch35:
+                    self.assertIs(quant_attn.call_args.kwargs["value"], key)
                 self.assertEqual(
                     key.data_ptr(), full_kv_pool.get_kv_buffer(1)[0].data_ptr()
                 )
@@ -1101,31 +1109,58 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
         self.assertEqual(written.shape[-1], dim64)
         self.assertEqual(quant_attn.call_args.kwargs["tile_size"], 64)
 
-    def test_rope0_int8_passes_the_compact_record_to_the_custom_reader(self):
-        """A 528-byte row must reach the reader that accepts empty query RoPE."""
-        pool = _build_pool(INT8, arch35=False, qk_rope_head_dim=0, kv_cache_dim=528)
-        expected = torch.ones(2, 4, KV_LORA_RANK, dtype=torch.bfloat16)
-        block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
-        with patch(
-            "sgl_kernel_npu.operators.attention.kv_quant_sparse_flash_attention",
-            return_value=(expected, None, None),
-        ) as custom_reader:
-            result, _, _ = self._decode(
-                pool, qk_rope_head_dim=0, block_table=block_table
-            )
-
-        self.assertIs(result, expected)
-        written = self.torch_npu.npu_scatter_nd_update_.call_args.args[2]
-        self.assertEqual((written.dtype, written.shape[-1]), (INT8, 528))
-        kwargs = custom_reader.call_args.kwargs
-        self.assertEqual(kwargs["query_rope"].shape, (2, 4, 0))
-        key = kwargs["packed_kv"]
-        self.assertEqual((key.dtype, key.shape[-1]), (INT8, 528))
-        self.assertEqual(key.data_ptr(), pool.get_kv_buffer(1)[0].data_ptr())
-        self.assertIs(kwargs["block_table"], block_table)
+    def test_a5_decode_passes_padded_indices_with_live_kv_lengths(self):
+        pool = _build_pool(FP8, arch35=True, page_size=16)
+        indices = torch.tensor([[0, 1, -1, -1], [1, 2, 3, -1]], dtype=torch.int32)
+        _, reader, _ = self._decode(pool, arch35=True, indices=indices)
+        kwargs = reader.call_args.kwargs
+        self.assertEqual(kwargs["sparse_mode"], 3)
         self.assertFalse(kwargs["return_softmax_lse"])
+        torch.testing.assert_close(kwargs["sparse_indices"], indices.unsqueeze(1))
+        torch.testing.assert_close(
+            kwargs["actual_seq_lengths_kv"], torch.tensor([5, 6], dtype=torch.int32)
+        )
 
-    def _decode(self, pool, *, qk_rope_head_dim=QK_ROPE_HEAD_DIM, block_table=None):
+    def test_rope0_passes_the_compact_record_to_the_custom_reader(self):
+        """RoPE0 uses pre-masked indices and the original 528-byte record."""
+        for dtype, arch35 in ((INT8, False), (FP8, True)):
+            with self.subTest(dtype=dtype):
+                pool = _build_pool(
+                    dtype,
+                    arch35=arch35,
+                    page_size=16,
+                    qk_rope_head_dim=0,
+                    kv_cache_dim=528,
+                )
+                block_table = torch.tensor([[0, 1], [2, 3]], dtype=torch.int32)
+                result, reader, _ = self._decode(
+                    pool, arch35=arch35, qk_rope_head_dim=0, block_table=block_table
+                )
+                self.assertIs(result, reader.return_value[0])
+                written = self.torch_npu.npu_scatter_nd_update_.call_args.args[2]
+                self.assertEqual(
+                    (written.dtype, written.shape[-1]), (pool.store_dtype, 528)
+                )
+                kwargs = reader.call_args.kwargs
+                self.assertEqual(kwargs["query_rope"].shape, (2, 4, 0))
+                key = kwargs["packed_kv"]
+                self.assertEqual(
+                    (key.dtype, key.shape[-1]), (torch.uint8 if arch35 else INT8, 528)
+                )
+                self.assertEqual(key.data_ptr(), pool.get_kv_buffer(1)[0].data_ptr())
+                self.assertIs(kwargs["block_table"], block_table)
+                self.assertFalse(kwargs["return_softmax_lse"])
+                self.assertNotIn("sparse_mode", kwargs)
+
+    def _decode(
+        self,
+        pool,
+        *,
+        arch35=False,
+        qk_rope_head_dim=QK_ROPE_HEAD_DIM,
+        block_table=None,
+        indices=None,
+    ):
         backend = object.__new__(AscendAttnBackend)
         backend.kv_lora_rank = KV_LORA_RANK
         backend.qk_rope_head_dim = qk_rope_head_dim
@@ -1145,7 +1180,14 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
             layer_id=1, tp_k_head_num=1, tp_q_head_num=heads, scaling=0.1
         )
         bf16 = torch.bfloat16
-        quant_attn = MagicMock(name="npu_kv_quant_sparse_flash_attention")
+        vendor = MagicMock()
+        packed = MagicMock(
+            return_value=(
+                torch.empty(tokens, heads, KV_LORA_RANK, dtype=bf16),
+                None,
+                None,
+            )
+        )
         bf16_attn = MagicMock(name="npu_sparse_flash_attention")
         with (
             patch.multiple(
@@ -1154,8 +1196,15 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
             ),
             patch(
                 "sglang.srt.hardware_backend.npu.attention.ascend_backend.kv_quant_sparse_flash_attention_torch_npu",
-                quant_attn,
-                create=True,
+                vendor,
+            ),
+            patch(
+                "sglang.srt.hardware_backend.npu.attention.ascend_backend.is_npu_arch35",
+                return_value=arch35,
+            ),
+            patch(
+                "sgl_kernel_npu.operators.attention.kv_quant_sparse_flash_attention",
+                packed,
             ),
             # Decode never takes a token-shard plan.
             patch(
@@ -1173,9 +1222,15 @@ class TestPackedKvWriteAndSparseRead(_MockedNpuOpsTestCase):
                 save_kv_cache=True,
                 q_rope=torch.zeros(tokens, heads, qk_rope_head_dim, dtype=bf16),
                 k_rope=torch.zeros(tokens, qk_rope_head_dim, dtype=bf16),
-                topk_indices=torch.zeros(tokens, 8, dtype=torch.int32),
+                topk_indices=indices
+                if indices is not None
+                else torch.zeros(tokens, 8, dtype=torch.int32),
             )
-        return result, quant_attn, bf16_attn
+        if arch35 or qk_rope_head_dim == 0:
+            vendor.assert_not_called()
+            return result, packed, bf16_attn
+        packed.assert_not_called()
+        return result, vendor, bf16_attn
 
 
 class _FakeRope:
