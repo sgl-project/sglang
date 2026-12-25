@@ -741,7 +741,6 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
                     enable_request_time_stats_logging=False, enable_metrics=metrics
                 ),
             ),
-            ("get_spec", SimpleNamespace(speculative_num_draft_tokens=4)),
             ("get_parallel", SimpleNamespace(dp_rank=0, attn_tp_rank=0)),
         ):
             patcher = patch(
@@ -771,6 +770,7 @@ class TestOutputStreamerRustRequestStats(unittest.TestCase):
             )
             req.spec_verify_ct = 3
             req.spec_num_correct_drafts = 4
+            req.spec_num_proposed_drafts = 9
             req.spec_num_cap_tokens = 5
             req.spec_num_block_accept_tokens = 6
             req.spec_correct_drafts_histogram = [1, 1, 1]

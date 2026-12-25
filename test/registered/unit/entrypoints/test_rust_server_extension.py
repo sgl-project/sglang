@@ -113,6 +113,7 @@ class _StreamedReq(FakeReq):
         (
             self.spec_verify_ct,
             self.spec_num_correct_drafts,
+            self.spec_num_proposed_drafts,
             self.spec_num_cap_tokens,
             self.spec_num_block_accept_tokens,
             self.spec_correct_drafts_histogram,
@@ -385,7 +386,7 @@ def build_rust_frame_metadata_fixture() -> dict:
                         queue_duration_s=0.125,
                         storage_prefetch_wait_s=0.5,
                     ),
-                    spec_counters=(3, 4, 5, 7, [0, 1, 2], [0, 3]),
+                    spec_counters=(3, 4, 9, 5, 7, [0, 1, 2], [0, 3]),
                 ),
                 _StreamedReq(
                     "running",
@@ -393,7 +394,7 @@ def build_rust_frame_metadata_fixture() -> dict:
                     finished=False,
                     retractions=0,
                     time_stats=SchedulerReqTimeStats(enable_metrics=True),
-                    spec_counters=(1, 1, 0, 0, [0, 1], []),
+                    spec_counters=(1, 1, 3, 0, 0, [0, 1], []),
                 ),
             ]
 
@@ -414,9 +415,6 @@ def build_rust_frame_metadata_fixture() -> dict:
             )
 
         streamer_module = "sglang.srt.managers.scheduler_components.output_streamer"
-        spec = SimpleNamespace(
-            speculative_algorithm="EAGLE", speculative_num_draft_tokens=4
-        )
         with (
             patch(
                 f"{streamer_module}.get_serving",
@@ -434,8 +432,6 @@ def build_rust_frame_metadata_fixture() -> dict:
                 f"{streamer_module}.get_parallel",
                 return_value=SimpleNamespace(dp_rank=0, attn_tp_rank=0),
             ),
-            patch(f"{streamer_module}.get_spec", return_value=spec),
-            patch("sglang.srt.managers.tokenizer_manager.get_spec", return_value=spec),
             patch(
                 "sglang.srt.speculative.spec_decoding_metrics.ragged_verify_cap_accept",
                 return_value=True,
@@ -1449,6 +1445,18 @@ class TestRustServerExtension(CustomTestCase):
         server._external_encoder = False
         with self.assertRaisesRegex(ValueError, "EXTERNAL_ENCODER_HANDOFF"):
             attach(handoff)
+
+    def test_python_frontend_does_not_read_speculative_num_draft_tokens(self):
+        from sglang.srt.rust_server.parity import (
+            PYTHON_FRONTEND_SOURCES,
+            RUST_SERVER_KNOWN_GAPS,
+            config_subgroups,
+            frontend_reads,
+        )
+
+        reads = frontend_reads(PYTHON_FRONTEND_SOURCES, config_subgroups())
+        self.assertNotIn("speculative_num_draft_tokens", reads)
+        self.assertNotIn("speculative_num_draft_tokens", RUST_SERVER_KNOWN_GAPS)
 
 
 if __name__ == "__main__":

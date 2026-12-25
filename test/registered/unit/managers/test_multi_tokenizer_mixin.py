@@ -63,6 +63,7 @@ def _make_batch_str_output() -> BatchStrOutput:
         rids=["rid-0", "rid-1"],
         spec_verify_ct=[0, 0],
         spec_num_correct_drafts=[0, 0],
+        spec_num_proposed_drafts=[0, 0],
         spec_correct_drafts_histogram=[[], []],
         finished_reasons=[None, {"type": "length"}],
         output_strs=["first", "second"],
@@ -135,6 +136,7 @@ def _make_batch_token_id_output() -> BatchTokenIDOutput:
         # OutputStreamer leaves the spec_* lists empty without speculative decoding.
         spec_verify_ct=[],
         spec_num_correct_drafts=[],
+        spec_num_proposed_drafts=[],
         spec_correct_drafts_histogram=[],
         spec_num_block_accept_tokens=[],
         spec_num_cap_tokens=[],

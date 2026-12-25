@@ -24,7 +24,7 @@ def ragged_verify_cap_accept() -> bool:
 def populate_spec_info(
     meta_info: Dict[str, Any],
     *,
-    num_draft_tokens: int,
+    num_proposed_drafts: int,
     completion_tokens: int,
     verify_ct: int,
     num_correct_drafts: int,
@@ -34,15 +34,13 @@ def populate_spec_info(
     cap_lens_histogram: Optional[List[int]],
     target_only_ct: int = 0,
 ) -> None:
-    """Add a finished request's acceptance rate and length metrics, from its
-    counters (None for a counter the scheduler did not send) and the
-    server's `speculative_num_draft_tokens`."""
+    """Add a finished request's acceptance rate and length metrics from its
+    per-step scheduler counters (None for a counter the scheduler did not send)."""
     if target_only_ct:
         meta_info["spec_target_only_ct"] = target_only_ct
     if verify_ct <= 0:
         return
     draft_verify_ct = verify_ct - target_only_ct
-    num_proposed_drafts = draft_verify_ct * (num_draft_tokens - 1)
     if num_proposed_drafts > 0:
         meta_info["spec_accept_rate"] = num_correct_drafts / num_proposed_drafts
     if num_proposed_drafts > 0 or target_only_ct:
@@ -53,7 +51,7 @@ def populate_spec_info(
         meta_info["spec_num_proposed_drafts"] = num_proposed_drafts
         meta_info["spec_verify_ct"] = verify_ct
 
-        if num_cap_tokens is not None and num_cap_tokens > 0:
+        if draft_verify_ct and num_cap_tokens is not None and num_cap_tokens > 0:
             meta_info["spec_cap_length"] = num_cap_tokens / draft_verify_ct
         if (
             draft_verify_ct
