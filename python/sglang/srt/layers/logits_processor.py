@@ -16,7 +16,6 @@
 import dataclasses
 import functools
 import logging
-import os
 from contextlib import contextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -95,6 +94,7 @@ from sglang.srt.utils.device import (
     async_d2h,
     async_h2d_tensor,
     is_cpu,
+    is_gfx95_supported,
     is_gfx1250_supported,
     is_hip,
     is_npu,
@@ -108,6 +108,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
+_is_gfx95 = is_hip() and is_gfx95_supported()
 _is_cpu = is_cpu()
 # On gfx1250, torch.mm for a bf16 lm_head is slower than aiter's GEMM.
 _use_aiter_lm_head = use_aiter() and is_gfx1250_supported()
@@ -164,9 +165,7 @@ def _gfx1250_lmhead_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     global _GFX1250_LMHEAD
     if _GFX1250_LMHEAD is None:
         try:
-            _GFX1250_LMHEAD = os.environ.get(
-                "SGLANG_ROCM_MUSE_GFX1250_LMHEAD", "1"
-            ) == "1" and (
+            _GFX1250_LMHEAD = (
                 "gfx1250" in torch.cuda.get_device_properties(x.device).gcnArchName
             )
         except Exception:
@@ -310,6 +309,7 @@ class LogitsProcessorOutput:
     # Per sequence, the [rows, k] float32 host spans of its input candidate
     # selector's weights; None when the batch has no such request.
     input_top_logprobs_weights: Optional[List[List[torch.Tensor]]] = None
+    input_logprob_columns: Optional[List[dict[str, List[torch.Tensor]]]] = None
     # The logprobs and ids of the requested token ids in input positions. shape: [#seq, n] (n is the number of requested token ids)
     # Can contain either lists or GPU tensors (for delayed GPU-to-CPU transfer optimization)
     input_token_ids_logprobs_val: Optional[List[Union[List[float], torch.Tensor]]] = (
@@ -659,9 +659,11 @@ class LogitsProcessor(nn.Module):
         skip_all_gather: bool = False,
         logit_scale: Optional[float] = None,
         return_full_logits: bool = False,
+        is_draft: bool = False,
     ):
         super().__init__()
         self.config = config
+        self.is_draft = is_draft
         self.vocab_size = config.vocab_size
         # Columns at [valid_vocab_size:] are padding, masked to -inf.
         self.valid_vocab_size: Optional[int] = None
@@ -733,6 +735,11 @@ class LogitsProcessor(nn.Module):
             and self.final_logit_softcapping <= 0
         ):
             self.final_logit_softcapping = None
+        # A draft's plain TP gather is all-gather + movedim copy + fp32 cast;
+        # _gather_softcap_fused does the last two in one pass. Validated on gfx950.
+        self.fuse_plain_gather_cast = (
+            self.is_draft and _is_gfx95 and not self.final_logit_softcapping
+        )
 
         self.return_full_logits = return_full_logits
         features = get_exec().features
@@ -1687,14 +1694,20 @@ class LogitsProcessor(nn.Module):
         lm_head: VocabParallelEmbedding,
         logits_metadata: LogitsMetadata,
     ) -> bool:
+        softcap = bool(self.final_logit_softcapping)
+        plain_fused = (
+            self.fuse_plain_gather_cast
+            and not self.defer_verify_gather
+            and logits.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        )
         return (
             self.do_tensor_parallel_all_gather
             and not self.use_attn_tp_group
             and not self.do_tensor_parallel_all_gather_dp_attn
-            and bool(self.final_logit_softcapping)
+            and (softcap or plain_fused)
             and logits.is_cuda
             and not (_is_npu or _is_cpu)
-            and logits.dtype == torch.float32
+            and (logits.dtype == torch.float32 or plain_fused)
             and logits.dim() == 2
             and logits.is_contiguous()
             and not self._can_use_tp_lm_head_all_to_all(
@@ -1802,7 +1815,9 @@ class LogitsProcessor(nn.Module):
             )
         assert output.dtype == torch.float32
         return self._mask_invalid_vocab_columns(
-            gathered_softcap_logits(gathered, self.final_logit_softcapping, output)
+            gathered_softcap_logits(
+                gathered, self.final_logit_softcapping or None, output
+            )
         )
 
     def lm_head_scratch_bytes(
@@ -2277,11 +2292,9 @@ class LogitsProcessor(nn.Module):
                 offset += length
             pooled_indices = async_h2d_tensor(torch.cat(pooled), device)
             processor = self.input_logprob_processor
-            chunk_size = (
-                processor.logprobs_chunk_size
-                if processor.enable_logprobs_chunk
-                else total
-            )
+            chunk_size = processor.logprobs_chunk_size
+            if chunk_size <= 0:
+                chunk_size = total
             # LoRA prepares separate routing metadata for each LM head pass.
             use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
             for pass_idx, start in enumerate(range(0, total, chunk_size)):
