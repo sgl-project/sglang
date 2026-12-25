@@ -135,6 +135,13 @@ class AuxDataCodec:
             )
         dst_aux_ptr = kv_args.aux_data_ptrs[buffer_index]
         item_len = kv_args.aux_item_lens[buffer_index]
+        aux_data_len = kv_args.aux_data_lens[buffer_index]
+        if item_len <= 0 or aux_index < 0 or (aux_index + 1) * item_len > aux_data_len:
+            num_slots = aux_data_len // item_len if item_len > 0 else 0
+            raise ValueError(
+                f"Metadata slot index {aux_index} out of range for buffer "
+                f"{buffer_index} with {num_slots} slots."
+            )
         if len(data) > item_len:
             raise ValueError(
                 f"Metadata item of {len(data)} bytes does not fit buffer "

@@ -50,7 +50,7 @@ class TestPrefillZeroSyncDraftAndDsa(CustomTestCase):
         self.assertEqual(pp_no_draft.next_token_ids.device.type, "cpu")
         self.assertIsNone(pp_no_draft.prefill_draft_host)
 
-        with envs.SGLANG_MOONCAKE_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
+        with envs.SGLANG_CUSTOM_MEM_POOL.override("INTRA_NODE_NVLINK"):
             self.assertEqual(metadata_buffer_device(), "cuda")
             self.assertEqual(metadata_buffer_device(custom_mem_pool=object()), "cpu")
 

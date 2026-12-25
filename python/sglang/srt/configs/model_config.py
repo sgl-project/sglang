@@ -446,10 +446,18 @@ def load_decision_config(model_path: str, revision: Optional[str]) -> Optional[d
     return config
 
 
+JOINT_SCHEMA_HEAD_ARCHITECTURES = (
+    "Qwen3_5ForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+)
+
+
 @lru_cache
 def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional[dict]:
     """joint_head_config.json of a Clef checkpoint, whose joint schema head
     answers /v1/systemone decisions from the backbone's hidden states."""
+    if is_runai_obj_uri(model_path):
+        model_path = ObjectStorageModel.get_path(model_path)
     path = cached_file(
         model_path,
         "joint_head_config.json",
@@ -460,7 +468,9 @@ def load_joint_head_config(model_path: str, revision: Optional[str]) -> Optional
     if path is None:
         return None
     with open(path) as f:
-        return json.load(f)
+        config = json.load(f)
+    config.pop("dropout", None)
+    return config
 
 
 # The values the Kev reference reads for head.pt fields that older checkpoints
@@ -954,8 +964,21 @@ class ModelConfig:
             # A bare Ministral3 backbone configured as a mean-pooled embedder.
             self.hf_config.architectures = ["EmbeddingNemotron3Model"]
         self.joint_head_config = None
-        if self.hf_config.architectures == ["Qwen3_5ForConditionalGeneration"]:
+        if (
+            len(self.hf_config.architectures or ()) == 1
+            and self.hf_config.architectures[0] in JOINT_SCHEMA_HEAD_ARCHITECTURES
+        ):
             self.joint_head_config = load_joint_head_config(self.model_path, revision)
+            if (
+                self.joint_head_config is not None
+                and self.joint_head_config.get("hidden_size")
+                != self.hf_text_config.hidden_size
+            ):
+                raise ValueError(
+                    "joint_head_config.json hidden_size "
+                    f"({self.joint_head_config.get('hidden_size')}) does not match "
+                    f"backbone hidden_size ({self.hf_text_config.hidden_size})"
+                )
         if self.hf_config.architectures == ["Qwen3_5TextModel"]:
             self.pointer_head = load_pointer_head(self.model_path, revision)
             if self.pointer_head is not None:
@@ -1323,7 +1346,7 @@ class ModelConfig:
             load_format = (
                 cfg.speculative_draft_load_format or draft_forced or load_format
             )
-        return ModelConfig(
+        model_config = ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=model_revision or cfg.revision,
@@ -1361,6 +1384,16 @@ class ModelConfig:
             load_format=load_format,
             **kwargs,
         )
+        if (
+            cfg.device == "mlu"
+            and is_draft_model
+            and model_config.quantization is not None
+        ):
+            raise NotImplementedError(
+                "MLU speculative decoding requires unquantized draft weights. "
+                f"Got draft quantization {model_config.quantization!r}."
+            )
+        return model_config
 
     def _configure_inkling2_loop(
         self, *, num_passes: Optional[int], share_cache: bool
@@ -1693,6 +1726,16 @@ class ModelConfig:
             self.hf_config = copy.deepcopy(self.hf_config)
             self.hf_text_config = get_hf_text_config(self.hf_config)
             self.hf_config.architectures[0] = "NemotronShortcutForCausalLMMTP"
+
+        if (
+            is_draft_model
+            and self.hf_config.architectures[0]
+            == "MistralLarge5ForConditionalGeneration"
+        ):
+            # Deep-copy: the target's ModelConfig may share this hf_config object.
+            self.hf_config = copy.deepcopy(self.hf_config)
+            self.hf_text_config = get_hf_text_config(self.hf_config)
+            self.hf_config.architectures[0] = "MistralLarge5MTP"
 
         if (
             is_draft_model
@@ -2657,6 +2700,7 @@ class ModelConfig:
         optimized_quantization_methods = [
             "fp8",
             "marlin",
+            "mistral5_mx",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
@@ -3149,6 +3193,7 @@ multimodal_model_archs = [
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
     "Nemotron4ForConditionalGeneration",
+    "MistralLarge5ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "PixtralForConditionalGeneration",

@@ -334,7 +334,7 @@ def _device_bytes(ptr, nbytes, device):
 
 class Workspace(HipIpcWorkspace):
     """Peer-mapped buffers for one process group: a symmetric BF16 input of ``max_numel`` elements that callers
-    write the local partial into, plus uncached scratch, signal and word buffers, the uncached receive buffer of
+    write the local partial (or, for the byte collectives, a block of any dtype: ``input(*shape, dtype=)``) into, plus uncached scratch, signal and word buffers, the uncached receive buffer of
     ``moe_mxfp4_mids_all_gather`` (``2 * world * gather_bytes`` bytes), and an error word (``err``, int32) in uncached
     memory that a timed-out wait of any rank sets on every rank. After a timeout, ``reset()`` (collective) clears the
     buffers the timed-out ops use and the error word.
@@ -418,18 +418,33 @@ class Workspace(HipIpcWorkspace):
     def closed(self) -> bool:
         return self._closed
 
-    def input(self, *shape):
+    def input(self, *shape, dtype=torch.bfloat16):
+        """A view of the symmetric input buffer. ``dtype`` other than BF16 is for the byte collectives
+        (``all_gather``, ``all_to_all``); the buffer holds ``2 * max_numel`` bytes."""
         if self._closed:
             raise ValueError("workspace is closed")
         numel = 1
         for dim in shape:
             numel *= dim
-        if numel > self.max_numel:
-            raise ValueError(f"workspace holds {self.max_numel} elements, asked for {numel}")
-        return self._input[:numel].view(*shape)
+        nbytes = numel * dtype.itemsize
+        if nbytes > 2 * self.max_numel:
+            raise ValueError(f"workspace holds {2 * self.max_numel} bytes, asked for {nbytes}")
+        return self._input.view(torch.uint8)[:nbytes].view(dtype).view(*shape)
+
+    def offset(self, x):
+        """Byte offset of ``x`` inside the symmetric input buffer, or None when ``x`` does not lie in it. The byte
+        collectives read the peers' buffers at the same offset, so every rank must pass the same view."""
+        if self._closed or x.numel() == 0:
+            return None
+        start = x.data_ptr() - self._input.data_ptr()
+        span = sum((size - 1) * stride for size, stride in zip(x.shape, x.stride())) + 1
+        if start < 0 or start + span * x.element_size() > 2 * self.max_numel:
+            return None
+        return start
 
     def holds(self, x) -> bool:
-        return not self._closed and x.data_ptr() == self._input.data_ptr() and x.numel() <= self.max_numel
+        return (not self._closed and x.data_ptr() == self._input.data_ptr()
+                and x.numel() * x.element_size() <= 2 * self.max_numel)
 
     def reset(self):
         """After a timeout (``err`` set): clear the word buffers, the per-token tags, the gather flags and call counts,

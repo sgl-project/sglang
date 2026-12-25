@@ -126,7 +126,7 @@ class LMCacheUnifiedRadixCache(UnifiedRadixCache):
         elif flow is not None and flow.load is not None and params.cow_mamba:
             # Re-arm Mamba COW from the retrieved checkpoint on retry.
             self._arm_external_mamba_cow(flow, req, take_slot=not params.defer_cow_slot)
-            params = MatchPrefixParams(key=params.key, cow_mamba=False, req=req)
+            params = dataclasses.replace(params, cow_mamba=False)
         result = super().match_prefix(params)
         if req is None:
             return result

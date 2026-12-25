@@ -622,9 +622,9 @@ impl Intake {
     /// Client disconnected (or a detok terminal): deregister the sink, then push an
     /// `AbortReq(rid)` so the scheduler stops generating for it.
     ///
-    /// Aborts use the reserved scheduler-control lane, so request-ring
-    /// backpressure cannot discard cancellation after public selector state is
-    /// retired.
+    /// Disconnects and `/abort_request` queue behind pending requests even
+    /// on a full ring. The scheduler ignores an abort for an unknown rid.
+    /// Detok terminals use the reserved scheduler-control lane.
     ///
     /// A request out in a pool never reached the scheduler, so there is nothing to
     /// abort there yet: it is marked `Aborted` and dropped when it returns. One
@@ -632,16 +632,14 @@ impl Intake {
     ///
     /// An `/abort_request` ([`AbortSource::Request`]) for a request the
     /// scheduler has keeps its sink, so the scheduler's terminal output still
-    /// reaches the client, and queues behind the request on the request ring:
-    /// the reserved lane could overtake it, and the scheduler would then run
-    /// the request it never saw aborted to completion. On a full ring it is
-    /// handled like any other abort and the client's call ends on its own.
+    /// reaches the client.
     fn on_abort(&mut self, source: AbortSource) {
         let rid = source.rid().clone();
+        let push_ordered_abort =
+            || abort_req(&rid).is_some_and(|abort| self.to_scheduler_tx.push_ordered_abort(abort));
         if matches!(source, AbortSource::Request(_))
             && !self.request_states.contains_key(&rid)
-            && let Some(abort) = abort_req(&rid)
-            && self.to_scheduler_tx.try_push(abort)
+            && push_ordered_abort()
         {
             return;
         }
@@ -657,13 +655,14 @@ impl Intake {
             tracing::debug!(rid = %rid, "abort recorded for request");
             return;
         }
-        if matches!(source, AbortSource::Local(_)) {
-            return;
-        }
-
-        if let Some(abort) = abort_req(&rid)
-            && !self.to_scheduler_tx.push_priority(abort)
-        {
+        let sent = match source {
+            AbortSource::Guard(_) => push_ordered_abort(),
+            AbortSource::Detok(_) => {
+                abort_req(&rid).is_some_and(|abort| self.to_scheduler_tx.push_priority(abort))
+            }
+            AbortSource::Local(_) | AbortSource::Request(_) => return,
+        };
+        if !sent {
             tracing::debug!(rid = %rid, "abort ignored during scheduler shutdown");
         }
     }
