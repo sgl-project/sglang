@@ -8,5 +8,6 @@ pub mod grpc;
 pub mod header_utils;
 pub mod inflight;
 pub mod metrics;
+pub mod mm_prefetch;
 pub mod routes;
 pub mod shutdown;

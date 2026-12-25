@@ -124,9 +124,8 @@ It is recommended to use Docker for setting up the SGLang environment.
 
 #### Pull from Docker Hub
 
-Pull the prebuilt docker image of SGLang package releases from `lmsysorg/sglang` repository.
-The [XPU image tags](https://hub.docker.com/r/lmsysorg/sglang/tags?name=xpu) end with `xpu` suffix.
-The image pulling command is like:
+Pull the prebuilt docker image of SGLang package releases from the [`lmsysorg/sglang-xpu`](https://hub.docker.com/r/lmsysorg/sglang-xpu/tags) repository, tagged by version (`lmsysorg/sglang-xpu:vX.Y.Z`).
+Releases earlier than v1.0.1 stay in `lmsysorg/sglang` with an `xpu` suffix (see [Docker image repositories](/docs/get-started/install#docker-image-repositories)), so v1.0.0 is pulled with:
 
 ```bash Command
 docker pull lmsysorg/sglang:v1.0.0-xpu
@@ -271,16 +270,16 @@ SGLang enables XPU graph capture to reduce per-step kernel-launch overhead.
 
 | Phase | Backend | Mechanism | Default |
 |---|---|---|---|
-| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, captured on startup | **Off** (opt-in) |
+| Decode | `full` | One `torch.xpu.XPUGraph` per batch size, with context-aware variants where supported | **Off** (opt-in) |
 | Prefill | `full` | One `torch.xpu.XPUGraph` per token-length bucket, capturing the whole prefill forward | **Off** (opt-in) |
-| Prefill | `breakable` | Segmented `torch.xpu.XPUGraph` capture/replay (no `torch.compile`); eager break points at attention / MoE boundaries | **Off** (opt-in) |
+| Prefill | `breakable` | Segmented graph capture/replay (no `torch.compile`), with eager breaks at attention / MoE boundaries | **Off** (opt-in) |
 
 ### Enable Decode Graph
 
 Decode graph capture is **opt-in** on XPU. Enable it explicitly:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode full
 ```
 
@@ -298,7 +297,7 @@ explicitly, SGLang derives it from `chunked_prefill_size // 512` and
 clamps it by the phase-level `max_bs`.
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill full
 ```
 
@@ -306,7 +305,7 @@ To override the request-slot cap for `full` prefill, pass it through
 `--cuda-graph-config`, for example:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-config '{"prefill":{"backend":"full","bs":[64,128,256],"full_prefill_max_req":8}}'
 ```
 
@@ -316,14 +315,14 @@ Captures the transformer stack as segmented `XPUGraph`s with eager break points
 at attention / MoE boundaries, without `torch.compile`:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill breakable
 ```
 
 You can also configure both phases together with a single `--cuda-graph-config` JSON argument:
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-config '{"decode":{"backend":"full"},"prefill":{"backend":"breakable"}}'
 ```
 
@@ -335,7 +334,7 @@ then captured as an `XPUGraph`. This can reduce per-kernel overhead further
 but increases startup time.
 
 ```bash
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --enable-torch-compile
 ```
 
@@ -345,15 +344,15 @@ Both phases are disabled by default. To explicitly disable them anyway:
 
 ```bash
 # Disable decode graph (already off by default; explicit form)
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode=disabled
 
 # Disable prefill graph (already off by default; explicit form)
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill=disabled
 
 # Disable both phases
-python -m sglang.launch_server --model-path <MODEL> --device xpu \
+sglang serve --model-path <MODEL> --device xpu \
     --cuda-graph-backend-decode=disabled \
     --cuda-graph-backend-prefill=disabled
 ```
@@ -364,7 +363,7 @@ By default, prefill capture sizes are derived from `--chunked-prefill-size`.
 To specify explicit token-length buckets:
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model-path <MODEL> --device xpu \
     --cuda-graph-backend-prefill breakable \
     --cuda-graph-bs-prefill 64 128 256 512
@@ -373,7 +372,7 @@ python -m sglang.launch_server \
 To specify explicit decode graph batch sizes:
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
     --model-path <MODEL> --device xpu \
     --cuda-graph-bs-decode 1 2 4 8
 ```
@@ -411,7 +410,7 @@ otherwise replicate, and decode gets slower, so use it only when the context you
 does not fit.
 
 ```bash
-python -m sglang.launch_server --model-path Qwen/Qwen3.5-4B --device xpu \
+sglang serve --model-path Qwen/Qwen3.5-4B --device xpu \
     --attention-backend intel_xpu --tp 2 --dcp-size 2 \
     --disable-radix-cache --mem-fraction-static 0.60
 ```
@@ -423,6 +422,52 @@ Unsupported features are refused at startup. If startup fails with
 
 With P/D disaggregation, DCP on XPU skips the DCP pack fast path: the pack
 kernel runs only on CUDA, so KV is transferred per token instead.
+
+## XPU Monokernels for Qwen3.5 / Qwen3.6 MoE [Experimental]
+
+`--enable-xpu-monokernel` runs the decode and speculative-verify steps of
+Qwen3.5 / Qwen3.6 MoE (35B-A3B, block-FP8 checkpoint, bfloat16 activations) at
+TP2 on two Intel Arc Pro B70 cards with one persistent kernel per decoder layer:
+the mixer, the MoE
+with the shared expert, and both TP all-reduces run in one kernel, which
+exchanges the all-reduce values with the peer card through P2P mailboxes.
+Other steps (prefill, unsupported batch sizes) use the standard forward.
+
+```bash
+sglang serve --model-path Qwen/Qwen3.6-35B-A3B-FP8 --device xpu \
+    --tp 2 --attention-backend intel_xpu --page-size 64 \
+    --cuda-graph-backend-decode full --enable-xpu-monokernel
+```
+
+Requirements:
+
+- **sgl-kernel-xpu built with the kernels.** They are not compiled by default:
+  build sgl-kernel-xpu with `USE_MONO_DECODE=ON` set in the environment.
+- **`pidfd_getfd` between the two ranks.** The mailboxes live in torch
+  symmetric memory, and mapping the peer card's buffer takes the peer's handle
+  with `pidfd_getfd()`. Docker's default seccomp profile blocks it: run the
+  container with `--cap-add SYS_PTRACE` (or `--privileged`). With
+  `kernel.yama.ptrace_scope` 2 the process also needs `CAP_SYS_PTRACE`. When it
+  is missing, the server stops at startup with an error that says so.
+- Two Xe2 GPUs with at least 20 Xe cores each, `--tp 2`, `--dtype bfloat16` (or
+  `auto`). The kernels are tuned for 32 Xe cores (Arc Pro B70). A GPU with fewer
+  (Arc Pro B60: 20) runs a functional, untuned variant: per layer it takes 2.4 to
+  3.5 times the B70 time, and above one request a step it is slower than the
+  standard path with decode graphs, so it is not recommended there. Up to 8 requests a
+  decode step (set `--max-running-requests` and `--cuda-graph-max-bs-decode` to
+  the concurrency you serve). MTP speculative decoding: `--speculative-algorithm
+  EAGLE` with `--speculative-eagle-topk 1` and 2, 3, 4, 6 or 8 draft tokens.
+
+An unsupported configuration is refused at startup with the list of reasons.
+The server also refuses a `--mem-fraction-static` that leaves too little GPU
+memory outside torch's pools, and names the largest one that fits. On a 24 GB
+card (Arc Pro B60) with MTP that limit can be below what SGLang needs for the
+model; `SGLANG_XPU_MONO_VRAM_RESERVE_GIB=0.5` (default 1.5) lowers the reserve
+it keeps, with less margin against evictions.
+If a rank stops answering, or not all of a kernel's work-groups can run, the
+in-kernel waits give up after `SGLANG_XPU_MONO_DEADLINE_S` seconds (default 2;
+the rank that gives up first tells the peer), and the server stops with an
+error that names the likely cause instead of hanging.
 
 ## Memory Saver (release/resume memory occupation) on Intel XPU [Experimental]
 
@@ -468,7 +513,7 @@ and the calls must carry that key (exported as `SGLANG_ADMIN_API_KEY` below):
 
 ```bash
 export SGLANG_ADMIN_API_KEY=<key>
-python -m sglang.launch_server --model-path Qwen/Qwen3-0.6B \
+sglang serve --model-path Qwen/Qwen3-0.6B \
     --trust-remote-code --device xpu --enable-memory-saver
 ```
 
@@ -490,6 +535,61 @@ the `cuda_graph` tag is a no-op there.
 > allocator accounting, and the second stays flat because torch keeps the freed block
 > cached. Query actual device memory via sysman (`ZES_ENABLE_SYSMAN=1`) instead.
 
+## Hierarchical Cache (HiCache) on Intel XPU [Experimental]
+
+[HiCache](../advanced_features/hicache) extends the radix cache with a host-memory tier (L2) and an optional storage tier (L3). On Intel XPU, transfers between L1 and L2 work with both `--hicache-io-backend kernel` (default) and `direct`, and the XPU Docker image includes two L3 backends: [NIXL](https://github.com/ai-dynamo/nixl) with its POSIX file plugin, and the [Mooncake](https://github.com/kvcache-ai/Mooncake) store. See [HiCache best practices](../advanced_features/hicache_best_practices) for sizing the host pool and choosing a memory layout and prefetch policy.
+
+**Tested configurations:**
+
+| Model | L3 backend | Notes |
+|:---:|:---:|:---:|
+| [Qwen/Qwen2.5-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) | NIXL (POSIX plugin) | L2 reload and L3 restore after `flush_cache`; `direct` and `kernel` io backends with `layer_first`, `page_first`, `page_first_direct` and `page_head` layouts; XPU nightly tests |
+| [Qwen/Qwen2.5-1.5B-Instruct](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct) | Mooncake store (TCP) | L2 reload and L3 restore after `flush_cache` |
+
+### NIXL backend
+
+NIXL's POSIX plugin stores KV pages as files under the directories in `SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR` (comma-separated). See the [NIXL backend README](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/mem_cache/storage/nixl/README.md) for the full configuration.
+
+```bash
+export SGLANG_HICACHE_NIXL_BACKEND_STORAGE_DIR=/path/to/l3_store
+sglang serve --model-path Qwen/Qwen2.5-1.5B-Instruct --device xpu \
+    --enable-hierarchical-cache --hicache-size 4 --page-size 64 \
+    --hicache-storage-backend nixl \
+    --hicache-storage-backend-extra-config '{"plugin": {"posix": {"active": true, "use_aio": true}}, "use_direct_io": false}'
+```
+
+- **I/O queue:** the POSIX plugin uses Linux AIO (`use_aio`) or io_uring (`use_uring`). Docker's default seccomp profile blocks io_uring, so inside a container use `use_aio`, which is also the default of the NIXL build in the XPU image, or run the container with `--security-opt seccomp=unconfined`. If the requested queue cannot start, the server fails at startup with `Failed to create NIXL backend`.
+- **O_DIRECT:** `use_direct_io` is a top-level key of the extra config, next to `plugin`; it defaults to `SGLANG_HICACHE_NIXL_USE_DIRECT_IO` (on). O_DIRECT transfers to or from XPU pinned host memory fail with `EFAULT`. So when O_DIRECT is requested, the backend probes each buffer it transfers through, in both directions, when the host pool is registered at startup: the host pool itself in zero-copy mode, and the bounce buffers in copy mode. If any probe fails, it falls back to buffered I/O for all of its tier-3 transfers.
+- **Cleaner:** for file-backed plugins, a background cleaner deletes the oldest cache entries once the storage filesystem is more than 80% full. Set `"l3_cleaner_enabled": false` in the extra config to turn it off, for example for benchmarks on a shared disk.
+
+### Mooncake store backend
+
+The XPU Docker image builds the Mooncake store, so `mooncake_master`, `mooncake_client` and `python -m mooncake.http_metadata_server` are available in it. Start the metadata server, the master and a standalone store service, which holds the cached KV in host memory, then point the SGLang server at them over TCP:
+
+```bash
+HOST_IP=$(hostname -i)
+python3 -m mooncake.http_metadata_server --host 127.0.0.1 --port 8080 &
+mooncake_master --port 50051 --metrics_port 9003 &
+MC_MS_AUTO_DISC=0 mooncake_client --host=$HOST_IP --port=50052 \
+    --master_server_address=127.0.0.1:50051 \
+    --metadata_server=http://127.0.0.1:8080/metadata \
+    --protocol=tcp --global_segment_size=34359738368 \
+    --enable_http_server=true --http_port=8081 &
+
+MOONCAKE_MASTER=127.0.0.1:50051 MOONCAKE_PROTOCOL=tcp MOONCAKE_DEVICE="" MC_MS_AUTO_DISC=0 \
+MOONCAKE_LOCAL_HOSTNAME=$HOST_IP MOONCAKE_TE_META_DATA_SERVER=http://127.0.0.1:8080/metadata \
+MOONCAKE_GLOBAL_SEGMENT_SIZE=0 \
+sglang serve --model-path Qwen/Qwen2.5-1.5B-Instruct --device xpu \
+    --enable-hierarchical-cache --hicache-size 4 --page-size 64 \
+    --hicache-storage-backend mooncake
+```
+
+`MOONCAKE_GLOBAL_SEGMENT_SIZE=0` keeps the SGLang server from contributing memory of its own; the store service's `--global_segment_size` (32 GiB above) sets the L3 capacity.
+
+### Comparing restored outputs
+
+To check that output restored from L2 or L3 matches a freshly computed one token for token, launch with `--enable-deterministic-inference --attention-backend triton`. With the default Triton decode, a prefix-cache hit can be reduced in a different order than the request that built the cache, so greedy outputs can differ slightly even though the restored KV is exact. Pass `--attention-backend triton` explicitly: deterministic inference otherwise selects `intel_xpu`, which disables the radix cache that HiCache needs.
+
 ## Hierarchical Cache (HiCache) with Unified Memory on Intel XPU [Experimental]
 
 HiCache with `--enable-unified-memory` runs on Intel XPU for hybrid models. It is
@@ -497,7 +597,7 @@ tested on XPU with sliding-window attention (SWA) models (Gemma 4), gated-delta-
 (GDN) state models (Qwen3.5), and MLA with KDA state models (Kimi Linear).
 
 ```bash
-python -m sglang.launch_server --model-path <hybrid model> --device xpu \
+sglang serve --model-path <hybrid model> --device xpu \
     --enable-unified-memory --enable-hierarchical-cache --hicache-ratio 2 \
     --attention-backend triton
 ```
@@ -531,7 +631,7 @@ SGLang supports prefill-decode disaggregation on Intel XPU with the [Mooncake](h
 
 ### Mooncake backend
 
-Mooncake supports Intel XPU through its TENT engine. The PyPI `mooncake-transfer-engine` wheel does not include it, so either use the XPU Docker image, which builds Mooncake from a pinned upstream commit (see `docker/xpu.Dockerfile`), or build Mooncake from source with icpx and `-DUSE_XPU=ON -DUSE_TENT=ON`. The image builds Mooncake without its store (`-DWITH_STORE=OFF`), so the Mooncake store HiCache L3 backend (`--hicache-storage-backend mooncake`) is not available on XPU.
+Mooncake supports Intel XPU through its TENT engine. The PyPI `mooncake-transfer-engine` wheel does not include it, so either use the XPU Docker image, which builds Mooncake from a pinned upstream commit (see `docker/xpu.Dockerfile`), or build Mooncake from source with icpx and `-DUSE_XPU=ON -DUSE_TENT=ON`. The image also builds the Mooncake store, which HiCache can use as its L3 backend; see [HiCache on Intel XPU](#hierarchical-cache-hicache-on-intel-xpu-experimental).
 
 **Prerequisites:** Mooncake with XPU support (above) and the `sgl-router` binary, which the XPU Docker image installs at `/usr/local/bin/sgl-router` (outside the image, install it with `pip install sgl-router` or see [installing sgl-router](../advanced_features/dp_dpa_router_guide#quick-start-for-sgl-router)).
 
@@ -544,7 +644,7 @@ Inside a container, run with `--cap-add SYS_PTRACE`, or `--privileged` as in the
 **Start the prefill server (GPU 0):**
 
 ```bash
-ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 sglang serve \
     --model-path Qwen/Qwen2.5-1.5B-Instruct --trust-remote-code --device xpu \
     --disaggregation-mode prefill --disaggregation-transfer-backend mooncake \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30000
@@ -553,7 +653,7 @@ ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
 **Start the decode server (GPU 1):**
 
 ```bash
-ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 sglang serve \
     --model-path Qwen/Qwen2.5-1.5B-Instruct --trust-remote-code --device xpu --base-gpu-id 1 \
     --disaggregation-mode decode --disaggregation-transfer-backend mooncake \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30001
@@ -561,7 +661,7 @@ ZE_AFFINITY_MASK=0,1 MC_USE_TENT=1 python -m sglang.launch_server \
 
 Start the router and send a request as shown for NIXL below, using `Qwen/Qwen2.5-1.5B-Instruct` as the model.
 
-`SGLANG_MOONCAKE_CUSTOM_MEM_POOL` (`NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`) selects Mooncake's CUDA allocators and is CUDA-only; do not set it on XPU.
+`SGLANG_CUSTOM_MEM_POOL` (`NVLINK`, `BAREX`, `INTRA_NODE_NVLINK`) selects Mooncake's CUDA allocators and is CUDA-only; do not set it on XPU.
 
 ### NIXL backend
 
@@ -572,7 +672,7 @@ Inside a container, run with `--cap-add SYS_PTRACE`, or `--privileged` as in the
 **Start the prefill server (GPU 0):**
 
 ```bash
-ZE_AFFINITY_MASK=0 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=0 sglang serve \
     --model-path Qwen/Qwen3-0.6B --trust-remote-code --device xpu \
     --disaggregation-mode prefill --disaggregation-transfer-backend nixl \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30000
@@ -581,7 +681,7 @@ ZE_AFFINITY_MASK=0 python -m sglang.launch_server \
 **Start the decode server (GPU 1):**
 
 ```bash
-ZE_AFFINITY_MASK=1 python -m sglang.launch_server \
+ZE_AFFINITY_MASK=1 sglang serve \
     --model-path Qwen/Qwen3-0.6B --trust-remote-code --device xpu \
     --disaggregation-mode decode --disaggregation-transfer-backend nixl \
     --disaggregation-bootstrap-port 12335 --host 0.0.0.0 --port 30001
