@@ -15,7 +15,7 @@ from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd")
 
-MS = (1, 2, 4, 8, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64)
+MS = (1, 2, 4, 8, 15, 16, 17, 31, 32, 33, 47, 48)
 FP8 = torch.float8_e4m3fnuz
 
 
@@ -63,7 +63,7 @@ class TestMlaVBmmGfx942(CustomTestCase):
     def test_graph_on_side_stream(self):
         w, s = _w(1)
         stream = torch.cuda.Stream()
-        for m in (1, 64):
+        for m in (1, 48):
             x = _x(m, "randn", 7)
             out = torch.zeros(m, 16, 128, dtype=torch.bfloat16, device="cuda")
             graph = torch.cuda.CUDAGraph()
@@ -112,9 +112,9 @@ class TestMlaVBmmGfx942(CustomTestCase):
         w, s = _w(0)
         x = _x(4, "randn", 0)
         out = torch.empty(4, 16, 128, dtype=torch.bfloat16, device="cuda")
-        big = _x(65, "randn", 0)
+        big = _x(49, "randn", 0)
         for args in (
-            (big, w, s, torch.empty(65, 16, 128, dtype=torch.bfloat16, device="cuda")),
+            (big, w, s, torch.empty(49, 16, 128, dtype=torch.bfloat16, device="cuda")),
             (x.half(), w, s, out),
             (x.transpose(0, 1).contiguous().transpose(0, 1), w, s, out),
             (x, w.view(torch.float8_e4m3fn), s, out),

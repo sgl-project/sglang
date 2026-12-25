@@ -44,7 +44,7 @@ def _kernels(device):
                 hip_lib().hipModuleLoad(ctypes.byref(mod), _CO.encode()),
                 "hipModuleLoad",
             )
-            names = ("fmu_dsr1_o_vq_y", "fmu_dsr1_o_vq_y_r1", "fmu_dsr1_o_vq_y64_r1")
+            names = ("fmu_dsr1_o_vq_y", "fmu_dsr1_o_vq_y_r1")
             return {n: HipKernel(mod, n) for n in names}
     except (OSError, RuntimeError) as e:
         logger.warning("mla_v_bmm_gfx942 disabled: %s", e)
@@ -55,7 +55,7 @@ def try_mla_v_bmm(x, w, w_scale, out):
     """out = bmm(x, w.to(bf16) * w_scale) per head, or False for fallback."""
     M = x.shape[0]
     if not (
-        1 <= M <= 64
+        1 <= M <= 48
         and envs.SGLANG_ROCM_MLA_V_BMM_GFX942.get()
         and not is_batch_invariant_mode_enabled()
         and x.is_cuda
@@ -80,7 +80,7 @@ def try_mla_v_bmm(x, w, w_scale, out):
     fns = _kernels(x.device)
     if fns is None:
         return False
-    name = "y" if M <= 16 else "y_r1" if M <= 48 else "y64_r1"
+    name = "y" if M <= 16 else "y_r1"
     fn = fns["fmu_dsr1_o_vq_" + name]
     args = Args(
         x.data_ptr(),
