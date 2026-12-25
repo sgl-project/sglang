@@ -19,7 +19,7 @@ Disaggregation is controlled by a single flag: `--disagg-role`. Each component i
   </colgroup>
   <thead>
     <tr>
-      <th><code>--disagg-role</code></th>
+      <th><code>{"--disagg-role"}</code></th>
       <th>What it runs</th>
     </tr>
   </thead>
@@ -489,17 +489,17 @@ restart.
   </thead>
   <tbody>
     <tr>
-      <td><code>--disagg-p2p-hostname</code></td>
+      <td><code>{"--disagg-p2p-hostname"}</code></td>
       <td><code>127.0.0.1</code></td>
       <td>Private hostname or IP for P2P transfers and the standalone worker listener</td>
     </tr>
     <tr>
-      <td><code>--disagg-ib-device</code></td>
+      <td><code>{"--disagg-ib-device"}</code></td>
       <td><code>None</code></td>
       <td>InfiniBand device (e.g., <code>mlx5_0</code>, <code>mlx5_roce0</code>)</td>
     </tr>
     <tr>
-      <td><code>--disagg-transfer-pool-size</code></td>
+      <td><code>{"--disagg-transfer-pool-size"}</code></td>
       <td>256 MiB</td>
       <td>Pinned memory pool per instance</td>
     </tr>
@@ -523,15 +523,15 @@ Set `--disagg-p2p-hostname` to the actual IP on each machine. For multi-machine,
   </thead>
   <tbody>
     <tr>
-      <td><code>--encoder-tp</code></td>
+      <td><code>{"--encoder-tp"}</code></td>
       <td>Encoder tensor parallelism</td>
     </tr>
     <tr>
-      <td><code>--denoiser-tp</code> / <code>--denoiser-sp</code> / <code>--denoiser-ulysses</code> / <code>--denoiser-ring</code></td>
+      <td><code>{"--denoiser-tp"}</code> / <code>{"--denoiser-sp"}</code> / <code>{"--denoiser-ulysses"}</code> / <code>{"--denoiser-ring"}</code></td>
       <td>Denoiser parallelism</td>
     </tr>
     <tr>
-      <td><code>--decoder-sp</code></td>
+      <td><code>{"--decoder-sp"}</code></td>
       <td>Decoder sequence parallelism</td>
     </tr>
   </tbody>
@@ -561,12 +561,12 @@ raise an error; they are not silently reduced to fit.
   </thead>
   <tbody>
     <tr>
-      <td><code>--disagg-timeout</code></td>
+      <td><code>{"--disagg-timeout"}</code></td>
       <td><code>3600</code></td>
       <td>Timeout (seconds) for pending requests</td>
     </tr>
     <tr>
-      <td><code>--disagg-dispatch-policy</code></td>
+      <td><code>{"--disagg-dispatch-policy"}</code></td>
       <td><code>round_robin</code></td>
       <td><code>round_robin</code> or <code>max_free_slots</code></td>
     </tr>
@@ -579,7 +579,7 @@ For programmatic single-machine deployment, `launch_pool_disagg_server()` is ava
 
 ```python
 if __name__ == "__main__":
-    from sglang.multimodal_gen.runtime.launch_server import launch_pool_disagg_server
+    from sglang.multimodal_gen.runtime.entrypoints.launch_server import launch_pool_disagg_server
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
     server_args = ServerArgs.from_kwargs(

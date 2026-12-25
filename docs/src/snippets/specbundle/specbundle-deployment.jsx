@@ -130,23 +130,74 @@ export const SpecBundleDeployment = () => {
     setValues(prev => ({ ...prev, [itemId]: checked }));
   };
 
-  // Generate command - matching original logic
+  const quoteShellArg = (raw) => {
+    const val = String(raw ?? '').trim();
+    if (!val) return '';
+    if (!new RegExp('[\\s\\x22\\x27\\\\$\\x60!]').test(val)) return val;
+    const sq = String.fromCharCode(39);
+    return sq + val.split(sq).join(sq + '\\' + sq + sq) + sq;
+  };
+  const quoteShellList = (raw) =>
+    String(raw ?? '')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .map(quoteShellArg)
+      .join(' ');
+
+  const getValidationErrors = () => {
+    const errs = {};
+    const { mode, modelPath, port, tpSize, memFraction } = values;
+    if (!String(modelPath ?? '').trim()) {
+      errs.modelPath = 'Enter a target model path or Hugging Face ID.';
+    }
+    const portStr = String(port ?? '').trim();
+    if (portStr) {
+      const p = Number(portStr);
+      if (!/^\d+$/.test(portStr) || !Number.isInteger(p) || p < 1 || p > 65535) {
+        errs.port = 'Port must be a whole number between 1 and 65535.';
+      }
+    }
+    if (mode !== 'without-server') {
+      const tpStr = String(tpSize ?? '').trim();
+      if (tpStr) {
+        const tp = Number(tpStr);
+        if (!/^\d+$/.test(tpStr) || !Number.isInteger(tp) || tp < 1) {
+          errs.tpSize = 'Tensor parallel size must be a whole number of at least 1.';
+        }
+      }
+      const memStr = String(memFraction ?? '').trim();
+      if (memStr) {
+        const mf = Number(memStr);
+        if (!Number.isFinite(mf) || mf <= 0 || mf > 1) {
+          errs.memFraction = 'Memory fraction must be greater than 0 and at most 1.';
+        }
+      }
+    }
+    return errs;
+  };
+  const validationErrors = getValidationErrors();
+  const hasValidationErrors = Object.keys(validationErrors).length > 0;
+
+  // Generate command - matching original logic, safely shell-quoting paths with spaces.
   const generateCommand = () => {
     const { mode, modelPath, port, configList, benchmarkList, draftModelPath, tpSize, memFraction, attentionBackend, trustRemoteCode } = values;
 
     let cmd = 'python bench_eagle3.py';
-    if (modelPath) cmd += ` \\\n  --model-path ${modelPath}`;
-    if (port) cmd += ` \\\n  --port ${port}`;
-    if (configList) cmd += ` \\\n  --config-list ${configList}`;
-    if (benchmarkList) cmd += ` \\\n  --benchmark-list ${benchmarkList.replace(/\n/g, ' ')}`;
+    if (String(modelPath ?? '').trim()) cmd += ` \\\n  --model-path ${quoteShellArg(modelPath)}`;
+    if (String(port ?? '').trim()) cmd += ` \\\n  --port ${String(port).trim()}`;
+    const quotedConfigs = quoteShellList(configList);
+    const quotedBenchmarks = quoteShellList(benchmarkList);
+    if (quotedConfigs) cmd += ` \\\n  --config-list ${quotedConfigs}`;
+    if (quotedBenchmarks) cmd += ` \\\n  --benchmark-list ${quotedBenchmarks}`;
 
     if (mode === 'without-server') {
       cmd += ' \\\n  --skip-launch-server';
     } else {
-      if (draftModelPath) cmd += ` \\\n  --speculative-draft-model-path ${draftModelPath}`;
-      if (tpSize) cmd += ` \\\n  --tp-size ${tpSize}`;
-      if (memFraction) cmd += ` \\\n  --mem-fraction-static ${memFraction}`;
-      if (attentionBackend) cmd += ` \\\n  --attention-backend ${attentionBackend}`;
+      if (String(draftModelPath ?? '').trim()) cmd += ` \\\n  --speculative-draft-model-path ${quoteShellArg(draftModelPath)}`;
+      if (String(tpSize ?? '').trim()) cmd += ` \\\n  --tp-size ${String(tpSize).trim()}`;
+      if (String(memFraction ?? '').trim()) cmd += ` \\\n  --mem-fraction-static ${String(memFraction).trim()}`;
+      if (String(attentionBackend ?? '').trim()) cmd += ` \\\n  --attention-backend ${quoteShellArg(attentionBackend)}`;
       if (trustRemoteCode) cmd += ` \\\n  --trust-remote-code`;
     }
 
@@ -174,7 +225,7 @@ export const SpecBundleDeployment = () => {
   const titleStyle = { fontSize: '12.5px', fontWeight: '600', minWidth: '148px', flexShrink: 0, color: isDark ? '#ededed' : '#171717', lineHeight: '1.35' };
   const contentStyle = { flex: 1, minWidth: 0 };
   const itemsStyle = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))', gap: '6px', alignItems: 'stretch' };
-  const labelBaseStyle = { padding: '6px 10px', border: `1px solid ${isDark ? '#3f3f3f' : '#d4d4d4'}`, borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '12.5px', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717' };
+  const labelBaseStyle = { padding: '6px 10px', borderWidth: '1px', borderStyle: 'solid', borderColor: isDark ? '#3f3f3f' : '#d4d4d4', borderRadius: '6px', cursor: 'pointer', display: 'inline-flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', fontWeight: '500', fontSize: '12.5px', userSelect: 'none', minWidth: '45px', textAlign: 'center', background: isDark ? '#181818' : '#ffffff', color: isDark ? '#ededed' : '#171717' };
   const checkedStyle = { background: '#C54E36', color: 'white', borderColor: '#C54E36' };
   const subtitleStyle = { display: 'block', fontSize: '10.5px', marginTop: '1px', lineHeight: '1.25', opacity: 1 };
   // Keep compact parenthetical groups like "(--skip-launch-server)" intact so
@@ -213,13 +264,22 @@ export const SpecBundleDeployment = () => {
         style={{ ...cardStyle, ...(idx > 0 ? rowDividerStyle : {}) }}
         className="sg-specbundle-card"
       >
-        <label
-          htmlFor={inputId}
-          style={{ ...inputLabelStyle, ...(item.type === 'checkbox' ? { minHeight: '28px' } : {}) }}
-          className="sg-specbundle-label"
-        >
-          <span>{item.label}</span>
-        </label>
+        {item.type === 'checkbox' ? (
+          <div
+            style={{ ...inputLabelStyle, minHeight: '28px', cursor: 'default' }}
+            className="sg-specbundle-label"
+          >
+            <span>{item.label}</span>
+          </div>
+        ) : (
+          <label
+            htmlFor={inputId}
+            style={inputLabelStyle}
+            className="sg-specbundle-label"
+          >
+            <span>{item.label}</span>
+          </label>
+        )}
         <div style={inputContentStyle}>
           {item.type === 'textarea' ? (
             <textarea
@@ -233,7 +293,7 @@ export const SpecBundleDeployment = () => {
             <label
               htmlFor={inputId}
               className="sg-checkbox-row"
-              style={{ fontSize: '13px', lineHeight: 1.45, color: isDark ? '#ededed' : '#171717', padding: '4.5px 0' }}
+              style={{ fontSize: '13px', lineHeight: 1.45, color: isDark ? '#ededed' : '#171717', padding: '4.5px 0 0' }}
             >
               <input
                 id={inputId}
@@ -251,11 +311,14 @@ export const SpecBundleDeployment = () => {
               value={values[item.id]}
               placeholder={item.placeholder}
               step={item.step}
+              aria-invalid={validationErrors[item.id] ? 'true' : undefined}
               onChange={(e) => handleInputChange(item.id, e.target.value)}
               style={inputStyle}
             />
           )}
-          {item.description && <small style={descStyle}>{item.description}</small>}
+          {validationErrors[item.id]
+            ? <small role="alert" style={{ ...descStyle, color: isDark ? '#f87171' : '#b91c1c' }}>{validationErrors[item.id]}</small>
+            : item.description && <small style={descStyle}>{item.description}</small>}
         </div>
       </div>
     );
@@ -265,8 +328,8 @@ export const SpecBundleDeployment = () => {
     <div style={containerStyle} className="not-prose sg-command-visualizer sg-specbundle">
       {displayOptions.mode && (
         <div style={{ ...standaloneCardStyle, alignItems: 'center' }} className="sg-specbundle-card">
-          <div style={titleStyle} className="sg-specbundle-label"><span>{displayOptions.mode.title}</span></div>
-          <div style={{ ...contentStyle, ...itemsStyle }}>
+          <div id="sg-sb-mode-title" style={titleStyle} className="sg-specbundle-label"><span>{displayOptions.mode.title}</span></div>
+          <div role="radiogroup" aria-labelledby="sg-sb-mode-title" style={{ ...contentStyle, ...itemsStyle }}>
             {displayOptions.mode.items.map(item => {
               const isChecked = values[displayOptions.mode.name] === item.id;
               return (
@@ -310,9 +373,10 @@ export const SpecBundleDeployment = () => {
             <button
               type="button"
               className="sg-command-action-btn"
+              disabled={hasValidationErrors}
               data-copied={copied === 'copied' || copied === true ? 'true' : undefined}
               data-copy-failed={copied === 'failed' ? 'true' : undefined}
-              style={copyBtnStyle}
+              style={{ ...copyBtnStyle, ...(hasValidationErrors ? { opacity: 0.45, cursor: 'not-allowed' } : {}) }}
               onClick={handleCopyCommand}
             >
               <span style={{ display: 'inline-grid', alignItems: 'center', justifyItems: 'center' }}>
