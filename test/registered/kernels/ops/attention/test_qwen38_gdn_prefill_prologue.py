@@ -2,6 +2,7 @@
 
 import itertools
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -18,8 +19,16 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_fn,
     qwen38_gdn_prefill_prologue,
 )
+from sglang.srt.layers.attention.linear import gdn_backend
+from sglang.srt.layers.attention.linear.kernels import gdn_triton
+from sglang.srt.layers.attention.linear.kernels.gdn_flydsl import FlyDSLGDNKernel
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_gfx95_supported
 from sglang.test.ci.ci_register import register_amd_ci
+from sglang.test.kits.attention_unittest.attention_methods import (
+    gdn_attention as gdn_kit,
+)
+from sglang.test.test_utils import CustomTestCase
 
 register_amd_ci(est_time=90, suite="base-b-test-1-gpu-small-amd-mi35x")
 
@@ -512,6 +521,98 @@ class TestQwen38GDNPrefillPrologue(unittest.TestCase):
                 self._assert_exact("scan_beta", beta_fused, beta)
                 torch.testing.assert_close(fused_out, ref_out, atol=2e-2, rtol=2e-2)
                 torch.testing.assert_close(fused_ssm, ref_ssm, atol=2e-3, rtol=2e-2)
+
+
+@unittest.skipIf(
+    not torch.cuda.is_available()
+    or torch.version.hip is None
+    or not is_gfx95_supported(),
+    "Qwen3.8 fused prefill prologue requires ROCm gfx950",
+)
+class TestQwen38GDNPrefillPrologueDispatch(CustomTestCase):
+    """GDNAttnBackend.forward_extend with the producer on and off."""
+
+    def setUp(self):
+        # A fresh request, a fresh request resuming a retained state (as after an
+        # eviction) and a request with a cached prefix.
+        case = gdn_kit.GDNAttentionCase(
+            name="qwen38_prologue_dispatch",
+            backend="triton",
+            forward_mode=ForwardMode.EXTEND,
+            num_k_heads=QWEN38_GDN_NUM_QK_HEADS,
+            num_v_heads=QWEN38_GDN_NUM_V_HEADS,
+            page_size=16,
+            prefix_lens=(0, 0, 48),
+            extend_lens=(1, 37, 64),
+        )
+        # The kit's state pool has a width-2 conv; Qwen3.8's is width 4.
+        create = gdn_kit.Mamba2StateShape.create
+        with patch.object(
+            gdn_kit.Mamba2StateShape,
+            "create",
+            lambda **kwargs: create(**{**kwargs, "conv_kernel": 4}),
+        ):
+            self.fixture = gdn_kit.build_gdn_attention_fixture(
+                self,
+                case,
+                head_k_dim=QWEN38_GDN_HEAD_DIM,
+                head_v_dim=QWEN38_GDN_HEAD_DIM,
+                max_context_len=128,
+            )
+        self.addCleanup(self.fixture.runner._server_args_override.restore)
+        torch.manual_seed(7)
+        attn = self.fixture.actual_module.attn
+        attn.conv_weights = (
+            torch.randn(QWEN38_GDN_QKV_DIM, 4, dtype=torch.bfloat16, device="cuda")
+            * 0.25
+        )
+        attn.activation = "silu"
+        self.fixture.forward_batch.retained_recurrent_state = torch.tensor(
+            [False, True, False], device="cuda"
+        )
+        state = self.fixture.runner.req_to_token_pool.mamba_pool.mamba2_layer_cache(0)
+        self.conv, self.ssm = state.conv[0], state.temporal
+        self.conv.normal_(std=0.3)
+        self.ssm.normal_(std=0.05)
+        self.conv_start, self.ssm_start = self.conv.clone(), self.ssm.clone()
+
+    def _forward(self, enabled):
+        self.conv.copy_(self.conv_start)
+        self.ssm.copy_(self.ssm_start)
+        with (
+            patch.object(gdn_backend, "_enable_qwen38_gdn_prefill_prologue", enabled),
+            patch.object(
+                gdn_backend,
+                "qwen38_gdn_prefill_prologue",
+                wraps=gdn_backend.qwen38_gdn_prefill_prologue,
+            ) as producer,
+        ):
+            out = gdn_kit.run_gdn_fixture_eager(self.fixture)
+        torch.cuda.synchronize()
+        return out, self.conv.clone(), self.ssm.clone(), producer.call_count
+
+    def test_forward_extend_on_and_off_match(self):
+        out_ref, conv_ref, ssm_ref, calls_ref = self._forward(False)
+        out, conv, ssm, calls = self._forward(True)
+        self.assertEqual((calls_ref, calls), (0, 1))
+        self.assertTrue(torch.equal(conv, conv_ref))
+        # q and k differ by at most one BF16 ulp from l2norm_fwd's.
+        torch.testing.assert_close(out, out_ref, atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(ssm, ssm_ref, atol=2e-3, rtol=2e-2)
+
+
+class TestQwen38GDNPrologueKernelSupport(CustomTestCase):
+    """Only the FLA Triton chunk kernel takes the producer's normalized q/k."""
+
+    def test_gluon_and_flydsl_prefill_are_excluded(self):
+        kernel = gdn_triton.TritonGDNKernel()
+        with patch.object(
+            gdn_triton, "_gfx950_gdn_prefill_enabled", return_value=False
+        ):
+            self.assertTrue(kernel.supports_fused_raw_qk_prefill)
+        with patch.object(gdn_triton, "_gfx950_gdn_prefill_enabled", return_value=True):
+            self.assertFalse(kernel.supports_fused_raw_qk_prefill)
+        self.assertFalse(FlyDSLGDNKernel.supports_fused_raw_qk_prefill)
 
 
 if __name__ == "__main__":
