@@ -5,6 +5,11 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.numerics import mul_rn_f32, round_bf16_to_fp32
+from sglang.kernels.ops.diffusion.common.partial_sum import (
+    PartialSum,
+    load_partial_sum,
+    split_partials,
+)
 
 # Column tiles per row. One program per whole row padded to a power of two
 # masked off 37.5% of MiniMax-H3's 5376-wide rows; 2048-wide tiles run both
@@ -61,6 +66,7 @@ def _indexed_gate_bf16_kernel(
     x_ptr,
     gate_ptr,
     other_ptr,
+    peer_ptr,
     indices_ptr,
     hidden_size,
     stride_output_row,
@@ -69,7 +75,10 @@ def _indexed_gate_bf16_kernel(
     stride_other_row,
     stride_indices,
     BLOCK_N: tl.constexpr,
+    HAS_PEER: tl.constexpr,
 ):
+    # with HAS_PEER, other is the sum of two TP ranks' partials (other_ptr and
+    # peer_ptr), rounded as their all-reduce leaves it
     row = tl.program_id(0)
     columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
     mask = columns < hidden_size
@@ -81,8 +90,9 @@ def _indexed_gate_bf16_kernel(
     gate = tl.load(
         gate_ptr + index * stride_gate_row + columns, mask=mask, other=0.0
     ).to(tl.float32)
-    other = tl.load(
-        other_ptr + row * stride_other_row + columns, mask=mask, other=0.0
+    other_offsets = row * stride_other_row + columns
+    other = load_partial_sum(
+        other_ptr + other_offsets, peer_ptr + other_offsets, mask, HAS_PEER
     ).to(tl.float32)
 
     gated = round_bf16_to_fp32(gate * other)
@@ -124,9 +134,10 @@ def _indexed_gate_bf16(
     output: torch.Tensor,
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor,
+    other: torch.Tensor | PartialSum,
     indices: torch.Tensor,
 ) -> torch.Tensor:
+    other, peer = split_partials(other)
     rows, hidden_size = x.shape
     if rows == 0:
         return output
@@ -136,6 +147,7 @@ def _indexed_gate_bf16(
         x,
         gate,
         other,
+        other if peer is None else peer,
         indices,
         hidden_size,
         output.stride(0),
@@ -144,6 +156,7 @@ def _indexed_gate_bf16(
         other.stride(0),
         indices.stride(0),
         BLOCK_N=block_n,
+        HAS_PEER=peer is not None,
         num_warps=4,
     )
     return output
@@ -152,18 +165,22 @@ def _indexed_gate_bf16(
 def indexed_gate_bf16_(
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor,
+    other: torch.Tensor | PartialSum,
     indices: torch.Tensor,
 ) -> torch.Tensor:
+    """In place: ``x += bf16(gate[indices] * other)``. ``other`` may be a
+    two-rank row-parallel layer's ``PartialSum``, which the kernel adds as it
+    reads; both partials then need ``other``'s row stride."""
     return _indexed_gate_bf16(x, x, gate, other, indices)
 
 
 def indexed_gate_bf16(
     x: torch.Tensor,
     gate: torch.Tensor,
-    other: torch.Tensor,
+    other: torch.Tensor | PartialSum,
     indices: torch.Tensor,
 ) -> torch.Tensor:
+    """``indexed_gate_bf16_`` into a new tensor."""
     return _indexed_gate_bf16(torch.empty_like(x), x, gate, other, indices)
 
 

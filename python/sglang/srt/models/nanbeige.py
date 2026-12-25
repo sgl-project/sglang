@@ -35,6 +35,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.utils import configure_dflash_capture
 from sglang.srt.runtime_context import get_parallel
 
 logger = logging.getLogger(__name__)
@@ -325,9 +326,6 @@ class NanbeigeModel(nn.Module):
         # For EAGLE3 / DFLASH: capture *before* unrolled layer id (ids already +1'd).
         self.layers_to_capture = []
 
-    def get_input_embedding(self, input_ids):
-        return self.embed_tokens(input_ids)
-
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -439,9 +437,6 @@ class NanbeigeForCausalLM(nn.Module):
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=True)
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
-
-    def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
-        return self.model.get_input_embedding(input_ids)
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed_tokens
@@ -567,14 +562,7 @@ class NanbeigeForCausalLM(nn.Module):
         if not self.pp_group.is_last_rank:
             return
 
-        if layer_ids is None:
-            raise ValueError(
-                "DFLASH requires explicit layer_ids for aux hidden capture."
-            )
-
-        self.capture_aux_hidden_states = True
-        # Unrolled ids: capture before step (k+1) == after HF-style layer k.
-        self.model.layers_to_capture = [val + 1 for val in layer_ids]
+        configure_dflash_capture(self, layer_ids)
 
 
 class NanbeigeForSequenceClassification(nn.Module):
@@ -592,8 +580,6 @@ class NanbeigeForSequenceClassification(nn.Module):
         )
         self.score = nn.Linear(config.hidden_size, config.num_labels, bias=False)
         self.pooler = Pooler(pooling_type=PoolingType.LAST, normalize=False)
-
-        self.eos_token_id = config.eos_token_id
 
     @torch.no_grad()
     def forward(
