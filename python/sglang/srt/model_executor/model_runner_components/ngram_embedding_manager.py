@@ -289,7 +289,7 @@ class NgramEmbeddingManager:
                 # decode paths, which a PD decode request has not run yet.
                 # Slice the tail first: origin_input_ids can be ~100k tokens.
                 tail = (req.origin_input_ids[-(n1 + 1) :] + req.output_ids)[-(n1 + 1) :]
-                rows.append(self.engram_hasher.history_row(tail[:-1]))
+                rows.append(self.engram_hasher.history_row(tail[:-1], req=req))
             # Pinned copies keep the admission fence from stalling the CPU.
             slots = async_h2d(
                 [req.kv.req_pool_idx for req in batch.reqs],
@@ -306,7 +306,7 @@ class NgramEmbeddingManager:
         for req, start in zip(batch.reqs, batch.prefix_lens, strict=True):
             lo = max(0, start - n1)
             ids = req.full_untruncated_fill_ids[lo:start]
-            rows.append(self.engram_hasher.history_row(ids))
+            rows.append(self.engram_hasher.history_row(ids, req=req))
         # The forward stream waits on the schedule stream, which orders this copy.
         batch.engram_history = async_h2d(
             rows, dtype=torch.int32, device=self.engram_hasher.history.device
