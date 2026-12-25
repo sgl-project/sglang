@@ -340,7 +340,9 @@ class TestDisaggHandoffGrammar(CustomTestCase):
         )
         self.assertIsNone(req.to_finish)
         self.assertEqual(list(req.output_ids), [self.a])
+        self.assertEqual(req.grammar.current_token, self.a)
         self.assertTrue(req.grammar.try_accept_tokens([self.b]))
+        self.assertEqual(req.grammar.current_token, self.b)
 
     def test_terminal_handoff_preserves_grammar_stop(self):
         eos = self.tokenizer.eos_tokens[0]
@@ -349,6 +351,7 @@ class TestDisaggHandoffGrammar(CustomTestCase):
         )
         _commit_disagg_handoff(self.req, self.processor, eos)
         self.assertTrue(self.req.grammar.is_terminated())
+        self.assertEqual(self.req.grammar.current_token, eos)
 
     def test_invalid_handoff_defers_abort_to_result_processing(self):
         _commit_disagg_handoff(self.req, self.processor, self.b)
