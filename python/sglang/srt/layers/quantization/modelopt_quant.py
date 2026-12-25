@@ -312,14 +312,16 @@ def _excludes_shared_expert_body(exclude_modules: List[str]) -> bool:
 
 
 def _routed_expert_quant_algos(quantized_layers: Dict[str, Any]) -> set[str]:
-    return {
-        str(info["quant_algo"]).upper()
-        for name, info in quantized_layers.items()
-        if ".experts" in name
-        and "shared_expert" not in name
-        and isinstance(info, dict)
-        and info.get("quant_algo")
-    }
+    algos: set[str] = set()
+    for name, info in quantized_layers.items():
+        if ".experts" in name and "shared_expert" not in name:
+            algo = info.get("quant_algo") if isinstance(info, dict) else None
+            algos.add(
+                algo.strip().upper()
+                if isinstance(algo, str) and algo.strip()
+                else ""
+            )
+    return algos
 
 
 _BARE_LAYER_EXPERTS = re.compile(r"(?:^|\.)layers\.\d+\.experts\b")
@@ -914,15 +916,25 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         cls, quant_cfg: Dict[str, Any], quantization: Optional[str]
     ) -> bool:
         """Whether a modelopt_mixed quantization config quantizes every routed expert to NVFP4."""
-        if quantization != "modelopt_mixed":
+        if quantization != "modelopt_mixed" or not isinstance(quant_cfg, dict):
             return False
-        quantized_layers = quant_cfg.get("quantized_layers")
-        if quantized_layers is None:
-            # hf_quant_config.json nests the layer table under "quantization".
-            quantized_layers = (quant_cfg.get("quantization") or {}).get(
-                "quantized_layers"
-            )
-        return _routed_expert_quant_algos(quantized_layers or {}) == {"NVFP4"}
+        cur: Any = quant_cfg
+        quantized_layers: Any = None
+        seen: set[int] = set()
+        while isinstance(cur, dict) and id(cur) not in seen:
+            seen.add(id(cur))
+            ql = cur.get("quantized_layers")
+            if isinstance(ql, dict):
+                quantized_layers = (
+                    {**quantized_layers, **ql}
+                    if isinstance(quantized_layers, dict)
+                    else dict(ql)
+                )
+            nxt = cur.get("quantization")
+            cur = nxt if isinstance(nxt, dict) else None
+        if not isinstance(quantized_layers, dict):
+            return False
+        return _routed_expert_quant_algos(quantized_layers) == {"NVFP4"}
 
     @classmethod
     def from_config(cls, config: Dict[str, Any]) -> ModelOptMixedPrecisionConfig:
@@ -3069,6 +3081,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer.w2_weight.data = l2_pair[0]
         layer.w2_weight_scale.data = l2_pair[1]
         layer._mega_moe_nvfp4 = True
+        layer._mega_moe_no_fallback = True
         layer._mega_moe_weights_built = True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
