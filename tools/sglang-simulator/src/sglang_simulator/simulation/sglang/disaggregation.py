@@ -37,6 +37,7 @@ class _Room:
     data_start: float = 0.0
     moving: bool = False
     expires: float = math.inf
+    last_finished: bool = False
 
 
 class _PrefillLink:
@@ -46,9 +47,10 @@ class _PrefillLink:
     waves from other Prefills. Advance at the slower endpoint's fair share.
     """
 
-    def __init__(self, send, now):
+    def __init__(self, send, now, *, require_last_stage: bool = False):
         self.send = send
         self.now = now
+        self.require_last_stage = require_last_stage
         self.rooms = OrderedDict()
         self.receiving = {}
         self.active = {}  # Rooms with at least one queued wave.
@@ -73,6 +75,8 @@ class _PrefillLink:
         return state
 
     def complete_if_ready(self, room, state):
+        if self.require_last_stage and not state.last_finished:
+            return
         if not state.waves and len(state.finished) == 2:
             for peer in state.peers.values():
                 self.send(peer, room, b"ok")
@@ -158,6 +162,24 @@ def _room_timeout():
     )
 
 
+def _pp_local_result_enabled() -> bool:
+    from sglang.srt.environ import envs
+
+    flag = getattr(envs, "SGLANG_ENABLE_PP_PD_LOCAL_RESULT", None)
+    return bool(flag is not None and flag.get())
+
+
+def _pp_local_result_active() -> bool:
+    """Whether PP>1 Prefill uses SGLang's local-result last-stage KV handoff."""
+    from sglang.srt.runtime_context import get_disagg, get_parallel
+
+    return (
+        get_parallel().pp_size > 1
+        and _pp_local_result_enabled()
+        and get_disagg().disaggregation_transfer_backend == "mooncake"
+    )
+
+
 class _PrefillBootstrapServer(_FakeBootstrapServer):
     def __init__(self, host, port):
         from sglang.srt.utils.network import NetworkAddress
@@ -165,7 +187,9 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
         self._listen(NetworkAddress(host, port).to_tcp(), self._serve)
 
     def _serve(self):
-        link = _PrefillLink(self._send, time.monotonic())
+        link = _PrefillLink(
+            self._send, time.monotonic(), require_last_stage=_pp_local_result_active()
+        )
         aborted = OrderedDict()
         timeout = _room_timeout()
 
@@ -203,7 +227,8 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
                 abort(room)
                 continue
             if room in aborted:
-                self._send(peer, room, b"failed")
+                if op not in (b"last_wave", b"last_finish"):
+                    self._send(peer, room, b"failed")
                 continue
             if op in (b"P", b"D"):
                 state = link.rooms.setdefault(room, _Room())
@@ -217,7 +242,7 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
                     op == b"wave"
                     and peer == state.peers.get(b"P")
                     and len(payload) == 1
-                ):
+                ) or (op == b"last_wave" and len(payload) == 1):
                     if len(payload[0]) != _WAVE_TIMES.size or b"D" not in state.peers:
                         abort(room)
                         continue
@@ -226,11 +251,15 @@ class _PrefillBootstrapServer(_FakeBootstrapServer):
                         abort(room)
                         continue
                     link.enqueue(room, alpha, work)
+                elif op == b"last_finish":
+                    state.last_finished = True
+                    link.complete_if_ready(room, state)
                 elif op == b"finish" and peer in state.peers.values():
                     state.finished.add(peer)
                     link.complete_if_ready(room, state)
             else:
-                self._send(peer, room, b"failed")
+                if op not in (b"last_wave", b"last_finish"):
+                    self._send(peer, room, b"failed")
                 continue
             if room in link.rooms:
                 state.expires = link.now + timeout
@@ -468,12 +497,27 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
         def __init__(self, mgr, bootstrap_addr, bootstrap_room, **kwargs):
             super().__init__(mgr, bootstrap_addr, bootstrap_room, **kwargs)
             host, port = bootstrap_addr.rsplit(":", 1)
-            self.connect(
-                mgr, NetworkAddress(host, int(port)).to_tcp(), bootstrap_room, b"P"
-            )
+            address = NetworkAddress(host, int(port)).to_tcp()
+            self.connect(mgr, address, bootstrap_room, b"P")
             self.wave_index = 0
             self.estimator = mgr.estimator
             self.page_bytes = mgr.page_bytes
+            self._use_last_fence = bool(getattr(mgr, "pp_local_result", False))
+            self._last_sock = None
+            self._last_notified = False
+            if self._use_last_fence:
+                parallel = get_parallel()
+                if (
+                    parallel.attn_tp_rank == 0
+                    and parallel.pp_rank == parallel.pp_size - 1
+                ):
+                    socks = getattr(mgr, "_last_stage_sockets", None)
+                    if socks is None:
+                        socks = mgr._last_stage_sockets = {}
+                    sock = socks.get(address)
+                    if sock is None:
+                        sock = socks[address] = _connect(address)
+                    self._last_sock = sock
 
         def clear(self):
             super().clear()
@@ -485,18 +529,37 @@ def _wall_clock_endpoints(fake_sender, fake_receiver):
             if self.estimator:
                 self.estimator.finish_request(str(self.bootstrap_room))
 
+        def _pack_wave(self, kv_indices) -> bytes:
+            nbytes = len(kv_indices) * self.page_bytes
+            work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
+                nbytes, str(self.bootstrap_room), self.wave_index
+            )
+            self.wave_index += 1
+            return _WAVE_TIMES.pack(self.estimator.alpha, work)
+
         def send(self, kv_indices, *args, **kwargs):
+            kwargs.pop("send_aux", None)
+            kwargs.pop("indices_event", None)
             super().send(kv_indices, *args, **kwargs)
-            if self.estimator is not None and self.connection is not None:
-                nbytes = len(kv_indices) * self.page_bytes
-                work = nbytes / self.estimator.bandwidth + self.estimator.est_excursion(
-                    nbytes, str(self.bootstrap_room), self.wave_index
-                )
+            if self.estimator is None:
+                return
+            if self._use_last_fence:
+                if self._last_sock is not None:
+                    _try_send(
+                        self._last_sock,
+                        [b"last_wave", self.room, self._pack_wave(kv_indices)],
+                    )
+                return
+            if self.connection is not None:
                 if not self.connection.send(
-                    b"wave", self.room, _WAVE_TIMES.pack(self.estimator.alpha, work)
+                    b"wave", self.room, self._pack_wave(kv_indices)
                 ):
                     self.abort()
-                self.wave_index += 1
+
+        def notify_last_stage_done(self):
+            if self._last_sock is not None and not self._last_notified:
+                self._last_notified = True
+                _try_send(self._last_sock, [b"last_finish", self.room])
 
         def poll(self):
             if self.conclude_state is not None:
@@ -566,18 +629,48 @@ def install_transport_hooks():
     fake_manager = original_get_kv_class(
         utils.TransferBackend.FAKE, utils.KVClassType.MANAGER
     )
+    fake_sender = original_get_kv_class(
+        utils.TransferBackend.FAKE, utils.KVClassType.SENDER
+    )
+    original_fake_send = getattr(fake_sender, "send", None)
+    if original_fake_send is not None and not getattr(
+        original_fake_send, "_simulator_accepts_aux", False
+    ):
+
+        def compat_fake_send(
+            self, kv_indices, state_indices=None, num_kv_tokens=None, **kwargs
+        ):
+            kwargs.pop("send_aux", None)
+            kwargs.pop("indices_event", None)
+            return original_fake_send(self, kv_indices, state_indices, num_kv_tokens)
+
+        compat_fake_send._simulator_accepts_aux = True
+        fake_sender.send = compat_fake_send
 
     if blocking:
         sender, receiver = _wall_clock_endpoints(
-            original_get_kv_class(utils.TransferBackend.FAKE, utils.KVClassType.SENDER),
+            fake_sender,
             original_get_kv_class(
                 utils.TransferBackend.FAKE, utils.KVClassType.RECEIVER
             ),
         )
 
+    class _SimRequestStatus(dict):
+        def collect(self, key):
+            return [1] if _pp_local_result_enabled() else [0]
+
     class SimulationKVManager(fake_manager):
         # The default early allocation has no deferred bootstrap state or room waiters.
         deferred_bootstrap = None
+
+        def kv_layout_shows_pulled_layers(self, stage_layers):
+            return _pp_local_result_enabled()
+
+        def decode_pulls_last_pp_stage(self, bootstrap_room, last_stage_layers):
+            return _pp_local_result_enabled()
+
+        def send_counts(self, bootstrap_room):
+            return (0, 0)
 
         def __init__(
             self, args, disaggregation_mode, server_args, is_mla_backend=False
@@ -587,9 +680,12 @@ def install_transport_hooks():
                     "PD simulation requires decode allocation policy 'early'"
                 )
             super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
+            self.request_status = _SimRequestStatus()
+            self.pp_local_result = False
             if blocking:
                 self.connections = {}
                 if disaggregation_mode.value == "prefill":
+                    self.pp_local_result = _pp_local_result_active()
                     self.estimator = None
                     self.page_bytes = 0
                     config = ConfigManager.get_kv_transfer_config()

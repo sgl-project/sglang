@@ -97,3 +97,99 @@ def test_pp_handoff_and_timeout_are_isolated_by_room(monkeypatch):
         assert not conn.pending
     estimator.finish_request.assert_any_call("101")
     estimator.finish_request.assert_any_call("102")
+
+
+def test_prefill_link_waits_for_last_stage_under_pp_local_result():
+    sent = []
+    link = pd._PrefillLink(
+        lambda peer, room, status: sent.append((peer, room, status)),
+        0.0,
+        require_last_stage=True,
+    )
+    room = b"42"
+    state = pd._Room(peers={b"P": b"p0", b"D": b"d0"}, finished={b"p0", b"d0"})
+    link.rooms[room] = state
+
+    # PP0 and Decode finished, but last PP stage has not signaled yet.
+    link.complete_if_ready(room, state)
+    assert sent == []
+    assert room in link.rooms
+
+    # Once last PP stage completes, both peers receive ok and room is cleared.
+    state.last_finished = True
+    link.complete_if_ready(room, state)
+    assert set(sent) == {(b"p0", room, b"ok"), (b"d0", room, b"ok")}
+    assert room not in link.rooms
+
+
+def test_pp_local_result_sender_routes_waves_and_finish_from_last_stage(monkeypatch):
+    from sglang.srt.disaggregation.fake.conn import FakeKVReceiver, FakeKVSender
+    from sglang.srt.runtime_context import get_parallel
+
+    sockets = []
+
+    def socket(_):
+        replies = deque()
+        sock = SimpleNamespace(
+            send_multipart=Mock(),
+            poll=lambda _: bool(replies),
+            recv_multipart=replies.popleft,
+            replies=replies,
+        )
+        sockets.append(sock)
+        return sock
+
+    monkeypatch.setattr(pd, "_connect", socket)
+    monkeypatch.setattr(pd, "_decode_endpoint", lambda: "decode")
+    sender, _ = pd._wall_clock_endpoints(FakeKVSender, FakeKVReceiver)
+    estimator = Mock(alpha=0.0, bandwidth=1e9)
+    estimator.est_excursion.return_value = 0.0
+    prefill = SimpleNamespace(
+        connections={}, estimator=estimator, page_bytes=20 * 10**6, pp_local_result=True
+    )
+    addr = "127.0.0.1:8999"
+    parallel = get_parallel()
+
+    with parallel.override(attn_tp_rank=0, pp_rank=0, pp_size=2):
+        leader = sender(prefill, addr, 202)
+        leader.send([0], send_aux=False, indices_event=object())
+        # Under PP_PD_LOCAL_RESULT, PP0 defers wave accounting to the last stage.
+        assert all(
+            call.args[0][0] != b"wave"
+            for call in leader.connection.socket.send_multipart.call_args_list
+        )
+
+    with parallel.override(attn_tp_rank=0, pp_rank=1, pp_size=2):
+        last_stage = sender(prefill, addr, 202)
+        last_stage.send([0], send_aux=True, indices_event=object())
+        last_stage.notify_last_stage_done()
+        # Idempotent second notification does not emit duplicate last_finish.
+        last_stage.notify_last_stage_done()
+
+    frames = [c.args[0] for c in last_stage._last_sock.send_multipart.call_args_list]
+    assert frames[0][0] == b"last_wave" and frames[0][1] == b"202"
+    assert pd._WAVE_TIMES.unpack(frames[0][2]) == pytest.approx((0.0, 0.020))
+    assert frames[1] == [b"last_finish", b"202"]
+    assert len(frames) == 2
+
+
+def test_install_load_utils_stub_adds_cpu_mamba_stubs(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from sglang_simulator.simulation.sglang.sgl_kernel_hook import (
+        install_load_utils_stub,
+    )
+
+    fake_sgl_kernel = ModuleType("sgl_kernel")
+    fake_load_utils = ModuleType("sgl_kernel.load_utils")
+    fake_mamba = ModuleType("sgl_kernel.mamba")
+    monkeypatch.setitem(sys.modules, "sgl_kernel", fake_sgl_kernel)
+    monkeypatch.setitem(sys.modules, "sgl_kernel.load_utils", fake_load_utils)
+    monkeypatch.setitem(sys.modules, "sgl_kernel.mamba", fake_mamba)
+
+    install_load_utils_stub()
+    for op in ("mamba_chunk_scan_combined_cpu", "selective_state_update_cpu"):
+        assert hasattr(fake_mamba, op)
+        with pytest.raises(RuntimeError, match="Unexpected CPU mamba activation"):
+            getattr(fake_mamba, op)()
