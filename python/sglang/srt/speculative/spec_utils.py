@@ -1027,20 +1027,22 @@ def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
 
     Clear the extend mask so only the post-verify commit writes a checkpoint.
     """
-    if not get_exec().mamba.enable_mamba_extra_buffer:
+    mamba = get_exec().mamba
+    if not mamba.enable_mamba_extra_buffer:
         return
     # An idle DP rank can run verify with only padding rows and no plan.
-    if not batch.token_to_kv_pool_allocator.state.tracks_decode_state or not batch.reqs:
+    if (
+        not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+        or not batch.reqs
+        or not mamba.enable_mamba_decode_tracking
+    ):
         batch.state_track_metadata = EMPTY_TRACKING
         return
     plan = batch.decode_tracking
     assert plan is not None and len(plan.positions) == len(batch.reqs), (
         "verify requires a tracking plan for the launched rows"
     )
-    if (
-        _VERIFY_TRACK_INDICES is not None
-        and not get_exec().mamba.enable_mamba_extra_buffer_lazy
-    ):
+    if _VERIFY_TRACK_INDICES is not None and not mamba.enable_mamba_extra_buffer_lazy:
         indices = _VERIFY_TRACK_INDICES.resolve(batch)
     else:
         indices = resolve_verify_track_indices(batch, plan.positions)
