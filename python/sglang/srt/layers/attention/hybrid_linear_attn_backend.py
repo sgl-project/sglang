@@ -1445,6 +1445,7 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
     supports_request_scratch: bool = True
 
     needs_cpu_seq_lens: bool = False
+    _native_causal_conv_only: bool = False
 
     def __init__(self, model_runner: ModelRunner):
         super().__init__(model_runner)
@@ -1510,11 +1511,24 @@ class Mamba2AttnBackend(MambaAttnBackendBase):
         use_triton_causal_conv: bool = False,
     ):
         assert isinstance(self.forward_metadata, Mamba2Metadata)
-        # Page-major stores state strided; only the stride-aware Triton causal-conv
-        # reads it (CUDA causal_conv1d garbles it). A model may also force Triton.
-        use_triton_causal_conv = (
-            use_triton_causal_conv or get_memory().enable_page_major_kv_layout
-        )
+        if self._native_causal_conv_only:
+            if self.forward_metadata.is_target_verify:
+                raise NotImplementedError(
+                    f"{type(self).__name__} does not support speculative target verify "
+                    "with native causal_conv1d"
+                )
+            if get_memory().enable_page_major_kv_layout:
+                raise NotImplementedError(
+                    f"{type(self).__name__} does not support page-major KV layout "
+                    "with native causal_conv1d"
+                )
+            use_triton_causal_conv = False
+        else:
+            # Page-major stores state strided; only the stride-aware Triton causal-conv
+            # reads it (CUDA causal_conv1d garbles it). A model may also force Triton.
+            use_triton_causal_conv = (
+                use_triton_causal_conv or get_memory().enable_page_major_kv_layout
+            )
         layer_cache = self.state_layer_cache(layer_id)
         metadata = self.forward_metadata
         intermediate_state_indices = None
