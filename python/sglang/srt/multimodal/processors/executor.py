@@ -1,4 +1,3 @@
-import asyncio
 import copy
 import threading
 from typing import Any, Callable, Optional, TypeVar
@@ -22,6 +21,7 @@ class MultimodalProcessorExecutor:
         max_workers: int,
         *,
         initializer: Optional[Callable[[], None]] = None,
+        prepare_task: Optional[Callable[[], None]] = None,
     ):
         # Resolved per clone rather than captured here: a subclass keeps
         # customizing `_processor` after `super().__init__()` has already built
@@ -34,15 +34,14 @@ class MultimodalProcessorExecutor:
             max_workers=max_workers,
             thread_name_prefix="sglang-mm-processor",
             initializer=initializer,
+            prepare_task=prepare_task,
         )
         self._worker_state = _WorkerState()
         self._clone_lock = threading.Lock()
 
     async def run(self, function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            self._executor, self._run, function, args, kwargs
-        )
+        # a cancelled caller waits for a running call, which still holds its inputs
+        return await self._executor.run_to_completion(self._run, function, args, kwargs)
 
     def _run(
         self,

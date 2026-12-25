@@ -34,10 +34,10 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_spec,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_amd_ci(est_time=10, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 
 class TestDsaFp4IndexerDcp1(CustomTestCase):
@@ -688,6 +688,7 @@ class TestDsaFp4IndexerDcp1(CustomTestCase):
             linear = SimpleNamespace(
                 needs_cpu_seq_lens=False,
                 supports_prefill_graph_extend=lambda: False,
+                supports_retained_recurrent_state=False,
             )
             attn_backend = HybridLinearAttnBackend(dsa, linear, [0])
         else:
