@@ -22,6 +22,10 @@ _LOG2_E = tl.constexpr(1.4426950408889634)
 _LN_2 = tl.constexpr(0.6931471805599453)
 
 
+def rocm_router_gate_supports(*, num_experts: int, topk: int) -> bool:
+    return num_experts == _GATE_NUM_EXPERTS and 0 < topk <= _MAX_TOPK
+
+
 def rocm_router_max_tokens(
     *,
     num_experts: int,
@@ -31,7 +35,7 @@ def rocm_router_max_tokens(
 ) -> int:
     """Rows up to which rocm_router_gemv_split_k + rocm_router_gate
     serve the router, -1 when the device or the shape rules them out."""
-    if num_experts != _GATE_NUM_EXPERTS or not 0 < topk <= _MAX_TOPK:
+    if not rocm_router_gate_supports(num_experts=num_experts, topk=topk):
         return -1
     return rocm_gemv_split_k_max_tokens(
         n=num_experts, k=hidden_size, weight_dtype=weight_dtype
@@ -219,16 +223,21 @@ def _router_gate_kernel(
     bias_ptr,  # [384] fp32 or bf16 (HAS_BIAS)
     weights_ptr,  # [M, TOPK] fp32
     ids_ptr,  # [M, TOPK] int32
+    num_valid_ptr,  # [1] rows below it are real tokens (MASK_PADDED)
     stride_lm,
     stride_ps,
     stride_pm,
     stride_om,
     routed_scaling_factor,
+    shared_id_base,
+    padded_id,
     SPLIT_K: tl.constexpr,
     WRITE_LOGITS: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     RENORM: tl.constexpr,
     TOPK: tl.constexpr,
+    NUM_SHARED: tl.constexpr,
+    MASK_PADDED: tl.constexpr,
 ):
     row = tl.program_id(0)
     weights, ids = _gate_row(
@@ -247,7 +256,16 @@ def _router_gate_kernel(
         TOPK,
     )
     lane = tl.arange(0, 64)
-    out_mask = lane < TOPK
+    if NUM_SHARED > 0:
+        # fused_append_shared_experts: shared slot s holds id shared_id_base + s, weight 1.0
+        is_shared = lane >= TOPK
+        weights = tl.where(is_shared, 1.0, weights)
+        ids = tl.where(is_shared, shared_id_base + lane - TOPK, ids)
+    if MASK_PADDED:
+        padded = row >= tl.load(num_valid_ptr)
+        weights = tl.where(padded, 0.0, weights)
+        ids = tl.where(padded, padded_id, ids)
+    out_mask = lane < TOPK + NUM_SHARED
     tl.store(weights_ptr + row * stride_om + lane, weights, mask=out_mask)
     tl.store(ids_ptr + row * stride_om + lane, ids, mask=out_mask)
 
@@ -260,13 +278,25 @@ def rocm_router_gate(
     routed_scaling_factor: Optional[float],
     *,
     partials: Optional[torch.Tensor] = None,
+    num_shared: int = 0,
+    num_token_non_padded: Optional[torch.Tensor] = None,
+    padded_id: int = 0,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """aiter topk_gating(..., score_func="sqrtsoftplus") for 384 experts: fp32 weights and int32
     ids [M, topk]; with partials their fixed-order sum is gated and written into
-    gating_output."""
+    gating_output. num_shared > 0 appends fused_append_shared_experts(..., scale_factor=1.0,
+    N=384) columns: ids and weights become [M, topk + num_shared]. With num_token_non_padded,
+    the rows from it on get id padded_id and weight 0 in every column."""
     M, num_experts = gating_output.shape
-    assert num_experts == _GATE_NUM_EXPERTS and 0 < topk <= _MAX_TOPK
+    assert rocm_router_gate_supports(num_experts=num_experts, topk=topk)
+    assert 0 <= num_shared <= _WARP - topk
     assert gating_output.stride(1) == 1
+    if num_token_non_padded is not None:
+        assert (
+            num_token_non_padded.numel() == 1
+            and not num_token_non_padded.dtype.is_floating_point
+            and num_token_non_padded.device == gating_output.device
+        )
     if partials is not None:
         assert (
             partials.shape[1:] == (M, num_experts) and partials.dtype == torch.float32
@@ -282,8 +312,9 @@ def rocm_router_gate(
         assert (
             correction_bias.shape == (num_experts,) and correction_bias.is_contiguous()
         )
-    weights = torch.empty((M, topk), dtype=torch.float32, device=gating_output.device)
-    ids = torch.empty((M, topk), dtype=torch.int32, device=gating_output.device)
+    width = topk + num_shared
+    weights = torch.empty((M, width), dtype=torch.float32, device=gating_output.device)
+    ids = torch.empty((M, width), dtype=torch.int32, device=gating_output.device)
     if M == 0:
         return weights, ids
     _router_gate_kernel[(M,)](
@@ -292,16 +323,21 @@ def rocm_router_gate(
         correction_bias if correction_bias is not None else gating_output,
         weights,
         ids,
+        num_token_non_padded if num_token_non_padded is not None else ids,
         gating_output.stride(0),
         stride_ps,
         stride_pm,
         weights.stride(0),
         float(1.0 if routed_scaling_factor is None else routed_scaling_factor),
+        num_experts,
+        padded_id,
         SPLIT_K=split_k,
         WRITE_LOGITS=split_k > 0,
         HAS_BIAS=correction_bias is not None,
         RENORM=bool(renormalize),
         TOPK=topk,
+        NUM_SHARED=num_shared,
+        MASK_PADDED=num_token_non_padded is not None,
         num_warps=1,
     )
     return weights, ids

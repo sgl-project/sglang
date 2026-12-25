@@ -1,11 +1,13 @@
 import unittest
 from math import log, sqrt
+from types import SimpleNamespace
 
 import torch
 
-from sglang.srt.dllm.attention import build_dllm_prefill_blockwise_mask
+from sglang.srt.dllm.prefill_mask import build_dllm_prefill_blockwise_mask
 from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.test_utils import CustomTestCase
 
 try:
     from flashinfer import (
@@ -125,18 +127,24 @@ def _run_ragged_prefix_cascade(q, k_ext, v_ext, k_prefix, v_prefix, block_size):
     return merge_state(current_out, current_lse, prefix_out, prefix_lse)
 
 
-class TestDllmPrefillBlockwiseMask(unittest.TestCase):
+class TestDllmPrefillBlockwiseMask(CustomTestCase):
     def test_masked_and_unmasked_select_different_wrappers(self):
-        backend = object.__new__(FlashInferAttnBackend)
-        unmasked_wrapper = object()
-        masked_wrapper = object()
-        backend.prefill_wrapper_ragged = unmasked_wrapper
-        backend.prefill_wrapper_ragged_custom_mask = masked_wrapper
+        unmasked_wrappers = [object()]
+        masked_wrappers = [object()]
+        backend = SimpleNamespace(
+            prefill_wrappers_ragged=unmasked_wrappers,
+            prefill_wrappers_ragged_custom_mask=masked_wrappers,
+        )
 
-        self.assertIs(backend._select_prefill_ragged_wrapper(None), unmasked_wrapper)
         self.assertIs(
-            backend._select_prefill_ragged_wrapper(torch.ones(1, dtype=torch.bool)),
-            masked_wrapper,
+            FlashInferAttnBackend._select_prefill_ragged_wrappers(backend, None),
+            unmasked_wrappers,
+        )
+        self.assertIs(
+            FlashInferAttnBackend._select_prefill_ragged_wrappers(
+                backend, torch.ones(1, dtype=torch.bool)
+            ),
+            masked_wrappers,
         )
 
     def test_ragged_multi_block_mask(self):

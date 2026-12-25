@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -31,14 +32,17 @@ from sglang.multimodal_gen.runtime.models.dits.ming_image import (
     MingSiluAndMul,
 )
 from sglang.multimodal_gen.runtime.models.encoders.ming_image import ming_position_ids
+from sglang.multimodal_gen.runtime.models.schedulers.scheduling_flow_match_euler_discrete import (
+    FlowMatchEulerDiscreteScheduler,
+)
 from sglang.multimodal_gen.runtime.pipelines.ming_image_pipeline import (
     MingImagePipeline,
-    prepare_mu,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.ming_image import (
     MingImageReferenceStage,
     ming_reference_size,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.triton_utils.fused_moe import fused_experts
 from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -48,19 +52,28 @@ from sglang.srt.runtime_context import get_context
 @pytest.mark.parametrize(
     "checkpoint,config_cls,sampling_cls",
     [
-        ("Design", MingImagePipelineConfig, MingImageSamplingParams),
-        ("Design-Layer", MingImageLayerPipelineConfig, MingImageLayerSamplingParams),
+        ("0.1-Design", MingImagePipelineConfig, MingImageSamplingParams),
+        (
+            "0.1-Design-Layer",
+            MingImageLayerPipelineConfig,
+            MingImageLayerSamplingParams,
+        ),
+        (
+            "0.2-Design-Layer",
+            MingImageLayerPipelineConfig,
+            MingImageLayerSamplingParams,
+        ),
     ],
 )
 @pytest.mark.parametrize(
     "path_template",
     [
-        "inclusionAI/Ming-Image-0.1-{}",
-        "/models/Ming-Image-0.1-{}",
-        "/cache/models--inclusionAI--Ming-Image-0.1-{}/snapshots/revision",
+        "inclusionAI/Ming-Image-{}",
+        "/models/Ming-Image-{}",
+        "/cache/models--inclusionAI--Ming-Image-{}/snapshots/revision",
     ],
 )
-def test_registry_resolves_both_checkpoints(
+def test_registry_resolves_public_checkpoints(
     checkpoint, config_cls, sampling_cls, path_template, monkeypatch
 ):
     monkeypatch.setattr(
@@ -113,7 +126,12 @@ def test_encoder_loader_is_pipeline_local():
 
 @pytest.mark.parametrize(
     "prompt,count",
-    [("", 4), ("Decompose this image into 2 layers.", 2), ("Number of layers: 3", 3)],
+    [
+        ("", 4),
+        ("Decompose this image into 1 layer.", 1),
+        ("Decompose this image into 2 layers.", 2),
+        ("Number of layers: 3", 3),
+    ],
 )
 def test_layer_count_request_and_output_contract(prompt, count):
     params = MingImageLayerSamplingParams(prompt=prompt)
@@ -121,6 +139,13 @@ def test_layer_count_request_and_output_contract(prompt, count):
     assert params.num_samples_per_request == count
     assert "num_layers" in params.image_request_extra_fields()
     assert params.default_image_output_format() == "png"
+
+
+@pytest.mark.parametrize("cls", [MingImageSamplingParams, MingImageLayerSamplingParams])
+def test_cpu_generator_is_a_default_not_an_override(cls):
+    assert cls().generator_device == "cpu"
+    assert cls.default_image_generator_device() == "cpu"
+    assert cls(generator_device="cuda").generator_device == "cuda"
 
 
 @pytest.mark.parametrize("count", [0, -1, True, 1.5, "2"])
@@ -148,6 +173,77 @@ def test_cpu_noise_draw_preserves_official_frame_order():
     assert config.get_latent_dtype(torch.bfloat16) == torch.float32
     assert config.shard_latents_for_sp(batch, actual) == (actual, False)
     assert config.get_classifier_free_guidance_scale(batch, 2.0) == 3.0
+
+
+@torch.no_grad()
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA PTX")
+@pytest.mark.parametrize("shape", [(1, 17, 3840), (2, 19, 3840), (1, 4416, 3840)])
+@pytest.mark.parametrize("with_residual", [False, True])
+def test_ming_norm_epilogue_matches_native(shape, with_residual, monkeypatch):
+    from sglang.kernels.ops.diffusion import BitExactFusionGate
+    from sglang.multimodal_gen.runtime.models.dits import ming_image
+    from sglang.srt.layers.layernorm import RMSNorm
+
+    state = BitExactFusionGate("Ming epilogue test", per_signature=True)
+    monkeypatch.setattr(ming_image, "_MING_NORM_SCALE_FUSION", state)
+    norm = MingRMSNorm(3840).to("cuda", torch.bfloat16)
+    norm.weight.copy_(torch.randn_like(norm.weight))
+    for _ in range(2):
+        x = torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+        scale = torch.randn(shape[0], 1, 4 * 3840, device="cuda", dtype=x.dtype).chunk(
+            4, -1
+        )[1]
+        residual = torch.randn_like(x) if with_residual else None
+        expected = RMSNorm.forward_native(norm, x) * scale
+        if residual is not None:
+            expected = residual + expected
+        actual = ming_image._ming_norm_scale(x, scale, norm, True, residual)
+        assert torch.equal(actual, expected)
+    assert state.verified and not state.disabled
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = ming_image._ming_norm_scale(x, scale, norm, True, residual)
+    x.copy_(torch.randn_like(x))
+    scale.copy_(torch.randn_like(scale))
+    graph.replay()
+    expected = RMSNorm.forward_native(norm, x) * scale
+    if residual is not None:
+        expected = residual + expected
+    assert torch.equal(captured, expected)
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("case", ["cpu", "strided", "small", "disabled", "compile"])
+def test_ming_norm_epilogue_fallback(case, monkeypatch):
+    from sglang.kernels.ops.diffusion import BitExactFusionGate
+    from sglang.multimodal_gen.runtime.models.dits import ming_image
+
+    if case != "cpu" and not torch.cuda.is_available():
+        pytest.skip("CUDA needed to isolate the layout/compile guard")
+    device = "cpu" if case == "cpu" else "cuda"
+    x = torch.randn(
+        1,
+        8 if case == "small" else 17,
+        7680 if case == "strided" else 3840,
+        device=device,
+        dtype=torch.bfloat16,
+    )
+    if case == "strided":
+        x = x[..., ::2]
+    norm = MingRMSNorm(3840).to(device, x.dtype)
+    scale = torch.randn(1, 1, 3840, device=device, dtype=x.dtype)
+    residual = torch.randn_like(x)
+    expected = residual + norm(x) * scale
+    state = BitExactFusionGate("Ming fallback test", per_signature=True)
+    monkeypatch.setattr(ming_image, "_MING_NORM_SCALE_FUSION", state)
+
+    def run():
+        return ming_image._ming_norm_scale(x, scale, norm, case != "disabled", residual)
+
+    if case == "compile":
+        run = torch.compile(run, backend="eager", fullgraph=True)
+    assert torch.equal(run(), expected)
+    assert not state.verified and not state.disabled
 
 
 def test_centered_video_rope_with_reference_and_query_tokens():
@@ -203,6 +299,51 @@ def test_ming_norm_and_swiglu_preserve_reference_rounding():
     torch.testing.assert_close(MingSiluAndMul()(x), F.silu(gate) * up, rtol=0, atol=0)
 
 
+# The fused RMSNorm kernel is CUDA-only; on ROCm MingRMSNorm always takes the
+# native path, so the kernel call this test expects never happens.
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or current_platform.is_rocm(),
+    reason="the fused RMSNorm kernel needs CUDA",
+)
+@pytest.mark.parametrize("dim", [128, 3840])
+def test_ming_norm_fusion_replay_and_native_fallback(dim, monkeypatch):
+    from sglang.kernels.ops.diffusion import BitExactFusionGate
+    from sglang.multimodal_gen.runtime.models.dits import ming_image
+    from sglang.srt.layers.layernorm import RMSNorm
+
+    gate = BitExactFusionGate("test Ming norm", per_signature=True)
+    monkeypatch.setattr(ming_image, "_MING_RMSNORM_FUSION", gate)
+    norm = MingRMSNorm(dim).to(device="cuda", dtype=torch.bfloat16)
+    x = torch.randn(1, 17, dim, device="cuda", dtype=torch.bfloat16)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn_like(norm.weight))
+    kernel = Mock(wraps=ming_image.rmsnorm_cast_before_weight_bitexact)
+    monkeypatch.setattr(ming_image, "rmsnorm_cast_before_weight_bitexact", kernel)
+    assert torch.equal(norm(x), RMSNorm.forward_native(norm, x))
+    assert kernel.call_count == 1 and gate.verified and not gate.disabled
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        output = norm(x)
+    x.copy_(torch.randn_like(x))
+    graph.replay()
+    assert torch.equal(output, RMSNorm.forward_native(norm, x))
+    # These arguments are unused by the native path without a residual.
+    kwargs = {"post_residual_addition": x, "quant_linear": object()}
+    assert torch.equal(
+        norm.forward_native(x, **kwargs), RMSNorm.forward_native(norm, x, **kwargs)
+    )
+    fused_calls = kernel.call_count
+    for inputs in (x[:, ::2], x.float()):
+        assert torch.equal(norm(inputs), RMSNorm.forward_native(norm, inputs))
+    residual = torch.randn_like(x)
+    actual = norm(x, residual)
+    expected = RMSNorm.forward_native(norm, x, residual)
+    assert all(torch.equal(a, b) for a, b in zip(actual, expected))
+    compiled = torch.compile(norm, backend="eager", fullgraph=True)
+    assert torch.equal(compiled(x), RMSNorm.forward_native(norm, x))
+    assert kernel.call_count == fused_calls
+
+
 def test_padding_replacement_keeps_valid_rows_and_registers():
     x = torch.randn(2, 5, 8)
     token = torch.randn(1, 8)
@@ -244,9 +385,16 @@ def test_moe_preserves_bf16_activation_before_fp32_combine():
     torch.testing.assert_close(combined, reference, rtol=0, atol=2e-4)
 
 
-@pytest.mark.parametrize("size,mu", [(256, 0.5), (1024, 1.35), (2048, 1.35)])
-def test_flow_shift_uses_spatial_tokens_not_layer_count(size, mu):
-    assert prepare_mu(SimpleNamespace(height=size, width=size), None) == ("mu", mu)
+def test_official_static_shift_schedule():
+    # Checkpoint scheduler config; the official run never enables dynamic shifting.
+    scheduler = FlowMatchEulerDiscreteScheduler(num_train_timesteps=1000, shift=6.0)
+    scheduler.sigma_min = 0.0
+    scheduler.set_timesteps(12, device="cpu")
+    official = [1, 60 / 61, 27 / 28, 16 / 17, 21 / 23, 36 / 41, 5 / 6, 24 / 31]
+    official += [9 / 13, 4 / 7, 3 / 8, 0, 0]
+    torch.testing.assert_close(
+        scheduler.sigmas, torch.tensor(official), rtol=0, atol=1e-6
+    )
 
 
 if __name__ == "__main__":

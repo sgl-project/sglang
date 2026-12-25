@@ -4,10 +4,13 @@ import enum
 from array import array
 from typing import TYPE_CHECKING, Optional
 
+from sglang.srt.dllm.blocks import DllmStep, match_limit
 from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.dllm.overlap import DllmBlock
+    from sglang.srt.managers.req import Req
 
 
 class DllmReqPhase(str, enum.Enum):
@@ -19,19 +22,27 @@ class DllmReqPhase(str, enum.Enum):
 
 class ReqDllmMixin:
     def init_diffusion_llm(self: Req, dllm_config: DllmConfig):
-        self.dllm_phase: Optional[DllmReqPhase] = None
+        self.dllm_config = dllm_config
+        self.dllm_block_offset = 0
+        self.reset_dllm_progress()
+
+    def reset_dllm_progress(self: Req):
+        self.dllm_initialized = False
+        self.dllm_has_literal_mask: Optional[bool] = None
+        self.dllm_block: Optional[DllmBlock] = None
         self.dllm_incomplete_ids = array("q")
         self.dllm_algo_state = None
-        self.dllm_block_offset = 0
-        self.dllm_config = dllm_config
-
-        if self.dllm_config is not None:
-            if self.dllm_config.requires_separate_context_encoding:
-                self.dllm_phase = DllmReqPhase.INCOMING_PREFILL
-            elif len(self.origin_input_ids) < self.dllm_config.block_size:
-                self.dllm_phase = DllmReqPhase.INCOMING_DECODE
-            else:
-                self.dllm_phase = DllmReqPhase.INCOMING_PREFILL
+        self.dllm_phase: Optional[DllmReqPhase] = None
+        if self.dllm_config is None:
+            return
+        # A retracted request re-encodes its output too.
+        if (
+            self.dllm_config.requires_separate_context_encoding
+            or self.seqlen >= self.dllm_config.block_size
+        ):
+            self.dllm_phase = DllmReqPhase.INCOMING_PREFILL
+        else:
+            self.dllm_phase = DllmReqPhase.INCOMING_DECODE
 
     def is_dllm(self: Req) -> bool:
         return self.dllm_config is not None
@@ -42,71 +53,85 @@ class ReqDllmMixin:
             DllmReqPhase.INCOMING_PREFILL,
         ]
 
-    def reset_dllm_for_retract(self: Req):
-        """Drop the denoising state a retracted request can no longer back with KV.
+    def dllm_match_limit(self: Req, key_limit: int) -> int:
+        return match_limit(
+            self.dllm_config,
+            key_limit=key_limit,
+            committed_end=self.seqlen,
+            context_end=self.dllm_block_offset,
+        )
 
-        Called right after ``Req.reset_for_retract()``, which already clears
-        ``dllm_initialized`` and ``extend_range``. The decoded ``output_ids``
-        deliberately survive: ``_init_fill_ids_for_dllm`` rebuilds the fill ids
-        from ``origin_input_ids + output_ids``, so retraction costs the recompute
-        of the prefix KV, not the generated tokens. The unresolved FDFO block is
-        dropped because the KV that backed it has been freed.
-        """
-        self.dllm_incomplete_ids = array("q")
-        self.dllm_algo_state = None
-        self.dllm_block_offset = 0
-        context_len = len(self.origin_input_ids) + len(self.output_ids)
-        self.dllm_phase = (
-            DllmReqPhase.INCOMING_DECODE
-            if not self.dllm_config.requires_separate_context_encoding
-            and context_len < self.dllm_config.block_size
-            else DllmReqPhase.INCOMING_PREFILL
+    def next_dllm_step(self: Req) -> DllmStep:
+        if self.dllm_incomplete_ids:
+            return DllmStep(
+                start=self.prefix_len,
+                end=self.prefix_len + self.dllm_config.block_size,
+                is_prefill=False,
+                mode=ForwardMode.DLLM_EXTEND,
+            )
+        return DllmStep.at_prefix(
+            self.dllm_config,
+            start=self.prefix_len,
+            committed_end=self.seqlen,
+            context_end=self.dllm_block_offset,
         )
 
     def determine_dllm_phase(self: Req):
+        if not self.dllm_initialized:
+            # A host load may have extended the prefix since matching.
+            self._update_block_offset_for_dllm()
+            self.dllm_initialized = True
         if self.dllm_incomplete_ids:
             self.dllm_phase = DllmReqPhase.STAGING_DECODE
             return
 
-        prefix_length = len(self.prefix_indices)
-        if self.dllm_config.requires_separate_context_encoding:
-            self.dllm_phase = (
-                DllmReqPhase.STAGING_PREFILL
-                if prefix_length < self.dllm_block_offset
-                else DllmReqPhase.STAGING_DECODE
-            )
+        step = self.next_dllm_step()
+        if not self.dllm_config.requires_separate_context_encoding and step.end > len(
+            self.full_untruncated_fill_ids
+        ):
             return
-
-        min_required_length = prefix_length + self.dllm_config.block_size
-        if len(self.full_untruncated_fill_ids) < min_required_length:
-            return
-
-        input_block = self.full_untruncated_fill_ids[prefix_length:min_required_length]
         self.dllm_phase = (
             DllmReqPhase.STAGING_PREFILL
-            if self.dllm_config.mask_id not in input_block
+            if step.is_prefill
             else DllmReqPhase.STAGING_DECODE
         )
+
+    def commit_dllm_block(self: Req, token_ids: list[int]) -> list[int]:
+        """Restore the cache key and return only the newly generated suffix."""
+        self.dllm_incomplete_ids = array("q")
+        self.dllm_algo_state = None
+        # Admission can leave a synthetic tail beyond the launched block.
+        start = self.extend_end - len(token_ids)
+        self.full_untruncated_fill_ids[start : self.extend_end] = array("q", token_ids)
+        if self.extend_end <= self.seqlen:
+            return []
+        if start < self.seqlen:
+            return token_ids[self.seqlen - start :]
+        return token_ids
 
     def _init_fill_ids_for_dllm(self: Req):
         # A pure prefill round can extend more than one dLLM decode block.
         # Keep the decode position base in sync with the actual amount of KV
         # committed by the preceding round rather than assuming one block.
         if self.dllm_incomplete_ids:
-            prefix_len = len(self.prefix_indices)
+            prefix_len = self.prefix_len
             assert len(self.dllm_incomplete_ids) == self.dllm_config.block_size
             self.full_untruncated_fill_ids = (
                 self.full_untruncated_fill_ids[:prefix_len] + self.dllm_incomplete_ids
             )
-            # extend_range is (re)computed by the staging adder
-            # (add_dllm_staging_req) before this req is scheduled, mirroring the
-            # non-incomplete path which also defers it to the adder.
+            # Admission sets extend_end, including on a revisit.
             return
 
+        if self.dllm_has_literal_mask is None:
+            # Retries rematch a changing prefix over the same committed tokens.
+            # Retraction starts a new prompt that also includes generated output.
+            mask_id = self.dllm_config.mask_id
+            self.dllm_has_literal_mask = (
+                mask_id in self.origin_input_ids or mask_id in self.output_ids
+            )
+
         if self.dllm_config.requires_separate_context_encoding:
-            # The canvas starts after the whole context, which the causal
-            # encoder pass prefills first; it is not block-aligned.
-            self._refresh_fill_ids()
+            self.refresh_fill_ids()
             self.dllm_block_offset = self.seqlen
             if self.dllm_initialized:
                 self.full_untruncated_fill_ids.extend([0] * self.dllm_config.block_size)
@@ -114,18 +139,20 @@ class ReqDllmMixin:
             self.dllm_block_offset = (
                 0
                 if not self.dllm_initialized
-                else self.dllm_block_offset
-                + (self.extend_range.length if self.extend_range is not None else 0)
+                else (
+                    self.extend_end
+                    if self.extend_end is not None
+                    else self.dllm_block_offset
+                )
             )
             self.full_untruncated_fill_ids = (
                 self.origin_input_ids
                 + self.output_ids
                 + array("q", [self.dllm_config.mask_id] * self.dllm_config.block_size)
             )
-        self.dllm_initialized = True
 
     def _update_block_offset_for_dllm(self):
-        prefix_len = len(self.prefix_indices)
+        prefix_len = self.prefix_len
         if self.dllm_config.requires_separate_context_encoding:
             assert prefix_len <= self.dllm_block_offset
         else:

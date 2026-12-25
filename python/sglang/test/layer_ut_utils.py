@@ -35,6 +35,31 @@ def init_single_process_dist(master_port: int = 29632, backend: str = "gloo"):
         initialize_model_parallel(backend=backend)
 
 
+def setup_single_process_dist(cls):
+    """Scope a local process group to a unittest class without taking over existing groups."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    from sglang.srt.distributed.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        model_parallel_is_initialized,
+    )
+    from sglang.srt.runtime_context import ParallelContext, RuntimeContext, use_context
+    from sglang.srt.utils.network import get_free_port
+
+    if model_parallel_is_initialized():
+        return
+    stack = ExitStack()
+    cls.addClassCleanup(stack.close)
+    stack.enter_context(use_context(RuntimeContext(ParallelContext())))
+    if not torch.distributed.is_initialized():
+        stack.callback(destroy_distributed_environment)
+    stack.callback(destroy_model_parallel)
+    with patch.dict(os.environ, MASTER_PORT=str(get_free_port())):
+        init_single_process_dist()
+
+
 def make_tp1_column_parallel_linear(
     quant_config, n: int, k: int, prefix: str = "model.layers.0.mlp.up_proj", **kwargs
 ):
@@ -47,8 +72,7 @@ def make_tp1_column_parallel_linear(
         params_dtype=torch.bfloat16,
         quant_config=quant_config,
         prefix=prefix,
-        tp_rank=0,
-        tp_size=1,
+        parallel_group="replicated",
         **kwargs,
     ).cuda()
 

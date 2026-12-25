@@ -16,6 +16,8 @@ limitations under the License.
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include <string>
+
 #include "sgl_kernel_ops.h"
 
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
@@ -155,6 +157,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("moe_sum(Tensor input, Tensor! output) -> ()");
   m.impl("moe_sum", torch::kCUDA, &moe_sum);
 
+  m.def("apply_gguf_moe_weights(Tensor! outputs, Tensor weights, Tensor ids) -> ()");
+  m.impl("apply_gguf_moe_weights", torch::kCUDA, &apply_gguf_moe_weights);
+
   // moe_fused_gate / kimi_k2_moe_fused_gate (AOT) retired: the CUDA gate/topk path
   // now routes through the unified Triton router
   // (python/sglang/kernels/ops/moe/moe_fused_gate.py).
@@ -178,16 +183,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("apply_shuffle_mul_sum(Tensor input, Tensor output, Tensor permutation, Tensor? factors) -> ()");
   m.impl("apply_shuffle_mul_sum", torch::kCUDA, &apply_shuffle_mul_sum);
 
-  // DeepSeek-V4 fused norm + rope
-  m.def(
-      "dsv4_fused_q_norm_rope(Tensor q_input, Tensor! q_output, Tensor freqs_cis, Tensor positions, float eps) -> ()");
-  m.impl("dsv4_fused_q_norm_rope", torch::kCUDA, &dsv4_fused_q_norm_rope);
-
-  m.def(
-      "dsv4_fused_k_norm_rope_flashmla(Tensor kv, Tensor kv_weight, Tensor freqs_cis, Tensor positions, "
-      "Tensor out_loc, Tensor! kvcache, float eps, int page_size) -> ()");
-  m.impl("dsv4_fused_k_norm_rope_flashmla", torch::kCUDA, &dsv4_fused_k_norm_rope_flashmla);
-
+  // DeepSeek-V4 fused indexer rope + hadamard + quant
   m.def(
       "dsv4_fused_q_indexer_rope_hadamard_quant(Tensor q_input, Tensor! q_fp8, Tensor weight, "
       "Tensor! weights_out, float weight_scale, Tensor freqs_cis, Tensor positions) -> ()");
@@ -322,12 +318,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.def("ggml_mul_mat_a8(Tensor W, Tensor X, int type, SymInt row) -> Tensor");
   m.impl("ggml_mul_mat_a8", torch::kCUDA, &ggml_mul_mat_a8);
 
-  m.def(
-      "ggml_moe_a8(Tensor X, Tensor W, "
-      "Tensor sorted_token_ids, Tensor expert_ids, Tensor "
-      "num_tokens_post_padded, "
-      "int type, SymInt row, SymInt top_k, SymInt tokens) -> Tensor");
-  m.impl("ggml_moe_a8", torch::kCUDA, &ggml_moe_a8);
+  for (const char* name : {"ggml_moe_a8", "ggml_moe_a8.wide_expert_offsets"}) {
+    auto schema = std::string(name) +
+                  "(Tensor X, Tensor W, Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, "
+                  "int type, SymInt row, SymInt top_k, SymInt tokens) -> Tensor";
+    m.def(schema.c_str());
+    m.impl(name, torch::kCUDA, &ggml_moe_a8);
+  }
 
   m.def(
       "ggml_moe_a8_vec(Tensor X, Tensor W, "
@@ -336,7 +333,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
   m.impl("ggml_moe_a8_vec", torch::kCUDA, &ggml_moe_a8_vec);
 
   m.def("ggml_moe_get_block_size(int type) -> int");
-  m.impl("ggml_moe_get_block_size", torch::kCUDA, &ggml_moe_get_block_size);
+  m.impl("ggml_moe_get_block_size", &ggml_moe_get_block_size);
 
   /*
    * From csrc/mamba

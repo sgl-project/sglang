@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# KDA-1.5 submission b4181149c8884ddb (https://github.com/radixark/KDA-1.5/pull/4);
-# source SHA256 4f9977f88abfea4393a2add3a2c9255699f7e13b981dbc1a976b024b3b00e909.
 """Shape-specialized Qwen3.8 packed QSA decode kernel for SM121."""
 
 from __future__ import annotations
@@ -231,6 +229,9 @@ def qwen38_qsa_sm121(
     partial_max, partial_sum, partial_acc, counters = _get_scratch(q.device)
     batch, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
+    # The scratch holds _MAX_KV_HEADS slots per row and one CTA covers a whole
+    # GQA group in its _BLOCK_M-row tile.
+    assert num_kv_heads <= _MAX_KV_HEADS and num_q_heads // num_kv_heads <= _BLOCK_M
 
     # Measured schedule. The TP1 q_rows=4 shape stays on BK64 on purpose:
     # its short and saturated rows cannot be told apart from the host.

@@ -1,14 +1,16 @@
 import io
+from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
 from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
-from sglang.multimodal_gen.runtime import launch_server as launcher
+from sglang.multimodal_gen.runtime.entrypoints import launch_server as launcher
+from sglang.multimodal_gen.runtime.observability.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.utils.perf_logger import RequestPerfRecord
 from sglang.multimodal_gen.test.scripts import gen_perf_baselines
+from sglang.multimodal_gen.test.server import test_server_common as server
 from sglang.multimodal_gen.test.server import test_server_utils as utils
 from sglang.multimodal_gen.test.server.test_server_utils import PerformanceValidator
 from sglang.multimodal_gen.test.server.testcase_configs import (
@@ -21,9 +23,34 @@ from sglang.multimodal_gen.test.server.testcase_configs import (
 )
 
 
+def test_ci_load_slots_limit_only_single_h100(monkeypatch, tmp_path):
+    monkeypatch.setenv("SGLANG_DIFFUSION_CACHE_ROOT", str(tmp_path))
+    monkeypatch.setenv("SUITE", "base-b-diffusion-test-1-gpu-large")
+    with ExitStack() as held:
+        for _ in range(3):
+            held.enter_context(server._server_start_slot())
+        clock = Mock()
+        monkeypatch.setattr(server, "time", clock)
+        with monkeypatch.context() as other:
+            other.setenv("SUITE", "base-b-diffusion-test-2-gpu-large")
+            with server._server_start_slot():
+                clock.monotonic.assert_not_called()
+
+        # A stuck runner must not block another job indefinitely.
+        clock.monotonic.side_effect = [0, 121]
+        with server._server_start_slot():
+            clock.sleep.assert_not_called()
+
+        clock.monotonic.side_effect = [0, 0, 0.25]
+        clock.sleep.side_effect = lambda delay: held.close()
+        with server._server_start_slot():
+            clock.sleep.assert_called_once()
+
+
 @pytest.fixture
 def validator(monkeypatch):
     monkeypatch.setenv("SGLANG_GEN_BASELINE", "0")
+    monkeypatch.setattr(utils.current_platform, "is_hip", lambda: False)
     scenario = ScenarioConfig.from_dict(
         {
             "stages_ms": {},
@@ -46,6 +73,19 @@ def test_slow_loading_fails_even_when_inference_passes(validator):
 
 def test_fast_loading_cannot_hide_inference_regression(validator):
     summary = PerformanceSummary(2000, 0, 0, {}, [], {}, {}, load_time_ms=1000)
+    validator.validate_load(summary)
+    with pytest.raises(AssertionError, match="E2E Latency"):
+        validator.validate_e2e(summary)
+
+
+def test_load_tolerance_widens_only_the_load_check(validator):
+    """A profile's load tolerance widens the load check alone; without one, load
+    stays on the E2E tolerance."""
+    summary = PerformanceSummary(1300, 0, 0, {}, [], {}, {}, load_time_ms=5500)
+    with pytest.raises(AssertionError, match="Load Latency"):
+        validator.validate_load(summary)
+
+    validator.tolerances = ToleranceConfig(0.25, 0, 0, 0, 0, load=0.4)
     validator.validate_load(summary)
     with pytest.raises(AssertionError, match="E2E Latency"):
         validator.validate_e2e(summary)
@@ -146,16 +186,21 @@ def test_server_load_clock_excludes_warmup(
         (message % args) + "\n"
     )
 
-    def ready():
-        clock[0] += 1_000_000_000
-        return {"status": "ready"}
+    def ready(payload, ranks, name_prefix, ulysses_peer_devices, numa_node=None):
+        assert ulysses_peer_devices == {}
+        assert numa_node is None
+        restored_args = payload.materialize()
+        assert isinstance(restored_args, ServerArgs)
+        assert restored_args.num_gpus == workers
+        assert ranks == [(i, i) for i in range(workers)]
+        clock[0] += workers * 1_000_000_000
+        return [Mock() for _ in ranks]
 
-    worker_context = Mock()
-    worker_context.Pipe.side_effect = lambda **kwargs: (Mock(recv=ready), Mock())
-    monkeypatch.setattr(launcher.mp, "get_context", Mock(return_value=worker_context))
+    monkeypatch.setattr(launcher, "_start_scheduler_processes", ready)
     monkeypatch.setattr(launcher, "shutdown_scheduler_processes", Mock())
 
-    def warmup(args):
+    def warmup(args, *, worker_pids):
+        assert len(worker_pids) == workers
         clock[0] += warmup_seconds * 1_000_000_000
 
     monkeypatch.setattr(launcher, "launch_http_server_only", warmup)
@@ -178,12 +223,6 @@ def test_server_load_clock_excludes_warmup(
     manager = utils.ServerManager("test", 1234)
     monkeypatch.setattr(manager, "_wait_for_ready", Mock())
     context = manager.start()
-    launcher.mp.get_context.assert_called_once_with("spawn")
-    assert worker_context.Process.call_count == workers
-    for call in worker_context.Process.call_args_list:
-        restored_args = call.kwargs["args"][0].server_args.materialize()
-        assert isinstance(restored_args, ServerArgs)
-        assert restored_args.num_gpus == workers
     context._log_thread.join(timeout=5)
     assert not context._log_thread.is_alive()
     assert context.load_time_ms == workers * 1000

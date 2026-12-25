@@ -6,12 +6,15 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
+    resolving_view,
+)
 from sglang.srt.arg_groups.overrides import (
     _dllm_attention_backend,
     _dllm_overlap_disable,
     _dllm_page_size,
     declare_resolution,
-    resolving_view,
     run_post_process_pass,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend, Phase, with_phase
@@ -21,21 +24,10 @@ logger = logging.getLogger(__name__)
 
 
 def handle_dllm_cuda_graph_compatibility(server_args: Any):
-    """Declare dLLM launch constraints before memory sizing.
-
-    The slot matters: a phase disabled here contributes nothing to the graph
-    reserve, and memory sizing generates the prefill bucket list and budgets
-    for the chunked-prefill size, so both must already be final.
-    """
+    """Disable dLLM CUDA graphs on HIP before memory sizing."""
     cfg = resolving_view(server_args)
     if cfg.dllm_algorithm is None:
         return
-
-    from sglang.srt.dllm.algorithm import get_algorithm_cls
-
-    # Algorithm-owned constraints, e.g. Gemma4Renoise disables the prefill
-    # graph and chunked prefill.
-    get_algorithm_cls(cfg.dllm_algorithm).configure_server_args(server_args)
 
     if not get_platform().is_hip:
         return
@@ -64,16 +56,17 @@ def handle_dllm_inference(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.dllm_algorithm is None:
         return
-    run_post_process_pass(server_args, _dllm_attention_backend)
-
-    # Backend validation runs after the dLLM attention backend declaration,
-    # while memory sizing intentionally happens earlier in the pipeline.
-    from sglang.srt.arg_groups.overrides import attention_backends_of
+    from sglang.srt.dllm.algorithm import get_algorithm_cls
     from sglang.srt.dllm.config import (
         DllmConfig,
         _validate_multi_block_prefill_backend,
     )
 
+    run_post_process_pass(server_args, _dllm_attention_backend)
+    get_algorithm_cls(cfg.dllm_algorithm).configure_server_args(server_args)
+
+    # Backend validation runs after the dLLM attention backend declaration,
+    # while memory sizing intentionally happens earlier in the pipeline.
     dllm_config = DllmConfig.from_server_args(server_args)
     prefill_attention_backend, _ = attention_backends_of(resolving_view(server_args))
     _validate_multi_block_prefill_backend(

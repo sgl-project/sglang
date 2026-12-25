@@ -1,37 +1,33 @@
-"""Tests dLLM FDFO KV slot reuse in alloc_for_extend."""
+"""Tests dLLM KV reuse and committed-token boundaries."""
 
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
-from sglang.srt.dllm.mixin.req import DllmReqPhase, ReqDllmMixin
-from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
-from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
-from sglang.srt.managers.schedule_policy import AddReqResult
-from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.dllm.algorithm.joint_threshold import JointThreshold
+from sglang.srt.dllm.algorithm.low_confidence import LowConfidence
+from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.mixin.scheduler import SchedulerDllmMixin
+from sglang.srt.managers.req import Req, ReqKvInfo
+from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.allocation import alloc_for_extend
-from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
-from sglang.srt.mem_cache.base_prefix_cache import (
-    CacheRequestHandle,
-    CacheRequestOutcome,
-    DecLockRefParams,
-    EvictParams,
-)
-from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 
 class _FakeAllocator:
+    state = None  # no recurrent state
+    storage = None  # static pools
+
     def __init__(self, base=1000, page_size=1):
         self.base = base
         self.page_size = page_size
@@ -40,6 +36,16 @@ class _FakeAllocator:
 
     def available_size(self):
         return 1 << 30
+
+    def get_extend_allocation_demand(
+        self,
+        prefix_lens_cpu,
+        seq_lens_cpu,
+        *,
+        conservative_num_tokens,
+        shard_size,
+    ):
+        return conservative_num_tokens
 
     def alloc(self, need_size):
         self.alloc_calls.append(need_size)
@@ -65,41 +71,27 @@ class _FakeAllocator:
 
 
 class _FakeTreeCache:
-    def __init__(self, allocator):
+    def __init__(self, allocator, req_to_token_pool=None):
         self.page_size = allocator.page_size
         self.token_to_kv_pool_allocator = allocator
+        self.req_to_token_pool = req_to_token_pool
 
-    def is_chunk_cache(self):
-        return True
+    def supports_prefix_sharing(self):
+        return False
 
+    def maybe_hand_to_session(self, req):
+        pass
 
-class _SchedulerHarness:
-    process_dllm_staging_reqs = SchedulerDllmMixin.process_dllm_staging_reqs
-    _cleanup_dllm_req = SchedulerDllmMixin._cleanup_dllm_req
-    _abort_dllm_req_exact = SchedulerDllmMixin._abort_dllm_req_exact
-    _retract_dllm_req = SchedulerDllmMixin._retract_dllm_req
-    _retract_or_abort_dllm_req = SchedulerDllmMixin._retract_or_abort_dllm_req
-    # Use the real teardown so the cache-handle contract is exercised.
-    _release_aborted_request = Scheduler._release_aborted_request
+    def prefix_device_indices(self, req):
+        return req.tree_prefix
 
 
 def _make_req(rid, prefix, block_size, *, req_pool_idx=None, reuse=False):
     return SimpleNamespace(
         rid=rid,
-        cache_request_handle=CacheRequestHandle(rid=rid, attempt_id=0),
-        prefix_indices=torch.tensor(prefix, dtype=torch.int32),
-        # Admitted at some point, which is what stashes a request as locked.
-        dllm_phase=DllmReqPhase.STAGING_DECODE,
+        tree_prefix=torch.tensor(prefix, dtype=torch.int32),
+        prefix_len=len(prefix),
         dllm_incomplete_ids=array("q", range(block_size)) if reuse else array("q"),
-        inflight_middle_chunks=1 if req_pool_idx is not None else 0,
-        last_node=None,
-        lock_receipt=DecLockRefParams(),
-        # `_make_abort_req` reads these to build the weight-version spans that
-        # every abort output carries.
-        output_ids=array("q"),
-        weight_version_events=[],
-        # The real record, so the scheduler reads the same fields and defaults
-        # it does in production.
         kv=ReqKvInfo(
             req_pool_idx=req_pool_idx,
             kv_committed_len=len(prefix) if req_pool_idx is not None else 0,
@@ -118,10 +110,7 @@ def _remove_allocated_req_slots(pool, *reqs):
 
 def _make_batch(pool, allocator, reqs, extend_lens):
     seq_lens_cpu = torch.tensor(
-        [
-            len(req.prefix_indices) + extend_len
-            for req, extend_len in zip(reqs, extend_lens)
-        ],
+        [req.prefix_len + extend_len for req, extend_len in zip(reqs, extend_lens)],
         dtype=torch.int64,
     )
     return SimpleNamespace(
@@ -130,7 +119,8 @@ def _make_batch(pool, allocator, reqs, extend_lens):
         req_to_token_pool=pool,
         token_to_kv_pool_allocator=allocator,
         tree_cache=_FakeTreeCache(allocator),
-        prefix_lens=[len(req.prefix_indices) for req in reqs],
+        hisparse_coordinator=None,
+        prefix_lens=[req.prefix_len for req in reqs],
         extend_lens=extend_lens,
         seq_lens=seq_lens_cpu,
         seq_lens_cpu=seq_lens_cpu,
@@ -141,8 +131,8 @@ def _make_batch(pool, allocator, reqs, extend_lens):
 
 
 def _seed_retained_block(pool, req, values):
-    prefix_len = len(req.prefix_indices)
-    pool.req_to_token[req.kv.req_pool_idx, :prefix_len] = req.prefix_indices
+    prefix_len = req.prefix_len
+    pool.req_to_token[req.kv.req_pool_idx, :prefix_len] = req.tree_prefix
     pool.req_to_token[req.kv.req_pool_idx, prefix_len : prefix_len + len(values)] = (
         torch.tensor(values, dtype=torch.int32)
     )
@@ -152,7 +142,7 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
     def setUp(self):
         self.block_size = 4
         self.pool = ReqToTokenPool(
-            size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+            size=8, row_width=64, device="cpu", enable_memory_saver=False
         )
         override = get_context().override_server_args(
             attention_backend="torch_native", dcp_size=1
@@ -240,384 +230,198 @@ class TestDllmFdfoKvReuse(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "full block"):
             alloc_for_extend(batch)
 
-    def test_dllm_manager_pop_aborted_reqs_removes_waiting_and_staging(self):
-        manager = DllmManager(SimpleNamespace(max_running_requests=4))
-        waiting = _make_req("abort-waiting", [1], self.block_size)
-        staging = _make_req("abort-staging", [2], self.block_size)
-        keep = _make_req("keep", [3], self.block_size)
-        manager.waiting_queue = [waiting, keep]
-        manager.staging_queue = [staging, waiting]
 
-        aborted = manager.pop_aborted_reqs(False, "abort")
-
-        self.assertEqual(
-            [req.rid for req in aborted], ["abort-waiting", "abort-staging"]
-        )
-        self.assertEqual(manager.waiting_queue, [keep])
-        self.assertEqual(manager.staging_queue, [])
-
-    def test_staging_no_token_retracts_instead_of_aborting(self):
-        manager = DllmManager(SimpleNamespace(max_running_requests=4))
-        victim = _make_req("job_1", [1], self.block_size)
-        keep = _make_req("job_10", [2], self.block_size)
-        for req in (victim, keep):
-            req.dllm_phase = DllmReqPhase.STAGING_DECODE
-            req.is_retracted = False
-            req.origin_input_ids = [1]
-            req.output_ids = [7, 8]
-            req.dllm_config = SimpleNamespace(
-                block_size=self.block_size, requires_separate_context_encoding=False
-            )
-            req.dllm_algo_state = object()
-            req.dllm_block_offset = self.block_size
-            req.reset_for_retract = lambda r=req: setattr(r, "is_retracted", True)
-            req.time_stats = SimpleNamespace(set_retract_time=lambda: None)
-            req.reset_dllm_for_retract = lambda r=req: (
-                ReqDllmMixin.reset_dllm_for_retract(r)
-            )
-        manager.waiting_queue = [victim, keep]
-        manager.staging_queue = []
-
-        outputs = []
-        freed = []
-        scheduler = _SchedulerHarness()
-        scheduler.dllm_manager = manager
-        # A victim with no req_pool_idx still holds uncached prefix slots, which
-        # _cleanup_dllm_req releases straight through the allocator.
-        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
-            free=lambda indices: freed.append(indices)
-        )
-        scheduler.ipc_channels = SimpleNamespace(
-            send_to_tokenizer=SimpleNamespace(
-                send_output=lambda msg, req: outputs.append((msg, req))
-            )
-        )
-        adder = SimpleNamespace(
-            can_run_list=[],
-            running_batch=SimpleNamespace(is_empty=lambda: True),
-            add_dllm_staging_req=lambda req: AddReqResult.NO_TOKEN,
-        )
-
-        result = scheduler.process_dllm_staging_reqs(adder, [victim, keep])
-        self.assertEqual(result, AddReqResult.NO_TOKEN)
-
-        scheduler._retract_or_abort_dllm_req(
-            SimpleNamespace(is_empty=lambda: True),
-        )
-
-        # Retraction reclaims KV without telling the client, and both requests
-        # stay managed so the freed pages can serve them next round.
-        self.assertEqual(outputs, [])
-        self.assertEqual(manager.waiting_queue, [victim, keep])
-        self.assertIsNone(victim.kv.req_pool_idx)
-        self.assertEqual(victim.kv.kv_allocated_len, 0)
-        # Exactly the victim's uncached prefix slots go back to the allocator.
-        self.assertEqual([t.tolist() for t in freed], [[1]])
-        self.assertEqual(victim.dllm_phase, DllmReqPhase.INCOMING_DECODE)
-        self.assertEqual(len(victim.dllm_incomplete_ids), 0)
-        self.assertEqual(victim.output_ids, [7, 8])
-        # Only the first blocker in manager order is given up.
-        self.assertEqual(keep.dllm_phase, DllmReqPhase.STAGING_DECODE)
-
-    def test_exact_abort_cleans_stashed_fdfo_before_pop_and_response(self):
-        events = []
-        manager = DllmManager(SimpleNamespace(max_running_requests=4))
-        req = _make_req("job_1", [10, 11, 12, 13], self.block_size)
-        keep = _make_req("job_10", [20], self.block_size)
-        req.kv.cache_protected_len = 2
-        req.kv.kv_allocated_len = 4
-        req.last_node = 42
-        req.lock_receipt = DecLockRefParams(
-            node_id=req.last_node,
-            skipped_lock_components=(ComponentType.MAMBA,),
-            component_lock_uuids={ComponentType.SWA: 7},
-        )
-        manager.waiting_queue = [req, keep]
-        manager.staging_queue = [req]
-
-        original_pop = manager.pop_aborted_reqs
-
-        def tracked_pop(abort_all, rid, *, exact=False):
-            events.append("pop")
-            return original_pop(abort_all, rid, exact=exact)
-
-        manager.pop_aborted_reqs = tracked_pop
-
-        freed = []
-
-        def free(indices):
-            events.append("free_kv")
-            freed.append(indices.clone())
-
-        unlocked = []
-
-        def dec_lock_ref(node, params):
-            self.assertIs(params, req.lock_receipt)
-            events.append("unlock")
-            unlocked.append(node)
-
-        outputs = []
-
-        def send_output(msg, output_req):
-            events.append("send")
-            outputs.append((msg, output_req))
-
-        scheduler = _SchedulerHarness()
-        scheduler.dllm_manager = manager
-        scheduler.token_to_kv_pool_allocator = SimpleNamespace(free=free)
-
-        def finish(handle, outcome):
-            self.assertEqual(handle, req.cache_request_handle)
-            self.assertEqual(outcome, CacheRequestOutcome.ABORT)
-            events.append("finish")
-
-        scheduler.tree_cache = SimpleNamespace(dec_lock_ref=dec_lock_ref, finish=finish)
-        scheduler.ipc_channels = SimpleNamespace(
-            send_to_tokenizer=SimpleNamespace(send_output=send_output)
-        )
-
-        last_node = req.last_node
-        scheduler._abort_dllm_req_exact(req)
-
-        self.assertEqual(events, ["finish", "free_kv", "unlock", "pop", "send"])
-        self.assertEqual(len(freed), 1)
-        self.assertEqual(freed[0].tolist(), [12, 13])
-        self.assertEqual(unlocked, [last_node])
-        self.assertIsNone(req.last_node)
-        self.assertIsNone(req.kv.req_pool_idx)
-        self.assertEqual(req.kv.kv_allocated_len, 0)
-        self.assertEqual(manager.waiting_queue, [keep])
-        self.assertEqual(manager.staging_queue, [])
-        self.assertEqual(len(outputs), 1)
-        self.assertEqual(outputs[0][0].rid, "job_1")
-        self.assertIs(outputs[0][1], req)
-        # Built through `_make_abort_req` like every other abort path, so the
-        # tokenizer manager sees the same payload it does elsewhere.
-        self.assertIsNotNone(outputs[0][0].weight_versions)
-
-    def _make_stashed_unified_req(self, phase):
-        # These CPU tests exercise slot ownership; no KV tensor data is read.
-        allocator = TokenToKVPoolAllocator(
-            size=8, dtype=torch.float16, device="cpu", kvcache=None, need_sort=False
-        )
-        cache = UnifiedRadixCache(
-            CacheInitParams(
-                req_to_token_pool=self.pool,
-                token_to_kv_pool_allocator=allocator,
-                page_size=1,
-                disable=False,
-                tree_components=(ComponentType.FULL,),
-            )
-        )
-        req = Req(
-            rid="stashed",
-            origin_input_text="",
-            origin_input_ids=array("q", [1, 2, 3, 4]),
-            sampling_params=SamplingParams(temperature=0, max_new_tokens=8),
-            dllm_config=SimpleNamespace(
-                block_size=self.block_size, requires_separate_context_encoding=False
-            ),
-        )
-        req.output_ids = array("q", [5, 6, 7, 8])
-        req.full_untruncated_fill_ids = req.origin_input_ids + req.output_ids
-        req.set_extend_range(0, 8)
-        req.dllm_phase = phase
-        req.dllm_initialized = True
-        self.pool.alloc([req])
-        self.pool.write((req.kv.req_pool_idx, slice(0, 8)), allocator.alloc(8))
-        req.kv.kv_committed_len = req.kv.kv_allocated_len = 8
-        req.last_node = cache.root_node_handle()
-        req.lock_receipt = cache.inc_lock_ref(req.last_node).to_dec_params()
-
-        # Follow the FDFO stash path: caching takes a new lock and stores its
-        # receipt; freeing the request slot leaves that lock and KV alive.
-        cache.cache_unfinished_req(req, chunked=True)
-        self.pool.free(req)
-        self.assertFalse(req.kv.holds_kv)
-        self.assertEqual(req.lock_receipt.node_id, req.last_node)
-        self.assertEqual(cache.protected_size(), 8)
-        self.assertEqual(allocator.available_size(), 0)
-        cache.dec_lock_ref = Mock(wraps=cache.dec_lock_ref)
-
-        scheduler = _SchedulerHarness()
-        scheduler.tree_cache = cache
-        scheduler.token_to_kv_pool_allocator = allocator
-        scheduler.dllm_manager = DllmManager(SimpleNamespace(max_running_requests=4))
-        scheduler.dllm_manager.waiting_queue = [req]
-        scheduler.ipc_channels = SimpleNamespace(
-            send_to_tokenizer=SimpleNamespace(send_output=Mock())
-        )
-        return scheduler, req
-
-    def test_stashed_unified_req_retracts_under_kv_pressure(self):
-        for phase in (DllmReqPhase.STAGING_PREFILL, DllmReqPhase.STAGING_DECODE):
-            with self.subTest(phase=phase):
-                scheduler, req = self._make_stashed_unified_req(phase)
-                cache = scheduler.tree_cache
-                node, receipt = req.last_node, req.lock_receipt
-
-                scheduler._retract_or_abort_dllm_req(
-                    SimpleNamespace(is_empty=lambda: True)
-                )
-
-                cache.dec_lock_ref.assert_called_once_with(node, receipt)
-                self.assertIs(cache.dec_lock_ref.call_args.args[1], receipt)
-                self.assertEqual(scheduler.dllm_manager.waiting_queue, [req])
-                scheduler.ipc_channels.send_to_tokenizer.send_output.assert_not_called()
-                self.assertTrue(req.is_retracted)
-                self.assertEqual(req.retraction_count, 1)
-                self.assertEqual(req.dllm_phase, DllmReqPhase.INCOMING_PREFILL)
-                self.assertEqual(list(req.output_ids), [5, 6, 7, 8])
-                self.assertIsNone(req.last_node)
-                self.assertIsNone(req.lock_receipt.node_id)
-                self.assertTrue(req.kv.is_kv_released)
-                self.assertEqual(cache.protected_size(), 0)
-                self.assertEqual(cache.evictable_size(), 8)
-                cache.sanity_check()
-                cache.evict(EvictParams(num_tokens=8))
-                self.assertEqual(
-                    scheduler.token_to_kv_pool_allocator.available_size(), 8
-                )
-
-    def test_stashed_unified_req_aborts_and_releases_kv(self):
-        for phase in (DllmReqPhase.STAGING_PREFILL, DllmReqPhase.STAGING_DECODE):
-            with self.subTest(phase=phase):
-                scheduler, req = self._make_stashed_unified_req(phase)
-                cache = scheduler.tree_cache
-                node, receipt = req.last_node, req.lock_receipt
-                scheduler.dllm_manager.staging_queue = [req]
-
-                scheduler._abort_dllm_req_exact(req)
-
-                cache.dec_lock_ref.assert_called_once_with(node, receipt)
-                self.assertIs(cache.dec_lock_ref.call_args.args[1], receipt)
-                self.assertEqual(scheduler.dllm_manager.waiting_queue, [])
-                self.assertEqual(scheduler.dllm_manager.staging_queue, [])
-                send_output = scheduler.ipc_channels.send_to_tokenizer.send_output
-                send_output.assert_called_once()
-                self.assertEqual(send_output.call_args.args[0].rid, req.rid)
-                self.assertIs(send_output.call_args.args[1], req)
-                self.assertIsNone(req.last_node)
-                self.assertTrue(req.kv.is_kv_released)
-                self.assertEqual(cache.protected_size(), 0)
-                self.assertEqual(cache.evictable_size(), 8)
-                cache.sanity_check()
-                cache.evict(EvictParams(num_tokens=8))
-                self.assertEqual(
-                    scheduler.token_to_kv_pool_allocator.available_size(), 8
-                )
-
-    def test_abort_of_never_admitted_req_keeps_shared_prefix_locked(self):
-        """An INCOMING request only ran match_prefix, which does not lock.
-
-        Releasing its `last_node` would drop a ref it never took, and that node
-        is shared with whichever live request actually put the prefix there.
-        """
-        from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
-        from sglang.srt.mem_cache.radix_cache import (
-            CacheInitParams,
-            InsertParams,
-            RadixCache,
-            RadixKey,
-        )
-
-        freed = []
-        allocator = SimpleNamespace(
-            device="cpu",
-            page_size=1,
-            available_size=lambda: 1 << 30,
-            free=lambda indices: freed.append(indices.tolist()),
-        )
+class TestDllmFdfoResolvedBlockKeepsRow(unittest.TestCase):
+    def test_resolved_block_keeps_row_until_next_block(self):
+        """A resolved FDFO block used to hand its row back to the pool while the
+        request kept running. An abort before the next block then skipped
+        release_kv_cache (it only runs for row holders), leaking the request's
+        tree lock and any KV the tree does not own."""
         pool = ReqToTokenPool(
-            size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+            size=4, row_width=16, device="cpu", enable_memory_saver=False
         )
-        cache = RadixCache(
-            CacheInitParams(
-                req_to_token_pool=pool,
-                token_to_kv_pool_allocator=allocator,
-                page_size=1,
-                disable=False,
-            )
+        req = SimpleNamespace(
+            dllm_incomplete_ids=array("q"),
+            is_dllm_prefill=lambda: False,
+            kv=ReqKvInfo(kv_allocated_len=8, kv_committed_len=8),
+        )
+        pool.alloc([req])
+        row = req.kv.req_pool_idx
+        scheduler = SimpleNamespace(
+            dllm_config=SimpleNamespace(
+                first_done_first_out_mode=True,
+                requires_separate_context_encoding=False,
+            ),
+            req_to_token_pool=pool,
+            stash_chunked_request=Mock(),
         )
 
-        prefix = [1, 2, 3, 4]
+        SchedulerDllmMixin.finish_dllm_forward(scheduler, req)
+
+        scheduler.stash_chunked_request.assert_called_once_with(req)
+        self.assertTrue(req.kv.holds_kv)
+        self.assertEqual(req.kv.req_pool_idx, row)
+        self.assertNotIn(row, pool.free_slots)
+
+
+class TestDllmCommittedTokens(unittest.TestCase):
+    @staticmethod
+    def make_req(prompt, output=()):
+        req = Req(
+            rid="committed-tokens",
+            origin_input_text="",
+            origin_input_ids=array("q", prompt),
+            sampling_params=SamplingParams(max_new_tokens=16, temperature=0),
+            vocab_size=128,
+            dllm_config=DllmConfig("LowConfidence", {}, 4, 99, 4),
+        )
+        req.output_ids.extend(output)
+        return req
+
+    def test_cache_lookup_stops_before_partial_prompt_and_synthetic_masks(self):
+        # A different request legitimately cached these literal mask IDs. Only
+        # the first complete block belongs to this request's committed prefix.
+        cache = RadixCache.create_simulated(page_size=4)
         cache.insert(
             InsertParams(
-                key=RadixKey(array("q", prefix)),
-                value=torch.arange(len(prefix), dtype=torch.int64),
+                key=RadixKey(array("q", [1, 2, 3, 4, 5, 99, 99, 99])),
+                value=torch.arange(8),
             )
         )
+        req = self.make_req([1, 2, 3, 4, 5])
+        req.init_next_round_input(cache)
+        self.assertTrue(req.is_dllm_prefill())
+        req.determine_dllm_phase()
+        self.assertEqual(req.prefix_len, 4)
+        self.assertEqual(req.dllm_block_offset, 4)
+        self.assertFalse(req.is_dllm_prefill())
+        self.assertFalse(req.dllm_has_literal_mask)
+        self.assertEqual(list(req.full_untruncated_fill_ids[4:8]), [5, 99, 99, 99])
 
-        # A live request holding the prefix, as cache_unfinished_req would.
-        live = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", prefix))))
-        cache.inc_lock_ref(live.last_device_node)
-        self.assertEqual(cache.protected_size(), len(prefix))
+    def test_admission_retries_scan_for_literal_masks_once_per_retraction(self):
+        """A fresh prefix match used to rescan the full prompt on every retry."""
 
-        # The victim: matched the same node this round, never admitted, so
-        # init_next_round_input left cache_protected_len == len(prefix_indices).
-        match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", prefix))))
-        victim = _make_req("never-admitted", prefix, self.block_size)
-        victim.dllm_phase = DllmReqPhase.INCOMING_PREFILL
-        victim.prefix_indices = match.device_indices
-        victim.last_node = match.last_device_node
-        victim.kv = ReqKvInfo(cache_protected_len=len(match.device_indices))
-        self.assertIs(victim.last_node, live.last_device_node)
+        class CountedPrompt(array):
+            scans = 0
 
-        scheduler = _SchedulerHarness()
-        scheduler.tree_cache = cache
-        scheduler.token_to_kv_pool_allocator = allocator
+            def __contains__(self, token):
+                self.scans += 1
+                return super().__contains__(token)
 
-        scheduler._cleanup_dllm_req(victim, is_abort=True)
+        for separate in (False, True):
+            with self.subTest(separate=separate):
+                req = self.make_req([1, 2, 3, 4])
+                req.dllm_config.requires_separate_context_encoding = separate
+                prompt = CountedPrompt("q", req.origin_input_ids)
+                req.origin_input_ids = prompt
+                cache = RadixCache.create_simulated(disable=True)
 
-        # The live request's prefix stays protected, and nothing is handed back.
-        self.assertEqual(live.last_device_node.lock_ref, 1)
-        self.assertEqual(cache.protected_size(), len(prefix))
-        self.assertEqual(cache.evictable_size(), 0)
-        self.assertEqual(freed, [])
+                req.init_next_round_input(cache)
+                req.init_next_round_input(cache)
+                self.assertFalse(req.dllm_initialized)
+                self.assertFalse(req.dllm_has_literal_mask)
+                self.assertEqual(prompt.scans, 1)
 
-    def test_retract_keeps_the_cache_attempt_state_that_abort_drops(self):
-        """Retraction preserves the cache attempt; abort finishes its handle."""
-        released = []
-        manager = DllmManager(SimpleNamespace(max_running_requests=4))
-        retracted = _make_req("job_1", [1], self.block_size)
-        aborted = _make_req("job_2", [2], self.block_size)
-        for req in (retracted, aborted):
-            req.origin_input_ids = [1]
-            req.output_ids = [7]
-            req.dllm_config = SimpleNamespace(
-                block_size=self.block_size, requires_separate_context_encoding=False
-            )
-            req.reset_for_retract = lambda: None
-            req.reset_dllm_for_retract = lambda: None
-            req.time_stats = SimpleNamespace(set_retract_time=lambda: None)
-            # A STAGING request stashed by cache_unfinished_req: the req slot is
-            # gone but kv_allocated_len still records the old length until the
-            # teardown calls mark_kv_released(). Non-zero so that call is pinned.
-            req.kv.kv_allocated_len = self.block_size
-        manager.waiting_queue = [retracted, aborted]
+                req.determine_dllm_phase()
+                req.output_ids.append(req.dllm_config.mask_id)
+                req.reset_for_retract()
+                req.init_next_round_input(cache)
+                req.init_next_round_input(cache)
+                self.assertTrue(req.dllm_has_literal_mask)
+                self.assertEqual(prompt.scans, 2)
 
-        scheduler = _SchedulerHarness()
-        scheduler.dllm_manager = manager
-        scheduler.token_to_kv_pool_allocator = SimpleNamespace(
-            free=lambda indices: None
+    def test_retraction_reencodes_committed_outputs_before_denoising(self):
+        req = self.make_req([1, 99, 2], [7, 99, 8, 9, 10])
+        req.reset_for_retract()
+        req.init_next_round_input()
+        self.assertEqual(list(req.output_ids), [7, 99, 8, 9, 10])
+        self.assertTrue(req.dllm_has_literal_mask)
+        self.assertTrue(req.is_dllm_prefill())
+        # The second complete block consists of already-emitted output tokens.
+        req.prefix_len = 4
+        req.determine_dllm_phase()
+        self.assertTrue(req.is_dllm_prefill())
+        req.prefix_len = 8
+        req.determine_dllm_phase()
+        self.assertFalse(req.is_dllm_prefill())
+
+    def test_repeated_denoise_passes_do_not_subtract_cache_hits(self):
+        req = self.make_req([1, 2, 3, 4, 5])
+        req._init_fill_ids_for_dllm()
+        req.prefix_len = 4
+        req.extend_end = 8
+        req.already_computed = 8
+        req.cached_tokens = 4
+        req._cache_breakdown_computed = True
+        batch = ScheduleBatch(
+            reqs=[req],
+            device="cpu",
+            dllm_config=req.dllm_config,
+            model_config=SimpleNamespace(is_encoder_decoder=False, vocab_size=128),
         )
-        scheduler.tree_cache = SimpleNamespace(
-            finish=lambda handle, outcome: released.append((handle, outcome)),
-            dec_lock_ref=lambda node, params: None,
-        )
-        scheduler.ipc_channels = SimpleNamespace(
-            send_to_tokenizer=SimpleNamespace(send_output=lambda msg, req: None)
-        )
+        # Allocation is a collaborator; exercise the scheduler's
+        # real cache accounting on two revisits of the same fixed-size block.
+        with (
+            get_context().override_server_args(
+                mamba_radix_cache_strategy="no_buffer",
+                enable_encoder_swa_bounded_replay=False,
+            ),
+            patch(
+                "sglang.srt.managers.schedule_batch.alloc_for_extend",
+                return_value=(torch.arange(4), torch.tensor([0]), torch.tensor([0])),
+            ),
+        ):
+            for _ in range(2):
+                batch.prepare_for_extend()
+                self.assertEqual(req.cached_tokens, 4)
 
-        scheduler._retract_dllm_req(retracted)
-        self.assertEqual(released, [])
-        # Retraction still gives the KV back, just not the cache state.
-        self.assertEqual(retracted.kv.kv_allocated_len, 0)
+    def test_literal_prompt_masks_are_preserved_and_not_emitted(self):
+        class Runner:
+            def forward(self, batch, **kwargs):
+                logits = torch.zeros(4, 16)
+                logits[:, 7] = 20
+                return SimpleNamespace(
+                    logits_output=SimpleNamespace(full_logits=logits),
+                    can_run_graph=False,
+                )
 
-        scheduler._abort_dllm_req_exact(aborted)
-        self.assertEqual(
-            released, [(aborted.cache_request_handle, CacheRequestOutcome.ABORT)]
-        )
+        for cls, vectorized in (
+            (LowConfidence, False),
+            (JointThreshold, False),
+            (JointThreshold, True),
+        ):
+            for fdfo in (False, True):
+                with self.subTest(
+                    algorithm=cls.__name__, vectorized=vectorized, fdfo=fdfo
+                ):
+                    algorithm = cls(
+                        DllmConfig(
+                            cls.__name__,
+                            {"vectorized_decoding": vectorized},
+                            4,
+                            15,
+                            1,
+                            fdfo,
+                        )
+                    )
+                    batch = SimpleNamespace(
+                        batch_size=1,
+                        input_ids=torch.tensor([15, 2, 15, 15]),
+                        dllm_prompt_mask=torch.tensor([[True, True, False, False]]),
+                    )
+                    states = None
+                    for _ in range(32):
+                        _, output, accepted, states, _ = algorithm.run(
+                            Runner(), batch, states
+                        )
+                        self.assertEqual(batch.input_ids[:2].tolist(), [15, 2])
+                        if not fdfo or accepted == [4]:
+                            break
+                    else:
+                        self.fail("denoising did not finish")
+                    self.assertEqual(batch.input_ids.tolist(), [15, 2, 7, 7])
+                    if not fdfo:
+                        self.assertEqual(output[0].tolist(), [7, 7])
 
 
 if __name__ == "__main__":

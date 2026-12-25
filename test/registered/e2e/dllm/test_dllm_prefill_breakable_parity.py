@@ -7,13 +7,13 @@ from pathlib import Path
 
 import requests
 
-from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+    terminate_and_kill_process_tree,
 )
 
 register_cuda_ci(est_time=300, stage="base-b", runner_config="1-gpu-large")
@@ -136,7 +136,7 @@ class TestDllmPrefillBreakableParity(CustomTestCase):
                     self.assertEqual(len(results), len(self.batch_input_ids))
                     outputs = [result["output_ids"] for result in results]
                 finally:
-                    kill_process_tree(process.pid)
+                    terminate_and_kill_process_tree(process)
 
                 stdout.flush()
                 stderr.flush()

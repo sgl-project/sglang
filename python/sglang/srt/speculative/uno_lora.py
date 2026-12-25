@@ -40,13 +40,11 @@ def init_uno_lora_manager(
     manager = LoRAManager(
         base_model=model_runner.model,
         base_hf_config=model_runner.model_config.hf_config,
-        max_loras_per_batch=_UNO_LORA_POOL_CAPACITY,
+        max_device_loras=_UNO_LORA_POOL_CAPACITY,
         load_config=model_runner.load_config,
         dtype=model_runner.dtype,
         server_args=model_runner.server_args,
         lora_backend="uno_cublas",  # fast path
-        tp_size=model_runner.tp_size,
-        tp_rank=model_runner.tp_rank,
         # Infer these from the one trained adapter.
         max_lora_rank=None,
         target_modules=None,

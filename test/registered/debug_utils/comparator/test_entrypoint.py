@@ -222,11 +222,8 @@ class TestEntrypointGroupingRaw:
         _create_rank_dump(target_dir, rank=0, name="different", tensor=different_target)
         _create_rank_dump(target_dir, rank=0, name="extra", tensor=extra_tensor)
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            preset="raw",
-            diff_threshold=1e-3,
+        argv = _experiment_argv(
+            baseline_dir, target_dir, preset="raw", diff_threshold=0.001
         )
 
         records, _ = _run_and_parse(argv, capsys)
@@ -269,11 +266,8 @@ class TestEntrypointGroupingRaw:
                 tensor=tensor + torch.randn(4, 4) * 0.0001,
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            preset="raw",
-            diff_threshold=0.01,
+        argv = _experiment_argv(
+            baseline_dir, target_dir, preset="raw", diff_threshold=0.01
         )
 
         records, _ = _run_and_parse(argv, capsys)
@@ -347,11 +341,7 @@ class TestEntrypointGroupingRaw:
                 dumper.dump("tensor_a", tensor_v1)
                 dumper.step()
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            preset="raw",
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, preset="raw")
 
         records, _ = _run_and_parse(argv, capsys)
         comparisons = _get_comparisons(records)
@@ -496,10 +486,7 @@ class TestEntrypointGroupingLogical:
         for rank, shard in [(0, tensor[:, :4]), (1, tensor[:, 4:])]:
             _create_rank_dump(bad_dir, rank=rank, name="hidden", tensor=shard)
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir)
 
         records, _ = _run_and_parse(argv, capsys)
         skips = [r for r in records if isinstance(r, ComparisonSkipRecord)]
@@ -617,11 +604,7 @@ class TestEntrypointGroupingLogical:
                     parallel_info={"cp_rank": cp_rank, "cp_size": 2},
                 )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -654,11 +637,8 @@ class TestEntrypointGroupingLogical:
                 dims_str="b h[tp]",
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            filter="t_a",
-            diff_threshold=0.01,
+        argv = _experiment_argv(
+            baseline_dir, target_dir, filter="t_a", diff_threshold=0.01
         )
 
         records, _ = _run_and_parse(argv, capsys)
@@ -700,11 +680,7 @@ class TestEntrypointGroupingLogical:
             tensor=single_tensor + torch.randn(4, 4) * 0.0001,
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comparisons = _get_comparisons(records)
@@ -741,11 +717,7 @@ class TestEntrypointGroupingLogical:
                 dims_str="b s[cp] h[tp]",
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -780,11 +752,7 @@ class TestEntrypointGroupingLogical:
             dims_str="b s h[tp]",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         _assert_single_comparison_passed(records)
@@ -815,11 +783,7 @@ class TestEntrypointGroupingLogical:
                 dims_str="b e[ep] s[cp] h[tp]",
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -849,11 +813,7 @@ class TestEntrypointGroupingLogical:
                 dims_str="b s[cp:zigzag] h",
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -883,11 +843,7 @@ class TestEntrypointGroupingLogical:
                 dims_str="b s[cp:zigzag] h[tp]",
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -910,9 +866,9 @@ class TestEntrypointGroupingLogical:
                 recompute_tensor=tensor.clone(),
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
+        argv = _experiment_argv(
+            baseline_dir,
+            target_dir,
             grouping_skip_keys=["rank", "recompute_status"],
             diff_threshold=0.01,
         )
@@ -939,9 +895,9 @@ class TestEntrypointGroupingLogical:
                 recompute_tensor=mismatched_tensor,
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
+        argv = _experiment_argv(
+            baseline_dir,
+            target_dir,
             grouping_skip_keys=["rank", "recompute_status"],
             diff_threshold=0.01,
         )
@@ -1047,10 +1003,8 @@ class TestEntrypointGroupingLogical:
                     )
                     rank += 1
 
-        argv = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
+        argv = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.01
         )
 
         records, _ = _run_and_parse(argv, capsys)
@@ -1079,11 +1033,7 @@ class TestEntrypointGroupingLogical:
                 dims_str="b s[cp:zigzag,sp] h",
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1281,11 +1231,8 @@ class TestEntrypointConcatMode:
             dims_str="b h[tp]",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-            preset="sglang_megatron",
+        argv = _experiment_argv(
+            baseline_dir, target_dir, diff_threshold=0.01, preset="sglang_megatron"
         )
 
         records, _ = _run_and_parse(argv, capsys)
@@ -1444,11 +1391,7 @@ class TestEntrypointConcatMode:
             extra_dumps=[("input_ids", input_ids), ("positions", positions)],
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comparisons = _get_comparisons(records)
@@ -1540,11 +1483,8 @@ class TestEntrypointConcatMode:
                     parallel_info={"cp_rank": cp_rank, "cp_size": 2},
                 )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-            preset="sglang_megatron",
+        argv = _experiment_argv(
+            baseline_dir, target_dir, diff_threshold=0.01, preset="sglang_megatron"
         )
 
         records, _ = _run_and_parse(argv, capsys)
@@ -1635,11 +1575,7 @@ class TestEntrypointAxisAligner:
             dims="b d h",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.001)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1672,11 +1608,7 @@ class TestEntrypointAxisAligner:
             dims_str="b d h[tp]",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.001)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1705,11 +1637,7 @@ class TestEntrypointAxisAligner:
             dims="t 1 h",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.001)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1744,11 +1672,7 @@ class TestEntrypointSeqTokenEquivalence:
             dims="s 1 h",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.001)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1781,11 +1705,7 @@ class TestEntrypointSeqTokenEquivalence:
             dims_str="s 1 h[tp]",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.001)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1819,11 +1739,7 @@ class TestEntrypointSeqTokenEquivalence:
             dims_str="s 1 num_heads[tp] head_dim",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.001)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1852,11 +1768,7 @@ class TestEntrypointSeqTokenEquivalence:
             dims="s b h",
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.001)
 
         records, _ = _run_and_parse(argv, capsys)
         comparisons = [r for r in records if isinstance(r, ComparisonTensorRecord)]
@@ -1895,11 +1807,7 @@ class TestEntrypointReplicatedAxis:
                 dims_str="b s[cp] d # tp:replicated",
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comp = _assert_single_comparison_passed(records)
@@ -1935,11 +1843,7 @@ class TestEntrypointReplicatedAxis:
                 tp_noise=0.5,
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comparisons = _get_comparisons(records)
@@ -1981,11 +1885,7 @@ class TestEntrypointReplicatedAxis:
             tp_noise=0.5,
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.5,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.5)
 
         records, _ = _run_and_parse(argv, capsys)
         comparisons = _get_comparisons(records)
@@ -2067,11 +1967,7 @@ class TestEntrypointReplicatedAxis:
                 },
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, _ = _run_and_parse(argv, capsys)
         comparisons = _get_comparisons(records)
@@ -2111,11 +2007,7 @@ class TestEntrypointReplicatedAxis:
                     },
                 )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, exit_code = _run_and_parse(argv, capsys)
 
@@ -2158,11 +2050,7 @@ class TestEntrypointReplicatedAxis:
                     )
                     rank += 1
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, exit_code = _run_and_parse(argv, capsys)
 
@@ -2336,9 +2224,9 @@ class TestEntrypointAlignment:
         megatron_dumper.step()
 
         # --- Run comparison ---
-        argv = _make_argv(
-            sglang_dir / _FIXED_EXP_NAME,
-            megatron_dir / _FIXED_EXP_NAME,
+        argv = _experiment_argv(
+            sglang_dir,
+            megatron_dir,
             grouping_skip_keys=["rank", "step"],
             token_aligner="smart",
         )
@@ -2472,11 +2360,7 @@ class TestEntrypointNonTensorValues:
                 extra_tensor_dumps=[("hidden", tensor)],
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            preset="raw",
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, preset="raw")
         records, _ = _run_and_parse(argv, capsys)
 
         comparisons = _get_comparisons(records)
@@ -2700,6 +2584,12 @@ def _create_non_tensor_dumps(
         target_dir, rank=0, name=name, value=target_value
     )
     return baseline_path, target_path
+
+
+def _experiment_argv(baseline_dir: Path, target_dir: Path, **kwargs):
+    return _make_argv(
+        baseline_dir / _FIXED_EXP_NAME, target_dir / _FIXED_EXP_NAME, **kwargs
+    )
 
 
 def _make_argv(
@@ -3476,12 +3366,12 @@ class TestEntrypointThdCpZigzag:
             )
 
         # --- Run comparison ---
-        argv: list[str] = _make_argv(
-            sglang_dir / _FIXED_EXP_NAME,
-            megatron_dir / _FIXED_EXP_NAME,
+        argv: list[str] = _experiment_argv(
+            sglang_dir,
+            megatron_dir,
             grouping_skip_keys=["rank", "step"],
             token_aligner="smart",
-            diff_threshold=1e-3,
+            diff_threshold=0.001,
         )
         records, _ = _run_and_parse(argv, capsys)
 
@@ -3598,10 +3488,8 @@ class TestEntrypointDpFilter:
                 framework="sglang",
             )
 
-        argv: list[str] = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
+        argv: list[str] = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.001
         )
         records, _ = _run_and_parse(argv, capsys)
 
@@ -3653,10 +3541,8 @@ class TestEntrypointDpFilter:
                 framework="megatron",
             )
 
-        argv: list[str] = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
+        argv: list[str] = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.001
         )
         records, _ = _run_and_parse(argv, capsys)
 
@@ -3701,10 +3587,8 @@ class TestEntrypointDpFilter:
                     )
                     rank += 1
 
-        argv: list[str] = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
+        argv: list[str] = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.001
         )
         records, _ = _run_and_parse(argv, capsys)
 
@@ -3740,10 +3624,8 @@ class TestEntrypointDpFilter:
                     framework="sglang",
                 )
 
-        argv: list[str] = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
+        argv: list[str] = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.001
         )
 
         records, exit_code = _run_and_parse(argv, capsys)
@@ -3787,10 +3669,8 @@ class TestEntrypointDpGroupAlias:
                 framework="sglang",
             )
 
-        argv: list[str] = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
+        argv: list[str] = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.001
         )
         records, _ = _run_and_parse(argv, capsys)
 
@@ -3885,10 +3765,8 @@ class TestEntrypointDpGroupAlias:
                     framework="sglang",
                 )
 
-        argv: list[str] = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
+        argv: list[str] = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.001
         )
         records, _ = _run_and_parse(argv, capsys)
 
@@ -3969,10 +3847,8 @@ class TestEntrypointMetaOverride:
                 parallel_info={"tp_rank": tp_rank, "tp_size": 2},
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            override_dims=["hidden:t h[tp]"],
+        argv = _experiment_argv(
+            baseline_dir, target_dir, override_dims=["hidden:t h[tp]"]
         )
         self._assert_all_passed(_run_and_parse(argv, capsys)[0])
 
@@ -4063,11 +3939,8 @@ class TestEntrypointMetaOverride:
             )
             _create_rank_dump(target_dir, rank=0, name=name, tensor=t_tensor, dims=dims)
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            preset="raw",
-            override_dims=["logits:t v"],
+        argv = _experiment_argv(
+            baseline_dir, target_dir, preset="raw", override_dims=["logits:t v"]
         )
         self._assert_all_passed(_run_and_parse(argv, capsys)[0], expected_count=2)
 
@@ -4096,9 +3969,9 @@ class TestEntrypointMetaOverride:
                 target_dir, rank=0, name=name, tensor=t_tensor, dims="x y"
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
+        argv = _experiment_argv(
+            baseline_dir,
+            target_dir,
             preset="raw",
             override_dims=["hidden:t h", "logits:t v"],
         )
@@ -4137,9 +4010,9 @@ class TestEntrypointMetaOverride:
                 parallel_info={"ep_rank": ep_rank, "ep_size": 2},
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
+        argv = _experiment_argv(
+            baseline_dir,
+            target_dir,
             override_baseline_dims=["hidden:t h[tp]"],
             override_target_dims=["hidden:t h[ep]"],
         )
@@ -4225,11 +4098,8 @@ class TestEntrypointMetaOverride:
                 extra_tensor_dumps=[("hidden", tensor)],
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            preset="raw",
-            override_dims=["hidden:x y"],
+        argv = _experiment_argv(
+            baseline_dir, target_dir, preset="raw", override_dims=["hidden:x y"]
         )
         records, _ = _run_and_parse(argv, capsys)
 
@@ -4550,7 +4420,7 @@ class TestEntrypointDpAttentionMissingAlias:
             "moe_tp_size": 2,
             "moe_dp_rank": 0,
             "moe_dp_size": 1,
-            "enable_dp_attention": True,
+            "attn_dp_enabled": True,
             "attn_tp_rank": 0,
             "attn_tp_size": 1,
             "attn_dp_rank": tp_rank,
@@ -4603,10 +4473,8 @@ class TestEntrypointDpAttentionMissingAlias:
                     framework="sglang",
                 )
 
-        argv: list[str] = _make_argv(
-            tmp_path / "baseline" / _FIXED_EXP_NAME,
-            tmp_path / "target" / _FIXED_EXP_NAME,
-            diff_threshold=1e-3,
+        argv: list[str] = _experiment_argv(
+            tmp_path / "baseline", tmp_path / "target", diff_threshold=0.001
         )
         records, exit_code = _run_and_parse(argv, capsys)
 
@@ -4809,11 +4677,7 @@ class TestPartialParallelInfo:
             },
         )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, exit_code = _run_and_parse(argv, capsys)
 
@@ -4873,11 +4737,7 @@ class TestPartialParallelInfo:
                 },
             )
 
-        argv = _make_argv(
-            baseline_dir / _FIXED_EXP_NAME,
-            target_dir / _FIXED_EXP_NAME,
-            diff_threshold=0.01,
-        )
+        argv = _experiment_argv(baseline_dir, target_dir, diff_threshold=0.01)
 
         records, exit_code = _run_and_parse(argv, capsys)
 

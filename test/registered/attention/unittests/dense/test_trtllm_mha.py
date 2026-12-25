@@ -1,20 +1,31 @@
+import contextlib
+import types
 import unittest
+from dataclasses import replace
+from unittest import mock
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.layers.attention import trtllm_mha_backend
+from sglang.srt.layers.attention.trtllm_mha_decode_groups import DecodeGroupPlans
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_flashinfer_available
-from sglang.srt.utils.common import (
+from sglang.srt.utils.device import (
     is_sm90_supported,
     is_sm100_supported,
     is_sm120_supported,
 )
 from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.kits.attention_unittest import case_checks, dense_cases
 from sglang.test.kits.attention_unittest.attention_methods.dense_attention import (
+    DENSE_ATOL,
+    DENSE_RTOL,
     DenseAttentionCase,
     build_dense_attention_fixture,
+    expected_dense_fixture_output,
     run_dense_attention_case,
+    run_dense_fixture_eager,
 )
 from sglang.test.kits.attention_unittest.runner_modes.cuda_graph_decode_runner import (
     run_dense_cuda_graph_decode_case,
@@ -28,8 +39,8 @@ from sglang.test.kits.attention_unittest.runner_modes.split_op_runner import (
 )
 from sglang.test.test_utils import CustomTestCase
 
-register_cuda_ci(est_time=17, stage="base-b", runner_config="4-gpu-b200")
-register_cuda_ci(est_time=16, stage="base-b", runner_config="1-gpu-large")
+register_cuda_ci(est_time=33, stage="base-b", runner_config="4-gpu-b200")
+register_cuda_ci(est_time=90, stage="base-b", runner_config="1-gpu-large")
 
 
 @unittest.skipIf(
@@ -42,87 +53,17 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
     HEAD_DIM = 64
     HIDDEN_SIZE = 256
 
-    DECODE_CASES = (
-        DenseAttentionCase(
-            name="trtllm_mha_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="trtllm_mha_gqa_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="trtllm_mha_mqa_decode_bsz1",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=1,
-            page_size=16,
-            prefix_lens=(7,),
-        ),
-        DenseAttentionCase(
-            name="trtllm_mha_decode_page32_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
+    DECODE_CASES = dense_cases.decode_cases("trtllm_mha", prefix="trtllm_mha") + (
+        dense_cases.decode(
+            "trtllm_mha",
+            "trtllm_mha_decode_page32_boundary",
             page_size=32,
             prefix_lens=(31, 32),
         ),
     )
 
-    # CG decode replay across MHA/GQA/MQA layouts and a page-32 case.
-    # Previously documented as "currently mismatches on replay"; the
-    # FlashInfer TRT-LLM Gen FMHA decode backend has since stabilized
-    # the capture/replay metadata path and all four shapes match the
-    # HF-style dense reference.
-    CUDA_GRAPH_DECODE_CASES = (
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_gqa_decode_page_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=2,
-            page_size=16,
-            prefix_lens=(14, 15, 16),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_mqa_decode_bsz1",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=1,
-            page_size=16,
-            prefix_lens=(7,),
-        ),
-        DenseAttentionCase(
-            name="runner_cuda_graph_trtllm_mha_decode_page32_boundary",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=32,
-            prefix_lens=(31, 32),
-        ),
+    CUDA_GRAPH_DECODE_CASES = tuple(
+        replace(case, name=f"runner_cuda_graph_{case.name}") for case in DECODE_CASES
     )
     SPLIT_OP_CASES = (
         (
@@ -140,6 +81,32 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
         ),
     )
 
+    # fmha_v2 prefill (SM90/SM120); prefixes cross pages to hit the [B, 2, M] offsets.
+    # head_dim/page_size match flashinfer's fmha_v2 paged tests.
+    FMHA_V2_HEAD_DIM = 128
+    FMHA_V2_EXTEND_CASES = (
+        DenseAttentionCase(
+            name="trtllm_mha_fmha_v2_extend_page_boundary",
+            backend="trtllm_mha",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=4,
+            num_kv_heads=4,
+            page_size=32,
+            prefix_lens=(0, 31, 33, 64),
+            extend_lens=(40, 2, 30, 17),
+        ),
+        DenseAttentionCase(
+            name="trtllm_mha_fmha_v2_gqa_extend_page_boundary",
+            backend="trtllm_mha",
+            forward_mode=ForwardMode.EXTEND,
+            num_heads=8,
+            num_kv_heads=2,
+            page_size=32,
+            prefix_lens=(30, 70),
+            extend_lens=(5, 30),
+        ),
+    )
+
     # EAGLE draft CG runner — chain only (topk=1). trtllm_mha is constrained
     # to topk=1 via `trtllm_mha_backend.py:459,492` so tree-mode tests don't
     # apply. This test exercises the draft-decode CG capture/replay path
@@ -149,29 +116,21 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
     # slice rebind).
     EAGLE_DRAFT_RUNNER_CASES = (
         (
-            DenseAttentionCase(
-                name="runner_eagle_draft_decode_trtllm_mha_cuda_graph_chain",
-                backend="trtllm_mha",
-                forward_mode=ForwardMode.DECODE,
-                num_heads=4,
-                num_kv_heads=4,
-                page_size=16,
+            dense_cases.decode(
+                "trtllm_mha",
+                "runner_eagle_draft_decode_trtllm_mha_cuda_graph_chain",
                 prefix_lens=(4, 7),
             ),
-            1,  # topk
-            3,  # num_draft_tokens
+            1,
+            3,
         ),
     )
 
     # Frozen-KV MTP draft CG runner (chain, topk=1).
     FROZEN_KV_MTP_RUNNER_CASES = (
-        DenseAttentionCase(
-            name="runner_frozen_kv_mtp_decode_trtllm_mha_cuda_graph",
-            backend="trtllm_mha",
-            forward_mode=ForwardMode.DECODE,
-            num_heads=4,
-            num_kv_heads=4,
-            page_size=16,
+        dense_cases.decode(
+            "trtllm_mha",
+            "runner_frozen_kv_mtp_decode_trtllm_mha_cuda_graph",
             prefix_lens=(4, 7),
         ),
     )
@@ -191,43 +150,137 @@ class TestTRTLLMMHADenseAttentionBackendCorrectness(CustomTestCase):
                 )
 
     def test_runner_mode_cuda_graph_decode_cases(self):
-        for case in self.CUDA_GRAPH_DECODE_CASES:
-            with self.subTest(case=case.name, backend=case.backend):
-                run_dense_cuda_graph_decode_case(
-                    self,
-                    case,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.run_cases(
+            self,
+            self.CUDA_GRAPH_DECODE_CASES,
+            run_dense_cuda_graph_decode_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     @unittest.skipUnless(
         is_sm100_supported(), "TRT-LLM context attention requires SM100"
     )
     def test_runner_mode_split_op_extend_cases(self):
-        for case, static_num_tokens in self.SPLIT_OP_CASES:
-            for breakable in (False, True):
-                runner = "bcg" if breakable else "pcg"
-                with self.subTest(case=case.name, backend=case.backend, runner=runner):
-                    run_dense_split_op_extend_case(
+        case_checks.check_split_op(
+            self,
+            self.SPLIT_OP_CASES,
+            run_dense_split_op_extend_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
+
+    @unittest.skipUnless(
+        is_sm100_supported(), "TRT-LLM context attention requires SM100"
+    )
+    def test_trtllm_gen_extend_reuses_the_persistent_kv_counter(self):
+        """Prefill must not leave FlashInfer to allocate and zero a counter per call."""
+        context_attn = (
+            trtllm_mha_backend.flashinfer.prefill.trtllm_batch_context_with_kv_cache
+        )
+        counters = []
+
+        def spy(**kwargs):
+            counters.append(kwargs.get("multi_ctas_kv_counter_buffer"))
+            return context_attn(**kwargs)
+
+        case = self.SPLIT_OP_CASES[0][0]
+        fixture = build_dense_attention_fixture(
+            self, case, head_dim=self.HEAD_DIM, hidden_size=self.HIDDEN_SIZE
+        )
+        with mock.patch.object(
+            trtllm_mha_backend.flashinfer.prefill,
+            "trtllm_batch_context_with_kv_cache",
+            spy,
+        ):
+            actual = run_dense_fixture_eager(fixture)
+        torch.testing.assert_close(
+            actual,
+            expected_dense_fixture_output(fixture),
+            atol=DENSE_ATOL,
+            rtol=DENSE_RTOL,
+        )
+        self.assertEqual(len(counters), 1)
+        self.assertIs(counters[0], fixture.backend._multi_ctas_kv_counter_buffer)
+
+    @unittest.skipUnless(
+        is_sm90_supported() or is_sm120_supported(),
+        "fmha_v2 prefill runs only on SM90/SM120",
+    )
+    def test_fmha_v2_extend_cases(self):
+        from sglang.srt.layers.attention.trtllm_mha_backend import (
+            TRTLLMHAAttnBackend,
+        )
+
+        # Records whether each prefill passed K/V without copying the pool.
+        build_inputs = TRTLLMHAAttnBackend._fmha_v2_paged_inputs
+        no_copy = []
+
+        def spy(backend, **kwargs):
+            qkv, block_tables = build_inputs(backend, **kwargs)
+            no_copy.append(isinstance(qkv[1], tuple))
+            return qkv, block_tables
+
+        for hnd in (False, True):
+            for case in self.FMHA_V2_EXTEND_CASES:
+                no_copy.clear()
+                with (
+                    self.subTest(case=case.name, hnd=hnd),
+                    envs.SGLANG_USE_HND_KVCACHE.override(hnd),
+                    mock.patch.object(
+                        TRTLLMHAAttnBackend, "_fmha_v2_paged_inputs", spy
+                    ),
+                    # The HND pool writes K/V by index assignment, which autograd rejects.
+                    torch.no_grad(),
+                ):
+                    run_dense_attention_case(
                         self,
                         case,
-                        breakable=breakable,
-                        static_num_tokens=static_num_tokens,
-                        head_dim=self.HEAD_DIM,
+                        head_dim=self.FMHA_V2_HEAD_DIM,
                         hidden_size=self.HIDDEN_SIZE,
+                        max_context_len=128,
                     )
+                    self.assertEqual(no_copy, [True], "fell back to the KV copy")
+
+    @unittest.skipUnless(
+        is_sm90_supported() or is_sm120_supported(),
+        "fmha_v2 prefill runs only on SM90/SM120",
+    )
+    def test_xqa_decode_after_fmha_v2_prefill(self):
+        # Both kernels share one workspace; XQA decode needs its semaphore
+        # region still zeroed after an fmha_v2 prefill.
+        run_dense_attention_case(
+            self,
+            self.FMHA_V2_EXTEND_CASES[0],
+            head_dim=self.FMHA_V2_HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+            max_context_len=128,
+        )
+        decode_case = DenseAttentionCase(
+            name="trtllm_mha_xqa_decode_after_fmha_v2",
+            backend="trtllm_mha",
+            forward_mode=ForwardMode.DECODE,
+            num_heads=4,
+            num_kv_heads=2,
+            page_size=32,
+            prefix_lens=(31, 64, 300),
+        )
+        run_dense_attention_case(
+            self,
+            decode_case,
+            head_dim=self.FMHA_V2_HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+            max_context_len=512,
+        )
 
     def test_runner_mode_eagle_draft_cuda_graph_runner_cases(self):
-        for case, topk, num_draft_tokens in self.EAGLE_DRAFT_RUNNER_CASES:
-            with self.subTest(case=case.name, backend=case.backend, topk=topk):
-                run_dense_eagle_draft_cuda_graph_runner_case(
-                    self,
-                    case,
-                    topk=topk,
-                    speculative_num_draft_tokens=num_draft_tokens,
-                    head_dim=self.HEAD_DIM,
-                    hidden_size=self.HIDDEN_SIZE,
-                )
+        case_checks.check_eagle_draft(
+            self,
+            self.EAGLE_DRAFT_RUNNER_CASES,
+            run_dense_eagle_draft_cuda_graph_runner_case,
+            head_dim=self.HEAD_DIM,
+            hidden_size=self.HIDDEN_SIZE,
+        )
 
     def test_runner_mode_frozen_kv_mtp_cuda_graph_runner_cases(self):
         for case in self.FROZEN_KV_MTP_RUNNER_CASES:
@@ -383,6 +436,94 @@ class TestTRTLLMMHAPage128TrtllmGen(CustomTestCase):
                 hidden_size=self.HIDDEN_SIZE,
                 max_context_len=self.MAX_CONTEXT_LEN,
             )
+
+
+class TestTRTLLMMHADecodeGroupHoist(CustomTestCase):
+    """Per-call length groups vs groups built once per forward, with a fake FMHA whose
+    output depends on each request's inputs and on its group's size and slot."""
+
+    @staticmethod
+    def _fake_decode(
+        *, query, block_tables, seq_lens, out=None, out_dtype=None, **kwargs
+    ):
+        n = seq_lens.shape[0]
+        rows = query.float().view(n, -1, *query.shape[1:])
+        slot = torch.arange(n, dtype=torch.float32).view(n, 1, 1, 1)
+        value = (
+            rows * (n + 1)
+            + seq_lens.float().view(n, 1, 1, 1)
+            + block_tables[:, :1].float().view(n, 1, 1, 1) / 8
+            + slot / 4
+        )
+        if kwargs.get("mask") is not None:
+            value = value + kwargs["mask"].float().sum() / 16
+        value = value.view(query.shape)
+        if out is None:
+            return value.to(out_dtype)
+        out.copy_(value)
+        return out
+
+    def _run(self, *, hoist, query, block_tables, seq_lens, q_len, out, mask):
+        backend = types.SimpleNamespace(
+            q_data_type=torch.bfloat16,
+            workspace_buffer=None,
+            max_kv_len=4096,
+            _multi_ctas_kv_counter_buffer=None,
+            decode_seq_len_splits=4,
+            decode_split_hoist=hoist,
+            _split_kv_enabled=False,
+            _full_attn_kv_split_scope=lambda **kwargs: contextlib.nullcontext(),
+            _decode_group_plans=DecodeGroupPlans(),
+        )
+        fake_flashinfer = types.SimpleNamespace(
+            decode=types.SimpleNamespace(
+                trtllm_batch_decode_with_kv_cache=self._fake_decode
+            )
+        )
+        with mock.patch.object(
+            trtllm_mha_backend, "flashinfer", fake_flashinfer, create=True
+        ):
+            return trtllm_mha_backend.TRTLLMHAAttnBackend._run_fixed_q_len_decode(
+                backend,
+                query,
+                None,
+                block_tables,
+                seq_lens,
+                bmm1_scale=1.0,
+                bmm2_scale=1.0,
+                window_left=-1,
+                sinks=None,
+                q_len_per_req=q_len,
+                out=out,
+                mask=mask,
+            )
+
+    def test_hoisted_groups_match_per_call_groups(self):
+        # 7 requests in 4 groups (2, 2, 2, 1), with tied lengths across a group edge.
+        seq_lens = torch.tensor([5, 3, 5, 9, 1, 3, 7], dtype=torch.int32)
+        block_tables = torch.arange(7 * 3, dtype=torch.int32).view(7, 3) * 5 % 17
+        for q_len in (1, 7):
+            for use_out in (False, True):
+                for use_mask in (False, True):
+                    query = torch.randn(7 * q_len, 2, 8).to(torch.bfloat16)
+                    mask = torch.ones(7, q_len, dtype=torch.int32) if use_mask else None
+                    results = []
+                    for hoist in (False, True):
+                        out = torch.zeros_like(query) if use_out else None
+                        result = self._run(
+                            hoist=hoist,
+                            query=query,
+                            block_tables=block_tables,
+                            seq_lens=seq_lens,
+                            q_len=q_len,
+                            out=out,
+                            mask=mask,
+                        )
+                        if use_out:
+                            self.assertEqual(result.data_ptr(), out.data_ptr())
+                        results.append(result)
+                    with self.subTest(q_len=q_len, out=use_out, mask=use_mask):
+                        self.assertTrue(torch.equal(results[0], results[1]))
 
 
 if __name__ == "__main__":
