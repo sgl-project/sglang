@@ -229,7 +229,7 @@ export const config = (() => {
     const isArcB = hardware === 'arc_b';
     const isAscendA3 = hardware === 'ascend_a3';
 
-    let cmd = 'python -m sglang.launch_server \\\n';
+    let cmd = 'sglang serve \\\n';
     cmd += `  --model ${modelName}`;
 
     // The A3 Series runs BF16 weights only; see the Ascend NPU section of the Cookbook.
