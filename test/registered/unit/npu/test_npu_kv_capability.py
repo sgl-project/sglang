@@ -892,6 +892,47 @@ class TestNpuIndexerSizing(_NpuPatchedTestCase):
 
 
 class TestConfigureInt8KvCacheDtype(CustomTestCase):
+    def test_v4_defaults_preserve_only_explicit_int8_on_npu(self):
+        from sglang.srt.arg_groups import overrides
+
+        config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=["DeepseekV4ForCausalLM"])
+        )
+        with patch.object(overrides, "model_config_of", return_value=config):
+            for device, dtype, expected in (
+                ("npu", "auto", "bfloat16"),
+                ("npu", "fp8_e4m3", "bfloat16"),
+                ("npu", "bfloat16", "bfloat16"),
+                ("npu", "int8", "int8"),
+                ("cuda", "auto", "fp8_e4m3"),
+                ("cuda", "int8", "int8"),
+            ):
+                view = SimpleNamespace(device=device, kv_cache_dtype=dtype)
+                changes = overrides._deepseek_v4_kv_cache_dtype(view)
+                self.assertEqual(changes.get("kv_cache_dtype", dtype), expected)
+
+    def test_v41_int8_requires_a_packed_reader_and_bf16_queries(self):
+        from sglang.srt.arg_groups import kv_cache_hook
+        from sglang.srt.runtime_context import override_platform
+        from sglang.srt.server_args import ServerArgs
+
+        args = ServerArgs(model_path="dummy", kv_cache_dtype="int8")
+        cfg = _model_config("DeepseekV4ForCausalLM")
+        cfg.hf_config.model_type = "deepseek_v41"
+        cfg.dtype = torch.bfloat16
+        with (
+            override_platform(is_npu=True),
+            patch.object(kv_cache_hook, "model_config_of", return_value=cfg),
+        ):
+            kv_cache_hook.handle_int8_kv_cache_compatibility(args)
+            cfg.dtype = torch.float16
+            with self.assertRaisesRegex(ValueError, "bfloat16 model dtype"):
+                kv_cache_hook.handle_int8_kv_cache_compatibility(args)
+            cfg.dtype = torch.bfloat16
+            cfg.hf_config.model_type = "deepseek_v4"
+            with self.assertRaisesRegex(ValueError, "not a DSA model"):
+                kv_cache_hook.handle_int8_kv_cache_compatibility(args)
+
     def _configure(self, *, is_draft_worker):
         return configure_kv_cache_dtype(
             server_args_kv_cache_dtype="int8",
@@ -907,6 +948,34 @@ class TestConfigureInt8KvCacheDtype(CustomTestCase):
         """The target and its DSA draft both resolve --kv-cache-dtype int8."""
         self.assertEqual(self._configure(is_draft_worker=False), ("int8", INT8))
         self.assertEqual(self._configure(is_draft_worker=True), ("int8", INT8))
+
+    def test_a_v41_draft_keeps_its_bf16_compute_dtype(self):
+        """A V4.1 target's C8 record is not readable by its draft worker, which
+        keeps the V4 BF16 layout; the target stays INT8."""
+        v41 = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["DeepseekV4ForCausalLM"],
+                model_type="deepseek_v41",
+                index_topk=2048,
+            )
+        )
+        for is_draft_worker, expected in (
+            (False, ("int8", INT8)),
+            (True, ("auto", torch.bfloat16)),
+        ):
+            with self.subTest(is_draft_worker=is_draft_worker):
+                self.assertEqual(
+                    configure_kv_cache_dtype(
+                        server_args_kv_cache_dtype="int8",
+                        quant_config=None,
+                        model_dtype=torch.bfloat16,
+                        is_draft_worker=is_draft_worker,
+                        is_dflash=False,
+                        speculative_draft_attention_backend="ascend",
+                        model_config=v41,
+                    ),
+                    expected,
+                )
 
 
 def _decode_forward_batch(out_cache_loc):

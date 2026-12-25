@@ -2489,12 +2489,16 @@ class KVCacheConfigurator:
             )
 
             pool_cls = DSV4NPUTokenToKVPool
-            kv_layout_kwargs = {}
             if self.is_draft_worker:
                 # Draft rows are read by the V4 sparse-attention op, so pin the
                 # pool generation instead of relying on ``compression_ratios``
                 # having been emptied to ``[0] * layers`` above.
                 kv_layout_kwargs = {"npu_window_generation": "v4"}
+            else:
+                kv_layout_kwargs = {
+                    "indexer_kv_cache_dtype": self.server_args.indexer_kv_cache_dtype
+                }
+
             from sglang.srt.layers.cp.utils import get_dsv4_cp_layer_shard_info
 
             shard_rank, shard_size = get_dsv4_cp_layer_shard_info(self)

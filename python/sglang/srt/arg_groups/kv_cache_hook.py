@@ -195,10 +195,7 @@ def handle_platform_kv_cache_dtype_compatibility(server_args: Any) -> None:
 
 
 def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
-    """``--kv-cache-dtype int8`` stores the DSA MLA KV as the packed record
-    (INT8 latent | BF16 rope | per-tile scales) that arch35 stores in FP8.
-    Readers without a packed path are rejected when the pool is built, for
-    either dtype; this rejects what is specific to INT8."""
+    """Validate packed INT8 readers before the NPU pool selects a row layout."""
     cfg = resolving_view(server_args)
     if cfg.kv_cache_dtype != "int8":
         return
@@ -209,30 +206,33 @@ def handle_int8_kv_cache_compatibility(server_args: Any) -> None:
         )
     import torch
 
+    from sglang.srt.configs.deepseek_v41 import DeepseekV41Config
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
     model_config = model_config_of(server_args)
-    hf_config = model_config.hf_config
-    if not is_deepseek_dsa(hf_config):
+    if model_config.dtype != torch.bfloat16:
         raise ValueError(
-            "--kv-cache-dtype int8 stores the packed DSA MLA record, which only "
-            "DSA sparse attention reads back; "
-            f"{hf_config.architectures[0]} is not a DSA model. Use "
-            "--kv-cache-dtype bf16 or auto."
+            f"--kv-cache-dtype int8 needs a bfloat16 model dtype, got {model_config.dtype}."
         )
-    rope_dim = model_config.qk_rope_head_dim
+
+    hf_config = model_config.hf_config
+    is_dsa = is_deepseek_dsa(hf_config)
+    is_v41 = hf_config.model_type == DeepseekV41Config.model_type
+    if not (is_dsa or is_v41):
+        raise ValueError(
+            f"{hf_config.architectures[0]} is not a DSA model or DeepSeek-V4.1. "
+            "Use --kv-cache-dtype bf16 or auto instead of int8."
+        )
+    if is_dsa:
+        _validate_dsa_int8_kv_cache(model_config.qk_rope_head_dim)
+
+
+def _validate_dsa_int8_kv_cache(rope_dim: int) -> None:
     if rope_dim not in (0, 64):
         raise ValueError(
             "--kv-cache-dtype int8 needs a DSA model with qk_rope_head_dim "
             f"0 or 64; this model has qk_rope_head_dim={rope_dim}. "
             "Use --kv-cache-dtype bf16 or auto."
-        )
-    if model_config.dtype != torch.bfloat16:
-        raise ValueError(
-            "--kv-cache-dtype int8 needs a bfloat16 model dtype: the packed "
-            "record stores its RoPE in BF16 and is read with a BF16 query; got "
-            f"{model_config.dtype}. Use --dtype bfloat16, or --kv-cache-dtype "
-            "bf16 or auto."
         )
     if rope_dim == 0 and envs.SGLANG_NPU_USE_MLAPO.get():
         raise ValueError(
@@ -464,14 +464,7 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
 
 def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
-    """Check the DSA lightning-indexer quantization recipes (INT8 / v2).
-
-    Both the INT8 recipe (v1 npu_quant_lightning_indexer) and the
-    quant_lightning_indexer (v2) recipes are CANN ops, so an explicitly
-    requested indexer recipe only makes sense on Ascend NPU and on a model
-    that actually has a DSA lightning indexer. The recipe itself is resolved
-    against the resolved KV cache dtype later, at pool-build time.
-    """
+    """DSA and V4.1 select their own index layouts when building the NPU pool."""
     cfg = resolving_view(server_args)
 
     if cfg.indexer_kv_cache_dtype is None:
@@ -503,8 +496,7 @@ def handle_indexer_kv_cache_compatibility(server_args: Any) -> None:
 
     if getattr(model_config_of(server_args), "index_head_dim", None) is None:
         raise ValueError(
-            "--indexer-kv-cache-dtype requires a DSA model with a lightning "
-            "indexer; this model has none."
+            "--indexer-kv-cache-dtype requires a model with a lightning indexer."
         )
 
 
