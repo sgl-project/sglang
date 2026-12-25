@@ -93,7 +93,7 @@ def _rust_fallback_reason(params: CacheInitParams) -> Optional[str]:
     device = (
         torch.device(allocator.device) if allocator is not None else torch.device("cpu")
     )
-    if device.type not in ("cpu", "cuda"):
+    if device.type not in ("cpu", "cuda", "xpu"):
         return f"the Rust TreeCore does not support device {device.type}"
     mode = envs.SGLANG_RUST_BUILD_MODE.get()
     if sys.modules.get(_RUST_TREE_CORE_MODULE) is not None or mode not in (
