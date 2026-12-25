@@ -46,6 +46,7 @@ from sglang.srt.model_loader.auto_loader import STANDARD_QKV_MAPPING
 from sglang.srt.model_loader.weight_utils import (
     default_weight_loader,
     kv_cache_scales_loader,
+    set_kv_cache_layer_scales,
 )
 from sglang.srt.runtime_context import get_parallel
 
@@ -365,8 +366,12 @@ class OPTModel(nn.Module):
                 layer_self_attn = self.decoder.layers[layer_idx].self_attn
 
             if hasattr(layer_self_attn.attn, "k_scale"):
-                layer_self_attn.attn.k_scale = scaling_factor
-                layer_self_attn.attn.v_scale = scaling_factor
+                parameter = next(layer_self_attn.parameters(), None)
+                set_kv_cache_layer_scales(
+                    layer_self_attn.attn,
+                    scaling_factor,
+                    device=parameter.device if parameter is not None else None,
+                )
             else:
                 raise RuntimeError(
                     "Self attention has no KV cache scaling factor attribute!"
