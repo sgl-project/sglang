@@ -574,10 +574,71 @@ class TestAllocationIntegration(CustomTestCase):
             self.assertEqual(
                 queue.move_preallocated(queue.transfer_queue.queue), ([], [])
             )
-        self.assertTrue(entry.waiting_for_input)
-        queue.req_to_metadata_buffer_idx_allocator.available_size.assert_called_once()
-        queue.req_to_token_pool.available_size.assert_called_once()
+            self.assertTrue(entry.waiting_for_input)
+            queue.req_to_metadata_buffer_idx_allocator.available_size.assert_called_once()
+            queue.req_to_token_pool.available_size.assert_called_once()
+            queue.move_preallocated(queue.transfer_queue.queue)
+            req.time_stats.set_bootstrap_done_time.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
+
+    @patch("torch.distributed.get_world_size", return_value=1)
+    def test_blocked_decode_drains_only_bound_failures(self, _world_size):
+        scheduler = SimpleNamespace(
+            scheduler_stage_metrics=None,
+            enable_decode_hicache=False,
+            enable_hisparse=False,
+            tree_cache=Mock(linker=None),
+            waiting_queue=IndexedReqList(ListKind.WAITING),
+            disagg_decode_transfer_queue=Mock(),
+            output_streamer=Mock(),
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            polling_count=0,
+            polling_interval=2,
+        )
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        scheduler.disagg_decode_prealloc_queue = queue
+        queue.scheduler, queue.kv_manager = scheduler, self.decode
+        queue.pp_size, queue.tp_rank, queue.gloo_group = 1, 0, None
+        queue._pending_publish = []
+        queue.retracted_queue = []
+        queue.req_to_token_pool = ReqToTokenPool(0, 8, "cpu", False)
+        queue.request_retirer = release_only_retirer(scheduler.tree_cache)
+        self.decode.enable_deferred_decode_kv_release = True
+        self.decode._deferred_abort_ack_tracker = {}
+        self.decode._deferred_abort_generation = 0
+        self.decode.connection_lock = threading.Lock()
+
+        def entry(room):
+            req = Req(str(room), "", [1], SamplingParams(), bootstrap_room=room)
+            return DecodeRequest(req, self.receiver(room))
+
+        cancelled, expired, ready = map(entry, (1, 2, 3))
+        unresolved = DecodeRequest(FakeReq(), Mock(), awaiting_prefill_dp_rank=True)
+        queue.queue = decode_queue(
+            ListKind.PD_PREALLOC, [unresolved, cancelled, ready, expired]
+        )
+        self.decode.update_status(3, KVPoll.WaitingForInput)
+        cancelled.kv_receiver.abort()
+        with patch.object(
+            cancelled.kv_receiver, "clear", wraps=cancelled.kv_receiver.clear
+        ) as clear:
+            self.assertFalse(Scheduler.process_decode_queue(scheduler))
+            clear.assert_called_once()
+        self.assertIsNone(cancelled.req.owner_list)
+        self.assertFalse(ready.waiting_for_input)
+        # A polling tick is still blocked when a retraction cannot resume.
+        queue.retracted_queue.append(FakeReq())
+        self.decode.waiting_timeout = 0
+        self.assertFalse(Scheduler.process_decode_queue(scheduler, defer_prealloc=True))
+        self.assertEqual(list(queue.queue.items()), [unresolved])
+        unresolved.kv_receiver.poll.assert_not_called()
+        self.assertEqual(
+            scheduler.output_streamer.stream_output.call_args_list,
+            [call([d.req], False) for d in (cancelled, ready, expired)],
+        )
+        self.assertFalse(self.decode._deferred_abort_ack_tracker)
+        self.assertFalse(self.decode.request_status)
+        self.assertFalse(self.decode.failure_records)
 
     def _retry_scheduler(self):
         return SimpleNamespace(
