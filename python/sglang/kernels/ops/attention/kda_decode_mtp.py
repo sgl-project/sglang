@@ -1324,7 +1324,10 @@ def fused_kda_decode_mtp_dspark(
                 replayssm_ring_indices=replayssm_ring_indices,
             )
     block_threads = _block_threads(H=H, N=N, num_spec=num_spec, cache_ring=cache_ring)
-    out = torch.zeros_like(x_v) if is_ragged else torch.empty_like(x_v)
+    # Zero-initialize `out` unconditionally: dense CUDA-graph replays with
+    # padded requests repeat the final query offset (pad_n == 0), and compact
+    # ragged replays can leave uncovered tail rows in [cu_seqlens[N], T).
+    out = torch.zeros_like(x_v)
     args = (
         recurrent_state,
         x_q,

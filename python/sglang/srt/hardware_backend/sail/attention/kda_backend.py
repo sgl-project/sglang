@@ -307,13 +307,19 @@ class SailKDAAttnBackend(KDAAttnBackend):
         intermediate_state_indices: torch.Tensor,
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
+        draft_token_num: Optional[int] = None,
+        is_ragged: bool = False,
         replayssm_rawv: Optional[torch.Tensor] = None,
         replayssm_rawk: Optional[torch.Tensor] = None,
         replayssm_g: Optional[torch.Tensor] = None,
         replayssm_beta: Optional[torch.Tensor] = None,
         replayssm_ring_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not sail_kda.pla_enabled() or replayssm_ring_indices is not None:
+        if (
+            not sail_kda.pla_enabled()
+            or is_ragged
+            or replayssm_ring_indices is not None
+        ):
             return KDAAttnBackend._run_dspark_cutedsl_mtp(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
@@ -326,6 +332,8 @@ class SailKDAAttnBackend(KDAAttnBackend):
                 intermediate_state_indices=intermediate_state_indices,
                 cache_indices=cache_indices,
                 query_start_loc=query_start_loc,
+                draft_token_num=draft_token_num,
+                is_ragged=is_ragged,
                 replayssm_rawv=replayssm_rawv,
                 replayssm_rawk=replayssm_rawk,
                 replayssm_g=replayssm_g,

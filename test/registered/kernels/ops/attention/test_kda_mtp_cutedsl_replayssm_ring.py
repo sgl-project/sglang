@@ -575,6 +575,92 @@ def test_cutedsl_ragged_verify_full_tier_with_uncovered_tail():
     assert torch.count_nonzero(out_ragged[0, T_covered:]).item() == 0
 
 
+@pytest.mark.parametrize("onorm", [False, True], ids=["raw", "fused-onorm"])
+def test_cutedsl_dense_cuda_graph_repeated_qsl_padding_is_zeroed(onorm):
+    """Regression test: dense CUDA-graph replay with padded requests repeats
+    the final query offset (e.g. [0, 8, 8, 8] for 1 live + 2 pad requests,
+    pad_n == 0). Uncovered output rows must still be finite zeros."""
+    torch.manual_seed(59)
+    H = 2
+    num_spec = 7
+    step = 1 + num_spec
+    N = 3
+    T = N * step
+    num_slots = N + 2
+
+    cu_seqlens = torch.tensor([0, step, step, step], device=DEV, dtype=torch.int32)
+    slots = torch.tensor([1, -1, -1], device=DEV, dtype=torch.int32)
+    scratch = torch.arange(N, device=DEV, dtype=torch.int32)
+
+    x_q = torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16) * 0.25
+    x_k = torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16) * 0.25
+    x_v = torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16) * 0.25
+    g = torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16) * 0.25
+    beta = torch.randn(1, T, H, device=DEV, dtype=torch.bfloat16) * 0.25
+    w_q = torch.randn(H * K, W, device=DEV, dtype=torch.float32) * 0.1
+    w_k = torch.randn(H * K, W, device=DEV, dtype=torch.float32) * 0.1
+    w_v = torch.randn(H * K, W, device=DEV, dtype=torch.float32) * 0.1
+    cs_q = torch.randn(num_slots, H * K, W - 1, device=DEV, dtype=torch.bfloat16) * 0.2
+    cs_k = torch.randn(num_slots, H * K, W - 1, device=DEV, dtype=torch.bfloat16) * 0.2
+    cs_v = torch.randn(num_slots, H * K, W - 1, device=DEV, dtype=torch.bfloat16) * 0.2
+    A_log = torch.randn(H, device=DEV, dtype=torch.float32) * 0.1
+    dt_bias = torch.randn(H * K, device=DEV, dtype=torch.float32) * 0.1
+    h0 = torch.randn(num_slots, H, K, K, device=DEV, dtype=torch.float32) * 0.1
+
+    onorm_kwargs = {}
+    if onorm:
+        onorm_kwargs = dict(
+            onorm_gate=torch.randn(1, T, H, K, device=DEV, dtype=torch.bfloat16) * 0.25,
+            onorm_weight=torch.randn(K, device=DEV, dtype=torch.float32).abs() + 0.5,
+            onorm_eps=1e-6,
+        )
+
+    ic_q = torch.zeros(N, step, H * K, W - 1, device=DEV, dtype=torch.bfloat16)
+    ic_k = torch.zeros_like(ic_q)
+    ic_v = torch.zeros_like(ic_q)
+    rings = dict(
+        rawv=torch.zeros(num_slots, H, L, K, device=DEV, dtype=torch.bfloat16),
+        rawk=torch.zeros(num_slots, H, L, K, device=DEV, dtype=torch.bfloat16),
+        gring=torch.zeros(num_slots, H, L, K, device=DEV, dtype=torch.float32),
+        betar=torch.zeros(num_slots, H, L, device=DEV, dtype=torch.float32),
+    )
+
+    # Poison the allocator block matching `x_v` so `empty_like` would surface NaNs.
+    poison = torch.full_like(x_v, float("nan"))
+    del poison
+
+    out = fused_kda_decode_mtp_dspark(
+        x_q=x_q,
+        x_k=x_k,
+        x_v=x_v,
+        w_q=w_q,
+        w_k=w_k,
+        w_v=w_v,
+        cs_q=cs_q,
+        cs_k=cs_k,
+        cs_v=cs_v,
+        g=g,
+        beta=beta,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        recurrent_state=h0,
+        intermediate_ssm=None,
+        intermediate_state_indices=scratch,
+        intermediate_conv_q=ic_q,
+        intermediate_conv_k=ic_k,
+        intermediate_conv_v=ic_v,
+        ssm_state_indices=slots,
+        cu_seqlens=cu_seqlens,
+        lower_bound=-5.0,
+        **{arg: rings[name] for name, arg in RING_PARTS},
+        **onorm_kwargs,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.isfinite(out).all()
+    assert torch.count_nonzero(out[0, step:]).item() == 0
+
+
 if __name__ == "__main__":
     import sys
 
