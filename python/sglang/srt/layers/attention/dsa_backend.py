@@ -5606,6 +5606,16 @@ class DeepseekSparseAttnMultiStepBackend:
             first.init_forward_metadata_replay_cuda_graph_from_precomputed(
                 bs=bs, precomputed=precomputed, forward_mode=ForwardMode.DECODE
             )
+            from sglang.srt.speculative import h27_glue
+
+            if h27_glue.fused_sibling_copy(
+                first,
+                self.attn_backends[1 : self.speculative_num_steps - 1],
+                bs,
+                precomputed,
+                ForwardMode.DECODE,
+            ):
+                return
             for backend in self.attn_backends[1 : self.speculative_num_steps - 1]:
                 backend._copy_replay_metadata_from_sibling(
                     src_backend=first,

@@ -200,11 +200,23 @@ def set_mamba_track_indices_from_reqs(
     # A request with no ping-pong buffer (none given yet in spec v2 verify, or
     # freed under overlap, when it may already belong to another request) has
     # no slot.
+    host_positions = [
+        -1 if req.kv.mamba_next_track_idx is None else position
+        for req, position in zip(batch.reqs, track_positions)
+    ]
+    from sglang.srt.speculative import h27_glue
+
+    if h27_glue.HOST_INTS and mapping.is_cuda:
+        # H27: positions as kernel arguments and the slot gather in one launch
+        # (instead of a pinned H2D copy plus index/clamp/where launches).
+        gathered = h27_glue.gather_mamba_track_indices_host(
+            mapping, batch.req_pool_indices, host_positions
+        )
+        if gathered is not None:
+            batch.mamba_track_indices = gathered
+            return
     positions = async_h2d(
-        [
-            -1 if req.kv.mamba_next_track_idx is None else position
-            for req, position in zip(batch.reqs, track_positions)
-        ],
+        host_positions,
         dtype=torch.int64,
         device=mapping.device,
     )
