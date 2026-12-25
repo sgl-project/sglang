@@ -170,7 +170,7 @@ def cached_const_arange(
     dtype: torch.dtype = torch.int64,
     device: torch.device | str | None = None,
 ) -> torch.Tensor:
-    """Reuse read-only constant aranges without unbounded cache growth.
+    """Reuse read-only constant arange tensors without unbounded cache growth.
 
     Callers must treat the returned tensor as read-only and never mutate it in
     place, because it aliases a shared process-wide buffer. Buffers grow by
@@ -187,9 +187,7 @@ def cached_const_arange(
     if length == 0:
         return torch.empty(0, dtype=dtype, device=resolved_device)
     if hasattr(torch, "compiler") and torch.compiler.is_compiling():
-        return torch.arange(
-            start, start + length, dtype=dtype, device=resolved_device
-        )
+        return torch.arange(start, start + length, dtype=dtype, device=resolved_device)
     key = (start, dtype, resolved_device)
     with _CONST_ARANGE_LOCK:
         buffers = _CONST_ARANGE_BUFFERS.get(key)
@@ -206,11 +204,7 @@ def cached_const_arange(
                 start, start + length, dtype=dtype, device=resolved_device
             )
         size = 1 << max(length - 1, 0).bit_length()
-        if (
-            not dtype.is_floating_point
-            and not dtype.is_complex
-            and dtype != torch.bool
-        ):
+        if not dtype.is_floating_point and not dtype.is_complex and dtype != torch.bool:
             max_valid_size = torch.iinfo(dtype).max - start + 1
             if max_valid_size < length:
                 return torch.arange(

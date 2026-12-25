@@ -408,15 +408,18 @@ class TestCachedConstArange(CustomTestCase):
                     (device, len(sglang_common._CONST_ARANGE_BUFFERS))
                 )
 
-        with mock.patch.object(
-            sglang_common, "_resolve_const_arange_device", return_value=device
-        ), mock.patch(
-            "sglang.srt.utils.device.is_device_stream_capturing", return_value=False
-        ), mock.patch(
-            "sglang.srt.utils.device.current_device_stream",
-            return_value=_FakeStream(),
-        ) as current_stream, mock.patch.object(
-            sglang_common.torch, "arange", side_effect=cpu_arange
+        with (
+            mock.patch.object(
+                sglang_common, "_resolve_const_arange_device", return_value=device
+            ),
+            mock.patch(
+                "sglang.srt.utils.device.is_device_stream_capturing", return_value=False
+            ),
+            mock.patch(
+                "sglang.srt.utils.device.current_device_stream",
+                return_value=_FakeStream(),
+            ) as current_stream,
+            mock.patch.object(sglang_common.torch, "arange", side_effect=cpu_arange),
         ):
             first = cached_const_arange(16, dtype=torch.int32)
             second = cached_const_arange(16, dtype=torch.int32)
@@ -435,14 +438,17 @@ class TestCachedConstArange(CustomTestCase):
             kwargs["device"] = "cpu"
             return real_arange(*args, **kwargs)
 
-        with mock.patch.object(
-            sglang_common, "_resolve_const_arange_device", return_value=device
-        ), mock.patch(
-            "sglang.srt.utils.device.is_device_stream_capturing", return_value=True
-        ), mock.patch.object(
-            sglang_common, "_synchronize_const_arange_initialization"
-        ) as sync_mock, mock.patch.object(
-            sglang_common.torch, "arange", side_effect=cpu_arange
+        with (
+            mock.patch.object(
+                sglang_common, "_resolve_const_arange_device", return_value=device
+            ),
+            mock.patch(
+                "sglang.srt.utils.device.is_device_stream_capturing", return_value=True
+            ),
+            mock.patch.object(
+                sglang_common, "_synchronize_const_arange_initialization"
+            ) as sync_mock,
+            mock.patch.object(sglang_common.torch, "arange", side_effect=cpu_arange),
         ):
             captured = cached_const_arange(16, dtype=torch.int32)
 
@@ -483,16 +489,19 @@ class TestCachedConstArange(CustomTestCase):
             kwargs["device"] = "cpu"
             return real_arange(*args, **kwargs)
 
-        with mock.patch.object(
-            sglang_common, "_resolve_const_arange_device", return_value=device
-        ), mock.patch(
-            "sglang.srt.utils.device.is_device_stream_capturing", return_value=False
-        ), mock.patch.object(
-            sglang_common,
-            "_synchronize_const_arange_initialization",
-            side_effect=RuntimeError("sync failed"),
-        ), mock.patch.object(
-            sglang_common.torch, "arange", side_effect=cpu_arange
+        with (
+            mock.patch.object(
+                sglang_common, "_resolve_const_arange_device", return_value=device
+            ),
+            mock.patch(
+                "sglang.srt.utils.device.is_device_stream_capturing", return_value=False
+            ),
+            mock.patch.object(
+                sglang_common,
+                "_synchronize_const_arange_initialization",
+                side_effect=RuntimeError("sync failed"),
+            ),
+            mock.patch.object(sglang_common.torch, "arange", side_effect=cpu_arange),
         ):
             with self.assertRaisesRegex(RuntimeError, "sync failed"):
                 cached_const_arange(16, dtype=torch.int32)
