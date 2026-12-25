@@ -7,7 +7,7 @@ This page provides a list of server arguments used in the command line to config
 and performance of the language model server during deployment. These arguments enable users to
 customize key aspects of the server, including model selection, parallelism policies,
 memory management, and optimization techniques.
-You can find all arguments by `python3 -m sglang.launch_server --help`
+You can find all arguments by `sglang serve --help`
 
 ## Common launch commands
 
@@ -31,19 +31,19 @@ You can find all arguments by `python3 -m sglang.launch_server --help`
 - To enable multi-GPU tensor parallelism, add `--tp 2`. If it reports the error "peer access is not supported between these two devices", add `--enable-p2p-check` to the server launch command.
 
   ```bash Command
-  python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3-8B-Instruct --tp 2
+  sglang serve --model-path meta-llama/Meta-Llama-3-8B-Instruct --tp 2
   ```
 
 - To enable multi-GPU data parallelism, add `--dp 2`. Data parallelism is better for throughput if there is enough memory. It can also be used together with tensor parallelism. The following command uses 4 GPUs in total. To run data-parallel replicas as separate servers behind a router, see [DP, DPA and sgl-router](../advanced_features/dp_dpa_router_guide).
 
   ```bash Command
-  python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3-8B-Instruct --dp 2 --tp 2
+  sglang serve --model-path meta-llama/Meta-Llama-3-8B-Instruct --dp 2 --tp 2
   ```
 
 - If you see out-of-memory errors during serving, try to reduce the memory usage of the KV cache pool by setting a smaller value of `--mem-fraction-static`.
 
   ```bash Command
-  python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3-8B-Instruct --mem-fraction-static 0.7
+  sglang serve --model-path meta-llama/Meta-Llama-3-8B-Instruct --mem-fraction-static 0.7
   ```
 
 - See [hyperparameter tuning](./hyperparameter_tuning) on tuning hyperparameters for better performance.
@@ -51,15 +51,15 @@ You can find all arguments by `python3 -m sglang.launch_server --help`
 - If you see out-of-memory errors during prefill for long prompts, try to set a smaller chunked prefill size.
 
   ```bash Command
-  python -m sglang.launch_server --model-path meta-llama/Meta-Llama-3-8B-Instruct --chunked-prefill-size 4096
+  sglang serve --model-path meta-llama/Meta-Llama-3-8B-Instruct --chunked-prefill-size 4096
   ```
-- To enable fp8 weight quantization, add `--quantization fp8` on a fp16 checkpoint or directly load a fp8 checkpoint without specifying any arguments.
+- To enable fp8 weight quantization, add `--quantization fp8` on a BF16/FP16 checkpoint (for supported VLMs this also applies online FP8 to aligned vision encoder linear layers; set `SGLANG_FP8_IGNORED_LAYERS=visual` or `vision_tower` to keep the vision encoder in source precision) or directly load an FP8 checkpoint without specifying any arguments. See [Quantization](./quantization#vlm-vision-encoder-fp8-quantization).
 - To enable fp8 kv cache quantization, add `--kv-cache-dtype fp8_e4m3` or `--kv-cache-dtype fp8_e5m2`.
 - To enable deterministic inference and batch invariant operations, add `--enable-deterministic-inference`. More details can be found in [deterministic inference document](./deterministic_inference).
 - If a multimodal server accepts requests from untrusted clients, restrict remote image, video, and audio URLs with `--allowed-media-domains`. SGLang checks the initial URL and every redirect destination against the exact-hostname allowlist. Remote media downloads are limited to 64 MiB by default. Adjust `--media-url-max-file-size-mb` when larger trusted media is required. Local media files named by a request are held to the same size limit. Pass `--no-allow-local-media-files` to reject them. The Python media loader supports HTTPS downloads through HTTP CONNECT proxies configured in the environment. SGLang requests a tunnel to an approved IP, then verifies the origin certificate against the URL hostname. Use `NO_PROXY` to select a direct route for media origins that require one.
 
   ```bash Command
-  python -m sglang.launch_server \
+  sglang serve \
     --model-path Qwen/Qwen2.5-VL-7B-Instruct \
     --allowed-media-domains upload.wikimedia.org raw.githubusercontent.com
   ```
@@ -71,7 +71,7 @@ You can find all arguments by `python3 -m sglang.launch_server --help`
 - (Note: This feature is out of maintenance and might cause error) To enable `torch.compile` acceleration, add `--enable-torch-compile`. It accelerates small models on small batch sizes. By default, the cache path is located at `/tmp/torchinductor_root`, you can customize it using environment variable `TORCHINDUCTOR_CACHE_DIR`. For more details, please refer to [PyTorch official documentation](https://pytorch.org/tutorials/recipes/torch_compile_caching_tutorial.html) and [Enabling cache for torch.compile](../references/torch_compile_cache).
   ```bash Command
   # Node 0
-  python -m sglang.launch_server \
+  sglang serve \
     --model-path meta-llama/Meta-Llama-3-8B-Instruct \
     --tp 4 \
     --dist-init-addr sgl-dev-0:50000 \
@@ -79,7 +79,7 @@ You can find all arguments by `python3 -m sglang.launch_server --help`
     --node-rank 0
 
   # Node 1
-  python -m sglang.launch_server \
+  sglang serve \
     --model-path meta-llama/Meta-Llama-3-8B-Instruct \
     --tp 4 \
     --dist-init-addr sgl-dev-0:50000 \
@@ -399,9 +399,9 @@ Please consult the documentation below and [server_args.py](https://github.com/s
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--indexer-kv-cache-dtype`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization recipe for the DSA lightning-indexer KV cache (Ascend NPU only). None disables the quantized indexer cache and keeps the default indexer behavior. "int8" stores the indexer keys in INT8 with FP16 scales to speed up the lightning indexer.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Quantization recipe for the DSA lightning-indexer KV cache (Ascend NPU only). None inherits from --kv-cache-dtype: an FP8 KV cache uses block-32 MXFP8 (quant_lightning_indexer quant_mode 3), an INT8 KV cache uses the INT8 indexer (v1 npu_quant_lightning_indexer, quant_mode 0), any other KV cache dtype leaves the quantized indexer disabled. "int8" stores the indexer keys in INT8 with FP16 scales and requires a non-FP8 main KV cache; "fp8_e4m3" (quant_mode 1), "mxfp8" (quant_mode 3) and "fp4_e2m1" (quant_mode 5) require --kv-cache-dtype=fp8_e4m3.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int8</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>int8</code>, <code>fp8_e4m3</code>, <code>mxfp8</code>, <code>fp4_e2m1</code></td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-fp32-lm-head`</td>
@@ -1580,8 +1580,14 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>triton</code>, <code>torch_native</code>, <code>flex_attention</code>, <code>dsa</code>, <code>qsa</code>, <code>unlimited_ocr_v2</code>, <code>dsv4</code>, <code>ernie55</code>, <code>fa3</code>, <code>fa4</code>, <code>flashinfer</code>, <code>llada2_cfg_flashinfer</code>, <code>flashmla</code>, <code>trtllm_mla</code>, <code>cutedsl_mla</code>, <code>trtllm_mha</code>, <code>hpc_ops</code>, <code>minicpm_flashattn</code>, <code>minicpm_flashinfer</code>, <code>aiter</code>, <code>wave</code>, <code>intel_amx</code>, <code>ascend</code>, <code>intel_xpu</code>, <code>mlu</code></td>
     </tr>
         <tr>
-      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-nvidia-megakernel`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the NVIDIA megakernel from the sgl-nvidia-mega package, or for MiniMax-M3.1 from the SGLang plugin of the MSA package. Supported decode and verify steps use its fused kernels; other steps use the standard forward. An unsupported startup configuration raises an error listing the reasons. Experimental feature.</td>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-lean-attention`, `--no-enable-lean-attention`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Use Lean Attention for supported Triton decode batches. Omit the flag to select the kernel by workload. Set `--no-enable-lean-attention` (YAML `no-enable-lean-attention: true`) to always use standard Triton decode. In YAML, `enable-lean-attention: false` keeps automatic selection. Deterministic inference always uses the standard path.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Boolean flag</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-megakernel`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Enable the model and platform's megakernel provider. NVIDIA uses sgl-nvidia-mega or the MSA plugin for MiniMax-M3.1. Out-of-tree platforms require an exact architecture and device target registration. Unsupported configurations fail at startup. Experimental feature.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
@@ -1735,7 +1741,25 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-algorithm`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Speculative algorithm.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`EAGLE`, `EAGLE3`, `NEXTN`, `STANDALONE`, `NGRAM`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>`EAGLE`, `EAGLE3`, `NEXTN`, `STANDALONE`, `NGRAM`, `DFLASH`, `DSPARK`, `UNO`, `CLOVER`</td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-rule</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Choose how Clover accepts draft tokens. <code>threshold</code> compares the verified probability against a threshold. <code>exact</code> requires a match with the token that has the highest verify score after penalties. Neither rule provides distribution-preserving stochastic acceptance.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>threshold</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>threshold</code>, <code>exact</code></td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-ratio</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Cap the acceptance threshold for Clover's <code>threshold</code> rule. Binds only when set below the entropy term (which never exceeds <code>delta</code>), leaving the default <code>1.0</code> inactive at the default <code>delta</code> of <code>0.6</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>1.0</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Finite float in <code>[0, 1]</code></td>
+    </tr>
+        <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}><code>--speculative-clover-accept-delta</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Scale the entropy term in Clover's <code>threshold</code> rule. The threshold is the smaller of the ratio and <code>delta * exp(-entropy)</code>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><code>0.6</code></td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Finite non-negative float</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--speculative-draft-model-path`<br/>`--speculative-draft-model`</td>
@@ -2122,6 +2146,12 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: float</td>
     </tr>
         <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--disable-flash-rebalance`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Disable FlashRebalance (fused, peer-grouped, pipelined expert weight transfers during online EPLB rebalancing) and use the standard updater.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
+    </tr>
+        <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--expert-distribution-recorder-mode`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Mode of expert distribution recorder.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>` None`</td>
@@ -2269,9 +2299,15 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hybrid-cache-checkpoints-level`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where a hybrid model&apos;s prefix cache checkpoints recurrent (Mamba) state. <code>2</code>: branching points and request ends only, with a soft cap of one state per path (branching and locked nodes are preserved); suits multi-turn and agentic traffic, where each turn extends the previous one. Host and storage tiers receive published states. For ordinary requests, deferred KV joins the tree at a reusable checkpoint when the request finishes. Streaming sessions retain deferred KV privately and currently do not publish it at turn end. Models that also have sliding-window layers still checkpoint every chunk. <code>3</code>: every prefill chunk and decode tracking boundary, so a later request can resume from any chunk of an earlier one. Replaces the deprecated `--mamba-max-states-per-path`, which still applies when set.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Where hybrid models cache recurrent states. Level <code>2</code> keeps branch points and the endpoints selected by `--hybrid-cache-checkpoint-policy`. Models with sliding-window layers still checkpoint every prefill chunk. Level <code>3</code> keeps every prefill chunk and decode tracking boundary. The deprecated `--mamba-max-states-per-path` still overrides the soft cap when set.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`2`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>2</code>, <code>3</code></td>
+    </tr>
+      <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--hybrid-cache-checkpoint-policy`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>At level 2, <code>prefill</code> keeps the last tracked prompt state. <code>decode</code> keeps the last valid state at request finish, falling back to the prompt state when there is no decode checkpoint. <code>both</code> keeps both when distinct. The soft path cap is two for <code>both</code> and one otherwise. PD prefill always keeps the prompt. See <a href="/docs/advanced_features/hybrid_cache_checkpoints">Hybrid Cache Checkpoints</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`both`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>both</code>, <code>prefill</code>, <code>decode</code></td>
     </tr>
       <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-int8-mamba-checkpoint`</td>
@@ -2519,6 +2555,7 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
 </table>
 
 ## Paged experts
+
 <table style={{width: "100%", borderCollapse: "collapse", tableLayout: "fixed"}}>
   <colgroup>
     <col style={{width: "25%"}} />
@@ -2537,19 +2574,19 @@ Combining `--enable-response-store` with `--disaggregation-mode=prefill` or `dec
   <tbody>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-paged-experts`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep only `--paged-experts-num-resident` (K) routed experts per MoE layer on the GPU and page the rest from pinned host memory on demand. Single GPU; the experts must run on the triton or Marlin MoE runner (supported quantizations: see the Paged Experts docs). Decode CUDA graphs (full backend) are captured up to K // top_k requests; prefill graphs must be breakable or disabled.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Keep K routed experts per MoE layer on a single GPU or Ascend NPU and load missing expert weights from pinned host memory. Set K with `--paged-experts-num-resident`. See [GPU configurations](/docs/advanced_features/paged_experts) and [Ascend NPU configurations](/docs/hardware-platforms/ascend-npus/optimization/paged_experts) for runner, parallelism, and graph requirements.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--paged-experts-num-resident`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of routed experts per MoE layer kept resident on the GPU, at least the router's top-k; or `auto` (the default): as many as fit in `--mem-fraction-static` next to a KV cache of `--max-total-tokens`, else of up to `--max-running-requests`, if you set it (else 1), requests of `--context-length` (default: the model's), at least one.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Number of routed experts per MoE layer kept resident on the device, at least the router's top-k; or `auto` (the default): as many as fit in `--mem-fraction-static` next to a KV cache of `--max-total-tokens`, else of up to `--max-running-requests`, if you set it (else 1), requests of `--context-length` (default: the model's), at least one.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`auto`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int or `auto`</td>
     </tr>
         <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--paged-experts-enable-disk`</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Let Paged Experts write to disk under `$SGLANG_CACHE_DIR/paged_experts`: each MoE layer's experts are kept there (about the size of the experts), so that later starts read them instead of loading and repacking them, and experts that do not fit the host budget (`--paged-experts-host-memory-gb`) are served from there. Requires `--enable-paged-experts`.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>GPU only. Let Paged Experts write to disk under `$SGLANG_CACHE_DIR/paged_experts`: each MoE layer's experts are kept there (about the size of the experts), so that later starts read them instead of loading and repacking them, and experts that do not fit the host budget (`--paged-experts-host-memory-gb`) are served from there. Requires `--enable-paged-experts`.</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`False`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>bool flag (set to enable)</td>
     </tr>
@@ -3806,6 +3843,24 @@ This option does not disable required attention or MoE collectives, including ex
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Limit the number of multimodal inputs per request. e.g. '&#123;"image": 1, "video": 1, "audio": 1&#125;'</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: JSON / Dict</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-preprocess-cache-size-mb`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Python frontend only. Host memory budget in MiB for preprocessed media (decoded and patchified images), keyed by the media bytes and every setting that changes the result. Unset selects a model default (256 MiB for Kimi-K3 and Muse Spark, off for others); 0 disables it. Split across tokenizer workers; counts the bytes of the stored tensors. Single-frame Qwen-VL images (4× smaller than BF16, 8× smaller than FP32) and DeepSeek-V4.1 images (2× smaller than BF16) are stored as lossless packed <code>uint8</code> patches and unpacked on the encoder device. Used by the Qwen-VL family, Kimi-K3, Muse Spark and DeepSeek-V4.1. See <a href="/docs/advanced_features/vlm_performance_tuning#sizing-the-preprocess-cache">VLM Serving &amp; Performance Tuning</a> for sizing guidance.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`None`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-preprocess-cache-admission`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Which preprocessed media the cache keeps. <code>reuse</code> keeps an input seen before, or one sent with an input the cache has seen (a conversation resending its history), so one-off media never displace reused media. <code>all</code> keeps every input on first sight. See <a href="/docs/advanced_features/vlm_performance_tuning#the-three-vlm-cache-layers">VLM Serving &amp; Performance Tuning</a>.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`reuse`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>reuse</code>, <code>all</code></td>
+    </tr>
+    <tr>
+      <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--mm-feature-shm-budget-mb`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>MiB that multimodal features sent through <code>/dev/shm</code> (CPU feature transport) may hold at once; a request's features count until it finishes. A request that does not fit waits, and one larger than the budget runs alone. Under a budget, large multi-segment writes move off the tokenizer's event loop; a single segment and small multi-segment writes still block it. <code>0</code> selects half of <code>/dev/shm</code>, or no budget when <code>/dev/shm</code> is under 1 GiB or missing; <code>-1</code> turns the budget off. Divided across tokenizer workers. A waiting request also counts against <code>--max-queued-requests</code> per worker; that check only pre-screens, as the scheduler enforces the limit process-wide.</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>`0`</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Type: int</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>`--enable-mm-global-cache`</td>
