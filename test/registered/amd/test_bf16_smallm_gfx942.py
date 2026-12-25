@@ -91,7 +91,7 @@ class TestBf16SmallMGfx942(CustomTestCase):
         ) as hook:
             out = method.apply(layer, x)
             self.assertEqual(hook.call_count, 1)
-            method.apply(layer, _x(17, 2048, "randn"))
+            method.apply(layer, _x(10, 2048, "randn"))
             other = _layer(torch.zeros(4096, 512, device="cuda").bfloat16())
             method.process_weights_after_loading(other)
             method.apply(other, _x(1, 512, "randn"))
@@ -101,7 +101,7 @@ class TestBf16SmallMGfx942(CustomTestCase):
     def test_graph_on_side_stream(self):
         w = (torch.randn(4096, 2048, device="cuda") * 0.02).bfloat16()
         stream = torch.cuda.Stream()
-        for m in (1, 6, 16):
+        for m in (1, 6, 9):
             x = _x(m, 2048, "randn")
             graph = torch.cuda.CUDAGraph()
             stream.wait_stream(torch.cuda.current_stream())

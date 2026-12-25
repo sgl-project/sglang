@@ -20,7 +20,7 @@ KERNELS = {
 }
 # (N, K) -> kernel per M (index M - 1); MI300X.
 SHAPES = {
-    (4096, 2048): "aabcbddcdddddddd",
+    (4096, 2048): "aabcbddcd",
 }
 REORDERED = {
     (4096, 2048): "rs",
