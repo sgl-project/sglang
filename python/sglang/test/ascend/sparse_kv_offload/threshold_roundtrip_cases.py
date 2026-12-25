@@ -310,6 +310,9 @@ def run_threshold_graph_replay():
             graph = torch.npu.NPUGraph()
             with torch.npu.graph(graph):
                 plan, output = _run_once(manager, runtime, key, table)
+            # Capture is not guaranteed to execute kernels on every torch_npu
+            # version; replay explicitly before validating host/output state.
+            graph.replay()
             torch.npu.synchronize()
             valid = _check_output(
                 manager,
