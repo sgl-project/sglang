@@ -29,8 +29,8 @@ pub use self::reasoning::{
     GEMMA4_REASONING_START, ReasoningStreamSplitter, is_gemma4_reasoning_parser, split_reasoning,
 };
 pub use self::tools::{
-    ToolConstraint, chat_tool_definitions, dynamo_tool_choice, dynamo_tool_parser_name,
-    parse_tool_calls, tool_call_stream, tool_constraint,
+    ToolCallOptions, ToolConstraint, chat_tool_definitions, dynamo_tool_choice,
+    dynamo_tool_parser_name, parse_tool_calls, tool_call_stream, tool_constraint,
 };
 use self::tools::{post_tool_terminal_markers, tool_call_delta};
 
@@ -84,11 +84,6 @@ pub enum ChatEvent {
     },
 }
 
-/// Mutable parser state for one generated choice.
-struct ChoiceResponseProcessor {
-    reasoning: ReasoningStreamSplitter,
-}
-
 /// Request-scoped chat response processor.
 ///
 /// Parser names, tool definitions, structural-tag decisions, and mutable
@@ -97,10 +92,11 @@ struct ChoiceResponseProcessor {
 pub struct ChatResponseProcessor {
     tool_parser: Option<String>,
     tools: Option<Vec<ToolDefinition>>,
-    tool_choice: Option<ChatCompletionToolChoiceOption>,
-    uses_tool_call_structural_tag: bool,
+    tool_options: ToolCallOptions,
     parallel_tool_calls: bool,
-    choices: Vec<ChoiceResponseProcessor>,
+    reasoning_parser: Option<String>,
+    reasoning_options: ReasoningOptions,
+    choice_count: usize,
 }
 
 impl ChatResponseProcessor {
@@ -116,24 +112,19 @@ impl ChatResponseProcessor {
         Self {
             tool_parser,
             tools,
-            tool_choice,
-            uses_tool_call_structural_tag,
+            tool_options: ToolCallOptions {
+                choice: tool_choice,
+                uses_structural_tag: uses_tool_call_structural_tag,
+            },
             parallel_tool_calls,
-            choices: (0..choice_count)
-                .map(|_| ChoiceResponseProcessor {
-                    reasoning: ReasoningStreamSplitter::new(
-                        reasoning_parser.as_deref(),
-                        ReasoningOptions::default(),
-                    ),
-                })
-                .collect(),
+            reasoning_parser,
+            reasoning_options: ReasoningOptions::default(),
+            choice_count,
         }
     }
 
     pub fn with_reasoning_state(mut self, reasoning_state: Option<bool>) -> Self {
-        for choice in &mut self.choices {
-            choice.reasoning.options.force_reasoning = reasoning_state;
-        }
+        self.reasoning_options.force_reasoning = reasoning_state;
         self
     }
 
@@ -147,14 +138,21 @@ impl ChatResponseProcessor {
     /// Host errors in `input` pass through unchanged; errors raised here are
     /// converted from [`ProcessorError`].
     pub fn process_stream<S, E>(
-        mut self,
+        self,
         input: S,
     ) -> Pin<Box<dyn Stream<Item = Result<ChatEvent, E>> + Send>>
     where
         S: Stream<Item = Result<DecodedChatEvent, E>> + Send + 'static,
         E: Serialize + DeserializeOwned + From<ProcessorError> + Send + 'static,
     {
-        let count = self.choices.len();
+        let count = self.choice_count;
+        let reasoning = self.tool_options.reasoning_parser(
+            self.reasoning_parser.as_deref(),
+            self.reasoning_options.force_reasoning,
+        );
+        let mut splitters: Vec<_> = (0..count)
+            .map(|_| ReasoningStreamSplitter::new(reasoning, self.reasoning_options.clone()))
+            .collect();
         let mut prompt_tokens = 0u32;
         let mut completion_tokens = 0u64;
         let mut role_emitted = vec![false; count];
@@ -203,7 +201,7 @@ impl ChatResponseProcessor {
                     annotated_choices(vec![frame(Some(Role::Assistant), None, None, None)])
                 });
 
-                let splitter = &mut self.choices[decoded.choice].reasoning;
+                let splitter = &mut splitters[decoded.choice];
                 let mut logprobs = decoded.logprobs;
                 let mut emitted = Vec::with_capacity(3);
                 let mut emit =
@@ -240,9 +238,9 @@ impl ChatResponseProcessor {
         > = if let Some(parser) = self.tool_parser {
             tool_call_stream(
                 &parser,
-                self.tool_choice,
+                self.tool_options.choice,
                 self.tools,
-                self.uses_tool_call_structural_tag,
+                self.tool_options.uses_structural_tag,
                 raw,
             )
         } else {
@@ -424,6 +422,70 @@ mod tests {
             prompt_tokens: 5,
             completion_tokens: 1,
         })
+    }
+
+    #[test]
+    fn forced_tools_use_the_sampled_format_in_both_modes() {
+        use serde_json::json;
+        let tools = [ToolDefinition {
+            name: "weather".into(),
+            parameters: Some(json!({"type":"object","properties":{"city":{"type":"string"}}})),
+            strict: None,
+        }];
+        let array = r#"[{"name":"weather","parameters":{"city":"Paris"}}]"#;
+        let native = "<tool_call>weather\n<arg_key>city</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>";
+        let named = json!({"type":"function","function":{"name":"weather"}});
+        for (parser, reasoning, text) in [
+            ("minimax-m2", Some("minimax"), array),
+            ("glm47", None, native),
+        ] {
+            for choice in [json!("required"), named.clone()] {
+                let choice = Some(serde_json::from_value(choice).unwrap());
+                let options = ToolCallOptions {
+                    choice,
+                    uses_structural_tag: parser == "glm47",
+                };
+                let parse = options.parse_tool_calls(parser, text, Some(&tools));
+                let (calls, normal) = futures::executor::block_on(parse).unwrap();
+                assert_eq!(normal.unwrap_or_default(), "");
+                assert_eq!(calls.len(), 1);
+                let call = &calls[0].function;
+                assert_eq!(call.name, "weather");
+                assert_eq!(call.arguments, r#"{"city":"Paris"}"#);
+
+                let processor = ChatResponseProcessor::new(
+                    Some(parser.into()),
+                    reasoning.map(String::from),
+                    Some(tools.to_vec()),
+                    options.choice,
+                    options.uses_structural_tag,
+                    true,
+                    1,
+                );
+                let (a, b) = text.split_at(text.len() / 2);
+                let input = stream::iter([chunk(0, a, false), chunk(0, b, true)]);
+                let events = futures::executor::block_on(
+                    processor.process_stream(input).collect::<Vec<_>>(),
+                );
+                let [
+                    Ok(ChatEvent::Role { .. }),
+                    Ok(ChatEvent::Delta {
+                        tool_calls: Some(deltas),
+                        reasoning_content: None,
+                        finish_reason: Some(ChatFinishReason::ToolCalls),
+                        ..
+                    }),
+                    Ok(ChatEvent::Usage { .. }),
+                ] = &events[..]
+                else {
+                    panic!("unexpected {parser} stream: {events:?}");
+                };
+                assert_eq!(deltas.len(), 1);
+                assert!(deltas[0].id.is_some());
+                assert_eq!(deltas[0].name.as_ref(), Some(&call.name));
+                assert_eq!(deltas[0].arguments.as_ref(), Some(&call.arguments));
+            }
+        }
     }
 
     #[test]
