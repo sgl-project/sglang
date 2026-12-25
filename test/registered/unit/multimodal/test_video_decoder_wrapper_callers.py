@@ -187,8 +187,10 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         built = []
 
-        def fake_wrapper(source, device="cpu", num_decode_threads=0):
-            built.append((source, device, num_decode_threads))
+        def fake_wrapper(
+            source, device="cpu", num_decode_threads=0, num_ffmpeg_threads=0
+        ):
+            built.append((source, device, num_decode_threads, num_ffmpeg_threads))
             return sentinel
 
         with patch.object(video_decoder, "VideoDecoderWrapper", fake_wrapper):
@@ -196,7 +198,7 @@ class TestQwenVLCpuFallback(CustomTestCase):
 
         self.assertIs(result, sentinel)
         self.assertIsNot(result, wrapper)
-        self.assertEqual(built, [(b"video-bytes", "cpu", 4)])
+        self.assertEqual(built, [(b"video-bytes", "cpu", 4, 0)])
 
     def test_parallel_decode_failure_releases_the_other_chunks(self):
         """A failed parallel-decode chunk's reference cycle must not keep the
