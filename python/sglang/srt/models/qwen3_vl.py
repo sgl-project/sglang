@@ -81,10 +81,8 @@ from sglang.srt.models.utils import (
     merge_block_positions,
 )
 from sglang.srt.multimodal.mm_utils import (
-    hip_dp_encoder_batches_vit,
     materialize_multimodal_features,
     run_dp_sharded_vision_model_on_items,
-    warm_up_vision_tower,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.packed_pixels import (
@@ -1563,28 +1561,6 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         if mm_inputs and mm_inputs.mm_items:
             _require_vision(self)
         return pad_mm_tokens(input_ids, mm_inputs)
-
-    def precompile_kernels_after_loading(self) -> None:
-        if self.visual is not None and hip_dp_encoder_batches_vit():
-            self._warm_up_vision_tower()
-
-    def _warm_up_vision_tower(self) -> None:
-        """Run the vision tower on dummy images on this rank and discard the output.
-
-        With batched ViT under the DP encoder, a non-zero rank otherwise runs its
-        first ViT call inside the first served image burst, paying the
-        torch.compile of the rotary kernel and lazy kernel loads there. Two grid
-        sizes cover the static and the dynamic-shape compile; the last call has
-        enough images to take the vectorized position-embedding path.
-        """
-        warm_up_vision_tower(
-            self.visual,
-            (
-                [[1, 32, 32]],
-                [[1, 48, 64]],
-                [[1, 32, 32]] * _VECTORIZED_VL_POS_EMBED_MIN_IMAGES,
-            ),
-        )
 
     def vision_warmup_items(self, *, num_images: int) -> List[MultimodalDataItem]:
         if self.visual is None or not self.pp_group.is_first_rank:

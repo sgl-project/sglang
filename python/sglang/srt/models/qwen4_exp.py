@@ -3266,7 +3266,6 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         self.pooler.head.load_state_dict(state_dict, strict=True)
 
     def precompile_kernels_after_loading(self) -> None:
-        super().precompile_kernels_after_loading()
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
 
         if precompile_splitk_tactics():

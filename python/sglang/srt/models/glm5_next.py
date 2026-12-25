@@ -154,11 +154,10 @@ from sglang.srt.models.glm_ocr import (
 )
 from sglang.srt.models.utils import configure_eagle3_capture
 from sglang.srt.multimodal.mm_utils import (
-    hip_dp_encoder_batches_vit,
     run_dp_presharded_mrope_vision_model,
     run_dp_sharded_mrope_vision_model,
-    warm_up_vision_tower,
 )
+from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
@@ -407,7 +406,8 @@ class _KdaFp8LinearMethod(Fp8LinearMethod):
         return out.view(*x.shape[:-1], weight.shape[1])
 
 
-@torch.compile(disable=is_npu())
+# Dynamic from the first compile, so that the vision warmup covers every image size.
+@torch.compile(dynamic=True, disable=is_npu())
 def swiglu_clamped(y: torch.Tensor, limit: float):
     gate, up = torch.chunk(y, 2, dim=-1)
     gate = torch.clamp(gate, max=limit)
@@ -2147,16 +2147,18 @@ class Glm5NextForConditionalGeneration(nn.Module):
         # Capturing before layer k + 1 gives the completed output of layer k.
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
-    def precompile_kernels_after_loading(self) -> None:
-        # Under the batched DP encoder every rank's first ViT call would otherwise
-        # compile swiglu_clamped inside the first image burst. The first grid
-        # compiles its 3-D (blocks) and 2-D (merger) calls; the second grid's new
-        # size recompiles the 3-D call with a dynamic shape.
-        if self.visual is not None and hip_dp_encoder_batches_vit():
-            warm_up_vision_tower(self.visual, ([[1, 32, 32]], [[1, 48, 64]]))
-
     def pad_input_ids(self, input_ids: array, mm_inputs: MultimodalInputs) -> array:
         return pad_mm_tokens(input_ids, mm_inputs)
+
+    def vision_warmup_items(self, *, num_images: int) -> List[MultimodalDataItem]:
+        if self.visual is None or not self.pp_group.is_first_rank:
+            return []
+        # GLM-5-Next takes images in the Qwen-VL layout: flattened patches and a grid.
+        return qwen_vl_warmup_items(
+            vision_config=self.mm_config.vision_config,
+            num_images=num_images,
+            device=self.visual.device,
+        )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         require_vision_tower(self.visual, type(self).__name__)
