@@ -202,9 +202,34 @@ def _restore_hyphenated_name(name: str, mapping: Dict[str, str]) -> str:
     return ".".join(mapping.get(part, part) for part in name.split("."))
 
 
-def _restore_hyphenated_arg_names(arguments: dict, mapping: Dict[str, str]) -> dict:
-    """Exact inverse of :func:`_rename_hyphenated_names` on a decoded dict."""
-    return {mapping.get(key, key): value for key, value in arguments.items()}
+def _restore_hyphenated_placeholders(value: Any, mapping: Dict[str, str]) -> Any:
+    """Restore hyphen placeholders in argument names and string values.
+
+    Values are included because unescaped same-style quotes can make the
+    rename scanner treat a hyphenated word inside a string as a parameter
+    name; the marker is absent from the original text, so any placeholder
+    in a decoded value is a rewrite artifact, never model-written text.
+    """
+    if isinstance(value, str):
+        # Longest first: a shorter placeholder can be a prefix of a longer
+        # one (``a-b`` vs ``a-b-c``) and must not consume its head.
+        for placeholder, original in sorted(
+            mapping.items(), key=lambda item: len(item[0]), reverse=True
+        ):
+            value = value.replace(placeholder, original)
+        return value
+    if isinstance(value, list):
+        return [_restore_hyphenated_placeholders(item, mapping) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_restore_hyphenated_placeholders(item, mapping) for item in value)
+    if isinstance(value, dict):
+        return {
+            _restore_hyphenated_placeholders(key, mapping): (
+                _restore_hyphenated_placeholders(item, mapping)
+            )
+            for key, item in value.items()
+        }
+    return value
 
 
 def _is_escaped(text: str, index: int) -> bool:
@@ -723,7 +748,7 @@ class Lfm2Detector(BaseFormatDetector):
             # named e.g. ``in_pyreservedkw_`` to ``in`` on the normal path.
             arguments = _restore_reserved_kwarg_names(arguments)
         if hyphenated_names:
-            arguments = _restore_hyphenated_arg_names(arguments, hyphenated_names)
+            arguments = _restore_hyphenated_placeholders(arguments, hyphenated_names)
 
         try:
             # allow_nan=False: a non-finite float (e.g. the literal 1e999

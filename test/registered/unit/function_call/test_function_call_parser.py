@@ -4434,6 +4434,20 @@ class TestLfm2Detector(unittest.TestCase):
         self.assertEqual(json.loads(result.calls[0].parameters), {"city": "Paris"})
         self.assertEqual(json.loads(result.calls[1].parameters), {"city-name": "Paris"})
 
+        # A hyphenated word inside a broken-quote string value must come
+        # back verbatim, not with the rename placeholder left in it.
+        tools = [function_tool(name="run-shell", parameters={"type": "object"})]
+        text = (
+            "<|tool_call_start|>[run-shell(cmd='grep 'x, foo-bar=1' f.txt')]"
+            "<|tool_call_end|>"
+        )
+        result = self.detector.detect_and_parse(text, tools)
+        self.assertEqual([c.name for c in result.calls], ["run-shell"])
+        self.assertEqual(
+            json.loads(result.calls[0].parameters),
+            {"cmd": "grep 'x, foo-bar=1' f.txt"},
+        )
+
     # ==================== structure_info tests ====================
 
     def test_supports_structural_tag(self):
