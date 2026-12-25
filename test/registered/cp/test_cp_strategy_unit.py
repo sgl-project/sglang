@@ -10,7 +10,10 @@ from sglang.srt.layers.cp.base import (
     init_cp_strategy,
 )
 from sglang.srt.layers.cp.bcg.interleave_bcg import InterleaveCPBCGInput
-from sglang.srt.layers.cp.interleave import InterleaveCPStrategy
+from sglang.srt.layers.cp.interleave import (
+    InterleaveCPStrategy,
+    has_unpadded_interleave_shards,
+)
 from sglang.srt.layers.cp.padding import (
     get_cp_padding_align_size,
     pad_local_rows,
@@ -901,6 +904,107 @@ class TestCPInterleaveStrategy(CustomTestCase):
         self.assertIsNone(stream)
         self.assertTrue(torch.equal(full_k_nope, full_latent[:, :3].unsqueeze(1)))
         self.assertTrue(torch.equal(full_k_rope, full_latent[:, 3:].unsqueeze(1)))
+
+
+class TestInterleaveUnpaddedShards(CustomTestCase):
+    def _build(
+        self,
+        lengths,
+        *,
+        num_tokens=None,
+        is_originally_idle=False,
+        global_num_token_non_padded_cpu=...,
+    ):
+        if num_tokens is None:
+            num_tokens = sum(lengths)
+        if global_num_token_non_padded_cpu is ...:
+            global_num_token_non_padded_cpu = num_tokens
+        metadata = InterleaveCPStrategy(cp_size=4).build_metadata(
+            num_tokens=num_tokens, seqs_len=lengths, extend_seqs_len=lengths
+        )
+        with get_parallel().override(attn_cp_size=4):
+            pad_logical_token_to_physical(metadata)
+        return dict(
+            metadata=metadata,
+            extend_seq_lens_cpu=lengths,
+            extend_num_tokens=num_tokens,
+            global_num_token_non_padded_cpu=global_num_token_non_padded_cpu,
+            is_originally_idle=is_originally_idle,
+        )
+
+    def _check(self, state, *, local_rows=4, cp_size=4):
+        return has_unpadded_interleave_shards(
+            local_rows=local_rows, cp_size=cp_size, **state
+        )
+
+    def test_only_full_shards_across_all_ranks_are_unpadded(self):
+        """A full first rank does not rule out padding on the last rank."""
+        full = self._build([1, 15359])
+        self.assertTrue(self._check(full, local_rows=3840))
+        self.assertFalse(self._check(self._build([15359]), local_rows=3840))
+        self.assertFalse(self._check(self._build([12])))
+
+    def test_last_request_rounding_is_detected_as_padded(self):
+        """Equal logical and physical counts can include a rounded final row."""
+        state = self._build([7, 15352], num_tokens=15360)
+        self.assertFalse(self._check(state, local_rows=3840))
+
+    def test_consumer_and_batch_must_agree_with_the_shards(self):
+        state = self._build([16])
+        self.assertTrue(self._check(state))
+        self.assertFalse(self._check(state, local_rows=5))
+        self.assertFalse(self._check(state, cp_size=1))
+        self.assertFalse(self._check({**state, "extend_num_tokens": 15}))
+        self.assertFalse(self._check({**state, "metadata": None}))
+
+    def test_invalid_host_lengths_are_rejected(self):
+        state = self._build([1, 15])
+        for lengths in (
+            None,
+            [],
+            [16],
+            [0, 16],
+            [-1, 17],
+            [True, 15],
+            [1.0, 15],
+            torch.tensor([1, 15], device="meta"),
+            [torch.tensor(1, device="meta"), 15],
+        ):
+            with self.subTest(lengths=lengths):
+                self.assertFalse(self._check({**state, "extend_seq_lens_cpu": lengths}))
+
+    def test_all_ranks_must_match_the_live_rows(self):
+        for field in (
+            "per_rank_logical_token",
+            "per_rank_actual_token",
+            "max_rank_len",
+        ):
+            with self.subTest(field=field):
+                state = self._build([16])
+                with patch.object(state["metadata"], field, [4, 4, 4, 3]):
+                    self.assertFalse(self._check(state))
+
+    def test_graph_buckets_and_idle_batches_are_rejected(self):
+        state = self._build([16])
+        with patch.object(state["metadata"], "graph_num_tokens", 16):
+            self.assertFalse(self._check(state))
+        self.assertFalse(
+            self._check(
+                self._build(
+                    [16],
+                    is_originally_idle=True,
+                    global_num_token_non_padded_cpu=0,
+                )
+            )
+        )
+        self.assertFalse(self._check(self._build([16], is_originally_idle=True)))
+        for count in (0, 15, None):
+            with self.subTest(global_num_token_non_padded_cpu=count):
+                self.assertFalse(
+                    self._check(
+                        self._build([16], global_num_token_non_padded_cpu=count)
+                    )
+                )
 
 
 if __name__ == "__main__":

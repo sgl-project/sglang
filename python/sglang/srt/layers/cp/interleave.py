@@ -91,6 +91,52 @@ def is_interleave_extend(forward_batch):
     )
 
 
+def has_unpadded_interleave_shards(
+    *,
+    metadata: Optional[InterleaveContextParallelMetadata],
+    cp_size: int,
+    local_rows: int,
+    extend_seq_lens_cpu: Any,
+    extend_num_tokens: Optional[int],
+    global_num_token_non_padded_cpu: Optional[int],
+    is_originally_idle: bool = False,
+) -> bool:
+    if (
+        cp_size <= 1
+        or not isinstance(metadata, InterleaveContextParallelMetadata)
+        or metadata.graph_num_tokens is not None
+        or is_originally_idle
+    ):
+        return False
+
+    # build_metadata can fold padding into the last request's logical length.
+    if (
+        not isinstance(extend_seq_lens_cpu, list)
+        or not extend_seq_lens_cpu
+        or len(extend_seq_lens_cpu) != metadata.bs
+        or not all(type(n) is int and n > 0 for n in extend_seq_lens_cpu)
+    ):
+        return False
+
+    total = sum(extend_seq_lens_cpu)
+    if (
+        total != metadata.total_seq_lens
+        or total != extend_num_tokens
+        or global_num_token_non_padded_cpu != total
+    ):
+        return False
+    rows, rem = divmod(total, cp_size)
+    expected = [rows] * cp_size
+    return (
+        rows > 0
+        and rem == 0
+        and local_rows == rows
+        and metadata.per_rank_logical_token == expected
+        and metadata.per_rank_actual_token == expected
+        and metadata.max_rank_len == expected
+    )
+
+
 def cp_interleave_to_sequence_order(hidden_states, forward_batch):
     """Restore sequence order after CP attention and before linear attention.
 

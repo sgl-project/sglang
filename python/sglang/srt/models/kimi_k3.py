@@ -156,6 +156,7 @@ from sglang.srt.multimodal.modality import Modality
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_flags,
     get_forward,
     get_model,
     get_parallel,
@@ -3309,6 +3310,30 @@ def _is_moe_layer(config: KimiLinearConfig, layer_idx: int) -> bool:
     )
 
 
+def _can_skip_interleave_moe_mask(
+    *, forward_batch: ForwardBatch, hidden_states: torch.Tensor, cp_size: int
+) -> bool:
+    if (
+        torch.compiler.is_compiling()
+        or get_is_capture_mode()
+        or get_flags().dp.capturing_prefill_graph
+        or (torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing())
+    ):
+        return False
+    from sglang.srt.layers.cp.interleave import has_unpadded_interleave_shards
+
+    original_mode = forward_batch._original_forward_mode
+    return has_unpadded_interleave_shards(
+        metadata=forward_batch.attn_cp_metadata,
+        cp_size=cp_size,
+        local_rows=hidden_states.shape[0],
+        extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
+        extend_num_tokens=forward_batch.extend_num_tokens,
+        global_num_token_non_padded_cpu=forward_batch.global_num_token_non_padded_cpu,
+        is_originally_idle=original_mode is not None and original_mode.is_idle(),
+    )
+
+
 def _shards_moe_rows() -> bool:
     """Whether an MoE layer runs on its attention-TP token shard (SP-MoE): an
     EP a2a backend with attention TP."""
@@ -3734,9 +3759,15 @@ class KimiK3DecoderLayer(nn.Module):
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
 
-                valid_token_count = get_cp_strategy().moe_num_token_non_padded(
-                    forward_batch
-                )
+                strategy = get_cp_strategy()
+                if _can_skip_interleave_moe_mask(
+                    forward_batch=forward_batch,
+                    hidden_states=hidden_states,
+                    cp_size=strategy.cp_size,
+                ):
+                    valid_token_count = None
+                else:
+                    valid_token_count = strategy.moe_num_token_non_padded(forward_batch)
             else:
                 # Padded rows (a graph bucket, or SP rows rounded up to attention TP)
                 # would route stale contents onto a few experts every rank waits on.
