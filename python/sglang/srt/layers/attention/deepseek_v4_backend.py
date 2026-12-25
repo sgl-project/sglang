@@ -3655,13 +3655,15 @@ class DeepseekV4AttnBackend(
         self, capture_forward_mode: ForwardMode, captured_req_width: int
     ) -> Optional[C4TopKGraphVariants]:
         from sglang.kernels.ops.attention.dsv4.topk import topk_v2_supports_gvr2
+        from sglang.srt.model_executor.cuda_graph_config import Backend
         from sglang.srt.speculative.ragged_verify import ragged_verify_compact_enabled
         from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 
         # Plain decode, or target verify with a fixed draft width (ragged verify
-        # graphs are keyed by tokens, not requests). HiSparse and the indexer
-        # top-k capturer read raw top-k indices, which gvr_2 does not write;
-        # deterministic inference keeps v2's tie order.
+        # graphs are keyed by tokens, not requests), in full decode graphs (the
+        # dual capture is not validated with breakable ones). HiSparse and the
+        # indexer top-k capturer read raw top-k indices, which gvr_2 does not
+        # write; deterministic inference keeps v2's tie order.
         if capture_forward_mode == ForwardMode.DECODE and captured_req_width == 1:
             verify_tokens = 0
         elif (
@@ -3673,12 +3675,19 @@ class DeepseekV4AttnBackend(
             verify_tokens = captured_req_width
         else:
             return None
+        cuda_graph_config = get_exec().graph.cuda_graph_config
+        decode_graph_backend = (
+            cuda_graph_config.decode.backend
+            if cuda_graph_config is not None
+            else Backend.FULL
+        )
         if (
             not self.has_c4
             or self.index_topk != 512
             or self.hisparse_coordinator is not None
             or get_global_indexer_capturer() is not None
             or get_exec().deterministic.enable_deterministic_inference
+            or decode_graph_backend == Backend.BREAKABLE
             or not self.dsa_topk_backend.should_use_topk_v2()
             or not topk_v2_supports_gvr2()
         ):

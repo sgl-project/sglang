@@ -482,6 +482,8 @@ def topk_transform_paged_v2(
         and scores.dtype == torch.float32
         and out_page_indices.shape[1] == _GVR2_TOPK
         and page_tables.is_contiguous()
+        # v2 reads the pages of each row's length; gvr_2 needs the score width.
+        and page_tables.shape[1] * page_size >= scores.shape[1]
         and topk_v2_supports_gvr2()
     ):
         from flashinfer import top_k_varlen

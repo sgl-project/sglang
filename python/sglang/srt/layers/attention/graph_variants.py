@@ -142,6 +142,8 @@ class C4TopKGraphVariants(msgspec.Struct, frozen=True):
         rows = self.rows_per_request
         ratio = self.compress_ratio
         # Request i's rows rank (final_i - d + j) // ratio columns, j = 1..rows.
+        # The sum is compressed once rather than per row, so it can be off by
+        # up to one column per row: an estimate, like the lengths themselves.
         sum_rows = rows * sum_len - num_reqs * rows * (rows - 1) // 2
         use_gvr2 = select_topk_v2_gvr2(
             num_rows=num_reqs * rows,

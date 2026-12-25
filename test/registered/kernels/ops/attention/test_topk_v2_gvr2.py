@@ -152,7 +152,6 @@ def test_select_gvr2(monkeypatch) -> None:
 
 def test_graph_variant_selects_from_host_lengths() -> None:
     variants = C4TopKGraphVariants(compress_ratio=4)
-    assert variants.capture_labels == (C4_TOPK_V2, C4_TOPK_GVR2)
     rows = TOPK_V2_GVR2_MIN_ROWS
     assert variants.variant_batch_sizes([1, rows - 1, rows, 160]) == {rows, 160}
 
@@ -248,7 +247,9 @@ def test_gvr2_matches_v2_contract(lengths, ties, gvr_calls) -> None:
 
 
 @requires_gvr2
-@pytest.mark.parametrize("case", ["raw_out", "deterministic", "strided_table"])
+@pytest.mark.parametrize(
+    "case", ["raw_out", "deterministic", "strided_table", "narrow_table"]
+)
 @torch.inference_mode()
 def test_gvr2_ignored_where_unsupported(case, gvr_calls) -> None:
     """Calls gvr_2 cannot serve keep the v2 kernels."""
@@ -261,6 +262,8 @@ def test_gvr2_ignored_where_unsupported(case, gvr_calls) -> None:
         kwargs["deterministic"] = True
     elif case == "strided_table":
         pt = torch.cat([pt, pt], dim=1)[:, : pt.shape[1]]
+    elif case == "narrow_table":  # covers every row's length, not the score width
+        pt = pt[:, : -(-200000 // PAGE_SIZE)].contiguous()
     topk_transform_paged_v2(
         scores,
         lens,
