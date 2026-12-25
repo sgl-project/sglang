@@ -6,6 +6,7 @@
 
 #include <cooperative_groups.h>
 #include <cstdint>
+#include <cuda.h>  // CUDA_VERSION
 #include <cuda_bf16.h>
 
 namespace sglang {
@@ -68,12 +69,22 @@ constexpr Config select_config(uint32_t n, uint32_t k_blocks, uint32_t tokens) {
 }
 
 // Weights are immutable and streamed once per call: bypass L1 and prefetch 256B L2 sectors.
+// ld.global.v8.u32 requires PTX ISA 8.8 (CUDA 12.9); older toolkits (e.g. CUDA 12.8 on SM100)
+// issue the same 32 bytes as two adjacent 16-byte loads with the same cache hints.
 SGL_DEVICE u32x8 load_weight_256(const void* ptr) {
   u32x8 r;
+#if CUDA_VERSION >= 12090
   asm volatile(
       "ld.global.nc.L1::no_allocate.L2::256B.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
       : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
       : "l"(ptr));
+#else
+  asm volatile(
+      "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%8];\n\t"
+      "ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%4,%5,%6,%7}, [%8+16];\n"
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+      : "l"(ptr));
+#endif
   return r;
 }
 
@@ -90,11 +101,20 @@ SGL_DEVICE uint4 load_weight_128(const void* ptr) {
 // griddepcontrol.wait (PDLWaitPrimary).
 SGL_DEVICE u32x8 load_act_256(const void* ptr) {
   u32x8 r;
+#if CUDA_VERSION >= 12090
   asm volatile(
       "ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
       : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
       : "l"(ptr)
       : "memory");
+#else
+  asm volatile(
+      "ld.global.v4.u32 {%0,%1,%2,%3}, [%8];\n\t"
+      "ld.global.v4.u32 {%4,%5,%6,%7}, [%8+16];\n"
+      : "=r"(r.v[0]), "=r"(r.v[1]), "=r"(r.v[2]), "=r"(r.v[3]), "=r"(r.v[4]), "=r"(r.v[5]), "=r"(r.v[6]), "=r"(r.v[7])
+      : "l"(ptr)
+      : "memory");
+#endif
   return r;
 }
 
@@ -180,6 +200,9 @@ __global__ __launch_bounds__(kWarps * 32, kMinCtas) __cluster_dims__(kSplit, 1, 
   const uint32_t stride = kSplit * kWarps;
   const uint32_t first_kb = rank * kWarps + warp;
   const uint8_t* w_base = wq + static_cast<size_t>(n_base + g) * K + (kAligned32 ? t * 32 : t * 16);
+  // Layout invariant: all 16 consecutive rows in each aligned N tile [n_base, n_base + 16)
+  // share row n_base's UE8M0 scale (satisfied by standard 128-row block-replicated DeepGEMM
+  // weight scales; arbitrary N-offset slices crossing a 128-row block boundary are invalid).
   const uint32_t* ws_row = ws + static_cast<int64_t>(n_base) * ws_sn;
 
   float total[kTiles][4];
