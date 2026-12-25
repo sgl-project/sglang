@@ -63,9 +63,9 @@ def check_watermark_server_args(server_args: Any) -> None:
     if not cfg.enable_watermark:
         return
 
-    if cfg.device != "cuda":
+    if cfg.device not in ("cuda", "npu"):
         raise ValueError(
-            f"--enable-watermark requires --device cuda, got {cfg.device!r}"
+            f"--enable-watermark requires --device cuda or npu, got {cfg.device!r}"
         )
     if cfg.enable_custom_logit_processor:
         raise ValueError(
