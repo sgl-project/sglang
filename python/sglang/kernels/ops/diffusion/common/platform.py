@@ -23,6 +23,7 @@ kernel module imports upward.
 
 from __future__ import annotations
 
+import functools
 from typing import Callable, TypeVar
 
 F = TypeVar("F", bound=Callable)
@@ -86,18 +87,13 @@ def lazy_fallback(kind: str, name: str) -> Callable:
     resolves only the selected fallback (or on first call if invoked directly),
     so unselected candidates are never imported.
     """
-    _impl_box: list[Callable | None] = [None]
 
+    @functools.lru_cache(maxsize=1)
     def _resolve() -> Callable:
-        if _impl_box[0] is None:
-            _impl_box[0] = _load_fallback(kind, name)
-        return _impl_box[0]
+        return _load_fallback(kind, name)
 
     def _call(*args, **kwargs):
-        fn = _impl_box[0]
-        if fn is None:
-            fn = _resolve()
-        return fn(*args, **kwargs)
+        return _resolve()(*args, **kwargs)
 
     _call.resolve = _resolve
     _call.__name__ = name
@@ -116,7 +112,8 @@ def select_impl(triton_impl: F, **fallbacks: F) -> F:
     and can later be replaced wholesale by a ``BaseFusedOp`` dispatch without
     touching call sites.
     """
-    selected = fallbacks.get(platform_key(), triton_impl)
-    if hasattr(selected, "resolve"):
+    key = platform_key()
+    selected = fallbacks.get(key, triton_impl)
+    if key == "cpu" and hasattr(selected, "resolve"):
         return selected.resolve()
     return selected

@@ -114,6 +114,7 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
 from sglang.srt.utils import is_device_stream_capturing, use_intel_amx_backend
 
 logger = init_logger(__name__)  # pylint: disable=invalid-name
+_is_cpu = current_platform.is_cpu()
 _QWEN_NORM_OUT = BitExactFusionGate("Qwen-Image fused norm_out", per_signature=True)
 _QWEN_NORM_OUT_SIGS = _QWEN_NORM_OUT.verified_sigs
 assert _QWEN_NORM_OUT_SIGS is not None
@@ -219,7 +220,7 @@ def _split_unquantized_merged_linear(
     sizes = linear.output_partition_sizes
     if len(sizes) != 3:
         raise ValueError(f"Expected three packed projection shards, got {sizes}")
-    if use_intel_amx_backend(linear):
+    if _is_cpu and use_intel_amx_backend(linear):
         merged = apply_amx_packed_linear(x=x, weight=linear.weight, bias=linear.bias)
         return tuple(merged.split(sizes, dim=-1))
     weights = linear.weight.split(sizes, dim=0)
@@ -641,7 +642,7 @@ def _joint_qkv_operands_match(
     ):
         return False
     return all(
-        not use_intel_amx_backend(layer)
+        not (_is_cpu and use_intel_amx_backend(layer))
         and layer.weight.dtype == dtype
         and (layer.bias is None or layer.bias.dtype == dtype)
         for layer in layers

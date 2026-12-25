@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
+import sglang.multimodal_gen.runtime.utils.cpu_compile as cpu_compile_module
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     get_forward_context,
     set_forward_context,
@@ -122,6 +123,18 @@ def test_cpu_compile_runner_defaults_to_static_when_dynamic_shape_is_unset(monke
     runner = DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
 
     assert runner.dynamic is False
+
+
+def test_register_ops_does_not_mutate_inductor_freezing_on_non_cpu(monkeypatch):
+    import torch._inductor.config as inductor_config
+
+    monkeypatch.setattr(cpu_compile_module.current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(cpu_compile_module, "_CPU_DIFFUSION_OPS_REGISTERED", False)
+    monkeypatch.setattr(inductor_config, "freezing", False)
+
+    DiffusionCPUCompileRunner(_ToyTransformer(), mode="default")
+
+    assert inductor_config.freezing is False
 
 
 def test_cpu_compile_runner_compiles_once_and_reuses_callable(monkeypatch):

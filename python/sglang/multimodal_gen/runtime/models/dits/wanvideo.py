@@ -108,6 +108,10 @@ if _is_cuda:
     )
 
 _ZERO_SCALARS: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+if _is_cpu:
+    _ZERO_SCALARS[(torch.device("cpu"), torch.bfloat16)] = torch.zeros(
+        (1,), device="cpu", dtype=torch.bfloat16
+    )
 
 
 def _get_zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:

@@ -17,6 +17,15 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    in_warmup_forward,
+)
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    get_forward_context_or_none,
+    set_forward_context,
+)
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     build_torch_compile_kwargs,
     resolve_torch_compile_mode,
@@ -51,36 +60,17 @@ def _cpu_compile_context():
 @contextmanager
 def _disable_duck_shape():
     """Keep distinct symbolic dimensions even when two input axes happen to match."""
-    try:
-        import torch.fx.experimental._config as fx_config
-    except ImportError:
-        yield
-        return
+    import torch.fx.experimental._config as fx_config
 
-    if hasattr(fx_config, "patch"):
-        with fx_config.patch(use_duck_shape=False):
-            yield
-        return
-
-    previous = fx_config.use_duck_shape
-    fx_config.use_duck_shape = False
-    try:
+    with fx_config.patch(use_duck_shape=False):
         yield
-    finally:
-        fx_config.use_duck_shape = previous
 
 
 @contextmanager
 def _without_request_context():
     """Hide the Python request object while tracing/executing compiled DiT."""
-    try:
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context,
-            set_forward_context,
-        )
-
-        context = get_forward_context()
-    except (AssertionError, ImportError):
+    context = get_forward_context_or_none()
+    if context is None:
         yield
         return
 
@@ -122,16 +112,8 @@ def _pause_regional_dispatch():
 
 
 def _in_warmup_or_prewarm() -> bool:
-    try:
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context_or_none,
-        )
-
-        context = get_forward_context_or_none()
-        batch = None if context is None else context.forward_batch
-    except (AssertionError, ImportError, AttributeError):
-        logger.debug("Unable to inspect diffusion warmup context", exc_info=True)
-        return False
+    context = get_forward_context_or_none()
+    batch = None if context is None else context.forward_batch
     if batch is None:
         return False
     if getattr(batch, "is_warmup", False):
@@ -425,19 +407,16 @@ def can_run_cpu_compile(
         if getattr(batch, "enable_spectrum", False):
             return False, "Spectrum is enabled for this request"
 
-    try:
-        from sglang.multimodal_gen.runtime.distributed import (
-            get_sp_world_size,
-            model_parallel_is_initialized,
-            parallel_state,
-        )
+    import sglang.multimodal_gen.runtime.distributed.parallel_state as parallel_state
+    from sglang.multimodal_gen.runtime.distributed import (
+        get_sp_world_size,
+        model_parallel_is_initialized,
+    )
 
-        if model_parallel_is_initialized() and get_sp_world_size() > 1:
-            return False, "sequence parallelism (sp_size > 1) is enabled"
-        if parallel_state._PP is not None and parallel_state._PP.world_size > 1:
-            return False, "pipeline parallelism (pp_size > 1) is enabled"
-    except (ImportError, AttributeError):
-        logger.debug("Unable to inspect distributed parallel state for CPU compile")
+    if model_parallel_is_initialized() and get_sp_world_size() > 1:
+        return False, "sequence parallelism (sp_size > 1) is enabled"
+    if parallel_state._PP is not None and parallel_state._PP.world_size > 1:
+        return False, "pipeline parallelism (pp_size > 1) is enabled"
 
     if server_args is not None:
         if (
@@ -447,29 +426,21 @@ def can_run_cpu_compile(
         ):
             return False, "sequence parallelism is configured"
 
-    try:
-        from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-            is_fsdp_managed_module,
-        )
-        from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
-            is_layerwise_offloaded_module,
-        )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
+        is_layerwise_offloaded_module,
+    )
+    from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+        is_fsdp_managed_module,
+    )
 
-        if is_layerwise_offloaded_module(transformer) or is_fsdp_managed_module(
-            transformer
-        ):
-            return False, "DiT weights are offloaded or FSDP-sharded"
-    except (ImportError, AttributeError):
-        logger.debug("Unable to inspect module residency for CPU compile")
+    if is_layerwise_offloaded_module(transformer) or is_fsdp_managed_module(
+        transformer
+    ):
+        return False, "DiT weights are offloaded or FSDP-sharded"
 
     for module in transformer.modules():
-        is_lora_layer = any(
-            base.__name__ == "BaseLayerWithLoRA"
-            and base.__module__.endswith(".lora.linear")
-            for base in type(module).__mro__
-        )
         if (
-            is_lora_layer
+            isinstance(module, BaseLayerWithLoRA)
             and not getattr(module, "disable_lora", False)
             and not getattr(module, "merged", False)
         ):
@@ -486,15 +457,14 @@ class DiffusionCPUCompileRunner:
     Transformers without matching regional targets retain the whole-model
     compile path. The denoising loop and scheduler update always stay eager.
 
-        * Static mode (``SGLANG_TORCH_DYNAMIC_SHAPE=0``, default):
-            compiles exact signatures during warmup (or the initial shape when
-            warmup is off) and falls back to eager on unseen serving shapes to avoid
-            expensive static recompilations, matching LLM CPU Graph and CUDA BCG.
-        * Dynamic mode (``SGLANG_TORCH_DYNAMIC_SHAPE=1``):
-      partitions compiled callables by structural specialization regime
-            (0 / 1 / >=2 boundary) and marks batch/spatiotemporal/sequence axes
-      dynamic so one warmup graph serves arbitrary video frames, resolutions,
-      and prompt lengths without recompiling.
+        * Static mode (``SGLANG_TORCH_DYNAMIC_SHAPE=0``, default): compiles exact
+            signatures during warmup (or the initial shape when warmup is off) and
+            falls back to eager on unseen serving shapes, matching LLM CPU Graph and
+            CUDA BCG.
+        * Dynamic mode (``SGLANG_TORCH_DYNAMIC_SHAPE=1``): partitions compiled
+            callables by structural specialization regime (0 / 1 / >=2 boundary) and
+            marks batch/spatiotemporal/sequence axes dynamic so one graph covers
+            varying frames, resolutions, and prompt lengths without recompiling.
     """
 
     def __init__(
@@ -527,42 +497,38 @@ class DiffusionCPUCompileRunner:
     @staticmethod
     def _register_cpu_compile_ops(tp_size: int) -> None:
         global _CPU_DIFFUSION_OPS_REGISTERED
-        try:
+        if not current_platform.is_cpu():
+            return
+
+        sgl_ops = getattr(torch.ops, "sgl_kernel", None)
+        if sgl_ops is not None:
             from sglang.srt.model_executor.cpu_graph_runner import (
                 register_fake_ops,
                 register_inductor_fallback_ops,
             )
 
-            # Always call register_fake_ops(tp_size) first so _CPU_COMPILE_FAKE_TP_SIZE
-            # stays synchronized with the active TP world size.
+            # Keep the active TP size synchronized before registering fallbacks.
             register_fake_ops(tp_size)
             register_inductor_fallback_ops()
-        except Exception as e:
-            logger.warning("Failed to register fake ops from cpu_graph_runner: %s", e)
 
         if _CPU_DIFFUSION_OPS_REGISTERED:
             return
 
-        try:
-            import torch._dynamo.config as dynamo_config
-            import torch._inductor.config as inductor_config
+        import torch._dynamo.config as dynamo_config
+        import torch._inductor.config as inductor_config
 
-            from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
+        from sglang.srt.utils.patch_torch import monkey_patch_torch_compile
 
-            inductor_config.fx_graph_cache = True
-            inductor_config.freezing = True
-            dynamo_config.accumulated_cache_size_limit = max(
-                dynamo_config.accumulated_cache_size_limit, 1024
-            )
-            if hasattr(dynamo_config, "cache_size_limit"):
-                dynamo_config.cache_size_limit = max(
-                    dynamo_config.cache_size_limit, 256
-                )
-            monkey_patch_torch_compile()
-        except Exception as e:
-            logger.debug("Optional Inductor/Dynamo config setup skipped: %s", e)
+        inductor_config.fx_graph_cache = True
+        inductor_config.freezing = True
+        dynamo_config.accumulated_cache_size_limit = max(
+            dynamo_config.accumulated_cache_size_limit, 1024
+        )
+        if hasattr(dynamo_config, "cache_size_limit"):
+            dynamo_config.cache_size_limit = max(dynamo_config.cache_size_limit, 256)
+        monkey_patch_torch_compile()
 
-        try:
+        if sgl_ops is not None and hasattr(sgl_ops, "fused_norm_scale_shift_cpu"):
 
             @torch.library.register_fake("sgl_kernel::fused_norm_scale_shift_cpu")
             def _fused_norm_scale_shift_cpu_fake(
@@ -570,10 +536,10 @@ class DiffusionCPUCompileRunner:
             ):
                 del weight, bias, scale, shift, norm_type, eps
                 return input.new_empty(input.shape)
-        except Exception:
-            pass
 
-        try:
+        if sgl_ops is not None and hasattr(
+            sgl_ops, "fused_scale_residual_norm_scale_shift_cpu"
+        ):
 
             @torch.library.register_fake(
                 "sgl_kernel::fused_scale_residual_norm_scale_shift_cpu"
@@ -583,28 +549,25 @@ class DiffusionCPUCompileRunner:
             ):
                 del gate, weight, bias, scale, shift, norm_type, eps
                 return residual.new_empty(residual.shape), input.new_empty(input.shape)
-        except Exception:
-            pass
 
-        try:
-            # Ensure sglang_diffusion::amx_flash_attn is imported before registering fallback
-            from torch._inductor.lowering import lowerings, make_fallback
+        from torch._inductor.lowering import lowerings, make_fallback
 
+        amx_ops = None
+        if sgl_ops is not None and hasattr(sgl_ops, "flash_attn_varlen_func"):
             import sglang.multimodal_gen.runtime.layers.attention.backends.amx_attn  # noqa: F401
 
-            for op_ns, op_name in (
-                (torch.ops.sgl_kernel, "fused_norm_scale_shift_cpu"),
-                (torch.ops.sgl_kernel, "fused_scale_residual_norm_scale_shift_cpu"),
-                (
-                    getattr(torch.ops, "sglang_diffusion", None),
-                    "amx_flash_attn",
-                ),
-            ):
-                op = getattr(getattr(op_ns, op_name, None), "default", None)
-                if op is not None and op not in lowerings:
-                    make_fallback(op, warn=False)
-        except (AttributeError, ImportError):
-            pass
+            amx_ops = getattr(torch.ops, "sglang_diffusion", None)
+
+        for op_ns, op_name in (
+            (sgl_ops, "fused_norm_scale_shift_cpu"),
+            (sgl_ops, "fused_scale_residual_norm_scale_shift_cpu"),
+            (amx_ops, "amx_flash_attn"),
+        ):
+            if op_ns is None or not hasattr(op_ns, op_name):
+                continue
+            op = getattr(op_ns, op_name).default
+            if op not in lowerings:
+                make_fallback(op, warn=False)
 
         _CPU_DIFFUSION_OPS_REGISTERED = True
 
@@ -783,18 +746,101 @@ class DiffusionCPUCompileRunner:
         if self.compile_failed or self._disabled_reason is not None:
             return self.transformer(**kwargs)
 
-        try:
-            from sglang.multimodal_gen.runtime.managers.forward_context import (
-                get_forward_context_or_none,
-            )
-
-            ctx = get_forward_context_or_none()
-            req = None if ctx is None else ctx.forward_batch
-        except (AssertionError, ImportError):
-            req = None
+        ctx = get_forward_context_or_none()
+        req = None if ctx is None else ctx.forward_batch
 
         eligible, _ = can_run_cpu_compile(self.transformer, batch=req)
         if not eligible:
             return self.transformer(**kwargs)
 
         return self.run_verified(**kwargs)
+
+
+class DiffusionCPUCompileManager:
+    """Own per-stage CPU compile runners and dual-expert warmup behavior."""
+
+    def __init__(self) -> None:
+        self._runners: dict[tuple[int, str], DiffusionCPUCompileRunner] = {}
+        self._skip_reasons_logged: set[str] = set()
+
+    def run(
+        self, stage: Any, current_model: nn.Module, call_kwargs: dict[str, Any]
+    ) -> Any:
+        runner = self._get_runner(stage, current_model)
+        if runner is None:
+            return current_model(**call_kwargs)
+
+        output = runner.run_verified(**call_kwargs)
+        self._warmup_other_expert(stage, current_model, call_kwargs)
+        return output
+
+    def _get_runner(
+        self, stage: Any, current_model: nn.Module
+    ) -> DiffusionCPUCompileRunner | None:
+        if not isinstance(current_model, nn.Module):
+            return None
+
+        context = get_forward_context_or_none()
+        batch = None if context is None else context.forward_batch
+        eligible, skip_reason = can_run_cpu_compile(
+            current_model,
+            batch=batch,
+            server_args=stage.server_args,
+            cache_dit_enabled=stage._cache_dit_enabled,
+        )
+        if not eligible:
+            if skip_reason and skip_reason not in self._skip_reasons_logged:
+                self._skip_reasons_logged.add(skip_reason)
+                logger.info(
+                    "Bypassing CPU diffusion torch.compile (%s); running eager.",
+                    skip_reason,
+                )
+            return None
+
+        quality = getattr(stage, "_mounted_quality", "exact")
+        key = (id(current_model), quality)
+        runner = self._runners.get(key)
+        if runner is None:
+            runner = DiffusionCPUCompileRunner(
+                current_model, tp_size=stage.server_args.tp_size
+            )
+            self._runners[key] = runner
+            logger.info(
+                "Enabled CPU diffusion torch.compile for %s "
+                "(dynamic=%s, mode=%s, quality=%s)",
+                type(current_model).__name__,
+                runner.dynamic,
+                runner.mode,
+                quality,
+            )
+        return runner
+
+    def _warmup_other_expert(
+        self, stage: Any, current_model: nn.Module, call_kwargs: dict[str, Any]
+    ) -> None:
+        if (
+            not in_warmup_forward()
+            or stage.transformer_2 is None
+            or getattr(stage._dual_transformer_execution_mode(), "value", None)
+            != "boundary_experts"
+        ):
+            return
+
+        other_model = (
+            stage.transformer_2
+            if current_model is stage.transformer
+            else stage.transformer
+        )
+        param = next(other_model.parameters(), None)
+        if param is None or param.device.type != "cpu":
+            return
+
+        other_runner = self._get_runner(stage, other_model)
+        if other_runner is not None and not other_runner.has_compiled_signature(
+            call_kwargs
+        ):
+            other_runner.run_verified(**call_kwargs)
+
+    def reset(self, *, disabled_reason: str) -> None:
+        for runner in self._runners.values():
+            runner.reset(disabled_reason=disabled_reason)

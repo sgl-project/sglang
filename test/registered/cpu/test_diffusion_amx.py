@@ -160,6 +160,9 @@ class TestWanAMXUnfusedQKV(CustomTestCase):
         """WanTransformerBlock.fuse_qkv_weights must not fuse VNNI-packed AMX
         weights onto the plain F.linear lossless path."""
         from sglang.multimodal_gen.runtime.layers.linear import ColumnParallelLinear
+        from sglang.multimodal_gen.runtime.loader.quantization import (
+            process_model_weights_after_loading,
+        )
         from sglang.multimodal_gen.runtime.managers.forward_context import (
             set_forward_context,
         )
@@ -168,9 +171,6 @@ class TestWanAMXUnfusedQKV(CustomTestCase):
         )
         from sglang.multimodal_gen.runtime.server_args.server_args import (
             set_global_server_args,
-        )
-        from sglang.multimodal_gen.runtime.utils.quantization_utils import (
-            process_model_weights_after_loading,
         )
 
         set_global_server_args(

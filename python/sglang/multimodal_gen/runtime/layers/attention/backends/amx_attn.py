@@ -23,8 +23,7 @@ def _get_cu_seqlens(bsz: int, seqlen: int) -> torch.Tensor:
     return torch.arange(0, (bsz + 1) * seqlen, step=seqlen, dtype=torch.int32)
 
 
-@torch.library.custom_op("sglang_diffusion::amx_flash_attn", mutates_args=())
-def _amx_flash_attn(
+def _amx_flash_attn_impl(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
@@ -45,6 +44,17 @@ def _amx_flash_attn(
         softmax_scale,
     )
     return out.view(bsz, seqlen_q, nheads_q, -1)
+
+
+@torch.library.custom_op("sglang_diffusion::amx_flash_attn", mutates_args=())
+def _amx_flash_attn(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    causal: bool,
+    softmax_scale: float | None,
+) -> torch.Tensor:
+    return _amx_flash_attn_impl(query, key, value, causal, softmax_scale)
 
 
 @_amx_flash_attn.register_fake
@@ -97,7 +107,15 @@ class AMXATTNImpl(AttentionImpl):
         attn_metadata: AttentionMetadata,
     ) -> torch.Tensor:
         del attn_metadata
-        return _amx_flash_attn(
+        if torch.compiler.is_compiling():
+            return _amx_flash_attn(
+                query,
+                key,
+                value,
+                self.causal,
+                self.softmax_scale,
+            )
+        return _amx_flash_attn_impl(
             query,
             key,
             value,
