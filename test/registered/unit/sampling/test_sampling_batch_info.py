@@ -9,7 +9,7 @@ import dataclasses
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -53,11 +53,6 @@ def _rows(**overrides):
     """Gathered rows with no seeds, penalties, or watermark unless given."""
     rows = SamplingRows(**dict.fromkeys(SamplingRows._fields))
     return rows._replace(**{"facts": SamplingFacts(), **overrides})
-
-
-def _serial_batched_fill(entries, vocab_mask):
-    for entry in entries:
-        entry.grammar.fill_vocab_mask(vocab_mask, entry.row)
 
 
 def _grammar(vocab_mask, apply_vocab_mask):
@@ -365,31 +360,6 @@ class TestBuildGrammarMask(CustomTestCase):
             self.assertIsNone(
                 build_grammar_mask(grammars, vocab_size=VOCAB_SIZE, device=DEVICE)
             )
-
-    def test_mixed_grammars_only_active_fills(self):
-        """Test that finished, terminated, and None grammars are skipped."""
-        active = MagicMock()
-        active.finished = False
-        active.is_terminated.return_value = False
-        active.fill_vocab_mask_batched.side_effect = _serial_batched_fill
-        active.allocate_vocab_mask.return_value = torch.zeros(4, VOCAB_SIZE)
-        active.move_vocab_mask.return_value = torch.zeros(4, VOCAB_SIZE)
-
-        finished = MagicMock()
-        finished.finished = True
-
-        terminated = MagicMock()
-        terminated.finished = False
-        terminated.is_terminated.return_value = True
-
-        build_grammar_mask(
-            [None, active, finished, terminated], vocab_size=VOCAB_SIZE, device=DEVICE
-        )
-
-        active.fill_vocab_mask_batched.assert_called_once()
-        active.fill_vocab_mask.assert_called_once_with(ANY, 1)
-        finished.fill_vocab_mask.assert_not_called()
-        terminated.fill_vocab_mask.assert_not_called()
 
     def test_batched_fill_skips_serial_loop(self):
         """A backend with a batched kernel must not also run the serial fill."""

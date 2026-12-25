@@ -15,7 +15,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPABackend
 from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
-from sglang.multimodal_gen.runtime.layers.usp import (
+from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
     _merge_attention_partials,
     _ring_merge_attention,
 )

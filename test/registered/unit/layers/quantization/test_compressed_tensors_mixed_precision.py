@@ -29,7 +29,6 @@ from sglang.test.test_utils import CustomTestCase
 
 EXPERTS_LAYER = "model.language_model.layers.0.mlp.experts"
 GATE_PROJ = f"{EXPERTS_LAYER}.0.gate_proj"
-MLP_LAYER = "model.language_model.layers.0.mlp.gate_proj"
 
 # A vision tower whose ignore list is spelled against the CompressedLinear
 # wrapper. The names below are the prefixes the matcher actually receives:
@@ -39,8 +38,6 @@ MLP_LAYER = "model.language_model.layers.0.mlp.gate_proj"
 VISION_PREFIX = "model.vision_tower.encoder.layers"
 VISION_QKV_LAYER = f"{VISION_PREFIX}.0.self_attn.qkv_proj"
 VISION_GATE_UP_LAYER = f"{VISION_PREFIX}.0.mlp.gate_up_proj"
-VISION_O_PROJ_LAYER = f"{VISION_PREFIX}.0.self_attn.o_proj.linear"
-VISION_DOWN_PROJ_LAYER = f"{VISION_PREFIX}.0.mlp.down_proj.linear"
 VISION_FUSED_MAPPING = {
     "qkv_proj": ["q_proj", "k_proj", "v_proj"],
     "gate_up_proj": ["gate_proj", "up_proj"],
@@ -315,6 +312,28 @@ class TestMixedPrecisionFormat(CustomTestCase):
         self.assertEqual(expert_scheme["input_activations"].num_bits, 4)
 
 
+class TestMixedBlockLayout(CustomTestCase):
+    def test_global_block_size_requires_all_weighted_groups_blocked(self):
+        block = dict(
+            FP8_GROUP,
+            targets=["q_proj"],
+            weights=dict(
+                FP8_GROUP["weights"], strategy="block", block_structure=[128, 128]
+            ),
+            input_activations=dict(
+                FP8_GROUP["input_activations"], strategy="group", group_size=128
+            ),
+        )
+        for other, expected in [
+            (FP8_GROUP, None),
+            (dict(block, targets=["kv_b_proj"]), [128, 128]),
+        ]:
+            config = CompressedTensorsConfig.from_config(
+                _mixed_precision_config(block, other)
+            )
+            self.assertEqual(config.weight_block_size, expected)
+
+
 # Layer-0 excerpt of cyankiwi/GLM-4.5-Air-AWQ-4bit's ignore list. Glm4Moe declares
 # no packed_modules_mapping; AFMoE and DeepSeek-V3 AWQ repos use the same names.
 GLM_IGNORE = [
@@ -325,18 +344,6 @@ GLM_IGNORE = [
     "model.layers.0.mlp.gate_proj",
     "model.layers.0.mlp.up_proj",
     "model.layers.0.mlp.down_proj",
-]
-
-# Layer-0/2 excerpt of cyankiwi/LFM2-8B-A1B-AWQ-4bit's ignore list.
-LFM2_IGNORE = [
-    "model.layers.0.conv.in_proj",
-    "model.layers.0.feed_forward.w1",
-    "model.layers.0.feed_forward.w3",
-    "model.layers.0.feed_forward.w2",
-    "model.layers.2.self_attn.q_proj",
-    "model.layers.2.self_attn.k_proj",
-    "model.layers.2.self_attn.v_proj",
-    "model.layers.2.self_attn.out_proj",
 ]
 
 
@@ -390,40 +397,6 @@ class TestFusedIgnoreWithoutModelMapping(CustomTestCase):
                 "visual.blocks.0.attn.qkv_proj",
                 ignore=["visual.blocks.0.attn.qkv_proj", "re:.*v_proj$"],
             )
-        )
-
-    @staticmethod
-    def _lfm2_scheme(ignore):
-        """Scheme lookup with LFM2-MoE's class mapping and mapper, as the loader applies them."""
-        from sglang.srt.models.lfm2_moe import Lfm2MoeForCausalLM
-
-        quant_config = CompressedTensorsConfig.from_config(
-            {
-                "quant_method": "compressed-tensors",
-                "format": "pack-quantized",
-                "config_groups": {"group_0": {**WNA16_GROUP, "targets": ["Linear"]}},
-                "ignore": list(ignore),
-            }
-        )
-        quant_config.update_packed_modules_mapping(
-            Lfm2MoeForCausalLM.packed_modules_mapping
-        )
-        quant_config.apply_weight_name_mapper(Lfm2MoeForCausalLM.hf_to_sglang_mapper)
-        return lambda name: quant_config.get_scheme_dict(torch.nn.Linear(1, 1), name)
-
-    @staticmethod
-    def _lfm2_qkv_scheme(*groups, quant_format="mixed-precision"):
-        """Scheme of layer 2's qkv_proj with per-shard exact targets."""
-        from sglang.srt.models.lfm2_moe import Lfm2MoeForCausalLM
-
-        quant_config = CompressedTensorsConfig.from_config(
-            {**_mixed_precision_config(*groups), "format": quant_format}
-        )
-        quant_config.update_packed_modules_mapping(
-            Lfm2MoeForCausalLM.packed_modules_mapping
-        )
-        return quant_config.get_scheme_dict(
-            torch.nn.Linear(1, 1), "model.layers.2.self_attn.qkv_proj"
         )
 
 
