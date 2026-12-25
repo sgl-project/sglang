@@ -130,7 +130,7 @@ def get_world_backend_ranks() -> List[int]:
     return list(_WORLD_BACKEND_RANKS)
 
 
-def get_torch_distributed_pg_options(group_name=None):
+def get_torch_distributed_pg_options(group_name=None, *, hccl_buffer_size=None):
     if not _is_npu:
         return None
 
@@ -155,6 +155,7 @@ def get_torch_distributed_pg_options(group_name=None):
         hccl_buffer_size = int(
             os.environ.get("DEEPEP_HCCL_BUFFSIZE")
             or os.environ.get("HCCL_BUFFSIZE")
+            or hccl_buffer_size
             or 200
         )
         options.hccl_config = {"hccl_buffer_size": hccl_buffer_size}
@@ -457,6 +458,7 @@ class GroupCoordinator:
         rank_offset: int = 0,
         max_world_size: Optional[int] = None,
         use_quick_allreduce: Optional[bool] = None,
+        hccl_buffer_size: Optional[int] = None,
     ):
         # Set group info
         group_name = group_name or "anonymous"
@@ -534,7 +536,9 @@ class GroupCoordinator:
                     len(ranks), dtype=torch.int32, device=self.device
                 )
                 active_ranks_cpu = torch.ones(len(ranks), dtype=torch.int32)
-                pg_options = get_torch_distributed_pg_options(group_name)
+                pg_options = get_torch_distributed_pg_options(
+                    group_name, hccl_buffer_size=hccl_buffer_size
+                )
                 device_group = torch.distributed.new_group(
                     ranks,
                     backend=torch_distributed_backend,
@@ -2509,6 +2513,7 @@ def init_model_parallel_group(
     recovered_rank: bool = False,
     rank_offset: int = 0,
     max_world_size: Optional[int] = None,
+    hccl_buffer_size: Optional[int] = None,
 ) -> GroupCoordinator:
     if use_custom_allreduce is None:
         use_custom_allreduce = _ENABLE_CUSTOM_ALL_REDUCE
@@ -2538,6 +2543,7 @@ def init_model_parallel_group(
         recovered_rank=recovered_rank,
         rank_offset=rank_offset,
         max_world_size=max_world_size,
+        hccl_buffer_size=hccl_buffer_size,
     )
 
 
@@ -2935,6 +2941,7 @@ def initialize_model_parallel(
     recovered_rank: bool = False,
     rank_offset: int = 0,
     max_world_size: Optional[int] = None,
+    deepep_hccl_buffer_size: Optional[int] = None,
 ) -> None:
     """
     Initialize model parallel groups at the published widths.
@@ -3333,6 +3340,7 @@ def initialize_model_parallel(
             use_pynccl=False,
             use_custom_allreduce=False,
             group_name="moe_ep",
+            hccl_buffer_size=deepep_hccl_buffer_size,
             recovered_rank=recovered_rank,
             rank_offset=rank_offset,
             max_world_size=max_world_size,
@@ -3700,6 +3708,10 @@ def destroy_model_parallel():
 
     # Release platform buffers tied to the process groups before they die.
     current_platform.on_destroy_model_parallel()
+    if _is_npu:
+        from sglang.srt.hardware_backend.npu.deepep_hccl import clear_buffer_size
+
+        clear_buffer_size()
     vocab_gather_for.cache_clear()
     reset_parallel_initialised()
     get_parallel().clear_stamp()
