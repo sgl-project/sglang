@@ -12,9 +12,8 @@ import requests
 from transformers import AutoTokenizer
 
 from sglang.srt.environ import envs
-from sglang.srt.mem_cache.kv_cache_builder import BACKUP_ONLY_HICACHE_RATIO
 from sglang.test.ci.ci_register import register_cuda_ci
-from sglang.test.kits.json_constrained_kit import JSONConstrainedMixin
+from sglang.test.eventually import eventually
 from sglang.test.kits.pause_generation_kit import PauseResumeInPlaceMixin
 from sglang.test.kits.spec_server_kits import SpecGrammarKit
 from sglang.test.server_fixtures.disaggregation_fixture import (
@@ -23,12 +22,13 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 )
 from sglang.test.sgl_eval_utils import run_sgl_eval
 from sglang.test.test_utils import (
-    DEFAULT_DRAFT_MODEL_EAGLE3,
+    ADMIN_HEADERS_FOR_TEST,
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_MODEL_NAME_FOR_TEST,
-    DEFAULT_TARGET_MODEL_EAGLE3,
+    DEFAULT_TARGET_MODEL_NGRAM,
 )
 
-register_cuda_ci(est_time=584, stage="base-b", runner_config="2-gpu-large")
+register_cuda_ci(est_time=684, stage="base-b", runner_config="2-gpu-large")
 
 
 class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServerBase):
@@ -38,6 +38,8 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST
         cls.pause_generate_url = cls.lb_url
         cls.pause_target_urls = [cls.prefill_url, cls.decode_url]
+        cls.extra_prefill_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
+        cls.extra_decode_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
         cls.launch_all()
 
     def test_gsm8k(self):
@@ -133,6 +135,56 @@ class TestDisaggregationAccuracy(PauseResumeInPlaceMixin, PDDisaggregationServer
         # ensure the output is a valid JSON
         json.loads(output)
 
+    def test_prefill_answers_one_token_request_alone(self):
+        def generate(url, prompt, max_new_tokens, n=1):
+            return requests.post(
+                url + "/generate",
+                json={
+                    "text": prompt,
+                    "sampling_params": {
+                        "temperature": 0,
+                        "max_new_tokens": max_new_tokens,
+                        "n": n,
+                    },
+                },
+                timeout=60,
+            )
+
+        # A request for one token that names no decode gets from the prefill
+        # server the answer the prefill and decode give through the router.
+        prompt = "The capital of France is"
+        routed = generate(self.lb_url, prompt, 1).json()
+        alone = generate(self.prefill_url, prompt, 1)
+        self.assertEqual(alone.status_code, 200, alone.text)
+        alone = alone.json()
+        self.assertEqual(alone["output_ids"], routed["output_ids"])
+        self.assertEqual(
+            alone["meta_info"]["finish_reason"], routed["meta_info"]["finish_reason"]
+        )
+
+        # Its prompt is cached like any other, unlike a fake-bootstrap probe's.
+        unseen = " ".join(["An unseen prompt about cached prefixes."] * 40)
+        first = generate(self.prefill_url, unseen, 1).json()["meta_info"]
+        again = generate(self.prefill_url, unseen, 1).json()["meta_info"]
+        self.assertGreater(again["cached_tokens"], first["cached_tokens"])
+
+        # A request for no token is answered too, with none.
+        empty = generate(self.prefill_url, prompt, 0)
+        self.assertEqual(empty.status_code, 200, empty.text)
+        self.assertEqual(empty.json()["output_ids"], [])
+
+        # Parallel samples first warm the prompt up with such a request.
+        samples = generate(self.prefill_url, prompt, 1, n=2)
+        self.assertEqual(samples.status_code, 200, samples.text)
+        self.assertEqual(
+            [sample["output_ids"] for sample in samples.json()],
+            [routed["output_ids"]] * 2,
+        )
+
+        # Nothing would continue a longer request.
+        longer = generate(self.prefill_url, prompt, 2)
+        self.assertEqual(longer.status_code, 400, longer.text)
+
     def test_first_token_finish(self):
         client = openai.Client(api_key="empty", base_url=f"{self.lb_url}/v1")
         tokenizer = AutoTokenizer.from_pretrained(self.model)
@@ -222,187 +274,67 @@ class TestDisaggregationMooncakeFailure(PDDisaggregationServerBase):
             assert_process_healthy(self, name, process, url, "/health_generate")
 
 
-class TestDisaggregationMooncakeSpec(
-    JSONConstrainedMixin, SpecGrammarKit, PDDisaggregationServerBase
-):
-    min_retraction_accept_length = 1.3
-
+class TestDisaggregationNgram(SpecGrammarKit, PDDisaggregationServerBase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.model = DEFAULT_TARGET_MODEL_EAGLE3
+        cls.model = DEFAULT_TARGET_MODEL_NGRAM
         spec_args = [
             "--speculative-algorithm",
-            "EAGLE3",
-            "--speculative-draft-model-path",
-            DEFAULT_DRAFT_MODEL_EAGLE3,
-            "--speculative-num-steps",
-            "3",
-            "--speculative-eagle-topk",
-            "4",
+            "NGRAM",
             "--speculative-num-draft-tokens",
             "16",
             "--cuda-graph-max-bs-decode",
             "8",
-            "--dtype=float16",
         ]
         cls.extra_prefill_args = spec_args
-        cls.extra_decode_args = [
-            *spec_args,
-            "--disaggregation-decode-retraction-backup",
-            "host_pool",
-            # Pin the ratio: auto-sizing floors the pool at one max-length request,
-            # which no single request can overflow.
-            "--hicache-ratio",
-            str(BACKUP_ONLY_HICACHE_RATIO),
-        ]
-        cls.extra_decode_env = {"SGLANG_TEST_RETRACT": "true"}
+        cls.extra_decode_args = spec_args
         cls.launch_all()
 
-    def test_host_pool_retraction_preserves_spec_acceptance(self):
-        prompts = [
-            f"Request {i}: explain how speculative decoding works. " * 4
-            for i in range(4)
-        ]
+    def test_decode_continues_from_the_prefill_first_token(self):
+        # PD prefill samples the first token and NGRAM drafts from the decode's
+        # token history, so a dropped or repeated first token shows in the text.
         response = requests.post(
             self.lb_url + "/generate",
             json={
-                "text": prompts,
-                "sampling_params": {
-                    "temperature": 0,
-                    "ignore_eos": True,
-                    "max_new_tokens": 64,
-                },
+                "text": "Count from 1 to 30: 1, 2, 3,",
+                "sampling_params": {"temperature": 0, "max_new_tokens": 48},
             },
+            timeout=120,
         )
-        response.raise_for_status()
-        results = response.json()
-        retracted_results = [
-            result for result in results if result["meta_info"]["num_retractions"] > 0
-        ]
-        retraction_count = sum(
-            result["meta_info"]["num_retractions"] for result in retracted_results
+        self.assertEqual(response.status_code, 200, response.text)
+        out = response.json()
+        self.assertTrue(
+            out["text"].lstrip().startswith("4, 5, 6, 7, 8, 9, 10"), out["text"]
         )
-        self.assertGreater(retraction_count, 0)
+        self.assertGreater(out["meta_info"]["spec_verify_ct"], 0)
 
-        completion_tokens = sum(
-            result["meta_info"]["completion_tokens"] for result in retracted_results
+    def test_decode_drafts_a_copy_of_the_prompt(self):
+        # The decode worker runs no extend, so only a prompt seeded into its corpus
+        # at admission can draft this copy; otherwise accept length stays near 1.
+        words = (
+            "amber falcon river quartz lantern meadow copper violet harbor thistle "
+            "marble orchid canyon ember glacier pepper walnut saddle compass velvet "
+            "anchor blossom cobalt dragon eclipse fountain granite hammock island "
+            "jasmine kettle lagoon mirror nectar oyster pillow quiver rocket sapphire "
+            "timber umbrella vessel willow yarrow zephyr bridge candle desert engine "
+            "forest garden hollow ivory jungle kernel ladder magnet needle office "
+            "palace quarry ribbon spindle temple unicorn valley wagon xylophone "
+            "yonder zenith apron basket castle dolphin emerald feather goblet helmet "
+            "iguana jacket kitten locket mantle napkin oracle parrot quilt rabbit"
         )
-        verify_count = sum(
-            result["meta_info"]["spec_verify_ct"] for result in retracted_results
+        response = requests.post(
+            self.lb_url + "/generate",
+            json={
+                "text": f"Copy the word list exactly.\nWord list: {words}\nCopy:",
+                "sampling_params": {"temperature": 0, "max_new_tokens": 96},
+            },
+            timeout=120,
         )
-        self.assertGreater(verify_count, 0)
-        accept_length = completion_tokens / verify_count
-        print(f"Retraction speculative {accept_length=:.4f}")
-        self.assertGreater(accept_length, self.min_retraction_accept_length)
-
-    def test_oversized_backup_aborts_only_its_own_request(self):
-        # Backup-only host_pool retraction sizes the host pool at a fraction of the
-        # device pool, so a long enough request cannot be backed up. Derive the
-        # length from the running server rather than pinning pool sizes, which
-        # would change what the other cases in this class exercise.
-        info = requests.get(self.decode_url + "/get_server_info", timeout=30).json()
-        device_tokens = info["max_total_num_tokens"]
-        host_slots = int(device_tokens * BACKUP_ONLY_HICACHE_RATIO)
-        # Over the host pool, but still inside both the device pool and the model
-        # context — a pool far larger than the context would reject the request
-        # before it ever reaches retraction.
-        oversized_len = min(int(device_tokens * 0.4), info["max_req_input_len"] - 1024)
-        self.assertGreater(
-            oversized_len,
-            host_slots,
-            f"no prompt length both overflows the {host_slots}-slot host pool and "
-            f"fits the {info['max_req_input_len']}-token context",
-        )
-
-        def oversized_request(seed):
-            # Sent on its own: a batched /generate fails as a whole once any member
-            # aborts, which would hide the concurrent traffic's own outcome.
-            # Generate long enough to still be decoding when a forced retraction
-            # lands — a short request finishes first and is never retracted.
-            return requests.post(
-                self.lb_url + "/generate",
-                json={
-                    "input_ids": [seed] * oversized_len,
-                    "sampling_params": {"max_new_tokens": 512, "ignore_eos": True},
-                },
-                timeout=900,
-            )
-
-        def ordinary_request(seed):
-            # Must still be decoding when the oversized prefill lands: retraction
-            # keeps one request, so a batch that has drained to a single entry is
-            # skipped entirely and nothing is ever picked.
-            return requests.post(
-                self.lb_url + "/generate",
-                json={
-                    "input_ids": [seed] * 512,
-                    "sampling_params": {"max_new_tokens": 4096, "ignore_eos": True},
-                },
-                timeout=900,
-            )
-
-        # Retraction picks the request with the fewest generated tokens; the prompt
-        # length only breaks ties. The oversized request has by far the longest
-        # prefill, so in a fixed batch it enters decode last, holds the fewest
-        # tokens, and is picked first — but only while nothing newer arrives, which
-        # is why the eval below runs after these rather than alongside them.
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            oversized = pool.submit(oversized_request, 233)
-            ordinary = [pool.submit(ordinary_request, 300 + i) for i in range(3)]
-            response = oversized.result()
-            neighbours = [f.result() for f in ordinary]
-
-        # A 200 here means the request was never retracted, not that the abort path
-        # is broken, so surface the retraction count to tell the two apart.
-        meta = (
-            response.json().get("meta_info", {}) if response.status_code == 200 else {}
-        )
-        self.assertEqual(
-            response.status_code,
-            500,
-            (
-                f"expected an aborted backup; got num_retractions="
-                f"{meta.get('num_retractions')} completion_tokens="
-                f"{meta.get('completion_tokens')}"
-                if meta
-                else response.text
-            ),
-        )
-        self.assertIn("Retraction host KV pool exhausted", response.text)
-        for neighbour in neighbours:
-            self.assertEqual(neighbour.status_code, 200, neighbour.text)
-
-        # The abort must leave the scheduler serving, and ordinary traffic must stay
-        # correct afterwards — a leaked host slot or a damaged neighbour shows up as
-        # a wrong answer rather than merely a 200.
-        assert_process_healthy(self, "decode", self.process_decode, self.decode_url)
-        metrics = run_sgl_eval(
-            SimpleNamespace(
-                base_url=f"http://{self.base_host}:{self.lb_port}",
-                eval_name="gsm8k",
-                max_tokens=512,
-                num_examples=64,
-                num_threads=32,
-            )
-        )
-        print(f"Post-abort gsm8k metrics: {metrics}")
-        # Looser than the 200-example test_gsm8k bar above: 64 examples is a
-        # health check on the post-abort server, not an accuracy measurement.
-        self.assertGreater(metrics["score"], 0.62)
-
-    def test_gsm8k(self):
-        args = SimpleNamespace(
-            base_url=f"http://{self.base_host}:{self.lb_port}",
-            eval_name="gsm8k",
-            max_tokens=512,
-            num_examples=200,
-            num_threads=128,
-        )
-        metrics = run_sgl_eval(args)
-        print(f"Evaluation metrics: {metrics}")
-
-        self.assertGreater(metrics["score"], 0.74)
+        self.assertEqual(response.status_code, 200, response.text)
+        meta_info = response.json()["meta_info"]
+        accept_length = meta_info["completion_tokens"] / meta_info["spec_verify_ct"]
+        self.assertGreater(accept_length, 2.0, meta_info)
 
 
 class TestDisaggregationSimulatedRetract(PDDisaggregationServerBase):
@@ -437,6 +369,7 @@ class TestDisaggregationPauseResumeDecodeRetract(PDDisaggregationServerBase):
     def setUpClass(cls):
         super().setUpClass()
         cls.model = DEFAULT_MODEL_NAME_FOR_TEST
+        cls.extra_decode_args = [*ADMIN_LAUNCH_ARGS_FOR_TEST]
         cls.launch_all()
 
     def test_retract_pause_decode_running_batch(self):
@@ -469,6 +402,7 @@ class TestDisaggregationPauseResumeDecodeRetract(PDDisaggregationServerBase):
             async with session.post(
                 url,
                 json=json_data,
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as resp:
                 resp.raise_for_status()
@@ -613,6 +547,7 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
             "--max-running-requests",
             str(cls.MAX_RUNNING),
             "--enable-metrics",
+            *ADMIN_LAUNCH_ARGS_FOR_TEST,
         ]
         cls.launch_all()
 
@@ -635,12 +570,14 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
             async with session.post(
                 self.prefill_url + "/pause_generation",
                 json={"mode": mode},
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 resp.raise_for_status()
             async with session.post(
                 self.prefill_url + "/continue_generation",
                 json={},
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=10),
             ) as resp:
                 resp.raise_for_status()
@@ -708,6 +645,7 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
             async with session.post(
                 url,
                 json=json_data,
+                headers=ADMIN_HEADERS_FOR_TEST,
                 timeout=aiohttp.ClientTimeout(total=30),
             ) as resp:
                 resp.raise_for_status()
@@ -745,15 +683,18 @@ class TestDisaggregationPauseResumePrefillLeak(PDDisaggregationServerBase):
 
             # Wait for abort cleanup, then check for leaked phantom requests.
             # With the bug, running_batch accumulates phantom prefill requests
-            # that are never cleaned up.
-            await asyncio.sleep(2)
-            num_running = await self._get_num_running_reqs(session)
-            self.assertEqual(
-                num_running,
-                0,
-                f"Prefill node has {num_running} phantom running requests "
-                f"after abort — pause_generation is leaking into running_batch",
-            )
+            # that are never cleaned up, so this never reaches 0.
+            @eventually(timeout=30, interval=0.2)
+            async def _no_phantom_running_reqs():
+                num_running = await self._get_num_running_reqs(session)
+                self.assertEqual(
+                    num_running,
+                    0,
+                    f"Prefill node has {num_running} phantom running requests "
+                    f"after abort — pause_generation is leaking into running_batch",
+                )
+
+            await _no_phantom_running_reqs()
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ import msgspec
 from sglang.srt.utils.msgspec_utils import msgspec_struct_pydantic_core_schema
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
 
 
 # ======================================================================
@@ -49,19 +49,6 @@ def record_weight_version_events(reqs: Iterable[Req], old_version: str) -> int:
             )
             num_recorded += 1
     return num_recorded
-
-
-def truncate_weight_version_events(
-    events: List[WeightVersionEvent], num_kept_tokens: int
-) -> List[WeightVersionEvent]:
-    truncated = [
-        WeightVersionEvent(
-            old_version=event.old_version,
-            num_output_tokens=min(event.num_output_tokens, num_kept_tokens),
-        )
-        for event in events
-    ]
-    return [event for event in truncated if event.num_output_tokens > 0]
 
 
 def compute_weight_version_spans(
