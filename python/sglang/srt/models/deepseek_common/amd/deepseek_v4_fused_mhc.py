@@ -81,20 +81,15 @@ def _is_fused_mhc_post_pre_enabled() -> bool:
         return True
     # gfx1250: TileLang doesn't compile; the fused cross-layer path routes
     # entirely through the Triton mhc_post_pre (try_fused_hc_post_pre).
-    # Gate only on SGLANG_OPT_FUSE_MHC_POST_PRE; TileLang switches don't apply.
     if _is_gfx1250_supported:
-        return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
+        return True
     # gfx942: the TileLang fused kernel (tl.get_lane_idx) does not build;
     # cross-layer fusion routes through the aiter HIP mhc_fused_post_pre.
     if _is_gfx942_supported:
         return False
-    # SM120 disables the standalone TileLang pre path. mhc_fused_post_pre does
-    # not read that flag and dispatches independently for both small and large
-    # token batches, so the standalone pre flag must not veto the fused opt-in.
-    return (
-        envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
-        and envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
-        and (envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() or get_platform().is_sm120)
+    # SM120 supports fused post+pre even with standalone TileLang pre disabled.
+    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and (
+        envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() or get_platform().is_sm120
     )
 
 
@@ -102,18 +97,9 @@ def _is_aiter_gfx95_mhc_available() -> bool:
     return use_aiter() and (is_gfx95_supported() or is_gfx942_supported())
 
 
-def _is_production_mhc_enabled() -> bool:
-    return _is_fused_mhc_post_pre_enabled() or _is_aiter_gfx95_mhc_available()
-
-
 def is_cross_layer_mhc_fusion_enabled() -> bool:
-    """Whether DeepSeek-V4 may defer mHC post across the attn/MoE boundary.
-
-    Cross-layer fusion requires a fused post+pre kernel to be available: either
-    the TileLang path (``SGLANG_OPT_FUSE_MHC_POST_PRE`` + TileLang pre/post) or
-    the aiter HIP path on gfx95 or gfx942.
-    """
-    return _is_production_mhc_enabled()
+    """Allow mHC post to span the layer boundary when a fused kernel is available."""
+    return _is_fused_mhc_post_pre_enabled() or _is_aiter_gfx95_mhc_available()
 
 
 def _get_triton_mhc_post_pre_ops():

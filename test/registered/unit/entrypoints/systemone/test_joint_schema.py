@@ -937,7 +937,7 @@ class TestClefQwen4Support(CustomTestCase):
                             http_server.requests, "post", return_value=post_resp
                         ) as post,
                     ):
-                        http_server._execute_server_warmup(sa)
+                        self.assertTrue(http_server._execute_server_warmup(sa))
                     post.assert_called_once()
                     self.assertTrue(post.call_args.args[0].endswith(expected_route))
 

@@ -31,12 +31,11 @@ scratch slot laid out ``[prefix region | chunk region | trash page]``:
   referenced) trash page, into its block of the slot on a dedicated side
   stream — a *regular* in-place allgather, owner-major output, no reorder
   pass.
-- Multicast gather (``SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER``, single-node
-  shard groups on GPUs with CUDA multicast): both slots are carved out of one
-  PyTorch symmetric-memory buffer, and ``MulticastAllGather`` copies each
-  rank's block to its place on every rank through the buffer's multicast
-  mapping: copy-engine chunks (zero SMs) on the pool's own ``TransferChain``,
-  each behind the NVLink transfer gate, so a foreground
+- Multicast gather (single-node shard groups on GPUs with CUDA multicast):
+  both slots are carved out of one PyTorch symmetric-memory buffer, and
+  ``MulticastAllGather`` copies each rank's block to its place on every rank
+  through the buffer's multicast mapping. The pool's ``TransferChain`` issues
+  copy-engine chunks (zero SMs) behind the NVLink transfer gate, so a foreground
   ``paused_background_transfers(Link.NVLINK)`` bracket stops the gather at
   the next chunk boundary. Every rank carves the same offsets, because a
   multicast copy lands at the same offset in every rank's buffer.
@@ -127,8 +126,7 @@ def _multicast_gather_supported(
     # Symmetric memory sits outside both the memory-saver region and a custom
     # mem pool, so either one keeps the torch-allocated scratch.
     if (
-        not envs.SGLANG_ENABLE_KV_SHARD_ZERO_SM_GATHER.get()
-        or memory_saver_enabled
+        memory_saver_enabled
         or custom_mem_pool is not None
         or not is_cuda()
         or not has_multicast_support(device)
