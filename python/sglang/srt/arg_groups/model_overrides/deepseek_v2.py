@@ -218,9 +218,12 @@ def _reject_unsupported_hyv4_flash(cfg: Any) -> None:
 )
 def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
     """Declare DeepSeek/DSA defaults; ordered CP, KV-cache, and MoE passes run in model_hook."""
+    import torch
+
     cfg = resolving_view(server_args)
     from sglang.srt.configs.model_config import (
         HYV4_ARCHS,
+        _get_and_verify_dtype,
         dsa_supports_dense_attention,
         get_dsa_index_kpool,
         hyv4_routed_experts_are_mxfp4,
@@ -364,6 +367,8 @@ def _deepseek_family_overrides(server_args: Any, hf_config: Any) -> dict:
                 cfg.attention_backend is None
                 and cfg.prefill_attention_backend is None
                 and cfg.decode_attention_backend is None
+                # trtllm_mla's kernels are BF16/FP8 only; float16 keeps the default.
+                and _get_and_verify_dtype(hf_config, cfg.dtype) != torch.float16
             ):
                 overrides["attention_backend"] = "trtllm_mla"
                 logger.info(
