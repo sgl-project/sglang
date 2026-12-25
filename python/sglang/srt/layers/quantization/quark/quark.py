@@ -60,9 +60,10 @@ def _exclude_module_names(exclude: List[str]) -> List[str]:
 
     Exclusion is matched against module names (`mtp.fc`), but some Quark exports
     list the parameter instead (`mtp.fc.weight`; amd/Qwen3.8-27B-Quark-AWQ-MXFP4
-    does this for its bf16 MTP layer). Such an entry would match nothing and the
-    module would be built quantized against bf16 checkpoint shards, so drop the
-    `.weight` suffix of plain names. Regex (`re:`) entries are kept as written.
+    did so for its bf16 MTP layer before revision 93245f7c). Such an entry would
+    match nothing and the module would be built quantized against bf16 checkpoint
+    shards, so drop the `.weight` suffix of plain names. Regex (`re:`) entries are
+    kept as written.
     """
     return [
         name.removesuffix(".weight")
