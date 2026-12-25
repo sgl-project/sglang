@@ -298,7 +298,9 @@ def _union_path(*, q, kv, indices, sm_scale, d_v, out, G, union_config):
         # tile makes BN=64 exceed the 100 KB budget; (32,4,2) beats every neighbour.
         bn, warps, stages = (64, 4, 3) if G == 2 else (32, 4, 2)
     else:
-        bn, warps, stages = (64, 4, 2) if G == 4 else (64, 8, 2)
+        # H20 sweep on real GLM-5.3 indices (h=8): at 16 rows, 8 warps need 131 regs
+        # and fit one block per SM; 4 warps run 1.4x faster. 32 rows at G=2 keep 8.
+        bn, warps, stages = (64, 8, 2) if rows == 32 and G == 2 else (64, 4, 2)
     # The union Q tile is G*H rows, so its shared-memory footprint grows with
     # the head count (16 heads at G=2 exceeds SM120's 100 KB with the tuned
     # tile). Step down like the per-token launcher rather than fail the request.
