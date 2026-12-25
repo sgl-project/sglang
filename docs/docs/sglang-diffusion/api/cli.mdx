@@ -384,7 +384,10 @@ only be used for smaller validated shapes.
 
 ### Offline action-conditioned video
 
-For ABot-World Iris, use `WASD` for movement and `IJKL` for the camera.
+ABot-World Iris generates video from one initial image and a sequence of
+keyboard actions. Use `WASD` for movement and `IJKL` for the camera.
+Keep the checkpoint defaults of four denoising steps and guidance scale 1.
+The offline pipeline requires TP and SP of 1 and does not support CFG parallelism.
 Supply one string of held keys per action block. Each block
 adds 12 video frames after the initial image. Use `""` to release all keys or
 combine simultaneous keys, for example `"WD"`. The following `iris.yaml`
@@ -841,6 +844,18 @@ For Wan2.1, LightX2V's `lightx2v/Autoencoders/lighttaew2_1_v2.safetensors`
 with `--light-decoder-arch lighttaew2_1` is closer to the VAE than `taew2_1`.
 Its checkpoints read the latents before the model's normalization, so they
 need their own architecture name; loading one under `taew2_1` decodes garbage.
+
+MiniMax-H3 also supports the pruned [LightVAE](https://github.com/ModelTC/LightVAE)
+video decoder:
+
+```bash
+--light-decoder-arch lightvae --light-decoder-path lightx2v/LightVAE/lightvae-lite-h3-decoder.safetensors
+```
+
+Select it with `"vae_decoder": "light"` in the request. The full H3 VAE remains
+available with `"vae_decoder": "full"`. LightVAE uses the model's video VAE
+configuration and decode precision, retains the native temporal/spatial tiling,
+and does not require the LightVAE Python package. Use the non-INT8 decoder file.
 
 Other architectures need `--light-decoder-arch`: `taesd`, `taesdxl`, `taesd3`,
 `taeqi2_1` and `taehv1_5`. A pipeline whose decoding stage cannot use a light

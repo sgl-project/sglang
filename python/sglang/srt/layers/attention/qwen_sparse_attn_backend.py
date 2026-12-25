@@ -18,7 +18,6 @@ import torch.nn.functional as F
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -173,11 +172,6 @@ def _resolve_trtllm_sparse_decode():
 def _sm120_fp4_sparse_decode():
     """SM120 reads the selected KV (FP4 or BF16 pool) in place instead of gathering a copy."""
     return is_sm120()
-
-
-@lru_cache(maxsize=1)
-def _native_fp4_sparse_decode():
-    return envs.SGLANG_QSA_FP4_KV_NATIVE_DECODE.get()
 
 
 @lru_cache(maxsize=1)
@@ -1356,7 +1350,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 seq_lens=seq_lens,
                 forward_mode=forward_mode,
                 spec_info=spec_info,
-                seq_lens_cpu=None,
                 num_padding=bs,
             )
         self._cuda_graph_metadata[(forward_mode, bs)] = metadata
@@ -1384,7 +1377,6 @@ class QwenSparseAttnBackend(AttentionBackend):
                 seq_lens=seq_lens,
                 forward_mode=forward_mode,
                 spec_info=spec_info,
-                seq_lens_cpu=seq_lens_cpu,
                 num_padding=num_padding,
             )
             self.forward_metadata = metadata
@@ -1478,7 +1470,6 @@ class QwenSparseAttnBackend(AttentionBackend):
         seq_lens,
         forward_mode,
         spec_info,
-        seq_lens_cpu,
         num_padding: int = 0,
         seq_offset: int = 0,
     ) -> None:
@@ -2468,11 +2459,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2] * (1 if kv_scales is None else 2)
-        native_fp4 = (
-            kv_scales is not None
-            and is_sm100_supported()
-            and _native_fp4_sparse_decode()
-        )
+        native_fp4 = kv_scales is not None and is_sm100_supported()
         row_requests = metadata.row_req_pool_indices
         if row_requests is None:
             row_requests = forward_batch.req_pool_indices
@@ -2858,7 +2845,7 @@ class QwenSparseAttnBackend(AttentionBackend):
             if metadata.row_req_pool_indices is not None
             else forward_batch.req_pool_indices
         )
-        if is_hip() and envs.SGLANG_QSA_HIP_SPLITK_DECODE.get():
+        if is_hip():
             output = sparse_gqa_decode_splitk_triton(
                 q.contiguous(),
                 k_buffer,
@@ -3226,7 +3213,6 @@ class QwenSparseMultiStepDraftBackend:
                     seq_lens=forward_batch.seq_lens,
                     forward_mode=ForwardMode.DECODE,
                     spec_info=forward_batch.spec_info,
-                    seq_lens_cpu=forward_batch.seq_lens_cpu,
                     num_padding=num_padding,
                     seq_offset=step + 1,
                 )
