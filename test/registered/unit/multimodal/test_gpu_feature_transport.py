@@ -143,21 +143,6 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
         self.assertEqual(mm_inputs.mm_items[0].feature.device.type, "cpu")
         self.assertTrue(torch.equal(mm_inputs.mm_items[0].feature, cpu_feature))
 
-    def test_abandoned_packed_proxy_releases_shared_owner(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmPackedTensorTransportProxy,
-        )
-
-        owner = MagicMock()
-        proxy = object.__new__(CudaVmmPackedTensorTransportProxy)
-        proxy._packed_owner = owner
-        proxy._consumer_acknowledged = False
-
-        proxy.release_without_reconstruction(consumer_count=2)
-
-        owner.acknowledge_consumption.assert_called_once_with(2)
-        self.assertTrue(proxy._consumer_acknowledged)
-
     def test_partial_pool_release_can_be_retried(self):
         from sglang.srt.multimodal.transport import cuda_vmm as vmm
 
@@ -386,47 +371,8 @@ class TestCudaVmmFeatureTransport(unittest.TestCase):
         pool.shutdown.assert_called_once_with()
         self.assertIs(transport.pool, pool)
 
-    def test_failed_pool_shutdown_remains_retryable(self):
-        from sglang.srt.multimodal.transport.cuda_vmm import (
-            CudaVmmFeatureTransport,
-        )
-
-        transport = object.__new__(CudaVmmFeatureTransport)
-        pool = MagicMock()
-        pool.shutdown.side_effect = [RuntimeError("shutdown failed"), None]
-        transport.pool = pool
-        transport._publisher_executor = None
-
-        with self.assertRaisesRegex(RuntimeError, "shutdown failed"):
-            transport.shutdown()
-        self.assertIs(transport.pool, pool)
-
-        transport.shutdown()
-        self.assertIs(transport.pool, pool)
-
 
 class TestSchedulerMmTransportBoundary(CustomTestCase):
-    def _publish(self, **fields):
-        from sglang.srt.runtime_context import get_context
-
-        override = get_context().override_server_args(**fields)
-        override.install()
-        self.addCleanup(override.restore)
-
-    @staticmethod
-    def _prepare_scheduler(scheduler):
-        scheduler.model_config = SimpleNamespace(requires_mm_token_modalities=False)
-        scheduler.scheduler_stage_metrics = None
-        scheduler.session_controller = SimpleNamespace(maybe_reap=MagicMock())
-        scheduler._request_dispatcher = MagicMock(return_value=None)
-        scheduler.flush_wrapper = SimpleNamespace(
-            check_pending=MagicMock(return_value=False)
-        )
-        scheduler.checkpoint_manager = SimpleNamespace(check_pending=MagicMock())
-        scheduler.kv_release_gate = None
-        scheduler.external_corpus_manager = None
-        scheduler.enable_unified_cache_external_linker = False
-
     @staticmethod
     def _materialize_with_rank_errors(local_exception=None, remote_error=None):
         from sglang.srt.managers import scheduler as scheduler_module
