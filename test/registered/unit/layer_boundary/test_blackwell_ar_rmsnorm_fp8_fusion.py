@@ -25,6 +25,7 @@ from sglang.srt.layers.layer_boundary.residual.add_norm import (
     Fp8Input,
     NormQuantReadout,
     should_use_fused_ar_fp8_two_shot,
+    sync_fused_ar_fp8_hook_eligibility,
     try_fused_allreduce_residual_norm_cuda_fp8_group,
 )
 from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
@@ -90,7 +91,6 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
         env_disable="",
         breakable_cg=False,
         flashinfer_applies=False,
-        dumper_may_enable=False,
         kernel_fn=None,
     ):
         called = []
@@ -140,10 +140,6 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             mock.patch(
                 "sglang.srt.runtime_context.get_observability",
                 return_value=fake_obs,
-            ),
-            mock.patch(
-                "sglang.srt.debug_utils.dumper.dumper",
-                SimpleNamespace(may_enable=dumper_may_enable),
             ),
             mock.patch(
                 "sglang.kernels.fused_op.get_fused_op_backend", return_value=None
@@ -600,18 +596,123 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             self.assertEqual(len(run_calls), 3)
 
     def test_dumper_and_instrumentation_disable_fusion_and_preserve_hooks(self):
-        """Built-in dumper.may_enable, obs_ctx.forward_hooks, and SGLANG_DISABLE_FUSED_AR_QUANT
-        must uniformly disable fusion so norm forward/pre hooks execute and can rewrite outputs."""
+        """TP-synchronized hook/dumper eligibility, obs_ctx.forward_hooks, and
+        SGLANG_DISABLE_FUSED_AR_QUANT must uniformly disable fusion across all ranks
+        so hooks/dumper fire and can rewrite outputs, while unsynced per-process
+        dumper.configure(enable=True) after startup must NEVER diverge collectives."""
+        import torch.distributed as dist
         import torch.nn as nn
 
-        # 1. Direct guard check for dumper.may_enable
-        setup = self._make_setup(rows=8, hidden=5120, world_size=4)
-        res, called = self._run_with_mocks(*setup, dumper_may_enable=True)
-        self.assertIsNone(res)
-        self.assertEqual(called, [])
+        from sglang.srt.debug_utils.dumper import _NonIntrusiveDumper
 
-        # 2. End-to-end layer_boundary fallback with real module/global pre+post hooks
-        for mode in ("dumper", "obs_hooks", "env_disable"):
+        # 1. Unsynced per-process dumper.may_enable mutation after startup must NOT
+        #    diverge rank 0 (dumper=True) from rank 1 (dumper=False) on TP4 M=48 H=5120.
+        setup_r0 = self._make_setup(rows=48, hidden=5120, world_size=4)
+        setup_r1 = self._make_setup(rows=48, hidden=5120, world_size=4)
+        with mock.patch(
+            "sglang.srt.debug_utils.dumper.dumper", SimpleNamespace(may_enable=True)
+        ):
+            res_r0, c_r0 = self._run_with_mocks(*setup_r0)
+        with mock.patch(
+            "sglang.srt.debug_utils.dumper.dumper", SimpleNamespace(may_enable=False)
+        ):
+            res_r1, c_r1 = self._run_with_mocks(*setup_r1)
+        self.assertIsNotNone(res_r0)
+        self.assertIsNotNone(res_r1)
+        self.assertEqual(c_r0[0]["two_shot"], c_r1[0]["two_shot"])
+        self.assertTrue(c_r0[0]["two_shot"])
+
+        # 2. TP-group sync (simulated 2-rank MAX all_reduce):
+        #    - Rank 0 attaches a module hook on layer 0 only; layer 1 is unhooked on both ranks.
+        #    - After sync_fused_ar_fp8_hook_eligibility, layer 0 is disabled on BOTH ranks,
+        #      while layer 1 stays enabled on BOTH ranks.
+        def _sync_two_ranks(m0, m1, dumper_r0=False, dumper_r1=False):
+            captured = []
+
+            def fake_all_reduce(tensor, op=None, group=None):
+                captured.append(tensor)
+                if len(captured) == 2:
+                    merged = torch.maximum(captured[0], captured[1])
+                    captured[0].copy_(merged)
+                    captured[1].copy_(merged)
+
+            tp = SimpleNamespace(world_size=2, cpu_group=object())
+            # Collect rank 0 and rank 1 flags in two passes then replay merged tensor.
+            raw = []
+
+            def record(tensor, op=None, group=None):
+                raw.append(tensor.clone())
+
+            with (
+                mock.patch.object(dist, "is_available", return_value=True),
+                mock.patch.object(dist, "is_initialized", return_value=True),
+                mock.patch.object(dist, "all_reduce", side_effect=record),
+            ):
+                with mock.patch(
+                    "sglang.srt.debug_utils.dumper.dumper",
+                    SimpleNamespace(may_enable=dumper_r0),
+                ):
+                    sync_fused_ar_fp8_hook_eligibility(m0, tp)
+                with mock.patch(
+                    "sglang.srt.debug_utils.dumper.dumper",
+                    SimpleNamespace(may_enable=dumper_r1),
+                ):
+                    sync_fused_ar_fp8_hook_eligibility(m1, tp)
+
+            merged = torch.maximum(raw[0], raw[1])
+
+            def apply_merged(tensor, op=None, group=None):
+                tensor.copy_(merged)
+
+            with (
+                mock.patch.object(dist, "is_available", return_value=True),
+                mock.patch.object(dist, "is_initialized", return_value=True),
+                mock.patch.object(dist, "all_reduce", side_effect=apply_merged),
+            ):
+                with mock.patch(
+                    "sglang.srt.debug_utils.dumper.dumper",
+                    SimpleNamespace(may_enable=dumper_r0),
+                ):
+                    sync_fused_ar_fp8_hook_eligibility(m0, tp)
+                with mock.patch(
+                    "sglang.srt.debug_utils.dumper.dumper",
+                    SimpleNamespace(may_enable=dumper_r1),
+                ):
+                    sync_fused_ar_fp8_hook_eligibility(m1, tp)
+
+        m0, m1 = nn.Module(), nn.Module()
+        m0.layer0, m0.layer1 = (
+            RMSNorm(5120).to(torch.bfloat16),
+            RMSNorm(5120).to(torch.bfloat16),
+        )
+        m1.layer0, m1.layer1 = (
+            RMSNorm(5120).to(torch.bfloat16),
+            RMSNorm(5120).to(torch.bfloat16),
+        )
+        h_layer0 = m0.layer0.register_forward_hook(lambda m, i, o: o)
+        try:
+            _sync_two_ranks(m0, m1)
+            self.assertTrue(m0.layer0._fused_ar_fp8_disabled_by_hooks)
+            self.assertTrue(m1.layer0._fused_ar_fp8_disabled_by_hooks)
+            self.assertFalse(m0.layer1._fused_ar_fp8_disabled_by_hooks)
+            self.assertFalse(m1.layer1._fused_ar_fp8_disabled_by_hooks)
+        finally:
+            h_layer0.remove()
+        # Re-syncing after hook removal re-enables layer 0 on both ranks.
+        _sync_two_ranks(m0, m1)
+        self.assertFalse(m0.layer0._fused_ar_fp8_disabled_by_hooks)
+        self.assertFalse(m1.layer0._fused_ar_fp8_disabled_by_hooks)
+
+        # Rank-0-only dumper.may_enable=True before sync disables ALL layers on BOTH ranks.
+        _sync_two_ranks(m0, m1, dumper_r0=True, dumper_r1=False)
+        self.assertTrue(m0.layer0._fused_ar_fp8_disabled_by_hooks)
+        self.assertTrue(m1.layer0._fused_ar_fp8_disabled_by_hooks)
+        self.assertTrue(m0.layer1._fused_ar_fp8_disabled_by_hooks)
+        self.assertTrue(m1.layer1._fused_ar_fp8_disabled_by_hooks)
+
+        # 3. End-to-end layer_boundary fallback with real module/global pre+post hooks
+        #    and real _NonIntrusiveDumper after sync_fused_ar_fp8_hook_eligibility.
+        for mode in ("synced_hooks", "synced_dumper", "obs_hooks", "env_disable"):
             norm, partial, residual, group, fb, fake_exec, fake_obs = self._make_setup(
                 rows=4, hidden=5120, world_size=4
             )
@@ -644,12 +745,27 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             )
             norm._forward_method = norm.forward_cuda
 
-            handles = [
-                norm.register_forward_pre_hook(_mod_pre),
-                norm.register_forward_hook(_mod_post),
-                nn.modules.module.register_module_forward_pre_hook(_glob_pre),
-                nn.modules.module.register_module_forward_hook(_glob_post),
-            ]
+            model = nn.Module()
+            model.post_attention_layernorm = norm
+            sink = mock.Mock()
+            handles = []
+            dumper_handle = None
+            if mode == "synced_dumper":
+                dumper_handle = _NonIntrusiveDumper(sink, model, mode="all")
+            else:
+                handles = [
+                    norm.register_forward_pre_hook(_mod_pre),
+                    norm.register_forward_hook(_mod_post),
+                    nn.modules.module.register_module_forward_pre_hook(_glob_pre),
+                    nn.modules.module.register_module_forward_hook(_glob_post),
+                ]
+            if mode in ("synced_hooks", "synced_dumper"):
+                with mock.patch(
+                    "sglang.srt.debug_utils.dumper.dumper",
+                    SimpleNamespace(may_enable=(mode == "synced_dumper")),
+                ):
+                    sync_fused_ar_fp8_hook_eligibility(model)
+
             fused_calls = []
             env_patch = (
                 {"SGLANG_DISABLE_FUSED_AR_QUANT": "1"} if mode == "env_disable" else {}
@@ -665,10 +781,6 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
                     mock.patch(
                         "sglang.srt.runtime_context.get_observability",
                         return_value=fake_obs,
-                    ),
-                    mock.patch(
-                        "sglang.srt.debug_utils.dumper.dumper",
-                        SimpleNamespace(may_enable=(mode == "dumper")),
                     ),
                     mock.patch(
                         "sglang.kernels.fused_op.get_fused_op_backend",
@@ -697,7 +809,7 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
                         return_value=True,
                     ),
                 ):
-                    out, res_out = prepare._reduce_update_read(
+                    out, _ = prepare._reduce_update_read(
                         partial,
                         residual,
                         fb,
@@ -710,14 +822,28 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
                         quant_format="fp8_ue8m0",
                     )
                 self.assertEqual(fused_calls, [])
-                self.assertEqual(
-                    counts,
-                    {"mod_pre": 1, "mod_post": 1, "glob_pre": 1, "glob_post": 1},
-                )
-                torch.testing.assert_close(out, sentinel)
+                if mode == "synced_dumper":
+                    dumps = [c.args[0] for c in sink.dump.call_args_list]
+                    self.assertEqual(
+                        dumps,
+                        [
+                            "non_intrusive__post_attention_layernorm.inputs.0",
+                            "non_intrusive__post_attention_layernorm.inputs.1",
+                            "non_intrusive__post_attention_layernorm.output.0",
+                            "non_intrusive__post_attention_layernorm.output.1",
+                        ],
+                    )
+                else:
+                    self.assertEqual(
+                        counts,
+                        {"mod_pre": 1, "mod_post": 1, "glob_pre": 1, "glob_post": 1},
+                    )
+                    torch.testing.assert_close(out, sentinel)
             finally:
                 for h in handles:
                     h.remove()
+                if dumper_handle is not None:
+                    dumper_handle.remove()
 
     def test_should_use_fused_ar_fp8_two_shot_boundaries(self):
         # TP=2 always stays 1-shot

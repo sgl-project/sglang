@@ -1895,6 +1895,12 @@ class ModelRunner:
             dumper.apply_source_patches()
             dumper.register_non_intrusive_dumper(self.model)
 
+        from sglang.srt.layers.layer_boundary.residual.add_norm import (
+            sync_fused_ar_fp8_hook_eligibility,
+        )
+
+        sync_fused_ar_fp8_hook_eligibility(self.model, get_parallel().tp_group)
+
         # Pre-expand RoPE cache before CUDA Graph capture
         reserve_rope_cache_for_long_sequences(self.model, self.model_config)
 

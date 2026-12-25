@@ -343,9 +343,9 @@ def test_all_reduce_rmsnorm_fp8_rejects_broadcast_residual():
         )
 
 
-@pytest.mark.parametrize("inplace_residual", [False, True])
-def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(inplace_residual):
-    _, comm = _init()
+@pytest.mark.parametrize("mode", ["disjoint", "inplace", "rank0_shifted_overlap"])
+def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(mode):
+    rank, comm = _init()
     hidden = 5120
     cluster_size = get_cluster_size(hidden)
     gamma = _gamma(hidden)
@@ -358,14 +358,24 @@ def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(inplace_residual):
 
     for rows, two_shot in cases:
         partial = _rand(rows, hidden)
-        residual = _rand(rows, hidden, same=True)
-        res_out = None if inplace_residual else torch.empty_like(residual)
+        residual_init = _rand(rows, hidden, same=True)
+        if mode == "rank0_shifted_overlap" and rank == 0:
+            buf = torch.empty((rows + 1, hidden), dtype=torch.bfloat16, device="cuda")
+            buf[:-1].copy_(residual_init)
+            residual = buf[:-1]
+            res_out = buf[1:]
+        elif mode == "disjoint":
+            residual = residual_init
+            res_out = torch.empty_like(residual)
+        else:
+            residual = residual_init
+            res_out = None
 
         # Eager warmup before CUDA Graph capture
         fused_all_reduce.push.all_reduce_residual_norm_fp8_group_quant_ue8m0(
             comm.obj,
             partial,
-            residual.clone() if inplace_residual else residual,
+            residual.clone() if res_out is None else residual,
             gamma,
             EPS,
             cluster_size=cluster_size,
@@ -388,8 +398,10 @@ def test_all_reduce_rmsnorm_fp8_cuda_graph_replay(inplace_residual):
                     residual_out=res_out,
                 )
             )
-        if inplace_residual:
+        if res_out is None:
             assert r_buf is residual
+        else:
+            assert r_buf.data_ptr() == res_out.data_ptr()
 
         # Replay with completely new input data (save pre-replay residual for ref)
         partial_new = _rand(rows, hidden, scale=2.0)

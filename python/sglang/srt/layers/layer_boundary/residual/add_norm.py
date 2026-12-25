@@ -354,6 +354,60 @@ def should_use_fused_ar_fp8_two_shot(
     return payload_bytes >= _FUSED_AR_FP8_TWO_SHOT_MIN_BYTES.get(world_size, 440 * 1024)
 
 
+def sync_fused_ar_fp8_hook_eligibility(
+    model: torch.nn.Module,
+    tp_group=None,
+) -> None:
+    """Synchronize per-RMSNorm hook/dumper disable flags across ``tp_group``.
+
+    Called once during model initialization (after debug/dumper hooks are
+    registered and before CUDA Graph capture), and may be called again at any
+    rank-uniform safepoint after dynamically adding or removing hooks.
+
+    Reducing across ``tp_group.cpu_group`` with ``MAX`` writes the exact same
+    ``_fused_ar_fp8_disabled_by_hooks`` boolean onto each ``RMSNorm`` across all
+    TP ranks:
+      - Built-in non-intrusive ``dumper.may_enable`` or any global PyTorch
+        pre/post forward hook on any rank disables fusion uniformly on all ranks.
+      - A module-level pre/post forward hook on any rank's ``RMSNorm`` disables
+        fusion for that layer across all ranks while keeping other layers fused.
+    Hot-path dispatch reads only this synchronized attribute (never mutable
+    process-local ``dumper.may_enable`` or rank-local hook dicts), ensuring zero
+    per-layer communication and zero collective protocol divergence.
+    """
+    import torch.distributed as dist
+
+    from sglang.srt.debug_utils.dumper import dumper
+
+    norms = [m for m in model.modules() if type(m) is RMSNorm]
+    if not norms:
+        return
+
+    global_disable = int(
+        dumper.may_enable
+        or bool(nn.modules.module._global_forward_hooks)
+        or bool(nn.modules.module._global_forward_pre_hooks)
+    )
+    flags = torch.empty(1 + len(norms), dtype=torch.int32)
+    flags[0] = global_disable
+    for idx, norm in enumerate(norms):
+        flags[1 + idx] = int(bool(norm._forward_hooks) or bool(norm._forward_pre_hooks))
+
+    cpu_group = getattr(tp_group, "cpu_group", None)
+    world_size = getattr(tp_group, "world_size", 1)
+    if (
+        world_size > 1
+        and cpu_group is not None
+        and dist.is_available()
+        and dist.is_initialized()
+    ):
+        dist.all_reduce(flags, op=dist.ReduceOp.MAX, group=cpu_group)
+
+    any_global = bool(flags[0].item())
+    for idx, norm in enumerate(norms):
+        norm._fused_ar_fp8_disabled_by_hooks = any_global or bool(flags[1 + idx].item())
+
+
 def try_fused_allreduce_residual_norm_cuda_fp8_group(
     group,
     partial: torch.Tensor,
@@ -367,13 +421,14 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
     1x128 UE8M0 FP8 group quant reusing ``group.ca_comm``'s symmetric push plane.
 
     Collective eligibility is decided strictly from rank-uniform inputs (never
-    per-rank pointer alignment, local contiguity, local JIT cache state, or
-    per-rank Python hook dicts) so every rank in ``group`` enters the exact same
-    collective protocol. Rank-uniform SGLang instrumentation (``--forward-hooks``,
-    ``--debug-tensor-dump-output-folder``, built-in ``dumper.may_enable``, NVTX
-    markers, and ``SGLANG_DISABLE_FUSED_AR_QUANT=1``) cleanly disables fusion
-    across all ranks. Local alignment/stride normalization happens after the
-    rank-uniform decision, mirroring ``CustomAllReduceV2.all_reduce_rmsnorm``.
+    per-rank pointer alignment, local contiguity, local JIT cache state, mutable
+    process-local ``dumper`` state, or per-rank Python hook dicts) so every rank
+    in ``group`` enters the exact same collective protocol. Rank-uniform SGLang
+    instrumentation (``--forward-hooks``, ``--debug-tensor-dump-output-folder``,
+    NVTX markers, ``SGLANG_DISABLE_FUSED_AR_QUANT=1``) and TP-synchronized
+    dumper/PyTorch hook state (``sync_fused_ar_fp8_hook_eligibility``) cleanly
+    disable fusion across all ranks. Local alignment/stride normalization happens
+    after the rank-uniform decision, mirroring ``CustomAllReduceV2.all_reduce_rmsnorm``.
 
     Returns ``((output_q, output_s), residual_out)`` when fused, or ``None`` to
     keep the caller's existing all-reduce + norm path.
@@ -392,7 +447,6 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
         all_reduce_residual_norm_fp8_group_quant_ue8m0,
     )
     from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-    from sglang.srt.debug_utils.dumper import dumper
     from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
         CustomAllReduceV2,
     )
@@ -430,7 +484,7 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
         or getattr(norm, "x_pad_to_multiple", 0) > 0
         or bool(obs_ctx.forward_hooks)
         or obs_ctx.debug_tensor_dump_output_folder is not None
-        or dumper.may_enable
+        or bool(getattr(norm, "_fused_ar_fp8_disabled_by_hooks", False))
         or exec_ctx.comm.enable_layerwise_nvtx_marker
         or get_fused_op_backend() is not None
         or torch.compiler.is_compiling()

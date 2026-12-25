@@ -123,14 +123,17 @@ def _tensor_byte_span(t: torch.Tensor) -> Optional[tuple[int, int]]:
     return base + min_off, base + max_off + elem
 
 
-def _tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
-    if a.device != b.device:
+def _overlaps_contiguous_span(
+    base: int, end: int, device: torch.device, other: torch.Tensor
+) -> bool:
+    if other.device != device or other.numel() == 0:
         return False
-    span_a = _tensor_byte_span(a)
-    span_b = _tensor_byte_span(b)
-    if span_a is None or span_b is None:
-        return False
-    return span_a[0] < span_b[1] and span_b[0] < span_a[1]
+    if other.is_contiguous():
+        ob = other.data_ptr()
+        oe = ob + other.numel() * other.element_size()
+        return base < oe and ob < end
+    span = _tensor_byte_span(other)
+    return span is not None and base < span[1] and span[0] < end
 
 
 def all_reduce_residual_norm_fp8_group_quant_ue8m0(
@@ -148,6 +151,11 @@ def all_reduce_residual_norm_fp8_group_quant_ue8m0(
 ) -> tuple[tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
     """Blackwell fused ``allreduce(partial) + residual -> RMSNorm -> 1x128 UE8M0 FP8 group quant``
     emitting DeepGEMM's native TMA-aligned column-major packed ``int32`` scales.
+
+    Preconditions: ``partial``, ``residual``, ``norm_weight`` (and ``residual_out``
+    when provided) must be contiguous BF16 tensors with 16-byte-aligned base
+    pointers (enforced by the CUDA launcher; SRT callers normalize unaligned
+    inputs before invoking this op).
 
     ``residual_out`` may alias ``residual`` at the exact same address/shape/stride
     (in-place update) or be disjoint. If ``residual_out`` partially overlaps
@@ -193,18 +201,27 @@ def all_reduce_residual_norm_fp8_group_quant_ue8m0(
     )
     mod = mod_2s if two_shot else mod_1s
 
-    exact_same_residual = (
-        residual_out.device == residual.device
-        and residual_out.data_ptr() == residual.data_ptr()
-        and residual_out.shape == residual.shape
-        and residual_out.stride() == residual.stride()
-        and residual_out.dtype == residual.dtype
-    )
-    needs_staging = residual_out.is_contiguous() and (
-        (_tensors_overlap(residual_out, residual) and not exact_same_residual)
-        or _tensors_overlap(residual_out, partial)
-        or _tensors_overlap(residual_out, norm_weight)
-    )
+    if residual_out.is_contiguous():
+        ro_base = residual_out.data_ptr()
+        ro_end = ro_base + residual_out.numel() * residual_out.element_size()
+        ro_dev = residual_out.device
+        same_residual = residual_out is residual or (
+            ro_dev == residual.device
+            and ro_base == residual.data_ptr()
+            and residual_out.shape == residual.shape
+            and residual_out.stride() == residual.stride()
+            and residual_out.dtype == residual.dtype
+        )
+        needs_staging = (
+            (
+                not same_residual
+                and _overlaps_contiguous_span(ro_base, ro_end, ro_dev, residual)
+            )
+            or _overlaps_contiguous_span(ro_base, ro_end, ro_dev, partial)
+            or _overlaps_contiguous_span(ro_base, ro_end, ro_dev, norm_weight)
+        )
+    else:
+        needs_staging = False
     kernel_residual_out = (
         torch.empty_like(residual_out) if needs_staging else residual_out
     )
