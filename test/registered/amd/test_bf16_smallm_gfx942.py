@@ -1,3 +1,4 @@
+import os
 import unittest
 from unittest import mock
 
@@ -42,6 +43,44 @@ class TestBf16SmallMGfx942(CustomTestCase):
 
     def setUp(self):
         torch.manual_seed(0)
+        env = mock.patch.dict(os.environ, {"SGLANG_ROCM_BF16_SMALLM_GFX942": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_default_on_mi300x_only(self):
+        self.addCleanup(B._is_mi300x.cache_clear)
+        switch = "SGLANG_ROCM_BF16_SMALLM_GFX942"
+        for (n, k), fast in B.REORDERED.items():
+            w = (torch.randn(n, k, device="cuda") * 0.02).bfloat16()
+            layer, x = _layer(w), _x(1, k, "randn")
+            method = unquant.UnquantizedLinearMethod()
+            for card, value, on in (
+                ("AMD Instinct MI300X", None, True),
+                ("AMD Instinct MI300X VF", None, True),
+                ("AMD Instinct MI325X", None, False),
+                ("AMD Instinct MI325X", "1", True),
+                ("AMD Instinct MI300X", "0", False),
+            ):
+                env = (
+                    {}
+                    if value is None
+                    else {switch: value, f"{switch}_REORDERED": value}
+                )
+                B._is_mi300x.cache_clear()
+                with (
+                    mock.patch.dict(os.environ, env),
+                    mock.patch.object(torch.cuda, "get_device_name", return_value=card),
+                    mock.patch.object(B.HipKernel, "launch", autospec=True) as launch,
+                ):
+                    if value is None:
+                        os.environ.pop(switch, None)
+                        os.environ.pop(f"{switch}_REORDERED", None)
+                    method.process_weights_after_loading(layer)
+                    method.apply(layer, x)
+                    self.assertEqual(launch.call_count, int(on), (n, k, card, value))
+                    if on:
+                        kernel = launch.call_args.args[0]
+                        self.assertIs(kernel, B._fns[(x.device.index, fast[0])])
 
     def test_bit_identical_to_default(self):
         for (n, k), table in B.SHAPES.items():

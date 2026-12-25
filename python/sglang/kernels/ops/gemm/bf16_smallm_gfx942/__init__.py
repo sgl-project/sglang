@@ -1,6 +1,7 @@
 """gfx942 BF16 GEMM for decode-sized M; bit-identical to F.linear except REORDERED."""
 
 import ctypes
+import functools
 import logging
 import os
 
@@ -39,7 +40,19 @@ class Args(ctypes.Structure):
     ]
 
 
+@functools.cache
+def _is_mi300x():
+    return "MI300X" in torch.cuda.get_device_name()
+
+
+def _on(switch):
+    value = switch.get()
+    return _is_mi300x() if value is None else value
+
+
 def max_rows(N, K):
+    if not _on(envs.SGLANG_ROCM_BF16_SMALLM_GFX942):
+        return 0
     return max(len(SHAPES.get((N, K), ())), len(REORDERED.get((N, K), ())))
 
 
@@ -51,7 +64,7 @@ def try_bf16_smallm_linear(x, weight):
     table = SHAPES.get((N, weight.shape[1]))
     if not (
         table is not None
-        and envs.SGLANG_ROCM_BF16_SMALLM_GFX942.get()
+        and _on(envs.SGLANG_ROCM_BF16_SMALLM_GFX942)
         and 1 <= M <= len(table)
         and K == weight.shape[1]
         and x.dtype == torch.bfloat16
@@ -65,7 +78,7 @@ def try_bf16_smallm_linear(x, weight):
     ):
         return None
     fast = REORDERED.get((N, K))
-    if fast and M <= len(fast) and envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED.get():
+    if fast and M <= len(fast) and _on(envs.SGLANG_ROCM_BF16_SMALLM_GFX942_REORDERED):
         table = fast
     key = (x.device.index, table[M - 1])
     fn = _fns.get(key)
