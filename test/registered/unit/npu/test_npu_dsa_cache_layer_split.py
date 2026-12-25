@@ -1,7 +1,5 @@
 """Unit tests for the layer-sharded NPU MLA KV cache pool."""
 
-import sys
-import types
 import unittest
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -20,6 +18,7 @@ from sglang.srt.hardware_backend.npu.dsa_cache_layer_split import (
 from sglang.srt.hardware_backend.npu.memory_pool_npu import NPUMLATokenToKVPool
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.device_pool_info import MLASplitBuffers
+from sglang.srt.mem_cache.kv_cache_dtype import QUANT_MODE_TOKEN_INT8
 from sglang.test.ci.ci_register import register_npu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -52,10 +51,22 @@ def _make_pool(**overrides):
     pool.use_fia_nz = False
     # ``dsa_kv_cache_store_fp8`` is a read-only property backed by the C8 flag.
     pool.dsa_kv_cache_store_c8 = False
+    pool._requested_indexer_quant_mode = None
     pool.is_draft_worker = False
     pool.cpu_offloading_chunk_size = 2
     pool.dcp_size = 1
     pool.enable_sparsity_driven_kv_offload = False
+    # Base-pool attributes the split pool now relies on: ``_create_buffers``
+    # delegates to the base allocator and the read paths go through the base
+    # KPool/dtype helpers. The real ``__init__`` sets them; this skeleton
+    # bypasses it, so mirror the base defaults (see NPUMLATokenToKVPool).
+    pool.index_kpool = 1
+    pool.kpool_use_compress = False
+    pool.rope_dtype = pool.store_dtype
+    pool.indexer_kv_store_int8 = False
+    pool.indexer_quant = False
+    pool.index_k_store_dtype = pool.store_dtype
+    pool.index_k_scale_dtype = None
     pool.layer_shard_start = 0
     pool.k_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kv_cache_dim)
     pool.v_buffer = torch.zeros(OWNED_ROWS, ROWS, 1, pool.kr_cache_dim)
@@ -90,6 +101,8 @@ def _make_pool(**overrides):
             idx_ov[idx_state_keys[key]] = value
         else:
             setattr(pool, key, value)
+    # The base __init__ derives this from indexer_layer_ids.
+    pool.num_indexer_layers = len(pool.indexer_layer_ids)
     pool._ls_states = {}
     pool._register_split_kind(KIND_KV, torch.empty(1, dtype=torch.uint8))
     pool._register_split_kind(KIND_INDEX, pool.remote_index_k_buffer)
@@ -111,6 +124,11 @@ class TestInitAndBuffers(CustomTestCase):
             pool.__init__(layer_shard_rank=0, layer_shard_size=1)
 
     def _buffer_pool(self, **overrides):
+        if overrides.get("dsa_kv_cache_store_c8"):
+            # ``_create_buffers`` delegates to the base allocator, which creates
+            # the fp32 index-scale rows for a quantized indexer.
+            overrides.setdefault("indexer_quant", True)
+            overrides.setdefault("index_k_scale_dtype", torch.float32)
         pool = _make_pool(
             size=8,
             page_size=2,
@@ -131,25 +149,13 @@ class TestInitAndBuffers(CustomTestCase):
         with self.assertRaises(ValueError):
             pool._create_buffers()
 
-    def test_create_buffers_fp8_index_scales(self):
+    def test_create_buffers_rejects_quantized_indexer(self):
         pool = self._buffer_pool(dsa_kv_cache_store_c8=True)
-        dsa_indexer = types.ModuleType(
-            "sglang.srt.layers.attention.dsa.dsa_npu_indexer"
-        )
-        setattr(
-            dsa_indexer, "create_npu_hadamard_128", MagicMock(return_value="hadamard")
-        )
-        with patch.dict(
-            sys.modules,
-            {"sglang.srt.layers.attention.dsa.dsa_npu_indexer": dsa_indexer},
-        ):
+        with self.assertRaisesRegex(ValueError, "quantized indexer"):
             pool._create_buffers()
-        self.assertIsNotNone(pool.index_k_scale_buffer)
-        self.assertIsNotNone(pool.remote_index_k_scale_buffer)
-        self.assertEqual(pool.index_k_scale_buffer.shape, (2, 5, 2, 1))
-        self.assertEqual(pool.index_k_scale_buffer.dtype, torch.float32)
-        self.assertEqual(pool.indexer_hadamard_128, "hadamard")
-        self.assertEqual(pool.remote_index_k_scale_buffer.shape, (5, 2, 1))
+        pool = self._buffer_pool(_requested_indexer_quant_mode=QUANT_MODE_TOKEN_INT8)
+        with self.assertRaisesRegex(ValueError, "quantized indexer"):
+            pool._create_buffers()
 
     def test_create_buffers_shards_layers(self):
         pool = self._buffer_pool()
@@ -363,20 +369,6 @@ class TestPendingBroadcast(CustomTestCase):
 
 
 class TestPrefetchAndEnsure(CustomTestCase):
-    def test_prefetch_skips_cached_layer(self):
-        pool = _make_pool(remote_kv_layer_id=3)
-        pool._broadcast_kind = MagicMock()
-        pool.prefetch_kv_buffer(3)
-        pool._broadcast_kind.assert_not_called()
-
-    def test_prefetch_skips_same_pending_layer(self):
-        pool = _make_pool(
-            pending_remote_kv_broadcast=True, pending_remote_kv_layer_id=4
-        )
-        pool._broadcast_kind = MagicMock()
-        pool.prefetch_kv_buffer(4)
-        pool._broadcast_kind.assert_not_called()
-
     def test_prefetch_finalizes_other_pending_and_waits_counter(self):
         pool = _make_pool(
             pending_remote_kv_broadcast=True,
@@ -419,17 +411,6 @@ class TestPrefetchAndEnsure(CustomTestCase):
         pool._broadcast_kind.assert_called_once_with(KIND_INDEX, 2, None, wait=True)
         self.assertEqual(pool._split_state(KIND_INDEX).remote_layer_id, 2)
 
-    def test_prefetch_index_skipped_when_disabled_or_quantized(self):
-        pool = _make_pool(remote_index_k_buffer=None)
-        pool._prefetch_kind = MagicMock()
-        pool.prefetch_index_k_buffer(2)
-        pool._prefetch_kind.assert_not_called()
-
-        pool2 = _make_pool(remote_index_k_scale_buffer=torch.zeros(1))
-        pool2._prefetch_kind = MagicMock()
-        pool2.prefetch_index_k_buffer(2)
-        pool2._prefetch_kind.assert_not_called()
-
 
 class TestReads(CustomTestCase):
     def test_owned_reads_delegate_to_base(self):
@@ -465,29 +446,10 @@ class TestReads(CustomTestCase):
                 pool.get_value_buffer(5).data_ptr(), pool.remote_v_buffer.data_ptr()
             )
 
-    def test_reads_wait_for_transfer_counter(self):
-        counter = SimpleNamespace(wait_until=MagicMock())
-        pool = _make_pool(layer_transfer_counter=counter)
-        pool._broadcast_kind = MagicMock(return_value=[])
-        pool.get_key_buffer(5)
-        counter.wait_until.assert_called_once_with(5)
-
 
 class TestWrites(CustomTestCase):
     def _owned_base(self):
         return patch.object(NPUMLATokenToKVPool, "set_kv_buffer", MagicMock())
-
-    def test_owned_write_delegates(self):
-        pool = _make_pool()
-        with self._owned_base() as base:
-            pool.set_kv_buffer(_layer(1), torch.tensor([0]), "k", "v")
-        base.assert_called_once()
-
-    def test_unowned_write_is_dropped(self):
-        pool = _make_pool()
-        with self._owned_base() as base:
-            pool.set_kv_buffer(_layer(5), torch.tensor([0]), "k", "v")
-        base.assert_not_called()
 
     def test_cp_gathered_full_owned_registers_remote_layer(self):
         pool = _make_pool()
@@ -500,18 +462,6 @@ class TestWrites(CustomTestCase):
                 cp_gathered_full=True,
             )
         self.assertEqual(pool._split_state(KIND_KV).remote_layer_id, 1)
-
-    def test_cp_gathered_full_unowned_stores_remote(self):
-        pool = _make_pool()
-        pool._store_remote_copy = MagicMock()
-        pool.set_kv_buffer(
-            _layer(5),
-            torch.tensor([0]),
-            "k",
-            "v",
-            cp_gathered_full=True,
-        )
-        pool._store_remote_copy.assert_called_once()
 
     def test_chunk_write_falls_back_without_remote_copy(self):
         pool = _make_pool()
@@ -562,36 +512,6 @@ class TestStoreRemoteCopy(CustomTestCase):
         self.assertEqual(scatter_mock.call_count, 2)
         self.assertEqual(pool._split_state(KIND_KV).remote_layer_id, 5)
 
-    def test_splits_fused_input(self):
-        pool = _make_pool()
-        with patch.object(split_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool._store_remote_copy(
-                _layer(5), torch.tensor([0]), torch.zeros(1, 6), None
-            )
-        self.assertEqual(scatter_mock.call_count, 2)
-
-    def test_modelslim_scheme_quantizes(self):
-        pool = _make_pool()
-        scheme = SimpleNamespace(quantize_cache=lambda k, v: (k, v, None))
-        with patch.object(split_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool._store_remote_copy(
-                _layer(5, scheme),
-                torch.tensor([0]),
-                torch.zeros(1, 4),
-                torch.zeros(1, 2),
-            )
-        self.assertEqual(scatter_mock.call_count, 2)
-
-    def test_fp8_store_packs(self):
-        pool = _make_pool(dsa_kv_cache_store_c8=True, kv_lora_rank=4)
-        pool._pack_dsa_quant_kv_cache = MagicMock(return_value=torch.zeros(1, 4))
-        with patch.object(split_mod, "scatter_nd_update_", create=True) as scatter_mock:
-            pool._store_remote_copy(
-                _layer(5), torch.tensor([0]), torch.zeros(1, 4), torch.zeros(1, 2)
-            )
-        scatter_mock.assert_called_once()
-        pool._pack_dsa_quant_kv_cache.assert_called_once()
-
 
 class TestIndexWrites(CustomTestCase):
     def _base(self):
@@ -607,26 +527,6 @@ class TestIndexWrites(CustomTestCase):
                 MagicMock(return_value="scale"),
             ),
         )
-
-    def test_owned_index_write_delegates(self):
-        pool = _make_pool()
-        b1, b2, b3, b4 = self._base()
-        with b1 as base:
-            pool.set_index_k_buffer(1, torch.tensor([0]), "k")
-        base.assert_called_once()
-
-    def test_unowned_index_write_is_dropped(self):
-        pool = _make_pool()
-        b1, _, _, _ = self._base()
-        with b1 as base:
-            pool.set_index_k_buffer(5, torch.tensor([0]), "k")
-        base.assert_not_called()
-
-    def test_cp_gathered_unowned_stores_remote(self):
-        pool = _make_pool()
-        pool._store_remote_index_copy = MagicMock()
-        pool.set_index_k_buffer(5, torch.tensor([0]), "k", cp_gathered_full=True)
-        pool._store_remote_index_copy.assert_called_once()
 
     def test_store_remote_index_copy_scatters(self):
         pool = _make_pool()

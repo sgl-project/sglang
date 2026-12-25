@@ -11,12 +11,12 @@ from sglang.multimodal_gen.runtime.disaggregation.roles import (
     RoleType,
     filter_modules_for_role,
 )
-from sglang.multimodal_gen.runtime.loader.component_loaders.adapter_loader import (
-    AdapterLoader,
-)
 from sglang.multimodal_gen.runtime.loader.component_loaders.component_loader import (
     ComponentLoader,
     PipelineComponentLoader,
+)
+from sglang.multimodal_gen.runtime.loader.component_loaders.plain_state_dict_loaders import (
+    AdapterLoader,
 )
 from sglang.multimodal_gen.runtime.loader.component_loaders.transformer_loader import (
     TransformerLoader,
@@ -227,7 +227,7 @@ class TestComponentLoaderIdentity(unittest.TestCase):
                 return_value="/resolved/decoder",
             ) as prepare_path,
             patch(
-                "sglang.multimodal_gen.runtime.utils.hf_diffusers_utils."
+                "sglang.multimodal_gen.runtime.loader.weights.hub."
                 "get_diffusers_component_config",
                 return_value={"sample_size": 32},
             ) as get_config,

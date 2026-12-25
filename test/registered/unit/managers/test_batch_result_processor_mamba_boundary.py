@@ -360,6 +360,35 @@ class TestMambaPrevTrackSeqlen(unittest.TestCase):
         batch.tree_cache.is_session_owned = lambda row: False
         return req, batch
 
+    def test_grammar_cannot_keep_a_depth_overwritten_by_verify(self):
+        with get_context().override_server_args(
+            mamba_radix_cache_strategy="extra_buffer",
+            mamba_track_interval=TRACK_INTERVAL,
+            _mamba_cache_chunk_size=TRACK_INTERVAL,
+            disable_overlap_schedule=True,
+        ):
+            req, batch = self._with_previous_checkpoint()
+            req.kv.mamba_ping_pong_track_buffer = torch.tensor([10])
+            req.kv.mamba_ping_pong_empty = [False]
+            req.kv.mamba_last_track_idx = req.kv.mamba_next_track_idx = 0
+            req.kv.mamba_last_track_seqlen = TRACK_INTERVAL
+            req.kv.mamba_prev_track_seqlen = None
+            batch.decode_tracking = DecodeTracking((0,))
+            stop = 2 * TRACK_INTERVAL
+            req.finished_reason = FINISH_LENGTH(length=1)
+            self.assertFalse(
+                settle_decode_tracking(
+                    batch.tree_cache,
+                    req,
+                    batch,
+                    0,
+                    verify=VerifyProgress(
+                        start=stop - 2, end=stop - 1, device_end=stop
+                    ),
+                )
+            )
+            self.assertIsNone(req.kv.mamba_last_track_seqlen)
+
     def test_decode_reserves_the_slot_before_finish_or_session_trim(self):
         with (
             get_context().override_server_args(
@@ -663,7 +692,7 @@ class TestMambaLazyBoundaryWithoutSlot(unittest.TestCase):
                         verify=VerifyProgress(
                             start=2 * TRACK_INTERVAL - 1,
                             end=2 * TRACK_INTERVAL,
-                            fully_committed=True,
+                            device_end=2 * TRACK_INTERVAL,
                         ),
                     )
                     self.assertEqual(checkpoint, expected)
