@@ -71,10 +71,8 @@ class TestQwen3NextMTPTopk(
 class TestQwen3NextMTPLazyV2(
     GSM8KMixin, KLDivergenceMixin, PrefixCacheBranchingMixin, DefaultServerBase
 ):
-    # extra_buffer_lazy + MTP: the pending-slot track plan
-    # (mamba_lazy_spec_prepare / _mamba_lazy_spec_confirm_crossing) replaces
-    # the per-req second ping-pong slot. Branching mixin exercises donation
-    # of lazily tracked states.
+    # Lazy MTP reserves a second position only near a possible crossing.
+    # Branching exercises donation of the checkpoint after verify accepts it.
     model = QWEN3_NEXT_MODEL
     cache_chunk_size = 64
     gsm8k_accuracy_thres = 0.93
