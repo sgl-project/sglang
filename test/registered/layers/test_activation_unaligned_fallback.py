@@ -21,6 +21,11 @@ _UNALIGNED_CASES = (
     (torch.float16, 2),
     (torch.float32, 2049),
     (torch.float32, 1),
+    # Input row is a multiple of 16 bytes, but the output row is not, so
+    # sgl_kernel vector stores fault on row 1+ with a misaligned address.
+    (torch.bfloat16, 1364),
+    (torch.float16, 1364),
+    (torch.float32, 2050),
 )
 _ALIGNED_CASES = (
     (torch.bfloat16, 512),
@@ -57,14 +62,33 @@ class TestActivationUnalignedFallback(CustomTestCase):
             torch.testing.assert_close(actual, expected, atol=atol, rtol=rtol)
 
     def test_unaligned_hidden_matches_native(self):
-        """Hidden sizes whose input row is not a multiple of 16 bytes previously
-        crashed in sgl_kernel with ValueError: pointers must be multiple of 16 bytes."""
+        """Hidden sizes whose input or output row is not a multiple of 16 bytes
+        previously crashed in sgl_kernel (ValueError or misaligned address)."""
         torch.manual_seed(0)
         for op_name, op_factory in _OPS:
             op = op_factory()
             for dtype, hidden in _UNALIGNED_CASES:
                 with self.subTest(op=op_name, dtype=dtype, hidden=hidden):
                     x = torch.randn(4, 2 * hidden, device="cuda", dtype=dtype)
+                    self._assert_cuda_matches_native(op, x, exact=True)
+
+    def test_aligned_input_row_unaligned_output_row_matches_native(self):
+        """bf16/fp16 d=1364 and fp32 d=2050 have 16-byte-aligned input rows but
+        output rows that are not; routing those shapes to sgl_kernel faults."""
+        torch.manual_seed(5)
+        cases = (
+            (torch.bfloat16, 1364),
+            (torch.float16, 1364),
+            (torch.float32, 2050),
+        )
+        for op_name, op_factory in _OPS:
+            op = op_factory()
+            for dtype, hidden in cases:
+                with self.subTest(op=op_name, dtype=dtype, hidden=hidden):
+                    x = torch.randn(4, 2 * hidden, device="cuda", dtype=dtype)
+                    out = torch.empty(4, hidden, device="cuda", dtype=dtype)
+                    self.assertEqual(x.shape[-1] * x.element_size() % 16, 0)
+                    self.assertNotEqual(out.shape[-1] * out.element_size() % 16, 0)
                     self._assert_cuda_matches_native(op, x, exact=True)
 
     def test_aligned_hidden_matches_native(self):

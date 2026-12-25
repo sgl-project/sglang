@@ -57,15 +57,19 @@ class TestJitActVectorGate(CustomTestCase):
 
 
 class TestSglKernelActAlignmentGate(CustomTestCase):
-    def test_input_row_must_be_a_multiple_of_16_bytes(self):
-        """sgl_kernel silu/gelu_*_and_mul reject rows whose byte width is not a
-        multiple of 16; those shapes must not be routed to that fallback."""
+    def test_input_and_output_rows_must_be_multiples_of_16_bytes(self):
+        """sgl_kernel silu/gelu_*_and_mul need every input and output row to be
+        a multiple of 16 bytes. An aligned input row is not enough when the
+        output row is not (bf16/fp16 d=1364, fp32 d=2050)."""
         cases = [
             (torch.bfloat16, 2050, False),
             (torch.float16, 2050, False),
             (torch.float16, 2, False),
             (torch.float32, 2049, False),
             (torch.float32, 1, False),
+            (torch.bfloat16, 1364, False),
+            (torch.float16, 1364, False),
+            (torch.float32, 2050, False),
             (torch.bfloat16, 1368, True),
             (torch.bfloat16, 8, True),
             (torch.float32, 4, True),
@@ -76,6 +80,28 @@ class TestSglKernelActAlignmentGate(CustomTestCase):
                 x = torch.randn(2, 2 * hidden, dtype=dtype)
                 out = torch.empty(2, hidden, dtype=dtype)
                 self.assertEqual(activation._sgl_kernel_act_supported(x, out), expected)
+
+    def test_aligned_input_row_with_unaligned_output_row_is_rejected(self):
+        """bf16/fp16 d=1364 and fp32 d=2050 keep the input row 16-byte aligned
+        while the output row is not; sgl_kernel then faults on later rows."""
+        cases = [
+            (torch.bfloat16, 1364),
+            (torch.float16, 1364),
+            (torch.float32, 2050),
+        ]
+        for dtype, hidden in cases:
+            with self.subTest(dtype=dtype, hidden=hidden):
+                x = torch.randn(4, 2 * hidden, dtype=dtype)
+                out = torch.empty(4, hidden, dtype=dtype)
+                self.assertEqual(
+                    x.shape[-1] * x.element_size() % 16,
+                    0,
+                )
+                self.assertNotEqual(
+                    out.shape[-1] * out.element_size() % 16,
+                    0,
+                )
+                self.assertFalse(activation._sgl_kernel_act_supported(x, out))
 
     def test_unaligned_offset_view_is_not_kernel_ready(self):
         """A contiguous slice can still start at a non-16-byte address, which

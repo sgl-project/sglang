@@ -89,12 +89,15 @@ def _act_and_mul_kernel_ready(input: torch.Tensor, out: torch.Tensor) -> bool:
 
 def _sgl_kernel_act_supported(input: torch.Tensor, out: torch.Tensor) -> bool:
     # sgl_kernel Python wrappers raise ValueError unless the full input row is
-    # a multiple of 16 bytes (sgl_kernel/elementwise.py). Combined with the
-    # pointer/contiguity checks above, this matches every precondition those
-    # kernels enforce before launch.
+    # a multiple of 16 bytes (sgl_kernel/elementwise.py). Vectorized 16-byte
+    # stores also require every output row to be 16-byte aligned: an aligned
+    # base pointer is not enough when out.shape[-1] * itemsize % 16 != 0
+    # (e.g. bf16/fp16 d=1364, fp32 d=2050). Checking the output row is the
+    # stronger condition and keeps every input row aligned as well.
     return (
         _act_and_mul_kernel_ready(input, out)
-        and input.shape[-1] * input.dtype.itemsize % _ACT_AND_MUL_ALIGN_BYTES == 0
+        and input.shape[-1] * input.element_size() % _ACT_AND_MUL_ALIGN_BYTES == 0
+        and out.shape[-1] * out.element_size() % _ACT_AND_MUL_ALIGN_BYTES == 0
     )
 
 
