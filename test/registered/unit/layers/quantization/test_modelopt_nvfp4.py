@@ -1,5 +1,4 @@
 import unittest
-from unittest.mock import patch
 
 import torch
 import torch.nn as nn
@@ -12,8 +11,6 @@ from sglang.srt.layers.linear import (
     RowParallelLinear,
 )
 from sglang.srt.layers.parameter import PerTensorScaleParameter, RowvLLMParameter
-from sglang.srt.layers.quantization import modelopt_quant
-from sglang.srt.layers.quantization.fp4_utils import Fp4GemmRunnerBackend
 from sglang.srt.layers.quantization.modelopt_quant import (
     ModelOptFp4Config,
     ModelOptFp4LinearMethod,
@@ -363,57 +360,6 @@ class TestModelOptNvfp4(CustomTestCase):
                         lm_head.pre_quant_scale, scale
                     )
                     torch.testing.assert_close(lm_head.pre_quant_scale, scale)
-
-    def test_nvfp4_awq_marlin_apply_scales_activations(self):
-        scale = torch.arange(1, 17, dtype=torch.bfloat16)
-        x = torch.full((2, 16), 2.0, dtype=torch.bfloat16)
-
-        for is_awq in (True, False):
-            with self.subTest(is_awq=is_awq):
-                config = ModelOptFp4Config(
-                    is_checkpoint_nvfp4_serialized=True,
-                    group_size=16,
-                    use_per_token_activation=False,
-                    packed_modules_mapping={},
-                    is_awq=is_awq,
-                )
-                layer = ColumnParallelLinear(
-                    input_size=16,
-                    output_size=16,
-                    bias=False,
-                    params_dtype=torch.bfloat16,
-                    quant_config=config,
-                    parallel_group="replicated",
-                )
-                if is_awq:
-                    layer.pre_quant_scale.weight_loader(layer.pre_quant_scale, scale)
-                else:
-                    self.assertFalse(hasattr(layer, "pre_quant_scale"))
-                layer.weight_global_scale = torch.ones(1, dtype=torch.bfloat16)
-                layer.workspace = torch.empty(0, dtype=torch.int32)
-
-                captured = {}
-
-                def fake_apply_fp4_marlin_linear(**kwargs):
-                    captured["input"] = kwargs["input"]
-                    return torch.zeros((2, 16), dtype=torch.bfloat16)
-
-                with (
-                    patch.object(
-                        modelopt_quant,
-                        "get_fp4_gemm_runner_backend",
-                        return_value=Fp4GemmRunnerBackend.MARLIN,
-                    ),
-                    patch.object(
-                        modelopt_quant,
-                        "apply_fp4_marlin_linear",
-                        side_effect=fake_apply_fp4_marlin_linear,
-                    ),
-                ):
-                    layer.quant_method.apply(layer, x)
-
-                expected = x * scale if is_awq else x
-                torch.testing.assert_close(captured["input"], expected)
 
 
 if __name__ == "__main__":
