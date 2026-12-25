@@ -39,6 +39,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     MOSSImageBeforeDenoisingStage,
     MOSSImageDenoisingStage,
 )
+from sglang.multimodal_gen.runtime.platforms import current_platform
 
 
 @pytest.fixture(autouse=True)
@@ -1164,7 +1165,6 @@ def test_pipeline_auto_uses_supported_encoder_offload(
 ):
     from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
     from sglang.multimodal_gen.runtime.pipelines.moss_image import MOSSImagePipeline
-    from sglang.multimodal_gen.runtime.platforms import current_platform
     from sglang.multimodal_gen.runtime.server_args import ServerArgs
 
     for name, value in {
@@ -1283,7 +1283,10 @@ def test_warmup_resolution_aligns_to_the_patch_grid():
     assert [(r.width, r.height) for r in reqs] == [(1920, 1072)]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform.is_cuda()),
+    reason="requires NVIDIA CUDA",
+)
 @torch.inference_mode()
 def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
     from unittest.mock import patch
@@ -1364,7 +1367,10 @@ def test_cuda_moss_fusions_bit_exact_and_unsupported_fallback():
         assert not can_defer_moss_gated_residual(res, upd, gate)
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and current_platform.is_cuda()),
+    reason="requires NVIDIA CUDA",
+)
 @torch.inference_mode()
 def test_cuda_dim3072_model_fusions_paired_cfg_hooks_and_mismatch_fallback(monkeypatch):
     from sglang.kernels.ops.diffusion import BitExactFusionGate
