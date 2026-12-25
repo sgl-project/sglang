@@ -71,6 +71,11 @@ from sglang.srt.layers.attention.dsa.utils import (
     is_dsa_enable_prefill_cp,
 )
 from sglang.srt.layers.cp.base import CPAttentionBackendKind, get_cp_strategy
+from sglang.srt.layers.cp.zigzag import (
+    ZigzagContextParallelMetadata,
+    ZigzagCPStrategy,
+    get_zigzag_extend_metadata,
+)
 from sglang.srt.layers.dcp.comm import all_gather_kv_cache_for_dcp
 from sglang.srt.layers.dcp.layout import (
     DcpPackedReadPlan,
@@ -100,6 +105,7 @@ from sglang.srt.utils import (
     get_bool_env_var,
     next_power_of_2,
 )
+from sglang.srt.utils.device import async_h2d
 
 if TYPE_CHECKING:
     from sglang.srt.hardware_backend.npu.sparsity_driven_kv_offload.fused_lim import (
@@ -179,6 +185,8 @@ class ForwardMetadata:
     # CPU mirror of actual_seq_lengths_q_pa for host-side padding trims.
     actual_seq_lengths_q_pa_cpu: Optional[torch.Tensor] = None
     actual_seq_lengths_kv: Optional[torch.Tensor] = None
+    # Valid local Q rows when the physical PCP shard has trailing padding.
+    cp_query_num_tokens: Optional[int] = None
     seqused_q: Optional[torch.Tensor] = None  # Valid query counts; padding is 0.
     flash_mla_metadata: Optional[torch.Tensor] = None
     dcp_mtp_attn_mask: Optional[torch.Tensor] = None
@@ -447,8 +455,7 @@ class AscendAttnBackend(AttentionBackend):
                 model_runner.token_to_kv_pool,
                 modelslim_cache_layout,
             )
-        # Only DSA models (GLM-5.2, DeepSeek-V3-DSA, ...) consume the per-token DSA
-        # CP metadata built by prepare_dsa_cp_metadata; V4 keeps its own variant.
+        # DSA uses prepare_dsa_cp_metadata. V4 keeps its own variant.
         self.use_dsa = is_deepseek_dsa(model_runner.model_config.hf_config)
         parallel = get_parallel()
         # Draft KV remains replicated even when the target uses DCP.
@@ -685,6 +692,34 @@ class AscendAttnBackend(AttentionBackend):
             self.dllm_block_size = self.dllm_config.block_size
 
         self.attn_cp_size = get_parallel().attn_cp_size
+        self.glm_zigzag_cp = self._init_glm_zigzag_cp(
+            model_runner.model_config.hf_config
+        )
+
+    def _init_glm_zigzag_cp(self, hf_config) -> Optional[ZigzagCPStrategy]:
+        # The runner checks can_apply before it asks us for forward metadata.
+        # The native NextN head also runs ordinary EXTEND. Check the group's
+        # DCP setting since draft KV itself is always replicated.
+        cache_dtypes = (torch.int8, torch.bfloat16)
+        index_dtype = getattr(self.token_to_kv_pool, "index_k_store_dtype", None)
+        if (
+            self.attn_cp_size <= 1
+            or not self.use_dsa
+            or get_parallel().dcp_enabled
+            or not is_glm_moe_dsa(hf_config)
+            or (
+                self.is_draft_worker
+                and hf_config.architectures[0] != "GlmMoeDsaForCausalLMNextN"
+            )
+            or self.kv_cache_dtype not in cache_dtypes
+            or index_dtype not in cache_dtypes
+        ):
+            return None
+        strategy = get_cp_strategy()
+        if not isinstance(strategy, ZigzagCPStrategy) or strategy.cp_kv_sharded:
+            return None
+        strategy.allow_short_requests()
+        return strategy
 
     def _init_dspark_ragged_verify(self, model_runner: ModelRunner) -> None:
         hf_config = model_runner.model_config.hf_config
@@ -2244,14 +2279,44 @@ class AscendAttnBackend(AttentionBackend):
         attn_output = attn_output.view(-1, num_heads * head_size)
         return attn_output
 
+    def _prepare_glm_zigzag_metadata(self, meta: ZigzagContextParallelMetadata) -> None:
+        from sglang.srt.hardware_backend.npu.moe.zigzag import ZigzagMoERows
+
+        fm = self.forward_metadata
+        # Zero-length segments repeat the previous cumulative Q end. Select
+        # the original nonempty slots, keeping all prev blocks before all next.
+        lengths = meta.actual_seq_q_prev_list + meta.actual_seq_q_next_list
+        segments = async_h2d(
+            [i for i, n in enumerate(lengths) if n],
+            dtype=torch.int32,
+            device=fm.block_tables.device,
+        )
+        fm.block_tables = fm.block_tables.index_select(0, segments % meta.bs)
+        fm.actual_seq_lengths_q = meta.cu_seqlens_q_combined_tensor[1:].index_select(
+            0, segments
+        )
+        fm.actual_seq_lengths_kv = meta.kv_len_combined_tensor.index_select(0, segments)
+        fm.cp_query_num_tokens = meta.total_q_prev_tokens + meta.total_q_next_tokens
+        assert fm.cp_query_num_tokens > 0
+        meta.npu_zigzag_cp = self.glm_zigzag_cp
+        if get_parallel().attn_tp_size == 1:
+            ZigzagMoERows.prepare(meta, fm.actual_seq_lengths_q)
+
     def prepare_dsa_cp_metadata(self, forward_batch: ForwardBatch) -> None:
-        if getattr(forward_batch, "dsa_cp_metadata_prepared", False):
-            return
-        if not self.use_dsa:
-            return
-        if getattr(forward_batch, "attn_cp_metadata", None) is None:
+        meta = getattr(forward_batch, "attn_cp_metadata", None)
+        if not self.use_dsa or meta is None:
             return
         if not forward_batch.forward_mode.is_context_parallel_extend():
+            return
+        # Replanning replaces the request-level page table, even on a reused
+        # batch. Check the lengths on the current plan before expanding it.
+        if self.forward_metadata.actual_seq_lengths_kv is not None:
+            return
+        if (
+            get_zigzag_extend_metadata(forward_batch) is not None
+            and getattr(self, "glm_zigzag_cp", None) is not None
+        ):
+            self._prepare_glm_zigzag_metadata(meta)
             return
 
         strategy = get_cp_strategy()
@@ -2262,6 +2327,8 @@ class AscendAttnBackend(AttentionBackend):
         global_positions = forward_batch.positions
         if global_positions is None:
             return
+        if global_positions is getattr(forward_batch, "dsa_cp_local_positions", None):
+            global_positions = forward_batch.dsa_cp_global_positions
 
         device = global_positions.device
         num_tokens = int(global_positions.shape[0])
@@ -2281,9 +2348,8 @@ class AscendAttnBackend(AttentionBackend):
             local_positions, forward_batch.attn_cp_metadata, dim=0
         )
 
-        # Per-token request ids for the local rows: the Ascend paged-attention
-        # operators consume per-token block-table rows under CP (same
-        # convention as prepare_dsv4_cp_metadata).
+        # Interleaved queries have gaps. Keep the per-token representation
+        # for them and for backends that have not opted into segmented reads.
         extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
         if extend_lens is None:
             seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
@@ -2351,9 +2417,11 @@ class AscendAttnBackend(AttentionBackend):
         ).clamp(min=1)
 
         forward_batch.dsa_cp_local_positions = local_positions
-        # Keep forward_batch.positions aligned with the rank-local shard so any
-        # downstream reader sees the local rows (parity with the model hook).
-        forward_batch.positions = local_positions
+        # Interleave consumers also read local positions from the batch.
+        # Retain the source for a new plan on the same batch.
+        if not isinstance(meta, ZigzagContextParallelMetadata):
+            forward_batch.dsa_cp_global_positions = global_positions
+            forward_batch.positions = local_positions
         forward_batch.dsa_cp_metadata_prepared = True
 
     def do_cp_balance_attn(
@@ -2706,7 +2774,7 @@ class AscendAttnBackend(AttentionBackend):
                 actual_seq_lengths_kv,
             )
             logical_rows = getattr(self.forward_metadata, "cp_query_num_tokens", None)
-            if logical_rows is not None:
+            if logical_rows is not None and logical_rows < attn_out.shape[0]:
                 # All-masked physical PCP rows can produce NaNs. They must
                 # not reach the output projection or subsequent reductions.
                 attn_out[logical_rows:].zero_()

@@ -1690,6 +1690,10 @@ class ModelRunner:
         )
 
     def init_indexer_capturer(self):
+        # Ascend NextN runs in the target process and has its own MTP seed.
+        # Leave the target's diagnostic buffer installed across draft init.
+        if _is_npu and self.is_draft_worker:
+            return
         set_global_indexer_capturer(
             create_indexer_capturer(
                 model_config=self.model_config,
@@ -2407,7 +2411,10 @@ class ModelRunner:
                 cuda_graph_batch=getattr(self.decode_cuda_graph_runner, "bs", None),
             )
 
-        if (indexer_capturer := get_global_indexer_capturer()) is not None:
+        if (
+            not (_is_npu and self.is_draft_worker)
+            and (indexer_capturer := get_global_indexer_capturer()) is not None
+        ):
             output.indexer_topk_output = indexer_capturer.on_forward_end(
                 forward_batch=forward_batch,
                 can_run_graph=output.can_run_graph,

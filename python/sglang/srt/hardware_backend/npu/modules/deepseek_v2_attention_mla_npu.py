@@ -586,11 +586,19 @@ def forward_dsa_prepare_npu(
             )
     else:
         topk_indices = prev_topk_indices
+        if dsa_use_prefill_cp(forward_batch):
+            backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+            if getattr(backend, "glm_zigzag_cp", None) is not None:
+                backend.prepare_dsa_cp_metadata(forward_batch)
 
     if partial and not replicate:
         q_nope_out, q_pe = dcp_comm.all_gather_q_for_mla_decode(q_nope_out, q_pe)
 
-    topk_indices = maybe_capture_indexer_topk(m.layer_id, topk_indices)
+    backend = get_mla_dcp_backend(forward_context.get_attn_backend())
+    if not backend.is_draft_worker:
+        maybe_capture_indexer_topk(
+            m.layer_id, topk_indices, forward_batch=forward_batch
+        )
 
     return (
         q_pe,
