@@ -86,9 +86,6 @@ class SlotGuard:
         # can arrive several evictions after the key was unpublished.
         self._pending_release_by_pool: dict[PoolName, set[int]] = defaultdict(set)
         self._in_eviction = False
-        # An eviction naming a republished key may target its old slot.
-        # Keep the replacement visible until its own physical free arrives.
-        self._replacement_slots: set[tuple] = set()
 
     def _remove_owner(self, key: str, name: PoolName, slot: tuple) -> None:
         pool, pid = slot
@@ -96,7 +93,6 @@ class SlotGuard:
         owners.remove((key, name))
         if not owners:
             del self.by_slot[slot]
-            self._replacement_slots.discard(slot)
             self.tracked_by_pool[pool] -= 1
             if self.refs[slot]:
                 self.resident_pinned_slots_by_pool[pool] -= 1
@@ -106,15 +102,23 @@ class SlotGuard:
             self._pending_release_by_pool[pool].discard(pid)
 
     def publish(self, entries) -> None:
-        changed = set()
         with self.lock:
+            # Validate the whole batch before changing the catalog or notifying peers.
+            updates = {}
             for pool, key, row, slot in entries:
-                if slot in self.deferred:
-                    continue
-                previous = self.catalog[key].get(pool)
+                previous = updates.get((key, pool))
+                if previous is None:
+                    previous = self.catalog.get(key, {}).get(pool)
                 if previous is not None and previous[1] != slot:
-                    self._remove_owner(key, pool, previous[1])
-                    self._replacement_slots.add(slot)
+                    raise RuntimeError(
+                        f"Cannot move published {key=} {pool=} from {previous[1]} "
+                        f"to {slot} before eviction"
+                    )
+                if slot not in self.deferred:
+                    updates[key, pool] = (row, slot)
+
+            changed = set()
+            for (key, pool), (row, slot) in updates.items():
                 self.catalog[key][pool] = (row, slot)
                 if slot not in self.by_slot:
                     self.tracked_by_pool[slot[0]] += 1
@@ -206,13 +210,9 @@ class SlotGuard:
                 records = self.catalog.pop(key, None)
                 if not records:
                     continue
-                for name, (row, slot) in records.items():
-                    if slot in self._replacement_slots:
-                        self.catalog[key][name] = (row, slot)
-                        self._pending_release_by_pool[slot[0]].add(slot[1])
-                    else:
-                        self._remove_owner(key, name, slot)
-                        changes.add(key)
+                for name, (_, slot) in records.items():
+                    self._remove_owner(key, name, slot)
+                changes.add(key)
             if changes:
                 self.on_change(changes)
         was_in_eviction = self._in_eviction
@@ -225,7 +225,6 @@ class SlotGuard:
     def _unpublish_slot(self, slot: tuple, changes: set[str]) -> None:
         pool, pid = slot
         self._pending_release_by_pool[pool].discard(pid)
-        self._replacement_slots.discard(slot)
         owners = self.by_slot.pop(slot, None)
         if not owners:
             return
@@ -344,7 +343,6 @@ class SlotGuard:
                 self.tracked_by_pool.clear()
                 self.resident_pinned_slots_by_pool.clear()
                 self._pending_release_by_pool.clear()
-                self._replacement_slots.clear()
                 self.on_change(old_keys)
                 return
             if self.pinned_slots_by_pool[pool]:

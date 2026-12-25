@@ -885,70 +885,63 @@ class TestEvictionScope(CustomTestCase):
         self.assertTrue(torch.equal(self.released[1], torch.tensor([2])))
         self._assert_slot_guard_invariants(guard, PoolName.KV)
 
-    def test_old_free_preserves_republished_slot(self):
-        """An old free must protect its reader and leave the replacement usable."""
+    def test_publication_rejects_slot_changes_before_eviction(self):
+        """A conflicting placement must leave the entire publication unapplied."""
         pool = PoolName.KV
         guard = self._guard(num_slots=1)
-        guard.pin("old", 15.0, {pool: ["k0"]})
-        guard.publish([(pool, "k0", 10, (pool, 10))])
+        guard.pin("reader", 15.0, {pool: ["k0"]})
+        for key in ("k0", "k1"):
+            with self.assertRaisesRegex(RuntimeError, "before eviction"):
+                guard.publish([(pool, "k1", 1, (pool, 1)), (pool, key, 2, (pool, 2))])
+            self.assertNotIn("k1", guard.catalog)
+        self.assertEqual(guard.pin("next", 15.0, {pool: ["k0"]}), {pool: [0]})
         self._assert_slot_guard_invariants(guard, pool)
-        with guard.eviction_scope(["k0"]):
-            guard.release(pool, [torch.tensor([0])], {})
-        self.assertFalse(self.released)
+
+    def test_delayed_free_after_reinsertion_preserves_both_readers(self):
+        """An old grouped free must leave the reinserted page available to peers."""
+        pool = PoolName.KV
+        guard = self._guard(num_slots=2)
+        guard.pin("old", 15.0, {pool: ["k0"]})
+        with guard.eviction_scope(["k0", "k1"]):
+            guard.release(pool, [torch.tensor([1])], {})
+        self.assertFalse(guard.catalog)
+        guard.publish([(pool, "k0", 10, (pool, 10))])
+        guard.release(pool, [torch.tensor([0])], {})
         self.assertEqual(guard.pin("new", 15.0, {pool: ["k0"]}), {pool: [10]})
+        self.assertEqual([b.tolist() for b in self.released], [[1]])
         guard.unpin("old", 15.0)
         guard.drain()
-        self.assertEqual([b.tolist() for b in self.released], [[0]])
+        self.assertEqual([b.tolist() for b in self.released], [[1], [0]])
         self._assert_slot_guard_invariants(guard, pool)
 
         with guard.eviction_scope(["k0"]):
             guard.release(pool, [torch.tensor([10])], {})
         self.assertFalse(guard.catalog)
-        self.assertEqual([b.tolist() for b in self.released], [[0]])
+        self.assertEqual([b.tolist() for b in self.released], [[1], [0]])
         guard.unpin("new", 15.0)
         guard.drain()
-        self.assertEqual([b.tolist() for b in self.released], [[0], [10]])
-        self._assert_slot_guard_invariants(guard, pool)
+        self.assertEqual([b.tolist() for b in self.released], [[1], [0], [10]])
 
-    def test_displaced_pin_follows_physical_free_across_evictions(self):
-        """A displaced reader can finish before or after a later batch frees its slot."""
-        pool = PoolName.MAMBA
-        guard = self._guard(num_slots=3, pool=pool)
-        for i in (0, 1):
-            guard.pin(f"old-{i}", 15.0, {pool: [f"k{i}"]})
-            guard.publish([(pool, f"k{i}", 10 + i, (pool, 10 + i))])
-        self.assertEqual(guard.pinned_slots_by_pool[pool], 2)
-        self.assertEqual(guard.resident_pinned_slots_by_pool[pool], 0)
-
-        with guard.eviction_scope(["k2"]):
-            guard.release(pool, [torch.tensor([2])], {})
-        guard.unpin("old-0", 15.0)
-        guard.drain()
-        self.assertEqual([b.tolist() for b in self.released], [[2]])
-        with guard.eviction_scope([]):
-            guard.release(pool, [torch.tensor([0, 1])], {})
-        self.assertEqual([b.tolist() for b in self.released], [[2], [0]])
-        guard.unpin("old-1", 15.0)
-        guard.drain()
-        self.assertEqual([b.tolist() for b in self.released], [[2], [0], [1]])
-        self.assertEqual(guard.restorable(["k0", "k1"], {pool}, set())[0], 2)
-        self._assert_slot_guard_invariants(guard, pool)
-
-    def test_mamba_replacement_preserves_kv_pin(self):
-        """Replacing one pool must not hide a leased slot in another pool."""
+    def test_mamba_reinsertion_refreshes_same_kv_slot(self):
+        """Rebuilding a checkpoint preserves the leased KV page and old state."""
         kv, state = PoolName.KV, PoolName.MAMBA
         guard = self._guard(num_slots=1)
+        guard.releasers[state] = guard.releasers[kv]
         guard.publish([(state, "k0", 5, (state, 5))])
-        guard.pin("reader", 15.0, {kv: ["k0"]})
+        guard.pin("reader", 15.0, {kv: ["k0"], state: ["k0"]})
+        guard.release(state, [torch.tensor([5])], {})
+        self.assertEqual(guard.catalog["k0"], {kv: (0, (kv, 0))})
         guard.publish([(kv, "k0", 0, (kv, 0)), (state, "k0", 7, (state, 7))])
-        self._assert_slot_guard_invariants(guard, kv)
-        with guard.eviction_scope(["k0"]):
-            guard.release(kv, [torch.tensor([0])], {})
+        self.assertEqual(
+            guard.pin("next", 15.0, {kv: ["k0"], state: ["k0"]}),
+            {kv: [0], state: [7]},
+        )
         self.assertFalse(self.released)
-        self.assertEqual(guard.catalog["k0"], {state: (7, (state, 7))})
         guard.unpin("reader", 15.0)
         guard.drain()
-        self.assertEqual([b.tolist() for b in self.released], [[0]])
+        self.assertEqual([b.tolist() for b in self.released], [[5]])
+        for pool in (kv, state):
+            self._assert_slot_guard_invariants(guard, pool)
 
     def test_linker_eviction_scope_reaches_the_slot_guard(self):
         peer_tier = MagicMock()
