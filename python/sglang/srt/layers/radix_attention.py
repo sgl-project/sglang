@@ -192,6 +192,99 @@ class RadixAttention(nn.Module):
         # Shared KV cache does not make two decoder layers the same graph layer.
         return self.layer_id if self._graph_layer_id is None else self._graph_layer_id
 
+    def _resolve_bf16_fused_kv_arg(
+        self,
+        q: torch.Tensor,
+        k_3d: torch.Tensor,
+        v: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        batch_size: int,
+    ):
+        """Return a validated FusedSetKVBufferArg for 3-in-1 QKNorm+RoPE+KV store, or None."""
+        from sglang.kernels.ops.attention.rope import FusedSetKVBufferArg
+        from sglang.srt.layers.attention.fused_set_kv_buffer import (
+            create_fused_set_kv_buffer_arg,
+        )
+
+        kv_heads = k_3d.shape[1]
+        kv_dim = kv_heads * self.head_dim
+        if (
+            self.rope_output_dtype is not None
+            or getattr(forward_batch, "out_cache_loc", None) is None
+            or v is None
+            or v.dtype != q.dtype
+            or v.device != q.device
+            or self.tp_k_head_num != kv_heads
+            or self.tp_v_head_num != kv_heads
+            or self.qk_head_dim != self.head_dim
+            or self.v_head_dim != self.head_dim
+            or v.shape
+            not in ((batch_size, kv_dim), (batch_size, kv_heads, self.head_dim))
+            or v.stride(-1) != 1
+            or (v.ndim == 3 and v.stride(-2) != self.head_dim)
+        ):
+            return None
+
+        # Inspect raw per-layer KV buffers before flattening so 4D HND
+        # (including page_size=1), 5D, non-NHD, or dtype-mismatched pools
+        # cleanly fall back to 2-in-1 QKNorm+RoPE with save_kv_cache=True.
+        backend = get_attn_backend()
+        pool = getattr(backend, "token_to_kv_pool", None)
+        if pool is None:
+            resolve = getattr(backend, "resolve", None)
+            if resolve is not None:
+                pool = getattr(
+                    resolve(forward_batch.forward_mode), "token_to_kv_pool", None
+                )
+        if pool is not None:
+            if getattr(pool, "use_hnd", False) or getattr(
+                pool, "kv_cache_layout", None
+            ) not in (None, "nhd"):
+                return None
+            layer_router = getattr(pool, "layer_router", None)
+            if layer_router is not None:
+                kv = layer_router.read(self.layer_id)
+                raw_k, raw_v = kv.key(), kv.value()
+                if raw_k.shape != raw_v.shape or raw_k.stride() != raw_v.stride():
+                    return None
+                for buf in (raw_k, raw_v):
+                    if buf.dtype != q.dtype or buf.device != q.device:
+                        return None
+                    if buf.ndim == 3:
+                        if (
+                            buf.shape[1:] != (kv_heads, self.head_dim)
+                            or buf.stride(2) != 1
+                            or (kv_heads > 1 and buf.stride(1) != self.head_dim)
+                        ):
+                            return None
+                    elif buf.ndim == 2:
+                        if buf.shape[1] != kv_dim or buf.stride(1) != 1:
+                            return None
+                    else:
+                        return None
+
+        fused_arg = create_fused_set_kv_buffer_arg(v, self, forward_batch)
+        if (
+            not isinstance(fused_arg, FusedSetKVBufferArg)
+            or fused_arg.k_buffer.ndim != 2
+            or fused_arg.v_buffer.ndim != 2
+            or fused_arg.k_buffer.shape != fused_arg.v_buffer.shape
+            or fused_arg.k_buffer.stride() != fused_arg.v_buffer.stride()
+            or fused_arg.k_buffer.shape[1] != kv_dim
+            or fused_arg.k_buffer.stride(-1) != 1
+            or fused_arg.k_buffer.dtype != q.dtype
+            or fused_arg.v_buffer.dtype != q.dtype
+            or fused_arg.k_buffer.device != q.device
+            or fused_arg.v_buffer.device != q.device
+            or fused_arg.cache_loc is None
+            or fused_arg.cache_loc.shape != (batch_size,)
+            or not fused_arg.cache_loc.is_contiguous()
+            or fused_arg.cache_loc.dtype not in (torch.int32, torch.int64)
+            or fused_arg.cache_loc.device != q.device
+        ):
+            return None
+        return fused_arg
+
     def forward(
         self,
         q,
@@ -215,7 +308,6 @@ class RadixAttention(nn.Module):
                 and save_kv_cache
                 and self.k_scale is None
                 and self.v_scale is None
-                and forward_batch.out_cache_loc is not None
                 and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                 and enable_fused_set_kv_buffer(forward_batch)
             )
@@ -237,10 +329,14 @@ class RadixAttention(nn.Module):
                     batch_size = positions.size(0)
                     q_3d = q.view(batch_size, -1, self.head_dim)
                     k_3d = k.view(batch_size, -1, self.head_dim)
-                    if can_fuse_kv and v is not None and v.dtype == q.dtype:
-                        fused_arg = create_fused_set_kv_buffer_arg(
-                            v, self, forward_batch
+                    fused_arg = (
+                        self._resolve_bf16_fused_kv_arg(
+                            q, k_3d, v, forward_batch, batch_size
                         )
+                        if can_fuse_kv
+                        else None
+                    )
+                    if fused_arg is not None:
                         apply_qknorm_rope_inplace_with_kvcache(
                             q_3d,
                             k_3d,
@@ -267,7 +363,8 @@ class RadixAttention(nn.Module):
                             and v is not None
                             and v.dtype == q.dtype
                             and getattr(forward_batch, "dcp_kv_mask", None) is None
-                            and forward_batch.out_cache_loc is not None
+                            and getattr(forward_batch, "out_cache_loc", None)
+                            is not None
                             and self.rotary_emb.can_fuse_kv_store(self.head_dim)
                             and not (
                                 forward_batch.forward_mode.is_extend()

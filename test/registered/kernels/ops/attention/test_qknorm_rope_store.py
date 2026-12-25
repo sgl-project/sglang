@@ -662,5 +662,156 @@ def test_radix_attention_fp8_skips_padded_extend():
     assert called_real_rows == [(5, True, torch.bfloat16)]
 
 
+@pytest.mark.parametrize(
+    "q_dtype, kv_shape, use_hnd, kv_cache_layout, expect_fused",
+    [
+        (torch.bfloat16, (20, 4, 64, 128), True, "hnd", False),
+        (torch.float16, (64, 4, 128), False, "nhd", False),
+        (torch.bfloat16, (64, 4, 128), False, "nhd", True),
+    ],
+)
+def test_radix_attention_bf16_layout_and_dtype_dispatch(
+    q_dtype: torch.dtype,
+    kv_shape: tuple[int, ...],
+    use_hnd: bool,
+    kv_cache_layout: str,
+    expect_fused: bool,
+):
+    """4D HND and mixed FP16/BF16 must fall back to 2-in-1; 3D NHD BF16 uses 3-in-1."""
+    from sglang.kernels.ops.attention import qknorm_rope_store as qrs
+    from sglang.srt.layers import radix_attention as ra_mod
+    from sglang.srt.layers.attention import fused_set_kv_buffer as fskb
+    from sglang.srt.layers.layernorm import RMSNorm
+    from sglang.srt.layers.radix_attention import RadixAttention
+    from sglang.srt.layers.rotary_embedding import get_rope
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    T, nq, nk, D = 8, 8, 4, 128
+    rope = get_rope(D, rotary_dim=D, max_position=1024, base=1000000).cuda()
+    qn = RMSNorm(D, eps=1e-6).to(device="cuda", dtype=q_dtype)
+    kn = RMSNorm(D, eps=1e-6).to(device="cuda", dtype=q_dtype)
+    attn = RadixAttention(
+        nq, D, D**-0.5, nk, layer_id=0, rotary_emb=rope, q_norm=qn, k_norm=kn
+    )
+
+    qkv = torch.randn(T, (nq + 2 * nk) * D, device="cuda", dtype=q_dtype)
+    q, k, v = qkv.split([nq * D, nk * D, nk * D], dim=-1)
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+    loc = torch.arange(T, device="cuda", dtype=torch.int64)
+    k_buf = torch.zeros(kv_shape, device="cuda", dtype=torch.bfloat16)
+    v_buf = torch.zeros_like(k_buf)
+
+    layer_kv = SimpleNamespace(key=lambda: k_buf, value=lambda: v_buf)
+    router = SimpleNamespace(
+        sub_pool=lambda _name: None,
+        read=lambda _layer_id: layer_kv,
+    )
+    pool = SimpleNamespace(
+        dtype=torch.bfloat16,
+        use_hnd=use_hnd,
+        kv_cache_layout=kv_cache_layout,
+        layer_router=router,
+    )
+    recorded_save_kv = []
+
+    class DummyBackend:
+        def __init__(self, kv_pool):
+            self.token_to_kv_pool = kv_pool
+
+        def forward(self, q_in, k_in, v_in, layer, forward_batch, save_kv_cache, **kw):
+            recorded_save_kv.append(save_kv_cache)
+            return q_in.reshape(T, nq * D)
+
+    fb = SimpleNamespace(forward_mode=ForwardMode.DECODE, out_cache_loc=loc)
+
+    with (
+        patch.object(
+            fskb, "get_parallel", return_value=SimpleNamespace(dcp_enabled=False)
+        ),
+        patch.object(fskb, "is_cp_active", return_value=False),
+        patch.object(fskb, "get_token_to_kv_pool", return_value=pool),
+        patch.object(fskb, "get_kv_layers", return_value=router),
+        patch.object(ra_mod, "get_attn_backend", return_value=DummyBackend(pool)),
+        patch.object(ra_mod, "padded_extend_real_tokens", return_value=None),
+        patch.object(
+            qrs,
+            "apply_qknorm_rope_inplace_with_kvcache",
+            wraps=qrs.apply_qknorm_rope_inplace_with_kvcache,
+        ) as m_fused,
+        patch.object(
+            qrs,
+            "apply_qknorm_rope_inplace",
+            wraps=qrs.apply_qknorm_rope_inplace,
+        ) as m_nostore,
+    ):
+        attn(q, k, v, fb, save_kv_cache=True, positions=pos)
+
+    if expect_fused:
+        m_fused.assert_called_once()
+        m_nostore.assert_not_called()
+        assert recorded_save_kv == [False]
+    else:
+        m_fused.assert_not_called()
+        m_nostore.assert_called_once()
+        assert recorded_save_kv == [True]
+
+
+@pytest.mark.parametrize("quantize_q", [True, False])
+def test_qknorm_rope_store_fp8_torch_compile(quantize_q: bool):
+    """apply_qknorm_rope_with_fp8_kvcache must trace and return a Tensor under torch.compile."""
+    T, nq, nk, D = 8, 8, 2, 128
+
+    def fn(q, k, v, qw, kw, kc, vc, cos_sin, pos, loc, ks, vs):
+        out = apply_qknorm_rope_with_fp8_kvcache(
+            q,
+            k,
+            v,
+            qw,
+            kw,
+            kc,
+            vc,
+            cos_sin,
+            pos,
+            loc,
+            ks,
+            vs,
+            eps=1e-6,
+            is_neox=True,
+            head_dim=D,
+            quantize_q=quantize_q,
+        )
+        return out.view(T, nq, D)
+
+    qkv = torch.randn(T, (nq + 2 * nk) * D, device="cuda", dtype=torch.bfloat16)
+    q, k, v = qkv.split([nq * D, nk * D, nk * D], dim=-1)
+    qw = torch.randn(D, device="cuda", dtype=torch.bfloat16)
+    kw = torch.randn(D, device="cuda", dtype=torch.bfloat16)
+    kc = torch.zeros(64, nk * D, device="cuda", dtype=torch.float8_e4m3fn)
+    vc = torch.zeros_like(kc)
+    cos_sin = torch.randn(1024, D, device="cuda", dtype=torch.float32)
+    pos = torch.arange(T, device="cuda", dtype=torch.int64)
+    loc = torch.arange(1, T + 1, device="cuda", dtype=torch.int64)
+    ks = torch.ones(1, device="cuda", dtype=torch.float32)
+    vs = torch.ones(1, device="cuda", dtype=torch.float32)
+
+    compiled = torch.compile(fn, fullgraph=True, backend="eager")
+    out = compiled(
+        q.view(T, nq, D),
+        k.view(T, nk, D),
+        v,
+        qw,
+        kw,
+        kc,
+        vc,
+        cos_sin,
+        pos,
+        loc,
+        ks,
+        vs,
+    )
+    assert out.shape == (T, nq, D)
+    assert out.dtype == (torch.float8_e4m3fn if quantize_q else torch.bfloat16)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

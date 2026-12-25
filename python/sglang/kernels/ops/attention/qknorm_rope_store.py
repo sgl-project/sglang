@@ -157,7 +157,95 @@ def apply_qknorm_rope_inplace_with_kvcache(
     )
 
 
+@register_custom_op(mutates_args=["q_out", "k_cache", "v_cache"])
+def _apply_qknorm_rope_with_fp8_kvcache_q_fp8(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    q_out: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    *,
+    eps: float,
+    is_neox: bool,
+    head_dim: int = 0,
+    reserved_skip_index: int = 0,
+) -> None:
+    head_dim = head_dim or q.size(-1)
+    v = v.view_as(k)
+    if positions.dtype != out_loc.dtype:
+        positions = positions.to(out_loc.dtype)
+    module = _jit_fused_qknorm_rope_store_module(head_dim, is_neox, q.dtype)
+    module.run_fused_fp8_kv(
+        q,
+        k,
+        v,
+        q_weight,
+        k_weight,
+        q_out,
+        k_cache,
+        v_cache,
+        cos_sin_cache,
+        positions,
+        out_loc,
+        k_scale,
+        v_scale,
+        float(eps),
+        int(reserved_skip_index),
+    )
+
+
 @register_custom_op(mutates_args=["q", "k_cache", "v_cache"])
+def _apply_qknorm_rope_with_fp8_kvcache_q_inplace(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    positions: torch.Tensor,
+    out_loc: torch.Tensor,
+    k_scale: torch.Tensor,
+    v_scale: torch.Tensor,
+    *,
+    eps: float,
+    is_neox: bool,
+    head_dim: int = 0,
+    reserved_skip_index: int = 0,
+) -> None:
+    head_dim = head_dim or q.size(-1)
+    v = v.view_as(k)
+    if positions.dtype != out_loc.dtype:
+        positions = positions.to(out_loc.dtype)
+    module = _jit_fused_qknorm_rope_store_module(head_dim, is_neox, q.dtype)
+    module.run_fused_fp8_kv(
+        q,
+        k,
+        v,
+        q_weight,
+        k_weight,
+        None,
+        k_cache,
+        v_cache,
+        cos_sin_cache,
+        positions,
+        out_loc,
+        k_scale,
+        v_scale,
+        float(eps),
+        int(reserved_skip_index),
+    )
+
+
 def apply_qknorm_rope_with_fp8_kvcache(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -179,23 +267,35 @@ def apply_qknorm_rope_with_fp8_kvcache(
     reserved_skip_index: int = 0,
 ) -> torch.Tensor:
     """Fused Q/K RMSNorm + table RoPE + optional FP8 Q cast + FP8 KV-cache scatter."""
-    head_dim = head_dim or q.size(-1)
-    v = v.view_as(k)
-    if positions.dtype != out_loc.dtype:
-        positions = positions.to(out_loc.dtype)
-    q_out = (
-        torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
-        if quantize_q
-        else None
-    )
-    module = _jit_fused_qknorm_rope_store_module(head_dim, is_neox, q.dtype)
-    module.run_fused_fp8_kv(
+    out_shape = (q.shape[0], q.shape[1] * q.shape[2])
+    if quantize_q:
+        q_out = torch.empty(q.shape, dtype=torch.float8_e4m3fn, device=q.device)
+        _apply_qknorm_rope_with_fp8_kvcache_q_fp8(
+            q,
+            k,
+            v,
+            q_weight,
+            k_weight,
+            q_out,
+            k_cache,
+            v_cache,
+            cos_sin_cache,
+            positions,
+            out_loc,
+            k_scale,
+            v_scale,
+            eps=eps,
+            is_neox=is_neox,
+            head_dim=head_dim,
+            reserved_skip_index=reserved_skip_index,
+        )
+        return q_out.view(out_shape)
+    _apply_qknorm_rope_with_fp8_kvcache_q_inplace(
         q,
         k,
         v,
         q_weight,
         k_weight,
-        q_out,
         k_cache,
         v_cache,
         cos_sin_cache,
@@ -203,10 +303,9 @@ def apply_qknorm_rope_with_fp8_kvcache(
         out_loc,
         k_scale,
         v_scale,
-        float(eps),
-        int(reserved_skip_index),
+        eps=eps,
+        is_neox=is_neox,
+        head_dim=head_dim,
+        reserved_skip_index=reserved_skip_index,
     )
-    out_shape = (q.shape[0], q.shape[1] * q.shape[2])
-    if q_out is not None:
-        return q_out.view(out_shape)
     return q.view(out_shape)
