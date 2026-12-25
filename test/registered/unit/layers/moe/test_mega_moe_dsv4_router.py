@@ -97,8 +97,8 @@ class _FakeMega:
         self._s1_scale_dim = HIDDEN // 32
         self.calls = []
 
-    def forward(self, x, weights, ids, slice_output=False):
-        self.calls.append(("forward", x, ids))
+    def forward(self, x, weights, ids, slice_output=False, **kwargs):
+        self.calls.append(("forward", x, ids, kwargs))
         return torch.zeros(x.shape[0], HIDDEN)
 
     def forward_prequant(self, a1, a1_scale, weights, ids, slice_output=False):
@@ -109,7 +109,9 @@ class _FakeMega:
 class TestRunMegaRoutedDispatch(CustomTestCase):
     """_run_mega_routed: flag / arch gating and the forward vs forward_prequant choice."""
 
-    def _run(self, *, flag, rows=4, extend=False, gfx1250=False, fixed_slot=True):
+    def _run(
+        self, *, flag, rows=4, extend=False, gfx1250=False, fixed_slot=True, bound=False
+    ):
         fake = _FakeMega(fixed_slot=fixed_slot)
         launch = Mock(
             side_effect=lambda **kw: _launch_result(
@@ -145,6 +147,11 @@ class TestRunMegaRoutedDispatch(CustomTestCase):
             ),
             patch.object(mega, "_ep_rank_world", lambda: (0, 8)),
             patch.object(mega, "_recv_token_bound", lambda *a: None),
+            patch.object(
+                mega,
+                "_row_bound_kwargs",
+                lambda m, rows, mtpr: {"max_tokens": rows} if bound else {},
+            ),
             patch.object(mega, "_swap_layer_weights", lambda *a: None),
             patch.object(topk_module, "_use_aiter", True),
             patch.object(router, "dsv4_mega_route_quant", launch),
@@ -161,7 +168,7 @@ class TestRunMegaRoutedDispatch(CustomTestCase):
             batch = SimpleNamespace(
                 forward_mode=mode, contains_image_inputs=lambda: False
             )
-            mega._run_mega_routed(moe, hidden, batch, None)
+            self.output = mega._run_mega_routed(moe, hidden, batch, None)
         return fake, launch, moe
 
     @staticmethod
@@ -173,10 +180,14 @@ class TestRunMegaRoutedDispatch(CustomTestCase):
     def test_flag_off_or_gfx1250_keeps_the_stock_router(self):
         for kwargs in (dict(flag=False), dict(flag=True, gfx1250=True)):
             with self.subTest(**kwargs):
-                _, launch, moe = self._run(**kwargs)
+                fake, launch, moe = self._run(**kwargs)
                 launch.assert_not_called()
                 moe.gate.assert_called_once()
                 moe.topk.assert_called_once()
+                # the stock routes reach the expert call: gfx1250 has its own instance
+                expected = [] if kwargs.get("gfx1250") else ["forward"]
+                self.assertEqual([c[0] for c in fake.calls], expected)
+                self.assertEqual(tuple(self.output.shape), (4, HIDDEN))
 
     def test_decode_fixed_slot_takes_forward_prequant(self):
         fake, launch, _ = self._run(flag=True)
@@ -194,9 +205,17 @@ class TestRunMegaRoutedDispatch(CustomTestCase):
         self.assertTrue((fake.calls[0][2] == 7).all())
 
     def test_compact_instance_never_takes_the_prequant_input(self):
+        # forward(x) quantizes on its own: the launch skips the quant it would discard
         fake, launch, _ = self._run(flag=True, fixed_slot=False)
-        self.assertTrue(launch.call_args.kwargs["quantize"])
+        self.assertFalse(launch.call_args.kwargs["quantize"])
         self.assertEqual([c[0] for c in fake.calls], ["forward"])
+
+    def test_route_bound_skips_the_quant(self):
+        # an aiter that takes max_tokens runs forward(x, max_tokens=...), not forward_prequant
+        fake, launch, _ = self._run(flag=True, bound=True)
+        self.assertFalse(launch.call_args.kwargs["quantize"])
+        self.assertEqual([c[0] for c in fake.calls], ["forward"])
+        self.assertEqual(fake.calls[0][3], {"max_tokens": 4})
 
 
 class TestMegaPrequantInputs(CustomTestCase):

@@ -70,10 +70,15 @@ def dsv4_mega_route(
     return _topk_route(moe, hidden_states, quantize=quantize)
 
 
+def mega_takes_prequant(mega) -> bool:
+    """Whether MegaMoEV2.forward_prequant equals forward(x) for this instance: only the
+    fixed-slot fp8 instance quantizes x itself, with per_1x32_mx_quant."""
+    return bool(mega._s1_fixed_slot) and mega._a_dtype == "fp8"
+
+
 def mega_prequant_inputs(mega, route: MegaRoute, num_tokens: int):
-    """(a1, a1_scale) when MegaMoEV2.forward_prequant equals forward(x) for this instance:
-    only the fixed-slot fp8 instance quantizes x itself, with per_1x32_mx_quant."""
-    if route.a1 is None or not mega._s1_fixed_slot or mega._a_dtype != "fp8":
+    """(a1, a1_scale) of the route for forward_prequant (mega_takes_prequant)."""
+    if route.a1 is None or not mega_takes_prequant(mega):
         return None
     assert route.a1.dtype == mega._a_torch_dtype
     assert route.a1.shape == (num_tokens, mega._a_view_dim)

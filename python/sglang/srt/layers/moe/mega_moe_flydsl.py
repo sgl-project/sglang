@@ -21,11 +21,12 @@ from sglang.srt.layers.dp_attention import (
     get_dp_global_num_tokens,
     get_is_extend_in_batch,
 )
-from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.mega_moe_dsv4_router import (
     dsv4_mega_route,
     mega_prequant_inputs,
+    mega_takes_prequant,
 )
+from sglang.srt.layers.moe.topk import megamoe_routing, megamoe_topk_masks_padded_rows
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.amd.deepseek_v2_hip_moe import (
@@ -594,12 +595,21 @@ def _run_mega_routed(
     experts = moe.experts.num_experts
     route = None
     if num_tokens and _use_dsv4_mega_router():
-        route_mtpr = plan[1] if plan is not None else _select_mtpr(forward_batch)
+        if plan is None:
+            plan = _mega_call_plan(moe, num_tokens, forward_batch)
+        route_mega, route_mtpr, route_kwargs = plan
+        # the quant feeds forward_prequant only, which takes neither the route bound
+        # nor the shared expert
         route = dsv4_mega_route(
             moe,
             hidden_states,
             input_ids_global,
-            quantize=route_mtpr == _decode_mtpr(),
+            quantize=(
+                route_mtpr == _decode_mtpr()
+                and not route_kwargs
+                and shared_in is None
+                and mega_takes_prequant(route_mega)
+            ),
         )
     if route is not None:
         x_in = hidden_states
