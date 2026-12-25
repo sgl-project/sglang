@@ -3,15 +3,48 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from copy import copy
 from typing import Any
+
+import torch
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
 
+def resident_tensor_bytes(roots) -> int:
+    storages = {}
+    visited = set()
+
+    def visit(value):
+        if id(value) in visited:
+            return
+        visited.add(id(value))
+        if isinstance(value, torch.Tensor):
+            if value.device.type not in ("cpu", "meta"):
+                storage = value.untyped_storage()
+                storages[(value.device, storage.data_ptr())] = storage.nbytes()
+        elif isinstance(value, dict):
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child)
+
+    visit(roots)
+    return sum(storages.values())
+
+
 class BaseRealtimeState:
     """per-session state owned by pipeline stages"""
+
+    def tensor_roots(self):
+        return vars(self)
+
+    def fork(self):
+        """Action policies replace retained tensors and fork mutable containers."""
+        return copy(self)
 
     def dispose(self) -> None:
         pass
@@ -43,6 +76,15 @@ class RealtimeSession:
     def get_state(self, state_cls: type[BaseRealtimeState]) -> BaseRealtimeState | None:
         return self._states.get(state_cls)
 
+    def fork(self):
+        session = RealtimeSession()
+        session._states = {kind: state.fork() for kind, state in self._states.items()}
+        return session
+
+    def resident_bytes(self):
+        roots = [state.tensor_roots() for state in self._states.values()]
+        return resident_tensor_bytes(roots)
+
     def dispose(self) -> None:
         for state in list(self._states.values()):
             state.dispose()
@@ -52,7 +94,11 @@ class RealtimeSession:
 class RealtimeSessionCache:
     """lru cache that binds incoming chunks to persistent realtime sessions"""
 
-    def __init__(self, max_sessions: int = 64) -> None:
+    def __init__(self, max_sessions: int = 64, max_bytes: int | None = None) -> None:
+        if max_sessions < 1 or (max_bytes is not None and max_bytes <= 0):
+            raise ValueError("Session limits must be positive")
+        self.max_bytes = max_bytes
+        self._sizes = {}
         self.max_sessions = max_sessions
         self._sessions: OrderedDict[str, RealtimeSession] = OrderedDict()
 
@@ -71,6 +117,7 @@ class RealtimeSessionCache:
             )
 
     def release(self, session_id: str) -> bool:
+        self._sizes.pop(session_id, None)
         session = self._sessions.pop(session_id, None)
         released = session is not None
         self._dispose_session(session_id, session)
@@ -84,6 +131,12 @@ class RealtimeSessionCache:
     def attach(self, req: Any) -> None:
         session_id = RealtimeSession.resolve_session_id(req)
         if session_id is None:
+            return
+
+        if session_id.startswith("action/") and req.extra.get("action_session"):
+            # keep the live entry untouched until the worker finalizes the result
+            old = self._sessions.get(session_id)
+            req.session = old.fork() if old is not None else RealtimeSession()
             return
 
         if session_id not in self._sessions:
@@ -105,8 +158,34 @@ class RealtimeSessionCache:
         self._sessions.move_to_end(session_id)
         self._evict_stale_sessions()
 
+    def commit_actions(self, requests):
+        """Admit the entire batch before replacing any session or evicting a peer."""
+        entries = {}
+        for req in requests:
+            session_id = req.realtime_session_id
+            if not session_id or not req.extra.get("action_session"):
+                continue
+            if session_id in entries:
+                raise ValueError("Duplicate action session in batch")
+            size = req.session.resident_bytes() if self.max_bytes is not None else 0
+            entries[session_id] = (req.session, size)
+        if len(entries) > self.max_sessions or (
+            self.max_bytes is not None
+            and sum(size for _, size in entries.values()) > self.max_bytes
+        ):
+            raise ValueError("Action batch exceeds the retained session budget")
+
+        for session_id, (session, size) in entries.items():
+            self._sessions[session_id] = session
+            self._sizes[session_id] = size
+            self._sessions.move_to_end(session_id)
+        self._evict_stale_sessions()
+
     def _evict_stale_sessions(self) -> None:
-        while len(self._sessions) > self.max_sessions:
+        while len(self._sessions) > self.max_sessions or (
+            self.max_bytes is not None and sum(self._sizes.values()) > self.max_bytes
+        ):
             stale_session_id, stale_session = self._sessions.popitem(last=False)
+            self._sizes.pop(stale_session_id, None)
             self._dispose_session(stale_session_id, stale_session)
             logger.debug("Evicted stale realtime session cache: %s", stale_session_id)

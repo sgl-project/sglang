@@ -19,10 +19,11 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils import is_gfx95_supported, is_gfx942_supported, is_hip
 from sglang.srt.utils.aiter import use_aiter
-from sglang.srt.utils.device import is_gfx1250_supported
+from sglang.srt.utils.device import cpu_has_amx_support, is_cpu, is_gfx1250_supported
 
 logger = logging.getLogger(__name__)
 
+_is_cpu = is_cpu() and cpu_has_amx_support()
 _is_hip = is_hip()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx942_supported = is_gfx942_supported()
@@ -76,22 +77,19 @@ _AITER_MHC_IMPORT_WARNED = False
 
 
 def _is_fused_mhc_post_pre_enabled() -> bool:
+    if _is_cpu:
+        return True
     # gfx1250: TileLang doesn't compile; the fused cross-layer path routes
     # entirely through the Triton mhc_post_pre (try_fused_hc_post_pre).
-    # Gate only on SGLANG_OPT_FUSE_MHC_POST_PRE; TileLang switches don't apply.
     if _is_gfx1250_supported:
-        return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
+        return True
     # gfx942: the TileLang fused kernel (tl.get_lane_idx) does not build;
     # cross-layer fusion routes through the aiter HIP mhc_fused_post_pre.
     if _is_gfx942_supported:
         return False
-    # SM120 disables the standalone TileLang pre path. mhc_fused_post_pre does
-    # not read that flag and dispatches independently for both small and large
-    # token batches, so the standalone pre flag must not veto the fused opt-in.
-    return (
-        envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
-        and envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get()
-        and (envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() or get_platform().is_sm120)
+    # SM120 supports fused post+pre even with standalone TileLang pre disabled.
+    return envs.SGLANG_OPT_USE_TILELANG_MHC_POST.get() and (
+        envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get() or get_platform().is_sm120
     )
 
 
@@ -99,18 +97,9 @@ def _is_aiter_gfx95_mhc_available() -> bool:
     return use_aiter() and (is_gfx95_supported() or is_gfx942_supported())
 
 
-def _is_production_mhc_enabled() -> bool:
-    return _is_fused_mhc_post_pre_enabled() or _is_aiter_gfx95_mhc_available()
-
-
 def is_cross_layer_mhc_fusion_enabled() -> bool:
-    """Whether DeepSeek-V4 may defer mHC post across the attn/MoE boundary.
-
-    Cross-layer fusion requires a fused post+pre kernel to be available: either
-    the TileLang path (``SGLANG_OPT_FUSE_MHC_POST_PRE`` + TileLang pre/post) or
-    the aiter HIP path on gfx95 or gfx942.
-    """
-    return _is_production_mhc_enabled()
+    """Allow mHC post to span the layer boundary when a fused kernel is available."""
+    return _is_fused_mhc_post_pre_enabled() or _is_aiter_gfx95_mhc_available()
 
 
 def _get_triton_mhc_post_pre_ops():
@@ -196,10 +185,12 @@ def try_fused_hc_post_pre(
     hc_scale: torch.Tensor,
     hc_base: torch.Tensor,
     hc_mult: int,
-    norm_eps: float,
+    rms_eps: float,
     hc_eps: float,
     hc_post_mult: float,
     sinkhorn_iters: int,
+    norm_weight: Optional[torch.Tensor],
+    norm_eps: Optional[float],
     is_gfx95_supported: bool,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, bool]]:
     global _TRITON_MHC_POST_PRE_RUNTIME_DISABLED
@@ -227,6 +218,17 @@ def try_fused_hc_post_pre(
     if bufs is None:
         return None
 
+    # Only the gfx1250 Gluon kernels fold the next RMSNorm in, and only with a bf16 weight.
+    fuse_norm = (
+        _is_gfx1250_supported
+        and norm_weight is not None
+        and norm_weight.dtype == torch.bfloat16
+    )
+    norm_kwargs = {}
+    if fuse_norm:
+        norm_kwargs["norm_weight"] = norm_weight
+        norm_kwargs["norm_eps"] = norm_eps if norm_eps is not None else rms_eps
+
     try:
         _, _, layer_input_out, new_residual = mhc_post_pre(
             x,
@@ -237,7 +239,7 @@ def try_fused_hc_post_pre(
             hc_scale,
             hc_base,
             hc_mult,
-            norm_eps,
+            rms_eps,
             hc_eps,
             hc_post_mult,
             sinkhorn_iters,
@@ -250,6 +252,7 @@ def try_fused_hc_post_pre(
             layer_input_out=bufs["layer_input_out"],
             acc_partial=bufs["acc_partial"],
             acc_sq_partial=bufs["acc_sq_partial"],
+            **norm_kwargs,
         )
     except Exception as err:
         logger.warning(
@@ -258,7 +261,7 @@ def try_fused_hc_post_pre(
         _TRITON_MHC_POST_PRE_RUNTIME_DISABLED = True
         return None
 
-    return new_residual, layer_input_out, bufs["h_post"], bufs["h_res"], False
+    return new_residual, layer_input_out, bufs["h_post"], bufs["h_res"], fuse_norm
 
 
 def try_aiter_fused_mhc_post_pre(
@@ -401,6 +404,8 @@ def try_mhc_fused_post_pre_boundary(
         hc_eps,
         hc_post_mult,
         sinkhorn_iters,
+        norm_weight,
+        norm_eps,
         is_gfx95_supported_flag,
     )
 

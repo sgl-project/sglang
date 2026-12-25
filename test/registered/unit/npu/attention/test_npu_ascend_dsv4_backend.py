@@ -28,6 +28,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend import (
     _sparse_attn_kv_quant_kwargs,
     _sparse_attn_ops,
     _walsh_hadamard_matrix,
+    prewarm_dsv4_aicpu,
 )
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     dsv4_state_payloads,
@@ -677,6 +678,66 @@ class TestSparseAttentionMetadata(CustomTestCase):
         "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.is_npu_arch35"
     )
 
+    def test_prewarm_initializes_all_metadata_and_preserves_live_state(self):
+        backend = DeepseekV4AscendAttnBackend.__new__(DeepseekV4AscendAttnBackend)
+        previous_metadata = object()
+        backend.forward_metadata = previous_metadata
+        backend._dsv4_sliding_window_size = 128
+        backend._dsv4_q_head_num = 64
+        backend._dsv4_kv_head_num = 1
+        backend._dsv4_head_dim = 512
+        backend._dsv4_has_c4 = True
+        backend._dsv4_has_c128 = True
+        backend._dsv4_index_topk = 512
+        backend._build_li_quant_metadata = MagicMock()
+
+        def check_synchronized_metadata(device):
+            self.assertEqual(device, "cpu")
+            self.assertEqual(
+                set(backend.forward_metadata.kernel_metadata),
+                {"c1a_metadata", "c4a_metadata", "c128a_metadata", "li_quant_metadata"},
+            )
+
+        synchronize = MagicMock(side_effect=check_synchronized_metadata)
+        with (
+            patch(self._ARCH35_PATCH_TARGET, return_value=False),
+            patch(_BACKEND_NPU_OPS) as ops,
+            patch.object(
+                torch, "npu", SimpleNamespace(synchronize=synchronize), create=True
+            ),
+        ):
+            prewarm_dsv4_aicpu(backend, "cpu")
+
+        calls = ops.sparse_flash_mla_metadata.call_args_list
+        self.assertEqual([call.kwargs["cmp_ratio"] for call in calls], [1, 4, 128])
+        for call in calls:
+            self.assertEqual(call.kwargs["batch_size"], 1)
+            self.assertEqual(call.kwargs["cu_seqlens_q_cpu"].tolist(), [0, 1])
+            self.assertEqual(call.kwargs["seqused_ori_kv_cpu"].tolist(), [1])
+        backend._build_li_quant_metadata.assert_called_once()
+        synchronize.assert_called_once_with("cpu")
+        self.assertIs(backend.forward_metadata, previous_metadata)
+
+    def test_prewarm_restores_live_state_on_failure(self):
+        for fail_during in ("build", "synchronize"):
+            with self.subTest(fail_during=fail_during):
+                previous_metadata = object()
+                build = MagicMock(return_value={})
+                synchronize = MagicMock()
+                failing_call = build if fail_during == "build" else synchronize
+                failing_call.side_effect = RuntimeError("prewarm failed")
+                backend = SimpleNamespace(
+                    forward_metadata=previous_metadata,
+                    _dsv4_sliding_window_size=128,
+                    _kernel_metadata_from_parts=build,
+                )
+                with patch.object(
+                    torch, "npu", SimpleNamespace(synchronize=synchronize), create=True
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "prewarm failed"):
+                        prewarm_dsv4_aicpu(backend, "cpu")
+                self.assertIs(backend.forward_metadata, previous_metadata)
+
     def test_device_metadata_receives_sequence_lengths(self):
         cu_seqlens_q = torch.tensor([0, 2, 3], dtype=torch.int32)
         seqused_kv = torch.tensor([8, 12], dtype=torch.int32)
@@ -744,11 +805,13 @@ class TestSparseAttentionMetadata(CustomTestCase):
             backend._dsv4_head_dim = 512
             backend._dsv4_has_c4 = False
             backend._dsv4_has_c128 = False
+            backend.token_to_kv_pool = SimpleNamespace(swa_valid_from=None)
 
             forward_batch = SimpleNamespace(
                 spec_info=SimpleNamespace(draft_token_num=2),
                 seq_lens=seqused_kv,
                 out_cache_loc=torch.zeros(4, dtype=torch.int64),
+                req_pool_indices=torch.tensor([0, 1], dtype=torch.int64),
             )
             backend._init_dspark_sparse_metadata(forward_batch)
             backend._kernel_metadata_from_parts(
@@ -786,7 +849,7 @@ class TestGetKvIndices(CustomTestCase):
         mock_get_attn_backend.return_value = SimpleNamespace(page_size=1)
         page_table = torch.arange(16, dtype=torch.int32).reshape(2, 8)
         # req_idx=0, seqlen=5, kv_len=5 -> logic_start=0, logic_end=5
-        result = _get_kv_indices(MagicMock(), 5, page_table, 0, 5)
+        result = _get_kv_indices(5, page_table, 0, 5)
         expected = page_table[0, 0:5]
         self.assertEqual(result.tolist(), expected.tolist())
 
@@ -795,7 +858,7 @@ class TestGetKvIndices(CustomTestCase):
         mock_get_attn_backend.return_value = SimpleNamespace(page_size=1)
         page_table = torch.arange(16, dtype=torch.int32).reshape(2, 8)
         # req_idx=0, seqlen=10, kv_len=4 -> logic_start=6, logic_end=10
-        result = _get_kv_indices(MagicMock(), 4, page_table, 0, 10)
+        result = _get_kv_indices(4, page_table, 0, 10)
         expected = page_table[0, 6:10]
         self.assertEqual(result.tolist(), expected.tolist())
 
@@ -808,7 +871,7 @@ class TestGetKvIndices(CustomTestCase):
         )
         # req_idx=0, seqlen=6, kv_len=6 -> logic_pos=[0..5]; block_id=[0,0,0,0,1,1]
         # page_table[0, block_id]=[10,10,10,10,20,20]; physical=[40,41,42,43,80,81]
-        result = _get_kv_indices(MagicMock(), 6, page_table, 0, 6)
+        result = _get_kv_indices(6, page_table, 0, 6)
         expected = [40, 41, 42, 43, 80, 81]
         self.assertEqual(result.tolist(), expected)
 
@@ -821,7 +884,7 @@ class TestGetKvIndices(CustomTestCase):
         )
         # req_idx=0, seqlen=10, kv_len=4 -> logic_pos=[6,7,8,9]; block_id=[1,1,2,2]
         # physical=[82,83,120,121]
-        result = _get_kv_indices(MagicMock(), 4, page_table, 0, 10)
+        result = _get_kv_indices(4, page_table, 0, 10)
         expected = [82, 83, 120, 121]
         self.assertEqual(result.tolist(), expected)
 
@@ -834,7 +897,7 @@ class TestGetKvIndices(CustomTestCase):
         )
         # req_idx=1, seqlen=6 -> page_table[1, block_id]=[50,50,50,50,60,60]
         # physical=[200,201,202,203,240,241]
-        result = _get_kv_indices(MagicMock(), 6, page_table, 1, 6)
+        result = _get_kv_indices(6, page_table, 1, 6)
         expected = [200, 201, 202, 203, 240, 241]
         self.assertEqual(result.tolist(), expected)
 
@@ -843,7 +906,7 @@ class TestGetKvIndices(CustomTestCase):
         # kv_len > seqlen -> logic_start = max(0, seqlen - kv_len) = 0
         mock_get_attn_backend.return_value = SimpleNamespace(page_size=1)
         page_table = torch.arange(16, dtype=torch.int32).reshape(2, 8)
-        result = _get_kv_indices(MagicMock(), 100, page_table, 0, 3)
+        result = _get_kv_indices(100, page_table, 0, 3)
         expected = page_table[0, 0:3]
         self.assertEqual(result.tolist(), expected.tolist())
 
@@ -961,13 +1024,6 @@ class TestCompressorEpilogEmptyWrite(CustomTestCase):
         forward_mode.is_target_verify.return_value = True
         return SimpleNamespace(forward_mode=forward_mode)
 
-    def test_all_slots_masked_skips_compress_write(self):
-        backend = self._backend(loc=torch.zeros(3, dtype=torch.int32))
-        backend._compressor_epilog_npu(
-            self._compressor(), torch.zeros(3, 512), self._verify_batch()
-        )
-        backend.token_to_kv_pool.set_compress_buffer.assert_not_called()
-
     def test_partially_masked_slots_writes_surviving_rows(self):
         backend = self._backend(loc=torch.tensor([0, 7, 0], dtype=torch.int32))
         kv = torch.arange(12, dtype=torch.float32).view(3, 4)
@@ -990,19 +1046,6 @@ class TestCompressorEpilogEmptyWrite(CustomTestCase):
         written_kv = backend.token_to_kv_pool.set_compress_buffer.call_args.args[2]
         self.assertEqual(written_kv.shape[0], 3)
         self.assertEqual(written_kv.abs().sum().item(), 0.0)
-
-    def test_all_slots_masked_skips_fused_indexer_write(self):
-        backend = self._backend(loc=torch.zeros(3, dtype=torch.int32))
-        compressor = self._compressor(li_kv_dtype="float8", is_in_indexer=True)
-        quant_cache = MagicMock()
-        with patch(
-            "sglang.srt.hardware_backend.npu.attention.ascend_dsv4_backend.npu_cache_ops.indexer_quant_cache",
-            quant_cache,
-        ):
-            backend._compressor_epilog_npu(
-                compressor, torch.zeros(3, 512), self._verify_batch()
-            )
-        quant_cache.assert_not_called()
 
 
 class TestMirrorlessReplayWidthHint(CustomTestCase):

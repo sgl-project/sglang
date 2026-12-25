@@ -94,12 +94,11 @@ def fused_experts_none_to_marlin(
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-    from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
 
-    # The fused gate+topk kernel (SGLANG_OPT_USE_FUSED_GATE_TOPK) emits a
+    # The fused gate+topk kernel emits a
     # PackedTopKOutput -- int32 (expert_id << 16) | bf16-weight-bits -- for the
     # FlashInfer trtllm routed kernel, which unpacks device-side. The Marlin
     # runner reads topk_ids / topk_weights separately, so unpack it here.
@@ -124,10 +123,6 @@ def fused_experts_none_to_marlin(
         raise ValueError(
             f"Unsupported Marlin MoE activation: {runner_config.activation}"
         )
-
-    # Use a per-call workspace so captured graphs cannot alias Marlin's
-    # inter-block reduction locks and deadlock during capture.
-    workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
 
     marlin_hidden_states = hidden_states
     # Avoid aliasing the MoE input buffer until Marlin output semantics are
@@ -167,7 +162,9 @@ def fused_experts_none_to_marlin(
         w2_global_scale=quant_info.w2_global_scale,
         w1_bias=quant_info.w13_bias,
         w2_bias=quant_info.w2_bias,
-        workspace=workspace,
+        # None: fused_marlin_moe allocates a per-call workspace (so captured graphs
+        # cannot alias Marlin's inter-block reduction locks) only on the paths that use one.
+        workspace=None,
         num_bits=quant_info.weight_bits,
         quant_type_id=quant_info.quant_type_id,
         is_k_full=quant_info.is_k_full,
@@ -184,6 +181,7 @@ def fused_experts_none_to_marlin(
         no_combine=runner_config.no_combine,
         no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
         apply_router_weight_on_input=runner_config.apply_router_weight_on_input,
+        paged_expert_info=runner_config.paged_expert_info,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(
