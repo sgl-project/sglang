@@ -9,7 +9,9 @@ use tch::{Device, Tensor};
 use super::*;
 use crate::components::{ComponentSet, FULL, Family, MAMBA, SWA, native_family};
 use crate::node::{NodeAccessError, ValueSlotIdx};
-use crate::test_utils::{accumulate_step, action_kinds, expect_action, matched_device_indices};
+use crate::test_utils::{
+    access_events_recorder, accumulate_step, action_kinds, expect_action, matched_device_indices,
+};
 
 fn core() -> UnifiedTreeCore<Vec<i64>> {
     UnifiedTreeCore::new(CacheInitParams::default(), vec![FULL])
@@ -10433,4 +10435,132 @@ fn with_components_refuses_drivers_out_of_slot_order() {
     let swa = Arc::new(SwaComponent::new(&params));
     let _ =
         UnifiedTreeCore::<Vec<i64>>::with_components(params, vec![swa, Arc::new(FullComponent)]);
+}
+
+#[test]
+fn access_events_hear_a_full_device_release_with_the_victim_tick_and_tokens() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = core();
+    tc.set_access_events(events);
+    tc.insert(&insert_params(&vec![1, 2, 3], &[10, 11, 12]));
+    tc.insert(&insert_params(&vec![4], &[13]));
+    let victim = tc
+        .match_prefix(&match_params(&vec![1, 2, 3]))
+        .best_match_node_id;
+    let last_access = tc.node(tc.resolve(victim).unwrap()).last_access_counter;
+    tc.match_prefix(&match_params(&vec![4]));
+    tc.evict_device_leaf(victim, /* is_write_back = */ false)
+        .unwrap();
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 3)]
+    );
+}
+
+#[test]
+fn access_events_skip_swa_and_zero_token_releases() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = swa_match_core(/* window = */ 2);
+    tc.set_access_events(events);
+    let root = tc.arena.root();
+    let swa_node = add_leaf(&mut tc, root, vec![1, 2]);
+    set_swa_device_and_list(&mut tc, swa_node);
+    tc.inc_evictable_size(SWA, 2);
+    let host_node = tc
+        .arena
+        .alloc_child(
+            root,
+            /* key = */ vec![3, 4],
+            /* priority = */ 0,
+            /* extra_key = */ None,
+        )
+        .unwrap();
+    tc.arena
+        .set_host_value(host_node, FULL, Tensor::from_slice(&[20i64, 21]));
+    let (mut df, mut hf) = (HashMap::new(), HashMap::new());
+    let swa_freed = tc.evict_component_and_detach_lru_(
+        swa_node,
+        SWA,
+        &mut df,
+        &mut hf,
+        &mut Vec::new(),
+        EvictLayer::Device,
+        None,
+    );
+    let host_freed = tc.evict_component_and_detach_lru_(
+        host_node,
+        FULL,
+        &mut df,
+        &mut hf,
+        &mut Vec::new(),
+        EvictLayer::Host,
+        None,
+    );
+    assert_eq!((swa_freed, host_freed), ((2, 0), (0, 2)));
+    assert!(recorded.lock().unwrap().full_device_releases.is_empty());
+}
+
+#[test]
+fn access_events_hear_a_demote_once_with_the_victim_tick_and_tokens() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = core();
+    tc.set_access_events(events);
+    tc.set_hicache_enabled();
+    tc.insert(&insert_params(&vec![1, 2], &[10, 11]));
+    let leaf = tc
+        .match_prefix(&match_params(&vec![1, 2]))
+        .best_match_node_id;
+    let last_access = tc.node(tc.resolve(leaf).unwrap()).last_access_counter;
+    tc.commit_backup(leaf, Tensor::from_slice(&[20i64, 21]), HashMap::new())
+        .unwrap();
+    tc.demote(leaf).unwrap();
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 2)]
+    );
+}
+
+#[test]
+fn access_events_keep_hearing_after_a_core_reset() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = core();
+    tc.set_access_events(events);
+    tc.insert(&insert_params(&vec![1], &[10]));
+    let before_reset = recorded.lock().unwrap().issued.len();
+    tc.reset();
+    // The new root's tick 1 marks the reset.
+    assert_eq!(recorded.lock().unwrap().issued[before_reset..], [1]);
+    // The observer still hears ticks and evictions after the reset.
+    tc.insert(&insert_params(&vec![5, 6], &[50, 51]));
+    let leaf = tc
+        .match_prefix(&match_params(&vec![5, 6]))
+        .best_match_node_id;
+    let last_access = tc.node(tc.resolve(leaf).unwrap()).last_access_counter;
+    tc.evict_device_leaf(leaf, /* is_write_back = */ false)
+        .unwrap();
+    let recorded = recorded.lock().unwrap();
+    assert!(
+        recorded.issued[before_reset + 1..]
+            .iter()
+            .any(|&tick| tick > 1 && tick <= last_access)
+    );
+    assert_eq!(recorded.full_device_releases, vec![(last_access, 2)]);
+}
+
+#[test]
+fn access_events_skip_the_host_only_child_of_a_dropped_subtree() {
+    let (events, recorded) = access_events_recorder();
+    let mut tc = write_back_core();
+    tc.set_access_events(events);
+    let (leaf, _child) = unbacked_leaf_with_host_child(&mut tc);
+    let last_access = tc.arena.node(leaf).last_access_counter;
+    let (dropped, _) = tc
+        .drop_subtree_no_host(tc.arena.node(leaf).id)
+        .expect("live test node");
+    assert!(dropped);
+    // The host-only child frees no device tokens, so only the leaf is reported.
+    assert_eq!(
+        recorded.lock().unwrap().full_device_releases,
+        vec![(last_access, 2)]
+    );
 }
