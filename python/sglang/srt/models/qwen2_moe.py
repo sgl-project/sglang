@@ -333,7 +333,11 @@ def _smallm_router_topk_output(block, hidden_states):
         smallm_router,
         smallm_router_supported,
     )
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
+    # Same as glm_moe_topk_output: a token's routing must not follow its batch size.
+    if is_batch_invariant_mode_enabled():
+        return None
     gw, sw = block.gate.weight, block.shared_expert_gate.weight
     ok = getattr(block, "_smallm_router_ok", None)
     if ok is None:
