@@ -3,6 +3,7 @@ Multi-modality utils
 """
 
 import copy
+import errno
 import hashlib
 import logging
 import mmap
@@ -12,7 +13,7 @@ from abc import abstractmethod
 from array import array
 from collections import defaultdict
 from multiprocessing import resource_tracker, shared_memory
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import msgspec
 import numpy as np
@@ -1463,6 +1464,8 @@ class ShmPointerMMData:
         self,
         tensor: torch.Tensor,
         precomputed_hash: Optional[int] = None,
+        *,
+        use_pwrite: bool = False,
     ):
         self._shm_handle = None
         self.tensor = None
@@ -1476,7 +1479,10 @@ class ShmPointerMMData:
         self.precomputed_hash = precomputed_hash
         nbytes = tensor.numel() * tensor.element_size()
         if shared_memory._USE_POSIX:
-            self._create_posix_segment(tensor, nbytes)
+            if use_pwrite and sys.platform == "linux":
+                self._pwrite_posix_segment(tensor, nbytes)
+            else:
+                self._create_posix_segment(tensor, nbytes)
             return
         shm = shared_memory.SharedMemory(
             create=True, size=nbytes, name=make_shm_name("mm")
@@ -1540,6 +1546,42 @@ class ShmPointerMMData:
                     )
             if fd >= 0:
                 os.close(fd)
+
+    def _pwrite_posix_segment(self, tensor: torch.Tensor, nbytes: int) -> None:
+        """Write the segment with pwrite, for callers off the main thread.
+
+        A torch copy there starts an OpenMP pool per calling thread. pwrite needs
+        no mapping, so a full /dev/shm raises ENOSPC instead of SIGBUS.
+        """
+        if nbytes <= 0:
+            raise ValueError("Shared memory features must not be empty")
+        self.shm_name = make_shm_name("mm")
+        name = f"/{self.shm_name}"
+        resource_tracker.ensure_running()
+        fd = shared_memory._posixshmem.shm_open(
+            name, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o600
+        )
+        registered = False
+        try:
+            resource_tracker.register(name, "shared_memory")
+            registered = True
+            source = memoryview(tensor.detach().reshape(-1).view(torch.uint8).numpy())
+            offset = 0
+            while offset < nbytes:
+                written = os.pwrite(fd, source[offset:], offset)
+                if written <= 0:
+                    raise OSError(errno.EIO, "Short pwrite to shared memory segment")
+                offset += written
+        except BaseException:
+            try:
+                shared_memory._posixshmem.shm_unlink(name)
+            except FileNotFoundError:
+                pass
+            if registered:
+                resource_tracker.unregister(name, "shared_memory")
+            raise
+        finally:
+            os.close(fd)
 
     def __getstate__(self):
         return {
@@ -1734,10 +1776,13 @@ def try_wrap_shm(
     *,
     precomputed_hash: Optional[int] = None,
     pending_handles: Optional[list] = None,
+    use_pwrite: bool = False,
 ) -> Optional[ShmPointerMMData]:
     """The tensor's segment, or None when shared memory cannot be allocated."""
     try:
-        pointer = ShmPointerMMData(tensor, precomputed_hash=precomputed_hash)
+        pointer = ShmPointerMMData(
+            tensor, precomputed_hash=precomputed_hash, use_pwrite=use_pwrite
+        )
     except OSError as e:
         print_warning_once(
             f"Failed to allocate shared memory for multimodal feature transport "
@@ -1843,10 +1888,17 @@ def _uses_shm_transport() -> bool:
 
 
 def _wraps_model_specific_data(mm_inputs) -> bool:
-    return bool(
-        mm_inputs.shm_model_specific_data
-        and envs.SGLANG_ENABLE_UOCR_SHM_WRAP_MODEL_DATA.get()
-    )
+    return bool(mm_inputs.shm_model_specific_data)
+
+
+def _unique_mm_items(mm_inputs):
+    # The write plan and in-place wrapping must visit each object once, even
+    # when a failed SHM allocation leaves a CPU tensor on the item.
+    seen = set()
+    for item in mm_inputs.mm_items:
+        if id(item) not in seen:
+            seen.add(id(item))
+            yield item
 
 
 def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
@@ -1860,14 +1912,7 @@ def shm_feature_writes(obj) -> List[Tuple[torch.Tensor, Optional[int]]]:
         writes.append((tensor, precomputed_hash))
 
     wrap_model_data = _wraps_model_specific_data(obj.mm_inputs)
-    # wrap_shm_features mutates each item in place, so a duplicated item object
-    # is only wrapped on its first visit; skip repeats here to match its count.
-    seen_items = set()
-    for item in obj.mm_inputs.mm_items:
-        item_id = id(item)
-        if item_id in seen_items:
-            continue
-        seen_items.add(item_id)
+    for item in _unique_mm_items(obj.mm_inputs):
         for value in (item.feature, item.precomputed_embeddings):
             if value is not None:
                 _wrap_tensor_or_list(value, record, item.hash)
@@ -1882,19 +1927,25 @@ def wrap_shm_features(
     obj,
     *,
     pending_handles: Optional[list] = None,
+    written: Optional[Iterator] = None,
     force_inline: bool = False,
 ):
     """
     Wrap multimodal features in SHM pointers, or compact inline CPU storage.
 
-    ``force_inline`` skips shared memory allocation and compacts CPU features
-    for inline transport while preserving crop-free placeholder compaction.
+    ``written`` yields, in ``shm_feature_writes`` order, the results of
+    ``try_wrap_shm`` already run for this request's tensors. ``force_inline``
+    skips shared memory allocation and compacts CPU features for inline
+    transport while preserving crop-free placeholder compaction.
     """
     use_shm = not force_inline and _uses_shm_transport()
 
     def wrap_one(tensor, precomputed_hash):
         if force_inline:
             return _compact_inline_tensors(tensor)
+        if written is not None:
+            pointer = next(written)
+            return _compact_inline_tensors(tensor) if pointer is None else pointer
         return _wrap_shm_or_inline(
             tensor, precomputed_hash=precomputed_hash, pending_handles=pending_handles
         )
@@ -1904,7 +1955,7 @@ def wrap_shm_features(
         wrap_model_data = _uses_shm_transport() and _wraps_model_specific_data(
             obj.mm_inputs
         )
-        for item in obj.mm_inputs.mm_items:
+        for item in _unique_mm_items(obj.mm_inputs):
             item_hash = item.hash
             if item.feature is not None:
                 item.feature = (
