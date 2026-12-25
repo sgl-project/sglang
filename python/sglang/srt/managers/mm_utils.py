@@ -12,6 +12,7 @@ import sys
 from abc import abstractmethod
 from array import array
 from collections import defaultdict
+from itertools import accumulate
 from multiprocessing import resource_tracker, shared_memory
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
@@ -1326,17 +1327,31 @@ def get_new_expanded_mm_items(original_mm_items):
                 else:
                     patches_per_item = [int(np.prod(grid)) for grid in image_grid_thw]
 
-                cumulative = torch.cumsum(
-                    torch.tensor(patches_per_item, dtype=torch.long), dim=0
-                )
-                slice_indices = [0] + cumulative.tolist()
-
                 feature_len = _get_length(item.feature)
                 if feature_len is None:
                     feature_len = _get_length(item.precomputed_embeddings)
-                if feature_len is None or slice_indices[-1] != feature_len:
-                    expanded_mm_items.append(item)
-                    continue
+                slice_indices = list(accumulate(patches_per_item, initial=0))
+                if slice_indices[-1] != feature_len:
+                    # Spatially merged embeddings have one row per placeholder,
+                    # while the grid describes the patches before the merger.
+                    embeddings = item.precomputed_embeddings
+                    if (
+                        item.feature is not None
+                        or not isinstance(embeddings, torch.Tensor)
+                        or embeddings.ndim != 2
+                        or not all(
+                            0 <= start <= end
+                            and (i == 0 or item.offsets[i - 1][1] < start)
+                            for i, (start, end) in enumerate(item.offsets)
+                        )
+                    ):
+                        expanded_mm_items.append(item)
+                        continue
+                    lengths = (end - start + 1 for start, end in item.offsets)
+                    slice_indices = list(accumulate(lengths, initial=0))
+                    if slice_indices[-1] != feature_len:
+                        expanded_mm_items.append(item)
+                        continue
 
                 total_feature_len = feature_len
                 for i in range(num_items):
