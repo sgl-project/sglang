@@ -1890,7 +1890,7 @@ class Cosmos3DenoisingStage(PipelineStage):
         prepare_rollout_if_enabled(
             batch=batch, pipeline_config=server_args.pipeline_config
         )
-        init_rollout_env_if_enabled(
+        rollout_env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs={},
             pos_cond_kwargs={
@@ -2275,6 +2275,7 @@ class Cosmos3DenoisingStage(PipelineStage):
 
         finalize_rollout_if_enabled(
             batch=batch,
+            env=rollout_env,
             latents=latents,
             num_inference_steps=len(timesteps),
             final_timestep=timesteps.new_zeros(()),
@@ -2890,7 +2891,7 @@ class Cosmos3DecodingStage(PipelineStage):
         if has_audio:
             if not diffusion_envs.SGLANG_USE_NVENC:
                 return None
-            from sglang.multimodal_gen.runtime.postprocess.nvenc_video_encoder import (
+            from sglang.multimodal_gen.runtime.postprocess.video.nvenc import (
                 supports_nvenc,
             )
 
@@ -3055,7 +3056,7 @@ class Cosmos3DecodingStage(PipelineStage):
             if output_file_paths is not None:
                 audio, audio_sample_rate = self._decode_audio(batch, device)
                 if audio is not None:
-                    from sglang.multimodal_gen.runtime.entrypoints.utils import (
+                    from sglang.multimodal_gen.runtime.postprocess.video.encoder import (
                         _maybe_mux_audio_into_mp4,
                     )
 

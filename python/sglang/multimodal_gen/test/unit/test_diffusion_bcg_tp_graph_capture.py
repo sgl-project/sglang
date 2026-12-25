@@ -20,6 +20,7 @@ these tests guard the same wiring on every commit without one.
 from __future__ import annotations
 
 import contextlib
+import gc
 import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -291,6 +292,105 @@ class TestBCGTPGraphCapture(CustomTestCase):
                 "exit:tp",
             ],
         )
+
+    def _make_stub_runner(self, transformer):
+        runner = object.__new__(BaseBreakableCudaGraphRunner)
+        runner.transformer = transformer
+        runner.device = "cpu"
+        runner.device_module = MagicMock()
+        runner._pool = (0, 0)
+        runner._capture_stream = MagicMock()
+        runner.entries = {}
+        runner._blocked = set()
+        runner._disabled_reason = None
+        runner.max_entries = 0
+        runner.max_segments = 0
+        return runner
+
+    def test_capture_pauses_gc_during_graph_capture_and_restores_on_exit(self):
+        was_enabled = gc.isenabled()
+        gc.enable()
+        self.addCleanup(gc.enable if was_enabled else gc.disable)
+
+        gc_states = []
+        capturing = [False]
+
+        @contextlib.contextmanager
+        def _fake_capture(*args, **kwargs):
+            capturing[0] = True
+            try:
+                yield
+            finally:
+                capturing[0] = False
+
+        def _transformer(**kwargs):
+            if capturing[0]:
+                gc_states.append(gc.isenabled())
+            return torch.zeros(1)
+
+        runner = self._make_stub_runner(_transformer)
+        graph = MagicMock()
+        graph._segments = []
+        kwargs = {"hidden_states": torch.zeros(1)}
+
+        with (
+            patch.object(runner_mod, "BreakableCUDAGraph", return_value=graph),
+            patch.object(runner_mod, "BreakableCUDAGraphCapture", _fake_capture),
+        ):
+            runner._capture(kwargs, key=runner_mod._signature_kwargs(kwargs))
+
+        self.assertEqual(gc_states, [False])
+        self.assertTrue(gc.isenabled())
+
+    def test_capture_restores_gc_on_exception_and_respects_outer_defer(self):
+        from sglang.multimodal_gen.runtime.managers.scheduler_components.request_gc import (
+            request_gc,
+        )
+
+        was_enabled = gc.isenabled()
+        gc.enable()
+        self.addCleanup(gc.enable if was_enabled else gc.disable)
+
+        capturing = [False]
+
+        @contextlib.contextmanager
+        def _fake_capture(*args, **kwargs):
+            capturing[0] = True
+            try:
+                yield
+            finally:
+                capturing[0] = False
+
+        def _failing_transformer(**kwargs):
+            if capturing[0]:
+                self.assertFalse(gc.isenabled())
+                raise RuntimeError("capture failed")
+            return torch.zeros(1)
+
+        runner = self._make_stub_runner(_failing_transformer)
+        graph = MagicMock()
+        graph._segments = []
+        kwargs = {"hidden_states": torch.zeros(1)}
+
+        with (
+            patch.object(runner_mod, "BreakableCUDAGraph", return_value=graph),
+            patch.object(runner_mod, "BreakableCUDAGraphCapture", _fake_capture),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "capture failed"):
+                runner._capture(kwargs, key=runner_mod._signature_kwargs(kwargs))
+        self.assertTrue(gc.isenabled())
+
+        # Nested inside an outer request_gc.defer(): GC must stay disabled on exit.
+        ok_runner = self._make_stub_runner(lambda **kwargs: torch.zeros(1))
+        with request_gc.defer():
+            self.assertFalse(gc.isenabled())
+            with (
+                patch.object(runner_mod, "BreakableCUDAGraph", return_value=graph),
+                patch.object(runner_mod, "BreakableCUDAGraphCapture", _fake_capture),
+            ):
+                ok_runner._capture(kwargs, key=runner_mod._signature_kwargs(kwargs))
+            self.assertFalse(gc.isenabled())
+        self.assertTrue(gc.isenabled())
 
 
 if __name__ == "__main__":

@@ -13,15 +13,20 @@ from unittest.mock import MagicMock, Mock, call, patch
 import numpy as np
 import torch
 
+from sglang.srt.arg_groups.pd_disaggregation_hook import (
+    _validate_deferred_decode_allocation,
+)
 from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.constrained.outlines_backend import OutlinesGrammar
 from sglang.srt.constrained.reasoner_grammar_backend import ReasonerGrammarObject
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.disaggregation.common.bootstrap import DeferredBootstrap
 from sglang.srt.disaggregation.common.conn import (
     CommonKVReceiver,
     KVTransferError,
     PrefillServerInfo,
+    check_deferred_allocation_state_types,
 )
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeRequest
@@ -58,6 +63,7 @@ from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.srt.mem_cache.base_prefix_cache import (
     CacheRequestOutcome,
 )
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.runtime_context import (
     get_context,
@@ -68,6 +74,7 @@ from sglang.srt.runtime_context import (
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
 from sglang.test.scheduler_test_utils import (
     FakeReq,
     decode_queue,
@@ -124,7 +131,7 @@ class TestAllocationIntegration(CustomTestCase):
         mgr.customized_info_enabled = False
         mgr.exchange_aux_item_lens = False
         mgr.local_ip, mgr.rank_port = ip, port
-        mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[])
+        mgr.kv_args = SimpleNamespace(aux_data_ptrs=[], aux_item_lens=[], page_size=1)
         mgr.request_status = {}
         mgr.failure_lock = threading.Lock()
         mgr.failure_records = {}
@@ -372,7 +379,6 @@ class TestAllocationIntegration(CustomTestCase):
         queue.pp_size, queue.tp_rank = 1, 0
         queue.gloo_group = object()
         queue._resolve_pending_reqs = Mock()
-        queue._uses_swa_tail_prealloc = Mock(return_value=False)
         queue.token_to_kv_pool_allocator = SimpleNamespace(
             pools_share_memory=False, window_pool_names=lambda: ()
         )
@@ -389,6 +395,12 @@ class TestAllocationIntegration(CustomTestCase):
             available_size=Mock(return_value=1)
         )
         queue.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=0))
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            bind_window_tails=False,
+        )
         with patch(
             "sglang.srt.disaggregation.decode.poll_and_all_reduce",
             side_effect=lambda receivers, group: [r.poll() for r in receivers],
@@ -578,7 +590,7 @@ class TestAllocationIntegration(CustomTestCase):
         )
 
     def test_chunked_prefill_does_not_yield_for_decode_admission(self):
-        for policy in ("early", "prefill_complete"):
+        for policy in ("early", "prefill_complete", "prefill_start"):
             for inflight_steps in (0, 1):
                 with self.subTest(policy=policy, inflight_steps=inflight_steps):
                     override = get_context().override_server_args(
@@ -616,7 +628,7 @@ class TestAllocationIntegration(CustomTestCase):
                             SchedulerDisaggregationPrefillMixin.process_prefill_chunk(
                                 scheduler, None, running
                             )
-                        if policy == "prefill_complete":
+                        if policy in ("prefill_complete", "prefill_start"):
                             self.assertIs(scheduler.chunked_req, req)
                             self.assertFalse(running.batch_is_full)
                             scheduler.optimistic_release_and_requeue.assert_not_called()
@@ -732,6 +744,7 @@ class TestAllocationIntegration(CustomTestCase):
             finish_outside_step=Mock(),
             return_logprob=False,
             origin_input_ids=[1, 2],
+            kv=SimpleNamespace(row_rebound=None),
             metadata_buffer_index=0,
             time_stats=Mock(),
         )
@@ -743,7 +756,7 @@ class TestAllocationIntegration(CustomTestCase):
         scheduler.disagg_prefill_bootstrap_queue = bootstrap_queue
         scheduler.send_kv = Mock(
             side_effect=lambda r: r.disagg_kv_sender.send(
-                np.arange(len(r.origin_input_ids), dtype=np.int32)
+                np.arange(r.start_send_idx, len(r.origin_input_ids), dtype=np.int32)
             )
         )
         return scheduler, req
@@ -761,6 +774,8 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
         self.assertTrue(req.pending_bootstrap)
 
+        # The decode registered before its transfer arrives.
+        attach_mooncake_transport(self.prefill, Mock(), sessions=("decode:5",))
         self.receive_on_bootstrap_thread(self.prefill, TRANSFER_INFO)
         [(chunk, thread)] = puts
         self.assertTrue(chunk.is_last_chunk)
@@ -1263,23 +1278,14 @@ class TestAllocationIntegration(CustomTestCase):
         if not isinstance(mgr._staging_outstanding, defaultdict):
             mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
-        mgr.failed_sessions = set()
-        mgr.state_layout_rejections = {}
-        mgr.state_strides_validated = set()
+        mgr.failed_peers = set()
+        mgr.fan_in_rejections = {}
         mgr.enable_deferred_decode_kv_release = True
-        mgr.decode_kv_args_table = {
-            "session": SimpleNamespace(
-                requires_dcp_relayout=False,
-                dst_tp_rank=0,
-                dst_attn_tp_size=1,
-                dst_aux_ptrs=[],
-                dst_aux_item_lens=None,
-            )
-        }
+        peers = attach_mooncake_transport(mgr, engine_writes(lambda session, blocks: 0))
         mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
         mgr.send_aux = Mock(return_value=0)
         mgr.transfer_infos[1] = {
-            "session": SimpleNamespace(
+            peers["session"]: SimpleNamespace(
                 is_dummy=False,
                 mooncake_session_id="session",
                 dst_kv_indices=[],
@@ -1741,23 +1747,14 @@ class TestAllocationIntegration(CustomTestCase):
         mgr = self.prefill
         mgr._staging_outstanding = defaultdict(int)
         mgr.session_lock = threading.Lock()
-        mgr.failed_sessions = set()
-        mgr.state_layout_rejections = {}
-        mgr.state_strides_validated = set()
+        mgr.failed_peers = set()
+        mgr.fan_in_rejections = {}
         mgr.enable_deferred_decode_kv_release = True
-        mgr.decode_kv_args_table = {
-            "session": SimpleNamespace(
-                requires_dcp_relayout=False,
-                dst_tp_rank=0,
-                dst_attn_tp_size=1,
-                dst_aux_ptrs=[],
-                dst_aux_item_lens=None,
-            )
-        }
+        peers = attach_mooncake_transport(mgr, engine_writes(lambda session, blocks: 0))
         mgr._get_dsa_cache_transfer_skip_flags = Mock(return_value=(False, False))
         mgr.send_aux = Mock(return_value=0)
         mgr.transfer_infos[1] = {
-            "session": SimpleNamespace(
+            peers["session"]: SimpleNamespace(
                 is_dummy=False,
                 mooncake_session_id="session",
                 dst_kv_indices=[],
@@ -1812,6 +1809,121 @@ class TestAllocationIntegration(CustomTestCase):
         self.assertEqual(steps, ["aborted", "cleared"])
         self.assertNotIn(1, mgr._staging_outstanding)
         self.assertNotIn(1, mgr.request_status)
+
+    def test_prefill_start_admits_on_first_readiness_and_is_idempotent(self):
+        with get_context().override_server_args(
+            disaggregation_decode_allocation_policy="prefill_start"
+        ):
+            self.assertEqual(
+                self.receiver(room=2, policy="prefill_complete").poll(), KVPoll.Failed
+            )
+            sender, receiver = self.sender(), self.receiver(policy="prefill_start")
+            self.flush()
+            self.assertEqual(receiver.poll(), KVPoll.Bootstrapping)
+
+            sender.signal_decode_readiness()
+            self.flush()
+            self.assertEqual(receiver.poll(), KVPoll.WaitingForInput)
+
+            sender.signal_decode_readiness()
+            self.assertEqual(len(self.wire), 0)
+
+    def test_speculative_zero_prefix_rebuilds_only_on_nonzero_decode_prefix(self):
+        attach_mooncake_transport(self.prefill, Mock(), sessions=("decode:5",))
+        puts = self.transfer_queue_puts(self.prefill)
+        for room, (transfer_info_first, prefix_len, poll_before_flush) in enumerate(
+            ((False, 1, False), (True, 1, False), (True, 0, False), (False, 1, True)),
+            start=1,
+        ):
+            with self.subTest(
+                transfer_info_first=transfer_info_first,
+                prefix_len=prefix_len,
+                poll_before_flush=poll_before_flush,
+            ):
+                puts.clear()
+                sender, _ = self.sender(room=room), self.receiver(room=room)
+                self.flush()
+                scheduler, req = self.scheduler_with_parked_req(sender)
+                ti = [str(room).encode(), *TRANSFER_INFO[1:], str(prefix_len).encode()]
+                if transfer_info_first:
+                    self.receive_on_bootstrap_thread(self.prefill, ti)
+                    scheduler.send_kv_on_transfer_info(req)
+                elif poll_before_flush:
+                    scheduler.send_kv_on_transfer_info(req)
+                    with patch.object(self.prefill, "_queue_held_sends_locked"):
+                        self.receive_on_bootstrap_thread(self.prefill, ti)
+                else:
+                    scheduler.send_kv_on_transfer_info(req)
+                    self.receive_on_bootstrap_thread(self.prefill, ti)
+                self.assertEqual(len(puts), 1 if prefix_len == 0 else 0)
+
+                self.assertEqual(scheduler.process_disagg_prefill_transfer_queue(), [])
+                if poll_before_flush:
+                    self.prefill._queue_held_sends(room)
+                self.assertFalse(req.pending_bootstrap)
+                self.assertEqual(len(puts), 1)
+                chunk, _ = puts[0]
+                self.assertEqual(
+                    chunk.prefill_kv_indices.tolist(),
+                    [0, 1] if prefix_len == 0 else [1],
+                )
+                self.assertEqual(self.prefill.send_counts(room), (1, 0))
+                self.assertEqual(
+                    scheduler.send_kv.call_count, 1 if prefix_len == 0 else 2
+                )
+
+    def test_reset_for_resend_counts_only_the_rebuilt_sends_state_bytes(self):
+        """reset_for_resend cleared a never-read attribute instead of
+        _transfer_state_bytes, so a dropped speculative send's state bytes
+        survived the reset and transfer_total_bytes double-counted them after
+        the rebuild."""
+        self.prefill.kv_args.state_types = [StateType.MAMBA]
+        self.prefill.kv_args.state_item_lens = [[16]]
+        self.prefill.kv_item_lens_sum = 8
+        self.prefill.kv_shard_size = 1
+        self.prefill.get_kv_replica_factor = Mock(return_value=1)
+        sender = self.sender()
+
+        sender._record_transfer_indices(np.array([0, 1], dtype=np.int32), [[0, 1]])
+        sender.reset_for_resend()
+        sender._record_transfer_indices(np.array([1], dtype=np.int32), [[1]])
+
+        # One KV index (8 bytes) and one MAMBA row (16 bytes): the dropped
+        # send's 2 KV indices and 2 state rows must not be counted.
+        self.assertEqual(sender.get_transfer_metric().transfer_total_bytes, 24)
+
+    def test_deferred_allocation_state_types_and_radix_cache_validation(self):
+        check_deferred_allocation_state_types(
+            (
+                StateType.SWA,
+                StateType.SWA_RING,
+                StateType.DSV4_REQUEST_STATE,
+                StateType.REQUEST_ROW,
+                StateType.MAMBA,
+            ),
+            prefill_pp_size=1,
+        )
+        with self.assertRaises(ValueError):
+            check_deferred_allocation_state_types(
+                (StateType.DSV4_C128,), prefill_pp_size=1
+            )
+        with self.assertRaises(ValueError):
+            check_deferred_allocation_state_types(
+                (StateType.MINIMAX_DENSE_KV,), prefill_pp_size=2
+            )
+
+        base = dict(
+            model_path="dummy",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="mooncake",
+            disaggregation_decode_allocation_policy="prefill_start",
+            disaggregation_decode_enable_radix_cache=True,
+        )
+        _validate_deferred_decode_allocation(ServerArgs(**base))
+        with self.assertRaises(ValueError):
+            _validate_deferred_decode_allocation(
+                ServerArgs(**{**base, "enable_hierarchical_cache": True})
+            )
 
 
 if __name__ == "__main__":
