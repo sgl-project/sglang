@@ -12,6 +12,7 @@ from sglang.srt.layers.attention.vision import (
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.layernorm import RMSNorm
+from sglang.srt.multimodal.vision_geometry_cache import BoundedVisionGeometryCache
 
 
 def _rms_norm(dim: int) -> RMSNorm:
@@ -27,18 +28,6 @@ def get_vision_cos_sin(n_h: int, n_w: int, dim: int, theta: float):
     freqs = torch.stack([hpos, wpos], dim=-1).reshape(-1, 2, 1).float() * inv_freq
     freqs = freqs.flatten(1)
     return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
-
-
-@lru_cache(32)
-def get_vision_inputs(n_h: int, n_w: int, dim: int, theta: float, device):
-    """Device rotary tables and attention metadata for one image grid."""
-    cos, sin = get_vision_cos_sin(n_h, n_w, dim, theta)
-    n = n_h * n_w
-    # Passing the known length avoids device-to-host length discovery per layer.
-    metadata = prepare_vision_attention_metadata(
-        torch.tensor([0, n], dtype=torch.int32), device, max_seqlen=n
-    )
-    return cos.to(device), sin.to(device), metadata
 
 
 def apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -131,9 +120,25 @@ class ViT(nn.Module):
         self.patch_embed = PatchEmbed(args)
         self.blocks = nn.ModuleList([Block(args) for _ in range(args.vision_n_layers)])
         self.norm = _rms_norm(args.vision_dim)
+        self._geometry_cache = BoundedVisionGeometryCache()
+
+    def clear_geometry_cache(self) -> None:
+        self._geometry_cache.clear()
 
     def inputs(self, n_h: int, n_w: int, device):
-        return get_vision_inputs(n_h, n_w, self.rope_dim, self.rope_theta, device)
+        """Device rotary tables and attention metadata for one image grid."""
+        key = (n_h, n_w, device)
+        cached = self._geometry_cache.get(key)
+        if cached is None:
+            cos, sin = get_vision_cos_sin(n_h, n_w, self.rope_dim, self.rope_theta)
+            n = n_h * n_w
+            # The known length avoids device-to-host length discovery per layer.
+            metadata = prepare_vision_attention_metadata(
+                torch.tensor([0, n], dtype=torch.int32), device, max_seqlen=n
+            )
+            cached = (cos.to(device), sin.to(device), metadata)
+            self._geometry_cache.put(key, cached)
+        return cached
 
     def forward(self, patches: torch.Tensor, n_h: int, n_w: int) -> torch.Tensor:
         x = self.patch_embed(patches)

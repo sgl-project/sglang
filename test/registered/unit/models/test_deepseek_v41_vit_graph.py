@@ -1,13 +1,19 @@
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from sglang.srt.models.deepseek_v41_vit import assemble_image_span
+from sglang.srt.models.deepseek_v41_vit import (
+    ViT,
+    assemble_image_span,
+    get_vision_cos_sin,
+)
 from sglang.srt.multimodal.deepseek_v41_image_processing import image_token_types
 from sglang.srt.multimodal.deepseek_v41_vit_cuda_graph_runner import (
     DeepseekV41ViTCudaGraphRunner,
 )
+from sglang.srt.multimodal.vision_geometry_cache import BoundedVisionGeometryCache
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -28,6 +34,25 @@ def test_assemble_image_span_matches_token_types(n_llm_h, n_llm_w):
     span = assemble_image_span(features, n_llm_h, n_llm_w, start, newline, end)
 
     assert torch.equal(span, expected)
+
+
+def test_vision_inputs_are_cached_per_grid():
+    # A capture reads the tensors the runner built just before it, so the
+    # second lookup of a grid must hit the cache.
+    vit = SimpleNamespace(
+        rope_dim=8, rope_theta=100.0, _geometry_cache=BoundedVisionGeometryCache()
+    )
+    device = torch.device("cpu")
+
+    first = ViT.inputs(vit, 2, 3, device)
+    assert ViT.inputs(vit, 2, 3, device) is first
+    assert ViT.inputs(vit, 3, 2, device) is not first
+    cos, sin = get_vision_cos_sin(2, 3, 8, 100.0)
+    assert torch.equal(first[0], cos) and torch.equal(first[1], sin)
+    assert first[2].max_seqlen == 6
+
+    ViT.clear_geometry_cache(vit)
+    assert ViT.inputs(vit, 2, 3, device) is not first
 
 
 class _FakeGraph:
