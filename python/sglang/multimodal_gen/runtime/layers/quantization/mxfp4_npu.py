@@ -60,8 +60,6 @@ class NPUMXFP4Config(QuantizationConfig):
     """Config for online MXFP4 quantization on NPU (Diffusion)."""
 
     quantize_weights_on_load = True
-    # CPU staging does not guarantee FRACTAL_NZ survives prefetch.
-    supports_streaming_cpu_offload = False
 
     @classmethod
     def get_name(cls) -> str:

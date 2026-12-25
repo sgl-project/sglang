@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 from torch import nn
 
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
@@ -385,6 +385,43 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
             **kwargs,
         )
 
+    def test_streaming_offload_retained_cpu_checkpoint_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "model.safetensors")
+            save_file(
+                {
+                    "norm.weight": torch.arange(16, dtype=torch.float32),
+                    "proj.weight": torch.arange(256, dtype=torch.float32).view(16, 16),
+                },
+                path,
+            )
+            checkpoint = load_file(path)
+            for device, keep, shared in (
+                ("npu", False, False),
+                ("npu", True, True),
+                ("cuda", False, True),
+            ):
+                with self.subTest(device=device, keep=keep):
+                    model = nn.Module()
+                    model.param_names_mapping = {}
+                    model.norm = nn.LayerNorm(16, bias=False)
+                    model.proj = ReplicatedLinear(
+                        16, 16, bias=False, params_dtype=torch.float32
+                    )
+                    fsdp_load.load_model_from_full_model_state_dict(
+                        model,
+                        iter(checkpoint.items()),
+                        torch.device("cpu"),
+                        torch.float32,
+                        cpu_offload=True,
+                        keep_checkpoint_mapping=keep,
+                        stream_online_quant_device=Mock(type=device),
+                    )
+                    for name, weight in model.named_parameters():
+                        source = checkpoint[name]
+                        torch.testing.assert_close(weight, source)
+                        self.assertEqual(weight.data_ptr() == source.data_ptr(), shared)
+
     def test_fp8_checkpoint_requires_scale_aware_loader(self):
         weight = torch.ones(2, 2).to(torch.float8_e4m3fn)
         with tempfile.TemporaryDirectory() as directory:
@@ -656,7 +693,7 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
             )
         )
         self.assertTrue(is_streamable_online_quant_config(NPUMXFP4Config()))
-        self.assertFalse(
+        self.assertTrue(
             is_streamable_online_quant_config(NPUMXFP4Config(), cpu_offload=True)
         )
         self.assertTrue(

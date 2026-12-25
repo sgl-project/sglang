@@ -1002,6 +1002,14 @@ def _load_streaming_online_quantized_state_dict(
         else None
     )
     loaded_keys: set[str] = set()
+    # Small unquantized CPU parameters can keep entire safetensors shards
+    # mapped after NPU staging. Preserve intentional file-backed placement.
+    detach_cpu_views = (
+        stage_device is not None
+        and stage_device.type == "npu"
+        and not keep_checkpoint_mapping
+        and host_spill is None
+    )
     # load_state_dict visits shared modules in registration order, even
     # when the checkpoint supplies their aliases in the opposite order.
     registration_order = {key: i for i, key in enumerate(slot_targets)}
@@ -1079,6 +1087,13 @@ def _load_streaming_online_quantized_state_dict(
             cpu_offload=cpu_offload,
             is_fsdp_model=False,
         )
+        if (
+            detach_cpu_views
+            and sharded_tensor is full_tensor
+            and target_param_name not in param_to_modules
+            and reverse_entry[1] is None  # fused tensors already own their storage
+        ):
+            sharded_tensor = sharded_tensor.clone()
         del full_tensor
 
         if sharded_tensor.shape != meta_sharded_param.shape:
