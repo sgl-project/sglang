@@ -20,6 +20,7 @@ from transformers.models.qwen2_5_vl.configuration_qwen2_5_vl import (
     Qwen2_5_VLVisionConfig,
 )
 
+from sglang.media_input.vision_geometry import resize_to_pixel_budget
 from sglang.srt.environ import envs
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.mimo_v2 import MiMoV2ForCausalLM
@@ -43,7 +44,6 @@ from sglang.srt.multimodal.processors.mimo_audio import (
     MiMoAudioPipeline,
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import smart_nframes
-from sglang.srt.multimodal.vision_geometry import resize_to_pixel_budget
 from sglang.srt.runtime_context import get_device
 
 logger = logging.getLogger(__name__)

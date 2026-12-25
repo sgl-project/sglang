@@ -7,18 +7,18 @@ import torch
 import torchvision
 from torchvision.transforms import InterpolationMode
 
+from sglang.media_input.vision_geometry import (
+    ceil_by_factor,
+    floor_by_factor,
+    resize_to_pixel_budget,
+    round_by_factor,
+)
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.serving_preprocessing import (
     is_cuda_out_of_memory,
 )
 from sglang.srt.multimodal.serving_preprocessing import (
     retry_on_cpu_after_gpu_oom as retry_preprocess_on_cpu,
-)
-from sglang.srt.multimodal.vision_geometry import (
-    ceil_by_factor,
-    floor_by_factor,
-    resize_to_pixel_budget,
-    round_by_factor,
 )
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 

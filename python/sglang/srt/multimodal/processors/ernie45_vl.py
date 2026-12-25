@@ -8,6 +8,11 @@ from PIL import Image
 from torchvision.transforms import InterpolationMode
 from transformers import BaseImageProcessor
 
+from sglang.media_input.vision_geometry import (
+    floor_by_factor,
+    resize_to_pixel_budget,
+    round_by_factor,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalProcessorOutput
@@ -20,11 +25,6 @@ from sglang.srt.multimodal.processors.base_processor import (
 )
 from sglang.srt.multimodal.qwen_vl_media_processing import (
     smart_nframes as qwen_smart_nframes,
-)
-from sglang.srt.multimodal.vision_geometry import (
-    floor_by_factor,
-    resize_to_pixel_budget,
-    round_by_factor,
 )
 from sglang.srt.utils import is_npu, logger
 

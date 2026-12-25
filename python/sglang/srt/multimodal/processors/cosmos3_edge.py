@@ -24,6 +24,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from sglang.media_input.vision_geometry import resize_to_pixel_budget
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.cosmos3_edge import Cosmos3EdgeForConditionalGeneration
@@ -34,7 +35,6 @@ from sglang.srt.multimodal.processors.base_processor import (
 from sglang.srt.multimodal.processors.base_processor import (
     MultimodalSpecialTokens,
 )
-from sglang.srt.multimodal.vision_geometry import resize_to_pixel_budget
 from sglang.srt.utils.video_decoder import VideoDecoderWrapper
 
 IMAGE_MIN_PIXELS = 256 * 256
