@@ -107,7 +107,9 @@ def test_fused_rope_cat_and_cache_matches_dcp_write(T, rank, monkeypatch):
     freqs = torch.rand(max_pos, ROPE_DIM // 2, device="cuda") * 6.3
     cos, sin = freqs.cos().bfloat16(), freqs.sin().bfloat16()
     q_nope = torch.randn(T, H, KV_LORA_RANK, device="cuda").bfloat16()
-    q_pe = torch.randn(T, H, ROPE_DIM, device="cuda").bfloat16()
+    # As the merged [q_b | wq_b] GEMM leaves it: a view whose rows also hold wq_b's output.
+    q_wq = torch.randn(T, H * 192 + 4096, device="cuda").bfloat16()
+    q_pe = q_wq[:, : H * 192].unflatten(-1, (H, 192))[..., -ROPE_DIM:]
     k_nope = torch.randn(T, 1, KV_LORA_RANK, device="cuda").bfloat16()
     k_pe = torch.randn(T, 1, ROPE_DIM, device="cuda").bfloat16()
 
