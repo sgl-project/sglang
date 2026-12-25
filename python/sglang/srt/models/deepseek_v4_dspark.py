@@ -845,7 +845,7 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
         if _model_ops is not None:
-            self.fused_commit_kv = _model_ops.dspark_commit.create(self.stages)
+            self.fused_commit_kv = _model_ops.make_dspark_kv_commit(self.stages)
 
     def write_target_hidden_kv(
         self,
