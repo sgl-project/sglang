@@ -3443,21 +3443,6 @@ class TestChatStreamDisconnect(CustomTestCase):
 
 
 class TestReadsInputIdsLate(CustomTestCase):
-    def _manager(self, *, log=False, level=2, exporter=False, dump="", crash=None):
-        return SimpleNamespace(
-            request_logger=RequestLogger(
-                log_requests=log,
-                log_requests_level=level,
-                log_requests_format="text",
-                log_requests_target=None,
-            ),
-            request_metrics_exporter_manager=Mock(
-                exporter_enabled=Mock(return_value=exporter)
-            ),
-            dump_requests_folder=dump,
-            crash_dump_folder=crash,
-        )
-
     def test_generate_request_releases_prompt_after_dispatch(self):
         for dump, released in (("", True), ("/tmp/dump", False)):
             with self.subTest(dump=dump):
