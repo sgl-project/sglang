@@ -706,6 +706,30 @@ def _kpool_topk_v2(
     rows = logits.shape[0]
     group_lengths = group_lengths.to(torch.int32)
     out_cols = topk + (pool_size - 1 if seq_lens is not None else 0)
+    if _H26_TOPK_PAD and seq_lens is not None and (out_rows is None or out_rows == rows):
+        from sglang.kernels.ops.attention.dsv4.topk import topk_transform_kpool_lens_v2
+
+        # H26: the top-k writes the raw-FP8 sparse MLA's padded page table and its per-row lengths
+        # itself (pad_trtllm_nope_sparse_page_table's output, bit for bit); the backend takes them
+        # from the returned view's _h26_pt.
+        pad_cols = (out_cols + 3) // 4 * 4
+        padded = logits.new_empty((rows, pad_cols), dtype=torch.int32)
+        lens = logits.new_empty((rows,), dtype=torch.int32)
+        view = padded[:, :out_cols]
+        topk_transform_kpool_lens_v2(
+            scores=logits,
+            pool_lens=group_lengths,
+            out=view,
+            pool_size=pool_size,
+            metadata=topk_v2_plan,
+            lens=lens,
+            pad_cols=pad_cols,
+            token_seq_lens=seq_lens.to(torch.int32),
+            page_table=page_table,
+            out_offsets=topk_offsets,
+        )
+        view._h26_pt = (padded, lens)
+        return view
     full = _alloc_kpool_topk_out(
         logits=logits, rows=rows, out_cols=out_cols, out_rows=out_rows
     )
@@ -1920,6 +1944,9 @@ def _kpool_write_tail_and_maybe_compress_par_kernel(
 
 
 _H26_KPOOL_PAR = os.environ.get("SGLANG_OPT_H26_KPOOL_PAR", "0").strip() not in ("", "0")
+# SGLANG_OPT_H26_TOPK_PAD=1: the paged k-pool top-k (verify / draft extend) also emits the padded
+# sparse-MLA page table + lengths, so the backend skips pad_trtllm_nope_sparse_page_table.
+_H26_TOPK_PAD = os.environ.get("SGLANG_OPT_H26_TOPK_PAD", "0").strip() not in ("", "0")
 
 
 def kpool_write_tail_and_maybe_compress(

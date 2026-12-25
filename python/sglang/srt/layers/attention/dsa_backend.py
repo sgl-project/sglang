@@ -600,6 +600,9 @@ _DSA_NOPE_PT_FUSED = os.environ.get("SGLANG_OPT_DSA_NOPE_PT_FUSED", "0").strip()
 )
 
 
+_H26_PT_LOGGED = [False]
+
+
 def _padded_sparse_top_k(top_k: int) -> int:
     """The top-k width the raw-FP8 sparse MLA kernels read: a multiple of 4."""
     return (top_k + 3) // 4 * 4
@@ -5127,7 +5130,24 @@ class DeepseekSparseAttnBackend(
                 page_size=1,
             )
         sparse_mla_top_k_lens = None
+        h26_pt = getattr(page_table_1, "_h26_pt", None)
         if (
+            h26_pt is not None
+            and _DSA_NOPE_PT_FUSED
+            and self.qk_rope_head_dim == 0
+            and not dcp_partial
+            and not replicated_dcp
+            and not row_plan.q_pad_rows
+            and h26_pt[0].shape[0] == page_table_1.shape[0]
+            and h26_pt[0].shape[1] == _padded_sparse_top_k(page_table_1.shape[1])
+        ):
+            # SGLANG_OPT_H26_TOPK_PAD: the top-k already wrote this padded table and its lengths.
+            sparse_mla_top_k = h26_pt[0].shape[1]
+            page_table_1, sparse_mla_top_k_lens = h26_pt
+            if not _H26_PT_LOGGED[0]:
+                _H26_PT_LOGGED[0] = True
+                logger.info("H26 topk pad fused: in use")
+        elif (
             _DSA_NOPE_PT_FUSED
             and self.qk_rope_head_dim == 0
             and not dcp_partial
