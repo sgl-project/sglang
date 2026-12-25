@@ -193,15 +193,26 @@ class AnimaAdaLayerNorm(nn.Module):
             rank, (3 if gated else 2) * hidden_size, bias=False
         )
 
-    def project_modulation(self, embedded_timestep, temb):
-        modulation = self.linear_1(torch.nn.functional.silu(embedded_timestep))[0]
+    def project_modulation(self, embedded_timestep, temb, silu_embedded_timestep=None):
+        activated = (
+            torch.nn.functional.silu(embedded_timestep)
+            if silu_embedded_timestep is None
+            else silu_embedded_timestep
+        )
+        modulation = self.linear_1(activated)[0]
         modulation = self.linear_2(modulation)[0]
         modulation = modulation + temb[..., : modulation.shape[-1]]
         return modulation.unsqueeze(1).chunk(3 if self.gated else 2, dim=-1)
 
-    def forward(self, x, embedded_timestep, temb, values=None):
+    def forward(
+        self, x, embedded_timestep, temb, values=None, silu_embedded_timestep=None
+    ):
         if values is None:
-            values = self.project_modulation(embedded_timestep, temb)
+            values = self.project_modulation(
+                embedded_timestep,
+                temb,
+                silu_embedded_timestep=silu_embedded_timestep,
+            )
         shift, scale = values[:2]
         if (
             is_in_breakable_cuda_graph()
@@ -303,7 +314,7 @@ class AnimaAttention(nn.Module):
             or not q.is_cuda
             or q.dtype != torch.bfloat16
             or _ANIMA_NORM_ROPE.disabled
-            or not current_arch().is_sm(10, 3)
+            or not current_arch().is_sm_at_least(10)
             or nn.modules.module._global_forward_hooks
             or nn.modules.module._global_forward_pre_hooks
             or any(
@@ -407,22 +418,42 @@ class AnimaFeedForward(nn.Module):
         return self.net[2](x)[0]
 
 
-def _residual_then_norm(norm, residual, update, gate, embedded_timestep, temb, values):
-    def eager():
+def _residual_then_norm(
+    norm,
+    residual,
+    update,
+    gate,
+    embedded_timestep,
+    temb,
+    values,
+    *,
+    silu_embedded_timestep=None,
+):
+    def eager(projected=None):
         result = _anima_residual_add(residual, update, gate)
-        kwargs = {} if values is None else {"values": values}
-        x, next_gate = norm(result, embedded_timestep, temb, **kwargs)
-        return x, result, next_gate
+        vals = values if projected is None else projected
+        if vals is not None:
+            out = norm(result, embedded_timestep, temb, values=vals)
+        elif silu_embedded_timestep is not None and type(norm) is AnimaAdaLayerNorm:
+            out = norm(
+                result,
+                embedded_timestep,
+                temb,
+                silu_embedded_timestep=silu_embedded_timestep,
+            )
+        else:
+            out = norm(result, embedded_timestep, temb)
+        if norm.gated:
+            x, next_gate = out
+            return x, result, next_gate
+        return out, result, None
 
-    # Cached modulations are available on resident eager CFG passes. Preserve
-    # module calls when a wrapper or hook observes either normalization.
+    # Preserve module calls when a wrapper or hook observes either normalization.
     if (
-        values is None
-        or torch.compiler.is_compiling()
-        or is_in_breakable_cuda_graph()
+        torch.compiler.is_compiling()
         or torch.is_grad_enabled()
         or norm.training
-        or not current_arch().is_sm(10, 3)
+        or not current_arch().is_sm_at_least(10)
         or type(norm) is not AnimaAdaLayerNorm
         or not is_plain_layer_norm(norm.norm, 2048)
         or nn.modules.module._global_forward_pre_hooks
@@ -435,24 +466,42 @@ def _residual_then_norm(norm, residual, update, gate, embedded_timestep, temb, v
         )
     ):
         return eager()
-    shift, scale, next_gate = values
+    projected = values
+    if projected is None:
+        if "project_modulation" in vars(norm):
+            return eager()
+        projected = norm.project_modulation(
+            embedded_timestep,
+            temb,
+            silu_embedded_timestep=silu_embedded_timestep,
+        )
+    shift, scale = projected[:2]
+    next_gate = projected[2] if norm.gated else None
     sig = (residual.device, residual.shape, norm.norm.eps)
     if not _ANIMA_RESNORM.can_attempt(sig):
-        return eager()
+        return eager(projected)
     try:
         pair = try_anima_gated_resnorm(
             residual, update, gate, scale, shift, norm.norm.eps
         )
     except Exception as exc:
         _ANIMA_RESNORM.on_exception(exc, logger=logger)
-        return eager()
+        return eager(projected)
     if pair is None:
-        return eager()
+        return eager(projected)
+    if not norm.gated:
+        if _ANIMA_RESNORM.is_verified(sig):
+            return pair[0], pair[1], None
+        ref_out, ref_res, _ = eager(projected)
+        accepted = _ANIMA_RESNORM.accept_or_fallback(
+            pair, (ref_out, ref_res), sig=sig, equal=tensors_equal, logger=logger
+        )
+        return accepted[0], accepted[1], None
     out = (*pair, next_gate)
     if _ANIMA_RESNORM.is_verified(sig):
         return out
     return _ANIMA_RESNORM.accept_or_fallback(
-        out, eager(), sig=sig, equal=tensors_equal, logger=logger
+        out, eager(projected), sig=sig, equal=tensors_equal, logger=logger
     )
 
 
@@ -467,6 +516,63 @@ class AnimaTransformerBlock(nn.Module):
         self.norm3 = AnimaAdaLayerNorm(size, rank)
         self.ff = AnimaFeedForward(config, quant_config, f"{prefix}.ff")
 
+    def _forward_with_deferred_residual(
+        self,
+        hidden_states,
+        encoder_hidden_states,
+        embedded_timestep,
+        temb,
+        rope,
+        attn_mask_meta=None,
+        modulations=None,
+        *,
+        pending_ff=None,
+        defer_ff_residual=False,
+        silu_embedded_timestep=None,
+    ):
+        mod0 = None if modulations is None else modulations[0]
+        if pending_ff is not None:
+            prev_update, prev_gate = pending_ff
+            x, hidden_states, gate = _residual_then_norm(
+                self.norm1,
+                hidden_states,
+                prev_update,
+                prev_gate,
+                embedded_timestep,
+                temb,
+                mod0,
+                silu_embedded_timestep=silu_embedded_timestep,
+            )
+        else:
+            kw = {} if mod0 is None else {"values": mod0}
+            if mod0 is None and silu_embedded_timestep is not None:
+                kw["silu_embedded_timestep"] = silu_embedded_timestep
+            x, gate = self.norm1(hidden_states, embedded_timestep, temb, **kw)
+        x, hidden_states, gate = _residual_then_norm(
+            self.norm2,
+            hidden_states,
+            self.attn1(x, rope=rope, attn_mask_meta=attn_mask_meta),
+            gate,
+            embedded_timestep,
+            temb,
+            None if modulations is None else modulations[1],
+            silu_embedded_timestep=silu_embedded_timestep,
+        )
+        x, hidden_states, gate = _residual_then_norm(
+            self.norm3,
+            hidden_states,
+            self.attn2(x, context=encoder_hidden_states),
+            gate,
+            embedded_timestep,
+            temb,
+            None if modulations is None else modulations[2],
+            silu_embedded_timestep=silu_embedded_timestep,
+        )
+        ff_out = self.ff(x)
+        if defer_ff_residual:
+            return hidden_states, (ff_out, gate)
+        return _anima_residual_add(hidden_states, ff_out, gate)
+
     def forward(
         self,
         hidden_states,
@@ -477,27 +583,15 @@ class AnimaTransformerBlock(nn.Module):
         attn_mask_meta=None,
         modulations=None,
     ):
-        kw = {} if modulations is None else {"values": modulations[0]}
-        x, gate = self.norm1(hidden_states, embedded_timestep, temb, **kw)
-        x, hidden_states, gate = _residual_then_norm(
-            self.norm2,
+        return self._forward_with_deferred_residual(
             hidden_states,
-            self.attn1(x, rope=rope, attn_mask_meta=attn_mask_meta),
-            gate,
+            encoder_hidden_states,
             embedded_timestep,
             temb,
-            None if modulations is None else modulations[1],
+            rope,
+            attn_mask_meta=attn_mask_meta,
+            modulations=modulations,
         )
-        x, hidden_states, gate = _residual_then_norm(
-            self.norm3,
-            hidden_states,
-            self.attn2(x, context=encoder_hidden_states),
-            gate,
-            embedded_timestep,
-            temb,
-            None if modulations is None else modulations[2],
-        )
-        return _anima_residual_add(hidden_states, self.ff(x), gate)
 
 
 class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
@@ -610,7 +704,7 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             or temb.requires_grad
             or not embedded_timestep.is_contiguous()
             or not temb.is_contiguous()
-            or torch.cuda.get_device_capability(embedded_timestep.device) != (10, 3)
+            or torch.cuda.get_device_capability(embedded_timestep.device)[0] < 10
             or get_world_size() != 1
         ):
             return None
@@ -754,23 +848,69 @@ class AnimaTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixin):
             timestep.to(hidden_states.dtype) / 1000, hidden_states.dtype
         )
         modulations = self._step_modulations(timestep, embedded_timestep, temb)
-        for i, block in enumerate(self.transformer_blocks):
-            kw = (
-                {}
-                if modulations is None
-                else {"modulations": modulations[3 * i : 3 * i + 3]}
+        silu_embedded_timestep = (
+            torch.nn.functional.silu(embedded_timestep) if modulations is None else None
+        )
+        can_defer_cross_block = (
+            not torch.compiler.is_compiling()
+            and not torch.is_grad_enabled()
+            and not self.layerwise_offload_managers
+            and current_arch().is_sm_at_least(10)
+            and not nn.modules.module._global_forward_pre_hooks
+            and not nn.modules.module._global_forward_hooks
+            and all(
+                type(block) is AnimaTransformerBlock
+                and "forward" not in vars(block)
+                and not block._forward_pre_hooks
+                and not block._forward_hooks
+                for block in self.transformer_blocks
             )
-            hidden_states = block(
+        )
+        pending_ff = None
+        for i, block in enumerate(self.transformer_blocks):
+            block_mods = None if modulations is None else modulations[3 * i : 3 * i + 3]
+            ctx_i = encoder_hidden_states if context_kvs is None else context_kvs[i]
+            if can_defer_cross_block:
+                hidden_states, pending_ff = block._forward_with_deferred_residual(
+                    hidden_states,
+                    ctx_i,
+                    embedded_timestep,
+                    temb,
+                    rope,
+                    attn_mask_meta,
+                    block_mods,
+                    pending_ff=pending_ff,
+                    defer_ff_residual=True,
+                    silu_embedded_timestep=silu_embedded_timestep,
+                )
+            else:
+                kw = {} if block_mods is None else {"modulations": block_mods}
+                hidden_states = block(
+                    hidden_states,
+                    ctx_i,
+                    embedded_timestep,
+                    temb,
+                    rope,
+                    attn_mask_meta,
+                    **kw,
+                )
+        out_mod = None if modulations is None else modulations[-1]
+        if pending_ff is not None:
+            hidden_states, _, _ = _residual_then_norm(
+                self.norm_out,
                 hidden_states,
-                encoder_hidden_states if context_kvs is None else context_kvs[i],
+                pending_ff[0],
+                pending_ff[1],
                 embedded_timestep,
                 temb,
-                rope,
-                attn_mask_meta,
-                **kw,
+                out_mod,
+                silu_embedded_timestep=silu_embedded_timestep,
             )
-        kw = {} if modulations is None else {"values": modulations[-1]}
-        hidden_states = self.norm_out(hidden_states, embedded_timestep, temb, **kw)
+        else:
+            kw = {} if out_mod is None else {"values": out_mod}
+            if out_mod is None and silu_embedded_timestep is not None:
+                kw["silu_embedded_timestep"] = silu_embedded_timestep
+            hidden_states = self.norm_out(hidden_states, embedded_timestep, temb, **kw)
         hidden_states = self.proj_out(hidden_states)[0]
         hidden_states = gather_seq(hidden_states, shard.orig_len)
         # checkpoint output ordering is (ph, pw, pt, c), unlike the input patches

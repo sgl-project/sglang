@@ -601,14 +601,41 @@ def _component_sizes(shards, read_headers):
     return sizes or None
 
 
+_MODEL_INDEX_FILENAMES = ("model_index.json", "modular_model_index.json")
+
+
+def _load_sizing_model_index(path: str) -> dict[str, Any]:
+    with open(path) as f:
+        index = json.load(f)
+    if os.path.basename(path) != "modular_model_index.json":
+        return index
+    normalized: dict[str, Any] = {}
+    for name, spec in index.items():
+        if name == "_blocks_class_name":
+            continue
+        if isinstance(spec, list) and len(spec) == 3 and isinstance(spec[2], dict):
+            # Native loaders consume each modular component from its own subfolder.
+            if spec[2].get("subfolder", name) != name:
+                raise ValueError(
+                    f"Modular component {name!r} uses non-matching subfolder "
+                    f"{spec[2].get('subfolder')!r}"
+                )
+            normalized[name] = spec[:2]
+        else:
+            normalized[name] = spec
+    return normalized
+
+
 def _cached_component_sizes(root, select_vae_weight_files):
-    with open(os.path.join(root, "model_index.json")) as f:
-        shards = _component_shards(
-            json.load(f),
-            lambda name: os.listdir(os.path.join(root, name)),
-            lambda path: _index_shard_names(os.path.join(root, path)),
-            select_vae_weight_files,
-        )
+    index_path = os.path.join(root, "model_index.json")
+    if not os.path.isfile(index_path):
+        index_path = os.path.join(root, "modular_model_index.json")
+    shards = _component_shards(
+        _load_sizing_model_index(index_path),
+        lambda name: os.listdir(os.path.join(root, name)),
+        lambda path: _index_shard_names(os.path.join(root, path)),
+        select_vae_weight_files,
+    )
     return _component_sizes(
         shards,
         lambda paths: (
@@ -627,7 +654,11 @@ def _hub_component_sizes(repo_id, subfolder, revision, select_vae_weight_files):
         if sibling.rfilename.startswith(prefix):
             folder, _, name = sibling.rfilename[len(prefix) :].rpartition("/")
             files[folder].add(name)
-    if not info.sha or "model_index.json" not in files[""]:
+    index_name = next(
+        (name for name in _MODEL_INDEX_FILENAMES if name in files[""]),
+        None,
+    )
+    if not info.sha or index_name is None:
         return None
 
     def local_json(path):
@@ -638,13 +669,12 @@ def _hub_component_sizes(repo_id, subfolder, revision, select_vae_weight_files):
             repo_id=repo_id, filename=f"{prefix}{path}", revision=info.sha
         )
 
-    with open(local_json("model_index.json")) as f:
-        shards = _component_shards(
-            json.load(f),
-            files.__getitem__,
-            lambda path: _index_shard_names(local_json(path)),
-            select_vae_weight_files,
-        )
+    shards = _component_shards(
+        _load_sizing_model_index(local_json(index_name)),
+        files.__getitem__,
+        lambda path: _index_shard_names(local_json(path)),
+        select_vae_weight_files,
+    )
     with ThreadPoolExecutor(max_workers=4) as pool:
         return _component_sizes(shards, lambda paths: pool.map(header, paths))
 
@@ -677,7 +707,10 @@ def checkpoint_component_sizes(
             root = snapshot_download(
                 repo_id=model_path,
                 revision=revision,
-                allow_patterns=[posixpath.join(subfolder or "", "model_index.json")],
+                allow_patterns=[
+                    posixpath.join(subfolder or "", name)
+                    for name in _MODEL_INDEX_FILENAMES
+                ],
                 local_files_only=True,
             )
             return _cached_component_sizes(
