@@ -18,6 +18,11 @@ This document provides a list of commonly used environment variables and aims to
   </thead>
   <tbody>
     <tr>
+      <td><code>SGLANG_NPU_HC_CUBE</code></td>
+      <td>Enable the <code>triton_cube</code> projection in hyper-connection mix on Ascend910_9362. Requires an sgl-kernel-npu build with <code>can_use_hc_mix_cube</code>, contiguous BF16 ND tensors, four branches of width 2048, low rank 256, and 8, 16, 32 or 64 rows per rank. Other shapes and older wheels keep the default implementation. Set before starting the server.</td>
+      <td><code>false</code></td>
+    </tr>
+    <tr>
       <td><code>SGLANG_NPU_USE_MLAPO</code></td>
       <td>Adopts the <code>MLAPO</code> fusion operator in the attention <br/> preprocessing stage of the MLA model.</td>
       <td><code>false</code></td>

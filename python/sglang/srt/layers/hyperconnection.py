@@ -211,6 +211,7 @@ class GatedResidual(nn.Module):
             self.hc_count = self.hc_count + 1
         self.hidden_size = config.hidden_size
         self.params_dtype = config.params_dtype
+        self._npu_hc_cube = _is_npu and envs.SGLANG_NPU_HC_CUBE.get()
 
         norm_dim = (
             self.config.hidden_size * self.hc_count
@@ -668,15 +669,21 @@ class GatedResidual(nn.Module):
                 hyper_input.unflatten(-1, (self.hc_count, self.hidden_size))
             ).flatten(-2)
         if _is_npu:
-            from sgl_kernel_npu.operators.hyper_conn import hc_mix
+            from sgl_kernel_npu.operators import hyper_conn
 
-            mixed_input = hc_mix(
-                hyper_input_normed,
-                self.input_mix_weight_down.weight,
-                self.input_mix_weight_up.weight,
-                self.hc_count,
-                self.hidden_size,
-            ).to(self.params_dtype)
+            down = self.input_mix_weight_down.weight
+            up = self.input_mix_weight_up.weight
+            args = (hyper_input_normed, down, up, self.hc_count, self.hidden_size)
+            # Older sgl-kernel-npu wheels expose only the regular hc_mix.
+            if (
+                self._npu_hc_cube
+                and hasattr(hyper_conn, "can_use_hc_mix_cube")
+                and hyper_conn.can_use_hc_mix_cube(*args)
+            ):
+                mixed_input = hyper_conn.hc_mix(*args, impl="triton_cube")
+            else:
+                mixed_input = hyper_conn.hc_mix(*args)
+            mixed_input = mixed_input.to(self.params_dtype)
         elif (
             self._jit_mix_ok
             and hyper_input_normed.is_cuda
