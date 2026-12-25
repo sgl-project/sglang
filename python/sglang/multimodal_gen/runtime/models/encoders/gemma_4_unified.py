@@ -89,10 +89,71 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-def _apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+def _apply_rotary_eager(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
     # x: [B, S, H, D]; cos/sin: [B, S, D]
     cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
     return x * cos + _rotate_half(x) * sin
+
+
+_GEMMA4_ROPE = None
+
+
+def _apply_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+    """Eager rotate-half, or one bit-exact Triton launch behind the gate.
+
+    The eager chain is five kernels (neg, cat, two muls, add). Both paths keep
+    its rounding: BF16 rounds each product, then the add, then the store;
+    FP32 rounds both products before the add (see the kernel modules).
+    """
+    global _GEMMA4_ROPE
+    from sglang.kernels.ops.diffusion import (
+        BitExactFusionGate,
+        can_use_fused_rope_rotate_half_fp32_rows,
+        fused_rope_rotate_half_bitexact,
+        fused_rope_rotate_half_fp32_rows,
+    )
+
+    if _GEMMA4_ROPE is None:
+        _GEMMA4_ROPE = BitExactFusionGate("Gemma4 encoder RoPE", per_signature=True)
+    if not (
+        x.is_cuda
+        and x.ndim == 4
+        and x.is_contiguous()
+        and all(dim > 0 for dim in x.shape)
+        and x.shape[-1] % 2 == 0
+        and x.dtype is cos.dtype is sin.dtype
+        and cos.shape == sin.shape == (x.shape[0], x.shape[1], x.shape[-1])
+        and cos.is_contiguous()
+        and sin.is_contiguous()
+        and cos.device == sin.device == x.device
+    ):
+        return _apply_rotary_eager(x, cos, sin)
+    batch, seq, heads, head_dim = x.shape
+    rows = batch * seq
+    sig = (x.device, batch, seq, heads, head_dim, x.dtype)
+
+    def reference():
+        return _apply_rotary_eager(x, cos, sin)
+
+    if x.dtype is torch.bfloat16:
+        return _GEMMA4_ROPE.run(
+            lambda: fused_rope_rotate_half_bitexact(
+                x.view(rows, 1, heads, head_dim),
+                cos.view(rows, head_dim),
+                sin.view(rows, head_dim),
+            ).view(batch, seq, heads, head_dim),
+            reference,
+            sig=sig,
+        )
+    if x.dtype is torch.float32 and can_use_fused_rope_rotate_half_fp32_rows(
+        x, cos, sin
+    ):
+        return _GEMMA4_ROPE.run(
+            lambda: fused_rope_rotate_half_fp32_rows(x, cos, sin),
+            reference,
+            sig=sig,
+        )
+    return reference()
 
 
 def _repeat_kv(x: torch.Tensor, groups: int) -> torch.Tensor:
