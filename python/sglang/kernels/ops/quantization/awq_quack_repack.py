@@ -57,12 +57,14 @@ def awq_to_quack_w4a16(
     # final row count, and only the tail is padded.
     tail = rows(n_full, n) if n_full < n else None
     total = n_full // 64 + (0 if tail is None else tail[0].shape[0])
-    blob = sf = None
+    # Allocate the outputs before any chunk's scratch, so the scratch frees whole
+    # allocator blocks instead of leaving holes beside the result.
+    b, s = rows(0, 64)
+    blob = b.new_empty(total, *b.shape[1:])
+    sf = s.new_empty(total, *s.shape[1:])
+    del b, s
     for c in range(0, n_full, _CHUNK_N):
         b, s = rows(c, c + _CHUNK_N)
-        if blob is None:
-            blob = b.new_empty(total, *b.shape[1:])
-            sf = s.new_empty(total, *s.shape[1:])
         blob[c // 64 : (c + _CHUNK_N) // 64] = b
         sf[c // 64 : (c + _CHUNK_N) // 64] = s
     if tail is not None:
