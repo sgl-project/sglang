@@ -192,7 +192,6 @@ class DSparkWorkerV2(BaseSpecWorker):
     _prepare_inputs_once = False
     num_folded_verify_ids_steps = 0
     num_relayed_in_graph_steps = 0
-    _draft_weight_update_error = None
     _runtime = None
 
     def weight_update_runners(self) -> list[tuple[str, "ModelRunner"]]:
@@ -543,7 +542,6 @@ class DSparkWorkerV2(BaseSpecWorker):
             and is_cuda()
             and get_spec().speculative_dflash_draft_kv_ring
             and isinstance(self.draft_model, MLADSparkModel)
-            and envs.SGLANG_ML4_DSPARK_STATIC_RUNTIME.get()
         )
         if self._enable_ring_static_epilogue:
             self._prepare_inputs_once = True
@@ -675,7 +673,7 @@ class DSparkWorkerV2(BaseSpecWorker):
             else None
         )
         error = pp.broadcast_object(error, src=pp.world_size - 1)
-        self._draft_weight_update_error = error
+        self.draft_weight_update_error = error
         if error is not None:
             self.model_runner.model._derived_weight_cache_error = error
 

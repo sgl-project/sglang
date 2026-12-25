@@ -62,6 +62,7 @@ from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import (
     deepgemm_w8a8_block_fp8_linear_with_fallback,
 )
+from sglang.srt.layers.quantization.vision import resolve_vision_quant_config
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.vocab_parallel_embedding import (
     ParallelLMHead,
@@ -1613,7 +1614,9 @@ class HYV4FlashForConditionalGeneration(
             self.visual_token_ids = (config.image_token_id, config.video_token_id)
             if not should_skip_vision_tower(config):
                 self.visual = HYV4VisionTransformer(
-                    config.vision_config, quant_config=None, prefix="visual"
+                    config.vision_config,
+                    quant_config=resolve_vision_quant_config(quant_config),
+                    prefix="visual",
                 )
         self.is_mrope_enabled = has_vision_config
         self.model = HYV4FlashModel(
