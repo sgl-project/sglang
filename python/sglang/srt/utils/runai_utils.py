@@ -57,15 +57,10 @@ def read_safetensors_header(path: str) -> dict:
     """Read and parse only the JSON header of a safetensors file via RunAI FileStreamer."""
     from runai_model_streamer import FileChunks, FileStreamer
 
-    def _make_chunk(offset: int, size: int):
-        if hasattr(FileChunks, "contiguous"):
-            return FileChunks.contiguous(0, path, offset, [size])
-        return FileChunks(0, path, offset, [size])
-
     with FileStreamer() as fs:
 
         def _read(offset: int, size: int) -> bytes:
-            fs.stream_files([_make_chunk(offset, size)])
+            fs.stream_files([FileChunks.contiguous(0, path, offset, [size])])
             data = b"".join(buf.numpy().tobytes() for _, _, buf in fs.get_chunks())
             if len(data) < size:
                 raise ValueError(
