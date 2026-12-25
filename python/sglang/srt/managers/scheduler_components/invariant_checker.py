@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections import deque
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import (
     TYPE_CHECKING,
     Callable,
@@ -20,6 +21,7 @@ import torch
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     PoolStats,
     SchedulerPoolStatsObserver,
@@ -643,6 +645,30 @@ class SchedulerInvariantChecker:
             {req for req in reqs if req.inflight_steps != 0},
             "Requests admitted while an older step still carries them",
         )
+
+    @staticmethod
+    def discard_partial_prefills(
+        reqs: Iterable[Req], *, chunked_req: Optional[Req]
+    ) -> None:
+        """At admission from the waiting queue: only the chunked request may stop
+        short of its prompt. Any other would decode from a truncated prompt, so
+        it ends with an error after this step, its output dropped."""
+        for req in reqs:
+            prompt_len = len(req.full_untruncated_fill_ids)
+            if req is chunked_req or req.extend_end >= prompt_len:
+                continue
+            logger.error(
+                f"Request {req.rid} was admitted with {req.extend_end} of "
+                f"{prompt_len} prompt tokens "
+                f"without being tracked as the chunked request"
+            )
+            req.request_discard(
+                FINISH_ABORT(
+                    "Prompt was only partially prefilled",
+                    HTTPStatus.INTERNAL_SERVER_ERROR,
+                    "InternalServerError",
+                )
+            )
 
     def _check_request_lists(self, batch: ScheduleBatch) -> None:
         """At the launch of `batch`: each live request is in exactly one list,

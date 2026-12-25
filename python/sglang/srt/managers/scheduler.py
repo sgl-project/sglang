@@ -6082,6 +6082,9 @@ class Scheduler(
         admitted = [req for req in can_run_list if req is not resumed_req]
         self.invariant_checker.check_admitted(admitted)
         new_chunked_req = adder.new_chunked_req
+        self.invariant_checker.discard_partial_prefills(
+            admitted, chunked_req=new_chunked_req
+        )
         if new_chunked_req is not None:
             # Update chunked prefill
             assert self.chunked_req is None
