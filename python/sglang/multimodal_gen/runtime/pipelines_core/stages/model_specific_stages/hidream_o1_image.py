@@ -561,9 +561,9 @@ class HiDreamO1ImageDecodingStage(PipelineStage):
 
         trajectory_decoded = None
         if batch.return_trajectory_decoded:
-            assert (
-                batch.trajectory_latents is not None
-            ), "batch should have trajectory latents"
+            assert batch.trajectory_latents is not None, (
+                "batch should have trajectory latents"
+            )
             # Stacked as [batch, timesteps, patches, channels * patch^2]; decode
             # per timestep, since unpatchify is cheap enough not to need batching.
             trajectory_decoded = [
