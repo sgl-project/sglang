@@ -848,7 +848,8 @@ fused_qknorm_rope_half_warp(const QKNormRopeParamsT<false, kOutOfPlace, kCopyV> 
         if (num_v_pairs > 0) {
           const uint32_t v_pairs_per_chunk = div_ceil(num_v_pairs, chunks_per_token);
           const uint32_t vp_start = chunk_id * v_pairs_per_chunk;
-          const uint32_t vp_end = vp_start + v_pairs_per_chunk < num_v_pairs ? vp_start + v_pairs_per_chunk : num_v_pairs;
+          const uint32_t vp_end =
+              vp_start + v_pairs_per_chunk < num_v_pairs ? vp_start + v_pairs_per_chunk : num_v_pairs;
           if (vp_start < vp_end) {
             const int64_t v_in_tok = token_id * params.v_stride_bytes;
             const int64_t v_out_tok = token_id * params.v_out_stride_bytes;
