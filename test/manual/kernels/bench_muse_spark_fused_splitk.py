@@ -1,5 +1,5 @@
 """A/B of the Muse Spark fused split-K projections on gfx950: the two-launch path vs the fused kernel with the Triton
-main loop vs the fused kernel with the TLX main loop (SGLANG_USE_TLX_SPLITK_LOOP), at decode / verify widths.
+main loop vs the fused kernel with the TLX main loop, at decode / verify widths.
 
 Each call is timed in a HIP graph of 20 x 8 calls that rotate over 8 weight copies, so the weight stream (37.7 MB
 QKV, 75.5 MB router / pooler) comes from HBM rather than the 256 MB MALL, as in a full model.
@@ -8,6 +8,7 @@ QKV, 75.5 MB router / pooler) comes from HBM rather than the 256 MB MALL, as in 
 """
 
 import argparse
+from unittest.mock import patch
 
 import torch
 
@@ -15,12 +16,11 @@ from sglang.kernels.ops.attention.qk_norm_rope_cache import qkv_proj_qk_norm_rop
 from sglang.kernels.ops.attention.qkv_proj_qk_norm_rope_cache_fused import (
     qkv_proj_qk_norm_rope_cache_fused,
 )
-from sglang.kernels.ops.gemm.splitk_tile import tlx_available
+from sglang.kernels.ops.gemm import splitk_tile
 from sglang.kernels.ops.moe.joint_router_pooler_topk_fused import (
     joint_router_pooler_topk_fused,
 )
 from sglang.kernels.ops.moe.router_pooler_topk import joint_router_pooler_topk
-from sglang.srt.environ import envs
 
 _K = 8192
 _COPIES = 8
@@ -127,7 +127,7 @@ def main():
     parser.add_argument("--rows", default="1,4,8,16,24,32")
     args = parser.parse_args()
     variants = ["two-launch", "fused triton"] + (
-        ["fused tlx"] if tlx_available() else []
+        ["fused tlx"] if splitk_tile.tlx_available() else []
     )
     print(
         f"{'site':6} {'rows':>4} "
@@ -142,12 +142,10 @@ def main():
             ):  # the rows the joint split-K branch serves
                 continue
             calls = make(m)
-            times = {}
-            for variant in variants:
-                with envs.SGLANG_ENABLE_ROCM_MUSE_FUSED_SPLITK.override(
-                    variant != "two-launch"
-                ):
-                    times[variant] = _graph_us(calls[variant])
+            with patch.object(splitk_tile, "fused_splitk_supported", lambda _: False):
+                times = {"two-launch": _graph_us(calls["two-launch"])}
+            for variant in variants[1:]:
+                times[variant] = _graph_us(calls[variant])
             ratio = (
                 times["fused tlx"] / times["fused triton"]
                 if "fused tlx" in times

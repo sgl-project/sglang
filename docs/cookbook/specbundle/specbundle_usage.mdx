@@ -29,7 +29,7 @@ git clone https://github.com/sgl-project/SpecForge.git
 You can use the following command to launch the SGLang server with SpecBundle models. Please add `--tp`, `--ep` and `--mem-fraction-static` arguments when you encounter memory issues.
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model <target-model-path> \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path <draft-model-path> \
@@ -41,7 +41,7 @@ python3 -m sglang.launch_server \
 For example:
 
 ```bash Command
-SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 python3 -m sglang.launch_server \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 sglang serve \
     --model Qwen/Qwen3-30B-A3B-Instruct-2507 \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path lmsys/SGLang-EAGLE3-Qwen3-30B-A3B-Instruct-2507-SpecForge-Nex \
@@ -60,7 +60,7 @@ We provide a benchmark suite to evaluate the performance of SpecBundle draft mod
 1. Launch an SGLang Server
 
 ```bash Command
-SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 python3 -m sglang.launch_server \
+SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN=1 sglang serve \
     --model Qwen/Qwen3-30B-A3B-Instruct-2507 \
     --speculative-algorithm EAGLE3 \
     --speculative-draft-model-path lmsys/SGLang-EAGLE3-Qwen3-30B-A3B-Instruct-2507-SpecForge-Nex \
