@@ -578,6 +578,8 @@ def _dsa_kv_cache_dtype_default(view: Any) -> dict:
             )
             return {"kv_cache_dtype": "bfloat16"}
         return {}
+    if get_platform().is_mlu:
+        return {"kv_cache_dtype": "bfloat16"} if view.kv_cache_dtype == "auto" else {}
 
     if kimi_k31:
         return _kimi_k31_kv_cache_dtype(view)
@@ -844,6 +846,9 @@ def _dsa_split_backend_resolution(view: Any) -> dict:
             declared.get("dsa_topk_backend", view.dsa_topk_backend),
         )
         return declared
+    if get_platform().is_mlu:
+        # MLU's unified attention backend owns both DSA phases and indexer selection.
+        return {}
 
     import torch
 
