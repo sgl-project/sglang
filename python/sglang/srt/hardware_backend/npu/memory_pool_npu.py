@@ -731,6 +731,18 @@ class NPUMHATokenToKOnlyPool(MHATokenToKOnlyPool):
             cache_k.contiguous().view(-1, self.head_num, self.head_dim),
         )
 
+    def move_k_cache(self, tgt_loc: torch.Tensor, src_loc: torch.Tensor):
+        """Move token rows in the page-major K buffer by flattened page/slot."""
+        if self.layer_num == 0 or tgt_loc.numel() == 0:
+            return
+        size_limit = self.size + self.page_size
+        maybe_detect_oob(tgt_loc, 0, size_limit, "move_k_cache tgt_loc")
+        maybe_detect_oob(src_loc, 0, size_limit, "move_k_cache src_loc")
+        tgt = tgt_loc.reshape(-1).long()
+        src = src_loc.reshape(-1).long()
+        rows = self.k_buffer_tensor.flatten(1, 2)
+        rows.index_copy_(1, tgt, rows.index_select(1, src))
+
     def get_contiguous_buf_infos(self):
         data_ptrs = [
             self.get_key_buffer(i).data_ptr()

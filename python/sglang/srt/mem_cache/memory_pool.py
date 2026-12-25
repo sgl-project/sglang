@@ -3987,20 +3987,13 @@ class MHATokenToKVPool(KVCache, MHAKVView):
         # Physical move strategy. Override for layouts that change buffer
         # identity (e.g. PageMajorMHATokenToKVPool always uses the native move).
         if self.use_native_move_kv_cache:
-            move_kv_cache_native(
-                self.k_buffer,
-                self.v_buffer,
-                tgt_loc,
-                src_loc,
-                page_major_4d=_is_npu,
-            )
+            move_kv_cache_native(self.k_buffer, self.v_buffer, tgt_loc, src_loc)
             if getattr(self, "k_scale_buffer", None) is not None:
                 move_kv_cache_native(
                     self.k_scale_buffer,
                     self.v_scale_buffer,
                     tgt_loc,
                     src_loc,
-                    page_major_4d=_is_npu,
                 )
             self._move_native_fp4_scales(tgt_loc, src_loc)
             return
@@ -7049,41 +7042,23 @@ class DSATokenToKVPool(MLATokenToKVPool):
 
 def move_kv_cache_native(
     k_buffer: List[torch.Tensor],
-    v_buffer: Optional[List[torch.Tensor]],
+    v_buffer: List[torch.Tensor],
     tgt_loc: torch.Tensor,
     src_loc: torch.Tensor,
-    *,
-    page_major_4d: bool = False,
 ):
     """Move token-granular K/V rows from ``src_loc`` to ``tgt_loc``.
 
-    Per-layer buffers are 3-D ``[max_slots, head_num, head_dim]`` pools.
-    NPU paged pools may expose 4-D ``[pages, page_size, head_num, head_dim]``
-    views; they must be explicitly marked with ``page_major_4d=True`` so a
-    non-NPU 4-D layout (e.g. HND ``[pages, heads, page_size, dim]``) is not
-    silently flattened in the wrong axis order. ``v_buffer`` is ``None`` for
-    K-only pools.
+    Buffers are the per-layer 3-D ``[max_slots, head_num, head_dim]`` pools;
+    direct advanced indexing on dim 0.
     """
     if tgt_loc.numel() == 0:
         return
 
     tgt_loc_flat = tgt_loc.view(-1).long()
     src_loc_flat = src_loc.view(-1).long()
-    for i, k_cache in enumerate(k_buffer):
-        v_cache = v_buffer[i] if v_buffer is not None else None
-        if k_cache.dim() == 4:
-            if not page_major_4d:
-                raise ValueError(
-                    "move_kv_cache_native: 4-D KV buffers require an explicit "
-                    "page-major layout marker; got shape "
-                    f"{tuple(k_cache.shape)}"
-                )
-            k_cache = k_cache.view(-1, *k_cache.shape[-2:])
-            if v_cache is not None:
-                v_cache = v_cache.view(-1, *v_cache.shape[-2:])
+    for k_cache, v_cache in zip(k_buffer, v_buffer):
         k_cache[tgt_loc_flat] = k_cache[src_loc_flat]
-        if v_cache is not None:
-            v_cache[tgt_loc_flat] = v_cache[src_loc_flat]
+        v_cache[tgt_loc_flat] = v_cache[src_loc_flat]
 
 
 @triton.jit
@@ -7797,89 +7772,6 @@ class MiniMaxSparseKVPool(KVCache):
         return self.main_pool.get_value_buffer(self.main_pool.start_layer).shape[-1]
 
 
-def _consecutive_run(tgt_loc: torch.Tensor, src_loc: torch.Tensor, max_prefix: int = 4):
-    """Return (prefix, tgt_start, src_start, n) when the locs end in index runs.
-
-    The doc-reuse copy leads with the page marker, whose source slot breaks the
-    run; the tokens behind it are contiguous on both sides.
-    """
-    total = tgt_loc.numel()
-    for prefix in range(max_prefix + 1):
-        n = total - prefix
-        if n <= 0:
-            break
-        t0, s0 = int(tgt_loc[prefix]), int(src_loc[prefix])
-        span = torch.arange(n, dtype=tgt_loc.dtype, device=tgt_loc.device)
-        if not torch.equal(tgt_loc[prefix:], t0 + span):
-            continue
-        if not torch.equal(src_loc[prefix:], s0 + span):
-            continue
-        if abs(t0 - s0) < n:
-            return None  # overlapping runs: keep the element-wise move
-        return prefix, t0, s0, n
-    return None
-
-
-def _move_kv_rows(
-    k_buffer,
-    v_buffer,
-    tgt_loc: torch.Tensor,
-    src_loc: torch.Tensor,
-    page_size: int,
-    *,
-    page_major_4d: bool = False,
-) -> None:
-    """Move KV rows for the layouts ``move_kv_cache_native`` does not cover.
-
-    A fused pool exposes one 5-D ``[layers, pages, page_size, H, D]`` tensor,
-    whose page axis needs the diagonal ``(page, offset)`` gather; advanced
-    indexing on dim 0 alone would move whole pages. A consecutive run, which is
-    what the doc-reuse prefix copy carries, moves as page-sliced blocks.
-    Everything else is a list of per-layer buffers; 4-D paged views require
-    ``page_major_4d=True``.
-    """
-    if tgt_loc.numel() == 0:
-        return
-    if isinstance(k_buffer, torch.Tensor) and k_buffer.dim() == 5:
-        if not page_major_4d:
-            raise ValueError(
-                "Fused 5-D page-major KV buffers are NPU-only; got shape "
-                f"{tuple(k_buffer.shape)}"
-            )
-        run = _consecutive_run(tgt_loc, src_loc)
-        if run is not None:
-            prefix, t0, s0, n = run
-            if prefix:
-                tp, to = tgt_loc[:prefix] // page_size, tgt_loc[:prefix] % page_size
-                sp, so = src_loc[:prefix] // page_size, src_loc[:prefix] % page_size
-                k_buffer[:, tp, to] = k_buffer[:, sp, so]
-                if v_buffer is not None:
-                    v_buffer[:, tp, to] = v_buffer[:, sp, so]
-            i = 0
-            while i < n:
-                dp, do = divmod(t0 + i, page_size)
-                sp, so = divmod(s0 + i, page_size)
-                step = min(page_size - do, page_size - so, n - i)
-                k_buffer[:, dp, do : do + step] = k_buffer[:, sp, so : so + step]
-                if v_buffer is not None:
-                    v_buffer[:, dp, do : do + step] = v_buffer[:, sp, so : so + step]
-                i += step
-            return
-        tp, to = tgt_loc // page_size, tgt_loc % page_size
-        sp, so = src_loc // page_size, src_loc % page_size
-        k_buffer[:, tp, to] = k_buffer[:, sp, so]
-        if v_buffer is not None:
-            v_buffer[:, tp, to] = v_buffer[:, sp, so]
-        return
-    move_kv_cache_native(
-        k_buffer,
-        v_buffer,
-        tgt_loc,
-        src_loc,
-        page_major_4d=page_major_4d,
-    )
-
-
 class UnlimitedOCRV2KVPool(MiniMaxSparseKVPool):
     """Main K/V plus DASH's single-head index K, with copyable token slots.
 
@@ -7893,29 +7785,14 @@ class UnlimitedOCRV2KVPool(MiniMaxSparseKVPool):
         for pool in (self.main_pool, self.index_kv_pool):
             if pool is None or pool.layer_num == 0:
                 continue
-            _move_kv_rows(
-                pool.k_buffer,
-                pool.v_buffer,
-                tgt_loc,
-                src_loc,
-                pool.page_size,
-                page_major_4d=_is_npu,
-            )
-            if getattr(pool, "k_scale_buffer", None) is not None:
-                _move_kv_rows(
-                    pool.k_scale_buffer,
-                    pool.v_scale_buffer,
-                    tgt_loc,
-                    src_loc,
-                    pool.page_size,
-                    page_major_4d=_is_npu,
+            if _is_npu or pool.kv_cache_layout != "nhd":
+                pool.move_kv_cache(tgt_loc, src_loc)
+                continue
+            # Sub-pools are built without enable_kv_cache_copy; move natively.
+            move_kv_cache_native(pool.k_buffer, pool.v_buffer, tgt_loc, src_loc)
+            if pool.k_scale_buffer is not None:
+                move_kv_cache_native(
+                    pool.k_scale_buffer, pool.v_scale_buffer, tgt_loc, src_loc
                 )
         if self.index_k_pool is not None:
-            _move_kv_rows(
-                self.index_k_pool.k_buffer,
-                None,
-                tgt_loc,
-                src_loc,
-                self.index_k_pool.page_size,
-                page_major_4d=_is_npu,
-            )
+            self.index_k_pool.move_k_cache(tgt_loc, src_loc)
