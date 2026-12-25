@@ -244,6 +244,29 @@ def dsa_shared_kv_layer_flags(kvc: KVCacheConfigurator) -> Optional[list[bool]]:
     return flags if any(flags) else None
 
 
+def _hy4_flash_indexpool_ring_spec(
+    kvc: KVCacheConfigurator,
+) -> tuple[tuple[int, ...], bool]:
+    if kvc.is_draft_worker:
+        return (), False
+    text_config = getattr(kvc.model_config, "hf_text_config", None)
+    if not getattr(text_config, "use_compressed_indexer", False):
+        return (), False
+    from sglang.srt.configs.hy_v4_flash import SPARSE_ATTENTION
+
+    layer_types = getattr(text_config, "layer_types", None) or ()
+    layer_ids = tuple(
+        layer_id
+        for layer_id in range(kvc.layer_info.start_layer, kvc.layer_info.end_layer)
+        if layer_id < len(layer_types) and layer_types[layer_id] == SPARSE_ATTENTION
+    )
+    has_mrope = bool(
+        kvc.model_config.is_multimodal
+        and getattr(text_config, "mrope_section", None) is not None
+    )
+    return layer_ids, has_mrope
+
+
 _is_hip = is_hip()
 # Window bands discard older slots; only these backends honor window_left.
 _WINDOW_DRAFT_BACKENDS = ("trtllm_mha", "fa4")
@@ -315,12 +338,6 @@ def unified_fp8_for_dsv4_pool(*, is_draft_worker: bool, spec_algorithm) -> bool:
     )
 
     return is_unified_kv_fp8() and not (is_draft_worker and spec_algorithm.is_dspark())
-
-
-def _should_enable_lazy_compaction() -> bool:
-    """Whether the unified memory pool compacts lazily: always, since startup
-    refuses `SGLANG_DISABLE_LAZY_COMPACTION=1` with unified memory."""
-    return not envs.SGLANG_DISABLE_LAZY_COMPACTION.get()
 
 
 def mm_runtime_reservation_gb(
@@ -808,6 +825,8 @@ class KVCacheConfigurator:
     @property
     def loc_space_scale(self) -> int:
         if not self.is_draft_worker:
+            return 1
+        if get_spec().speculative_dflash_draft_kv_ring and not self.use_mla_backend:
             return 1
         return draft_loc_space_scale(
             hf_config=self.model_config.hf_config,
@@ -1437,7 +1456,6 @@ class KVCacheConfigurator:
                 end_layer=self.layer_info.end_layer,
                 enable_memory_saver=get_exec().features.enable_memory_saver,
                 need_sort=get_disagg().disaggregation_mode in ("decode", "prefill"),
-                lazy_compaction=_should_enable_lazy_compaction(),
                 # A settle of pending pages whose forward recorded no event
                 # waits this stream.
                 forward_stream=self.forward_stream,
@@ -2973,6 +2991,10 @@ class KVCacheConfigurator:
                     f"Post-capture KV sizing does not support {PoolCls.__name__}."
                 )
             pool_kwargs["post_capture_active"] = True
+        indexpool_layer_ids, indexpool_mrope = _hy4_flash_indexpool_ring_spec(self)
+        if indexpool_layer_ids:
+            pool_kwargs["indexpool_layer_ids"] = indexpool_layer_ids
+            pool_kwargs["indexpool_mrope"] = indexpool_mrope
         token_to_kv_pool = PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -3389,8 +3411,18 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.configs.nemotron_shortcut import (
+            sdsa_index_head_dim,
+            uses_sparse_mqa,
+        )
 
+        if uses_sparse_mqa(self.model_config.hf_config):
+            return self._build_sparse_mqa_kv_pool(
+                size=max_total_num_tokens,
+                full_attention_layer_ids=full_attention_layer_ids,
+                state_pool=state_pool,
+                quant_method=quant_method,
+            )
         sdsa_head_dim = sdsa_index_head_dim(self.model_config.hf_config)
         if sdsa_head_dim is not None:
             from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
@@ -3441,6 +3473,29 @@ class KVCacheConfigurator:
         )
         return token_to_kv_pool
 
+    def _build_sparse_mqa_kv_pool(
+        self, *, size: int, full_attention_layer_ids, state_pool, quant_method
+    ) -> KVCache:
+        from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+        if quant_method is not None or self.modelslim_cache_layout is not None:
+            raise ValueError(
+                "Sparse MQA attention stores bf16 or fp8_e4m3 rows only; "
+                f"--kv-cache-dtype {self.kv_cache_dtype_str} is not supported."
+            )
+        return SparseMqaTokenToKVPool(
+            size=size,
+            dtype=self.kv_cache_dtype,
+            page_size=self.pool_page_size,
+            full_attention_layer_ids=full_attention_layer_ids,
+            device=self.device,
+            mamba_pool=state_pool,
+            index_head_dim=self.model_config.hf_text_config.index_head_dim,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            start_layer=self.layer_info.start_layer,
+            post_capture_active=self.post_capture_kv_active,
+        )
+
     def _dflash_draft_kv_ring_bytes(self) -> int:
         # Only the last PP stage builds the draft.
         if (
@@ -3454,7 +3509,14 @@ class KVCacheConfigurator:
         )
 
         max_num_reqs = max(1, get_schedule().max_running_requests // self.attn_dp_size)
-        page_size = get_schedule().page_size * self.dflash_draft_loc_space_scale
+        draft_is_mla = (
+            self.spec_aux_config.draft_model_config.attention_arch == AttentionArch.MLA
+        )
+        page_size = (
+            get_schedule().page_size * self.dflash_draft_loc_space_scale
+            if draft_is_mla
+            else get_schedule().page_size
+        )
         rows = draft_kv_ring_pool_rows_from_config(
             self.spec_aux_config.draft_model_config.hf_config,
             # Request rows, PD pre-alloc rows and the padding row.
@@ -3466,7 +3528,7 @@ class KVCacheConfigurator:
         # The pool adds one padding page.
         ring_bytes = (rows + page_size) * int(self.dflash_draft_cell_size_per_token)
         logger.info(
-            "DFLASH draft KV ring: %d rows, %.2f GB charged to the KV budget.",
+            "Draft KV ring: %d rows, %.2f GB charged to the KV budget.",
             rows,
             ring_bytes / (1 << 30),
         )
@@ -3506,6 +3568,26 @@ class KVCacheConfigurator:
             nbytes / (1 << 30),
         )
         return nbytes
+
+    def _hy4_flash_indexpool_ring_bytes(self) -> int:
+        layer_ids, has_mrope = _hy4_flash_indexpool_ring_spec(self)
+        if not layer_ids:
+            return 0
+        from sglang.srt.configs.hy_v4_flash import INDEXPOOL_RING_SIZE
+
+        configured = get_schedule().max_running_requests
+        max_num_reqs = (
+            4096 if configured is None else max(1, configured // self.attn_dp_size)
+        )
+        num_request_rows = (
+            self._req_pool_rows(max_num_reqs) + self._req_pool_pre_alloc_size() + 2
+        )
+        index_head_dim = get_dsa_index_head_dim(self.model_config.hf_config)
+        per_row_bytes = INDEXPOOL_RING_SIZE * (
+            len(layer_ids) * index_head_dim * torch.bfloat16.itemsize
+            + (3 * torch.int32.itemsize if has_mrope else 0)
+        )
+        return num_request_rows * per_row_bytes
 
     def _hybrid_full_attention_pool_class(
         self, *, mha_pool_class: type, mla_pool_class: type, dsa_pool_class: type
@@ -3933,14 +4015,20 @@ class KVCacheConfigurator:
             rest_memory += mamba_slack_raise_gb
         draft_kv_ring_gb = self._dflash_draft_kv_ring_bytes() / (1 << 30)
         hyv4_dfly_buffer_gb = self._hyv4_dfly_buffer_bytes() / (1 << 30)
-        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb
+        hy4_flash_indexpool_gb = self._hy4_flash_indexpool_ring_bytes() / (1 << 30)
+        rest_memory -= draft_kv_ring_gb + hyv4_dfly_buffer_gb + hy4_flash_indexpool_gb
 
         # Loaded weights (target + draft) can exceed the static budget
         if rest_memory <= 0:
             # The multimodal reservation, draft KV ring, and DFLY buffers come
             # out of the budget at any fraction, so the fraction has to leave
             # room for them as well as for the weights.
-            reserved_gb = mm_reservation_gb + draft_kv_ring_gb + hyv4_dfly_buffer_gb
+            reserved_gb = (
+                mm_reservation_gb
+                + draft_kv_ring_gb
+                + hyv4_dfly_buffer_gb
+                + hy4_flash_indexpool_gb
+            )
             minimum_mem_fraction_static = (
                 1 - (available_gpu_memory - reserved_gb) / pre_model_load_memory
             )
@@ -4312,9 +4400,11 @@ class KVCacheConfigurator:
                 self._kv_layer_decls(),
                 page_size=self.page_size,
                 fused_draft=placement,
-                speculative_num_draft_tokens=None
-                if _pd_prefill_skips_mamba_spec_state()
-                else max_speculative_num_draft_tokens(),
+                speculative_num_draft_tokens=(
+                    None
+                    if _pd_prefill_skips_mamba_spec_state()
+                    else max_speculative_num_draft_tokens()
+                ),
             )
         from sglang.srt.mem_cache.kv.decl import StateLifetime, WindowLifetime
 
@@ -4330,13 +4420,15 @@ class KVCacheConfigurator:
                 self.model_config.context_len
             ),
             pre_alloc_rows=pre_alloc,
-            max_running_requests=None
-            if requested is None
-            else max(1, requested // self.attn_dp_size),
+            max_running_requests=(
+                None if requested is None else max(1, requested // self.attn_dp_size)
+            ),
             max_total_tokens=schedule.max_total_tokens,
-            state_slots=None
-            if schedule.max_mamba_cache_size is None
-            else schedule.max_mamba_cache_size // self.attn_dp_size,
+            state_slots=(
+                None
+                if schedule.max_mamba_cache_size is None
+                else schedule.max_mamba_cache_size // self.attn_dp_size
+            ),
             state_share=ratio / (1 + ratio),
             state_strategy=StateSlotStrategy(
                 radix_cache=not get_memory().disable_radix_cache,

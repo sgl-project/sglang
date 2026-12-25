@@ -9,8 +9,6 @@ from typing import TYPE_CHECKING, Callable, Iterable, List, Mapping, Optional, S
 
 logger = logging.getLogger(__name__)
 
-import os
-
 import torch
 import torch.nn.functional as F
 from torch.nn.parameter import Parameter
@@ -90,6 +88,7 @@ _is_npu = is_npu()
 _use_aiter = use_aiter()
 _is_gfx95 = _is_hip and is_gfx95_supported()
 _is_gfx115 = _is_hip and is_gfx115_supported()
+_is_gfx1250 = is_gfx1250_supported()
 # AITER picks the GEMM kernel, tile and split-K by the number of tokens, so
 # initialize_bf16_gemm_config sets this on gfx95 in deterministic mode and
 # unquantized layers then skip AITER.
@@ -104,17 +103,8 @@ def aiter_unquantized_moe_preshuffle_enabled(runner_backend=None) -> bool:
     return runner_backend.is_auto() or runner_backend.is_aiter()
 
 
-def _gfx1250_try_gfx95() -> bool:
-    if os.environ.get("SGLANG_ROCM_MUSE_GFX1250_TRY_GFX95", "1") != "1" or not _is_hip:
-        return False
-    try:
-        return "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
-    except Exception:
-        return False
-
-
-# gfx1250: the row-major small-M GEMM with its gfx1250 ROW_MAJOR table (tiled / FP8 copies stay gfx950-only).
-_rowmajor_ok = _is_gfx95 or _gfx1250_try_gfx95()
+# Only the row-major small-M GEMM has a gfx1250 tuning table.
+_rowmajor_ok = _is_gfx95 or _is_gfx1250
 
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -152,12 +142,6 @@ _GFX1250_HIPBLASLT_WEIGHTS = frozenset(
     {(2304, 8192), (8192, 1024), (1280, 8192), (2048, 8192), (7168, 8192), (8192, 3584)}
 )
 _GFX1250_HIPBLASLT_ROWS = range(129, 513)
-try:
-    _is_gfx1250 = (
-        _is_hip and "gfx1250" in torch.cuda.get_device_properties(0).gcnArchName
-    )
-except Exception:
-    _is_gfx1250 = False
 
 # Route supported decode shapes that are absent from the tuned table.
 _A16W16_TRITON_MAX_K = 2048
@@ -169,9 +153,9 @@ _A16W16_TRITON_NARROW_K_MAX_M = 512
 # (the ROCm Muse Spark model registers its attention O projection and its DFlash
 # draft's MLP; see register_gfx950_unquantized_gemm_shapes):
 # * weight shapes (N, K) whose 17..64-row GEMMs run from a tile-contiguous copy
-#   made in process_weights_after_loading (SGLANG_ROCM_MUSE_DENSE_TILED);
+#   made in process_weights_after_loading;
 # * weight shapes (N, K) whose tuned 17..128-row GEMMs read the stored weight
-#   through the same split-K kernel (row-major, no copy; same switch);
+#   through the same split-K kernel (row-major, no copy);
 # * weight shapes (N, K) that also keep a per-channel FP8 copy for the FP8 small-M
 #   GEMM a model calls itself with pre-quantized activations (SGLANG_ROCM_MUSE_DENSE_FP8);
 # * exact (M, N, K) GEMMs routed to the aiter Triton a16w16 kernel (wide K, where
@@ -1151,7 +1135,6 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
         if (
             _is_gfx95
             and _gfx950_tiled_weight_shapes
-            and envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_tiled_weight_shapes
         ):
@@ -1159,7 +1142,6 @@ class UnquantizedLinearMethod(_UnquantizedWeightMixin, LinearMethodBase):
             layer.small_m_tiled_weight = prepare_tiled_weight(layer.weight.data)
         layer.small_m_rowmajor = (
             _rowmajor_ok
-            and envs.SGLANG_ROCM_MUSE_DENSE_TILED.get()
             and type(layer.weight.data) is torch.Tensor
             and tuple(layer.weight.shape) in _gfx950_rowmajor_weight_shapes
         )
