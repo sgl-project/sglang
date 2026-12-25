@@ -5,6 +5,7 @@ import ctypes
 import queue
 import sys
 import threading
+import unittest
 from collections import namedtuple
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -207,13 +208,17 @@ class TestPiecePut(CustomTestCase):
             (HiCacheController, HiCacheController._page_backup),
             (HybridCacheController, HybridCacheController._page_backup_kv_with_trace),
         ]:
-            cc = object.__new__(cls)
+
+            class _BackupController(cls):
+                def __init__(self, backend):
+                    self.storage_backend = backend
+                    self.page_size = backend.mem_pool_host.page_size
+                    self.storage_stop_event = threading.Event()
+                    self.backup_queue = queue.SimpleQueue()
+
+            cc = _BackupController(self.backend)
             self.backend.pieceput = pieceput.PiecePutPages(self.backend)
             self.backend.pieceput.epoch = "tp"
-            cc.storage_backend = self.backend
-            cc.page_size = 2
-            cc.storage_stop_event = threading.Event()
-            cc.backup_queue = queue.SimpleQueue()
             for seq, failure in enumerate((False, RuntimeError())):
                 StorageOperation(None, [])
                 cc.write_storage(torch.arange(2 * len(keys)), [], keys)
@@ -233,3 +238,7 @@ class TestPiecePut(CustomTestCase):
             cc.write_storage(torch.arange(2 * len(keys)), [], keys)
             write(cc, cc.backup_queue.get())
             cc.page_set_func.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()
