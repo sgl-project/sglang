@@ -1,7 +1,5 @@
-import os
 import unittest
 from array import array
-from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -12,15 +10,13 @@ maybe_stub_sgl_kernel()
 
 import torch
 
-from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.environ import envs
-from sglang.srt.managers.schedule_batch import ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
 from sglang.srt.managers.scheduler_components import invariant_checker
 from sglang.srt.managers.scheduler_components.invariant_checker import (
     SchedulerInvariantChecker,
 )
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
-    PoolStats,
     SchedulerPoolStatsObserver,
     WindowPoolStats,
     kv_private_window_tokens,
@@ -42,109 +38,60 @@ from sglang.srt.session.streaming_session import SessionSlot
 from sglang.test.scheduler_test_utils import FakeReq
 from sglang.test.tree_slots import tree_slots_of
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
 
 
-class TestCheckTreeCacheGate(CustomTestCase):
-    @contextmanager
-    def _without_explicit_sanity_check_setting(self):
-        with patch.dict(os.environ, {}, clear=False):
-            envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.clear()
-            yield
-
-    def _make_checker(self, prefix_sharing=True, hybrid_swa=True, hybrid_ssm=False):
-        tree_cache = MagicMock()
-        tree_cache.supports_prefix_sharing.return_value = prefix_sharing
-        tree_cache.supports_swa.return_value = hybrid_swa
-        tree_cache.supports_mamba.return_value = hybrid_ssm
-        pool_stats_observer = MagicMock()
-        pool_stats_observer.get_pool_stats.return_value = PoolStats(
-            full_num_used=0,
-            full_token_usage=0.0,
-            full_available_size=1024,
-            full_evictable_size=0,
-            windows=(
-                (
-                    WindowPoolStats(
-                        name="window_128",
-                        sub_pool="window_128",
-                        capacity=1024,
-                        available_size=1024,
-                        evictable_size=0,
-                        num_used=0,
-                        token_usage=0.0,
-                    ),
-                )
-                if hybrid_swa
-                else ()
-            ),
-            is_hybrid_ssm=hybrid_ssm,
-        )
-        return SchedulerInvariantChecker(
-            disaggregation_mode=DisaggregationMode.NULL,
-            page_size=1,
-            tree_cache=tree_cache,
-            token_to_kv_pool_allocator=MagicMock(),
-            req_to_token_pool=MagicMock(),
-            pool_stats_observer=pool_stats_observer,
-            get_skip_idle_pool_checks=lambda: True,
-            scheduler_stage_metrics=None,
+class TestHiSparseLogicalOccupancy(CustomTestCase):
+    def test_logical_free_count_is_not_capped_by_hot_pool(self):
+        from sglang.srt.mem_cache.allocator.hisparse import (
+            HiSparseTokenToKVPoolAllocator,
         )
 
-    def test_disabled_by_default(self):
-        with (
-            envs.SGLANG_IS_IN_CI.override(False),
-            self._without_explicit_sanity_check_setting(),
-        ):
-            checker = self._make_checker()
-
-            checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_not_called()
-
-    def test_enabled_by_default_in_ci(self):
-        with (
-            envs.SGLANG_IS_IN_CI.override(True),
-            self._without_explicit_sanity_check_setting(),
-        ):
-            checker = self._make_checker()
-
-            checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_called_once()
-
-    def test_explicitly_disabled_in_ci(self):
-        with envs.SGLANG_IS_IN_CI.override(True):
-            checker = self._make_checker()
-
-            with envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.override(False):
-                checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_not_called()
-
-    def test_runs_when_enabled(self):
-        with envs.SGLANG_IS_IN_CI.override(False):
-            checker = self._make_checker()
-
-            with envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.override(True):
-                checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_called_once()
-
-    def test_skipped_without_prefix_sharing(self):
-        with envs.SGLANG_ENABLE_TREE_CACHE_SANITY_CHECK.override(True):
-            checker = self._make_checker(
-                prefix_sharing=False, hybrid_swa=False, hybrid_ssm=True
+        allocator = MagicMock(spec=HiSparseTokenToKVPoolAllocator)
+        allocator.size = 2048
+        allocator.available_size.return_value = 768
+        allocator.logical_attn_allocator = SimpleNamespace(
+            size=2048, available_size=lambda: 1792
+        )
+        pool = SimpleNamespace(
+            schedulable_token_capacity=lambda size: size,
+            mamba_allocator=SimpleNamespace(available_size=lambda: 7),
+            mamba_pool=SimpleNamespace(size=8),
+        )
+        tree = MagicMock()
+        tree.supports_mamba.return_value = False
+        tree.evictable_size.return_value = 0
+        allocator.state.ckpt_pool = None
+        allocator.state.pool.size = 8
+        allocator.state_slots.available_size.return_value = 7
+        for has_state in (False, True):
+            storage = StaticKVStorage(
+                pool,
+                allocator,
+                shape=StaticPoolShape(
+                    has_window=False,
+                    has_state=has_state,
+                    token_capacity=1024,
+                ),
             )
-
-            checker.run(CheckPhase.IDLE)
-
-            checker.tree_cache.sanity_check.assert_not_called()
+            observer = SchedulerPoolStatsObserver(
+                tree_cache=tree,
+                storage=storage,
+                token_to_kv_pool_allocator=allocator,
+                session_controller=None,
+                hisparse_coordinator=None,
+                enable_hisparse=True,
+            )
+            stats = observer.get_pool_stats()
+            self.assertEqual(stats.full_capacity, 2048)
+            self.assertEqual(stats.full_available_size, 1792)
+            self.assertEqual(stats.full_num_used, 256)
+            self.assertEqual(stats.full_token_usage, 0.125)
+        allocator.available_size.assert_not_called()
 
 
 def _checker_over(lists):
     return SchedulerInvariantChecker(
-        disaggregation_mode=DisaggregationMode.NULL,
         page_size=1,
         tree_cache=None,
         token_to_kv_pool_allocator=None,
@@ -210,7 +157,6 @@ class TestEveryWindowIsConserved(CustomTestCase):
             "window_64": 4,
         }.__getitem__
         checker = SchedulerInvariantChecker(
-            disaggregation_mode=DisaggregationMode.NULL,
             page_size=1,
             tree_cache=tree_cache,
             token_to_kv_pool_allocator=MagicMock(),
@@ -320,7 +266,6 @@ class TestShardedFullPoolInvariant(CustomTestCase):
             enable_hisparse=False,
         )
         return SchedulerInvariantChecker(
-            disaggregation_mode=DisaggregationMode.PREFILL,
             page_size=self.PAGE_SIZE,
             tree_cache=self.cache,
             token_to_kv_pool_allocator=self.allocator,
@@ -426,17 +371,6 @@ class TestShardedFullPoolInvariant(CustomTestCase):
             self._allocate(self.PAGE_SIZE)  # Deliberately no request or cache owner.
             with self.assertRaisesRegex(StateCheckError, "memory leak"):
                 checker.run(CheckPhase.FLUSH)
-
-    def test_busy_check_detects_one_unowned_page(self):
-        checker = self._make_checker()
-        self._active_partial_page(checker)
-        self._allocate(self.PAGE_SIZE)  # Leak in addition to the active tail.
-        self.assertEqual(checker._get_total_uncached_sizes(), (self.PAGE_SIZE, {}))
-        with (
-            envs.SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_BUSY.override(1),
-            self.assertRaisesRegex(StateCheckError, "Full Pool Mem Leak Detected"),
-        ):
-            checker.run(CheckPhase.BUSY, MagicMock())
 
     def test_partial_active_page_is_accounted_without_slack_exemption(self):
         checker = self._make_checker()

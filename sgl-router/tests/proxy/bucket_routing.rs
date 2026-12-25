@@ -261,6 +261,7 @@ fn set_native_load_with_waiting(
                 total_prefill_uncached_tokens: 1,
                 total_prefill_busy_us: 1,
             }),
+            telemetry: None,
         },
         Instant::now(),
     );

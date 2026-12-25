@@ -32,7 +32,7 @@ from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config impo
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
     LAYERWISE_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.utils.condition_expansion import (
@@ -61,7 +61,7 @@ def _wan_whitespace_clean(text: str) -> str:
     return text.strip()
 
 
-def _make_wan_s2v_text_encoder_config() -> T5Config:
+def _make_wan_umt5_config() -> T5Config:
     config = T5Config()
     arch = config.arch_config
     arch.vocab_size = 256384
@@ -146,6 +146,7 @@ class WanT2V480PConfig(PipelineConfig):
     """Base configuration for Wan T2V 1.3B pipeline architecture."""
 
     task_type: ModelTaskType = ModelTaskType.T2V
+    light_decoder_arch: str | None = "taew2_1"
     # WanConfig-specific parameters with defaults
     # DiT
     dit_config: DiTConfig = field(default_factory=WanVideoConfig)
@@ -326,6 +327,7 @@ class Wan2_2_TI2V_5B_Config(WanT2V480PConfig, WanI2VCommonConfig):
     task_type: ModelTaskType = ModelTaskType.TI2V
     expand_timesteps: bool = True
     vae_decode_precision: str = "fp32"
+    light_decoder_arch: str | None = "taew2_2"
     # ti2v, 5B
     vae_stride = (4, 16, 16)
 
@@ -533,7 +535,7 @@ class Wan_Animate_2_14B_Distilled_Config(Wan_Animate_2_14B_Config):
 class Wan2_2_S2V_14B_Config(WanT2V480PConfig, WanI2VCommonConfig):
     dit_config: DiTConfig = field(default_factory=WanS2VConfig)
     text_encoder_configs: tuple[EncoderConfig, ...] = field(
-        default_factory=lambda: (_make_wan_s2v_text_encoder_config(),)
+        default_factory=lambda: (_make_wan_umt5_config(),)
     )
     preprocess_text_funcs: tuple[Callable[[str], str], ...] = field(
         default_factory=lambda: (_wan_whitespace_clean,)
@@ -625,19 +627,6 @@ class Wan2_2_S2V_14B_Config(WanT2V480PConfig, WanI2VCommonConfig):
         self.vae_config.use_feature_cache = True
         self.vae_config.use_parallel_encode = False
         self.vae_config.use_parallel_decode = True
-
-
-# =============================================
-# ============= Causal Self-Forcing =============
-# =============================================
-@dataclass
-class SelfForcingWanT2V480PConfig(WanT2V480PConfig):
-    is_causal: bool = True
-    flow_shift: float | None = 5.0
-    dmd_denoising_steps: list[int] | None = field(
-        default_factory=lambda: [1000, 750, 500, 250]
-    )
-    warp_denoising_step: bool = True
 
 
 def _is_wan_animate_2_path(p: str) -> bool:

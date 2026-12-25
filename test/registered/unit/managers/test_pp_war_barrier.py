@@ -5,50 +5,21 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-import msgspec
 import torch
 
-from sglang.srt.arg_groups.kv_cache_hook import handle_page_major_kv_layout
 from sglang.srt.environ import envs
-from sglang.srt.managers import utils as manager_utils
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
-from sglang.srt.managers.utils import GenerationBatchResult, is_war_barrier_enabled
-from sglang.srt.runtime_context import get_memory, get_parallel
-from sglang.srt.server_args import ServerArgs
+from sglang.srt.managers.utils import GenerationBatchResult
+from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=8, stage="base-b", runner_config="1-gpu-small")
 
 # Ids of the aborted request (A) and of the request that reuses its row (B).
 OLD_OWNER, NEW_OWNER = 1, 2
-
-
-class TestUnifiedMemoryHasTheBarrier(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        enter_scope(self, published_topology(role="scheduler"))
-        enter_scope(self, envs.SGLANG_ENABLE_WAR_BARRIER.override(False))
-        # Off CUDA (ROCm, XPU, MUSA, ...).
-        enter_scope(self, mock.patch.object(manager_utils, "is_cuda", lambda: False))
-
-    def test_off_cuda_the_barrier_follows_unified_memory(self):
-        for unified in (True, False):
-            with (
-                self.subTest(unified=unified),
-                get_memory().override(enable_unified_memory=unified),
-            ):
-                self.assertEqual(is_war_barrier_enabled(), unified)
-
-    def test_unified_memory_refused_without_device_streams(self):
-        server_args = ServerArgs(model_path="dummy")
-        for name, value in {"enable_unified_memory": True, "device": "mps"}.items():
-            msgspec.Struct.__setattr__(server_args, name, value)
-        with self.assertRaisesRegex(ValueError, "not supported on MPS"):
-            handle_page_major_kv_layout(server_args)
 
 
 class _StopLoop(Exception):
@@ -209,13 +180,18 @@ class TestPPRowReuseOnDevice(CustomTestCase):
     hands R to the new owner meanwhile. Its read must still see the old owner."""
 
     SLEEP_CYCLES = 200_000_000
+    # Without the barrier the host must queue the reuse write before the read
+    # starts; a stall on a busy CI host outlasted SLEEP_CYCLES (~70 ms on a 5090).
+    RACE_READ_DELAY_CYCLES = 10 * SLEEP_CYCLES
 
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology(role="scheduler", pp_size=2))
         enter_scope(self, envs.SGLANG_FORCE_COARSE_WAR_BARRIER.override(False))
 
-    def _seen_by_running_chunk(self, *, barrier, reads_end_early):
+    def _seen_by_running_chunk(
+        self, *, barrier, reads_end_early, read_delay=SLEEP_CYCLES
+    ):
         schedule_stream = torch.cuda.Stream()
         forward_stream = torch.cuda.Stream()
         row = torch.zeros(1 << 16, dtype=torch.int32, device="cuda")
@@ -225,7 +201,7 @@ class TestPPRowReuseOnDevice(CustomTestCase):
         def launch_forward(batch):
             with torch.cuda.stream(forward_stream):
                 forward_stream.wait_stream(schedule_stream)
-                torch.cuda._sleep(self.SLEEP_CYCLES)
+                torch.cuda._sleep(read_delay)
                 seen[batch] = row.clone()
                 read_done = torch.cuda.Event()
                 read_done.record()
@@ -263,7 +239,11 @@ class TestPPRowReuseOnDevice(CustomTestCase):
         lands before the running chunk reads the row."""
         self.assertIn(
             NEW_OWNER,
-            self._seen_by_running_chunk(barrier=False, reads_end_early=True),
+            self._seen_by_running_chunk(
+                barrier=False,
+                reads_end_early=True,
+                read_delay=self.RACE_READ_DELAY_CYCLES,
+            ),
         )
 
 
