@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import pytest
 
-from sglang.multimodal_gen.runtime.weights.source import (
+from sglang.multimodal_gen.runtime.loader.weights.source import (
     NoSafetensorsWeightsError,
     is_explicit_weight_file_reference,
     materialize_weight,
@@ -82,7 +82,7 @@ def test_resolve_remote_inventory_pins_revision_and_filters_subfolder():
     )
 
     with patch(
-        "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+        "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
         return_value=model_info,
     ):
         inventory = resolve_weight_inventory(source)
@@ -250,11 +250,11 @@ def test_remote_safetensors_shards_use_one_pinned_revision(tmp_path):
 
     with (
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.HfApi.model_info",
+            "sglang.multimodal_gen.runtime.loader.weights.source.HfApi.model_info",
             return_value=model_info,
         ),
         patch(
-            "sglang.multimodal_gen.runtime.weights.source.hf_hub_download",
+            "sglang.multimodal_gen.runtime.loader.weights.source.hf_hub_download",
             side_effect=download,
         ) as hub_download,
     ):

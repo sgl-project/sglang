@@ -40,6 +40,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA, DeepseekV2MLP
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import BumpAllocator
 
@@ -123,6 +124,7 @@ class Eagle3MLADecoderLayer(nn.Module):
             quant_config=quant_config,
             prefix=add_prefix("self_attn.fused_qkv_a_proj_with_mqa", prefix),
         )
+        attn.fused_qkv_a_proj_with_mqa.cpu_w8a16_only = True
         # Recompute fused-proj-dependent flags so they reflect the new input dim.
         attn.has_fused_proj = True
         attn._use_min_latency_fused_a_gemm = False
@@ -418,16 +420,16 @@ class Eagle3DeepseekV2ForCausalLM(nn.Module):
             return
         del self.model.embed_tokens.weight
         self.model.embed_tokens.weight = embed
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def set_embed_and_head(self, embed: torch.Tensor, head: torch.Tensor) -> None:
         del self.model.embed_tokens.weight
         del self.lm_head.weight
         self.model.embed_tokens.weight = embed
         self.lm_head.weight = head
-        torch.cuda.empty_cache()
-        torch.cuda.synchronize()
+        current_platform.empty_cache()
+        current_platform.synchronize()
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params_dict = dict(self.named_parameters())

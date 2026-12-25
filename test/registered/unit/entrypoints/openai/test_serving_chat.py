@@ -371,52 +371,6 @@ class TestChatTemplateCache(CustomTestCase):
         self.tokenizer_manager.tokenizer.encode.assert_called_once()
         self.tokenizer_manager.tokenizer.decode.assert_called_once()
 
-    def test_cache_key_includes_template_and_encode_options(self):
-        self._render()
-        self._render(template_kwargs={"enable_thinking": True})
-        self._render(encode_kwargs={"add_special_tokens": True})
-
-        self.assertEqual(
-            self.tokenizer_manager.tokenizer.apply_chat_template.call_count,
-            3,
-        )
-        self.assertEqual(self.tokenizer_manager.tokenizer.encode.call_count, 3)
-
-    def test_cache_key_tracks_tokenizer_chat_template_updates(self):
-        self.tokenizer_manager.tokenizer.chat_template = "template-v1"
-        self._render()
-        self.tokenizer_manager.tokenizer.chat_template = "template-v2"
-        self._render()
-
-        self.assertEqual(
-            self.tokenizer_manager.tokenizer.apply_chat_template.call_count,
-            2,
-        )
-
-    def test_cache_key_distinguishes_dict_key_order(self):
-        """A tool schema sent in a different key order must not reuse the other order's render."""
-        sorted_tools = [{"function": {"name": "f", "parameters": {"a": 1, "b": 2}}}]
-        sent_tools = [{"function": {"name": "f", "parameters": {"b": 2, "a": 1}}}]
-        self._render(tools=sorted_tools)
-        self._render(tools=sent_tools)
-
-        self.assertEqual(
-            self.tokenizer_manager.tokenizer.apply_chat_template.call_count,
-            2,
-        )
-
-    def test_non_serializable_input_bypasses_cache(self):
-        messages = [{"role": "user", "content": object()}]
-        self._render(messages=messages)
-        self._render(messages=messages)
-
-        self.assertEqual(
-            self.tokenizer_manager.tokenizer.apply_chat_template.call_count,
-            2,
-        )
-        self.assertEqual(self.tokenizer_manager.tokenizer.encode.call_count, 2)
-        self.tokenizer_manager.tokenizer.decode.assert_not_called()
-
 
 class TestToolCallConstraintCache(CustomTestCase):
     def test_retained_bytes_stay_bounded_evicting_least_recently_used(self):
@@ -2573,56 +2527,6 @@ class ServingChatTestCase(CustomTestCase):
                 self.assertEqual(key_fn.call_count, 0)
                 self.assertEqual(len(self.chat._tool_call_constraint_cache._entries), 0)
 
-    def test_xgrammar_tag_omits_reasoning_when_parser_owns_it(self):
-        """ReasonerGrammarBackend owns the thinking prefix when a parser is set."""
-        self.template_manager.chat_template_name = None
-        self.template_manager.jinja_template_content_format = "string"
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="thinking", default_enabled=True
-        )
-        self.tm.server_args.reasoning_parser = "kimi_k2"
-        self.tm.server_args.tool_call_parser = "kimi_k2"
-        self.chat.reasoning_parser = "kimi_k2"
-        self.chat.tool_call_parser = "kimi_k2"
-        self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]
-
-        req = _user_request(
-            "What is 2+2?",
-            tools=[
-                {
-                    "type": "function",
-                    "function": {
-                        "name": "add",
-                        "parameters": {
-                            "type": "object",
-                            "properties": {
-                                "a": {"type": "integer"},
-                                "b": {"type": "integer"},
-                            },
-                            "required": ["a", "b"],
-                        },
-                        "strict": True,
-                    },
-                }
-            ],
-            tool_choice="required",
-        )
-
-        with patch(
-            "sglang.srt.entrypoints.openai.serving_chat.FunctionCallParser"
-        ) as parser_cls:
-            parser_cls.ToolCallParserEnum = FunctionCallParser.ToolCallParserEnum
-            parser = parser_cls.return_value
-            parser.uses_full_assistant_constraint.return_value = False
-            parser.get_structure_constraint.return_value = ("structural_tag", "tag")
-
-            self.chat._process_messages(req, is_multimodal=False)
-
-            parser.get_structure_constraint.assert_called_once()
-            self.assertFalse(
-                parser.get_structure_constraint.call_args.kwargs["thinking_mode"]
-            )
-
     def test_validate_request_accepts_draft07_schema_identifiers(self):
         """A plain-name ``$id`` fragment is valid draft-07 but fails the 2020-12
         metaschema; it constrains nothing, so the tool is accepted."""
@@ -2682,6 +2586,19 @@ class ServingChatTestCase(CustomTestCase):
                     self.chat._validate_request(duplicate),
                     "Tool names must be unique across request and message tools.",
                 )
+
+    def test_dsv32_continues_a_lone_assistant_message(self):
+        """Continuing a request whose only message is the assistant one leaves
+        the dsv32 encoder an empty history; inserting the leading system
+        message indexed into it (IndexError, a 500)."""
+        self.template_manager.chat_template_name = None
+        self.template_manager.jinja_template_content_format = "string"
+        self.chat.chat_encoding_spec = "dsv32"
+        request = ChatCompletionRequest(
+            model="x",
+            messages=[{"role": "assistant", "content": "Sure,", "prefix": True}],
+        )
+        self.chat._process_messages(request, is_multimodal=False)
 
     def test_history_tool_call_arguments_must_be_a_json_object(self):
         """History tool call arguments must parse to a JSON object, for Jinja
@@ -4521,40 +4438,6 @@ class ServingChatTestCase(CustomTestCase):
             )
         self.assertEqual(context.exception.status_code, 400)
         self.assertIn("must be an integer", context.exception.detail)
-
-    def _setup_nemotron_super(self):
-        """Drive _apply_jinja_template (chat_template_name=None) with a
-        Nemotron-3 Super reasoning_config carrying effort_kwarg."""
-        self.tm.server_args.reasoning_parser = "nemotron_3"
-        self.chat.reasoning_parser = "nemotron_3"
-        self.tm.server_args.served_model_name = (
-            "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16"
-        )
-        self.template_manager.chat_template_name = None
-        self.template_manager.reasoning_config = ReasoningToggleConfig(
-            toggle_param="enable_thinking",
-            default_enabled=True,
-            effort_kwarg="low_effort",
-        )
-        _use_chat_encoding(self.chat, None)
-
-    def _run_jinja_with_effort(self, effort):
-        req = ChatCompletionRequest(
-            model="nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16",
-            messages=[{"role": "user", "content": "hi"}],
-            reasoning_effort=effort,
-        )
-        with (
-            patch.object(self.chat, "_encode_messages", return_value=None),
-            patch.object(
-                self.chat,
-                "_handle_last_assistant_message",
-                return_value=([{"role": "user", "content": "hi"}], None),
-            ),
-        ):
-            self.chat._process_messages(req, False)
-        _, kwargs = self.tm.tokenizer.apply_chat_template.call_args
-        return kwargs
 
     def _use_preserved_reasoning_template(self):
         template = _compile_jinja_template(

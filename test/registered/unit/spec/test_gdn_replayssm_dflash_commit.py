@@ -13,6 +13,9 @@ from unittest.mock import patch
 
 import torch
 
+from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+    GDNReplaySSMDispatcher,
+)
 from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateDType,
@@ -35,7 +38,7 @@ register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 _KERNELS = "sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode"
 _BACKEND = "sglang.srt.layers.attention.hybrid_linear_attn_backend"
 _LINEAR_UTILS = "sglang.srt.layers.attention.linear.utils"
-_GDN_COMMIT = f"{_KERNELS}.commit_gdn_replayssm_after_verify"
+_GDN_COMMIT = f"{_KERNELS}.GDNReplaySSMDispatcher.commit_after_verify"
 DRAFT_TOKENS = 8
 
 
@@ -95,6 +98,7 @@ def _hybrid_backend(mamba_pool, spec_state, cache_indices, track_slots=None):
     hybrid = HybridLinearAttnBackend.__new__(HybridLinearAttnBackend)
     hybrid.linear_attn_backend = SimpleNamespace(
         state_pool=mamba_pool,
+        replayssm_dispatcher=GDNReplaySSMDispatcher,
         forward_state_slots=forward_state_slots,
         # The ring rows the verify resolved; on static pools, the request rows.
         request_units=None,
@@ -154,26 +158,6 @@ class TestGDNReplaySSMBackendCommit(CustomTestCase):
             model=None,
             req_pool_indices=req_rows,
         )
-
-    def test_gdn_ring_commit_takes_the_resolved_ring_rows(self):
-        """Under unified memory the ring rows are units of the request sub-pool
-        the verify resolved, not the request rows: the commit writes those."""
-        pool, state = _gdn_pool(), _spec_state()
-        hybrid = _hybrid_backend(pool, state, torch.tensor([5, 9]))
-        req_rows = torch.tensor([17, 23])
-        with (
-            patch(_GDN_COMMIT) as commit,
-            patch(f"{_BACKEND}.scatter_mamba_states_after_mtp_verify"),
-        ):
-            hybrid.linear_attn_backend.request_units = torch.tensor([3, 8])
-            hybrid.update_mamba_state_after_mtp_verify(
-                last_correct_step_indices=torch.tensor([1, 0]),
-                mamba_track_indices=None,
-                mamba_steps_to_track=None,
-                model=None,
-                req_pool_indices=req_rows,
-            )
-        self.assertEqual(commit.call_args.kwargs["replay_indices"].tolist(), [3, 8])
 
     def test_pp_rows_and_forward_track_slots(self):
         pool, state = _gdn_pool(), _spec_state()

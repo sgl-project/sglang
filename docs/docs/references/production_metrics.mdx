@@ -203,7 +203,7 @@ This section describes how to set up the monitoring stack (Prometheus + Grafana)
 1.  **Start your SGLang server with metrics enabled:**
 
     ```bash Command
-    python -m sglang.launch_server \
+    sglang serve \
       --model-path <your_model_path> \
       --port 30000 \
       --enable-metrics \
