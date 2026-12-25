@@ -1,0 +1,54 @@
+---
+title: "Hybrid Model Prefix-Cache Checkpoints"
+metatags:
+    description: "Choose where the prefix cache of a hybrid (Mamba / GDN / KDA) model keeps recurrent-state checkpoints with --hybrid-cache-checkpoints-level, and what each level costs."
+---
+
+A hybrid model's linear-attention layers carry a recurrent state instead of per-token KV. The prefix cache can reuse a cached prefix only up to a position where it also kept that state, called a checkpoint. `--hybrid-cache-checkpoints-level` decides where checkpoints are kept.
+
+| Level | Checkpoints | Best for |
+|---|---|---|
+| `2` (default) | Branch points, the last tracked prompt state and the last valid state at request finish. The default soft cap is two states per path. | Chat, agents and tool loops that reuse either the prompt or the generated reply. |
+| `3` | Also every prefill chunk and every `--mamba-track-interval` decode tokens. | Traffic that reuses the middle of an earlier prompt that no other request has diverged from yet. |
+
+The per-path cap is a pruning target, not a strict state-slot bound. Tail, fork, locked, and device-leaf states can be preserved, so a path may retain multiple checkpoints. Size the state pool for running requests and retained checkpoints, and verify actual occupancy.
+
+With HiCache in its default `cache` host memory mode, the cap also counts host copies: a checkpoint the cap prunes loses its host copy as well, unless that copy is locked or a backup or load-back of it is in flight. This keeps the host Mamba pool for the checkpoints each path still uses.
+
+## What level 2 changes
+
+- **Request-end checkpoints support continued conversations.** Level 2 preserves the checkpointing path used when the next turn extends the previous request's full context. Actual reuse still depends on checkpoint placement, KV and state capacity, eviction, and usable host backups; equal hit rates across levels are not guaranteed.
+- **Fewer intermediate checkpoints can reduce host and storage writes.** HiCache, storage backends and the external linker receive published checkpoints, including fork and request-end states. Skipping intermediate checkpoints can reduce write traffic and pressure on other sessions' checkpoints; the benefit depends on the workload and cache configuration.
+- **A late fork may need more recomputation.** If a request shares only the first part of an earlier prompt and lacks a matching checkpoint there, it resumes from the nearest usable earlier checkpoint, even if more KV is cached. Publishing a checkpoint at an eligible divergence point can help later siblings while that checkpoint and its KV remain available. Level 3 offers more intermediate checkpoints, but does not guarantee a checkpoint at every possible divergence position.
+- **Ordinary requests skip intermediate chunks.** By default other requests can reuse the prompt checkpoint once prefill completes. They can reuse the final decode checkpoint once the request finishes.
+
+Models with both sliding-window and linear-attention layers keep checkpointing every prefill chunk at level 2.
+
+## Choosing level 2 checkpoints
+
+A chat template can omit reasoning tokens when it includes an earlier answer in the next prompt. The prefix cache can then use the prompt checkpoint if it lies within the shared tokens. When the next prompt includes the generated tokens unchanged, the decode checkpoint can save more work.
+
+| `--hybrid-cache-checkpoint-policy` | Checkpoints on an ordinary request | Soft cap per path |
+|---|---|---|
+| `both` (default) | Publish the last tracked prompt state at the end of prefill and the latest valid state at finish. | 2 |
+| `prefill` | Keep the last tracked prompt state. Skip checkpoints that include generated tokens. | 1 |
+| `decode` | At request finish, keep the last valid decode state. Fall back to the prompt state if decoding produced no valid checkpoint. | 1 |
+
+For example, a request with 11 input tokens may track states at positions 8 and 16. With `both`, a next turn sharing 13 tokens can reuse position 8. A turn sharing 18 can reuse position 16. A turn sharing only 7 needs an earlier state. If decoding never reaches 16, the two checkpoints coincide at 8.
+
+Keeping two distinct states can consume an additional state slot and incur extra host or storage writes. Scarce slots, eviction and explicit path caps can prevent retaining both. At level 2, `prefill` skips decode snapshots so a later boundary cannot overwrite a pending prompt checkpoint. Branch points and level 3 are unchanged. A disaggregated prefill worker always publishes the prompt when possible.
+
+## Measured
+
+The measurements from [#49886](https://github.com/sgl-project/sglang/pull/49886) used the earlier level 2 default, now available with `--hybrid-cache-checkpoint-policy decode`. They are examples, not a guarantee of equal continuation hit rates, lower write traffic, or higher throughput. Compare both continuation reuse and late-fork recomputation on your workload before choosing a level.
+
+| Workload (B300) | Level 3 | Level 2 |
+|---|---|---|
+| GLM-5.3-Flash, AgentX trace replay with HiCache: hit rate / output tok/min/GPU | 0.943 / 42,741 (per-path cap set to 1) | 0.961 / 45,442 |
+| Qwen3.8-27B multi-turn sessions with HiCache: continuation hit / states written to host / host write bytes | 0.993 / 304 / 66.7 GB | 0.993 / 87 / 33.4 GB |
+| Qwen3.8-Flash-Next, AgentX trace replay (cookbook TP1 MTP recipe): hit rate / output tok/min/GPU | 0.961 / 59,480 | 0.960 / 60,525 |
+
+## Related options
+
+- `--mamba-max-states-per-path N` is deprecated. When set, it still sets the soft per-path cap at either level (`-1` means unlimited).
+- The size of the state pool that holds the checkpoints is set by `--mamba-full-memory-ratio` or `--max-mamba-cache-size`; see [Mamba Cache](/docs/advanced_features/server_arguments#mamba-cache).

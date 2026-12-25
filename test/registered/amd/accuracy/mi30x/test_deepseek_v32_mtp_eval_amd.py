@@ -3,32 +3,28 @@
 Tests DeepSeek-V3.2 with TP=8 + MTP (EAGLE speculative decoding) using few-shot
 completion benchmark on MI325/MI300X.
 
-Registry: nightly-amd-accuracy-8-gpu-deepseek-v32-mtp suite
+Registry: nightly-accuracy-test-8-gpu-amd-deepseek-v32-mtp suite
 """
 
 import os
 import unittest
-from types import SimpleNamespace
 
 import requests
 
 from sglang.srt.utils import kill_process_tree
+from sglang.test.amd.few_shot import check_decode_speed, check_gsm8k
 from sglang.test.ci.ci_register import register_amd_ci
-from sglang.test.few_shot_gsm8k import run_eval as run_eval_few_shot_gsm8k
-from sglang.test.send_one import BenchArgs, send_one_prompt
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
-    is_in_ci,
     popen_launch_server,
-    write_github_step_summary,
 )
 
 # Register for AMD CI - DeepSeek-V3.2 TP+MTP accuracy test
 register_amd_ci(
     est_time=3600,
-    suite="nightly-amd-accuracy-8-gpu-deepseek-v32-mtp",
+    suite="nightly-accuracy-test-8-gpu-amd-deepseek-v32-mtp",
     nightly=True,
     disabled="Older model generation; AMD nightly keeps the latest two per family",
 )
@@ -94,49 +90,23 @@ class TestDeepseekV32TPMTP(CustomTestCase):
         Named with 'a' prefix to run first (alphabetically) to warm up the server.
         """
         requests.get(self.base_url + "/flush_cache")
-
-        args = SimpleNamespace(
+        check_gsm8k(
+            self,
+            "deepseek-v32 TP+MTP MI325",
             num_shots=20,
-            data_path=None,
             num_questions=1400,
-            parallel=1400,
-            max_new_tokens=512,
-            host="127.0.0.1",
-            port=int(self.base_url.split(":")[-1]),
+            min_accuracy=GSM8K_ACCURACY_THRESHOLD,
+            min_accept_length=AVG_SPEC_ACCEPT_LENGTH_THRESHOLD,
         )
-        metrics = run_eval_few_shot_gsm8k(args)
-        print(f"{metrics=}")
-
-        server_info = requests.get(self.base_url + "/server_info")
-        avg_spec_accept_length = server_info.json()["internal_states"][0][
-            "avg_spec_accept_length"
-        ]
-        print(f"{avg_spec_accept_length=}")
-
-        if is_in_ci():
-            write_github_step_summary(
-                f"### test_gsm8k (deepseek-v32 TP+MTP MI325)\n"
-                f'{metrics["accuracy"]=:.3f}\n'
-                f"{avg_spec_accept_length=:.2f}\n"
-            )
-            self.assertGreater(metrics["accuracy"], GSM8K_ACCURACY_THRESHOLD)
-            self.assertGreater(avg_spec_accept_length, AVG_SPEC_ACCEPT_LENGTH_THRESHOLD)
 
     def test_bs_1_speed(self):
         """Single batch speed test for TP+MTP configuration."""
-        args = BenchArgs(port=int(self.base_url.split(":")[-1]), max_new_tokens=2048)
-        acc_length, speed = send_one_prompt(args)
-
-        print(f"{acc_length=:.2f} {speed=:.2f}")
-
-        if is_in_ci():
-            write_github_step_summary(
-                f"### test_bs_1_speed (deepseek-v32 TP+MTP MI325)\n"
-                f"{acc_length=:.2f}\n"
-                f"{speed=:.2f} token/s\n"
-            )
-            self.assertGreater(acc_length, AVG_SPEC_ACCEPT_LENGTH_THRESHOLD)
-            self.assertGreater(speed, 55)  # Lowered from 60 for AMD MI325
+        check_decode_speed(
+            self,
+            "deepseek-v32 TP+MTP MI325",
+            min_accept_length=AVG_SPEC_ACCEPT_LENGTH_THRESHOLD,
+            min_speed=55,
+        )
 
 
 if __name__ == "__main__":

@@ -26,7 +26,7 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     RowParallelLinear,
 )
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -112,9 +112,10 @@ class _FluxQKNorm(nn.Module):
         self.query_norm = _FluxRMSNorm(dim)
         self.key_norm = _FluxRMSNorm(dim)
 
-    def forward(
-        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, qkv: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        # RMSNorm operates on the head dimension. Keep the attention layout
+        # [batch, tokens, heads, dim] instead of materializing head-major rows.
+        q, k, v = qkv.unflatten(-1, (3, -1, self.dim)).unbind(2)
         q, k = apply_qk_norm(
             q=q.contiguous(),
             k=k.contiguous(),
@@ -123,7 +124,7 @@ class _FluxQKNorm(nn.Module):
             head_dim=self.dim,
             allow_inplace=True,
         )
-        return q.to(v), k.to(v)
+        return q.to(v), k.to(v), v
 
 
 class _FluxSelfAttention(nn.Module):
@@ -161,15 +162,7 @@ class _FluxSelfAttention(nn.Module):
 
     def forward(self, x: torch.Tensor, pe: torch.Tensor) -> torch.Tensor:
         qkv, _ = self.qkv(x)
-        B, L, _ = qkv.shape
-        qkv = qkv.view(B, L, 3, self.local_num_heads, self.head_dim)
-        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
-        v_for_norm = v.transpose(1, 2)
-        q, k = self.norm(q, k, v_for_norm)
-        q = q.transpose(1, 2)
-        k = k.transpose(1, 2)
+        q, k, v = self.norm(qkv)
         x = self.local_attn(q, k, v)
         x = x.flatten(2)
         x, _ = self.proj(x)
@@ -272,28 +265,13 @@ class _FluxDoubleStreamBlock(nn.Module):
 
         img_modulated = self.img_norm1(img, shift=img_mod1.shift, scale=img_mod1.scale)
 
-        B, img_L, _ = img_modulated.shape
         img_qkv, _ = self.img_attn.qkv(img_modulated)
-        img_qkv = img_qkv.view(B, img_L, 3, self.local_num_heads, self.head_dim)
-        img_q, img_k, img_v = img_qkv[:, :, 0], img_qkv[:, :, 1], img_qkv[:, :, 2]
-        img_q_t = img_q.transpose(1, 2)
-        img_k_t = img_k.transpose(1, 2)
-        img_v_t = img_v.transpose(1, 2)
-        img_q_t, img_k_t = self.img_attn.norm(img_q_t, img_k_t, img_v_t)
-        img_q = img_q_t.transpose(1, 2)
-        img_k = img_k_t.transpose(1, 2)
+        img_q, img_k, img_v = self.img_attn.norm(img_qkv)
 
         txt_modulated = self.txt_norm1(txt, shift=txt_mod1.shift, scale=txt_mod1.scale)
         txt_L = txt_modulated.shape[1]
         txt_qkv, _ = self.txt_attn.qkv(txt_modulated)
-        txt_qkv = txt_qkv.view(B, txt_L, 3, self.local_num_heads, self.head_dim)
-        txt_q, txt_k, txt_v = txt_qkv[:, :, 0], txt_qkv[:, :, 1], txt_qkv[:, :, 2]
-        txt_q_t = txt_q.transpose(1, 2)
-        txt_k_t = txt_k.transpose(1, 2)
-        txt_v_t = txt_v.transpose(1, 2)
-        txt_q_t, txt_k_t = self.txt_attn.norm(txt_q_t, txt_k_t, txt_v_t)
-        txt_q = txt_q_t.transpose(1, 2)
-        txt_k = txt_k_t.transpose(1, 2)
+        txt_q, txt_k, txt_v = self.txt_attn.norm(txt_qkv)
 
         q = torch.cat((txt_q, img_q), dim=1)
         k = torch.cat((txt_k, img_k), dim=1)
@@ -398,15 +376,7 @@ class _FluxSingleStreamBlock(nn.Module):
         local_mlp_dim = self.mlp_hidden_dim // self.tp_size
         qkv, mlp = torch.split(linear1_out, [local_qkv_dim, local_mlp_dim], dim=-1)
 
-        B, L, _ = qkv.shape
-        qkv = qkv.view(B, L, 3, self.local_num_heads, self.head_dim)
-        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
-        q_t = q.transpose(1, 2)
-        k_t = k.transpose(1, 2)
-        v_t = v.transpose(1, 2)
-        q_t, k_t = self.norm(q_t, k_t, v_t)
-        q = q_t.transpose(1, 2)
-        k = k_t.transpose(1, 2)
+        q, k, v = self.norm(qkv)
 
         attn = self.local_attn(q, k, v)
         attn = attn.flatten(2)
