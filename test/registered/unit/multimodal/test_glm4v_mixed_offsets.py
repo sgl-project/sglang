@@ -13,12 +13,14 @@ from transformers import Glm4vProcessor, Glm4vVideoProcessor, PreTrainedTokenize
 
 from sglang.srt.multimodal.media_budget import MediaThreadPool
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.mrope_rope_index import get_rope_index_glm4v
+from sglang.srt.multimodal.mrope_rope_index import (
+    _glm4v_uses_mrope,
+    get_rope_index_glm4v,
+)
 from sglang.srt.multimodal.processors import glm4v as glm4v_module
 from sglang.srt.multimodal.processors.base_processor import MultimodalSpecialTokens
 from sglang.srt.multimodal.processors.glm4v import (
     Glm4vImageProcessor,
-    _glm4v_uses_mrope,
     _merge_glm_video_configs,
     glm_decode_frames_at,
     glm_processor_video_config,

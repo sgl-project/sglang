@@ -27,7 +27,7 @@ from sglang.multimodal_gen.configs.sample.lingbot_video_moe import (
 )
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
 from sglang.multimodal_gen.registry import get_model_info
-from sglang.multimodal_gen.runtime.distributed import sp_shard_utils as sps
+from sglang.multimodal_gen.runtime.distributed.parallelism import sequence as sps
 from sglang.multimodal_gen.runtime.layers.moe import (
     LingBotVideoGroupedExperts,
     LingBotVideoRouter,
@@ -1259,7 +1259,7 @@ def test_image_conditioning_stage_declares_lazy_vae_use():
 
 
 def test_joint_freqs_cis_cache_reuses_and_invalidates(monkeypatch):
-    from sglang.multimodal_gen.runtime.distributed.sp_shard_utils import SpShard
+    from sglang.multimodal_gen.runtime.distributed.parallelism.sequence import SpShard
 
     calls = 0
 

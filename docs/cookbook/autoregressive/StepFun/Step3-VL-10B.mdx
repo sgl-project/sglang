@@ -181,7 +181,7 @@ Generated text: First image: Single red Hong Kong taxi close - up, clear license
 Step3-VL-10B supports reasoning mode. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model stepfun-ai/Step3-VL-10B \
   --reasoning-parser deepseek-r1 \
   --host 0.0.0.0 \
@@ -308,7 +308,7 @@ $$
 Step3-VL-10B supports tool calling capabilities. Enable the tool call parser:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model stepfun-ai/Step3-VL-10B \
   --reasoning-parser deepseek-r1 \
   --tool-call-parser hermes \
@@ -497,7 +497,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation wit
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model stepfun-ai/Step3-VL-10B \
   --host 0.0.0.0 \
   --port 30000 \
@@ -635,7 +635,7 @@ You can evaluate the model's accuracy using the MMMU dataset:
 - Model Deployment Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model stepfun-ai/Step3-VL-10B \
   --host 0.0.0.0 \
   --port 30000 \
