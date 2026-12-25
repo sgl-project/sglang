@@ -20,7 +20,14 @@ def test_native_rope_packed_qkv(monkeypatch, is_neox, rotary_dim, dtype):
     original = qkv.clone()
     q, k, _ = qkv.split([4, 2, 2], dim=1)
     inputs = (q.flatten(1), k)
-    outputs = rope.forward_native(positions, *inputs)
+    q_out = (
+        torch.empty_like(inputs[0], dtype=torch.float16)
+        if dtype == torch.bfloat16
+        else None
+    )
+    outputs = rope.forward_native(positions, *inputs, q_out=q_out)
+    if q_out is not None:
+        torch.testing.assert_close(q_out, outputs[0].to(q_out.dtype), rtol=0, atol=0)
 
     cos, sin = rope.cos_sin_cache[positions].chunk(2, dim=-1)
     for x, out in zip(inputs, outputs):

@@ -3403,7 +3403,7 @@ class SchedulerDisaggregationDecodeMixin:
                 )
                 if lifecycle is not None:
                     row_ids = [req.kv.req_pool_idx for req in new_prebuilt_batch.reqs]
-                    if self.enable_overlap:
+                    if overlap:
                         with self.forward_stream_ctx:
                             lifecycle.admit(row_ids)
                     else:
@@ -3680,6 +3680,7 @@ class SchedulerDisaggregationDecodeMixin:
             self.tree_cache,
             self.model_config,
             self.spec_algorithm,
+            device=self.device,
         )
 
         # construct fake completed prefill
