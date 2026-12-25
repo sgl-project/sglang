@@ -5215,10 +5215,15 @@ class DeepseekV4ForCausalLM(
             self.image_start = nn.Parameter(torch.empty(config.hidden_size))
             self.image_end = nn.Parameter(torch.empty(config.hidden_size))
             self.image_newline = nn.Parameter(torch.empty(config.hidden_size))
-            # Off with --disable-cuda-graph. The runner keeps at most 16 grids and
-            # skips one-off sizes; one grid took <= 0.6 GiB of graph pool on MI350X.
+            # Opt-in like the other ViT graph runners. The runner keeps at most 16
+            # grids and skips one-off sizes; one grid took <= 0.6 GiB of graph pool
+            # on MI350X.
             self.vit_graph_runner = None
-            if (_is_cuda or _is_hip) and not cuda_graph_fully_disabled():
+            if (
+                envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+                and (_is_cuda or _is_hip)
+                and not cuda_graph_fully_disabled()
+            ):
                 self.vit_graph_runner = DeepseekV41ViTCudaGraphRunner(
                     self._encode_image, self.vision.inputs
                 )
