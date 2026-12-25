@@ -242,9 +242,10 @@ def test_flashkda_softplus_state_handoff_matches_full_triton(
             )
 
     assert fused.call_count == expected_fused_calls
-    _assert_softplus_matches(
-        ref_out, ref_state, torch.cat(outputs, dim=1), state_pool, d["idx"]
-    )
+    out = torch.cat(outputs, dim=1)
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, ref_out, atol=0.03, rtol=0.03)
+    torch.testing.assert_close(state_pool[d["idx"]], ref_state, atol=0.03, rtol=0.03)
 
 
 @pytest.mark.parametrize(
