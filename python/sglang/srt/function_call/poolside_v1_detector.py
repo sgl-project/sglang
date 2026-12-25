@@ -1,7 +1,7 @@
 import json
 import re
 from enum import Enum, auto
-from typing import Any, List, Optional
+from typing import Any, Iterator, List, Optional, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
 from sglang.srt.function_call.base_format_detector import BaseFormatDetector
@@ -65,19 +65,6 @@ class PoolsideV1Detector(BaseFormatDetector):
     arg_value_end = "</arg_value>"
 
     tool_call_regex = re.compile(r"<tool_call>(.*?)</tool_call>", re.DOTALL)
-    # Key uses [^<]*? to prevent the non-greedy `.*?` from backtracking
-    # across an `</arg_key>` boundary on malformed inputs like
-    # `<arg_key>K1</arg_key><arg_key>K2</arg_key><arg_value>V</arg_value>`
-    # — without the `[^<]` constraint, the regex matches the entire orphan
-    # span as a single key (`K1</arg_key><arg_key>K2`). Param names never
-    # contain `<` in practice, so this is safe. The value side keeps `.*?`
-    # because legitimate values can contain `<` (HTML, paths, etc.); the
-    # `</arg_value>` boundary is anchored enough.
-    arg_pair_regex = re.compile(
-        r"<arg_key>([^<]*?)</arg_key>\s*<arg_value>(.*?)</arg_value>",
-        re.DOTALL,
-    )
-
     _partial_tag_prefixes = (
         tool_call_start_token,
         tool_call_end_token,
@@ -213,6 +200,61 @@ class PoolsideV1Detector(BaseFormatDetector):
             for tag in self._partial_tag_prefixes
         )
 
+    def _find_arg_value_end(
+        self, text: str, start: int, *, allow_end: bool
+    ) -> Optional[int]:
+        """Find an ``</arg_value>`` that is structural, not literal content.
+
+        Values are raw text and may legitimately contain ``</arg_value>`` (for
+        example, when writing an HTML or XML file). Only a closing tag
+        followed by the next ``<arg_key>`` or the end of the call closes the
+        value.
+        """
+        search = start
+        while True:
+            pos = text.find(self.arg_value_end, search)
+            if pos == -1:
+                return None
+            after = pos + len(self.arg_value_end)
+            while after < len(text) and text[after].isspace():
+                after += 1
+            if (
+                (allow_end and after == len(text))
+                or text.startswith(self.arg_key_start, after)
+                or text.startswith(self.tool_call_end_token, after)
+            ):
+                return pos
+            search = pos + len(self.arg_value_end)
+
+    def _iter_arg_pairs(self, body: str) -> Iterator[Tuple[str, str]]:
+        """Yield raw ``(key, value)`` pairs without truncating literal close tags."""
+        search = 0
+        while True:
+            key_start = body.find(self.arg_key_start, search)
+            if key_start == -1:
+                return
+            raw_key_start = key_start + len(self.arg_key_start)
+            key_end = body.find(self.arg_key_end, raw_key_start)
+            if key_end == -1:
+                return
+            key = body[raw_key_start:key_end]
+
+            value_open = key_end + len(self.arg_key_end)
+            while value_open < len(body) and body[value_open].isspace():
+                value_open += 1
+            if not body.startswith(self.arg_value_start, value_open):
+                # Orphan key: keep scanning so a later complete pair still wins.
+                search = key_end + len(self.arg_key_end)
+                continue
+
+            value_start = value_open + len(self.arg_value_start)
+            value_end = self._find_arg_value_end(body, value_start, allow_end=True)
+            if value_end is None:
+                search = key_end + len(self.arg_key_end)
+                continue
+            yield key, body[value_start:value_end]
+            search = value_end + len(self.arg_value_end)
+
     # ---------- Non-streaming ----------
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
@@ -237,7 +279,7 @@ class PoolsideV1Detector(BaseFormatDetector):
 
             schema = self._get_param_schema(name, tools)
             args: dict = {}
-            for raw_key, raw_val in self.arg_pair_regex.findall(body):
+            for raw_key, raw_val in self._iter_arg_pairs(body):
                 key = raw_key.strip()
                 # Strip at most one wrapping `\n` on each side (template adds
                 # them around the value); preserve newlines that are part of
@@ -361,7 +403,7 @@ class PoolsideV1Detector(BaseFormatDetector):
                 # branch the FSM would stay stuck in READING_VALUE and
                 # mis-attribute the next call's <arg_value> to the orphan
                 # `current_pending_key`, silently swallowing the next call's
-                # name. Matches the regex non-streaming path, which drops
+                # name. Matches the non-streaming parser, which drops
                 # unmatched <arg_key>...</arg_key> pairs.
                 if slice_.startswith(self.tool_call_end_token):
                     self._close_current_call(calls)
@@ -378,14 +420,11 @@ class PoolsideV1Detector(BaseFormatDetector):
                         break  # incomplete <arg_key>
                     continue  # stay in READING_VALUE: orphan replaced
                 if slice_.startswith(self.arg_value_start):
-                    end = slice_.find(self.arg_value_end)
-                    if end == -1:
+                    tail_start = len(self.arg_value_start)
+                    end = self._find_arg_value_end(slice_, tail_start, allow_end=False)
+                    if end is None:
                         break  # incomplete <arg_value> — no partial emission
-                    raw = (
-                        slice_[len(self.arg_value_start) : end]
-                        .removeprefix("\n")
-                        .removesuffix("\n")
-                    )
+                    raw = slice_[tail_start:end].removeprefix("\n").removesuffix("\n")
                     # READING_VALUE is reachable only via READING_KEY
                     # consuming an <arg_key>...</arg_key>, so
                     # current_pending_key is set by construction.
