@@ -414,13 +414,27 @@ def handle_encoder_disaggregation(server_args: Any):
         "Glm5NextForConditionalGeneration",
         "MiniMaxM3SparseForConditionalGeneration",
         "MuseSparkForConditionalGeneration",
+        "DeepseekV4ForCausalLM",
         *INKLING2_ARCHS,
     ]:
         raise ValueError(
             f"Model type {model_arch} is not supported for encoder disaggregation. "
             f"Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
             f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark, "
-            f"Inkling2."
+            f"DeepSeek-V4.1, Inkling2."
+        )
+
+    if (
+        (cfg.encoder_only or cfg.language_only)
+        and model_arch == "DeepseekV4ForCausalLM"
+        and (
+            getattr(hf_config, "model_type", None) != "deepseek_v41"
+            or getattr(hf_config, "vision_n_layers", 0) <= 0
+        )
+    ):
+        raise ValueError(
+            "DeepseekV4ForCausalLM encoder disaggregation requires a vision-enabled "
+            "DeepSeek-V4.1 model (model_type='deepseek_v41' and vision_n_layers > 0)."
         )
 
     if (
