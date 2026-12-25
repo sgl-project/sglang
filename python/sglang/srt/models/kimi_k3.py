@@ -951,13 +951,11 @@ class KimiK3MoE(nn.Module):
                 self.gate,
                 self.routed_expert_down_proj,
             ]
-        elif envs.SGLANG_K3_FUSED_FRONT.get():
+        else:
             # Merge the router gate into the latent down-proj so one GEMM reads
             # hidden_states once: the 896-row gate alone is too few to use the
             # machine well; folded into the 3584-row down-proj it is near-free.
             mods = [self.gate, self.routed_expert_down_proj]
-        else:
-            return
         if any(getattr(module, "weight", None) is None for module in mods):
             return
         dtypes = {m.weight.dtype for m in mods}
@@ -1270,8 +1268,7 @@ class KimiK3MoE(nn.Module):
         one GEMM). Requires the two-module merge from _merge_front_weights and the
         same routing contract the single-kernel router needs."""
         return (
-            envs.SGLANG_K3_FUSED_FRONT.get()
-            and self._front_w is not None
+            self._front_w is not None
             and self._front_is_ep_pair
             and self.use_latent_moe
             and self.routed_expert_down_proj is not None
@@ -2582,9 +2579,7 @@ class KimiK3DeltaAttention(nn.Module):
         plain unquantized 2-D tensors of one dtype and width -- the checkpoint
         keeps attention in bf16, but a quantized variant would carry scales
         that a raw row-cat would silently drop."""
-        if not (_is_hip and envs.SGLANG_ROCM_K3_FUSE_KDA_INPROJ.get()):
-            return False
-        if not self.use_full_rank_gate:
+        if not (_is_hip and self.use_full_rank_gate and self._qkvgbfa_bs_limit > 0):
             return False
         if self._qkvg_gate_float_shard:
             # The BF16 g shard cannot join the int8/quantized merged-GEMM fusion.
@@ -2704,17 +2699,35 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 self._kda_hip_fused_decode_ready = not replayssm_ring
             return
-        layer = self.attn
-        w = layer.conv_weights
         # The kernel is JIT-compiled CUDA, and covered() only checks shapes.
         if not get_platform().is_cuda:
             return
-        from sglang.kernels.ops.attention import kda_fused_decode
+        from sglang.srt.layers.attention.attention_registry import (
+            linear_attention_backend_factory,
+        )
+        from sglang.srt.layers.attention.linear.kda_backend import KDAAttnBackend
 
+        backend = linear_attention_backend_factory(KDAAttnBackend)
+        supported_heads = getattr(
+            backend,
+            "fused_decode_supported_heads",
+            KDAAttnBackend.fused_decode_supported_heads,
+        )()
+        if self._prepare_fused_decode_cuda(supported_heads):
+            getattr(
+                backend,
+                "prepare_fused_decode_weights",
+                KDAAttnBackend.prepare_fused_decode_weights,
+            )(self.attn)
+
+    def _prepare_fused_decode_cuda(self, supported_heads) -> bool:
+        """Build graph-stable shared inputs for the selected kernel's head set."""
+        layer = self.attn
+        w = layer.conv_weights
         heads = self.local_num_heads
         seg = heads * 128
         if (
-            heads not in kda_fused_decode.SUPPORTED_HEADS
+            heads not in supported_heads
             or w is None
             or w.ndim != 2
             or w.shape != (3 * seg, 4)
@@ -2728,13 +2741,13 @@ class KimiK3DeltaAttention(nn.Module):
         ):
             rank0_log(
                 f"K3 fused KDA decode disabled: {heads} local heads "
-                f"(kernel supports {sorted(kda_fused_decode.SUPPORTED_HEADS)}) or "
+                f"(kernel supports {sorted(supported_heads)}) or "
                 "unexpected conv/A_log/dt_bias "
                 f"layout (conv {None if w is None else tuple(w.shape)}, "
                 f"A_log {None if layer.A_log is None else tuple(layer.A_log.shape)}, "
                 f"dt_bias {None if layer.dt_bias is None else tuple(layer.dt_bias.shape)})"
             )
-            return
+            return False
         # Conv weights/bias stay fp32 (checkpoint dtype; the kernel loads
         # them as fp32, matching the triton chain's precision exactly).
         wt = w.t().contiguous()  # [4, 3*seg]
@@ -2761,6 +2774,7 @@ class KimiK3DeltaAttention(nn.Module):
         else:
             layer._k3_fused_decode_args = fused_decode_args
         self._kda_fused_decode_ready = True
+        return True
 
     def forward_qkvbfg_fused(
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
@@ -2778,7 +2792,7 @@ class KimiK3DeltaAttention(nn.Module):
                 ):
                     # ROCm only. One GEMM for the whole in-proj: the [f_a|b]
                     # tail rides the wide projection's bandwidth (~30% of the
-                    # in-proj at decode on gfx950, SGLANG_ROCM_K3_FUSE_KDA_INPROJ).
+                    # in-proj at decode on gfx950).
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )
@@ -3573,8 +3587,13 @@ class KimiK3DecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
-        # (matching the idle skip in other DP-attention models).
-        if forward_batch.forward_mode.is_idle():
+        # (matching the idle skip in other DP-attention models). Hybrid
+        # speculative sync temporarily rewrites IDLE to TARGET_VERIFY, so use
+        # the saved logical mode as well as the physical routing mode.
+        original_mode = forward_batch._original_forward_mode
+        if forward_batch.forward_mode.is_idle() or (
+            original_mode is not None and original_mode.is_idle()
+        ):
             return hidden_states
 
         # MLA layers with q_lora_rank read their latent inputs from the

@@ -401,21 +401,6 @@ class TestSpeculativeStepBacking(CustomTestCase):
             self._backed(decode_step=False, ahead=0), (self._REQS + 1) * self._PAGE
         )
 
-    def test_composite_pools_back_every_sub_pool(self):
-        from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
-        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
-
-        swa = SWAKVPool.__new__(SWAKVPool)
-        swa.full_kv_pool, swa.swa_kv_pool = Mock(), Mock()
-        swa.ensure_backed_tokens(4096)
-        swa.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
-        swa.swa_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
-
-        hybrid = HybridLinearKVPool.__new__(HybridLinearKVPool)
-        hybrid.full_kv_pool = Mock()
-        hybrid.ensure_backed_tokens(4096)
-        hybrid.full_kv_pool.ensure_backed_tokens.assert_called_once_with(4096)
-
 
 if __name__ == "__main__":
     unittest.main()

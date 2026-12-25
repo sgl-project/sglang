@@ -26,8 +26,11 @@ from sglang.kernels.ops.speculative.dspark.dspark_accept import (
 )
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.configs.model_execution import draft_model_scope, in_draft_model_scope
-from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+from sglang.srt.environ import envs, k31_dflash_runtime_enabled
+from sglang.srt.kernel_plugins.nvidia.binding import (
+    built_megakernel,
+    megakernel_enabled,
+)
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import (
     bind_dflash_runtime,
 )
@@ -73,6 +76,7 @@ from sglang.srt.runtime_context import (
     get_spec,
     mamba_track_grid,
 )
+from sglang.srt.sampling.grammar_mask import grammar_commit_limit
 from sglang.srt.sampling.host_verify_tree import HostVerifyTree
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.sampling.sampling_params_pool import SamplingParamsTable
@@ -89,6 +93,7 @@ from sglang.srt.speculative.dflash_draft_l2_prefetch import (
 )
 from sglang.srt.speculative.dflash_draft_ring import (
     DFlashDraftKVRing,
+    draft_kv_ring_holds_whole_heads,
     draft_kv_ring_is_paged,
     draft_kv_ring_rows_per_req_from_config,
 )
@@ -186,6 +191,7 @@ from sglang.srt.utils import (
 )
 
 _is_npu = is_npu()
+_is_hip = is_hip()
 
 
 if TYPE_CHECKING:
@@ -292,6 +298,57 @@ class _DflashDraftSampler:
         selected = self.selected_ids[:, :n]
         torch.gather(gathered_ids.view(self.tp_size, n), 0, best_rank, out=selected)
         self.out[:n].copy_(selected.view(-1))
+
+
+class _XPressDraftSampler:
+    """Run the XPress head inside the DFlash draft graph."""
+
+    def __init__(self, *, draft_model, lm_head, block_size, max_bs, device):
+        _validate_xpress_lm_head(lm_head, draft_model.xpress_head, draft_model.config)
+        self.draft_model = draft_model
+        self.weight = lm_head.weight[: int(draft_model.config.vocab_size)]
+        self.logit_scale = float(getattr(draft_model.config, "logit_scale", 1.0))
+        self.block_size = int(block_size)
+        self.out = torch.empty(
+            (int(max_bs) * (self.block_size - 1),),
+            dtype=torch.int64,
+            device=device,
+        )
+
+    def prepare_step(self, *, bs: int, sampling_info: SamplingBatchInfo) -> None:
+        pass
+
+    @in_draft_model_scope
+    def __call__(self, hidden_states, input_ids, req_pool_indices=None):
+        b = self.block_size
+        n = hidden_states.shape[0] // b
+        hidden = hidden_states.view(n, b, -1)
+        base = torch.matmul(hidden.to(self.weight.dtype), self.weight.T)
+        if self.logit_scale != 1.0:
+            base.mul_(self.logit_scale)
+        anchor = input_ids.view(n, b)[:, 0]
+        tokens = self.draft_model.xpress_head.jacobi_refine_greedy(
+            base, hidden, anchor, self.draft_model.num_jacobi_passes
+        )
+        self.out[: n * (b - 1)].copy_(tokens.reshape(-1))
+
+
+def _validate_xpress_lm_head(lm_head, xpress_head, draft_config):
+    weight = getattr(lm_head, "weight", None)
+    if not is_dense_head_weight(weight) or should_apply_lm_head_quant_method(
+        lm_head, getattr(lm_head, "quant_method", None)
+    ):
+        raise ValueError("XPress requires an unquantized, dense target LM head.")
+    if (
+        weight.ndim != 2
+        or weight.shape[0] < xpress_head.vocab_size
+        or weight.shape[1] != int(draft_config.hidden_size)
+    ):
+        raise ValueError(
+            "XPress target LM head shape must match the draft vocabulary and hidden size."
+        )
+    if weight.dtype != xpress_head.w2.weight.dtype:
+        raise ValueError("XPress refiner and target LM head must use the same dtype.")
 
 
 def _resolve_dflash_embedding_module(draft_model, target_model):
@@ -702,6 +759,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             target_worker.model_runner.model_config.hf_config.architectures,
         )
         self._draft_sampler = None
+        self._xpress_eager_sampler = None
         self.draft_model = bundle.draft_model
         if hasattr(self.draft_model, "prepare_refinement"):
             from sglang.srt.arg_groups.model_override_base import resolved_view
@@ -738,6 +796,21 @@ class DFlashWorkerV2(BaseSpecWorker):
                     "DFLASH prefill context projection runs before the target's "
                     "sequence-parallel gather."
                 )
+        self.xpress = getattr(self.draft_model, "xpress_head", None)
+        if self.xpress is not None:
+            if not is_cuda() or is_hip():
+                raise ValueError("XPress currently requires CUDA.")
+            if int(get_parallel().tp_group.world_size) != 1:
+                raise ValueError("XPress currently requires tensor parallel size 1.")
+            target_vocab = int(self.model_runner.model_config.vocab_size)
+            if target_vocab != self.xpress.vocab_size:
+                raise ValueError(
+                    "XPress draft and target vocabularies must have the same size."
+                )
+            target_head = unwrap_lora_layer(
+                getattr(self._target_worker.model_runner.model, "lm_head", None)
+            )
+            _validate_xpress_lm_head(target_head, self.xpress, self.draft_model.config)
         self.selector = self.draft_model.candidate_selector
         # Before the scheduler sizes the KV pools, so they account for the hot head copy.
         self._bind_hot_vocab()
@@ -869,6 +942,8 @@ class DFlashWorkerV2(BaseSpecWorker):
         self.draft_block_size = self._resolve_draft_block_size()
         with draft_model_scope():
             self.draft_model.set_block_size(self.draft_block_size)
+        if self.xpress is not None and self.draft_block_size <= 1:
+            raise ValueError("XPress block size must be greater than 1.")
         self.speculative_num_draft_tokens = int(self.block_size)
         if self._is_domino and self.block_size <= 1:
             raise ValueError(
@@ -965,9 +1040,6 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._bonus_tokens_bufs: List[torch.Tensor] = []
         self._accept_tokens_bufs: List[torch.Tensor] = []
         self._new_seq_lens_bufs: List[torch.Tensor] = []
-        self._sharded_greedy_logits = (
-            is_hip() and envs.SGLANG_ROCM_MUSE_SHARDED_GREEDY_LOGITS.get()
-        )
         self._target_logits_processor = self._defer_target_verify_gather()
         # LiLiCorr stages the same candidate ids and q rows as the selector.
         self._sparse_verify = DFlashSparseVerify.create(
@@ -980,15 +1052,14 @@ class DFlashWorkerV2(BaseSpecWorker):
         self._aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
         self._logged_aux_graph_mismatch = False
         self._mamba_commit_buffers = None
-        self._use_commit_metadata = (
-            is_cuda() or is_hip()
-        ) and envs.SGLANG_OPT_DFLASH_COMMIT_METADATA.get()
+        k31_runtime = k31_dflash_runtime_enabled()
+        self._use_commit_metadata = k31_runtime and (is_cuda() or is_hip())
         self._use_aux_graph = (
             is_cuda()
             and get_exec().graph.cuda_graph_config.decode.backend != Backend.DISABLED
             and self.lilicorr is None
         )
-        self._batched_small_copy = envs.SGLANG_OPT_DFLASH_BATCHED_SMALL_COPY.get()
+        self._batched_small_copy = k31_runtime
         # A megakernel's decode round (kimi_k31_dflash_binding.py), or None for the stock
         # one; built before the KV pools are sized, so its allocations come out of the KV
         # budget.
@@ -1001,7 +1072,7 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._megakernel_dflash_runtime is None
                 or "join_aux" in self._megakernel_dflash_runtime.bindings
             )
-            and envs.SGLANG_OPT_DFLASH_AUX_OVERLAP.get()
+            and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
             and get_schedule().launches_before_result
             and not get_memory().enable_unified_memory
             and not get_memory().enable_hierarchical_cache
@@ -1113,9 +1184,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         return None if self._sparse_verify is None else self._sparse_verify.verify_ct
 
     def _maybe_build_fused_select(self) -> Optional[FusedSelect]:
-        """The fused selection (SM100), or None when it is off. Runs here: both models are loaded, and neither the
+        """The fused selection (SM100), or None when unsupported. Runs here: both models are loaded, and neither the
         KV cache sizing nor any graph capture has happened yet (it merges the head's weights)."""
-        if self.selector is None or envs.SGLANG_DISABLE_DFLASH2_FUSED_SELECT.get():
+        if self.selector is None:
             return None
         if megakernel_enabled():
             # The megakernel was built on the target before this runs and may hold the head's
@@ -1174,7 +1245,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             return False
         if sampling_info.facts.all_greedy:
             return self._selector_sample is None
-        if not self._sharded_greedy_logits:
+        if not _is_hip:
             return False
         # A sampling batch whose accept is the argmax anyway: a simulated acceptance
         # overrides it, and without a sampling verify kernel it falls back to greedy.
@@ -1241,6 +1312,9 @@ class DFlashWorkerV2(BaseSpecWorker):
             pool=pool,
             page_size=(
                 pool.page_size if draft_kv_ring_is_paged(draft_hf_config) else None
+            ),
+            whole_heads=draft_kv_ring_holds_whole_heads(
+                pool, self.draft_model_runner.model_config
             ),
         )
         self.draft_kv_ring.warm_block_locs(req_to_token_rows, self.block_size)
@@ -1353,7 +1427,10 @@ class DFlashWorkerV2(BaseSpecWorker):
                     self.draft_model_runner.capture_tail_hooks.append(
                         runtime.draft_graph_tail_hook
                     )
-                if is_cuda() and envs.SGLANG_OPT_DFLASH_DRAFT_L2_PREFETCH.get():
+                if (
+                    is_cuda()
+                    and envs.SGLANG_ENABLE_NV_MEGA_RUNTIME_K31_GB_OPTIMIZATION.get()
+                ):
                     self._install_draft_l2_prefetch()
             self._draft_worker.init_cuda_graphs(
                 capture_decode_cuda_graph=capture_decode_cuda_graph
@@ -1420,6 +1497,87 @@ class DFlashWorkerV2(BaseSpecWorker):
         torch.cuda.synchronize()
         return torch.cuda.memory_stats()["allocated_bytes.all.peak"] - base_bytes
 
+    def _some_batch_verifies_eagerly(self) -> bool:
+        runner = self.model_runner
+        graphs = runner.decode_cuda_graph_runner
+        max_running_requests = runner.max_running_requests
+        if (
+            graphs is None
+            or graphs is runner.eager_runner
+            or not graphs.capture_bs
+            or max_running_requests is None
+        ):
+            return True
+        largest_batch = max(int(max_running_requests), runner.req_to_token_pool.size)
+        if largest_batch > max(graphs.capture_bs):
+            return True
+        # Match DecodeCudaGraphRunner.can_run_graph decline flags.
+        if (
+            graphs.disable_padding
+            or graphs.require_mlp_sync
+            or graphs.enable_two_batch_overlap
+            or graphs.is_encoder_decoder
+        ):
+            return True
+        return built_megakernel(runner.model) is not None
+
+    def _verify_logits_shared_output(self, rows: int):
+        """Return GraphSharedOutput when every serving verify round samples from it, else None."""
+        shared_output = self.model_runner.graph_shared_output
+        if shared_output is None or shared_output.max_rows < rows:
+            return None
+        if self.has_bound_runtime:
+            return None
+        parallel = get_parallel()
+        # DP attention can verify eagerly; TP can gather vocab shards into a new matrix.
+        if parallel.attn_dp_enabled or parallel.tp_size > 1:
+            return None
+        if self._some_batch_verifies_eagerly():
+            return None
+        # Sampled-proposal drafts build a dense draft-probability buffer not modeled by rehearsal;
+        # keep the logits-matrix reserve to cover it.
+        if (
+            self.selector is not None
+            or self.corrector is not None
+            or self.lilicorr is not None
+        ):
+            return None
+        # Non-static ragged verify can scatter logits into a new matrix or run eagerly.
+        if read_ragged_verify_mode() is not RaggedVerifyMode.STATIC:
+            return None
+        return shared_output
+
+    def _sampling_rehearsal_oom(
+        self, bs: int, block_size: int, vocab_size: int, free: Tuple[int, int]
+    ) -> torch.OutOfMemoryError:
+        gib = 1 << 30
+        matrix_gib = bs * block_size * vocab_size * 4 / gib
+        runner = self.model_runner
+        if runner.token_to_kv_pool.post_capture_active:
+            sized = (
+                "Post-capture KV sizing is on, so the KV cache is not allocated "
+                "yet: graph capture itself left too little. Lower "
+                "--max-running-requests."
+            )
+        else:
+            sized = (
+                "The KV cache was sized from --mem-fraction-static="
+                f"{runner.mem_fraction_static} before this pre-warm and left too "
+                "little for it; non-greedy requests at this batch could fail the "
+                "same way under load. Lower --mem-fraction-static or "
+                "--max-running-requests, or, where post-capture KV sizing is "
+                "supported, set SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=1 to size the "
+                "KV cache after the pre-warm."
+            )
+        return torch.OutOfMemoryError(
+            "DFLASH sampling pre-warm ran out of GPU memory rehearsing the "
+            f"{bs}x{block_size}x{vocab_size} verify probabilities (full-vocab "
+            f"fp32 temporaries of {matrix_gib:.2f} GiB each; after CUDA graph "
+            f"capture {free[0] / gib:.2f} GiB was free on the device and "
+            f"{free[1] / gib:.2f} GiB more cached by PyTorch, graph pools "
+            "included). " + sized
+        )
+
     def prewarm_sampling(self) -> SamplingPrewarmResult:
         """Rehearse the non-greedy verify path so an undersized graph-pool
         borrow surfaces at startup rather than under traffic."""
@@ -1442,6 +1600,13 @@ class DFlashWorkerV2(BaseSpecWorker):
         vocab_size = self.model_config.vocab_size
         bs = self._prewarm_batch_size(block_size)
         device = self.device
+        rows = bs * block_size
+        free_device, _ = torch.cuda.mem_get_info(device)
+        cached_unused = torch.cuda.memory_reserved(
+            device
+        ) - torch.cuda.memory_allocated(device)
+        free_before = (free_device, cached_unused)
+        shared_output = self._verify_logits_shared_output(rows)
 
         sampling_info = SamplingBatchInfo(
             temperatures=torch.ones((bs, 1), dtype=torch.float32, device=device),
@@ -1454,51 +1619,67 @@ class DFlashWorkerV2(BaseSpecWorker):
             vocab_size=vocab_size,
         )
         candidates = torch.zeros((bs, block_size), dtype=torch.int64, device=device)
-        target_logits = torch.zeros(
-            (bs * block_size, vocab_size), dtype=torch.float32, device=device
-        )
-
-        # Size the process-lifetime chain buffers before anything borrows. The
-        # cache is keyed on device index, so pass the resolved device, not "cuda".
-        _get_or_create_chain_verify_buffers(
-            bs=bs, draft_token_num=block_size, device=target_logits.device
-        )
-        # One unborrowed pass, so any workspace a kernel caches for the process
-        # lifetime lands outside graph storage and off the measured peak.
-        with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
-            self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
-            )
-
-        borrowing = graph_pool_borrow_enabled()
         try:
-            peak_bytes = self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
-            )
-        except torch.OutOfMemoryError:
-            if not borrowing:
-                raise
-            reason = (
-                "DFLASH sampling rehearsal exhausted graph-pool memory for the "
-                f"{bs}x{block_size}x{vocab_size} verify probability matrices"
-            )
-            logger.warning(
-                "Graph pool %s; disabling borrowing and reserving the measured "
-                "headroom in the post-capture KV sizing instead",
-                reason,
-            )
-            disable_graph_pool_borrow(reason)
-            peak_bytes = self._measure_sampling_peak(
-                candidates=candidates,
-                target_logits=target_logits,
-                sampling_info=sampling_info,
-            )
+            if shared_output is not None:
+                # Zero out capture leftovers before sampling from the resident buffer.
+                target_logits = shared_output.get_logits_buffer(vocab_size, rows=rows)
+                target_logits.zero_()
+            else:
+                target_logits = torch.zeros(
+                    (rows, vocab_size), dtype=torch.float32, device=device
+                )
 
-        sampling_input_bytes = target_logits.numel() * target_logits.element_size()
+            # Size the process-lifetime chain buffers before anything borrows. The
+            # cache is keyed on device index, so pass the resolved device, not "cuda".
+            _get_or_create_chain_verify_buffers(
+                bs=bs, draft_token_num=block_size, device=target_logits.device
+            )
+            # One unborrowed pass, so any workspace a kernel caches for the process
+            # lifetime lands outside graph storage and off the measured peak.
+            with envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.override(False):
+                self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
+
+            borrowing = graph_pool_borrow_enabled()
+            try:
+                peak_bytes = self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
+            except torch.OutOfMemoryError:
+                if not borrowing:
+                    raise
+                reason = (
+                    "DFLASH sampling rehearsal exhausted graph-pool memory for the "
+                    f"{bs}x{block_size}x{vocab_size} verify probability matrices"
+                )
+                logger.warning(
+                    "Graph pool %s; disabling borrowing and reserving the measured "
+                    "headroom in the post-capture KV sizing instead",
+                    reason,
+                )
+                disable_graph_pool_borrow(reason)
+                peak_bytes = self._measure_sampling_peak(
+                    candidates=candidates,
+                    target_logits=target_logits,
+                    sampling_info=sampling_info,
+                )
+        except torch.OutOfMemoryError as e:
+            raise self._sampling_rehearsal_oom(
+                bs, block_size, vocab_size, free_before
+            ) from e
+
+        # The shared buffer is resident already: only a matrix the round made
+        # itself is held back for it.
+        sampling_input_bytes = (
+            0
+            if shared_output is not None
+            else target_logits.numel() * target_logits.element_size()
+        )
         result = SamplingPrewarmResult(
             sampling_input_bytes=sampling_input_bytes,
             sampling_headroom_bytes=peak_bytes + sampling_input_bytes,
@@ -1544,6 +1725,16 @@ class DFlashWorkerV2(BaseSpecWorker):
         lm_head = self._sampling_lm_head
         if lm_head is None:
             return _eager("no sampling lm_head")
+
+        if self.xpress is not None:
+            return _XPressDraftSampler(
+                draft_model=self.draft_model,
+                lm_head=lm_head,
+                block_size=self.block_size,
+                max_bs=max(get_exec().graph.cuda_graph_config.decode.bs),
+                device=self.device,
+            )
+
         sampling_params_table = self.draft_model_runner.sampling_params_pool.table
 
         # A gate-admitted quantized head is capture-safe: the target's own
@@ -3497,6 +3688,8 @@ class DFlashWorkerV2(BaseSpecWorker):
                     if tok in stop_ids:
                         limit = idx + 1
                         break
+        if req.grammar is not None and limit > 1:
+            return grammar_commit_limit(req.grammar, accepted_tokens[:limit])
         return limit
 
     def _clamp_eviction_verify_accept(
@@ -4195,6 +4388,34 @@ class DFlashWorkerV2(BaseSpecWorker):
                 self._selector_sample = (
                     self._draft_sampler.candidate_out[:bs],
                     self._draft_sampler.q_out[:bs],
+                )
+        elif self.xpress is not None:
+            draft_hidden = draft_logits_output.hidden_states
+            if draft_hidden is None:
+                raise RuntimeError("XPress draft model returned no hidden states.")
+            with draft_tp_context(self.draft_parallel_layout):
+                sampler = self._draft_sampler
+                if sampler is not None and sampler.out.numel() < bs * (
+                    self.block_size - 1
+                ):
+                    sampler = None
+                if sampler is None:
+                    if (
+                        self._xpress_eager_sampler is None
+                        or self._xpress_eager_sampler.out.numel()
+                        < bs * (self.block_size - 1)
+                    ):
+                        self._xpress_eager_sampler = _XPressDraftSampler(
+                            draft_model=self.draft_model,
+                            lm_head=lm_head,
+                            block_size=self.block_size,
+                            max_bs=bs,
+                            device=self.device,
+                        )
+                    sampler = self._xpress_eager_sampler
+                sampler(draft_hidden, block_ids.reshape(-1))
+                draft_next = sampler.out[: bs * (self.block_size - 1)].view(
+                    bs, self.block_size - 1
                 )
         elif self.selector is not None:
             with draft_tp_context(self.draft_parallel_layout):

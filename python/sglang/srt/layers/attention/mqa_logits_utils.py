@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from typing import Callable, Optional, Tuple
 
-import torch
-
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_schedule
 from sglang.srt.utils import get_device_module, is_hip, is_xpu
@@ -69,7 +67,7 @@ def mqa_logits_budget_bytes(*, device_index: int, allow_sync: bool) -> int:
         and not is_xpu()
         and not get_exec().deterministic.enable_deterministic_inference
     ):
-        free_mem, _ = torch.cuda.mem_get_info(device_index)
+        free_mem, _ = get_device_module().mem_get_info(device_index)
         budget = min(int(free_mem * mqa_logits_free_mem_fraction()), budget)
     if is_hip():
         budget = min(budget, MQA_LOGITS_MAX_BYTES_ROCM)

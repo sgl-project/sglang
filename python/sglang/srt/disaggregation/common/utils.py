@@ -38,6 +38,9 @@ class TransferKVChunk:
     # The room's send record this chunk was counted in when queued (a
     # `SendRecord`); the worker reports the chunk finished to it only.
     send_record: Optional[object] = None
+    # Built before transfer info arrived assuming decode_prefix_len == 0;
+    # dropped if decode later reports a non-zero cached prefix.
+    speculative_zero_prefix: bool = False
 
 
 def bind_thread_to_device(gpu_id: int) -> None:
@@ -132,6 +135,13 @@ class AuxDataCodec:
             )
         dst_aux_ptr = kv_args.aux_data_ptrs[buffer_index]
         item_len = kv_args.aux_item_lens[buffer_index]
+        aux_data_len = kv_args.aux_data_lens[buffer_index]
+        if item_len <= 0 or aux_index < 0 or (aux_index + 1) * item_len > aux_data_len:
+            num_slots = aux_data_len // item_len if item_len > 0 else 0
+            raise ValueError(
+                f"Metadata slot index {aux_index} out of range for buffer "
+                f"{buffer_index} with {num_slots} slots."
+            )
         if len(data) > item_len:
             raise ValueError(
                 f"Metadata item of {len(data)} bytes does not fit buffer "
