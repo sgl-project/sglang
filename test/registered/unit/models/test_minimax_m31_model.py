@@ -145,6 +145,7 @@ class TestMiniMaxM31Rocm(CustomTestCase):
     def test_loader_requires_every_checkpoint_weight_except_runtime_scales(self):
         model = object.__new__(DSparkMiniMaxDraftModel)
         nn.Module.__init__(model)
+        model._dspark_quarot_config = None
         model.fc = nn.Linear(2, 2, bias=False)
         model.confidence_head = None
         model.k_scale = nn.Parameter(torch.tensor(-1.0))
