@@ -204,6 +204,20 @@ def smallm_router_topk_output(moe, hidden_states: torch.Tensor):
     return glm_moe_topk_output(moe, hidden_states)
 
 
+def _topk_only_picks(moe) -> bool:
+    from sglang.srt.layers.moe.topk import is_expert_remapping_enabled
+    from sglang.srt.runtime_context import get_exec
+
+    run = get_exec()
+    return not (
+        is_expert_remapping_enabled()
+        or run.moe.ep_dispatch_algorithm is not None
+        or run.moe.expert_distribution_recorder_mode is not None
+        or run.features.enable_return_routed_experts
+        or moe.topk.enable_waterfill
+    )
+
+
 # SGLANG_FMOE_DSR1_L64=1 turns this on; unset or 0 keeps the current path.
 _FMOE_DSR1_L64 = os.environ.get("SGLANG_FMOE_DSR1_L64", "0") == "1"
 
@@ -226,6 +240,7 @@ def fmoe_dsr1_l64_output(moe, hidden_states: torch.Tensor) -> Optional[torch.Ten
         or not l64.supported(
             hidden_states, gate.weight, bias, w1, w2, w1_scale, w2_scale
         )
+        or not _topk_only_picks(moe)
     ):
         return None
     tail = (w1, w2, w1_scale, w2_scale, moe.routed_scaling_factor)
