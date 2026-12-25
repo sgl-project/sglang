@@ -47,6 +47,7 @@ def _serving(
         served_model_name="dummy",
         server_args=args,
         tokenizer=tokenizer,
+        mm_processor=None,
         model_config=SimpleNamespace(
             is_multimodal=is_multimodal,
             vocab_size=len(tokenizer),
@@ -231,6 +232,25 @@ class TestHandlerRequestSemantics(CustomTestCase):
                 **thinking,
             )[:2],
             (None, " world"),
+        )
+
+    def test_assistant_message_prefix_continues_the_prompt(self):
+        """DeepSeek's message-level prefix must render as an open assistant turn."""
+        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
+
+        chat = _serving(self, self.tokenizer)
+        messages = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "Hello"},
+        ]
+        reference = chat._process_messages(
+            ChatCompletionRequest(messages=messages, continue_final_message=True), False
+        )
+        request = ChatCompletionRequest(
+            messages=[messages[0], {**messages[1], "prefix": True}]
+        )
+        self.assertEqual(
+            chat._process_messages(request, False).prompt_ids, reference.prompt_ids
         )
 
     def test_logprob_bytes_are_the_token_bytes(self):

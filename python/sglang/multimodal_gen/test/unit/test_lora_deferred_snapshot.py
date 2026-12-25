@@ -11,7 +11,7 @@ from torch.utils._pytree import tree_leaves
 from sglang.multimodal_gen.runtime.layers.lora import linear as lora_linear
 from sglang.multimodal_gen.runtime.layers.lora.linear import wrap_with_lora_layer
 from sglang.multimodal_gen.runtime.managers.memory_managers import component_manager
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
 )
 

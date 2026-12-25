@@ -409,30 +409,13 @@ class TestSubclassSeams(CustomTestCase):
         r.__dict__.update(attrs)
         return r
 
-    def test_private_and_staged_slots_follow_the_early_verify_metadata(self):
-        from sglang.srt.model_executor.runner.early_verify_metadata import STAGED_SLOTS
-
-        fb = SimpleNamespace()
-        taken = []
-
-        def take(forward_batch, **kwargs):
-            taken.append((forward_batch, kwargs))
-            return wants
-
-        for wants in (False, True):
-            r = self._runner(
-                _wants_early_verify_metadata=lambda: wants,
-                _take_early_verify_metadata=take,
-            )
-            slots = STAGED_SLOTS if wants else frozenset()
-            self.assertEqual(r._private_input_slots(), slots)
-            staged = r._take_staged_inputs(
-                fb, raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
-            )
-            self.assertEqual(staged, slots)
-        self.assertEqual(
-            taken[0], (fb, dict(raw_bs=2, bs=4, is_ragged=False, key=("k",)))
+    def test_the_base_runner_keeps_no_private_or_staged_slots(self):
+        r = self._runner()
+        self.assertEqual(r._private_input_slots(), frozenset())
+        staged = r._take_staged_inputs(
+            SimpleNamespace(), raw_bs=2, bs=4, is_ragged=False, glue_key=("k",)
         )
+        self.assertEqual(staged, frozenset())
 
     def test_capture_metadata_and_tail_hooks(self):
         calls = []

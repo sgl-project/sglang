@@ -233,7 +233,6 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 (full_item,) = serving._make_response_output_items(
                     request,
                     raw,
-                    serving.tokenizer_manager.tokenizer,
                     require_reasoning=False,
                 )
                 events = StreamFixture(serving, request).run(
@@ -280,7 +279,6 @@ class NonHarmonyStreamTestCase(CustomTestCase):
                 (full_item,) = serving._make_response_output_items(
                     request,
                     raw,
-                    serving.tokenizer_manager.tokenizer,
                     require_reasoning=False,
                 )
                 events = StreamFixture(serving, request).run(
@@ -452,6 +450,8 @@ class HarmonyStreamLifecycleTestCase(CustomTestCase):
                 context.num_cached_tokens = 0
                 context.num_reasoning_tokens = 0
                 context.finish_reason = {"type": "stop"}
+                context.unexecuted_tool_calls = set()
+                context._num_checked_messages = 0
                 context.last_tok = None
                 context.encoding = Mock()
 

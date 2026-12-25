@@ -36,11 +36,11 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
     request_allows,
     request_allows_lossless,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.host_memory_budget import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
     host_copies_would_not_fit,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
     write_dense_weight,
 )
 from sglang.multimodal_gen.runtime.utils.precision import get_mixed_precision_state
@@ -488,10 +488,10 @@ class BaseLayerWithLoRA(nn.Module):
                           If False, append to existing list (for multi-LoRA support).
             output_offset: Optional constant output term paired with this adapter
         """
-        lora_A_param = torch.nn.Parameter(
-            A
-        )  # share storage with weights in the pipeline
-        lora_B_param = torch.nn.Parameter(B)
+        # Shares storage with the pipeline's adapters. Never trained here, and an adapter
+        # loaded under inference mode cannot get requires_grad=True outside it without a copy.
+        lora_A_param = torch.nn.Parameter(A, requires_grad=False)
+        lora_B_param = torch.nn.Parameter(B, requires_grad=False)
         output_offset_param = (
             torch.nn.Parameter(output_offset, requires_grad=False)
             if output_offset is not None
@@ -598,7 +598,7 @@ class BaseLayerWithLoRA(nn.Module):
         """Layerwise CPU view, or the live GPU weight if it is not a (1,) placeholder."""
         packed = getattr(self.base_layer, "_packed_weight_cpu", None)
         if packed is None or packed.numel() <= 1:
-            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+            from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.writeback import (
                 _refresh_packed_from_manager,
             )
 
