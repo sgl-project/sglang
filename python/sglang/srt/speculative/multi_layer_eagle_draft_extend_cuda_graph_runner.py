@@ -1011,7 +1011,7 @@ class MultiLayerEagleMultiStepDraftExtendCudaGraphRunner:
 class OneGraphMultiLayerEagleMultiStepDraftExtendCudaGraphRunner(
     MultiLayerEagleMultiStepDraftExtendCudaGraphRunner
 ):
-    """Single-CG variant (SGLANG_ENABLE_SINGLE_CG_DRAFT): captures all draft steps'
+    """Capture all draft steps'
     forwards + the inter-step input_ids rotation in ONE graph per bucket, instead
     of one graph per step. The worker drops its per-step rotation (rotates_in_graph).
 

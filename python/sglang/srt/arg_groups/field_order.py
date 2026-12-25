@@ -533,7 +533,7 @@ POSITIONAL_FIELD_ORDER = (
     "grpc_response_timeout_secs",
     "enable_paged_experts",
     "paged_experts_num_resident",
-    "enable_nvidia_megakernel",
+    "enable_megakernel",
     "enable_megamoe_for_layernorm_sp",
     "enable_http_worker_reuseport",
     "prefill_decode_interval_min_bs",
@@ -624,5 +624,12 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_record_path",
     "mscclpp_mode",
     "mscclpp_ep_layout",
+    "disable_flash_rebalance",
+    "mm_preprocess_cache_admission",
+    "mm_feature_shm_budget_mb",
+    "speculative_clover_accept_rule",
+    "speculative_clover_accept_ratio",
+    "speculative_clover_accept_delta",
+    "hybrid_cache_checkpoint_policy",
 )
 # fmt: on

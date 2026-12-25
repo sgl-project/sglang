@@ -1129,12 +1129,14 @@ def can_serve_block_fp8_as_mxfp8(
     return not resolve_block_fp8_mxfp8_backend().is_unsupported()
 
 
-def _b12x_or_cutlass_mxfp8_linear(input, weight, *args, **kwargs):
+def _b12x_or_cutlass_mxfp8_linear(
+    input, weight, *args, pin_tactic: bool = True, **kwargs
+):
     # SM12x: b12x has small-M tiles and beats CUTLASS at every M, but needs
     # K % 128 == 0.
     backend = "b12x" if weight.shape[1] % 128 == 0 else "cutlass"
     return flashinfer_mxfp8_blockscaled_linear(
-        input, weight, *args, backend=backend, pin_tactic=True, **kwargs
+        input, weight, *args, backend=backend, pin_tactic=pin_tactic, **kwargs
     )
 
 
@@ -1225,6 +1227,12 @@ def dispatch_w8a8_mxfp8_linear() -> Callable:
     elif backend.is_flashinfer_trtllm():
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="trtllm")
     elif backend.is_flashinfer_cutlass():
+        if (
+            not get_fp8_gemm_runner_backend().is_flashinfer_cutlass()
+            and "_raw_flashinfer_mm_mxfp8" in globals()
+            and _raw_flashinfer_mm_mxfp8.is_backend_supported("b12x", get_device_sm())
+        ):
+            return partial(_b12x_or_cutlass_mxfp8_linear, pin_tactic=False)
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cutlass")
     elif backend.is_flashinfer_cutedsl():
         return partial(flashinfer_mxfp8_blockscaled_linear, backend="cute-dsl")
@@ -1979,7 +1987,7 @@ def _deepgemm_packed_input_valid(input, weight, input_scale, weight_scale) -> bo
         and k == weight.shape[1]
         and input.device == weight.device == input_scale.device == weight_scale.device
         and input_scale.shape == (m, packed_groups)
-        and input_scale.stride() == (1, padded_m)
+        and (m == 0 or input_scale.stride() == (1, padded_m))
         and input.data_ptr() % 16 == 0
         and input_scale.data_ptr() % 16 == 0
     )
@@ -2104,6 +2112,13 @@ def deepgemm_w8a8_block_fp8_linear_with_fallback(
         # Pre-quantized activations retain their group size and scale format.
         # DeepGEMM aligns fp32 scale storage for TMA when needed.
         input_2d = input.view(-1, input.shape[-1])
+        if input_2d.shape[0] == 0:
+            result = torch.empty(
+                (*input.shape[:-1], weight.shape[0]),
+                dtype=output_dtype,
+                device=input.device,
+            )
+            return _finish(result)
         result = w8a8_block_fp8_matmul_deepgemm(
             input_2d,
             weight,
