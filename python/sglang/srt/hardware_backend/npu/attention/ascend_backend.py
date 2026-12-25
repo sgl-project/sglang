@@ -2450,17 +2450,16 @@ class AscendAttnBackend(AttentionBackend):
         block_table,
         tile_size=None,
     ):
-        if self.qk_rope_head_dim == 0 and (
-            packed_kv.dtype == torch.int8 or is_npu_arch35()
+        if is_npu_arch35() or (
+            self.qk_rope_head_dim == 0 and packed_kv.dtype == torch.int8
         ):
             from sgl_kernel_npu.operators.attention import (
                 kv_quant_sparse_flash_attention,
             )
 
-            # RoPE0 uses Q512 and packed KV528. The operator fills the
-            # missing RoPE lanes without widening the physical KV cache.
-            # DSA supplies indices that already encode causal visibility.
-            if packed_kv.dtype != torch.int8:
+            # RoPE0 indices are already masked. For A5 RoPE64, mode 3 also
+            # stops at the -1 tail when draft steps reuse a shorter index row.
+            if self.qk_rope_head_dim == 0 and packed_kv.dtype != torch.int8:
                 packed_kv = packed_kv.view(torch.uint8)
             output, _, _ = kv_quant_sparse_flash_attention(
                 query=q_nope,
@@ -2476,6 +2475,7 @@ class AscendAttnBackend(AttentionBackend):
                 ),
                 scale_value=layer.scaling,
                 return_softmax_lse=False,
+                **({"sparse_mode": 3} if self.qk_rope_head_dim else {}),
             )
             return output
 
