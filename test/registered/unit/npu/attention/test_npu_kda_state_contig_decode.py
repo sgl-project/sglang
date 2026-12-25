@@ -27,6 +27,9 @@ if not (is_npu() and torch.npu.is_available()):
     pytest.skip("requires Ascend NPU", allow_module_level=True)
 
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35  # noqa: E402
+from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (  # noqa: E402
+    _AscendKDADecodeKernel,
+)
 from sglang.kernels.ops.attention.linear.kda_decode_arch35 import (  # noqa: E402
     kda_decode_arch35,
 )
@@ -112,7 +115,13 @@ def _run(steps: int, *, dedicated: bool, n: int) -> tuple[torch.Tensor, torch.Te
             ).view(1, -1, HV, V)
         else:
             out = fused_sigmoid_gating_delta_rule_update(
-                **inputs,
+                A_log=inputs["A_log"],
+                a=inputs["a"],
+                dt_bias=inputs["dt_bias"],
+                q=inputs["q"],
+                k=inputs["k"],
+                v=inputs["v"],
+                b=inputs["b"],
                 softplus_beta=1.0,
                 softplus_threshold=20.0,
                 initial_state_source=state,
@@ -180,7 +189,13 @@ def test_dedicated_kernel_safe_gate_matches_shared():
         lower_bound=-5.0,
     ).view(1, -1, HV, V)
     shared_out = fused_sigmoid_gating_delta_rule_update(
-        **inputs,
+        A_log=inputs["A_log"],
+        a=inputs["a"],
+        dt_bias=inputs["dt_bias"],
+        q=inputs["q"],
+        k=inputs["k"],
+        v=inputs["v"],
+        b=inputs["b"],
         softplus_beta=1.0,
         softplus_threshold=20.0,
         initial_state_source=shared_state,
@@ -197,19 +212,20 @@ def test_dedicated_kernel_safe_gate_matches_shared():
 
 @pytest.mark.parametrize("n", BATCH_SIZES)
 def test_split_qkv_views_match_contiguous(n):
-    """Pitch-strided split views of a fused QKV row drive the kernel.
+    """Pitch-strided split views of a fused QKV row drive the decode path.
 
     The serving path carves q/k/v out of the fused projection output
-    ``[1, total, q_dim + k_dim + v_dim]`` and reshapes them to the decode
-    contract exactly like ``_AscendKDADecodeKernel.decode`` does; PyTorch
+    ``[1, total, q_dim + k_dim + v_dim]`` and hands the resulting varlen
+    split views straight to ``_AscendKDADecodeKernel.decode()``; PyTorch
     keeps that a view, so the token stride stays the full qkv pitch while
     the size-1 dim gets a contiguous-like stride. This is the layout the
     wrapper's ``q.stride(0)`` handling exists for — ``stride()[1]`` would
     silently read wrong rows for every sequence but the first.
 
-    The dedicated kernel on these views must match the shared kernel on
-    logically identical contiguous copies, for both state tiles (n=8 keeps
-    BV=32, n=16 widens to BV=64).
+    The dedicated kernel on these views (through the real decode entry,
+    so the varlen-to-``[B, 1, ...]`` reshape inside it is exercised) must
+    match the shared kernel on logically identical contiguous copies, for
+    both state tiles (n=8 keeps BV=32, n=16 widens to BV=64).
     """
     tokens = n + 3
     q_dim = k_dim = H * K
@@ -227,17 +243,19 @@ def test_split_qkv_views_match_contiguous(n):
     b = randn(1, tokens, HV)
     fused = randn(1, tokens, pitch)
 
-    # Split views + the backend's varlen->decode reshape (kept as a view).
-    q = fused[..., :q_dim].view(1, tokens, H, K).reshape(tokens, 1, H, K)
-    k = fused[..., q_dim : q_dim + k_dim].view(1, tokens, H, K).reshape(tokens, 1, H, K)
-    v = fused[..., q_dim + k_dim :].view(1, tokens, HV, V).reshape(tokens, 1, HV, V)
+    # Split views exactly as the serving path produces them: varlen
+    # [1, total_tokens, H, K], token stride = full qkv pitch.
+    q = fused[..., :q_dim].view(1, tokens, H, K)
+    k = fused[..., q_dim : q_dim + k_dim].view(1, tokens, H, K)
+    v = fused[..., q_dim + k_dim :].view(1, tokens, HV, V)
 
-    # Layout contract: if a reshape silently copied (or a refactor made
-    # these contiguous), the token stride would collapse to the slice width
-    # and this test would stop exercising the pitch path it exists for.
-    assert not q.is_contiguous() and q.stride(0) == pitch
-    assert not k.is_contiguous() and k.stride(0) == pitch
-    assert not v.is_contiguous() and v.stride(0) == pitch
+    # Layout contract: a contiguous copy (or a refactor that copied
+    # instead of viewing) would collapse the token stride to the slice
+    # width and this test would stop exercising the pitch path it
+    # exists for.
+    assert not q.is_contiguous() and q.stride(1) == pitch
+    assert not k.is_contiguous() and k.stride(1) == pitch
+    assert not v.is_contiguous() and v.stride(1) == pitch
 
     indices = torch.tensor(_active_slots(n), dtype=torch.int32, device="npu")
     cu_seqlens = torch.arange(0, tokens + 1, dtype=torch.int32, device="npu")
@@ -248,29 +266,34 @@ def test_split_qkv_views_match_contiguous(n):
     dedicated_state = _initial_state()
     shared_state = _initial_state()
 
-    dedicated_out = kda_decode_arch35(
+    # Go through the real decode entry with the varlen views: this is
+    # the exact call the backend makes, so removing the reshape in
+    # _AscendKDADecodeKernel.decode() (added in e13acaa9) fails here,
+    # not just in the direct-kernel call below.
+    decode_kernel = _AscendKDADecodeKernel()
+    dedicated_out = decode_kernel.decode(
         q,
         k,
         v,
-        a.view(-1, 1, HV * K),
-        b.view(-1, 1, HV),
+        a,
+        b,
         A_log=A_log,
         dt_bias=dt_bias,
         ssm_states=dedicated_state,
         cache_indices=indices,
         query_start_loc=cu_seqlens,
-    ).view(1, -1, HV, V)
+    )
     shared_out = fused_sigmoid_gating_delta_rule_update(
-        q.contiguous().view(1, tokens, H, K),
-        k.contiguous().view(1, tokens, H, K),
-        v.contiguous().view(1, tokens, HV, V),
-        a,
-        b,
         A_log=A_log,
+        a=a,
         dt_bias=dt_bias,
-        cu_seqlens=cu_seqlens,
+        q=q.contiguous().view(1, tokens, H, K),
+        k=k.contiguous().view(1, tokens, H, K),
+        v=v.contiguous().view(1, tokens, HV, V),
+        b=b,
         softplus_beta=1.0,
         softplus_threshold=20.0,
+        cu_seqlens=cu_seqlens,
         initial_state_source=shared_state,
         initial_state_indices=indices,
         use_qk_l2norm_in_kernel=True,
