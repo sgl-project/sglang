@@ -312,12 +312,15 @@ class AscendRunnerCore(MoeRunnerCore):
                     # gemm1_alpha and gemm1_clamp_limit to the triton kernel.
                     inner = NPUSwigluOAI(moe_runner_config=config)
                 elif config.activation == "silu":
-                    if (
+                    split_oai = (
                         config.gemm1_alpha is not None
                         and config.gemm1_clamp_limit is not None
                         and config.gemm1_beta == 1.0
                         and config.is_gated
                         and not config.gate_up_interleaved
+                    )
+                    if (
+                        split_oai
                         and isinstance(w13_kernel, NPUUnquantMoEMethod)
                         and isinstance(kernel, NPUUnquantMoEMethod)
                     ):
@@ -328,6 +331,12 @@ class AscendRunnerCore(MoeRunnerCore):
                             alpha=config.gemm1_alpha,
                             limit=config.gemm1_clamp_limit,
                         )
+                    elif (
+                        split_oai
+                        and isinstance(w13_kernel, NPUW4A4MXFP4MoEMethod)
+                        and not w13_kernel.use_fused_gmm1
+                    ):
+                        inner = NPUSwigluOAI(moe_runner_config=config)
                     elif config.gemm1_clamp_limit is not None:
                         inner = NPUSwigluStepAndMul(
                             clamp_limit=config.gemm1_clamp_limit
