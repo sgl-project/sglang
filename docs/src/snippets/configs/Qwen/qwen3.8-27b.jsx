@@ -409,9 +409,9 @@ export const config = {
     rtx5090: "lmsysorg/sglang:latest",
     "dgx-spark": "lmsysorg/sglang:latest",
     gb300:   "lmsysorg/sglang:latest",
-    // gfx950 build; the generic image is CUDA-only. Same tag as the AMD
-    // nightly performance config for this checkpoint.
-    mi355x:  "lmsysorg/sglang-rocm:v0.5.22-rocm724-mi35x-20261021",
+    // ROCm (gfx950) build; the generic image is CUDA-only. The MI355X cell
+    // was validated on this tag.
+    mi355x:  "lmsysorg/sglang-rocm:v1.0.0-rocm10-mi35x-20261210",
   },
 
   github: {
@@ -454,6 +454,8 @@ export const config = {
           flags: ["--speculative-algorithm EAGLE", "--speculative-num-steps 3",
                   "--speculative-eagle-topk 1", "--speculative-num-draft-tokens 4"] },
         { id: "dspark",  label: "DSpark",
+          disable: { hw: ["mi355x"] },
+          disableReason: "DSpark's FlashInfer draft attention backend is not available on ROCm",
           // Same three flags as the Deploy panel's DSPARK option, so the two
           // paths compose identical commands.
           flags: ["--speculative-algorithm DSPARK",
@@ -476,7 +478,7 @@ export const config = {
         // FlashInfer build whose prefill `plan` predates `uniform_q_len`
         // (<= 0.6.15.post1).
         id: "attnBackend", title: "Attention Backend",
-        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b",
+        showWhen: (b) => b.hw !== "xeon" && b.hw !== "arc_b" && b.hw !== "mi355x",
         stripPrefixes: ["--attention-backend"],
         options: [
           { id: "flashinfer", label: "FlashInfer (default)",
