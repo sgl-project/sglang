@@ -70,6 +70,15 @@ inline at::vec::Vectorized<float> load_float_vec(const scalar_t* __restrict__ da
 
 #if defined(CPU_CAPABILITY_AVX512)
 
+template <typename scalar_t>
+inline __m512 load_fp32_vec16(const scalar_t* __restrict__ data) {
+  if constexpr (std::is_same_v<scalar_t, float>) {
+    return _mm512_loadu_ps(data);
+  } else {
+    return __m512(load_float_vec(data));
+  }
+}
+
 // `at::vec::convert_from_float<>` from PyTorch doesn't have avx512-bf16 intrinsics
 // use native instruction for bfloat16->float32 conversion
 template <>
@@ -99,9 +108,9 @@ inline __m128i cvtfp32_fp8e4m3(__m512 values) {
   return at::vec::cvtfp32_fp8e4m3(values);
 }
 
-#if defined(CPU_CAPABILITY_AVX10_2)
+#if defined(CPU_CAPABILITY_AMX_FP8)
 template <>
-__attribute__((target("avx10.2"))) inline __m128i cvtfp32_fp8e4m3<CpuIsa::AVX10_2>(__m512 values) {
+__attribute__((target("avx10.2"))) inline __m128i cvtfp32_fp8e4m3<CpuIsa::AMX_FP8>(__m512 values) {
   __m256i rounded_to_zero = _mm512_cvtps_ph(values, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
   __mmask16 inexact = _mm512_cmp_ps_mask(values, _mm512_cvtph_ps(rounded_to_zero), _CMP_NEQ_OQ);
   __m256i rounded_to_odd = _mm256_or_si256(rounded_to_zero, _mm256_maskz_set1_epi16(inexact, 1));
@@ -111,76 +120,54 @@ __attribute__((target("avx10.2"))) inline __m128i cvtfp32_fp8e4m3<CpuIsa::AVX10_
 
 #define CVT_FP32_TO_FP8(values) cvtfp32_fp8e4m3<isa>((values))
 
-// this doesn't handle NaN.
-inline __m512bh cvt_e4m3_bf16_intrinsic_no_nan(__m256i fp8_vec) {
+// Bit-exact FP8 E4M3 -> BF16 (handles +/-0 and subnormals, no kFP8_BIAS needed).
+// Uses more ZMM constants (5) and vpermw (Port 5) than CVT_FP8_TO_BF16; watch for
+// register spills and Port 5 contention in tight inner loops (prefer CVT_FP8_TO_BF16 there).
+inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXACT(__m256i fp8_vec) {
+  // Exact BF16 bit patterns for FP8 E4M3 exp==0, mant==0..7:
+  // 0.0, 2^-9, 2^-8, 1.5*2^-8, 2^-7, 1.25*2^-7, 1.5*2^-7, 1.75*2^-7
+  const __m512i subnorm_lut = _mm512_set_epi16(
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0x3C60,
+      0x3C40,
+      0x3C20,
+      0x3C00,
+      0x3BC0,
+      0x3B80,
+      0x3B00,
+      0x0000);
+
   const __m512i x = _mm512_cvtepu8_epi16(fp8_vec);
-  __m512i combined = _mm512_add_epi16(x, _mm512_set1_epi16(0x0780));
-  combined = _mm512_slli_epi16(combined, 4);
-  combined = _mm512_and_si512(combined, _mm512_set1_epi16(0x87f0));
-  combined = _mm512_add_epi16(combined, _mm512_set1_epi16(0x3c00));
-
-  const __mmask32 is_nonzero = _mm512_cmpneq_epi16_mask(x, _mm512_setzero_si512());
-  return (__m512bh)_mm512_maskz_mov_epi16(is_nonzero, combined);
-}
-
-inline __m512bh cvt_e4m3_bf16_intrinsic_without_denorm(__m256i fp8_vec) {
-  // The following conversion is without denorm behavior, that is to say,
-  //   Max subnorm   : S.0000.111 = 0.875 ∗ 2**(−6)
-  //   Min subnorm   : S.0000.001 = 2**(−9)
-  // 0.0019 ~ 0.0137 cannot be converted correctly.
-  __m512i x = _mm512_cvtepu8_epi16(fp8_vec);
-  auto mask = _mm512_cmpneq_epi16_mask(
-      _mm512_and_si512(x, _mm512_set1_epi16(127)),
-      _mm512_setzero_si512());  // mask = x & 0x7f
-  auto mask_nan = _mm512_cmpneq_epi16_mask(
-      _mm512_and_si512(x, _mm512_set1_epi16(127)),
-      _mm512_set1_epi16(127));                                                      // mask_nan = x & 0x7f
-  auto mantissa = _mm512_slli_epi16(_mm512_and_si512(x, _mm512_set1_epi16(7)), 4);  // mantissa = (x & 7) << 4
-  auto exponent = _mm512_add_epi16(
-      _mm512_srli_epi16(_mm512_and_si512(x, _mm512_set1_epi16(120)), 3),
-      _mm512_set1_epi16(120));  // exponent = (((x >> 3) & 15) + 120)
-  auto nonsign = _mm512_maskz_mov_epi16(mask, _mm512_or_si512(mantissa, _mm512_slli_epi16(exponent, 7)));
-  nonsign = _mm512_mask_mov_epi16(_mm512_set1_epi16(0x7fff), mask_nan, nonsign);  // deal with Nan
-  return (__m512bh)(_mm512_or_si512(
-      nonsign,
-      _mm512_slli_epi16(
-          _mm512_and_si512(x, _mm512_set1_epi16(128)),
-          8)));  // add sign (x & 128) << 8
-}
-
-inline __m512bh cvt_e4m3_bf16_intrinsic_with_denorm(__m256i fp8_vec) {
-  __m512i x = _mm512_cvtepu8_epi16(fp8_vec);
-  __m512i lg2mant = _mm512_mask_mov_epi16(
-      _mm512_mask_mov_epi16(
-          _mm512_setzero_si512(), _mm512_test_epi16_mask(x, _mm512_set1_epi16(2)), _mm512_set1_epi16(1)),
-      _mm512_test_epi16_mask(x, _mm512_set1_epi16(4)),
-      _mm512_set1_epi16(2));
-  return (__m512bh)(_mm512_or_si512(
-      _mm512_maskz_mov_epi16(
-          _mm512_cmpneq_epi16_mask(_mm512_and_si512(x, _mm512_set1_epi16(127)), _mm512_setzero_si512()),
-          _mm512_mask_blend_epi16(
-              _mm512_test_epi16_mask(x, _mm512_set1_epi16(120)),
-              _mm512_or_si512(
-                  _mm512_and_si512(
-                      _mm512_sllv_epi16(
-                          _mm512_and_si512(x, _mm512_set1_epi16(3)), _mm512_sub_epi16(_mm512_set1_epi16(7), lg2mant)),
-                      _mm512_set1_epi16(0x007f)),
-                  _mm512_slli_epi16(_mm512_add_epi16(lg2mant, _mm512_set1_epi16(118)), 7)),
-              _mm512_or_si512(
-                  _mm512_slli_epi16(_mm512_and_si512(x, _mm512_set1_epi16(7)), 4),
-                  _mm512_slli_epi16(
-                      _mm512_add_epi16(
-                          _mm512_srli_epi16(_mm512_and_si512(x, _mm512_set1_epi16(120)), 3), _mm512_set1_epi16(120)),
-                      7)))),
-      _mm512_slli_epi16(_mm512_and_si512(x, _mm512_set1_epi16(128)), 8)));
-}
-
-inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
-#ifdef SGLANG_CPU_FP8_CVT_FTZ
-  return cvt_e4m3_bf16_intrinsic_no_nan(a);
-#else
-  return cvt_e4m3_bf16_intrinsic_with_denorm(a);
-#endif
+  const __m512i mag = _mm512_and_si512(x, _mm512_set1_epi16(0x7F));
+  const __mmask32 is_subnorm = _mm512_testn_epi16_mask(x, _mm512_set1_epi16(0x78));
+  const __m512i normal = _mm512_add_epi16(_mm512_slli_epi16(mag, 4), _mm512_set1_epi16(0x3C00));
+  const __m512i body = _mm512_mask_permutexvar_epi16(normal, is_subnorm, mag, subnorm_lut);
+  // (A & B) | C : 0xEA
+  return (__m512bh)_mm512_ternarylogic_epi32(
+      _mm512_slli_epi16(x, 8), _mm512_set1_epi16(static_cast<short>(0x8000)), body, 0xEA);
 }
 
 // faster version of float8_e4m3fn conversion to bfloat16
@@ -188,7 +175,7 @@ inline __m512bh CVT_FP8_TO_BF16(__m256i a) {
 // we mapped cuda implementation from below link and vectorized with avx512:
 // https://github.com/thu-pacman/chitu/blob/1ed2078ec26581ebdca05b7306d4385f86edaa7c/csrc/cuda/marlin/marlin_gemm/dequant.h#L387
 //
-inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
+inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16(__m256i a) {
   const __m512i mask0 = _mm512_set1_epi16(0x80);  // sign bit
   const __m512i mask1 = _mm512_set1_epi16(0x7F);  // exponent and mantissa
   const __m512i mask2 = _mm512_set1_epi16(0x4000);
@@ -206,6 +193,7 @@ inline __attribute__((always_inline)) __m512bh CVT_FP8_TO_BF16_EXT(__m256i a) {
 
 // bias for conversion of fp8 to bf16 1/256 in float32
 #define kFP8_BIAS 0x3b800000
+constexpr float kFP8_BIAS_F = 1.0f / 256.0f;
 
 // remove warning: ignoring attributes on template argument ‘__m512bh’ [-Wignored-attributes]
 #pragma GCC diagnostic push
@@ -783,6 +771,19 @@ fast_sigmoid_glu(const at::vec::Vectorized<float>& x, const at::vec::Vectorized<
 #else
   return x * fast_sigmoid(x * alpha);
 #endif
+}
+
+inline float fast_softplus(float x, float threshold = 20.f) {
+  return x <= threshold ? std::log1p(std::exp(x)) : x;
+}
+
+inline at::vec::Vectorized<float> fast_softplus(const at::vec::Vectorized<float>& x, float threshold = 20.f) {
+  using fVec = at::vec::Vectorized<float>;
+  const fVec mask_hi = x > fVec(threshold);
+  const fVec mask_lo = x < fVec(-threshold);
+  const fVec expx = x.exp_u20();
+  const fVec log1pex = (expx + fVec(1.f)).log();
+  return fVec::blendv(fVec::blendv(log1pex, expx, mask_lo), x, mask_hi);
 }
 
 }  // anonymous namespace

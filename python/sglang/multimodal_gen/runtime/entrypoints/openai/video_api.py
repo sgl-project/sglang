@@ -29,6 +29,10 @@ from sglang.multimodal_gen.runtime.entrypoints.local_media import (
     admit_media,
     request_media_scope,
 )
+from sglang.multimodal_gen.runtime.entrypoints.openai.media_input import (
+    merge_image_input_list,
+    save_first_input_image,
+)
 from sglang.multimodal_gen.runtime.entrypoints.openai.prompt_enhancement import (
     maybe_enhance_prompt,
 )
@@ -46,14 +50,12 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.utils import (
     build_sampling_params,
     flatten_extra_params,
     get_declared_request_extra_fields,
-    merge_image_input_list,
     parse_form_extra_value,
     process_generation_batch,
     request_extra_value,
     request_field_value,
     request_model_kwargs,
     resolve_sampling_params_cls,
-    save_first_input_image,
     select_output_variant,
     temp_dir_if_disabled,
 )
@@ -155,9 +157,13 @@ def _merge_multipart_extra_form_fields(
     extra_from_form: Dict[str, Any],
     sampling_params_cls: type[SamplingParams],
 ) -> None:
+    model_fields = get_declared_request_extra_fields(sampling_params_cls, "video")
     for key in _multipart_extra_form_keys(sampling_params_cls):
         if key in raw_form:
             extra_from_form[key] = parse_form_extra_value(raw_form[key])
+        elif key in model_fields and f"{key}[]" in raw_form:
+            # The OpenAI SDK encodes list extras as repeated name[] form fields.
+            extra_from_form[key] = raw_form.getlist(f"{key}[]")
 
 
 def _multipart_video_extras(
@@ -501,6 +507,9 @@ async def create_video(
     x264_preset: Optional[str] = Form(None),
     output_path: Optional[str] = Form(None),
     perf_dump_path: Optional[str] = Form(None),
+    profile: Optional[bool] = Form(None),
+    num_profiled_timesteps: Optional[int] = Form(None),
+    profile_all_stages: Optional[bool] = Form(None),
     extra_params: Optional[str] = Form(None),
     extra_body: Optional[str] = Form(None),
 ):
@@ -697,6 +706,13 @@ async def create_video(
                     output_quality=form_value("output_quality", output_quality),
                     output_path=form_value("output_path", output_path),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
+                    profile=form_value("profile", profile),
+                    num_profiled_timesteps=form_value(
+                        "num_profiled_timesteps", num_profiled_timesteps
+                    ),
+                    profile_all_stages=form_value(
+                        "profile_all_stages", profile_all_stages
+                    ),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
                     lora=form_value("lora", None),
                     **extra_request_fields,

@@ -24,6 +24,7 @@ import socket
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
+from itertools import combinations
 
 import torch
 import torch.distributed as dist
@@ -51,6 +52,9 @@ _AUTO_PIPELINE_GROUPS = (7, 5, 4, 3, 2)
 # at Ulysses 8 on H200 7 one-head groups (2.2 waves) beat the sequential
 # exchange.
 _MIN_GROUP_WAVES = 2
+# Over PCIe, hiding the slower exchange pays for a heavier attention tail;
+# measured on RTX PRO 6000 PCIe, where splits below one wave regress.
+_PCIE_MIN_GROUP_WAVES = 1
 # plain exchange, bytes per rank from which the copy engine is no slower than
 # NCCL on B300 (0.77x of its time at 3 ranks; even at 4, 0.85x by twice that):
 # below, 30 us per peer loses to NCCL's one kernel. Pairs have ipc_a2a; larger
@@ -137,11 +141,19 @@ def _device_capability(device: int) -> tuple[int, int] | None:
 # FlashInfer cute-dsl beats cuDNN for H >= 4 while regressing for H < 4.
 # Measured 4xB200 H3 (14 local heads) is 0.25s faster at 3 groups (4, 5, 5) than
 # 2 groups (7, 7) by shrinking exposed first/last A2A while keeping every group
-# at >= 4 heads. For local_heads >= 8, take up to 4 groups with >= 4 heads/group
-# (e.g. 28 -> (7,7,7,7), 20 -> (5,5,5,5), 14 -> (4,5,5), 10 -> (5,5), 8 -> (4,4));
-# for local_heads < 8, rescue small/prime counts with up to 3 groups of >= 2 heads
-# (e.g. 7 -> (2,3,2), 5 -> (2,3), 4 -> (2,2)). Explicit
+# at >= 4 heads. At world == 2 with high local head counts (>= 24, e.g. 2xB200
+# MiniMax-H3 with 28 local heads), a single NVLink peer transfer (~0.45 ms) is
+# fully hidden behind 2 larger serialized FMHA groups while avoiding extra FMHA
+# waves, per-group QKNorm+RoPE launches, and inter-rank wait stalls: measured
+# 2xB200 H3 shows 2 groups (14, 14) beats 3 groups (9, 10, 9), 4 groups
+# (7, 7, 7, 7), and sequential (0 groups) with bit-exact outputs. Other
+# local_heads >= 8 cases keep up to 4 groups with >= 4 heads/group (e.g.
+# 20 -> (5,5,5,5), 14 -> (4,5,5), 10 -> (5,5), 8 -> (4,4)); local_heads < 8
+# rescues small/prime counts with up to 3 groups of >= 2 heads (e.g.
+# 7 -> (2,3,2), 5 -> (2,3), 4 -> (2,2)). Explicit
 # SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS still tests any count in [2, local_kv_heads].
+_SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS = 2
+_SM100_WORLD2_TWO_GROUP_MIN_HEADS = 24
 _SM100_MAX_AUTO_PIPELINE_GROUPS = 4
 _SM100_MIN_GROUP_HEADS = 4
 _SM100_SMALL_HEAD_MAX_GROUPS = 3
@@ -300,16 +312,20 @@ _UNSET = object()
 def _auto_pipeline_group_sizes(
     plan: _PipelinePlan,
     *,
+    min_waves: int = _MIN_GROUP_WAVES,
     sm_count: int | None = None,
     capability: tuple[int, int] | None | object = _UNSET,
 ) -> tuple[int, ...]:
     """Per-group query head counts whose calls each fill at least
-    ``_MIN_GROUP_WAVES`` waves of 128-row tiles, or ``()`` for none.
+    ``min_waves`` waves of 128-row tiles, or ``()`` for none.
 
-    On SM100 (B200): when ``local_heads >= 8``, chooses ``min(4, ...)`` groups
-    subject to both ``>= 4`` query heads per group (hitting FlashInfer cute-dsl
-    and avoiding cga2x1x1 contention) and the wave floor (e.g. 14 -> ``(4,5,5)``,
-    10 -> ``(5,5)``, 8 -> ``(4,4)``, 20 -> ``(5,5,5,5)``, 28 -> ``(7,7,7,7)``);
+    On SM100 (B200): at ``world == 2`` with ``local_heads >= 24`` (e.g. 28 ->
+    ``(14,14)``), caps at 2 groups since a single NVLink peer transfer is
+    hidden behind two larger serialized FMHA groups; for other
+    ``local_heads >= 8`` cases, chooses ``min(4, ...)`` groups subject to both
+    ``>= 4`` query heads per group (hitting FlashInfer cute-dsl and avoiding
+    cga2x1x1 contention) and the wave floor (e.g. 20 -> ``(5,5,5,5)``,
+    14 -> ``(4,5,5)``, 10 -> ``(5,5)``, 8 -> ``(4,4)``);
     when ``local_heads < 8``, rescues prime/small counts with up to 3 groups of
     ``>= 2`` heads (e.g. 7 -> ``(2,3,2)``, 5 -> ``(2,3)``).
 
@@ -330,7 +346,7 @@ def _auto_pipeline_group_sizes(
             capability = _device_capability(dev)
     if sm_count <= 0:
         return ()
-    floor = _MIN_GROUP_WAVES * sm_count
+    floor = min_waves * sm_count
     hq_local = plan.heads[0] // plan.world
     hk_local = plan.heads[1] // plan.world
     hv_local = plan.heads[2] // plan.world
@@ -345,6 +361,8 @@ def _auto_pipeline_group_sizes(
         else:
             min_q_heads = max(_SM100_SMALL_HEAD_MIN_HEADS, min_q_wave)
             cap = _SM100_SMALL_HEAD_MAX_GROUPS
+        if plan.world == 2 and hq_local >= _SM100_WORLD2_TWO_GROUP_MIN_HEADS:
+            cap = min(cap, _SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS)
         min_kv_heads = -(-min_q_heads // ratio)
         n_groups = min(cap, hk_local // min_kv_heads)
         if n_groups < 2:
@@ -373,6 +391,30 @@ def _auto_pipeline_group_sizes(
 def _auto_pipeline_groups(plan: _PipelinePlan) -> int:
     """The most head groups whose calls still fill the GPU, or 0 for none."""
     return len(_auto_pipeline_group_sizes(plan))
+
+
+def _local_min_waves(devices: list[int]) -> int:
+    """Propose one wave only for a confirmed non-NVLink pair."""
+    try:
+        from sglang.multimodal_gen.runtime.platforms.cuda import (
+            device_id_to_physical_device_id,
+            query_nvlink_connected,
+        )
+
+        physical_devices = sorted(device_id_to_physical_device_id(d) for d in devices)
+        if any(
+            query_nvlink_connected(a, b) is False
+            for a, b in combinations(physical_devices, 2)
+        ):
+            return _PCIE_MIN_GROUP_WAVES
+    except Exception as e:
+        # An unavailable topology must not disable a verified IPC transport.
+        logger.info(
+            "Ulysses pipeline topology lookup unavailable (%s); keeping %d-wave floor",
+            e,
+            _MIN_GROUP_WAVES,
+        )
+    return _MIN_GROUP_WAVES
 
 
 def _local_device_profile(
@@ -716,6 +758,7 @@ class IpcA2AMultiState:
         # (sm_count, capability) agreed across the Ulysses group so
         # heterogeneous peers pick the exact same auto head-group partition
         self.plan_device_profile = None
+        self.min_waves = _MIN_GROUP_WAVES
         # (dtype, row width) of the head-group copies already compiled
         self.prebuilt = set()
         # dtype -> the _PipelinePool every pipelined call of that dtype uses
@@ -780,7 +823,8 @@ class IpcA2AMultiState:
             out.append(fn(*args))
         return out
 
-    def init(self, group) -> None:
+    def init(self, group) -> int:
+        """Initialize IPC and return this rank's proposed pipeline wave floor."""
         import ctypes
 
         self.rank = dist.get_rank(group=group)
@@ -840,6 +884,7 @@ class IpcA2AMultiState:
             ) from e
         self.plan_device_profile = plan_device_profile
         self.inited = True
+        return _local_min_waves(devices)
 
     def _peer_writes_delivered(self, memops) -> bool:
         """Whether a stream write into every peer's memory lands there, agreed
@@ -1538,7 +1583,7 @@ class IpcA2AMultiState:
                 return None
             sm_count, capability = profile
             group_sizes = _auto_pipeline_group_sizes(
-                plan, sm_count=sm_count, capability=capability
+                plan, min_waves=self.min_waves, sm_count=sm_count, capability=capability
             )
         else:
             group_sizes = _explicit_pipeline_group_sizes(plan, groups)
@@ -1687,8 +1732,9 @@ def ipc_a2a_multi_ready(group, enabled: bool) -> bool:
     if not current_platform.is_cuda() or torch.cuda.is_current_stream_capturing():
         return False
     ok = True
+    min_waves = _MIN_GROUP_WAVES
     try:
-        IPC_A2A_MULTI.init(group)
+        min_waves = IPC_A2A_MULTI.init(group)
     except _Unsupported as e:
         logger.info("IPC all-to-all (multi-rank) unavailable (%s); using NCCL", e)
         ok = False
@@ -1696,13 +1742,16 @@ def ipc_a2a_multi_ready(group, enabled: bool) -> bool:
         logger.debug("IPC all-to-all (multi-rank) initialization failed", exc_info=True)
         logger.warning("IPC all-to-all (multi-rank) unavailable (%s); using NCCL", e)
         ok = False
-    # every member must take the same path, or an IPC rank waits on an NCCL one
-    agreed = torch.tensor([int(ok)], dtype=torch.int32, device="cuda")
+    # All ranks must agree on both transport and grouping. MIN over negated
+    # floors keeps the larger floor if any rank cannot confirm PCIe.
+    agreed = torch.tensor([int(ok), -min_waves], dtype=torch.int32, device="cuda")
     dist.all_reduce(agreed, op=dist.ReduceOp.MIN, group=group)
-    if agreed.item() == 0:
+    all_ok, neg_min_waves = agreed.tolist()
+    if not all_ok:
         IPC_A2A_MULTI.reset()
         IPC_A2A_MULTI.failed = True
         return False
+    IPC_A2A_MULTI.min_waves = -neg_min_waves
     return True
 
 

@@ -17,17 +17,13 @@ from sglang.srt.disaggregation.utils import (
     get_kv_transfer_buf_infos,
     setup_state_kv_args,
 )
-from sglang.srt.mem_cache.cache_init_params import CacheInitParams
 from sglang.srt.mem_cache.hicache_storage import (
     HiCacheFile,
     HiCacheStorageConfig,
     PoolName,
     PoolTransfer,
 )
-from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler as assembler
-from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool
 from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
-from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
     MiniMaxM3Nvfp4IndexKPoolHost,
     MiniMaxM3Nvfp4MainKVPoolHost,
@@ -35,7 +31,6 @@ from sglang.srt.mem_cache.pool_host.minimax_m3_nvfp4 import (
 from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.mooncake_utils import attach_mooncake_transport, engine_writes
-from sglang.test.test_utils import published_topology
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -178,7 +173,7 @@ def test_pd_transfer_sends_the_suffix_with_all_scales(length, prefix):
         assert (
             MooncakeKVManager._send_kvcache_generic(
                 manager,
-                mooncake_session_id="cpu-test",
+                peer=manager._peers["cpu-test"],
                 item_lens=si,
                 prefill_data_indices=source_pages,
                 dst_data_indices=destination_pages,
@@ -349,112 +344,6 @@ def test_file_storage_round_trip_restores_main_and_index_rows(layout, tmp_path):
     finally:
         index.destroy()
         main.destroy()
-
-
-def dspark_params(target, draft):
-    return CacheInitParams(
-        False,
-        # A request table without recurrent-state slots.
-        SimpleNamespace(holds_state_slots=False),
-        # A static allocator: no unified KV storage.
-        SimpleNamespace(get_kvcache=lambda: target, storage=None),
-        128,
-        sidecar_draft_device_pools=(draft,),
-    )
-
-
-def build_stack(params, target, storage_backend=None):
-    return assembler.build_minimax_sparse_hicache_stack(
-        params=params,
-        sparse_pool=target,
-        load_cache_event=None,
-        storage_backend=storage_backend,
-    )
-
-
-def make_draft_pool(size=768, page_size=128, layer_num=5):
-    return MHATokenToKVPool(
-        size=size,
-        page_size=page_size,
-        dtype=torch.bfloat16,
-        head_num=2,
-        head_dim=128,
-        layer_num=layer_num,
-        device="cpu",
-        enable_memory_saver=False,
-    )
-
-
-@pytest.fixture
-def cpu_host_allocation(monkeypatch):
-    # Keep CPU tests independent of CUDA host registration and DMA streams.
-    monkeypatch.setattr(
-        "sglang.srt.mem_cache.pool_host.base._cuda_host_unregister", lambda buffer: None
-    )
-    monkeypatch.setitem(
-        ALLOC_MEMORY_FUNCS,
-        "cpu",
-        lambda dims, dtype, device, **kwargs: torch.empty(
-            dims, dtype=dtype, device=device
-        ),
-    )
-    monkeypatch.setattr(
-        assembler,
-        "HybridCacheController",
-        lambda allocator, group, page_size, tp_group, **kwargs: SimpleNamespace(
-            mem_pool_host=group,
-            page_size=page_size,
-            transfer_layer_id_max=kwargs["transfer_layer_id_max"],
-        ),
-    )
-
-
-def test_minimax_nvfp4_rejects_direct_io_on_hip():
-    """ROCm must reject CUDA-only direct copies before allocating the host pool."""
-    target = make_pool()
-    with (
-        published_topology(device="cpu", hicache_io_backend="direct"),
-        patch("sglang.srt.utils.is_hip", return_value=True),
-        patch.object(
-            MiniMaxM3Nvfp4MainKVPoolHost,
-            "__init__",
-            side_effect=AssertionError("unexpected host pool allocation"),
-        ),
-        pytest.raises(ValueError, match="hicache-io-backend kernel"),
-    ):
-        build_stack(CacheInitParams(False, None, None, target.page_size), target)
-
-
-def test_page_row_host_table_uses_device_aliases(monkeypatch):
-    """ROCm maps registered host memory at a distinct device address, so the
-    page-row kernel's host table must hold each layer's device alias."""
-    from sglang.kernels.ops.kvcache import nvfp4_hicache
-    from sglang.srt.mem_cache.pool_host import common
-    from sglang.srt.mem_cache.pool_host import minimax_m3_nvfp4 as module
-
-    alias_offset = 1 << 40
-    monkeypatch.setattr(module, "_is_hip", True)
-    monkeypatch.setattr(nvfp4_hicache, "warmup_page_row_transfer", lambda: None)
-    monkeypatch.setattr(
-        common,
-        "_resolve_device_accessible_ptr_fn",
-        lambda: lambda tensor, device_index: tensor.data_ptr() + alias_offset,
-    )
-    tensor = torch.tensor
-    monkeypatch.setattr(
-        torch, "tensor", lambda data, *, dtype, device: tensor(data, dtype=dtype)
-    )
-    pool = object.__new__(MiniMaxM3Nvfp4IndexKPoolHost)
-    pool.layout, pool.pin_memory, pool.layer_num = "page_first", True, 2
-    pool.kv_buffer = torch.empty((3, 2, 1, 128), dtype=torch.uint8)
-    device_rows = SimpleNamespace(device=torch.device("cuda", 0), data_ptr=lambda: 0)
-    pool.device_rows = [device_rows] * 2
-
-    pool._init_page_row_transfer()
-
-    assert pool._page_row_tables[0].tolist() == [
-        pool._host_layer_pages(i).data_ptr() + alias_offset for i in range(2)
-    ]
 
 
 if __name__ == "__main__":

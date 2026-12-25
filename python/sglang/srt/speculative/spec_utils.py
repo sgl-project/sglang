@@ -40,15 +40,17 @@ from sglang.srt.layers.attention.linear.utils import (
     verify_scratch_source_rows,
 )
 from sglang.srt.layers.cp.base import disable_cp_strategy
-from sglang.srt.managers.schedule_batch import set_mamba_track_indices_from_reqs
+from sglang.srt.mem_cache.decode_tracking import (
+    resolve_verify_track_indices,
+)
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
 from sglang.srt.mem_cache.kv.decl import STATE_PART
+from sglang.srt.mem_cache.kv.track_slots import EMPTY_TRACKING, StateTrackMetadata
 from sglang.srt.runtime_context import (
     get_exec,
     get_parallel,
     get_spec,
     mamba_track_grid,
-    max_speculative_num_draft_tokens,
 )
 from sglang.srt.utils import (
     is_cuda,
@@ -230,6 +232,30 @@ def renorm_draft_probs(
     if not use_rejection_sampling or not next_token_logits.size(0):
         return sampling_softmax(next_token_logits)
     return sampling_softmax(next_token_logits, temperatures=sampling_info.temperatures)
+
+
+# Draft top-1 logits of at least this many entries take the sampler's split-row argmax;
+# below it torch.argmax's GPU time is within the JIT call's extra host time.
+_DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS = 1 << 23
+
+
+def draft_top1_proposal(
+    next_token_logits: torch.Tensor, *, in_cuda_graph: bool = False
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """EAGLE topk-1 draft proposal: ``(topk_p, topk_index)``, both ``[rows, 1]``, each
+    row's argmax with probability 1. Shared by the eager draft extend and its CUDA
+    graph. In a graph the split-row argmax applies at every size: the size bound only
+    weighs the JIT call's extra host time, which a replay does not pay."""
+    if _is_cuda and (
+        in_cuda_graph
+        or next_token_logits.numel() >= _DRAFT_TOP1_SPLIT_ARGMAX_MIN_LOGITS
+    ):
+        # Same token as torch.argmax for finite logits (ties: lowest index);
+        # a row with NaN differs (torch.argmax returns the NaN).
+        topk_index = sampling_argmax(next_token_logits).unsqueeze(-1)
+    else:
+        topk_index = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+    return torch.ones_like(topk_index, dtype=torch.float32), topk_index
 
 
 def use_fused_draft_sample(vocab_size: int) -> bool:
@@ -949,8 +975,8 @@ class VerifyTrackIndices:
         self._req_pool_indices = self._mapping = self._indices = None
         self._positions = self._versions = None
 
-    def set_from_reqs(self, batch: ScheduleBatch) -> None:
-        """set_mamba_track_indices_from_reqs, without its gathers and host-to-device
+    def resolve(self, batch: ScheduleBatch) -> torch.Tensor:
+        """resolve_verify_track_indices, without its gathers and host-to-device
         copy when the request slots and the ping-pong mapping are the same tensors at
         the same versions, no track position moved and the last indices are unwritten.
         """
@@ -958,7 +984,12 @@ class VerifyTrackIndices:
         mapping = (
             batch.req_to_token_pool.req_index_to_mamba_ping_pong_track_buffer_mapping
         )
-        positions = tuple(req.kv.mamba_next_track_idx for req in batch.reqs)
+        positions = tuple(
+            pos if req.kv.mamba_next_track_idx is not None else -1
+            for pos, req in zip(
+                batch.decode_tracking.positions, batch.reqs, strict=True
+            )
+        )
         if (
             req_pool_indices is self._req_pool_indices
             and mapping is self._mapping
@@ -966,15 +997,12 @@ class VerifyTrackIndices:
             and self._versions is not None
             and _versions(req_pool_indices, mapping, self._indices) == self._versions
         ):
-            batch.mamba_track_buffer_indices = [
-                0 if p is None else p for p in positions
-            ]
-            batch.mamba_track_indices = self._indices
-            return
-        set_mamba_track_indices_from_reqs(batch)
+            return self._indices
+        indices = resolve_verify_track_indices(batch, positions)
         self._req_pool_indices, self._mapping = req_pool_indices, mapping
-        self._indices, self._positions = batch.mamba_track_indices, positions
-        self._versions = _versions(req_pool_indices, mapping, self._indices)
+        self._indices, self._positions = indices, positions
+        self._versions = _versions(req_pool_indices, mapping, indices)
+        return indices
 
 
 def _versions(*tensors: torch.Tensor) -> Optional[tuple[int, ...]]:
@@ -994,45 +1022,30 @@ _VERIFY_TRACK_INDICES: Optional[VerifyTrackIndices] = (
 
 
 def prepare_mamba_track_for_verify(batch: ScheduleBatch) -> None:
-    """Rebuild mamba track indices from reqs before a TARGET_VERIFY forward.
+    """Resolve the scheduled positions on the device just before TARGET_VERIFY.
 
-    Spec batches skip the refresh in prepare_for_decode, and filter/merge
-    null these fields, so they must be rebuilt right before verify. Clearing
-    the mask also keeps a stale extend-time mask from triggering in-forward
-    tracking during TARGET_VERIFY; tracking is done in
-    commit_mamba_states_after_verify instead.
-
-    Lazy: gather the positions planned by mamba_lazy_spec_prepare. Runs
-    inside forward isolation, so it must not mutate req/pool state.
+    Clear the extend mask so only the post-verify commit writes a checkpoint.
     """
-    if not get_exec().mamba.enable_mamba_extra_buffer:
+    mamba = get_exec().mamba
+    if not mamba.enable_mamba_extra_buffer:
         return
-    if not batch.token_to_kv_pool_allocator.state.tracks_decode_state:
-        batch.mamba_track_indices = batch.mamba_track_mask = None
+    # An idle DP rank can run verify with only padding rows and no plan.
+    if (
+        not batch.token_to_kv_pool_allocator.state.tracks_decode_state
+        or not batch.reqs
+        or not mamba.enable_mamba_decode_tracking
+    ):
+        batch.state_track_metadata = EMPTY_TRACKING
         return
-    track_positions = None
-    if get_exec().mamba.enable_mamba_extra_buffer_lazy:
-        track_positions = batch.mamba_lazy_spec_track_positions_cpu
-        assert track_positions is not None and len(track_positions) == len(
-            batch.reqs
-        ), (
-            "lazy spec verify without a track plan: mamba_lazy_spec_prepare "
-            "must run in prepare_for_decode for every spec decode iteration"
-        )
-    elif batch.has_bidir_reqs:
-        # No slot (-1): a verify must not overwrite the state-block checkpoint.
-        track_positions = [
-            -1 if req.bidir_prefix_len >= 0 else req.kv.mamba_next_track_idx
-            for req in batch.reqs
-        ]
-    if track_positions is None and _VERIFY_TRACK_INDICES is not None:
-        _VERIFY_TRACK_INDICES.set_from_reqs(batch)
+    plan = batch.decode_tracking
+    assert plan is not None and len(plan.positions) == len(batch.reqs), (
+        "verify requires a tracking plan for the launched rows"
+    )
+    if _VERIFY_TRACK_INDICES is not None and not mamba.enable_mamba_extra_buffer_lazy:
+        indices = _VERIFY_TRACK_INDICES.resolve(batch)
     else:
-        set_mamba_track_indices_from_reqs(batch, track_positions)
-    batch.mamba_track_mask = None
-    batch.mamba_track_seqlens = None
-    batch.mamba_prefill_track_mask_cpu = None
-    batch.mamba_track_seqlens_cpu = None
+        indices = resolve_verify_track_indices(batch, plan.positions)
+    batch.state_track_metadata = StateTrackMetadata(indices=indices)
 
 
 def _verify_commit_step_indices(
@@ -1199,8 +1212,13 @@ def commit_mamba_states_after_verify(
         mamba_pool.replayssm_spec_fold or mamba_pool.replayssm_cache_base is not None
     ):
         from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
             commit_ple_states_after_verify,
         )
+
+        linear_backend = model_runner.attn_backend
+        if isinstance(linear_backend, HybridLinearAttnBackend):
+            linear_backend = linear_backend.linear_attn_backend
 
         # Persistent destinations are state slots; a request-scoped ring is
         # indexed by the request units the forward resolved.
@@ -1278,10 +1296,6 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_cache_base is not None
         and not mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
-            commit_gdn_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         assert state_slots.request_units is not None, (
             "the GDN ring is indexed per request"
@@ -1289,7 +1303,7 @@ def commit_mamba_states_after_verify(
         replay_indices = state_slots.request_units[:bs]
         # Advance the request cursors by the accepted count (incl. the bonus
         # token), fold capacity rows into `temporal`, and roll back conv.
-        commit_gdn_replayssm_after_verify(
+        linear_backend.replayssm_dispatcher.commit_after_verify(
             spec_state=spec_state,
             write_pos=mamba_pool.replayssm_spec_write_pos,
             cache_base=mamba_pool.replayssm_cache_base,
@@ -1326,10 +1340,6 @@ def commit_mamba_states_after_verify(
         and mamba_pool.replayssm_spec_fold
         and mamba_pool.replayssm_is_kda
     ):
-        from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
-            commit_kda_replayssm_after_verify,
-        )
-
         spec_state = mamba_pool.get_speculative_mamba2_params_all_layers()
         ring_indices = None
         if mamba_pool.replayssm_request_ring:
@@ -1338,7 +1348,7 @@ def commit_mamba_states_after_verify(
                 "request-scoped ring without rows"
             )
             ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
-        commit_kda_replayssm_after_verify(
+        linear_backend.commit_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
             accept_lens=accept_lens,  # incl. bonus token
@@ -1393,16 +1403,7 @@ def spec_prepare_for_decode(batch: ScheduleBatch) -> None:
     """eagle/ngram share a stateless free function; dflash keeps stateful
     prep on its draft input -- the dispatcher routes.
     """
-    if (
-        get_exec().mamba.enable_mamba_extra_buffer_lazy
-        and batch.token_to_kv_pool_allocator.state.tracks_decode_state
-    ):
-        # Scheduler phase (outside forward isolation).
-        batch.mamba_lazy_spec_prepare(
-            mamba_track_grid(batch.tree_cache.page_size),
-            max_speculative_num_draft_tokens(),
-        )
-    if batch.spec_algorithm.uses_block_verify():
+    if batch.spec_algorithm.uses_block_verify() or batch.spec_algorithm.is_clover():
         batch.spec_info.prepare_for_decode(batch)
     elif batch.spec_algorithm.is_uno():
         from sglang.srt.speculative.uno_info import UnoDraftInput
