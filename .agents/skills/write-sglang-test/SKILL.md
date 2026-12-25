@@ -51,7 +51,7 @@ This skill covers how to write and register a test. Related pages, each the home
 
 | Scenario | Model | Registration |
 |----------|-------|--------------|
-| Unit test (no server or engine launch) | None | `register_cpu_ci(..., suite="base-a-test-cpu")` |
+| Unit test (hardware-agnostic CPU contract; meets [unit-test-admission](../../../.claude/rules/unit-test-admission.md)) | None | `register_cpu_ci(..., suite="base-a-test-cpu")` |
 | Backend-independent or model-agnostic (middleware, abort, routing, config, sampling, sessions, OpenAI API) | `DEFAULT_SMALL_MODEL_NAME_FOR_TEST` (1B) | `register_cuda_ci`, `runner_config="1-gpu-small"` |
 | General single-node performance (no spec, DP, or parallelism) | `DEFAULT_MODEL_NAME_FOR_TEST` (8B) | `register_cuda_ci`, `runner_config="1-gpu-large"` |
 | Bigger features (spec, DP, TP, disaggregation) | Case by case | See [Choosing a Tier](#choosing-a-tier) and [Choosing a Runner](#choosing-a-runner) |
@@ -81,7 +81,7 @@ The stage sets how often a test runs; when each tier runs is in [ci-workflow-gui
 When unsure, follow where similar tests are registered and raise the choice in the PR. Across tiers:
 
 - **Change the stage, not the runner.** When the target tier lacks the test's runner, add that runner to the tier ([ci-workflow-guide](../ci-workflow-guide/SKILL.md#how-to-add-a-runner-to-a-tier)).
-- **CPU tests stay in `base-a-test-cpu`.** They are cheap and surface problems on every PR; a CPU test that is redundant or never runs is deleted, not demoted. `weekly-test-cpu` holds only debug tooling whose breakage can wait a week.
+- **`base-a-test-cpu` is strictly for hardware-agnostic CPU contracts.** A CPU test that is redundant or never runs is deleted, not demoted. Do not put AMD/ROCm/HIP/AITER/Gluon/Quark, NPU, XPU, MLU, MUSA, SAIL, or MPS tests in `base-a-test-cpu` even if they can be mocked on CPU; register them on their own hardware suite. `weekly-test-cpu` holds only debug tooling whose breakage can wait a week.
 
 ## Choosing a Runner
 
@@ -259,7 +259,7 @@ register_cuda_ci(est_time=60, stage="base-b-diffusion-unit", runner_config="1-gp
 - [ ] No `__new__` constructor bypasses, echoed constants/defaults, mock-call/wiring assertions (`assert_called*`, `call_args*`, `call_count`, or echoed mock return values), AST/source-string code-shape scans (including `.read_text()` on `.py` / `__file__`), or single-model / niche-hardware cases in `base-a-test-cpu`
 - [ ] Unittest classes inherit `CustomTestCase`. Enabled files invoke `unittest.main()` or propagate the exit status of `pytest.main([__file__])` under the main guard.
 - [ ] `register_*_ci(...)` at module level, on only the backends the test needs, with the smallest model that covers it
-- [ ] Placed as in [Test Placement](#test-placement); logic that needs no server is a unit test
+- [ ] Placed as in [Test Placement](#test-placement); hardware-specific tests are registered on their own backend suite, never `base-a-test-cpu`
 - [ ] Server fixtures handle partial setup and use `terminate_and_kill_process_tree`
 - [ ] `est_time` measured locally
 

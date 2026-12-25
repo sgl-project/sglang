@@ -28,6 +28,12 @@ for _op, _mod, _caps in (
 del _op, _mod, _caps
 
 register_op(
+    "moe.clover_block_coreset",
+    KernelBackend.TRITON,
+    spec.CUDA_SM9X_SM10X,
+    target="sglang.kernels.ops.moe.clover_coreset_triton:clover_block_coreset_triton",
+)
+register_op(
     "moe.bf16_mega_gate", KernelBackend.DEEPGEMM, spec.CUDA_SM10X, module="mega_gate"
 )
 
@@ -322,6 +328,13 @@ for _name in ("dispatch", "grouped_w4a8_linear"):
     )
 del _name
 
+# gpt-oss per-tensor FP8 (W8A8) expert GEMM on gfx1250 (Gluon).
+register_op(
+    "moe.moe_gemm_a8w8_gfx1250",
+    KernelBackend.TRITON,
+    spec.HIP_ONLY,
+    target="sglang.kernels.ops.moe.gluon_moe_gfx1250.moe_gemm_a8w8:moe_gemm_a8w8",
+)
 register_op("moe.routed_bf16_sm120", KernelBackend.JIT, _SM120)
 register_op("moe.mxfp4_decode_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
 register_op("moe.mxfp4_prefill_moe", KernelBackend.JIT, spec.CUDA_SM100_OR_SM103)
