@@ -189,6 +189,7 @@ from sglang.srt.utils import (
     is_npu,
     is_xpu,
 )
+from sglang.srt.utils.triton_utils import support_triton
 
 _is_npu = is_npu()
 _is_hip = is_hip()
@@ -666,6 +667,16 @@ class DFlashWorkerV2(BaseSpecWorker):
     def has_bound_runtime(self) -> bool:
         return self._megakernel_dflash_runtime is not None
 
+    def _configure_triton_paths(self) -> None:
+        """Enable DFlash Triton helper paths based on platform capability."""
+        supports_triton = support_triton(None)
+        self._use_triton_prepare_block = supports_triton
+        self._use_triton_accept_bonus = supports_triton
+        # The legacy compact-rebuild path host-syncs twice per step (masked
+        # gather's implicit nonzero D2H + lengths.max().item()); keep it only
+        # for platforms without Triton support.
+        self._use_triton_compact_rebuild = supports_triton
+
     def weight_update_runners(self) -> List[Tuple[str, "ModelRunner"]]:
         return [("draft", self.draft_model_runner)] if self._hosts_draft else []
 
@@ -1033,13 +1044,7 @@ class DFlashWorkerV2(BaseSpecWorker):
         if self._use_fused_kv_materialize:
             self._init_fused_kv_helper()
 
-        supports_gpu_triton = is_cuda() or is_hip() or is_xpu()
-        self._use_triton_prepare_block = supports_gpu_triton
-        self._use_triton_accept_bonus = supports_gpu_triton
-        # The legacy compact-rebuild path host-syncs twice per step (masked
-        # gather's implicit nonzero D2H + lengths.max().item()); keep it only
-        # for platforms without GPU triton.
-        self._use_triton_compact_rebuild = supports_gpu_triton
+        self._configure_triton_paths()
         self._accept_bonus_buffer_cap: int = 0
         self._accept_bonus_buffer_slot: int = 0
         self._num_correct_drafts_buf: Optional[torch.Tensor] = None
