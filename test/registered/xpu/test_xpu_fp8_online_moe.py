@@ -60,6 +60,9 @@ class _StubFusedMoE(torch.nn.Module):
         super().__init__()
         self.moe_tp_size = tp_size
         self.moe_tp_rank = tp_rank
+        # weight_loader_fused narrows fused [E_global, ...] checkpoints under EP (#57228).
+        self.moe_ep_size = ep_size
+        self.moe_ep_rank = ep_rank
         self.num_local_experts = NUM_EXPERTS
         self._num_local_routed = NUM_EXPERTS
         self._num_global_routed = NUM_EXPERTS * ep_size
@@ -150,16 +153,19 @@ ORDERS = {
 }
 
 
+class _NoMoeRunnerBackend:
+    # Answers False to every MoeRunnerBackend.is_*() predicate, including future ones.
+    def __getattr__(self, name):
+        if name.startswith("is_"):
+            return lambda: False
+        raise AttributeError(name)
+
+
 class _BackendMocked(CustomTestCase):
     def setUp(self):
         backend = mock.patch(
             f"{FP8_MODULE}.get_moe_runner_backend",
-            return_value=SimpleNamespace(
-                is_cutlass=lambda: False,
-                is_flashinfer_trtllm=lambda: False,
-                is_flashinfer_trtllm_routed=lambda: False,
-                is_hpc_ops=lambda: False,
-            ),
+            return_value=_NoMoeRunnerBackend(),
         )
         backend.start()
         self.addCleanup(backend.stop)

@@ -107,9 +107,11 @@ def _rand(*shape, scale=1.0, same=False):
 
 
 def _routing(rows, top_k, dtype):
-    idx = torch.randperm(rows * top_k, device="cuda").int()
+    coord, _ = _init()
+    g = torch.Generator(device="cuda").manual_seed(rows * top_k + coord.rank)
+    idx = torch.randperm(rows * top_k, device="cuda", generator=g).int()
     idx[::5] = -1  # dropped slots contribute nothing, whatever their weight holds
-    weights = torch.rand(rows, top_k, device="cuda").to(dtype)
+    weights = torch.rand(rows, top_k, device="cuda", generator=g).to(dtype)
     weights.view(-1)[idx == -1] = float("nan")
     return idx, weights
 

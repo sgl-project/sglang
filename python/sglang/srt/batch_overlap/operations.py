@@ -73,9 +73,7 @@ def execute_overlapped_operations(
 
 def _resolve_tbo_child_contexts():
     """Return (child_ctx_a, child_ctx_b) derived from the active TboAttnBackend,
-    or (None, None) if the active backend is not a TBO dispatcher (e.g. a
-    backend that handles TBO splitting internally like DeepSeek MHA's
-    resolve_attn_backend path)."""
+    or (None, None) if the active backend is not a TBO dispatcher."""
     # Lazy import to avoid circular dependency at module load time.
     from sglang.srt.layers.attention.tbo_backend import TboAttnBackend
 

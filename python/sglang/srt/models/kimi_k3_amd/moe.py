@@ -31,15 +31,16 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context
     is_in_breakable_cuda_graph,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import is_gfx95_supported, is_hip, print_info_once
-from sglang.srt.utils.common import cdiv, get_bool_env_var
+from sglang.srt.utils import is_gfx95_supported, print_info_once
+from sglang.srt.utils.aiter import use_aiter
+from sglang.srt.utils.common import cdiv
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.communication.k3_ll_comm_hip import LLComm
     from sglang.srt.models.kimi_k3 import KimiK3MoE
 
 _is_gfx95 = is_gfx95_supported()
-_use_aiter = is_hip() and get_bool_env_var("SGLANG_USE_AITER")
+_use_aiter = use_aiter()
 if _is_gfx95:
     from sglang.kernels.ops.attention import k3_attn_res_read_hip
     from sglang.kernels.ops.gemm import kimi_k3_latent_tail_hip
@@ -810,6 +811,19 @@ def link_column_tails_hip(model) -> None:
     """Hand each stream-writing latent MoE of a KimiK3LinearModel the next layer's
     attention read, which its column-parallel tail's all-gather then runs (gfx950
     TP8)."""
+    parallel = get_parallel()
+    if (
+        not get_exec().comm.disable_custom_all_reduce
+        and parallel.attn_dcp_size == 8
+        and parallel.dcp_comm_backend == "a2a"
+    ):
+        from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
+            init_dcp_ll_comm_hip,
+        )
+
+        init_dcp_ll_comm_hip(
+            parallel.dcp_group, torch.device("cuda", torch.cuda.current_device())
+        )
     if model.attn_bank is None:
         return
     layers = model.layers

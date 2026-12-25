@@ -274,7 +274,7 @@ class TestSchedulerInputBlockerPending(CustomTestCase):
                         scheduler.grammar_manager = Mock()
                         scheduler.metrics_reporter = Mock()
                         scheduler.invariant_checker = Mock()
-                        scheduler.gc_freezer = Mock()
+                        scheduler.gc_controller = Mock()
                         scheduler.draft_worker = None
                         reply = Mock()
                         wrapper = SchedulerFlushWrapper(
@@ -321,6 +321,7 @@ class TestColocatedHttpBatchGuards(CustomTestCase):
         blocker, _ = _blocker(self)
         manager = TokenizerManager.__new__(TokenizerManager)
         manager.rid_to_state = {}
+        manager.mm_processor = None
         manager._should_use_batch_tokenization = Mock(return_value=False)
         sent = []
         released = []
