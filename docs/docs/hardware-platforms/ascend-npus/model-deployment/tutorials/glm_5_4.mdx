@@ -113,7 +113,9 @@ export LD_LIBRARY_PATH="$SITE/op_api/lib:${LD_LIBRARY_PATH:-}"
 
 ## Online service deployment
 
-### Single-node deployment
+### 950PR
+
+#### Single-node deployment
 
 The following example deploys GLM-5.4 on a single 950PR node with **TP=8** for text generation.
 
@@ -147,45 +149,7 @@ sglang serve \
     --mem-fraction-static 0.92 --max-prefill-tokens 16384
 ```
 
-### Two-node co-located deployment
-
-Run the following command on both 950DT nodes with **TP=16** across 16 NPUs. Set `NODE_RANK` to `0` on the head
-node and `1` on the other node. Use the same `MASTER_IP` on both nodes.
-
-```shell
-NODE_RANK=0
-MASTER_IP='<node0-ip>'
-HOST_IP='<local-node-ip>'
-NIC='<network-interface>'
-MODEL_PATH='/model'
-
-unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
-unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
-export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
-export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC"
-export SGLANG_HOST_IP="$HOST_IP"
-export HCCL_OP_EXPANSION_MODE=AIV
-
-sglang serve \
-    --model-path "$MODEL_PATH" --served-model-name glm54 \
-    --host 0.0.0.0 --port 30000 \
-    --nnodes 2 --node-rank "$NODE_RANK" \
-    --dist-init-addr "${MASTER_IP}:20000" \
-    --tp-size 16 \
-    --page-size 128 --trust-remote-code \
-    --attention-backend ascend --device npu \
-    --moe-a2a-backend ascend_ops \
-    --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
-    --max-running-requests 8 \
-    --chunked-prefill-size 4096 \
-    --disable-prefill-cuda-graph \
-    --quantization mxfp8 --language-model-only \
-    --swa-full-tokens-ratio 0.1 \
-    --mem-fraction-static 0.92 --max-prefill-tokens 16384
-```
-
-### Prefill-decode disaggregation deployment
+#### Prefill-decode disaggregation deployment
 
 The 950PR example uses **one prefill node and one decode node (1P1D)**. Each node loads a complete model
 instance across its eight NPUs.
@@ -270,6 +234,46 @@ sgl-router \
                   "http://${D_MASTER_IP}:30002" \
     --host "${ROUTER_HOST_IP}" \
     --port 30000
+```
+
+### 950DT
+
+#### Two-node co-located deployment
+
+Run the following command on both 950DT nodes with **TP=16** across 16 NPUs. Set `NODE_RANK` to `0` on the head
+node and `1` on the other node. Use the same `MASTER_IP` on both nodes.
+
+```shell
+NODE_RANK=0
+MASTER_IP='<node0-ip>'
+HOST_IP='<local-node-ip>'
+NIC='<network-interface>'
+MODEL_PATH='/model'
+
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+unset ASCEND_LAUNCH_BLOCKING HCCL_IF_IP HCCL_SOCKET_FAMILY RANK_TABLE_FILE
+export HCCL_BUFFSIZE=500 STREAMS_PER_DEVICE=32 SGLANG_SET_CPU_AFFINITY=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export HCCL_SOCKET_IFNAME="$NIC" GLOO_SOCKET_IFNAME="$NIC"
+export SGLANG_HOST_IP="$HOST_IP"
+export HCCL_OP_EXPANSION_MODE=AIV
+
+sglang serve \
+    --model-path "$MODEL_PATH" --served-model-name glm54 \
+    --host 0.0.0.0 --port 30000 \
+    --nnodes 2 --node-rank "$NODE_RANK" \
+    --dist-init-addr "${MASTER_IP}:20000" \
+    --tp-size 16 \
+    --page-size 128 --trust-remote-code \
+    --attention-backend ascend --device npu \
+    --moe-a2a-backend ascend_ops \
+    --moe-ascend-ops-config '{"prefill":"allgather","decode":"low_latency"}' \
+    --max-running-requests 8 \
+    --chunked-prefill-size 4096 \
+    --disable-prefill-cuda-graph \
+    --quantization mxfp8 --language-model-only \
+    --swa-full-tokens-ratio 0.1 \
+    --mem-fraction-static 0.92 --max-prefill-tokens 16384
 ```
 
 ## Functional verification
