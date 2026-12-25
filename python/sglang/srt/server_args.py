@@ -36,16 +36,16 @@ from sglang.srt.arg_groups.arg_utils import (
 from sglang.srt.arg_groups.argparse_actions import (
     DeprecatedAction,
     DeprecatedAliasStoreAction,
+    print_deprecated_warning,
 )
 from sglang.srt.arg_groups.choices import reject_removed_choice
 from sglang.srt.arg_groups.model_override_base import (
     ep_joiner_of,
-    ep_scale_joiner_of,
+    ep_offset_joiner_of,
     model_config_of,
     resolving_view,
 )
 from sglang.srt.arg_groups.overrides import (
-    remote_instance_transfer_engine_of,
     resolution_result,
 )
 from sglang.srt.arg_groups.validation_hook import (
@@ -231,8 +231,9 @@ REMOVED_FLAGS = {
     "--enable-dp-attention": "use --attn-dp-size <N> instead of "
     "--dp-size <N> --enable-dp-attention",
     "--monokernel-backend": "use --enable-amd-monokernel instead of "
-    "--monokernel-backend amd, and --enable-nvidia-megakernel instead of "
+    "--monokernel-backend amd, and --enable-megakernel instead of "
     "--monokernel-backend msa",
+    "--enable-nvidia-megakernel": "use --enable-megakernel",
     "--enable-flashinfer-allreduce-fusion": "use "
     "--flashinfer-allreduce-fusion-backend auto",
     "--disable-fast-image-processor": "use --image-processor-backend pil",
@@ -240,6 +241,31 @@ REMOVED_FLAGS = {
     "--show-time-cost": "it had no effect, drop it",
     "--triton-attention-reduce-in-fp32": "it had no effect, drop it",
 }
+
+
+# Keywords renamed with their CLI flags, old -> new. The old CLI flags are
+# registered in `add_cli_args`; the old flag and the old keyword both warn until
+# they are removed in a future release.
+RENAMED_KWARGS = {
+    "max_loaded_loras": "max_host_loras",
+    "max_loras_per_batch": "max_device_loras",
+    "lora_eviction_policy": "device_lora_eviction_policy",
+}
+
+
+def translate_renamed_kwargs(kwargs: dict) -> None:
+    """Move each keyword in `RENAMED_KWARGS` to its new name, in place, with a
+    deprecation warning worded like the old CLI flag's."""
+    for old_key, new_key in RENAMED_KWARGS.items():
+        if old_key not in kwargs:
+            continue
+        if new_key in kwargs:
+            raise TypeError(f"Pass only {new_key}; {old_key} is its deprecated name.")
+        print_deprecated_warning(
+            f"'{old_key}' is deprecated and will be removed in a future release. "
+            f"Use '{new_key}' instead."
+        )
+        kwargs[new_key] = kwargs.pop(old_key)
 
 
 def reject_removed_kwargs(server_args_class: type, kwargs: dict) -> None:
@@ -357,17 +383,24 @@ class ServerArgs:
 
     LANGUAGE_MODEL_ONLY_ARCHITECTURES = (
         "DeepseekV4ForCausalLM",
+        "Gemma4ForConditionalGeneration",
         "MuseGlimmerForConditionalGeneration",
         "Cosmos3ForConditionalGeneration",
         "Cosmos3EdgeForConditionalGeneration",
+        "HYV4VLForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
         "HYV4FlashForConditionalGeneration",
+        "KimiK3ForConditionalGeneration",
+        "KimiK31ForConditionalGeneration",
+        "MiniMaxM3SparseForConditionalGeneration",
+        "Step5ForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via
     # --enable-page-major-kv-layout (implied by the unified pool in
-    # _handle_page_major_kv_layout); the model-family gate is enforced at pool
-    # construction in model_runner_kv_cache_mixin._init_pools.
+    # handle_page_major_kv_layout); the model-family gate is enforced at pool
+    # construction in mem_cache/kv_cache_configurator.py (_init_pools).
 
     def _unified_memory_pd_transfer_backends(self) -> set[str]:
         return {"mooncake", "nixl"}
@@ -376,6 +409,16 @@ class ServerArgs:
     def add_cli_args(parser: argparse.ArgumentParser):
 
         add_cli_args_from_dataclass(parser, ServerArgs)
+
+        # Keep the positive flag as store_true so existing YAML configs still
+        # treat false as omission (auto). Both flags set the same tri-state field.
+        parser.add_argument(
+            "--no-enable-lean-attention",
+            action="store_false",
+            dest="enable_lean_attention",
+            default=argparse.SUPPRESS,
+            help="Always use standard Triton decode.",
+        )
 
         # --- Fields with dynamic choices (computed at add_cli_args time) ---
         sampling_backend_choices = set(SAMPLING_BACKEND_CHOICES)
@@ -448,6 +491,43 @@ class ServerArgs:
             default=None,
             help="Deprecated. Use --hybrid-cache-checkpoints-level 2 instead.",
         )
+        parser.add_argument(
+            "--kda-dwdp-size",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--dense-dwdp-size",
+            dest="dense_dwdp_size",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --dense-dwdp-size instead.",
+        )
+        parser.add_argument(
+            "--max-loaded-loras",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--max-host-loras",
+            dest="max_host_loras",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --max-host-loras instead.",
+        )
+        parser.add_argument(
+            "--max-loras-per-batch",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--max-device-loras",
+            dest="max_device_loras",
+            type=int,
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --max-device-loras instead.",
+        )
+        parser.add_argument(
+            "--lora-eviction-policy",
+            action=DeprecatedAliasStoreAction,
+            new_flag="--device-lora-eviction-policy",
+            dest="device_lora_eviction_policy",
+            type=str,
+            choices=["lru", "fifo"],
+            default=argparse.SUPPRESS,
+            help="Deprecated. Use --device-lora-eviction-policy instead.",
+        )
 
     @classmethod
     def from_cli_args(cls, args: argparse.Namespace):
@@ -516,11 +596,6 @@ class ServerArgs:
         from sglang.srt.arg_groups.validation_hook import check_server_args
 
         check_server_args(self)
-
-    def remote_instance_weight_loader_use_transfer_engine(self, load_format=None):
-        """``load_format`` overrides the seed's: a draft runner loading under
-        ``--speculative-draft-load-format`` needs its own transfer engine."""
-        return remote_instance_transfer_engine_of(resolving_view(self), load_format)
 
 
 # Collect input fields only; field_order.py preserves positional argument order.
@@ -858,8 +933,12 @@ class PortArgs:
         worker_ports: list[int] | None = None,
     ) -> PortArgs:
         cfg = resolving_view(server_args)
+        metrics_server_port = cfg.metrics_server_port if cfg.enable_metrics else None
         if server_args.nccl_port is None:
             # The scheduler child binds this later; keep it out of the ephemeral range.
+            # When --metrics-server-port is set, Engine._launch_subprocesses binds it
+            # before PortArgs.init_new; get_free_port_below_ephemeral probes without
+            # SO_REUSEADDR and skips any bound port.
             nccl_port = get_free_port_below_ephemeral()
         else:
             nccl_port = server_args.nccl_port
@@ -922,7 +1001,11 @@ class PortArgs:
             # overflow.
             is_rust_server = envs.SGLANG_RUST_SERVER.get()
             NUM_DERIVED_PORTS = 6 if not is_rust_server else 6 + num_dp_ranks_of(cfg)
-            if ep_scale_joiner_of(resolving_view(server_args)):
+            is_joiner = ep_joiner_of(resolving_view(server_args))
+            is_offset_joiner = ep_offset_joiner_of(resolving_view(server_args))
+            # An offset-0 recover joiner takes node 0's ports, which it only connects to.
+            reuses_primary_ports = is_joiner and not is_offset_joiner
+            if is_offset_joiner:
                 port_base = server_args.port + ZMQ_TCP_PORT_DELTA
                 if port_base + NUM_DERIVED_PORTS > 65535:
                     port_base = server_args.port - ZMQ_TCP_PORT_DELTA
@@ -946,7 +1029,6 @@ class PortArgs:
                 assert worker_ports is not None
                 scheduler_input_port = worker_ports[dp_rank]
 
-            is_joiner = ep_joiner_of(resolving_view(server_args))
             # Under SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE, SGLang never binds
             # dist_init_port / nccl_port (rendezvous uses the externally-managed
             # store; see distributed/bootstrap.py:_resolve_dist_init_method), so
@@ -954,8 +1036,30 @@ class PortArgs:
             dist_init_overridden = bool(
                 envs.SGLANG_DISTRIBUTED_INIT_METHOD_OVERRIDE.get()
             )
+            # Keep this explicit deterministic collision check even though
+            # _launch_subprocesses pre-binds --metrics-server-port: Linux allows
+            # is_port_available()'s SO_REUSEADDR wildcard bind alongside a
+            # specific-IP non-listening SO_REUSEADDR socket, and wait_port_available()
+            # would otherwise sleep 30s before failing with a less clear error.
+            if metrics_server_port is not None and not reuses_primary_ports:
+                internal_ports = [
+                    ("port_base", port_base),
+                    ("detokenizer_port", detokenizer_port),
+                    ("metrics_port", metrics_port),
+                    ("scheduler_input_port", scheduler_input_port),
+                ]
+                if not (is_joiner or dist_init_overridden):
+                    internal_ports.append(("dist_init_port", dist_init_port))
+                if server_args.nnodes > 1:
+                    internal_ports.append(("load_collector_port", load_collector_port))
+                for port_name, internal_port in internal_ports:
+                    if metrics_server_port == internal_port:
+                        raise ValueError(
+                            f"--metrics-server-port ({metrics_server_port}) collides with "
+                            f"internal {port_name} ({internal_port})"
+                        )
             try:
-                if dp_rank is None:
+                if dp_rank is None and not reuses_primary_ports:
                     if not (is_joiner or dist_init_overridden):
                         wait_port_available(dist_init_port, "dist_init_port")
                     wait_port_available(port_base, "port_base")
@@ -967,7 +1071,9 @@ class PortArgs:
                         wait_port_available(load_collector_port, "load_collector_port")
                 # Check scheduler_input_port only for dp.
                 # Skip check when using worker_ports since the port is already bound by our ZMQ socket
-                if dp_rank is None or worker_ports is None:
+                if (
+                    dp_rank is None or worker_ports is None
+                ) and not reuses_primary_ports:
                     wait_port_available(scheduler_input_port, "scheduler_input_port")
             except ValueError:
                 logger.exception(

@@ -42,6 +42,8 @@ from sglang.srt.model_executor.runner_utils.prefill_graph import (
     get_prefill_raw_num_tokens,
     is_in_full_prefill_graph,
     is_in_prefill_graph_scope,
+    note_prefill_attention_break,
+    restore_prefill_attention_state,
 )
 
 if TYPE_CHECKING:
@@ -55,6 +57,25 @@ class AttentionType(Enum):
     DECODER = "decoder"
     DECODER_BIDIRECTIONAL = "decoder_bidirectional"
     ENCODER_ONLY = "encoder_only"
+
+
+def init_tp_attention_heads(
+    layer: nn.Module, num_heads: int, num_kv_heads: int, tp_size: int
+) -> None:
+    """Partition attention heads across TP ranks, replicating KV heads when needed."""
+    layer.total_num_heads = num_heads
+    assert layer.total_num_heads % tp_size == 0
+    layer.num_heads = layer.total_num_heads // tp_size
+    layer.total_num_kv_heads = num_kv_heads
+    if layer.total_num_kv_heads >= tp_size:
+        assert layer.total_num_kv_heads % tp_size == 0
+    else:
+        assert tp_size % layer.total_num_kv_heads == 0
+    layer.num_kv_heads = max(1, layer.total_num_kv_heads // tp_size)
+
+
+def _note_attention_break(layer: RadixAttention, *_args, **_kwargs) -> None:
+    note_prefill_attention_break(layer, get_forward_batch())
 
 
 class RadixAttention(nn.Module):
@@ -82,8 +103,17 @@ class RadixAttention(nn.Module):
         pack_gqa: Optional[bool] = None,
         window_anchor_at_start: bool = False,
         strided_lse: bool = False,
+        is_nope_layer: bool = False,
+        rotary_emb: Optional[nn.Module] = None,
+        allow_fused_kv_store: bool = True,
+        rope_output_dtype: Optional[torch.dtype] = None,
     ):
         super().__init__()
+        self.set_rope(
+            rotary_emb,
+            allow_fused_kv_store=allow_fused_kv_store,
+            rope_output_dtype=rope_output_dtype,
+        )
         self.tp_q_head_num = num_heads
         self.tp_k_head_num = num_kv_heads
         self.tp_v_head_num = num_kv_heads
@@ -122,6 +152,25 @@ class RadixAttention(nn.Module):
         self.pos_encoding_mode = pos_encoding_mode
         self.logit_capping_method = logit_capping_method
         self.xai_temperature_len = -1
+        # MLA layer without RoPE dims: its q_rope is all zeros.
+        self.is_nope_layer = is_nope_layer
+
+    def set_rope(
+        self,
+        rotary_emb: Optional[nn.Module],
+        *,
+        allow_fused_kv_store: bool = True,
+        rope_output_dtype: Optional[torch.dtype] = None,
+    ) -> None:
+        """The RoPE forward() applies to q and k when given positions.
+
+        allow_fused_kv_store=False keeps the K/V store out of the RoPE kernel;
+        rope_output_dtype casts q and k after RoPE.
+        """
+        # Unregistered: the model owns the RoPE module and its state_dict entries.
+        object.__setattr__(self, "rotary_emb", rotary_emb)
+        self.allow_fused_kv_store = allow_fused_kv_store
+        self.rope_output_dtype = rope_output_dtype
 
     @property
     def graph_layer_id(self) -> int:
@@ -136,8 +185,35 @@ class RadixAttention(nn.Module):
         forward_batch: ForwardBatch,
         save_kv_cache: bool = True,
         key_value_num_tokens: Optional[int] = None,
+        positions: Optional[torch.Tensor] = None,
         **kwargs,
     ):
+        if positions is not None:
+            # Deferred: the fused-store module imports quantization, which imports this one.
+            from sglang.srt.layers.attention.fused_set_kv_buffer import (
+                create_fused_set_kv_buffer_arg,
+                enable_fused_set_kv_buffer,
+            )
+
+            if (
+                self.allow_fused_kv_store
+                and self.rotary_emb.can_fuse_kv_store(self.head_dim)
+                and enable_fused_set_kv_buffer(forward_batch)
+            ):
+                q, k = self.rotary_emb(
+                    positions,
+                    q,
+                    k,
+                    fused_set_kv_buffer_arg=create_fused_set_kv_buffer_arg(
+                        v, self, forward_batch
+                    ),
+                )
+                save_kv_cache = False
+            else:
+                q, k = self.rotary_emb(positions, q, k)
+            if self.rope_output_dtype is not None:
+                q = q.to(self.rope_output_dtype)
+                k = k.to(self.rope_output_dtype)
         if k is not None:
             assert v is not None
             k = k.view(
@@ -205,7 +281,7 @@ class RadixAttention(nn.Module):
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
         )
 
-    @eager_on_graph
+    @eager_on_graph(on_capture=_note_attention_break)
     def _eager_attention(
         self,
         q,
@@ -220,6 +296,7 @@ class RadixAttention(nn.Module):
     ) -> None:
         """Run real tokens, retaining padded outputs for the next graph segment."""
         forward_batch = get_forward_batch()
+        restore_prefill_attention_state(self, forward_batch)
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens
         cache_n = n

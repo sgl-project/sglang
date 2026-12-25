@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional, Union
+from typing import TYPE_CHECKING, Optional, Union
 
 import msgspec
 import torch
@@ -25,7 +25,6 @@ from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
 from sglang.srt.runtime_context import get_disagg, get_parallel, get_schedule, get_spec
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.dflash_utils import apply_dflash_verify_logits_adjustments
 from sglang.srt.speculative.dspark_components.dspark_sps import (
     SpsAdditiveCostTable,
     SpsCostTable,
@@ -52,6 +51,9 @@ from sglang.srt.utils.invariants import (
     resolve_level,
 )
 
+if TYPE_CHECKING:
+    from sglang.srt.speculative.dflash_draft_ring import DFlashDraftKVRing
+
 logger = logging.getLogger(__name__)
 
 # Scheduled verify lengths must not exceed the per-step token budget.
@@ -65,6 +67,9 @@ class VerifyWindow(msgspec.Struct, frozen=True):
     # The iteration's plan of `verify_cache_loc`: the draft block, the verify
     # and the target-hidden KV writes all take their ids from it.
     iteration_ids: IterationIds
+    # With a draft KV ring, the window's draft pool rows: the draft block and the
+    # target-hidden KV writes go there instead of to the plan's ids.
+    draft_ring_locs: Optional[torch.Tensor] = None
 
 
 class VerifyTierResolution(msgspec.Struct, frozen=True):
@@ -165,9 +170,9 @@ class DSparkVerifyPlanner:
                 and is_uninitialized_sps_table(sps_table)
             )
             relay_lag_steps = (
-                0
-                if get_schedule().disable_overlap_schedule
-                else CONFIDENCE_RELAY_RING_LAG
+                CONFIDENCE_RELAY_RING_LAG
+                if get_schedule().launches_before_result
+                else 0
             )
             self._budget_planner = HostConfidenceBudgetPlanner(
                 sps_table=sps_table,
@@ -182,7 +187,7 @@ class DSparkVerifyPlanner:
                 and get_parallel().attn_tp_size == 1
                 and get_parallel().attn_cp_size == 1
                 and require_mlp_tp_gather()
-                and not get_schedule().disable_overlap_schedule
+                and get_schedule().launches_before_result
                 and get_disagg().disaggregation_mode == "null"
                 and get_parallel().pp_size == 1
                 and not envs.SGLANG_SCHEDULER_SKIP_ALL_GATHER.get()
@@ -397,7 +402,7 @@ class DSparkVerifyPlanner:
         the draft input by prepare_verify_budget; otherwise compute it now."""
         if not self.schedules_verify_budget or confidence is None:
             return None
-        if not get_schedule().disable_overlap_schedule:
+        if get_schedule().launches_before_result:
             return draft_input.verify_token_budget
         if not self.plans_verify_budget(num_reqs=int(req_pool_indices.shape[0])):
             draft_input.verify_token_budget = None
@@ -887,6 +892,7 @@ def alloc_verify_window(
     seq_lens_cpu: Optional[torch.Tensor],
     bonus: Optional[torch.Tensor] = None,
     anchor_ids: Optional[torch.Tensor] = None,
+    draft_kv_ring: Optional[DFlashDraftKVRing] = None,
 ) -> VerifyWindow:
     """``seq_lens_cpu``: a host bound on ``batch.seq_lens``, which sizes the
     plan's read table. ``anchor_ids``, when given, gets ``bonus`` in column 0
@@ -915,21 +921,13 @@ def alloc_verify_window(
         verify_cache_loc=verify_cache_loc,
         verify_cache_loc_2d=verify_cache_loc.view(bs, verify_w),
         iteration_ids=plan,
-    )
-
-
-def apply_logits_adjustments_strided(
-    *,
-    next_token_logits: torch.Tensor,
-    sampling_info,
-    verify_num_draft_tokens: int,
-) -> None:
-    if sampling_info is None:
-        return
-    apply_dflash_verify_logits_adjustments(
-        next_token_logits=next_token_logits,
-        sampling_info=sampling_info,
-        draft_token_num=verify_num_draft_tokens,
+        draft_ring_locs=(
+            None
+            if draft_kv_ring is None
+            else draft_kv_ring.block_locs(
+                batch.req_pool_indices, positions_2d.reshape(-1), verify_w
+            )
+        ),
     )
 
 

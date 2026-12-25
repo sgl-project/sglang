@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import sglang.kernels.ops.attention.dsa.sparse_mla_decode_gfx950 as mla_gfx950
+import sglang.kernels.ops.attention.dsa.triton_sparse_mla as tsm
 from sglang.kernels.ops.attention.dsa import sparse_mla_prefill_gfx950
 from sglang.kernels.ops.attention.dsa.transform_index import (
     transform_index_page_table_dcp,
@@ -15,6 +16,7 @@ from sglang.kernels.ops.attention.dsa.triton_sparse_mla import (
     _IS_FNUZ,
     _cu_count,
     _cu_count_for_device,
+    _decode_splitk_splits,
     _is_gfx950_sparse_mla_fp8,
     _page_offsets_fit_i32,
     _reduce_d_chunk,
@@ -137,6 +139,83 @@ def test_short_prefill_index_bound_matches_full_scan(topk):
     expected = triton_sparse_mla_fwd(*args)
     actual = triton_sparse_mla_fwd(*args, max_topk_length=128)
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def _snr_db(ref, out):
+    noise = (out.float() - ref).pow(2).mean()
+    return float(10 * torch.log10(ref.pow(2).mean() / noise))
+
+
+def _fp8_64h_decode_inputs(seq, tail_invalid):
+    """GLM-5.2 decode inputs: 64 heads, fp8 576-wide rows, topk 2048."""
+    torch.manual_seed(seq)
+    heads, value_dim, tail_dim, topk = 64, 512, 64, 2048
+
+    def fp8_randn(*shape):
+        return torch.randn(*shape, device="cuda").clamp_(-4, 4).to(torch.float8_e4m3fn)
+
+    kv = fp8_randn(1 << 16, 1, value_dim + tail_dim)
+    q_nope = fp8_randn(seq, heads, value_dim)
+    q_rope = fp8_randn(seq, heads, tail_dim)
+    indices = torch.randint(
+        0, kv.shape[0], (seq, 1, topk), device="cuda", dtype=torch.int32
+    )
+    if tail_invalid:
+        lengths = torch.randint(256, topk, (seq,), device="cuda")
+        pos = torch.arange(topk, device="cuda")
+        indices[:, 0] = torch.where(pos < lengths[:, None], indices[:, 0], -1)
+    return q_nope, q_rope, kv, indices
+
+
+@pytest.mark.skipif(not _IS_GFX950, reason="decode plan is gfx950-only")
+@pytest.mark.parametrize("seq", [15, 16, 48, 60, 96, 128])
+@pytest.mark.parametrize("tail_invalid", [False, True])
+def test_gfx950_fp8_64h_decode_plan_matches_reference(seq, tail_invalid, monkeypatch):
+    """GLM-5.2 decode / MTP-verify shape (64 heads, fp8 cache, topk 2048): the
+    BLOCK_H == H split-K plan serves exactly the rows that get 2..16 KV splits
+    (16..128 rows on 256 CUs), and every row count stays within fp8 tolerance
+    of an fp32 reference, with and without a -1 tail on the index rows."""
+    launches = []
+    splitk = tsm._triton_sparse_mla_fwd_splitk
+
+    def spy(*args, **kwargs):
+        launches.append(kwargs.get("decode_tuned", False))
+        return splitk(*args, **kwargs)
+
+    monkeypatch.setattr(tsm, "_triton_sparse_mla_fwd_splitk", spy)
+    q_nope, q_rope, kv, indices = _fp8_64h_decode_inputs(seq, tail_invalid)
+    out = triton_sparse_mla_fwd(q_nope, q_rope, kv, indices, 0.0625, 512)
+    splits = _cu_count(q_nope.device) // seq
+    assert any(launches) == (2 <= splits <= 16)
+    q = torch.cat([q_nope, q_rope], dim=-1)
+    ref, _ = _sparse_mla_reference(q, kv, indices[:, 0], 0.0625, 512)
+    assert _snr_db(ref, out.reshape(ref.shape)) > 35.0
+
+
+@pytest.mark.skipif(not _IS_GFX950, reason="decode plan is gfx950-only")
+@pytest.mark.parametrize("seq", [48, 96])
+def test_gfx950_fp8_64h_return_lse_matches_reference(seq):
+    """The 64-head fp8 decode shape with return_lse, which bypasses the
+    output-only decode plan: output and natural-log LSE match an fp32 reference."""
+    q_nope, q_rope, kv, indices = _fp8_64h_decode_inputs(seq, tail_invalid=True)
+    out, lse = triton_sparse_mla_fwd(
+        q_nope, q_rope, kv, indices, 0.0625, 512, return_lse=True
+    )
+    q = torch.cat([q_nope, q_rope], dim=-1)
+    ref, ref_lse = _sparse_mla_reference(q, kv, indices[:, 0], 0.0625, 512)
+    assert _snr_db(ref, out.reshape(ref.shape)) > 35.0
+    torch.testing.assert_close(lse, ref_lse * math.log(2), rtol=0, atol=1e-2)
+
+
+def test_decode_plan_leaves_few_rows_to_the_block_h16_path():
+    """At 1-15 rows on 256 CUs the decode plan would need more than 16 splits,
+    where it measured slower than the BLOCK_H=16 path."""
+    assert _decode_splitk_splits(6, 2048, 64, 256) is None
+    assert _decode_splitk_splits(15, 2048, 64, 256) is None
+    assert _decode_splitk_splits(16, 2048, 64, 256) == 16
+    assert _decode_splitk_splits(60, 2048, 64, 256) == 4
+    assert _decode_splitk_splits(128, 2048, 64, 256) == 2
+    assert _decode_splitk_splits(129, 2048, 64, 256) is None
 
 
 @pytest.mark.parametrize("active_splits", [2, 4])
@@ -334,6 +413,129 @@ def _keys_reference(q, keys, idx, sm_scale):
     return out, lse
 
 
+@pytest.mark.parametrize("hardware", [False, True], ids=["software", "gfx950"])
+@pytest.mark.parametrize(
+    "reader,natural", [("split_dim", True), ("fused", False), ("split_k", True)]
+)
+def test_mxfp4_reader_matches_dense_keys(monkeypatch, reader, natural, hardware):
+    if hardware and not tsm._mxfp4_hw_unpack_supported(torch.cuda.current_device()):
+        pytest.skip("native pair conversion requires gfx950")
+    monkeypatch.setattr(tsm, "_mxfp4_hw_unpack_supported", lambda _: hardware)
+    torch.manual_seed(31)
+    device = "cuda"
+    # Deliberate row padding would be read as the next slot with a 400-byte stride.
+    pages = torch.full((96, 1, 416), 0xFF, dtype=torch.uint8, device=device)
+    rows = pages[..., :400]
+    codes = torch.randint(16, (96, 512), device=device)
+    exponents = torch.randint(-3, 1, (96, 16), device=device)
+    rope = torch.randn(96, 64, device=device, dtype=torch.bfloat16)
+    rows[:, 0, :256] = codes[:, ::2] | (codes[:, 1::2] << 4)
+    rows[:, 0, 256:272] = exponents + 127
+    rows[:, 0, 272:] = rope.view(torch.uint8)
+    e2m1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=device)
+    latent = e2m1[codes & 7] * torch.where(codes < 8, 1, -1)
+    latent = latent * exponents.float().exp2().repeat_interleave(32, 1)
+    keys = torch.cat((latent, rope), 1)
+    lengths = torch.tensor([65, 0, 1], dtype=torch.int32, device=device)
+    idx = torch.full((3, 128), -1, dtype=torch.int32, device=device)
+    idx[0, :65] = torch.randperm(96, device=device)[:65]
+    idx[2, 0] = 90
+    q = torch.randn(3, 12, 576, device=device, dtype=torch.bfloat16)
+    scale = 576**-0.5
+    args = (q[..., :512], q[..., 512:], rows, idx.unsqueeze(1), scale)
+    if reader == "split_dim":
+        out, lse = tsm._triton_sparse_mla_fwd_single(
+            *args, return_lse=True, kv_format="mxfp4"
+        )
+    else:
+        out, lse = triton_sparse_mla_decode_splitk(
+            *args,
+            lengths=lengths,
+            kv_splits=1 if reader == "fused" else 2,
+            return_lse=True,
+            natural_lse=natural,
+            kv_format="mxfp4",
+        )
+    expected, log_e = _keys_reference(q.float(), keys, idx, scale)
+    torch.testing.assert_close(out[0].float(), expected, rtol=0, atol=3e-2)
+    keep = lengths > 0
+    log_ref = log_e if natural else log_e / math.log(2)
+    torch.testing.assert_close(lse[keep], log_ref[keep], rtol=0, atol=1e-3)
+    assert torch.all(out[0, ~keep] == 0)
+    if natural:
+        assert torch.isneginf(lse[~keep]).all()
+    else:
+        assert torch.isfinite(lse[~keep]).all() and (lse[~keep] < -1e8).all()
+
+
+def test_mxfp4_writer_roundtrip():
+    from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
+    from sglang.kernels.selector import get_kernel
+
+    assert get_kernel("kvcache.set_mla_kv_buffer_mxfp4") is set_mla_kv_buffer_mxfp4
+    torch.manual_seed(37)
+    device = "cuda"
+    cache = torch.full((8, 1, 400), 0xA5, dtype=torch.uint8, device=device)
+    # Exact E2M1 grid values scaled by 2^-1 so encode->decode is lossless.
+    grid = torch.tensor(
+        [-3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0], device=device
+    )
+    k_nope = grid[torch.randint(len(grid), (4, 1, 512), device=device)].to(
+        torch.bfloat16
+    )
+    k_rope = torch.randn(4, 1, 64, device=device, dtype=torch.bfloat16)
+    k_nope[0] = float("nan")  # Slot 0 is padding and must be ignored without writing.
+    # Ties-to-even midpoint check: block max 6 -> scale 127; (2.5, 3.5) -> (4, 6) = 0x64.
+    k_nope[3, 0, :32] = 0.0
+    k_nope[3, 0, :3] = torch.tensor(
+        [2.5, 3.5, 6.0], device=device, dtype=torch.bfloat16
+    )
+    set_mla_kv_buffer_mxfp4(
+        cache,
+        torch.tensor([0, 3, 5, 6], dtype=torch.int32, device=device),
+        k_nope,
+        k_rope,
+    )
+    assert torch.all(cache[0] == 0xA5) and torch.all(cache[4] == 0xA5)
+    assert int(cache[6, 0, 256]) == 127 and int(cache[6, 0, 0]) == 0x64
+    q = torch.randn(1, 16, 576, device=device, dtype=torch.bfloat16)
+    idx = torch.tensor([[[3, 5]]], dtype=torch.int32, device=device)
+    scale = 576**-0.5
+    out = triton_sparse_mla_decode_splitk(
+        q[..., :512], q[..., 512:], cache, idx, scale, kv_splits=1, kv_format="mxfp4"
+    )
+    keys = torch.zeros(8, 576, device=device, dtype=torch.float32)
+    keys[[3, 5], :512] = k_nope[1:3, 0].float()
+    keys[[3, 5], 512:] = k_rope[1:3, 0].float()
+    expected, _ = _keys_reference(q.float(), keys, idx.squeeze(1), scale)
+    torch.testing.assert_close(out[0].float(), expected, rtol=0, atol=3e-2)
+
+
+def test_mxfp4_writer_overwrites_nonfinite_slot():
+    import triton
+
+    if triton.knobs.runtime.debug:
+        pytest.skip("device assertions trap nonfinite rows when TRITON_DEBUG=1")
+    from sglang.kernels.ops.kvcache.dsa_quant_mxfp4 import set_mla_kv_buffer_mxfp4
+
+    device = "cuda"
+    cache = torch.full((8, 1, 400), 0xA5, dtype=torch.uint8, device=device)
+    k_nope = torch.ones((1, 1, 512), dtype=torch.bfloat16, device=device)
+    k_nope[0, 0, 0] = float("nan")
+    k_rope = torch.ones((1, 1, 64), dtype=torch.bfloat16, device=device)
+    set_mla_kv_buffer_mxfp4(
+        cache,
+        torch.tensor([7], dtype=torch.int32, device=device),
+        k_nope,
+        k_rope,
+    )
+    assert (
+        torch.all(cache[7, 0, :256] == 0)
+        and torch.all(cache[7, 0, 256:272] == 127)
+        and torch.all(cache[7, 0, 272:] == 0)
+    )
+
+
 def _decode_reference(qn, qr, idx, kd, sm, mxfp8_q=True):
     """FP32 attention using the production MXFP8 Q quantizer and dequantized KV."""
     R, H, _ = qn.shape
@@ -422,6 +624,44 @@ def test_sparse_mla_prefill_gfx950():
     o, r = out[0, keep].float(), ref_out[keep]
     assert ((o - r).norm() / r.norm()).item() < 4e-3
     torch.testing.assert_close(lse[keep], ref_lse[keep], rtol=0, atol=1e-4)
+
+
+@pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 only")
+@pytest.mark.parametrize("splits", [None, 8])
+def test_sparse_mla_gfx950_reads_rows_past_2gib(splits):
+    """A row past byte 2**31 of the KV pool reads what it reads in a small pool, so
+    the same rows at the top of a >2 GiB pool give bitwise the same output and LSE."""
+    T, H, topk = 24, 12, 1000
+    small, _ = _scaled_fp8_ds_mla_kv(_PREFILL_POOL, seed=7)
+    big_rows = (1 << 31) // 656 + 2 * _PREFILL_POOL
+    big = torch.zeros(big_rows, 1, 656, device=_DEVICE, dtype=torch.uint8)
+    base = big_rows - _PREFILL_POOL
+    big[base:] = small
+    torch.manual_seed(7)
+    q_nope = torch.randn(T, H, _DV, device=_DEVICE, dtype=torch.bfloat16) * 3.0
+    q_rope = torch.randn(T, H, _DR, device=_DEVICE, dtype=torch.bfloat16) * 3.0
+    idx = torch.randint(0, _PREFILL_POOL, (T, topk), device=_DEVICE, dtype=torch.int32)
+    idx[:4, -300:] = -1
+    big_idx = torch.where(idx >= 0, idx + base, idx)
+    sm_scale = (_DV + _DR) ** -0.5
+    assert sparse_mla_prefill_gfx950.supports_sparse_mla_prefill_gfx950(
+        q_nope, q_rope, big, _DV
+    )
+
+    def run(kv, indices):
+        if splits is None:
+            return sparse_mla_prefill_gfx950.sparse_mla_prefill_gfx950(
+                q_nope, q_rope, kv, indices, sm_scale, _DV, return_lse=True
+            )
+        return sparse_mla_prefill_gfx950.sparse_mla_split_gfx950(
+            q_nope, q_rope, kv, indices, sm_scale, splits, _DV, return_lse=True
+        )
+
+    out, lse = run(small, idx)
+    big_out, big_lse = run(big, big_idx)
+    del big
+    assert out.abs().sum() > 0
+    assert torch.equal(out, big_out) and torch.equal(lse, big_lse)
 
 
 @pytest.mark.skipif(not is_gfx95_supported(), reason="gfx950 kernel")
