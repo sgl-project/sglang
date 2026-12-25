@@ -1,5 +1,7 @@
 import unittest
+import unittest.mock
 from array import array
+from contextlib import nullcontext
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -36,8 +38,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
+from sglang.srt.mem_cache.prefill_match import PrefillScan, PrefixMatchMode
 from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.scheduler_test_utils import empty_request_lists
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -261,6 +266,380 @@ class TestRunningReqsHooks(CustomTestCase):
         self.assertIsNone(new_batch)
         self.assertEqual(list(s.waiting_queue), [waiting, victim])
         self.assertEqual(list(s.running_reqs), [other])
+
+
+class _FakeRetryReq(SimpleNamespace):
+    """Hashable duck-typed request (SimpleNamespace defines __eq__ but no hash)."""
+
+    __hash__ = object.__hash__
+
+
+def _prefetch_retry_req(rid, last_match_len=None, prefix_len=0):
+    return _FakeRetryReq(
+        owner_list=None,
+        beam_group=None,
+        input_embeds=None,
+        token_indices_to_pool=None,
+        bidir_prefix_len=-1,
+        lora_id=None,
+        kv=SimpleNamespace(holds_mamba=False, holds_kv=False),
+        init_next_round_input=Mock(),
+        cache_request_handle=(rid, 0),
+        time_stats=MagicMock(),
+        external_prefetch_pending=False,
+        external_prefetch_min_hbm_tokens=0,
+        origin_input_ids=(),
+        storage_prefetch_last_match_len=last_match_len,
+        storage_prefetch_retry_attempts=0,
+        prefix_len=prefix_len,
+        session=None,
+        rid=rid,
+    )
+
+
+class _OneShotAdder(PrefillAdder):
+    """Admits requests whose rid starts with 'admit', blocks 'blocked', skips others."""
+
+    def __init__(self, page_size, tree_cache, allocator, batch, *_, **__):
+        self.running_batch = batch
+        self.memory_budget = SimpleNamespace(has_state_slots=False)
+        self.can_run_list = []
+        self.preempt_list = []
+        self.chunked_req_waits = False
+        self.counted_reqs = []
+        self.new_chunked_req = None
+
+    def budget_state(self):
+        return AddReqResult.CONTINUE
+
+    def should_defer(self, req):
+        return False
+
+    def batch_is_full_after_no_token(self, req):
+        return False
+
+    def add_one_req(self, req, **_):
+        if req.rid.startswith("blocked"):
+            return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.NO_TOKEN)
+        if req.rid.startswith("admit"):
+            self.can_run_list.append(req)
+            self.counted_reqs.append(req)
+            return PrefillOutcome(admitted=True, scan_verdict=AddReqResult.CONTINUE)
+        return PrefillOutcome(admitted=False, scan_verdict=AddReqResult.CONTINUE)
+
+
+def _prefill_retry_scheduler(s):
+    s.device = "cpu"
+    s.grammar_manager = SimpleNamespace(has_waiting_grammars=lambda: False)
+    s.enable_priority_preemption = False
+    s.is_hybrid_swa = False
+    s.min_free_slots_delayer = None
+    s.get_num_allocatable_reqs = lambda *args, **kwargs: 100
+    s.schedule_planner = Mock(
+        bounded_lpm_active=False,
+        calc_priority=lambda waiting, *args, **kwargs: list(waiting),
+        admission_candidates=lambda waiting: iter(waiting),
+        prefill_token_budget=lambda **kwargs: None,
+    )
+    s.disagg_prefill_bootstrap_queue = None
+    s.processed_tokens_counter = 0
+    s.chunked_prefill_size = 8192
+    s.dynamic_chunk_sizer = None
+    s.tp_worker = SimpleNamespace(
+        model_runner=SimpleNamespace(
+            attn_backend=SimpleNamespace(), prefill_aware_swa=False
+        )
+    )
+    s.req_to_token_pool = MagicMock()
+    s.model_config = MagicMock()
+    s.hisparse_coordinator = None
+    s.enable_priority_scheduling = False
+    s.enable_hierarchical_cache = False
+    s.get_prefill_adder_class = lambda: _OneShotAdder
+    s.request_retirer = None
+    s.page_size = 1
+    linker = SimpleNamespace(
+        load_mode="prefetch",
+        prefetches={},
+        prefetch_lookahead=0,
+        prefetch_kv_tokens=lambda: 0,
+    )
+    linker.active_prefetch_count = lambda: sum(
+        1 for st in linker.prefetches.values() if not st.discard
+    )
+    linker.advance_active_prefetch_timeouts = lambda: None
+    linker.stop_displaced_active_prefetches = lambda keep: None
+    s.tree_cache = SimpleNamespace(
+        buffer_pipeline=None,
+        linker=linker,
+        prefetch_stop_policy="best_effort",
+        storage_prefetch_retries=None,
+        check_prefetch_progress=lambda handle: True,
+        pop_prefetch_loaded_span=lambda handle: (0, 0),
+        pop_prefetch_rejected_tokens=lambda handle: 0,
+        prefetch_rejected_tokens_by_reqid={},
+        evictable_size=lambda: 0,
+        _all_reduce_attn_groups=lambda tensor, op: None,
+        ready_to_load_host_cache=lambda: -1,
+        discard_prefill_match=Mock(),
+    )
+    s.tree_cache.prefill_scan = lambda budget, *, num_candidates: nullcontext(
+        PrefillScan(
+            cache=s.tree_cache,
+            mode=PrefixMatchMode.PREFILL,
+            track_state=False,
+            budget=budget,
+        )
+    )
+    s.token_to_kv_pool_allocator = SimpleNamespace(
+        state_slots=None, pools_share_memory=False, available_size=lambda: 1 << 20
+    )
+    s.new_token_ratio_tracker = SimpleNamespace(current=0.0)
+    s.max_prefill_tokens = 1 << 20
+    s.is_mixed_chunk = False
+    s.priority_scheduling_preemption_threshold = 0
+    s.max_prefill_bs = 0
+    s.max_running_requests = 4
+    s.enable_lora = False
+    s.enable_hicache_storage = False
+    s.enable_unified_cache_external_linker = True
+    s.enable_lmcache = False
+    s.truncation_align_size = None
+    s.uocr_runtime = None
+    s.prefill_delayer = SimpleNamespace(coalesce=False)
+    s._set_or_validate_priority = Mock(return_value=True)
+    s._abort_on_queued_limit = Mock(return_value=False)
+    s.prefill_admission_no_token = False
+    s.max_total_num_tokens = 1 << 20
+    s._prefetch_kvcache = Mock()
+    s._maybe_log_schedule_decision = Mock()
+    s._coalesce_pending_tokens = Mock(return_value=0)
+    s.has_bootstrapped_parked_chunk = Mock(return_value=False)
+    s.invariant_checker = MagicMock()
+    s.spec_algorithm = SpeculativeAlgorithm.NONE
+    s.sampling_params_pool = SimpleNamespace(admit=Mock())
+    s.load_inquirer = MagicMock()
+    return s
+
+
+class TestExternalPrefetchRetryOrdering(CustomTestCase):
+    """The eviction re-prefetch must not allocate HBM mid-admission-loop."""
+
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+
+    def _row_limited_scheduler(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        s.req_to_token_pool.available_size.return_value = 0
+        s.beam_coordinator = SimpleNamespace(
+            pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
+        )
+        s.get_admission_cap = lambda: 4
+        del s.get_num_allocatable_reqs  # Use the scheduler's real row budget.
+        return s
+
+    def test_deferred_held_row_beyond_ordinary_window_reaches_admission(self):
+        s = self._row_limited_scheduler()
+        held = _prefetch_retry_req("held")
+        held.kv.holds_kv = True
+        held.external_prefetch_pending = True
+        move(
+            [_prefetch_retry_req("first"), _prefetch_retry_req("second"), held],
+            s.waiting_queue,
+        )
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        s._prefetch_kvcache.assert_called_once_with(held)
+        self.assertFalse(held.external_prefetch_pending)
+        held.init_next_round_input.assert_called_once()
+
+    def test_free_row_preserves_ordinary_prefetch_head(self):
+        s = self._row_limited_scheduler()
+        s.req_to_token_pool.available_size.return_value = 1
+        s.tree_cache.linker.prefetch_lookahead = 1
+        first = _prefetch_retry_req("first")
+        held = _prefetch_retry_req("held")
+        held.kv.holds_kv = True
+        first.external_prefetch_pending = held.external_prefetch_pending = True
+        move([first, held], s.waiting_queue)
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        s._prefetch_kvcache.assert_called_once_with(first)
+        self.assertTrue(held.external_prefetch_pending)
+
+    def test_no_token_window_keeps_first_ranked_actual_borrower(self):
+        s = self._row_limited_scheduler()
+        s.prefill_admission_no_token = True
+        stale = _prefetch_retry_req("no-parked-row")
+        borrower = _prefetch_retry_req("borrower")
+        held = _prefetch_retry_req("held")
+        stale.session = borrower.session = SimpleNamespace(streaming=True)
+        held.kv.holds_kv = True
+        borrower.external_prefetch_pending = held.external_prefetch_pending = True
+        s.tree_cache = Mock(spec=UnifiedRadixCache, **vars(s.tree_cache))
+        s.tree_cache.session = SimpleNamespace(will_lend_record=lambda r: r is borrower)
+        move([held, borrower, stale], s.waiting_queue)
+        s.schedule_planner.calc_priority = Mock(return_value=[stale, borrower, held])
+        linker = s.tree_cache.linker
+        linker.prefetches[stale.cache_request_handle] = SimpleNamespace(discard=False)
+        linker.stop_displaced_active_prefetches = Mock(
+            side_effect=lambda keep: linker.prefetches.clear()
+        )
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        linker.stop_displaced_active_prefetches.assert_called_once_with(
+            {borrower.cache_request_handle}
+        )
+        s._prefetch_kvcache.assert_called_once_with(borrower)
+        self.assertTrue(held.external_prefetch_pending)
+
+    def test_retry_dispatch_fires_when_nothing_is_admitted(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        retry = _prefetch_retry_req("retry-x", last_match_len=100, prefix_len=50)
+        move([retry], s.waiting_queue)
+        running_batch = ScheduleBatch(reqs=[])
+
+        new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertIsNone(new_batch)
+        s._prefetch_kvcache.assert_called_once_with(retry)
+
+    def test_uncovered_streaming_media_aborts_before_prefetch_retry(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        s.server_args = SimpleNamespace(enable_streaming_session=True)
+        s._abort_unavailable = Mock()
+        invalid = _prefetch_retry_req("invalid", last_match_len=15, prefix_len=4)
+        invalid.multimodal_inputs = SimpleNamespace(released_mm_before_pos=8)
+        retry = _prefetch_retry_req("retry", last_match_len=15, prefix_len=4)
+        move([invalid, retry], s.waiting_queue)
+
+        s._get_new_batch_prefill_raw(None, ScheduleBatch(reqs=[]))
+
+        s._abort_unavailable.assert_called_once()
+        self.assertIs(s._abort_unavailable.call_args.args[0], invalid)
+        s._prefetch_kvcache.assert_called_once_with(retry)
+
+    def test_retry_dispatch_waits_until_after_prepare_for_extend(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        admit = _prefetch_retry_req("admit-me")
+        retry = _prefetch_retry_req("retry-y", last_match_len=100, prefix_len=50)
+        move([admit, retry], s.waiting_queue)
+        running_batch = ScheduleBatch(reqs=[])
+
+        order = []
+        s._prefetch_kvcache = Mock(side_effect=lambda req: order.append("prefetch"))
+        batch = MagicMock()
+        batch.reqs = [admit]
+        batch.prepare_for_extend = Mock(side_effect=lambda: order.append("prepare"))
+        with (
+            unittest.mock.patch.object(ScheduleBatch, "init_new", return_value=batch),
+            unittest.mock.patch(
+                "sglang.srt.managers.scheduler.PrefillStats.from_adder",
+                return_value=None,
+            ),
+        ):
+            new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertIsNotNone(new_batch)
+        s._prefetch_kvcache.assert_called_once_with(retry)
+        self.assertEqual(order, ["prepare", "prefetch"])
+
+    def test_rejected_prefetch_rearms_behind_hbm_gate(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        retry = _prefetch_retry_req("rej-1", last_match_len=None, prefix_len=0)
+        move([retry], s.waiting_queue)
+        s.tree_cache.pop_prefetch_rejected_tokens = lambda handle: 500
+        running_batch = ScheduleBatch(reqs=[])
+
+        new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertIsNone(new_batch)
+        self.assertTrue(retry.external_prefetch_pending)
+        self.assertEqual(retry.external_prefetch_min_hbm_tokens, 500)
+        self.assertEqual(retry.storage_prefetch_retry_attempts, 1)
+        self.assertTrue(s.prefill_admission_no_token)
+        s._prefetch_kvcache.assert_not_called()
+
+    def test_rejected_prefetch_fallthrough_after_retry_cap(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        retry = _prefetch_retry_req("rej-2", last_match_len=None, prefix_len=0)
+        retry.storage_prefetch_retry_attempts = 4
+        move([retry], s.waiting_queue)
+        s.tree_cache.pop_prefetch_rejected_tokens = lambda handle: 500
+        running_batch = ScheduleBatch(reqs=[])
+
+        s._get_new_batch_prefill_raw(None, running_batch)
+
+        # Retry cap reached: no re-arm, admission proceeds without the prefetch.
+        self.assertFalse(retry.external_prefetch_pending)
+        self.assertEqual(retry.external_prefetch_min_hbm_tokens, 0)
+        self.assertFalse(s.prefill_admission_no_token)
+
+    def test_rearmed_pending_break_keeps_no_token_flag(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        retry = _prefetch_retry_req("rej-3", last_match_len=None, prefix_len=0)
+        retry.external_prefetch_pending = True
+        retry.external_prefetch_min_hbm_tokens = 500
+        move([retry], s.waiting_queue)
+        # A full prefetch window keeps the trigger from firing (and clearing)
+        # the re-armed request before admission breaks on it.
+        for i in range(6):
+            s.tree_cache.linker.prefetches[("inflight", i)] = SimpleNamespace(
+                discard=False
+            )
+        running_batch = ScheduleBatch(reqs=[])
+
+        s._get_new_batch_prefill_raw(None, running_batch)
+
+        # The admission break on a re-armed pending request must re-assert
+        # NO_TOKEN so the next tick's arrivals stay behind the HBM gate.
+        self.assertTrue(s.prefill_admission_no_token)
+
+    def test_no_token_rearms_retry_instead_of_firing(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        retry = _prefetch_retry_req("retry-z", last_match_len=100, prefix_len=50)
+        blocked = _prefetch_retry_req("blocked-1")
+        move([retry, blocked], s.waiting_queue)
+        running_batch = ScheduleBatch(reqs=[])
+
+        new_batch, _ = s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertIsNone(new_batch)
+        # NO_TOKEN during the pass re-arms the retry behind the gate instead
+        # of prefetching into a full HBM.
+        self.assertTrue(s.prefill_admission_no_token)
+        self.assertTrue(retry.external_prefetch_pending)
+        s._prefetch_kvcache.assert_not_called()
+
+    def test_disabled_lookahead_does_not_rearm_rejected_prefetch(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        retry = _prefetch_retry_req("rej-disabled", last_match_len=None, prefix_len=0)
+        move([retry], s.waiting_queue)
+        s.tree_cache.pop_prefetch_rejected_tokens = lambda handle: 500
+        s.tree_cache.linker.prefetch_lookahead = -1
+        running_batch = ScheduleBatch(reqs=[])
+
+        s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertFalse(retry.external_prefetch_pending)
+        self.assertEqual(retry.external_prefetch_min_hbm_tokens, 0)
+
+    def test_disabled_lookahead_does_not_rearm_retry_on_no_token(self):
+        s = _prefill_retry_scheduler(_scheduler())
+        retry = _prefetch_retry_req("retry-disabled", last_match_len=100, prefix_len=50)
+        blocked = _prefetch_retry_req("blocked-disabled")
+        move([retry, blocked], s.waiting_queue)
+        s.tree_cache.linker.prefetch_lookahead = -1
+        running_batch = ScheduleBatch(reqs=[])
+
+        s._get_new_batch_prefill_raw(None, running_batch)
+
+        self.assertFalse(retry.external_prefetch_pending)
+        s._prefetch_kvcache.assert_called_once_with(retry)
 
 
 def _trigger_fake(waiting, room=None, evictable=0, running=1, reduce=None):
