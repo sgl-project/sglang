@@ -120,6 +120,15 @@ class TestSmallMFp8PrebuiltGfx942(CustomTestCase):
                 ref = _default(q, wq, ws, xs)
                 self.assertTrue(torch.equal(_linear(q, wq, ws, xs), ref), tag)
 
+    def test_one_row_of_a_wider_tensor(self):
+        # a direct call with a contiguous row whose row stride is not K
+        wq, ws = _w(3072, 1536)
+        x = _x(1, 2176, "randn")[:, :1536]
+        self.assertEqual(x.stride(0), 2176)
+        out = B.try_smallm_fp8_bs_linear(x, wq, ws)
+        self.assertIsNotNone(out)
+        self.assertTrue(torch.equal(out, _default(x.clone(), wq, ws)))
+
     def test_graph_replay(self):
         for n, k in ((4096, 4096), (7168, 2048), (2560, 4096)):
             wq, ws = _w(n, k)

@@ -679,8 +679,7 @@ def try_prebuilt(x, WQ, w_scale, x_scale=None):
                 and x_scale.device == x.device
             )
         )
-        and x.stride(1) == 1
-        and x.stride(0) == K
+        and x.is_contiguous()
         and x.data_ptr() % 16 == 0
         and WQ.dtype == torch.float8_e4m3fnuz
         and WQ.shape[1] == K
