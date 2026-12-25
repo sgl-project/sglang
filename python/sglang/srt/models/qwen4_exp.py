@@ -148,14 +148,9 @@ if _is_npu:
         fused_sigmoid_mul as npu_fused_sigmoid_mul,
     )
     from sgl_kernel_npu.operators.mamba import short_conv as ple_short_conv
-
-    try:
-        from sgl_kernel_npu.operators.quant import (
-            fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
-        )
-    except ImportError:
-        # Older sgl-kernel-npu wheels lack compressed KV fake quantization.
-        npu_fake_quant_compressed_kv = None
+    from sgl_kernel_npu.operators.quant import (
+        fake_quant_compressed_kv as npu_fake_quant_compressed_kv,
+    )
 
 # Decode/verify-sized batches only: at prefill sizes both chains are compute
 # bound and serializing them on one stream is faster than contending.
@@ -2335,7 +2330,7 @@ class Qwen4ExpAttentionDecoderLayer(
             output, _ = self.o_proj(q.new_zeros(q.shape[0], self.q_size))
             return output
         if self.kv_fp4_quant:
-            if _is_npu and npu_fake_quant_compressed_kv is not None:
+            if _is_npu:
                 # One launch, with independent E4M3 scales for K and V.
                 k, v = npu_fake_quant_compressed_kv(k, v)
             else:
