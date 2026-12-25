@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
 from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
@@ -48,7 +48,7 @@ CASES = {
         lambda rs: {"_draft_worker": _eagle_draft(rs)},
         [("draft", 0)],
     ),
-    # reuses the target KV but owns its weights, unlike _draft_model_runners()
+    # reuses the target KV but owns its weights, unlike draft_model_runners()
     "frozen_kv_mtp": (
         FrozenKVMTPWorkerV2,
         lambda rs: {

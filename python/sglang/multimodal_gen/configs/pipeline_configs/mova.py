@@ -13,14 +13,13 @@ from PIL import Image
 from sglang.multimodal_gen.configs.models.dits import MOVAAudioConfig, MOVAVideoConfig
 from sglang.multimodal_gen.configs.models.encoders import T5Config
 from sglang.multimodal_gen.configs.models.vaes import DacVAEConfig, WanVAEConfig
-from sglang.multimodal_gen.configs.pipeline_configs.base import (
-    ModelTaskType,
-    PipelineConfig,
-)
+from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
 from sglang.multimodal_gen.configs.pipeline_configs.model_deployment_config import (
     ModelDeploymentConfig,
 )
 from sglang.multimodal_gen.configs.pipeline_configs.wan import t5_postprocess_text
+from sglang.multimodal_gen.configs.task_type import ModelTaskType
+from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -49,7 +48,6 @@ class MOVAPipelineConfig(PipelineConfig):
     )
 
     # MOVA specific
-    audio_vae_type: str = "dac"
     boundary_ratio: float | None = 0.9
 
     # temporal alignment: MOVA expects (num_frames - 1) % 4 == 0
@@ -136,7 +134,8 @@ class MOVAPipelineConfig(PipelineConfig):
         self, image, target_width, target_height, _vae_image_processor
     ):
         image = self._center_crop_and_resize(image, target_height, target_width)
-        return image, (target_width, target_height)
+        # ImageVAEEncodingStage takes condition tensors as [-1, 1]
+        return image * 2.0 - 1.0, (target_width, target_height)
 
     def prepare_latent_shape(self, batch, batch_size, num_frames):
         spatial = self.vae_config.arch_config.spatial_compression_ratio
@@ -175,6 +174,8 @@ class MOVA360PConfig(MOVAPipelineConfig):
     """Configuration for MOVA 360P (text+image -> video+audio) pipelines."""
 
     max_area: int = 352 * 640
+    # Avoid the cost of overlapping Wan VAE tiles on Ascend at 360p.
+    vae_tiling: bool = field(default_factory=lambda: not current_platform.is_npu())
 
 
 @dataclass

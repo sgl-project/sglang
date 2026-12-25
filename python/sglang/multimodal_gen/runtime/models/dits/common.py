@@ -2,15 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import torch
+from torch import nn
 
-from sglang.multimodal_gen.runtime.layers.quantization.convrot_int8_jit import (
+from sglang.kernels.ops import diffusion as diffusion_ops
+from sglang.kernels.ops.diffusion import BitExactFusionGate
+from sglang.kernels.ops.diffusion.layout.head_group_copy_triton import (
+    contiguous_strided_rows,
+)
+from sglang.multimodal_gen.runtime.layers.quantization.convrot.jit import (
     apply_convrot_int8_shared_input,
     convrot_int8_shares_input,
 )
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+
+logger = init_logger(__name__)
 
 
 def modulate(
@@ -26,6 +35,39 @@ def modulate(
     if scale is None:
         return x + shift.unsqueeze(1)  # type: ignore[union-attr]
     return x * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)
+
+
+def layernorm_modulate_bitexact(
+    gate: BitExactFusionGate,
+    norm: nn.Module,
+    x: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    reference: Callable[[], torch.Tensor],
+    *,
+    sig: Any = None,
+) -> torch.Tensor:
+    """Single-kernel ``LN(x) * (1 + scale) + shift`` for an affine-free LayerNorm.
+
+    ``scale`` / ``shift`` are the ``(B, D)`` modulation rows and ``reference``
+    is the model's eager chain. The kernel replicates the BF16 aten LayerNorm
+    reduction, so ``gate`` verifies it against ``reference`` per its mode.
+    """
+    if not (
+        x.is_cuda
+        and diffusion_ops.is_plain_layer_norm(norm, x.shape[-1])
+        and diffusion_ops.can_use_fused_layernorm_modulate(x.dtype, x.shape[-1])
+    ):
+        return reference()
+    # The raw launch skips the custom-op dispatch, which compile tracing needs.
+    kernel = (
+        diffusion_ops.fused_layernorm_modulate
+        if torch.compiler.is_compiling()
+        else diffusion_ops.fused_layernorm_modulate_raw
+    )
+    return gate.run(
+        lambda: kernel(x, scale, shift, norm.eps), reference, sig=sig, logger=logger
+    )
 
 
 def _project_shared_input(
@@ -65,7 +107,9 @@ def get_qkv_projections(
         qkv, _ = attn.to_qkv(hidden_states)
         query, key, value = qkv.chunk(3, dim=-1)
         if make_contiguous:
-            query, key, value = [t.contiguous() for t in (query, key, value)]
+            query, key, value = [
+                contiguous_strided_rows(t) for t in (query, key, value)
+            ]
     else:
         query, key, value = _project_shared_input(
             x=hidden_states, layers=(attn.to_q, attn.to_k, attn.to_v)
@@ -78,7 +122,8 @@ def get_qkv_projections(
             encoder_query, encoder_key, encoder_value = added_qkv.chunk(3, dim=-1)
             if make_contiguous:
                 encoder_query, encoder_key, encoder_value = [
-                    t.contiguous() for t in (encoder_query, encoder_key, encoder_value)
+                    contiguous_strided_rows(t)
+                    for t in (encoder_query, encoder_key, encoder_value)
                 ]
         else:
             encoder_query, encoder_key, encoder_value = _project_shared_input(

@@ -39,11 +39,12 @@ from sglang.srt.entrypoints.openai.protocol import (
 )
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.srt.entrypoints.openai.serving_completions import OpenAIServingCompletion
+from sglang.srt.hf_transformers import get_tokenizer
+from sglang.srt.hf_transformers.common import get_context_length
 from sglang.srt.managers.io_struct import GenerateReqInput
+from sglang.srt.parser.template_manager import TemplateManager
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
-from sglang.srt.utils.hf_transformers.common import get_context_length
-from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures/openai_parity"
 HANDLERS = {
@@ -58,6 +59,8 @@ UNREAD_META = {
     "num_retractions",
     "dp_rank",
 }
+# What each `/generate` stream frame repeats in full; fixtures keep only what a frame adds.
+GROWING = {"text", "output_ids", "output_token_logprobs", "output_top_logprobs"}
 # The bare request of each endpoint; cases keep only the sampling params they change.
 BARE_REQUESTS = {
     "completions": {"prompt": "x"},
@@ -107,6 +110,45 @@ def trim_meta(output):
     return output
 
 
+def frame_delta(prev, frame):
+    """`frame` as stored: `index`, what it appends to `GROWING` and the keys that changed."""
+    delta = {}
+    for key, value in frame.items():
+        if key in GROWING:
+            delta[key] = value[len(prev[key]) :]
+        elif key == "meta_info":
+            delta[key] = frame_delta(prev[key], value)
+        elif key == "index" or prev.get(key) != value:
+            delta[key] = value
+    assert frame_merge(prev, delta) == frame
+    return delta
+
+
+def frame_merge(prev, delta):
+    frame = dict(prev)
+    for key, value in delta.items():
+        if key in GROWING:
+            frame[key] = prev[key] + value
+        elif key == "meta_info":
+            frame[key] = frame_merge(prev[key], value)
+        else:
+            frame[key] = value
+    return frame
+
+
+def stream_frames(frames, store):
+    """Each choice's stream frames as stored (`store`) or as the engine sent them."""
+    last, out = {}, []
+    for frame in frames:
+        prev = last.get(frame.get("index"))
+        if prev is not None and "meta_info" in frame:
+            out.append(frame_delta(prev, frame) if store else frame_merge(prev, frame))
+        else:
+            out.append(frame)
+        last[frame.get("index")] = frame if store else out[-1]
+    return out
+
+
 def record_frames(engine_url, body):
     response = requests.post(
         f"{engine_url}/generate", json=body, stream=body.get("stream")
@@ -117,7 +159,9 @@ def record_frames(engine_url, body):
     for line in response.iter_lines(decode_unicode=True):
         if line.startswith("data: ") and line != "data: [DONE]":
             frames.append(json.loads(line[len("data: ") :]))
-    return {"status": 200, "frames": frames}
+    # Unread keys can appear in one frame only, which deltas cannot express.
+    trim_meta({"frames": frames})
+    return {"status": 200, "frames": stream_frames(frames, store=True)}
 
 
 def replay(output):
@@ -137,7 +181,7 @@ def replay(output):
                 raise ValueError(body["error"]["message"])
             yield internal(json.loads(json.dumps(body)))
             return
-        for frame in json.loads(json.dumps(output["frames"])):
+        for frame in json.loads(json.dumps(stream_frames(output["frames"], False))):
             if "error" in frame:
                 raise ValueError(frame["error"]["message"])
             yield internal(frame)
@@ -145,11 +189,16 @@ def replay(output):
     return generate_request
 
 
+def event_json(event):
+    data = event.removeprefix("data: ").strip()
+    return data if data == "[DONE]" else json.loads(data)
+
+
 async def openai_response(handler, request, raw_request):
     response = await handler.handle_request(request, raw_request)
     if isinstance(response, StreamingResponse):
         events = [chunk async for chunk in response.body_iterator]
-        return {"events": events}
+        return {"events": [event_json(event) for event in events]}
     if isinstance(response, Response):
         return {"status": response.status_code, "body": json.loads(response.body)}
     return {"status": 200, "body": jsonable_encoder(response)}
@@ -164,9 +213,11 @@ def lower(case, settings, model):
     tokenizer_manager = SimpleNamespace(
         tokenizer=model.tokenizer,
         server_args=server_args,
+        served_model_name=server_args.served_model_name,
         model_path=model.path,
         model_config=SimpleNamespace(
             hf_config=model.hf_config,
+            vocab_size=model.text_config.vocab_size,
             is_multimodal=False,
             get_default_sampling_params=lambda: model.sampling_defaults,
         ),
@@ -175,7 +226,7 @@ def lower(case, settings, model):
         create_abort_task=lambda obj: None,
     )
     # A checkpoint without a Jinja template, as DeepSeek-V4's.
-    template_manager = SimpleNamespace(
+    template_manager = model.template_manager or SimpleNamespace(
         completion_template_name=settings.get("completion_template"),
         chat_template_name=None,
         jinja_template_content_format="string",
@@ -217,14 +268,57 @@ def run_case(case, settings, model, engine_url, defaults, sampling_defaults):
     return recorded
 
 
+def keep_volatile(new, old):
+    """`new`, with the `created` times and `call_` ids of `old`, its previous
+    recording, where they line up, so a rerun changes only what Python changed.
+    """
+    if isinstance(new, dict) and isinstance(old, dict):
+        kept = {}
+        for key, value in new.items():
+            previous = old.get(key)
+            volatile = key == "created" or (
+                key == "id"
+                and str(value).startswith("call_")
+                and str(previous).startswith("call_")
+            )
+            kept[key] = (
+                previous if volatile and key in old else keep_volatile(value, previous)
+            )
+        return kept
+    if isinstance(new, list) and isinstance(old, list):
+        return [keep_volatile(n, o) for n, o in zip(new, old)] + new[len(old) :]
+    return new
+
+
+def load_template_manager(path, tokenizer, hf_config):
+    """The server's `TemplateManager` for a checkpoint with a Jinja template."""
+    if not tokenizer.chat_template:
+        return None
+    manager = TemplateManager()
+    # `load_chat_template` reads the config to pick a Python chat template.
+    owner = SimpleNamespace(
+        tokenizer=tokenizer,
+        processor=None,
+        model_config=SimpleNamespace(hf_config=hf_config),
+    )
+    manager.load_chat_template(owner, None, path)
+    return manager
+
+
 def load_model(path):
     config = json.loads(Path(path, "config.json").read_text())
-    generation = json.loads(Path(path, "generation_config.json").read_text())
+    generation_file = Path(path, "generation_config.json")
+    generation = (
+        json.loads(generation_file.read_text()) if generation_file.exists() else {}
+    )
     keys = ("repetition_penalty", "temperature", "top_k", "top_p", "min_p")
+    tokenizer = get_tokenizer(path, trust_remote_code=True)
+    hf_config = SimpleNamespace(**config, to_dict=lambda: config)
     return SimpleNamespace(
         path=path,
-        tokenizer=get_tokenizer(path, trust_remote_code=True),
-        hf_config=SimpleNamespace(**config, to_dict=lambda: config),
+        tokenizer=tokenizer,
+        template_manager=load_template_manager(path, tokenizer, hf_config),
+        hf_config=hf_config,
         text_config=SimpleNamespace(**config.get("text_config", config)),
         sampling_defaults={
             k: generation[k] for k in keys if generation.get(k) is not None
@@ -239,11 +333,29 @@ def generate(path, model, engine_url):
         "context_length": get_context_length(model.text_config),
         "generation_config": model.sampling_defaults,
     }
+    config = model.template_manager and model.template_manager.reasoning_config
+    if config is not None and config.special_case == "always":
+        fixture["chat_model"]["always_thinks"] = True
+    elif (
+        config is not None
+        and config.toggle_param
+        and config.default_enabled is not None
+    ):
+        fixture["chat_model"]["reasoning_toggle"] = {
+            "toggle_param": config.toggle_param,
+            "default_enabled": config.default_enabled,
+        }
     defaults = generate_defaults()
     fixture["generate_defaults"] = {
         name: value for name, value in defaults.items() if name not in SKIPPED_FIELDS
     }
     settings = fixture.get("settings", {})
+    # The encoder SGLang renders with; its OpenAI layer special-cases `kimi_k3`.
+    handler = lower(
+        {"endpoint": "chat", "request": BARE_REQUESTS["chat"]}, settings, model
+    )[0]
+    if handler.chat_encoding_spec is not None:
+        fixture["chat_model"]["chat_encoding_spec"] = handler.chat_encoding_spec
     fixture["sampling_defaults"] = {
         endpoint: lower({"endpoint": endpoint, "request": bare}, settings, model)[
             2
@@ -254,9 +366,12 @@ def generate(path, model, engine_url):
         if case.get("unsupported"):
             continue
         sampling_defaults = fixture["sampling_defaults"][case["endpoint"]]
-        case.update(
-            run_case(case, settings, model, engine_url, defaults, sampling_defaults)
+        recorded = run_case(
+            case, settings, model, engine_url, defaults, sampling_defaults
         )
+        if "openai" in recorded:
+            recorded["openai"] = keep_volatile(recorded["openai"], case.get("openai"))
+        case.update(recorded)
         print(f"{path.name}: {case['name']}", file=sys.stderr)
     path.write_text(dump(fixture))
 

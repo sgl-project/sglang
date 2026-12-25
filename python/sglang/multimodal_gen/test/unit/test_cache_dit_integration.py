@@ -2,6 +2,7 @@ import importlib
 import importlib.util
 import subprocess
 import sys
+import textwrap
 import types
 import unittest
 from pathlib import Path
@@ -61,7 +62,16 @@ def _install_cache_dit_stub():
     cache_dit.disable_cache = disable_cache
     cache_dit.refresh_context = refresh_context
     cache_dit.steps_mask = steps_mask
-    cache_dit.BlockAdapter = types.SimpleNamespace
+
+    class _FakePipe:
+        pass
+
+    class _FakeBlockAdapter(types.SimpleNamespace):
+        def __init__(self, **kwargs):
+            kwargs.setdefault("pipe", _FakePipe())
+            super().__init__(**kwargs)
+
+    cache_dit.BlockAdapter = _FakeBlockAdapter
     cache_dit.DBCacheConfig = _FakeDBCacheConfig
     cache_dit.ForwardPattern = _FakeForwardPattern
     cache_dit.ParamsModifier = object
@@ -78,6 +88,10 @@ def _install_cache_dit_stub():
         @classmethod
         def is_supported(cls, _transformer):
             return cls.supported
+
+        @classmethod
+        def get_adapter(cls, pipe_or_module, **_kwargs):
+            return _FakeBlockAdapter(transformer=pipe_or_module)
 
     block_adapters.BlockAdapterRegister = _FakeBlockAdapterRegister
     cache_dit.BlockAdapterRegister = _FakeBlockAdapterRegister
@@ -117,6 +131,7 @@ def _install_sglang_dependency_stubs():
     parallel_state.get_ring_parallel_world_size = lambda: 1
     parallel_state.get_tp_world_size = lambda: 1
     parallel_state.get_ulysses_parallel_world_size = lambda: 1
+    parallel_state.get_classifier_free_guidance_world_size = lambda: 1
     parallel_state.get_dit_group = lambda: None
 
     class _FakeLogger:
@@ -127,6 +142,12 @@ def _install_sglang_dependency_stubs():
             pass
 
     logging_utils.init_logger = lambda _name: _FakeLogger()
+    adaptive_rdt = types.ModuleType("sglang.multimodal_gen.runtime.cache.adaptive_rdt")
+    adaptive_rdt.AdaptiveRDT = Mock()
+    environ = types.ModuleType("sglang.srt.environ")
+    environ.envs = types.SimpleNamespace(
+        SGLANG_CACHE_DIT_ADAPTIVE_RDT=types.SimpleNamespace(get=lambda: False)
+    )
 
     return {
         "sglang": sglang,
@@ -136,6 +157,8 @@ def _install_sglang_dependency_stubs():
         "sglang.multimodal_gen.runtime.distributed.parallel_state": parallel_state,
         "sglang.multimodal_gen.runtime.utils": utils,
         "sglang.multimodal_gen.runtime.utils.logging_utils": logging_utils,
+        adaptive_rdt.__name__: adaptive_rdt,
+        environ.__name__: environ,
     }
 
 
@@ -396,6 +419,7 @@ class TestBuildCustomBlockAdapter(unittest.TestCase):
             ("ErnieImageTransformer2DModel", "layers"),
             ("MingImageTransformer2DModel", "layers"),
             ("AnimaTransformer3DModel", "transformer_blocks"),
+            ("Flux3ImageDiT", "single_blocks"),
         ):
             with self.subTest(class_name=class_name):
                 transformer = type(class_name, (), {blocks_attr: blocks})()
@@ -421,6 +445,22 @@ class TestBuildCustomBlockAdapter(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             module._build_custom_block_adapter(transformer)
+
+    def test_cache_config_has_separate_cfg_follows_runtime(self):
+        for has_separate_cfg in (False, True):
+            with self.subTest(has_separate_cfg=has_separate_cfg):
+                module = _import_module_with_stub()
+                transformer = _make_transformer("QwenImageTransformer2DModel")
+                config = module.CacheDitConfig(enabled=True, num_inference_steps=8)
+
+                module.enable_cache_on_transformer(
+                    transformer, config, has_separate_cfg=has_separate_cfg
+                )
+
+                cache_config = module.cache_dit.enable_calls[0]["cache_config"]
+                self.assertIs(
+                    cache_config.kwargs["enable_separate_cfg"], has_separate_cfg
+                )
 
     def test_has_separate_cfg_follows_runtime(self):
         # No model pins the mode; has_separate_cfg always follows the run's CFG mode
@@ -456,6 +496,28 @@ class TestBuildCustomBlockAdapter(unittest.TestCase):
         self.assertEqual(adapter.forward_pattern, "Pattern_3")
         self.assertFalse(adapter.has_separate_cfg)
 
+    def test_joint_cfg_decision_syncs_cfg_parallel_ranks(self):
+        """A CFG pair batched into one forward decides once on one device; under
+        CFG parallelism its ranks must vote together, while separate-CFG models
+        keep their peers independent."""
+        module = _import_module_with_stub()
+        config = module.CacheDitConfig(enabled=True, num_inference_steps=6)
+        dit_group = object()
+        module.get_dit_group = lambda: dit_group
+        module.get_classifier_free_guidance_world_size = lambda: 2
+        for joint, expected in ((True, dit_group), (False, None)):
+            with self.subTest(joint=joint):
+                transformer = _make_transformer("Flux3ImageDiT")
+                transformer.single_blocks = ["block_0"]
+                transformer._context_manager = types.SimpleNamespace()
+                module.enable_cache_on_transformer(
+                    transformer, config, joint_cfg_decision=joint
+                )
+                self.assertIs(
+                    getattr(transformer._context_manager, "_sglang_tp_sp_group", None),
+                    expected,
+                )
+
     def test_native_qwen21_adapter_overrides_generic_family_match(self):
         module = _import_module_with_stub()
         module.BlockAdapterRegister.supported = True
@@ -485,6 +547,29 @@ class TestBuildCustomBlockAdapter(unittest.TestCase):
         self.assertIs(module.disable_cache_on_transformer(transformer), transformer)
         self.assertEqual(module.cache_dit.disable_calls, [adapter])
         self.assertFalse(hasattr(transformer, "_sglang_cache_dit_adapter"))
+
+    def test_dual_cache_releases_the_normalized_pipeline_owner(self):
+        module = _import_module_with_stub()
+        module.ParamsModifier = types.SimpleNamespace
+        primary = _make_transformer("WanTransformer3DModel")
+        secondary = _make_transformer("WanTransformer3DModel")
+        primary.blocks = ["block_0"]
+        secondary.blocks = ["block_0"]
+        config = module.CacheDitConfig(enabled=True, num_inference_steps=6)
+        normalized_adapter = types.SimpleNamespace(pipe=object())
+        enable = module.cache_dit.enable_cache
+
+        def enable_and_return_normalized_adapter(target, **kwargs):
+            enable(target, **kwargs)
+            return normalized_adapter
+
+        module.cache_dit.enable_cache = enable_and_return_normalized_adapter
+        module.enable_cache_on_dual_transformer(primary, secondary, config, config)
+
+        self.assertIs(primary._sglang_cache_dit_adapter, normalized_adapter)
+        module.disable_cache_on_transformer(primary)
+        self.assertEqual(module.cache_dit.disable_calls, [normalized_adapter])
+        self.assertFalse(hasattr(primary, "_sglang_cache_dit_adapter"))
 
 
 class TestCalibratorSelection(unittest.TestCase):
@@ -545,6 +630,30 @@ class TestCalibratorSelection(unittest.TestCase):
             )
         self.assertEqual(module.cache_dit.enable_calls, [])
 
+    def test_dual_transformer_has_separate_cfg_follows_runtime(self):
+        """Under CFG parallel each rank makes one Wan2.2 call per step;
+        cache-dit must not pair consecutive calls as cond/uncond."""
+        for runtime_flag in (True, False):
+            with self.subTest(has_separate_cfg=runtime_flag):
+                module = _import_module_with_stub()
+                module.ParamsModifier = types.SimpleNamespace
+                transformer = _make_transformer("AnyModel")
+                transformer.blocks = ["block_0"]
+                transformer_2 = _make_transformer("AnyModel")
+                transformer_2.blocks = ["block_0"]
+
+                module.enable_cache_on_dual_transformer(
+                    transformer,
+                    transformer_2,
+                    self._config(module),
+                    self._config(module),
+                    model_name="wan2.2",
+                    has_separate_cfg=runtime_flag,
+                )
+
+                adapter = module.cache_dit.enable_calls[0]["target"]
+                self.assertEqual(adapter.has_separate_cfg, runtime_flag)
+
 
 class TestCacheDitLegacyFallback(unittest.TestCase):
     """cache-dit < 1.5.0 (CI base jobs ship 1.3.0): fallback import + DMD guard."""
@@ -587,14 +696,14 @@ class TestCacheDitLegacyFallback(unittest.TestCase):
         )
 
 
+@unittest.skipIf(
+    importlib.util.find_spec("cache_dit") is None, "cache_dit is not installed"
+)
 class TestCacheDitRealPackageBoundary(unittest.TestCase):
     """Real installed cache-dit, no stubs: catches stub/package drift — the
     CI base jobs import this chain with cache-dit 1.3.0 while the diffusion
     unit lane installs 1.5.1."""
 
-    @unittest.skipIf(
-        importlib.util.find_spec("cache_dit") is None, "cache_dit is not installed"
-    )
     def test_import_chain_matches_installed_package(self):
         script = (
             "import cache_dit\n"
@@ -619,6 +728,80 @@ class TestCacheDitRealPackageBoundary(unittest.TestCase):
             "DMDCalibratorConfig binding mismatch vs installed package",
         )
         self.assertEqual(reexport_ok, "True")
+
+    def test_mounts_do_not_block_each_other(self):
+        """Each mount replaces any earlier mount of its transformers, a release
+        restores the native forward, and no mount or failed mount blocks another."""
+        script = textwrap.dedent(
+            """
+            from unittest import TestCase, mock
+
+            import torch
+
+            from sglang.multimodal_gen.runtime.cache import cache_dit_integration as cdi
+
+            class ZImageTransformer2DModel(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.layers = torch.nn.ModuleList(
+                        torch.nn.Linear(8, 8) for _ in range(3)
+                    )
+
+                def forward(self, x):
+                    for layer in self.layers:
+                        x = layer(x)
+                    return x
+
+            config = cdi.CacheDitConfig(enabled=True, num_inference_steps=4)
+            x = torch.randn(1, 4, 8)
+            a, b = ZImageTransformer2DModel(), ZImageTransformer2DModel()
+
+            def assert_live(t, *rest):
+                live = t._sglang_cache_dit_adapter.pipe._context_manager
+                for module in (t, *rest):
+                    assert module._context_manager is live, module
+                    module(x)
+
+            def mount(t):
+                cdi.enable_cache_on_transformer(t, config)
+                assert_live(t)
+
+            def mount_pair(t, t2):
+                # Dual spec whose blocks attribute ("layers") matches ZImageTransformer2DModel
+                cdi.enable_cache_on_dual_transformer(
+                    t, t2, config, config, model_name="ideogram4"
+                )
+                assert_live(t, t2)
+
+            def release(*ts):
+                for t in ts:
+                    cdi.disable_cache_on_transformer(t)
+                    assert not hasattr(t, "_is_cached"), t
+
+            mount(a)
+            mount(b)
+            mount(a)
+            release(a, b)
+
+            with mock.patch.object(
+                cdi.cache_dit, "enable_cache", side_effect=RuntimeError("injected")
+            ):
+                with TestCase().assertRaisesRegex(RuntimeError, "^injected$"):
+                    mount(a)
+            mount(a)
+            release(a)
+
+            mount(b)
+            mount_pair(a, b)
+            mount_pair(a, b)
+            release(a)
+            assert not hasattr(b, "_is_cached"), b
+            """
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
 
 
 if __name__ == "__main__":

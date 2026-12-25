@@ -19,6 +19,7 @@ from enum import Enum, auto
 from typing import Optional
 
 import torch
+import torch.nn as nn
 
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import (
@@ -31,34 +32,36 @@ from sglang.srt.layers.layer_boundary.adapters.attention import (
     get_attn_tp_context,
 )
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
+from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.quantization.fp8_utils import (
-    _use_aiter_bpreshuffle_gfx95,
     emit_transposed_bpreshuffle_scale,
     materialize_bpreshuffle_fp8_scale_tuple,
     view_aiter_fused_rms_transposed_fp8_scale_tuple,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel, get_platform
 from sglang.srt.utils import (
-    get_bool_env_var,
     is_cuda,
     is_flashinfer_available,
     is_gfx95_supported,
     is_gfx1250_supported,
-    is_hip,
 )
+from sglang.srt.utils.aiter import use_aiter, use_aiter_bpreshuffle_gfx95
 
+_use_aiter_bpreshuffle_gfx95 = use_aiter_bpreshuffle_gfx95()
 _is_cuda = is_cuda()
 _is_flashinfer_available = is_flashinfer_available()
 _is_sm90_supported = _is_cuda and get_platform().is_sm90
 _is_sm100_supported = _is_cuda and get_platform().is_sm100
-_use_aiter = get_bool_env_var("SGLANG_USE_AITER") and is_hip()
+_use_aiter = use_aiter()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 
 if _use_aiter:
     from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype as _aiter_fp8_dtype
+    from sglang.srt.layers.layer_boundary.residual import add_norm_hip as _hip
 
     if _is_gfx1250_supported:
         from aiter.ops.triton.fused_fp8_quant import fused_rms_fp8_group_quant
@@ -136,15 +139,13 @@ def _fused_rmsnorm_fp8_per_token_quant(
         return (out_fp8, scale.unsqueeze(1))
 
 
-# TODO: According to the discussion in https://github.com/flashinfer-ai/flashinfer/issues/1223#issuecomment-3047256465
-# We set the max token num to 128 for allreduce fusion with min-latency case(use_oneshot=True).
+# Largest batch the non-CuTe-DSL FlashInfer all-reduce fusion runs on;
+# it also sizes that fusion's workspace, pre-allocated before graph capture.
 FUSE_ALLREDUCE_MAX_BATCH_SIZE = 2048
 
 
 def flashinfer_ar_fusion_applies(batch_size: int):
     return (
-        # NOTE: flashinfer 0.6.1 caused performance regression on sm100 for allreduce fusion
-        # Ref: https://github.com/sgl-project/sglang/issues/17237
         (_is_sm90_supported or _is_sm100_supported)
         and _is_flashinfer_available
         and not is_dp_attention_enabled()
@@ -213,8 +214,13 @@ def _update_and_read_residual_aiter_fp8_group(
 ):
     """aiter (ROCm gfx95) fused RMSNorm + FP8 group quant. Under DSA the
     unquantized bf16 output rides along as a third element, so the DSA indexer
-    can skip dequantizing. post_residual_addition is not applied on this path."""
+    can skip dequantizing. post_residual_addition is not applied on this path
+    unless the norm is a Gemma norm."""
     needs_bf16 = get_attn_tp_context().is_dsa
+    if isinstance(norm, GemmaRMSNorm):
+        return _hip.gemma_norm_fp8(
+            norm, hidden_states, residual, post_residual_addition, "fp8", needs_bf16
+        )
     emit_transposed_scale = emit_transposed_bpreshuffle_scale(
         hidden_states.shape[0],
         on_bpreshuffle_gfx95=_use_aiter_bpreshuffle_gfx95,
@@ -244,6 +250,10 @@ def _update_and_read_residual_aiter_fp8_group(
 def _update_and_read_residual_aiter_fp8_per_token(
     norm, hidden_states, residual, post_residual_addition
 ):
+    if _is_gfx95_supported and isinstance(norm, GemmaRMSNorm):
+        return _hip.gemma_norm_fp8(
+            norm, hidden_states, residual, post_residual_addition, "fp8_per_token"
+        )
     if residual is None:
         output = _fused_rmsnorm_fp8_per_token_quant(
             hidden_states, norm.weight.data, norm.variance_epsilon
@@ -256,11 +266,86 @@ def _update_and_read_residual_aiter_fp8_per_token(
     )
 
 
+def _update_and_read_residual_cuda_fp8_group(
+    norm, hidden_states, residual, post_residual_addition
+):
+    """Blackwell (SM100/SM103) fused (residual-add +) RMSNorm + 1x128 UE8M0
+    FP8 group quant emitting DeepGEMM's native packed int32 column-major scales."""
+    from sglang.kernels.fused_op import get_fused_op_backend
+    from sglang.kernels.ops.layernorm.rmsnorm_fp8_group_quant import (
+        fused_rmsnorm_fp8_group_quant_ue8m0,
+        is_supported_rmsnorm_fp8_group_quant_hidden_size,
+    )
+
+    has_overlapping_residual = (
+        residual is not None
+        and residual.ndim == 2
+        and residual.shape[0] > 1
+        and residual.stride(0) < residual.shape[1]
+    )
+
+    if (
+        post_residual_addition is not None
+        or type(norm) is not RMSNorm
+        or not norm.has_weight
+        or norm.cast_x_before_out_mul
+        or norm.override_orig_dtype is not None
+        or norm.fp32_residual
+        or norm.variance_size_override is not None
+        or (norm._forward_method or norm._resolve_forward_method()) != norm.forward_cuda
+        or norm.is_torch_compile
+        or bool(norm._forward_hooks)
+        or bool(norm._forward_pre_hooks)
+        or bool(nn.modules.module._global_forward_hooks)
+        or bool(nn.modules.module._global_forward_pre_hooks)
+        or getattr(norm, "x_pad_to_multiple", 0) > 0
+        or get_fused_op_backend() is not None
+        or norm.weight.dtype != torch.bfloat16
+        or hidden_states.dtype != torch.bfloat16
+        or not hidden_states.is_cuda
+        or hidden_states.ndim != 2
+        or hidden_states.stride(1) != 1
+        or hidden_states.data_ptr() % 32 != 0
+        or hidden_states.stride(0) % 16 != 0
+        or norm.weight.data_ptr() % 32 != 0
+        or not is_supported_rmsnorm_fp8_group_quant_hidden_size(hidden_states.shape[1])
+        or (
+            residual is not None
+            and (
+                residual.dtype != torch.bfloat16
+                or residual.device != hidden_states.device
+                or residual.shape != hidden_states.shape
+                or residual.stride(1) != 1
+                or residual.data_ptr() % 32 != 0
+                or residual.stride(0) % 16 != 0
+                or has_overlapping_residual
+            )
+        )
+    ):
+        if has_overlapping_residual:
+            # Plain RMSNorm.forward_cuda also updates residual in place per row,
+            # so materialize independent row storage before falling back.
+            residual = residual.contiguous()
+        return _update_and_read_residual_plain(
+            norm, hidden_states, residual, post_residual_addition
+        )
+    return fused_rmsnorm_fp8_group_quant_ue8m0(
+        hidden_states,
+        norm.weight.data,
+        norm.variance_epsilon,
+        residual=residual,
+    )
+
+
 def _norm_quant_kernel(quant_format: str):
     """Add the previous layer's output to the residual and read the attention
     input from it: the input norm, fused with the quantization this format
     wants. Without a residual (the first layer, or one already folded into
     hidden_states) the input itself becomes the residual."""
+    if not quant_format:
+        return _update_and_read_residual_plain
+    if _is_sm100_supported and quant_format == "fp8_ue8m0":
+        return _update_and_read_residual_cuda_fp8_group
     if _use_aiter and _is_gfx95_supported and "mxfp4" in quant_format:
         return _update_and_read_residual_aiter_mxfp4
     if _use_aiter and _is_gfx95_supported and quant_format == "fp8":
@@ -273,9 +358,14 @@ def _norm_quant_kernel(quant_format: str):
 class PlainAdd:
     """A plain residual: the output is added into it."""
 
+    bind = None
+    replay_update = None
+
     is_plain_add = True
     applied_at_exit = False
     outlives_layer = True
+    writes_stream = False
+    quantized_sum = True
 
     def update(self, hidden_states, residual):
         hidden_states += residual
@@ -294,9 +384,14 @@ class ReplaceAtExit:
     previous residual is dropped. The stream is complete: the producer has its
     boundary complete each part's sum first (StageBoundary.sum_part)."""
 
+    bind = None
+    replay_update = None
+
     is_plain_add = False
     applied_at_exit = True
     outlives_layer = True
+    writes_stream = True
+    quantized_sum = False
 
     def update(self, hidden_states, residual):
         return hidden_states
@@ -320,10 +415,19 @@ class NormQuantReadout:
     """The input is the residual's norm, fused with the quantization the
     consumer asks for (``quant_format``) and a post-residual addition; a plain
     add of the previous output runs in the same kernel. An empty batch skips
-    the norm."""
+    the norm.
+
+    ``post_residual_addition`` is added after a plain add and before the norm.
+    It is not applied by the aiter mxfp4 and fp8-group kernels, after an
+    update other than a plain add, or by ``read``, which has no add."""
+
+    bind = None
 
     is_plain_norm = True
+    completing_fusions = ()
+    gathering_reads = ()
     reads_before_dp_gather: bool = False
+    reads_after_attn_tp_gather = False
     fp8_input: Optional[Fp8Input] = None
 
     def init_residual(self, hidden_states):
@@ -355,10 +459,17 @@ class NormQuantReadout:
 @dataclass(frozen=True)
 class NormReadout:
     """The input is the residual's norm; a plain add of the previous output
-    runs in the same kernel. An empty batch skips the norm."""
+    runs in the same kernel. An empty batch skips the norm. It rejects a
+    ``quant_format`` and a ``post_residual_addition``, except that the latter
+    is not applied after an update other than a plain add."""
+
+    bind = None
 
     is_plain_norm = True
+    completing_fusions = ()
+    gathering_reads = ()
     reads_before_dp_gather: bool = False
+    reads_after_attn_tp_gather = False
 
     def init_residual(self, hidden_states):
         return hidden_states
@@ -401,7 +512,11 @@ class UnfusedNormReadout(NormReadout):
     two steps: the update rounds to the activation dtype before the norm, as
     in models that add their residual themselves. No fused kernel takes it."""
 
+    bind = None
+
     is_plain_norm = False
+    completing_fusions = ()
+    gathering_reads = ()
 
     def update_and_read(
         self,

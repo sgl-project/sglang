@@ -14,12 +14,12 @@ from sglang.srt.layers.attention.deepseek_v4_backend_hip_radix import (
     UnifiedKvMetadata,
     _match_num_queries,
 )
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils import is_hip
 from sglang.test.ci.ci_register import register_amd_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_amd_ci(est_time=20, suite="stage-b-test-1-gpu-small-amd-mi35x")
+register_amd_ci(est_time=20, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 SWA_WINDOW = 128
 PAGE_SIZE = 256
@@ -29,9 +29,6 @@ MAX_CONTEXT = 512
 OUT_LOC_BASE = NUM_REQ_SLOTS * MAX_CONTEXT + 1
 NUM_FULL_SLOTS = OUT_LOC_BASE + 4096
 _HIP_RADIX = "sglang.srt.layers.attention.deepseek_v4_backend_hip_radix"
-# Module flag picking how the DSpark draft bucket is prepared out of graph: raw
-# inputs materialized in init_forward_metadata_in_graph, or eager DSV4Metadata.
-_RAW_DSPARK_FLAG = f"{_HIP_RADIX}._DSPARK_DRAFT_RAW_METADATA"
 
 
 def _make_backend(*, block_size, device, is_dspark_draft=True, low_ratios=()):
@@ -50,8 +47,10 @@ def _make_backend(*, block_size, device, is_dspark_draft=True, low_ratios=()):
     )
     backend.req_to_token = req_to_token.to(device=device, dtype=torch.int32)
     backend.req_to_token_pool = SimpleNamespace(req_to_token=backend.req_to_token)
-    backend.MAX_SEQ_LEN_FOR_CAPTURE = MAX_CONTEXT
-    backend.max_context_len = MAX_CONTEXT
+    backend.max_kv_len = MAX_CONTEXT
+    backend.model_runner = SimpleNamespace(
+        model_config=SimpleNamespace(context_len=MAX_CONTEXT)
+    )
     # full -> swa: injective and not the identity, so a wrong source shows.
     full_to_swa = (torch.arange(NUM_FULL_SLOTS) * 3 + 7).to(
         device=device, dtype=torch.int64
@@ -61,6 +60,9 @@ def _make_backend(*, block_size, device, is_dspark_draft=True, low_ratios=()):
         translate_loc_from_full_to_swa=lambda idx: full_to_swa[idx.to(torch.int64)],
         unified_swa_pages=0,
         request_window=None,
+        # paged SWA: no DSpark draft ring, no valid-from floor
+        swa_req_ring_size=None,
+        swa_valid_from=None,
     )
     backend.index_topk = 512
     backend.present_ratios = tuple(sorted(low_ratios))
@@ -79,6 +81,7 @@ def _make_backend(*, block_size, device, is_dspark_draft=True, low_ratios=()):
     backend.is_dspark = True
     backend.needs_cpu_seq_lens = False
     backend._fp4_graph_row_limit = None
+    backend._fp4_c4_rowgroup_columns = None
     backend.is_draft_worker = is_dspark_draft
     # compressed-KV metadata is built only on the target worker
     backend.need_compress = not is_dspark_draft
@@ -171,8 +174,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
         with (
             mock.patch(
-                "sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate."
-                "is_unified_kv_triton",
+                "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
                 return_value=True,
             ),
             mock.patch(
@@ -197,57 +199,6 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         self.assertEqual(core.unified.pf_chunk_start.tolist(), [0, 1, 1, 0])
         self.assertEqual(core.unified.pf_cu_q.tolist(), [0, 1, 1, 0])
         self.assertEqual(core.unified.pf_final_pos.tolist(), [0, 2, 2, 128])
-
-    def test_eager_prefill_marks_host_proven_token_count_exact(self):
-        backend = object.__new__(DeepseekV4HipRadixBackend)
-        backend.low_ratios = ()
-        backend.has_c4 = True
-        backend.has_c128 = True
-        backend.req_to_token = torch.zeros((2, 8), dtype=torch.int32)
-        backend.token_to_kv_pool = object()
-        core = self._make_core_metadata(0)
-        extend_start_loc = torch.tensor([0, 1], dtype=torch.int32)
-        backend.make_core_attn_metadata = mock.Mock(return_value=core)
-        backend._attach_unified_kv_prefill_meta = mock.Mock()
-        backend.init_forward_metadata_indexer = mock.Mock(return_value=None)
-
-        with (
-            mock.patch(
-                "sglang.kernels.ops.attention.dsv4_attn_metadata_kernels."
-                "ExpandPrefillCausally.execute",
-                return_value=SimpleNamespace(
-                    seq_lens_casual=core.seq_lens_casual,
-                    req_pool_indices_repeated=torch.tensor(
-                        [7, 9, 9], dtype=torch.int32
-                    ),
-                ),
-            ) as expand_prefill,
-            mock.patch(
-                "sglang.srt.layers.attention.deepseek_v4_backend_hip_radix."
-                "create_paged_compressor_data",
-                return_value=None,
-            ),
-        ):
-            backend.init_forward_metadata_prefill(
-                max_seq_len=4096,
-                req_pool_indices=torch.tensor([7, 9], dtype=torch.int32),
-                seq_lens=torch.tensor([1, 3], dtype=torch.int32),
-                seq_lens_cpu=[1, 3],
-                out_cache_loc=torch.zeros(3, dtype=torch.int64),
-                num_tokens=3,
-                extend_seq_lens=torch.tensor([1, 2], dtype=torch.int32),
-                extend_seq_lens_cpu=[1, 2],
-                extend_start_loc=extend_start_loc,
-                use_prefill_cuda_graph=False,
-                exact_num_tokens=False,
-            )
-
-        self.assertIs(
-            expand_prefill.call_args.kwargs["extend_start_loc"], extend_start_loc
-        )
-        self.assertTrue(
-            backend._attach_unified_kv_prefill_meta.call_args.kwargs["exact_num_tokens"]
-        )
 
     def test_cp_prefill_attaches_before_reindex(self):
         for need_compress in (False, True):
@@ -278,7 +229,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
         with (
             mock.patch(
-                "sglang.kernels.ops.attention.dsv4_attn_metadata_kernels."
+                "sglang.kernels.ops.attention.dsv4.attn_metadata_kernels."
                 "ExpandPrefillCausally.execute",
                 return_value=SimpleNamespace(
                     seq_lens_casual=torch.ones(4, dtype=torch.int32),
@@ -345,6 +296,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
     def test_cp_unified_uses_inert_query_padding_and_logical_ring_rows(self):
         from sglang.kernels.ops.attention.dsv4.unified_kv_kernels import runtime
+        from sglang.kernels.ops.kvcache import dsv4_unified_kv_store
 
         backend = object.__new__(DeepseekV4HipRadixBackend)
         backend.token_to_kv_pool = SimpleNamespace(
@@ -393,7 +345,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
                 ),
             ) as build_indices,
             mock.patch.object(runtime, "prefill", return_value=output),
-            mock.patch.object(runtime, "store_swa_into_unified") as store,
+            mock.patch.object(dsv4_unified_kv_store, "store_swa_into_unified") as store,
         ):
             result = backend._forward_unified_kv(
                 q=torch.zeros(2, 1, 4),
@@ -486,7 +438,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         backend.low_ratios = ()
         backend.has_c4 = True
         backend.has_c128 = True
-        backend.MAX_SEQ_LEN_FOR_CAPTURE = 4096
+        backend.max_kv_len = 4096
         backend._build_forward_metadata = mock.Mock(return_value=capture_metadata)
         backend.init_forward_metadata_in_graph = mock.Mock()
         backend._refresh_fp4_prefill_workspace = mock.Mock()
@@ -498,7 +450,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
         backend._build_forward_metadata.assert_called_once_with(
             forward_batch,
-            max_seq_len_override=backend.MAX_SEQ_LEN_FOR_CAPTURE,
+            max_seq_len_override=backend.max_kv_len,
             use_prefill_cuda_graph=True,
         )
         backend.init_forward_metadata_in_graph.assert_called_once_with(forward_batch)
@@ -615,7 +567,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
         backend.low_ratios = ()
         backend.has_c4 = True
         backend.has_c128 = True
-        backend.MAX_SEQ_LEN_FOR_CAPTURE = 4096
+        backend.max_kv_len = 4096
         backend._build_forward_metadata = mock.Mock(return_value=replay_metadata)
         backend.init_forward_metadata_in_graph = mock.Mock()
         backend._refresh_fp4_prefill_workspace = mock.Mock()
@@ -630,7 +582,7 @@ class TestDSV4HipBreakableCudaGraphMetadata(unittest.TestCase):
 
         backend._build_forward_metadata.assert_called_once_with(
             static_forward_batch,
-            max_seq_len_override=backend.MAX_SEQ_LEN_FOR_CAPTURE,
+            max_seq_len_override=backend.max_kv_len,
             use_prefill_cuda_graph=True,
         )
         backend.init_forward_metadata_in_graph.assert_called_once_with(
@@ -697,7 +649,7 @@ class TestDsparkDraftBlockWindowHip(CustomTestCase):
             for cpu_mirror in (True, False):
                 with (
                     self.subTest(raw=raw, cpu_mirror=cpu_mirror),
-                    mock.patch(_RAW_DSPARK_FLAG, raw),
+                    mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", raw),
                 ):
                     self._check_block_window_replay(cpu_mirror=cpu_mirror, raw=raw)
 
@@ -726,6 +678,7 @@ class TestDsparkDraftBlockWindowHip(CustomTestCase):
                 seq_lens_cpu = seq_lens_cpu + block
             return SimpleNamespace(
                 forward_mode=ForwardMode.TARGET_VERIFY,
+                ragged_verify_layout=None,
                 batch_size=bs,
                 req_pool_indices=torch.tensor(
                     [4, 1], dtype=torch.int32, device=self.device
@@ -784,7 +737,7 @@ class TestAiterSparseLengthFoldPerStep(CustomTestCase):
     def setUp(self):
         # Only an eager-built bucket keeps its core across steps; the raw path
         # materializes a fresh one inside the graph every forward.
-        patcher = mock.patch(_RAW_DSPARK_FLAG, False)
+        patcher = mock.patch(f"{_HIP_RADIX}._IS_HIP_BUILD", False)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -803,6 +756,7 @@ class TestAiterSparseLengthFoldPerStep(CustomTestCase):
             seq_lens_cpu = torch.tensor(prefix_list, dtype=torch.int64)
             return SimpleNamespace(
                 forward_mode=ForwardMode.TARGET_VERIFY,
+                ragged_verify_layout=None,
                 batch_size=bs,
                 req_pool_indices=torch.tensor([4, 1], dtype=torch.int32, device=device),
                 seq_lens=prefix,
@@ -926,12 +880,16 @@ class TestEncoderReplayRequestWindowHip(CustomTestCase):
     class _Stop(Exception):
         pass
 
-    def _floor_passed(self, *, encoder_replay, swa_replay_start=None):
+    def _floor_passed(
+        self, *, encoder_replay, swa_replay_start=None, encoder_row_floor=None
+    ):
         backend = object.__new__(DeepseekV4HipRadixBackend)
         backend.token_to_kv_pool = SimpleNamespace(
-            request_window=SimpleNamespace(capacity=256)
+            # window_layout is mocked below; zero_row is only forwarded to it
+            request_window=SimpleNamespace(capacity=256, zero_row=0)
         )
         backend.encoder_replay = encoder_replay
+        backend.encoder_row_floor = encoder_row_floor
         seen = {}
 
         def fake_window_layout(req, pos, **kwargs):
@@ -963,6 +921,20 @@ class TestEncoderReplayRequestWindowHip(CustomTestCase):
         self.assertIs(self._floor_passed(encoder_replay=False), None)
         self.assertIs(
             self._floor_passed(encoder_replay=False, swa_replay_start=start), start
+        )
+
+    def test_folded_replay_floors_rows_and_pads_with_zero(self):
+        row_floor = torch.tensor([8, 8, 8, 0])
+        floor = self._floor_passed(encoder_replay=False, encoder_row_floor=row_floor)
+        self.assertEqual(floor.tolist(), [8, 8, 8, 0, 0])
+        start = torch.tensor([4, 4, 4, 7, 7])
+        self.assertIs(
+            self._floor_passed(
+                encoder_replay=False,
+                swa_replay_start=start,
+                encoder_row_floor=row_floor,
+            ),
+            start,
         )
 
 

@@ -4,8 +4,8 @@ from array import array
 
 import torch
 
-from sglang.srt.managers.schedule_batch import Req
-from sglang.srt.managers.schedule_policy import SchedulePolicy
+from sglang.srt.managers.req import Req
+from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
 from sglang.srt.mem_cache.base_prefix_cache import (
     EvictParams,
@@ -21,7 +21,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 OLDER_PREFIX = [1, 2, 3, 4]
 NEWER_PREFIX = [5, 6, 7, 8]
@@ -33,7 +33,7 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         self.addCleanup(reset_context)
         torch.set_default_device(None)
 
-    def _run_and_evict_one_prefix(self, eviction_policy):
+    def _run_and_evict_one_prefix(self, eviction_policy, touch_newer=False):
         kv_cache = MHATokenToKVPool(
             size=16,
             page_size=1,
@@ -55,7 +55,7 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
             CacheInitParams(
                 disable=False,
                 req_to_token_pool=ReqToTokenPool(
-                    size=8, max_context_len=64, device="cpu", enable_memory_saver=False
+                    size=8, row_width=64, device="cpu", enable_memory_saver=False
                 ),
                 token_to_kv_pool_allocator=allocator,
                 page_size=1,
@@ -82,7 +82,11 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
             ServerArgs(model_path="dummy", radix_eviction_policy=eviction_policy),
             role="test",
         )
-        SchedulePolicy("fcfs", cache, False, False, False).calc_priority(queue)
+        planner = SchedulePlanner("fcfs", cache, False, False, False)
+        queue = planner.calc_priority(queue)
+        if touch_newer:
+            cache.touch_prefix(RadixKey(array("q", NEWER_PREFIX)))
+            queue = planner.calc_priority(queue)
         cache.evict(EvictParams(num_tokens=len(OLDER_PREFIX)))
         return [
             cache.match_prefix(
@@ -92,11 +96,15 @@ class TestFcfsWaitingPrefixRefresh(CustomTestCase):
         ]
 
     def test_lru_evicts_the_prefix_furthest_from_admission(self):
-        self.assertEqual(self._run_and_evict_one_prefix("lru"), [4, 0])
+        # state_cost keeps Full KV in recency order, so it takes the same refresh.
+        for policy in ("lru", "state_cost"):
+            with self.subTest(policy=policy):
+                self.assertEqual(self._run_and_evict_one_prefix(policy), [4, 0])
 
-    def test_mru_keeps_plain_order(self):
-        # MRU evicts the most recent first, so a refresh would invert its intent.
-        self.assertEqual(self._run_and_evict_one_prefix("mru"), [4, 0])
+    def test_a_prefix_touched_after_admission_outlives_the_admitted_one(self):
+        self.assertEqual(
+            self._run_and_evict_one_prefix("lru", touch_newer=True), [0, 4]
+        )
 
 
 if __name__ == "__main__":
