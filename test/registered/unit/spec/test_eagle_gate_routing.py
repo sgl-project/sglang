@@ -1,12 +1,7 @@
-"""Gate-routing tests for EAGLE verify: sampling vs. greedy (argmax).
+"""Check the greedy and sampled routes for EAGLE and Frozen-KV verification.
 
-Guards the correctness contract of the ROCm fix in
-``eagle_utils._verify_uses_greedy``: on every non-HIP platform the gate must
-reduce byte-for-byte to the pre-patch predicate
-(``is_all_greedy or is_cpu or is_hip or is_xpu``), and HIP may take the
-sampling path only when rejection sampling is on and the batch isn't all-greedy.
-A regression that forced greedy on CUDA, or that let HIP sample without rejection
-sampling, would turn a case here red. Pure-boolean logic, so it runs on CPU CI.
+HIP permits sampled verification for chain rejection sampling and for Frozen-KV
+MTP with a registered target-only verifier.
 """
 
 import unittest
@@ -29,7 +24,7 @@ _PLATFORMS = {
 
 
 class TestEagleGateRouting(CustomTestCase):
-    def _gate(self, is_all_greedy, platform, use_rej):
+    def _gate(self, is_all_greedy, platform, use_rej, **sampling):
         is_cpu, _, is_hip, is_xpu = _PLATFORMS[platform]
         return _verify_uses_greedy(
             is_all_greedy=is_all_greedy,
@@ -37,15 +32,39 @@ class TestEagleGateRouting(CustomTestCase):
             is_hip=is_hip,
             is_xpu=is_xpu,
             use_rejection_sampling=use_rej,
+            **sampling,
         )
 
-    def test_hip_samples_only_with_rejection_and_non_greedy(self):
-        # The single new sampling entry: HIP + rejection sampling + not all-greedy.
+    def test_hip_default_route_requires_rejection_and_non_greedy(self):
         self.assertFalse(self._gate(False, "hip", True))
-        # Every other HIP combination still commits greedy (argmax).
         self.assertTrue(self._gate(True, "hip", True))
         self.assertTrue(self._gate(True, "hip", False))
         self.assertTrue(self._gate(False, "hip", False))
+
+    def test_hip_target_only_sampling_gate(self):
+        cases = (
+            ("FROZEN_KV_MTP", False, True, False),
+            ("FROZEN_KV_MTP", False, False, True),
+            ("FROZEN_KV_MTP", True, True, True),
+            ("EAGLE", False, True, True),
+            ("EAGLE3", False, True, True),
+        )
+        for algorithm, is_all_greedy, has_sampler, expected_greedy in cases:
+            with self.subTest(
+                algorithm=algorithm,
+                is_all_greedy=is_all_greedy,
+                has_sampler=has_sampler,
+            ):
+                self.assertIs(
+                    self._gate(
+                        is_all_greedy,
+                        "hip",
+                        False,
+                        speculative_algorithm=algorithm,
+                        has_target_only_sampler=has_sampler,
+                    ),
+                    expected_greedy,
+                )
 
     def test_cuda_and_npu_keyed_on_all_greedy_only(self):
         # Both sample whenever the batch isn't all-greedy, regardless of the flag.
