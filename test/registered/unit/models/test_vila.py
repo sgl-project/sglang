@@ -210,6 +210,36 @@ class TestVILATinyChatAWQ(CustomTestCase):
         self.assertEqual(original_size, (96, 193))
         self.assertEqual(pixels.dtype, np.float16)
 
+    def test_llava_multiple_images_keep_square_padding(self):
+        for modality in ("multi-images", "video"):
+            with self.subTest(modality=modality):
+                processor = LlavaImageProcessor.__new__(LlavaImageProcessor)
+                processor.hf_config = SimpleNamespace(image_aspect_ratio="anyres")
+                processor._process_single_image = AsyncMock(
+                    return_value=(
+                        np.zeros((3, 384, 384), dtype=np.float16),
+                        1,
+                        (192, 96),
+                    )
+                )
+
+                result = asyncio.run(
+                    processor.process_mm_data_async(
+                        [b"first", b"second"],
+                        input_text="",
+                        request_obj=SimpleNamespace(modalities=[modality]),
+                    )
+                )
+
+                self.assertEqual(
+                    [
+                        call.args[1]
+                        for call in processor._process_single_image.await_args_list
+                    ],
+                    ["pad", "pad"],
+                )
+                self.assertEqual(len(result.mm_items), 2)
+
     def test_vila_processes_each_image_without_llava_padding(self):
         processor = VILAImageProcessor.__new__(VILAImageProcessor)
         processor.hf_config = SimpleNamespace(image_aspect_ratio="resize")
