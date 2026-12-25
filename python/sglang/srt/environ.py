@@ -1544,6 +1544,11 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # DeepSeek-V4.1 DSpark draft metadata glue: build the draft replay metadata
+    # (window/compressed lengths, ring-wrapped draft sparse positions, ring SWA
+    # slots, page table, and shared seq scalars) in one graph-capturable Triton
+    # launch instead of the per-replay PyTorch op chain.
+    SGLANG_NPU_DSV41_DRAFT_META_GLUE_FUSED = EnvBool(False)
 
     # ===================================================================
     # Quantization
