@@ -9,9 +9,11 @@ import requests
 
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import (
+    ADMIN_LAUNCH_ARGS_FOR_TEST,
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
+    admin_post,
     popen_launch_server,
     terminate_and_kill_process_tree,
 )
@@ -43,6 +45,28 @@ class TestDllmPrefillBreakableParity(CustomTestCase):
         assert cls.shared_prefix_len % cls.block_size != 0
         assert [len(ids) for ids in cls.batch_input_ids] == [173, 237]
 
+    def _wait_for_queued_batch(self, expected_reqs: int, timeout_s: float = 30.0):
+        deadline = time.monotonic() + timeout_s
+        last_loads = None
+        while time.monotonic() < deadline:
+            resp = requests.get(
+                f"{self.base_url}/v1/loads",
+                params={"include": "core"},
+                timeout=10,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            last_loads = resp.json()["loads"]
+            queued = sum(
+                load["num_waiting_reqs"] + load["num_unreceived_reqs"]
+                for load in last_loads
+            )
+            if queued >= expected_reqs:
+                return
+            time.sleep(0.05)
+        self.fail(
+            f"Expected {expected_reqs} queued requests while paused, got {last_loads=}"
+        )
+
     def _collect_outputs(self, prefill_backend: str):
         with tempfile.TemporaryDirectory(
             prefix=f"sglang_dllm_{prefill_backend}_"
@@ -55,6 +79,7 @@ class TestDllmPrefillBreakableParity(CustomTestCase):
                     self.base_url,
                     timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
                     other_args=[
+                        *ADMIN_LAUNCH_ARGS_FOR_TEST,
                         "--trust-remote-code",
                         "--skip-server-warmup",
                         "--tp-size",
@@ -97,7 +122,7 @@ class TestDllmPrefillBreakableParity(CustomTestCase):
 
                     # Pause before submitting the batch so both subrequests reach
                     # the scheduler queue before either can be admitted.
-                    pause = requests.post(
+                    pause = admin_post(
                         f"{self.base_url}/pause_generation",
                         json={"mode": "in_place"},
                         timeout=30,
@@ -121,9 +146,9 @@ class TestDllmPrefillBreakableParity(CustomTestCase):
                     with ThreadPoolExecutor(max_workers=1) as executor:
                         response_future = executor.submit(send_batch)
                         try:
-                            time.sleep(1)
+                            self._wait_for_queued_batch(len(self.batch_input_ids))
                         finally:
-                            resume = requests.post(
+                            resume = admin_post(
                                 f"{self.base_url}/continue_generation",
                                 json={"torch_empty_cache": False},
                                 timeout=30,

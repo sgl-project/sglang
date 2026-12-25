@@ -562,6 +562,32 @@ class TestPrefillCudaGraphVote(CustomTestCase):
         self.assertFalse(voted)
         self.assertEqual(seen_dllm_prefill, [False])
 
+        # Non-prefill EXTEND dLLM batch also votes False on dllm_prefill.
+        seen_dllm_prefill.clear()
+        extend_non_prefill = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=lambda: 2,
+            input_embeds=None,
+            replace_embeds=None,
+            prefix_lens=None,
+            return_logprob=False,
+            multimodal_inputs=None,
+            has_bidir_reqs=False,
+            dllm_config=object(),
+            is_dllm_prefill=False,
+        )
+        voted_extend = dp_attn._local_prefill_cuda_graph_vote(
+            local_batch=extend_non_prefill,
+            num_tokens=2,
+            prefill_graph_runner=runner,
+            coordinated_prefill=True,
+            breakable_prefill=True,
+            spec_algorithm=SpeculativeAlgorithm.NONE,
+            model_config=object(),
+        )
+        self.assertFalse(voted_extend)
+        self.assertEqual(seen_dllm_prefill, [False])
+
 
 class TestDPShutdownVote(CustomTestCase):
     """A ShutdownReq honored on one attention-DP rank reaches every rank

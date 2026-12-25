@@ -10,6 +10,13 @@ def _require_positive_int(name: str, value: Any) -> None:
         raise ValueError(f"dLLM {name} must be a positive integer, got {value!r}")
 
 
+def uses_multi_block_prefill(config: Any) -> bool:
+    return (
+        not config.requires_separate_context_encoding
+        and config.prefill_block_size > config.block_size
+    )
+
+
 def _validate_multi_block_prefill_backend(
     *, block_size: int, prefill_block_size: int, prefill_attention_backend: str
 ) -> None:
@@ -50,6 +57,10 @@ class DllmConfig:
         self.capture_input_preparation = capture_input_preparation
         self.delete_token_id = delete_token_id
         self.split_token_id = split_token_id
+
+    @property
+    def uses_multi_block_prefill(self) -> bool:
+        return uses_multi_block_prefill(self)
 
     def validate_request(self, req) -> str | None:
         from sglang.srt.dllm.algorithm import get_algorithm_cls

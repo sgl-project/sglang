@@ -1418,10 +1418,16 @@ class TestPrepareServerArgs(CustomTestCase):
 
         self.assertEqual(capture_bs, list(range(32, 513, 32)))
 
-    def test_dllm_prefill_graph_buckets_cover_single_block_runs(self):
-        # The exact-bucket gate applies to every pure dLLM prefill, so a
-        # multi-block-only schedule would leave single-block runs on the
-        # generic geometric buckets, which they can essentially never hit.
+    def test_dllm_prefill_graph_buckets_skipped_for_single_block_runs(self):
+        # Default single-block launches keep ForwardMode.DLLM_EXTEND and the
+        # baseline generic prefill bucket schedule.
+        from sglang.srt.arg_groups.cuda_graph_hook import (
+            generate_prefill_cuda_graph_batch_sizes,
+        )
+        from sglang.srt.arg_groups.memory_hook import (
+            generate_effective_prefill_cuda_graph_batch_sizes,
+        )
+
         config = CudaGraphConfig(
             prefill=PhaseConfig(backend=Backend.BREAKABLE, max_bs=512)
         )
@@ -1444,10 +1450,14 @@ class TestPrepareServerArgs(CustomTestCase):
             "sglang.srt.dllm.config.DllmConfig.from_server_args",
             return_value=dllm_config,
         ):
-            capture_bs = generate_dllm_prefill_cuda_graph_batch_sizes(args, 512)
-
-        # block_size * max_running_requests = 256 caps below max_bs.
-        self.assertEqual(capture_bs, list(range(32, 257, 32)))
+            self.assertIsNone(generate_dllm_prefill_cuda_graph_batch_sizes(args, 512))
+            self.assertEqual(
+                generate_effective_prefill_cuda_graph_batch_sizes(args, 512),
+                generate_prefill_cuda_graph_batch_sizes(512),
+            )
+            args.moe_a2a_backend = "deepep"
+            deepep_bs = generate_effective_prefill_cuda_graph_batch_sizes(args, 512)
+            self.assertTrue(all(b % 8 == 0 for b in deepep_bs))
 
     def test_dllm_prefill_graph_buckets_skipped_without_breakable_graph(self):
         config = CudaGraphConfig(
@@ -1673,6 +1683,7 @@ class TestPrepareServerArgs(CustomTestCase):
                 device="cuda",
                 random_seed=42,
                 dllm_algorithm="LowConfidence",
+                dllm_prefill_block_size=8,
                 # The prefill graph is what the bucket list is for; the CPU
                 # runner would otherwise resolve the phase to disabled.
                 cuda_graph_backend_prefill="breakable",
@@ -1697,22 +1708,72 @@ class TestPrepareServerArgs(CustomTestCase):
                 "the buckets memory sizing already installed and reserved for.",
             )
             self.assertEqual(block_size % page_size, 0)
-            # Exactly the totals `_get_dllm_extend_len` can emit, up to
-            # prefill_block_size * max_running_requests = 4 * 8.
+            # Multi-block totals up to prefill_block_size * max_running_requests = 64.
             self.assertEqual(
                 resolution_result(args, "cuda_graph_config").prefill.bs,
-                list(range(block_size, block_size * 8 + 1, block_size)),
+                list(range(block_size, 8 * 8 + 1, block_size)),
             )
 
+            # Default single-block launch keeps the baseline generic bucket list.
+            from sglang.srt.arg_groups.cuda_graph_hook import (
+                generate_prefill_cuda_graph_batch_sizes,
+            )
+
+            default_args = ServerArgs(
+                model_path=tmp,
+                device="cuda",
+                random_seed=42,
+                dllm_algorithm="LowConfidence",
+                cuda_graph_backend_prefill="breakable",
+                max_running_requests=8,
+                max_prefill_tokens=512,
+            )
+            default_args.resolve_once()
+            self.assertEqual(
+                resolution_result(default_args, "cuda_graph_config").prefill.bs,
+                generate_prefill_cuda_graph_batch_sizes(
+                    resolution_result(default_args, "cuda_graph_config").prefill.max_bs
+                ),
+            )
+
+            # Multi-item scoring conflicts with multi-block custom masks (CLI
+            # or YAML), while default single-block launches stay accepted.
+            mis_yaml = os.path.join(tmp, "dllm_mis.yaml")
+            with open(mis_yaml, "w") as handle:
+                handle.write("prefill_block_size: 8\n")
+            for extra in (
+                {"dllm_prefill_block_size": 8},
+                {"dllm_algorithm_config": mis_yaml},
+            ):
+                with self.assertRaisesRegex(
+                    ValueError, r"--enable-mis.*--dllm-prefill-block-size"
+                ):
+                    ServerArgs(
+                        model_path=tmp,
+                        device="cuda",
+                        attention_backend="flashinfer",
+                        dllm_algorithm="LowConfidence",
+                        enable_mis=True,
+                        **extra,
+                    ).resolve_once()
+
+            ServerArgs(
+                model_path=tmp,
+                device="cuda",
+                attention_backend="flashinfer",
+                dllm_algorithm="LowConfidence",
+                enable_mis=True,
+            ).resolve_once()
+
     def test_dllm_rejects_non_divisor_page_size_without_radix_cache(self):
-        # With the radix cache on a misaligned page size is coerced, so only the
-        # radix-off combination is rejected. Without this the prefill graph
-        # would capture lcm(12, 32) / 32 = 3x the buckets the scheduler emits.
+        # With the radix cache on a misaligned page size is coerced, while any
+        # multi-block radix-off configuration rejects non-divisor page sizes.
         from sglang.srt.arg_groups.overrides import _dllm_page_size
 
         def _args(**kw):
             base = dict(
                 dllm_algorithm="LowConfidence",
+                chunked_prefill_size=8192,
                 cuda_graph_config=CudaGraphConfig(
                     prefill=PhaseConfig(backend=Backend.BREAKABLE, max_bs=512)
                 ),
@@ -1720,33 +1781,83 @@ class TestPrepareServerArgs(CustomTestCase):
             base.update(kw)
             return SimpleNamespace(**base)
 
-        dllm_config = SimpleNamespace(block_size=32, prefill_block_size=32)
+        dllm_config = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=128,
+            requires_separate_context_encoding=False,
+        )
         with patch(
             "sglang.srt.dllm.config.DllmConfig.from_server_args",
             return_value=dllm_config,
         ):
-            rejected = _args(page_size=12, disable_radix_cache=True)
-            with self.assertRaisesRegex(ValueError, "divides the block size"):
+            rejected = _args(
+                page_size=12, disable_radix_cache=True, chunked_prefill_size=8184
+            )
+            with self.assertRaisesRegex(
+                ValueError,
+                r"divides the block size.*aligns prefill chunks to 96.*"
+                r"32 to 95 tokens unschedulable.*\(1, 2, 4, 8\)",
+            ) as ctx:
                 _dllm_page_size(rejected)
+            self.assertNotIn(
+                "--cuda-graph-backend-prefill disabled", str(ctx.exception)
+            )
 
-            # A divisor is fine, and is left alone.
-            ok = _args(page_size=8, disable_radix_cache=True)
-            self.assertEqual(_dllm_page_size(ok), {})
-
-            # The same page size with the radix cache on is coerced, not rejected.
-            coerced = _args(page_size=12, disable_radix_cache=False)
-            self.assertEqual(_dllm_page_size(coerced), {"page_size": 32})
-
-            # No prefill graph, no capture list to multiply: left alone rather
-            # than failing a launch the rationale does not apply to.
+            # Eager multi-block prefill shares lcm(page_size, block_size)
+            # alignment and stalls on 32..95 token prompts for page_size=24.
             eager = _args(
-                page_size=12,
+                page_size=24,
                 disable_radix_cache=True,
+                chunked_prefill_size=8184,
                 cuda_graph_config=CudaGraphConfig(
                     prefill=PhaseConfig(backend=Backend.DISABLED)
                 ),
             )
-            self.assertEqual(_dllm_page_size(eager), {})
+            with self.assertRaisesRegex(
+                ValueError,
+                r"aligns prefill chunks to 96.*32 to 95 tokens unschedulable"
+                r".*\(1, 2, 4, 8\)",
+            ):
+                _dllm_page_size(eager)
+
+            # A divisor passes in both Breakable and eager multi-block modes.
+            for backend in (Backend.BREAKABLE, Backend.DISABLED):
+                ok = _args(
+                    page_size=8,
+                    disable_radix_cache=True,
+                    cuda_graph_config=CudaGraphConfig(
+                        prefill=PhaseConfig(backend=backend)
+                    ),
+                )
+                self.assertEqual(_dllm_page_size(ok), {})
+
+            # With the radix cache enabled, a misaligned page size is coerced.
+            coerced = _args(page_size=12, disable_radix_cache=False)
+            self.assertEqual(_dllm_page_size(coerced), {"page_size": 32})
+
+        # Default single-block keeps baseline radix-off page size handling.
+        single_block = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=32,
+            requires_separate_context_encoding=False,
+        )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=single_block,
+        ):
+            for backend in (Backend.BREAKABLE, Backend.DISABLED):
+                self.assertEqual(
+                    _dllm_page_size(
+                        _args(
+                            page_size=24,
+                            disable_radix_cache=True,
+                            cuda_graph_config=CudaGraphConfig(
+                                prefill=PhaseConfig(backend=backend)
+                            ),
+                        )
+                    ),
+                    {},
+                )
 
     def test_dllm_rejects_speculative_decoding(self):
         # Also keeps max_running_requests still after memory sizing: the
@@ -1767,8 +1878,8 @@ class TestPrepareServerArgs(CustomTestCase):
         check_dllm_speculative_decoding(args)  # no raise
 
     def test_dllm_rejects_deterministic_inference(self):
-        # The dLLM path passes truncation_align_size=None, so add_one_req's
-        # assert can never fire; without this check determinism is dropped.
+        # Only FlashInfer deterministic mode sets truncation_align_size. Triton
+        # tiles keys at absolute positions and stays valid with dLLM.
         from sglang.srt.arg_groups.validation_hook import (
             check_dllm_deterministic_inference,
         )
@@ -1776,17 +1887,28 @@ class TestPrepareServerArgs(CustomTestCase):
         args = SimpleNamespace(
             dllm_algorithm="LowConfidence",
             enable_deterministic_inference=True,
+            attention_backend="flashinfer",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
             _resolved_overrides=[],
         )
-        with self.assertRaisesRegex(ValueError, "not supported with diffusion LLM"):
+        with self.assertRaisesRegex(ValueError, "FlashInfer"):
             check_dllm_deterministic_inference(args)
 
+        args.attention_backend = "triton"
+        check_dllm_deterministic_inference(args)
+
+        args.attention_backend = "flashinfer"
+        args.prefill_attention_backend = "triton"
+        check_dllm_deterministic_inference(args)
+
+        args.prefill_attention_backend = None
         args.enable_deterministic_inference = False
-        check_dllm_deterministic_inference(args)  # no raise
+        check_dllm_deterministic_inference(args)
 
         args.dllm_algorithm = None
         args.enable_deterministic_inference = True
-        check_dllm_deterministic_inference(args)  # no raise
+        check_dllm_deterministic_inference(args)
 
     @patch(
         "sglang.srt.dllm.config.DllmConfig.from_server_args",
@@ -1974,12 +2096,49 @@ class TestPrepareServerArgs(CustomTestCase):
             handle_gpu_memory_settings(args)
             handle_mem_fraction_static(args)
 
-        expected_bs = list(range(32, 4097, 32))
+        from sglang.srt.arg_groups.cuda_graph_hook import (
+            generate_prefill_cuda_graph_batch_sizes,
+        )
+
+        baseline_limit = len(generate_prefill_cuda_graph_batch_sizes(4096))
         resolved_cfg = resolving_view(args).cuda_graph_config
-        self.assertEqual(resolved_cfg.prefill.bs, expected_bs)
-        self.assertEqual(reserved_bucket_snapshots, [expected_bs])
-        self.assertEqual(reserve_values, [len(expected_bs) * 8])
-        self.assertEqual(resolving_view(args).mem_fraction_static, 0.841)
+        bounded_bs = resolved_cfg.prefill.bs
+        self.assertLessEqual(len(bounded_bs), baseline_limit)
+        self.assertTrue(all(b % 32 == 0 for b in bounded_bs))
+        for full_chunk in (32, 1024, 2048, 3072, 4096):
+            self.assertIn(full_chunk, bounded_bs)
+        self.assertEqual(reserved_bucket_snapshots, [bounded_bs])
+        self.assertEqual(reserve_values, [len(bounded_bs) * 8])
+        self.assertEqual(resolving_view(args).mem_fraction_static, 0.856)
+
+        # Small-block multi-block launches (SDAR block_size=4, pbs=512, bs=8)
+        # stay bounded to the baseline prefill capture budget.
+        sdar_cfg = SimpleNamespace(
+            block_size=4,
+            prefill_block_size=512,
+            max_running_requests=8,
+            requires_separate_context_encoding=False,
+        )
+        sdar_args = SimpleNamespace(
+            dllm_algorithm="LowConfidence",
+            moe_a2a_backend="none",
+            cuda_graph_config=CudaGraphConfig(
+                prefill=PhaseConfig(backend=Backend.BREAKABLE, max_bs=8192)
+            ),
+            max_prefill_tokens=8192,
+            _resolved_overrides=[],
+        )
+        with patch(
+            "sglang.srt.dllm.config.DllmConfig.from_server_args",
+            return_value=sdar_cfg,
+        ):
+            sdar_bs = generate_dllm_prefill_cuda_graph_batch_sizes(sdar_args, 8192)
+        self.assertLessEqual(
+            len(sdar_bs), len(generate_prefill_cuda_graph_batch_sizes(8192))
+        )
+        self.assertTrue(all(b % 4 == 0 for b in sdar_bs))
+        for full_chunk in (4, 512, 1024, 2048, 4096):
+            self.assertIn(full_chunk, sdar_bs)
 
 
 class TestWatermarkServerArgs(CustomTestCase):

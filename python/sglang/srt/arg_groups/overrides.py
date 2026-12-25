@@ -2521,9 +2521,10 @@ def _dllm_overlap_disable(view: Any) -> dict:
 def _dllm_page_size(view: Any) -> dict:
     if view.dllm_algorithm is None:
         return {}
-    from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
 
-    block_size = DllmConfig.from_server_args(view).block_size
+    dllm_config = DllmConfig.from_server_args(view)
+    block_size = dllm_config.block_size
 
     if not view.disable_radix_cache and view.page_size % block_size != 0:
         # The radix cache matches prefixes a page at a time, so a page size that
@@ -2533,28 +2534,28 @@ def _dllm_page_size(view: Any) -> dict:
 
     page_size = min(view.page_size, block_size)
 
-    # The invariant `memory_hook.dllm_prefill_graph_alignment` reads the block
-    # size on. Memory sizing captures every multiple of the block size, while
-    # `_get_dllm_extend_len` only emits multiples of lcm(page_size, block_size),
-    # so a page size that does not divide the block strands all but one in
-    # lcm/block_size of those graphs -- as few as one in 31 reachable for a
-    # 32-token block -- without giving the scheduler one extra shape it can
-    # emit. Only the radix-off path gets here (the branch above coerces
-    # otherwise), where the page size is the layout the caller asked for, so say
-    # so rather than change it silently. With no graph to capture there is
-    # nothing to strand, hence the phase check.
+    # Multi-block prefill aligns chunks to lcm(page_size, block_size), so a
+    # non-divisor page_size under --disable-radix-cache leaves prompts from
+    # block_size to lcm - 1 tokens unschedulable and strands intermediate
+    # prefill graph buckets.
     alignment = math.lcm(page_size, block_size)
-    if alignment != block_size and (
-        view.cuda_graph_config.prefill.backend == Backend.BREAKABLE
-    ):
+    if alignment != block_size and uses_multi_block_prefill(dllm_config):
+        chunked = view.chunked_prefill_size
+        divisors = [
+            d
+            for d in range(1, block_size + 1)
+            if block_size % d == 0
+            and (chunked is None or chunked <= 0 or chunked % d == 0)
+        ]
+        divisors_text = ", ".join(str(d) for d in divisors)
         raise ValueError(
-            f"dLLM needs a page size that divides the block size: "
-            f"page_size={view.page_size} against block_size={block_size} "
-            f"lets the scheduler emit only multiples of {alignment}, while the "
-            f"prefill graph captures every multiple of {block_size} -- so one "
-            f"captured graph in {alignment // block_size} is ever replayable. "
-            f"Pick a divisor of {block_size}, drop --disable-radix-cache and the "
-            "page size is coerced instead, or turn the prefill CUDA graph off."
+            f"dLLM multi-block prefill needs a page size that divides the "
+            f"block size: page_size={view.page_size} against "
+            f"block_size={block_size} aligns prefill chunks to {alignment}, "
+            f"which leaves prompts of {block_size} to {alignment - 1} tokens "
+            f"unschedulable. Pick a valid divisor ({divisors_text}), drop "
+            "--disable-radix-cache so the page size is coerced, or omit "
+            "--dllm-prefill-block-size."
         )
 
     if page_size == view.page_size:

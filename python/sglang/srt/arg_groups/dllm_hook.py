@@ -68,12 +68,21 @@ def handle_dllm_inference(server_args: Any):
     # Backend validation runs after the dLLM attention backend declaration,
     # while memory sizing intentionally happens earlier in the pipeline.
     dllm_config = DllmConfig.from_server_args(server_args)
-    prefill_attention_backend, _ = attention_backends_of(resolving_view(server_args))
+    resolved_cfg = resolving_view(server_args)
+    prefill_attention_backend, _ = attention_backends_of(resolved_cfg)
     _validate_multi_block_prefill_backend(
         block_size=dllm_config.block_size,
         prefill_block_size=dllm_config.prefill_block_size,
         prefill_attention_backend=prefill_attention_backend,
     )
+    if resolved_cfg.enable_mis and dllm_config.uses_multi_block_prefill:
+        raise ValueError(
+            "--enable-mis is not supported with dLLM multi-block prefill "
+            "(--dllm-prefill-block-size or prefill_block_size in "
+            "--dllm-algorithm-config): "
+            f"{dllm_config.prefill_block_size=}, {dllm_config.block_size=}. "
+            "Disable --enable-mis or use single-block prefill."
+        )
     run_post_process_pass(server_args, _dllm_overlap_disable)
 
     # The page-size alignment + block-size cap for dllm moved to the

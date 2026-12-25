@@ -20,6 +20,7 @@ from sglang.srt.arg_groups.choices import (
     removed_choice_message,
 )
 from sglang.srt.arg_groups.model_override_base import (
+    attention_backends_of,
     ep_offset_joiner_of,
     model_config_of,
     resolved_view,
@@ -1170,19 +1171,24 @@ def check_dllm_speculative_decoding(server_args: Any):
 
 
 def check_dllm_deterministic_inference(server_args: Any):
-    """dLLM aligns prefill truncation to the denoising block, not the split tile.
+    """Reject FlashInfer deterministic prefill with dLLM block truncation.
 
-    `add_one_req` asserts `truncation_align_size is None` for dLLM, so without
-    this check the deterministic alignment would be silently ignored rather
-    than refused.
+    FlashInfer deterministic mode sets a split-tile truncation alignment that
+    conflicts with dLLM block-aligned prefill boundaries.
     """
     cfg = resolving_view(server_args)
-    if cfg.dllm_algorithm is not None and cfg.enable_deterministic_inference:
+    if cfg.dllm_algorithm is None or not cfg.enable_deterministic_inference:
+        return
+    prefill_backend, _ = attention_backends_of(cfg)
+    if prefill_backend == "flashinfer":
         raise ValueError(
-            "--enable-deterministic-inference is not supported with diffusion "
-            "LLM inference (--dllm-algorithm): dLLM aligns prefill truncation "
-            "to the denoising block size, which cannot also honour the "
-            "deterministic split-tile alignment."
+            "--enable-deterministic-inference with the FlashInfer prefill "
+            "attention backend is not supported with diffusion LLM inference "
+            "(--dllm-algorithm): dLLM aligns prefill truncation to the "
+            "denoising block size, which conflicts with FlashInfer's "
+            "deterministic split-tile alignment. Use --attention-backend triton "
+            "with --cuda-graph-backend-decode disabled, or disable deterministic "
+            "inference."
         )
 
 

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 
 import msgspec
 
+from sglang.srt.dllm.config import uses_multi_block_prefill
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
 if TYPE_CHECKING:
@@ -76,9 +77,9 @@ class DllmStep(msgspec.Struct, frozen=True, kw_only=True):
                 mode=ForwardMode.EXTEND if causal else ForwardMode.DLLM_EXTEND,
             )
         pure_prefill_end = committed_end // config.block_size * config.block_size
-        if start + config.block_size <= pure_prefill_end:
-            prefill_width = max(config.block_size, config.prefill_block_size)
-            end = min(pure_prefill_end, start + prefill_width)
+        is_prefill = start + config.block_size <= pure_prefill_end
+        if is_prefill and uses_multi_block_prefill(config):
+            end = min(pure_prefill_end, start + config.prefill_block_size)
             return cls(
                 start=start,
                 end=end,
@@ -88,6 +89,6 @@ class DllmStep(msgspec.Struct, frozen=True, kw_only=True):
         return cls(
             start=start,
             end=start + config.block_size,
-            is_prefill=False,
+            is_prefill=is_prefill,
             mode=ForwardMode.DLLM_EXTEND,
         )

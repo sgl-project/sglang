@@ -6,6 +6,7 @@ import math
 from typing import TYPE_CHECKING
 
 from sglang.srt.dllm.blocks import DllmStep, OutputBlocks
+from sglang.srt.dllm.config import uses_multi_block_prefill
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     CLIP_MAX_NEW_TOKENS,
     AddReqResult,
@@ -43,6 +44,7 @@ class DllmAdmission:
         self._width = config.block_size
         self._prefill_width = max(config.block_size, config.prefill_block_size)
         self._separate = config.requires_separate_context_encoding
+        self._multi_block = uses_multi_block_prefill(config)
 
     def _prefill_align(self) -> int:
         return math.lcm(self.adder.page_size, self._width)
@@ -62,7 +64,7 @@ class DllmAdmission:
                 width, end = None, req.dllm_block_offset
             else:
                 end = len(req.full_untruncated_fill_ids)
-        elif req.is_dllm_prefill():
+        elif self._multi_block and req.is_dllm_prefill():
             width = self._prefill_width
             end = req.seqlen // self._width * self._width
             align = self._width
@@ -104,7 +106,7 @@ class DllmAdmission:
         memory.prepare_block_for_pricing(req)
         step = req.next_dllm_step()
         separate_context = self._separate and step.mode == ForwardMode.EXTEND
-        block_prefill = not self._separate and step.is_prefill
+        block_prefill = self._multi_block and step.is_prefill
         align = self._prefill_align() if block_prefill else 1
         minimum = 1 if separate_context else (align if block_prefill else step.width)
         if self.adder.rem_block_tokens < minimum or (
@@ -153,7 +155,7 @@ class DllmAdmission:
         remaining = self.adder.rem_block_tokens
         if self._separate and step.mode == ForwardMode.EXTEND:
             return memory.max_extend_tokens(req, limit=remaining)
-        if not self._separate and step.is_prefill:
+        if self._multi_block and step.is_prefill:
             align = self._prefill_align()
             budget = min(remaining, self.adder.rem_input_tokens, step.width)
             budget = budget // align * align
@@ -177,7 +179,7 @@ class DllmAdmission:
     def _can_try_incoming(self, req: Req, step: DllmStep) -> bool:
         if self.adder.rem_block_tokens <= 0:
             return False
-        if not self._separate and step.is_prefill and self.adder.rem_input_tokens <= 0:
+        if self._multi_block and step.is_prefill and self.adder.rem_input_tokens <= 0:
             return False
         # A mixed pass can still use retained KV. With per-request pricing,
         # a different prefix can change the cost of the next write.

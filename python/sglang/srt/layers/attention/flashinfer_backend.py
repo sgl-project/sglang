@@ -29,7 +29,7 @@ from sglang.kernels.ops.attention.utils import (
 )
 from sglang.kernels.ops.speculative.cache_locs import generate_draft_decode_kv_indices
 from sglang.srt.configs.model_config import AttentionArch
-from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
 from sglang.srt.dllm.prefill_mask import build_dllm_prefill_blockwise_mask
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
@@ -617,19 +617,10 @@ class FlashInferAttnBackend(AttentionBackend):
                 )
             )
 
-        # Only pure block-causal dLLM prefill plans a ragged custom mask, and
-        # it needs dedicated FA2 wrappers because FlashInfer pins backend="auto"
-        # on the first plan (FA3 on SM90 rejects custom masks) and ragged plan()
-        # never clears _custom_mask_buf. Non-dLLM runs allocate nothing.
+        # Pure multi-block dLLM prefill plans a ragged custom mask on FA2
+        # wrappers so FA3 on SM90 and shared ragged _custom_mask_buf stay clean.
         self.prefill_wrappers_ragged_custom_mask = (
-            [
-                BatchPrefillWithRaggedKVCacheWrapper(
-                    self.workspace_buffer, "NHD", backend="fa2"
-                )
-                for _ in range(self.num_wrappers)
-            ]
-            if self.is_dllm_model and not skip_prefill
-            else None
+            self._build_dllm_prefill_custom_mask_wrappers(skip_prefill)
         )
 
         # Create indices updater
@@ -927,6 +918,25 @@ class FlashInferAttnBackend(AttentionBackend):
             token_pos_in_items_len=token_pos_in_items_len & 0xFFFFFFFF,
             max_item_len_ptr=max_item_len_ptr.to(device, non_blocking=True),
         )
+
+    def supports_dllm_prefill_cuda_graph(self) -> bool:
+        return True
+
+    def _build_dllm_prefill_custom_mask_wrappers(
+        self, skip_prefill: bool
+    ) -> Optional[List[BatchPrefillWithRaggedKVCacheWrapper]]:
+        if (
+            skip_prefill
+            or self.dllm_config is None
+            or not uses_multi_block_prefill(self.dllm_config)
+        ):
+            return None
+        return [
+            BatchPrefillWithRaggedKVCacheWrapper(
+                self.workspace_buffer, "NHD", backend="fa2"
+            )
+            for _ in range(self.num_wrappers)
+        ]
 
     def _select_prefill_ragged_wrappers(
         self, custom_mask: Optional[torch.Tensor]

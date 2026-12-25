@@ -1,6 +1,7 @@
 import unittest
 from math import log, sqrt
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -146,6 +147,59 @@ class TestDllmPrefillBlockwiseMask(CustomTestCase):
             ),
             masked_wrappers,
         )
+
+        created = []
+
+        def fake_wrapper(workspace, layout, backend):
+            token = (workspace, layout, backend)
+            created.append(token)
+            return token
+
+        multi_block = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=128,
+            requires_separate_context_encoding=False,
+        )
+        single_block = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=32,
+            requires_separate_context_encoding=False,
+        )
+        separate_context = SimpleNamespace(
+            block_size=32,
+            prefill_block_size=32,
+            requires_separate_context_encoding=True,
+        )
+        module = "sglang.srt.layers.attention.flashinfer_backend"
+        with patch(
+            f"{module}.BatchPrefillWithRaggedKVCacheWrapper",
+            side_effect=fake_wrapper,
+            create=True,
+        ):
+            for cfg, skip_prefill in (
+                (None, False),
+                (single_block, False),
+                (separate_context, False),
+                (multi_block, True),
+            ):
+                stub = SimpleNamespace(
+                    dllm_config=cfg, workspace_buffer="ws", num_wrappers=2
+                )
+                self.assertIsNone(
+                    FlashInferAttnBackend._build_dllm_prefill_custom_mask_wrappers(
+                        stub, skip_prefill
+                    )
+                )
+            self.assertEqual(created, [])
+
+            multi_stub = SimpleNamespace(
+                dllm_config=multi_block, workspace_buffer="ws", num_wrappers=2
+            )
+            built = FlashInferAttnBackend._build_dllm_prefill_custom_mask_wrappers(
+                multi_stub, False
+            )
+            self.assertEqual(len(built), 2)
+            self.assertEqual(created, [("ws", "NHD", "fa2"), ("ws", "NHD", "fa2")])
 
     def test_ragged_multi_block_mask(self):
         mask = build_dllm_prefill_blockwise_mask(

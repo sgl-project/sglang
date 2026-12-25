@@ -6,7 +6,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Callable, List, Optional, Set
 
 from sglang.srt.dllm.admission import DllmAdmission, block_quota
-from sglang.srt.dllm.config import DllmConfig
+from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
 from sglang.srt.dllm.mixin.req import DllmReqPhase
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_LENGTH
@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 
 class SchedulerDllmMixin:
+    _dllm_last_was_prefill: bool = False
+
     def init_diffusion_llm(self: Scheduler):
         self.dllm_config = (
             DllmConfig.from_server_args(self.server_args)
@@ -53,6 +55,7 @@ class SchedulerDllmMixin:
                 f"(max_req_len={self.max_req_len}, "
                 f"max_req_input_len={self.max_req_input_len})"
             )
+        self._dllm_last_was_prefill = False
         self.dllm_manager = DllmManager(
             dllm_config=self.dllm_config,
             abort=self._abort_dllm_req,
@@ -91,17 +94,21 @@ class SchedulerDllmMixin:
             req.init_next_round_input()
         self._fetch_waiting_reqs()
 
-        # Create prefill adder with phase-appropriate block token quota
-        adder = self._create_dllm_prefill_adder(running_bs, running_batch=running_batch)
+        prefer_prefill = self._should_run_dllm_prefill_first()
+        adder = self._create_dllm_prefill_adder(
+            running_bs, running_batch=running_batch, is_prefill=prefer_prefill
+        )
 
         # Process batches
-        forward_mode = self._process_dllm_batches(adder, running_batch=running_batch)
+        forward_mode = self._process_dllm_batches(
+            adder, running_batch=running_batch, prefer_prefill=prefer_prefill
+        )
 
         can_run_list = adder.can_run_list
         if not can_run_list:
-            if adder.preempt_list:
-                self._update_state_for_batch(adder)
             return None
+
+        self._dllm_last_was_prefill = forward_mode == ForwardMode.EXTEND
 
         # Record metrics and update state
         set_time_batch(can_run_list, "set_forward_entry_time")
@@ -341,13 +348,40 @@ class SchedulerDllmMixin:
             ),
         )
 
+    def _should_run_dllm_prefill_first(self: Scheduler) -> bool:
+        prefill_reqs = self.dllm_manager.get_prefill_requests()
+        if not prefill_reqs:
+            return False
+        if (
+            uses_multi_block_prefill(self.dllm_config)
+            and not self.dllm_config.first_done_first_out_mode
+            and self._dllm_last_was_prefill
+            and self.dllm_manager.get_decode_requests()
+        ):
+            return False
+        return True
+
     def _process_dllm_batches(
-        self: Scheduler, adder: PrefillAdder, running_batch: ScheduleBatch
+        self: Scheduler,
+        adder: PrefillAdder,
+        running_batch: ScheduleBatch,
+        *,
+        prefer_prefill: Optional[bool] = None,
     ) -> ForwardMode:
         """Process prefill or decode batches for DLLM."""
         admission = DllmAdmission(self.dllm_config, adder)
         prefill_reqs = self.dllm_manager.get_prefill_requests()
-        if prefill_reqs:
+        prefill_mode = (
+            ForwardMode.EXTEND
+            if (
+                self.dllm_config.requires_separate_context_encoding
+                or uses_multi_block_prefill(self.dllm_config)
+            )
+            else ForwardMode.DLLM_EXTEND
+        )
+        if prefer_prefill is None:
+            prefer_prefill = bool(prefill_reqs)
+        if prefer_prefill and prefill_reqs:
             if self.dllm_config.requires_separate_context_encoding:
                 adder.remaining_mm_patches = get_schedule().max_prefill_mm_patch_tokens
             self._process_batch_by_phase(
@@ -358,7 +392,7 @@ class SchedulerDllmMixin:
                 running_batch=running_batch,
             )
             if adder.can_run_list:
-                return ForwardMode.EXTEND
+                return prefill_mode
 
             adder.remaining_mm_patches = None  # Decode runs without the vision encoder.
             # Cap a decode fallback to the single-block decode quota.
@@ -405,6 +439,23 @@ class SchedulerDllmMixin:
                 DllmReqPhase.INCOMING_DECODE,
                 running_batch=running_batch,
             )
+            if not adder.can_run_list and prefill_reqs:
+                if running_batch.is_empty():
+                    running_batch.batch_is_full = False
+                adder.rem_block_tokens = block_quota(
+                    self.dllm_config,
+                    input_tokens=adder.rem_input_tokens,
+                    is_prefill=True,
+                )
+                self._process_batch_by_phase(
+                    admission,
+                    prefill_reqs,
+                    DllmReqPhase.STAGING_PREFILL,
+                    DllmReqPhase.INCOMING_PREFILL,
+                    running_batch=running_batch,
+                )
+                if adder.can_run_list:
+                    return prefill_mode
         if (
             not adder.can_run_list
             and running_batch.is_empty()
@@ -503,7 +554,10 @@ class SchedulerDllmMixin:
             self.model_config,
             self.spec_algorithm,
             dllm_config=self.dllm_config,
-            is_dllm_prefill=forward_mode == ForwardMode.EXTEND,
+            is_dllm_prefill=(
+                forward_mode == ForwardMode.EXTEND
+                and not self.dllm_config.requires_separate_context_encoding
+            ),
             device=self.device,
         )
         new_batch.prepare_for_extend()
@@ -538,11 +592,11 @@ class SchedulerDllmMixin:
                 with scan.match(req) as scope:
                     if (
                         req.is_dllm_prefill()
-                        and not req.dllm_config.requires_separate_context_encoding
+                        and uses_multi_block_prefill(req.dllm_config)
                         and not req.next_dllm_step().is_prefill
                     ):
                         # Prefix cache hits already cover all full pure-prefill
-                        # blocks; leave this request for the decode phase.
+                        # blocks, so leave this request for the decode phase.
                         req.dllm_phase = DllmReqPhase.INCOMING_DECODE
                         continue
 

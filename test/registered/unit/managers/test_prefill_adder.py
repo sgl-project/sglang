@@ -2530,6 +2530,9 @@ class TestPrefillAdder(CustomTestCase):
 
 
 class TestDllmMultiBlockPrefill(CustomTestCase):
+    def setUp(self):
+        set_global_server_args_for_scheduler(ServerArgs(model_path="dummy"))
+
     def test_dllm_multi_block_prefill_requires_flashinfer(self):
         from sglang.srt.dllm.config import _validate_multi_block_prefill_backend
 
@@ -2643,12 +2646,99 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
         self.assertEqual(req.extend_end, 128)
         self.assertEqual(adder.rem_block_tokens, 128)
 
-        # Partial prompt tail (300 - 288 = 12) is not pure prefill.
+        # Pure prefill near the end of a prompt stops before the partial tail.
+        req.prefix_len = 256
+        req.dllm_phase = DllmReqPhase.STAGING_PREFILL
+        tail_step = req.next_dllm_step()
+        self.assertTrue(tail_step.is_prefill)
+        self.assertEqual(tail_step.end, 288)
+        self.assertEqual(tail_step.mode, ForwardMode.EXTEND)
+
+        # Incoming prompt shorter than prefill_block_size also clips its partial tail.
+        short_req = Req(
+            rid="short-tail",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 76),
+            sampling_params=SamplingParams(max_new_tokens=64, temperature=0),
+            vocab_size=32,
+            dllm_config=config,
+        )
+        short_req.init_next_round_input(cache)
+        short_outcome = DllmAdmission(config, make_adder()).add_incoming(
+            short_req, truncation_align_size=None
+        )
+        self.assertTrue(short_outcome.admitted)
+        self.assertEqual(short_req.extend_end, 64)
+
+        # Valid divisor page_size admits both 32-token and 96-token boundaries.
+        div_cache = RadixCache.create_simulated(page_size=8)
+        div_alloc = MagicMock()
+        div_alloc.page_size = 8
+        div_alloc.available_size.return_value = 10000
+        div_alloc.request_slot_reserve.return_value = 0
+        div_alloc.sub_pool_roles.return_value = (None, (), None)
+        div_alloc.create_prefill_budget.side_effect = lambda tc, **kwargs: (
+            PrefillBudget(div_alloc, tc, **kwargs)
+        )
+        div_cache.token_to_kv_pool_allocator = div_alloc
+        for prompt_len in (32, 96):
+            boundary_req = Req(
+                rid=f"boundary-{prompt_len}",
+                origin_input_text="",
+                origin_input_ids=array("q", [1] * prompt_len),
+                sampling_params=SamplingParams(max_new_tokens=64, temperature=0),
+                vocab_size=32,
+                dllm_config=config,
+            )
+            boundary_req.init_next_round_input(div_cache)
+            div_adder = PrefillAdder(
+                page_size=8,
+                tree_cache=div_cache,
+                token_to_kv_pool_allocator=div_alloc,
+                running_batch=ScheduleBatch(reqs=[]),
+                new_token_ratio=0.7,
+                rem_input_tokens=10000,
+                rem_chunk_tokens=None,
+                num_mixed_decode_tokens=0,
+                block_tokens=block_quota(config, input_tokens=10000, is_prefill=True),
+            )
+            boundary_outcome = DllmAdmission(config, div_adder).add_incoming(
+                boundary_req, truncation_align_size=None
+            )
+            self.assertTrue(boundary_outcome.admitted)
+            self.assertEqual(boundary_req.extend_end, prompt_len)
+
+        # Partial prompt tail (300 - 288 = 12) stays on DLLM_EXTEND.
         req.prefix_len = 288
         req.dllm_phase = DllmReqPhase.STAGING_PREFILL
         step = req.next_dllm_step()
         self.assertFalse(step.is_prefill)
         self.assertEqual(step.mode, ForwardMode.DLLM_EXTEND)
+
+        # Default single-block config stays on DLLM_EXTEND from token 0 while
+        # keeping prefill phase priority identical to main.
+        single_cfg = DllmConfig(
+            algorithm="LowConfidence",
+            algorithm_config={},
+            block_size=32,
+            mask_id=0,
+            max_running_requests=2,
+            prefill_block_size=32,
+        )
+        self.assertFalse(single_cfg.uses_multi_block_prefill)
+        single_req = Req(
+            rid="single-block",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 300),
+            sampling_params=SamplingParams(max_new_tokens=64, temperature=0),
+            vocab_size=32,
+            dllm_config=single_cfg,
+        )
+        self.assertEqual(single_req.dllm_phase, DllmReqPhase.INCOMING_PREFILL)
+        single_step = single_req.next_dllm_step()
+        self.assertTrue(single_step.is_prefill)
+        self.assertEqual(single_step.mode, ForwardMode.DLLM_EXTEND)
+        self.assertEqual(single_step.end, 32)
 
         # Respects rem_input_tokens cap on pure prefill.
         capped_req = Req(
@@ -2774,6 +2864,11 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
         )
 
     def test_dllm_prefill_cuda_graph_capability_gate(self):
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+        from sglang.srt.layers.attention.flashinfer_backend import (
+            FlashInferAttnBackend,
+        )
+        from sglang.srt.layers.attention.hybrid_attn_backend import HybridAttnBackend
         from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
             PrefillCudaGraphRunner,
@@ -2781,6 +2876,26 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
 
         class FakeBreakableBackend:
             pass
+
+        class OtherAttnBackend(AttentionBackend):
+            pass
+
+        class StubFlashInferBackend(FlashInferAttnBackend):
+            def __init__(self):
+                pass
+
+        fi_backend = StubFlashInferBackend()
+        other_backend = OtherAttnBackend()
+        hybrid_runner = SimpleNamespace(
+            kv_cache_dtype=None,
+            token_to_kv_pool=None,
+            req_to_token_pool=None,
+            runner_ids=None,
+        )
+        hybrid_fi_prefill = HybridAttnBackend(hybrid_runner, fi_backend, other_backend)
+        hybrid_other_prefill = HybridAttnBackend(
+            hybrid_runner, other_backend, fi_backend
+        )
 
         runner = SimpleNamespace(
             backend=FakeBreakableBackend(),
@@ -2791,7 +2906,7 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
             max_context_size=None,
             max_seq_len=None,
             dllm_attention=None,
-            model_runner=SimpleNamespace(attn_backend=object()),
+            model_runner=SimpleNamespace(attn_backend=fi_backend),
             _is_full_backend=False,
             _fa4_prefill=False,
             _qwen_bcg_hc_sidechannel=False,
@@ -2829,13 +2944,24 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
         )
         module = "sglang.srt.model_executor.runner.prefill_cuda_graph_runner"
         with (
-            patch(
-                f"{module}._is_flashinfer_attention_backend", return_value=True
-            ) as is_flashinfer,
             patch(f"{module}.is_hip", return_value=False) as mock_is_hip,
             patch(f"{module}.is_npu", return_value=False),
         ):
             self.assertTrue(PrefillCudaGraphRunner.can_run_graph(runner, forward_batch))
+
+            runner.model_runner.attn_backend = hybrid_fi_prefill
+            self.assertTrue(PrefillCudaGraphRunner.can_run_graph(runner, forward_batch))
+
+            runner.model_runner.attn_backend = hybrid_other_prefill
+            self.assertFalse(
+                PrefillCudaGraphRunner.can_run_graph(runner, forward_batch)
+            )
+
+            runner.model_runner.attn_backend = other_backend
+            self.assertFalse(
+                PrefillCudaGraphRunner.can_run_graph(runner, forward_batch)
+            )
+            runner.model_runner.attn_backend = fi_backend
 
             runner.prefill_backend_name = "full"
             self.assertFalse(
@@ -2861,12 +2987,6 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
             )
             forward_batch.input_ids = [1] * 32
 
-            is_flashinfer.return_value = False
-            self.assertFalse(
-                PrefillCudaGraphRunner.can_run_graph(runner, forward_batch)
-            )
-            is_flashinfer.return_value = True
-
             mock_is_hip.return_value = True
             self.assertFalse(
                 PrefillCudaGraphRunner.can_run_graph(runner, forward_batch)
@@ -2876,6 +2996,122 @@ class TestDllmMultiBlockPrefill(CustomTestCase):
             forward_batch.dllm_config = None
             forward_batch.input_ids = [1] * 31
             self.assertTrue(PrefillCudaGraphRunner.can_run_graph(runner, forward_batch))
+
+    def test_dllm_no_fdfo_alternates_prefill_and_decode(self):
+        from sglang.srt.dllm.admission import block_quota
+        from sglang.srt.dllm.config import DllmConfig
+        from sglang.srt.dllm.mixin.req import DllmReqPhase
+        from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        class _StubDllmScheduler(SchedulerDllmMixin):
+            def __init__(self, dllm_config, dllm_manager, tree_cache):
+                self.dllm_config = dllm_config
+                self.dllm_manager = dllm_manager
+                self._dllm_last_was_prefill = False
+                self.tree_cache = tree_cache
+                self.truncation_align_size = None
+                self.enable_priority_preemption = False
+
+            def get_num_allocatable_reqs(self, running_bs, num_held_rows=0):
+                return 8
+
+        config = DllmConfig(
+            algorithm="LowConfidence",
+            algorithm_config={},
+            block_size=32,
+            mask_id=0,
+            max_running_requests=2,
+            first_done_first_out_mode=False,
+            prefill_block_size=128,
+        )
+        cache = RadixCache.create_simulated(page_size=32)
+        allocator = MagicMock()
+        allocator.page_size = 32
+        allocator.available_size.return_value = 10000
+        allocator.request_slot_reserve.return_value = 0
+        allocator.sub_pool_roles.return_value = (None, (), None)
+        allocator.create_prefill_budget.side_effect = lambda tc, **kwargs: (
+            PrefillBudget(allocator, tc, **kwargs)
+        )
+        cache.token_to_kv_pool_allocator = allocator
+
+        prefill_req = Req(
+            rid="long-prefill",
+            origin_input_text="",
+            origin_input_ids=array("q", [1] * 300),
+            sampling_params=SamplingParams(max_new_tokens=64, temperature=0),
+            vocab_size=32,
+            dllm_config=config,
+        )
+        prefill_req.init_next_round_input(cache)
+        cached_req = Req(
+            rid="cached-decode",
+            origin_input_text="",
+            origin_input_ids=array("q", [2] * 128),
+            sampling_params=SamplingParams(max_new_tokens=64, temperature=0),
+            vocab_size=32,
+            dllm_config=config,
+        )
+        cached_req.dllm_initialized = True
+        cached_req.prefix_len = 128
+        cached_req.dllm_block_offset = 128
+        cached_req.full_untruncated_fill_ids = array("q", [2] * 128 + [0] * 32)
+        cached_req.dllm_phase = DllmReqPhase.STAGING_DECODE
+
+        manager = DllmManager(dllm_config=config, abort=lambda _req: None)
+        manager.add_waiting_reqs([prefill_req, cached_req])
+        sched = _StubDllmScheduler(config, manager, cache)
+
+        def run_round():
+            prefer_prefill = sched._should_run_dllm_prefill_first()
+            adder = PrefillAdder(
+                page_size=32,
+                tree_cache=cache,
+                token_to_kv_pool_allocator=allocator,
+                running_batch=ScheduleBatch(reqs=[]),
+                new_token_ratio=0.7,
+                rem_input_tokens=10000,
+                rem_chunk_tokens=None,
+                num_mixed_decode_tokens=0,
+                block_tokens=block_quota(
+                    config, input_tokens=10000, is_prefill=prefer_prefill
+                ),
+            )
+            mode = sched._process_dllm_batches(
+                adder,
+                running_batch=ScheduleBatch(reqs=[]),
+                prefer_prefill=prefer_prefill,
+            )
+            sched._dllm_last_was_prefill = mode == ForwardMode.EXTEND
+            return mode, adder.can_run_list
+
+        mode1, reqs1 = run_round()
+        self.assertEqual(mode1, ForwardMode.EXTEND)
+        self.assertEqual(reqs1, [prefill_req])
+        prefill_req.prefix_len = 128
+
+        # Cached decode gets its turn before the remaining prefill chunks.
+        mode2, reqs2 = run_round()
+        self.assertEqual(mode2, ForwardMode.DLLM_EXTEND)
+        self.assertEqual(reqs2, [cached_req])
+
+        mode3, reqs3 = run_round()
+        self.assertEqual(mode3, ForwardMode.EXTEND)
+        self.assertEqual(reqs3, [prefill_req])
+        self.assertEqual(prefill_req.extend_end, 256)
+
+        # FDFO keeps prefill-first ordering across consecutive rounds.
+        config.first_done_first_out_mode = True
+        self.assertTrue(sched._should_run_dllm_prefill_first())
+
+        # Default single-block prefill keeps ForwardMode.DLLM_EXTEND.
+        config.prefill_block_size = 32
+        prefill_req.prefix_len = 0
+        prefill_req.dllm_phase = DllmReqPhase.STAGING_PREFILL
+        mode_single, reqs_single = run_round()
+        self.assertEqual(mode_single, ForwardMode.DLLM_EXTEND)
+        self.assertEqual(reqs_single, [prefill_req])
 
     def test_algorithms_without_logprobs_reject_return_logprob(self):
         from sglang.srt.dllm.algorithm import get_algorithm_cls

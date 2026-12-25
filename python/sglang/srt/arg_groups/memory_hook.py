@@ -33,11 +33,6 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_PP_PREFILL_CUDA_GRAPH_MAX_TOKENS = 8192
 
-
-# Above this many captured buckets, capture time and graph memory stop being
-# a rounding error on startup and deserve saying out loud.
-_DLLM_PREFILL_BUCKET_COUNT_WARN_THRESHOLD = 64
-
 # DeepEP a2a can hang capturing a breakable prefill bucket that is not a
 # multiple of this (see cuda_graph_hook.apply_deepep_adjustments, which rounds
 # the generic schedule up to it).
@@ -102,25 +97,11 @@ def handle_offload_compatibility(server_args: Any) -> None:
 def dllm_prefill_graph_alignment(
     server_args: Any, *, dllm_config: Any = None
 ) -> Optional[int]:
-    """Bucket granularity to capture the pure dLLM prefill graph at.
+    """Bucket granularity for opt-in multi-block pure dLLM prefill graphs.
 
-    The scheduler emits totals that are multiples of the block size:
-    ``PrefillAdder._get_dllm_extend_len`` aligns to ``lcm(page_size,
-    block_size)`` and ``overrides._dllm_page_size`` keeps the page size a
-    divisor of the block, so that lcm *is* the block size. That is what lets
-    this run at memory sizing, where the page size is not settled yet.
-
-    Under DeepEP the capture steps by ``lcm(block_size, 8)`` instead, because
-    a2a can hang capturing a bucket that is not a multiple of 8. Coarser than
-    what the scheduler emits, so this is the one case where a total can miss
-    every bucket and fall back to eager -- still better than capturing none of
-    them. ``--enable-waterfill`` resolves to deepep too, but only at
-    ``handle_a2a_moe``, after this read (and after
-    ``cuda_graph_hook.apply_deepep_adjustments``, which reads it just as early).
-
-    ``None`` when the run has no dLLM prefill graph. ``dllm_config`` lets a
-    caller that already built one pass it in; ``DllmConfig.from_server_args``
-    loads the HF config.
+    Returns ``block_size`` (or ``lcm(block_size, 8)`` under DeepEP) when
+    multi-block pure dLLM prefill uses Breakable CUDA graphs, and ``None``
+    otherwise so default single-block launches keep the baseline schedule.
     """
     cfg = resolving_view(server_args)
     if cfg.dllm_algorithm is None:
@@ -128,36 +109,82 @@ def dllm_prefill_graph_alignment(
     if cfg.cuda_graph_config.prefill.backend != Backend.BREAKABLE:
         return None
 
-    from sglang.srt.dllm.config import DllmConfig
+    from sglang.srt.dllm.config import DllmConfig, uses_multi_block_prefill
 
     if dllm_config is None:
         dllm_config = DllmConfig.from_server_args(server_args)
-    if dllm_config.requires_separate_context_encoding:
+    if not uses_multi_block_prefill(dllm_config):
         return None
     if resolved_view(server_args).moe_a2a_backend == "deepep":
         return math.lcm(dllm_config.block_size, _DEEPEP_PREFILL_BUCKET_MULTIPLE)
     return dllm_config.block_size
 
 
+def _bound_dllm_prefill_buckets(
+    *,
+    alignment: int,
+    prefill_block_size: int,
+    max_tokens: int,
+    max_buckets: int,
+    generic_buckets: Sequence[int],
+) -> list[int]:
+    if max_tokens < alignment:
+        return []
+    if max_tokens // alignment <= max_buckets:
+        return list(range(alignment, max_tokens + 1, alignment))
+
+    # Keep full-chunk totals and alignment-snapped generic buckets within the
+    # baseline capture count so graph memory stays bounded on small blocks.
+    chunk_step = math.lcm(alignment, prefill_block_size)
+    anchors: set[int] = {alignment, max_tokens}
+    if max_tokens // chunk_step <= max_buckets:
+        anchors.update(range(chunk_step, max_tokens + 1, chunk_step))
+    snapped = {
+        size // alignment * alignment
+        for size in generic_buckets
+        if alignment <= size <= max_tokens
+    }
+    merged = sorted(anchors | snapped)
+    if len(merged) <= max_buckets:
+        return merged
+
+    ordered_anchors = sorted(anchors)
+    if len(ordered_anchors) >= max_buckets:
+        if max_buckets == 1:
+            return [max_tokens]
+        last = len(ordered_anchors) - 1
+        indices = {round(i * last / (max_buckets - 1)) for i in range(max_buckets)}
+        return [ordered_anchors[i] for i in sorted(indices)]
+
+    extras = [value for value in merged if value not in anchors]
+    remaining = max_buckets - len(ordered_anchors)
+    if remaining == 1:
+        picked = [extras[len(extras) // 2]]
+    else:
+        last = len(extras) - 1
+        indices = {round(i * last / (remaining - 1)) for i in range(remaining)}
+        picked = [extras[i] for i in sorted(indices)]
+    return sorted(ordered_anchors + picked)
+
+
 def generate_dllm_prefill_cuda_graph_batch_sizes(
     server_args: Any, max_bs: int
 ) -> Optional[list[int]]:
-    """Generate exact aggregate-token buckets for pure dLLM prefill.
+    """Generate aligned aggregate-token buckets for multi-block dLLM prefill.
 
-    Bidirectional block attention cannot be padded up to a captured bucket, so
-    ``can_replay_locally`` requires an exact match (see
-    ``PrefillCudaGraphRunner``) and the generic geometric schedule would miss
-    most legal totals. Single-block runs included: the exact-bucket gate does
-    not distinguish them.
+    Bidirectional block attention requires exact bucket matches in
+    ``PrefillCudaGraphRunner``. Returns ``None`` for default single-block runs
+    and caps multi-block capture counts to the baseline prefill bucket budget.
     """
     cfg = resolving_view(server_args)
-    # The guards `dllm_prefill_graph_alignment` applies, repeated to keep the
-    # HF config load off runs with no dLLM prefill graph to size.
     if cfg.dllm_algorithm is None:
         return None
     if cfg.cuda_graph_config.prefill.backend != Backend.BREAKABLE:
         return None
 
+    from sglang.srt.arg_groups.cuda_graph_hook import (
+        generate_prefill_cuda_graph_batch_sizes,
+    )
     from sglang.srt.dllm.config import DllmConfig
 
     dllm_config = DllmConfig.from_server_args(server_args)
@@ -165,29 +192,38 @@ def generate_dllm_prefill_cuda_graph_batch_sizes(
     if alignment is None:
         return None
 
-    # Read while max_running_requests is typically still unset, so DllmConfig
-    # reports 1. Neither later writer reaches a dLLM run: the speculative
-    # handlers (check_dllm_speculative_decoding rejects the combination) and
-    # apply_deepseek_v4_defaults (arch-gated).
     max_tokens = dllm_config.prefill_block_size * dllm_config.max_running_requests
     if cfg.max_prefill_tokens is not None:
         max_tokens = min(max_tokens, cfg.max_prefill_tokens)
     max_tokens = min(max_tokens, max_bs)
     max_tokens = max_tokens // alignment * alignment
-    capture_bs = (
-        list(range(alignment, max_tokens + 1, alignment)) if max_tokens > 0 else []
+    generic_buckets = generate_prefill_cuda_graph_batch_sizes(max_bs)
+    max_buckets = max(1, len(generic_buckets))
+    exact_count = max_tokens // alignment if max_tokens > 0 else 0
+    capture_bs = _bound_dllm_prefill_buckets(
+        alignment=alignment,
+        prefill_block_size=dllm_config.prefill_block_size,
+        max_tokens=max_tokens,
+        max_buckets=max_buckets,
+        generic_buckets=generic_buckets,
     )
     if not capture_bs:
-        # An empty list leaves the breakable prefill graph with nothing to
-        # capture, so every pure dLLM prefill stays eager.
         logger.warning(
             "No dLLM prefill CUDA graph bucket fits alignment=%d within "
-            "the prefill budget; pure dLLM prefill will run eager.",
+            "the prefill budget. Pure dLLM prefill will run eager.",
             alignment,
         )
+    elif len(capture_bs) < exact_count:
+        logger.info(
+            "Bounded dLLM prefill CUDA graph buckets to %d of %d aligned "
+            "totals: alignment=%d, max_tokens=%d. Totals between buckets "
+            "run eager.",
+            len(capture_bs),
+            exact_count,
+            alignment,
+            max_tokens,
+        )
     elif alignment != dllm_config.block_size:
-        # Coarser than the scheduler's own granularity (DeepEP), so this
-        # list deliberately does not cover every reachable total.
         logger.info(
             "Configured %d dLLM prefill CUDA graph buckets: alignment=%d, "
             "coarsened from the %d-token block for DeepEP, max_tokens=%d. "
@@ -205,35 +241,29 @@ def generate_dllm_prefill_cuda_graph_batch_sizes(
             alignment,
             max_tokens,
         )
-    if len(capture_bs) > _DLLM_PREFILL_BUCKET_COUNT_WARN_THRESHOLD:
-        # Every reachable aligned total gets its own graph, so a small
-        # block size over a large prefill budget captures a lot of them.
-        logger.warning(
-            "%d dLLM prefill CUDA graphs will be captured (alignment=%d, "
-            "max_tokens=%d). Lower --max-running-requests, "
-            "--max-prefill-tokens or --cuda-graph-max-bs-prefill to cut "
-            "startup time and graph memory.",
-            len(capture_bs),
-            alignment,
-            max_tokens,
-        )
     return capture_bs
 
 
 def generate_effective_prefill_cuda_graph_batch_sizes(
     server_args: Any, max_bs: int
 ) -> list[int]:
-    """Use dLLM exact buckets when applicable, otherwise generic buckets."""
+    """Use dLLM prefill buckets when multi-block prefill is active, else generic."""
     from sglang.srt.arg_groups.cuda_graph_hook import (
         generate_prefill_cuda_graph_batch_sizes,
     )
 
     dllm_capture_bs = generate_dllm_prefill_cuda_graph_batch_sizes(server_args, max_bs)
-    return (
-        dllm_capture_bs
-        if dllm_capture_bs is not None
-        else generate_prefill_cuda_graph_batch_sizes(max_bs)
-    )
+    if dllm_capture_bs is not None:
+        return dllm_capture_bs
+    capture_bs = generate_prefill_cuda_graph_batch_sizes(max_bs)
+    cfg = resolving_view(server_args)
+    if (
+        cfg.dllm_algorithm is not None
+        and cfg.cuda_graph_config.prefill.backend == Backend.BREAKABLE
+        and resolved_view(server_args).moe_a2a_backend == "deepep"
+    ):
+        return sorted({((b + 7) // 8) * 8 for b in capture_bs})
+    return capture_bs
 
 
 def handle_gpu_memory_settings(server_args: Any):

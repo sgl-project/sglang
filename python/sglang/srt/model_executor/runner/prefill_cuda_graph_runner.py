@@ -398,12 +398,6 @@ class _ChunkedPrefixCaptureBuffers:
     kv_indices: torch.Tensor  # (max_chunks, prefix_chunk_capacity)
 
 
-def _is_flashinfer_attention_backend(attn_backend: object) -> bool:
-    from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
-
-    return isinstance(attn_backend, FlashInferAttnBackend)
-
-
 def prefill_failure_msg(backend_name: str) -> str:
     """Render PREFILL_CUDA_GRAPH_CAPTURE_FAILED_MSG with a backend-specific
     numbered suggestion list. The runner is only constructed for BREAKABLE
@@ -1706,7 +1700,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             device_type = torch.device(self.device).type
             if device_type != "cuda" or is_hip() or is_npu():
                 return False
-            if not _is_flashinfer_attention_backend(self.model_runner.attn_backend):
+            if not self.model_runner.attn_backend.supports_dllm_prefill_cuda_graph():
                 return False
 
         if is_mixed and getattr(self, "prefer_eager_mixed_prefill", False):
