@@ -526,7 +526,7 @@ class PrefillBudget:
         ) and self.state_slots_fit(demand.state_slots)
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
-        available_tokens = int(self.remaining_total)
+        available_tokens = int(min(self.remaining_total, self.remaining_current))
         if is_cp_sharded_padded():
             available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
         available = min(
@@ -546,8 +546,32 @@ class PrefillBudget:
         state_slots: int = 0,
         request_rows: int = 0,
         chunk_align: int | None = None,
+        per_req_token_overhead: int | None = None,
     ) -> int | None:
-        return chunk_limit
+        # Price state and overhead before converting free pages into a cut.
+        if not self.state_slots_fit(state_slots):
+            return None
+        overhead = (
+            self.page_size if per_req_token_overhead is None else per_req_token_overhead
+        )
+        free = (
+            int(min(self.remaining_current, self.remaining_total))
+            - state_slots * self.state_slot_cost
+            - overhead
+        )
+        if free < 0:
+            return None
+        cap = free // self.page_size * self.page_size
+        if is_cp_sharded_padded():
+            # The prefix already owns the tail of its last logical CP page.
+            prefix = req.prefix_len
+            cap += self.ceil_paged_tokens(prefix) - prefix
+        if min(extend_input_len, chunk_limit) <= cap:
+            return chunk_limit
+        if chunk_align:
+            granule = chunk_granule(self.page_size, chunk_align)
+            cap = cap // granule * granule
+        return cap if cap > 0 else None
 
     def reserve(self, cost: PrefillCost) -> None:
         """Apply the winning quote. No request or allocator reads here."""
@@ -769,7 +793,7 @@ class SWAPrefillBudget(PrefillBudget):
         return super().has_capacity() and self.remaining_window_tokens > 0
 
     def available_chunk_tokens(self, chunk_limit: int) -> int | None:
-        available_tokens = int(self.remaining_total)
+        available_tokens = int(min(self.remaining_total, self.remaining_current))
         if is_cp_sharded_padded():
             available_tokens = get_cp_sharded_padded_available_tokens(available_tokens)
         available = min(
@@ -787,6 +811,26 @@ class SWAPrefillBudget(PrefillBudget):
                 available_tokens - self.page_size,
             )
         return available if available > 0 else None
+
+    def fit_chunk(
+        self, req, *, extend_input_len, max_new_tokens, chunk_limit, **kwargs
+    ) -> int | None:
+        limit = super().fit_chunk(
+            req,
+            extend_input_len=extend_input_len,
+            max_new_tokens=max_new_tokens,
+            chunk_limit=chunk_limit,
+            **kwargs,
+        )
+        if limit is None or self.req_ring:
+            return limit
+        # A finishing chunk also needs the window headroom for decode.
+        needed = self.swa_tokens(
+            min(extend_input_len, limit),
+            max_new_tokens if extend_input_len <= limit else 0,
+            chunk_limit=chunk_limit,
+        )
+        return limit if needed <= self.remaining_window_tokens else None
 
     def price(self, write: PrefillWrite) -> PrefillCost:
         from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -813,11 +857,15 @@ class SWAPrefillBudget(PrefillBudget):
                 write.deferred_max_new_tokens,
                 chunk_limit=write.chunk_limit,
             )
-        check = self.swa_tokens(
-            write.extend_input_len,
-            write.decode_to_check,
-            chunk_limit=write.chunk_limit,
-            window_host_hit_lengths=write.window_host_hit_lengths,
+        check = (
+            0
+            if self.req_ring and write.is_chunked_continuation
+            else self.swa_tokens(
+                write.extend_input_len,
+                write.decode_to_check,
+                chunk_limit=write.chunk_limit,
+                window_host_hit_lengths=write.window_host_hit_lengths,
+            )
         )
 
         def with_window(demand, tokens, extra=0):
@@ -1481,16 +1529,23 @@ class ChainPrefillBudget(PrefillBudget):
         state_slots: int = 0,
         request_rows: int = 0,
         chunk_align: int | None = None,
+        per_req_token_overhead: int | None = None,
     ) -> int | None:
         """The next chunk of the admitted chunked request ``req``: it needs only
         the rows it writes now. Without them it waits while others hold rows,
         else shrinks onto the truncation grid, so a lone request always finishes."""
         candidate = min(extend_input_len, chunk_limit)
+        extra_tokens = (
+            0
+            if per_req_token_overhead is None
+            else per_req_token_overhead - self.page_size
+        )
         fits = dict(
             chunk_limit=chunk_limit,
             host_hit_lengths=None,
             state_slots=state_slots,
             request_rows=request_rows,
+            extra_tokens=extra_tokens,
             now=True,
         )
         if self._chunk_fits(candidate, 0, **fits):

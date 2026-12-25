@@ -424,11 +424,16 @@ class TestPrefillAdder(CustomTestCase):
             enable_priority_scheduling=False,
             schedule_low_priority_values_first=False,
         )
-        for encoder_replay in (False, True):
-            with self.subTest(encoder_replay=encoder_replay):
+        for encoder_replay, input_budget in (
+            (False, 4096),
+            (True, 4096),
+            (False, 2048),
+        ):
+            with self.subTest(encoder_replay=encoder_replay, input_budget=input_budget):
                 adder = self.create_shortest_prefill_adder(
                     encoder_replay=encoder_replay
                 )
+                adder.rem_input_tokens = input_budget
                 continuation = self.create_shared_req("continuation")
                 continuation.full_untruncated_fill_ids = list(range(16384))
                 if encoder_replay:
@@ -449,7 +454,7 @@ class TestPrefillAdder(CustomTestCase):
                 chunk_tokens = planner.next_chunk_tokens(
                     continuation,
                     waiting,
-                    adder.chunk_budget(continuation),
+                    adder.chunk_reservation_budget(continuation),
                     adder.page_size,
                     processed_tokens=0,
                 )
@@ -459,9 +464,36 @@ class TestPrefillAdder(CustomTestCase):
                 for req in waiting:
                     _add_req(adder, req, has_chunked_req=True)
                 self.assertEqual(adder.can_run_list, [continuation, *waiting])
+                self.assertGreaterEqual(adder.rem_input_tokens, 0)
                 self.assertIsNone(adder.new_chunked_req)
                 self.assertGreaterEqual(adder.rem_chunk_tokens, 0)
                 self.assertGreaterEqual(adder.rem_total_tokens, 0)
+
+    def test_continuation_respects_page_charge_after_mixed_decode(self):
+        # A mixed decode row can leave a non-page-aligned input budget.
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 4096
+        for exact, mixed, expected in (
+            (False, 63, 128),
+            (True, 63, 129),
+            (False, 129, 0),
+        ):
+            with self.subTest(exact=exact, mixed=mixed):
+                adder = self.create_adder(
+                    page_size=64,
+                    rem_chunk_tokens=192,
+                    rem_input_tokens=192,
+                    num_mixed_decode_tokens=mixed,
+                )
+                adder.cuts = PrefillCuts(page_size=adder.page_size, exact_fill=exact)
+                req = self.create_shared_req("mixed-decode")
+                req.prefix_len = 64
+                req.full_untruncated_fill_ids = list(range(2048))
+                limit = adder.chunk_reservation_budget(req)
+                self.assertIs(adder.add_chunked_req(req, limit), req)
+                self.assertEqual(req.extend_len, expected)
+                self.assertEqual(adder.rem_input_tokens, 192 - mixed - expected)
 
     def test_a_second_unfinished_chunk_is_refused(self):
         """Only one chunked request is tracked: a request that needs a chunk
@@ -576,6 +608,224 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertEqual(req.extend_end % page, 0)
                 else:
                     self.assertEqual(req.extend_len, chunk_budget)
+
+    def test_continuation_strict_chunk_grid_parks_instead_of_overallocating(self):
+        """When strict chunk grid exceeds available KV, the continuation parks
+        rather than letting grid_continuation_limit exceed allocator capacity."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        self.mock_token_allocator.available_size.return_value = 6144
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=8192
+        )
+        adder.cuts = PrefillCuts(
+            page_size=adder.page_size, grid=8192, policy=GridPolicy.REQUIRED
+        )
+        req = self.create_shared_req("continuation")
+        req.prefix_len = 8192
+        req.full_untruncated_fill_ids = list(range(24576))
+        before_total = adder.memory_budget.total_offset
+        before_current = adder.memory_budget.current_offset
+
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
+        self.assertTrue(adder.chunked_req_waits)
+        self.assertEqual(adder.can_run_list, [])
+        self.assertIsNone(req.extend_end)
+        self.assertEqual(adder.memory_budget.total_offset, before_total)
+        self.assertEqual(adder.memory_budget.current_offset, before_current)
+
+    def test_continuation_bounds_by_allocatable_kv_overhead_and_state_cost(self):
+        """PrefillBudget continuations leave room for per-request overhead and
+        state-slot cost even when request_slot_reserve == 0."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+
+        # Exact-page capacity with overhead: fits 6080 + 64 == 6144, not 6144.
+        self.mock_token_allocator.available_size.return_value = 6144
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=8192
+        )
+        req = self.create_shared_req("tight-overhead")
+        req.prefix_len = 8192
+        req.full_untruncated_fill_ids = list(range(24576))
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
+        self.assertEqual(req.extend_len, 6080)
+        self.assertEqual(adder.memory_budget.remaining_current, 0)
+        # Current main commits the unfinished rest into the total budget.
+        self.assertLessEqual(adder.memory_budget.remaining_total, 0)
+
+        # Tight current_offset vs total_offset: bounds by min(current, total).
+        self.mock_token_allocator.available_size.return_value = 1024
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+        )
+        adder.memory_budget.current_offset = 832
+        req = self.create_shared_req("tight-current")
+        req.prefix_len = 64
+        req.full_untruncated_fill_ids = list(range(2048))
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
+        self.assertEqual(req.extend_len, 128)
+        self.assertEqual(adder.memory_budget.remaining_current, 0)
+
+        # Single page left (<= page_size overhead): parks cleanly.
+        self.mock_token_allocator.available_size.return_value = 64
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=512
+        )
+        req = self.create_shared_req("one-page-left")
+        req.prefix_len = 64
+        req.full_untruncated_fill_ids = list(range(1024))
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
+        self.assertIsNone(req.extend_end)
+        self.assertEqual(adder.can_run_list, [])
+
+        # Extra per_req_token_overhead beyond page_size (e.g. interleaved shard):
+        # fit_chunk deducts the per-request overhead so shrunk chunks fit cleanly.
+        for avail, expected_len in ((768, 512), (512, 256), (256, None)):
+            with self.subTest(sharded_avail=avail):
+                self.mock_token_allocator.available_size.return_value = avail
+                adder = self.create_adder(
+                    self.create_running_batch(), page_size=64, rem_chunk_tokens=1024
+                )
+                adder.per_req_token_overhead = 256
+                req = self.create_shared_req(f"sharded-overhead-{avail}")
+                req.prefix_len = 64
+                req.full_untruncated_fill_ids = list(range(2048))
+                self.assertIs(
+                    adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+                )
+                if expected_len is None:
+                    self.assertIsNone(req.extend_end)
+                    self.assertEqual(adder.can_run_list, [])
+                    self.assertTrue(adder.chunked_req_waits)
+                else:
+                    self.assertEqual(req.extend_len, expected_len)
+                    self.assertEqual(adder.can_run_list, [req])
+                    self.assertEqual(adder.memory_budget.remaining_current, 0)
+
+        # SSM / Mamba state_slot_cost deducted against PrefillBudget.
+        self.mock_token_allocator.available_size.return_value = 512
+        adder = self.create_adder(
+            self.create_running_batch(), page_size=64, rem_chunk_tokens=512
+        )
+        adder.memory_budget.state_slot_cost = 256
+        adder.memory_budget.request_state_slots = lambda req: 1
+        req = self.create_shared_req("mamba-state")
+        req.prefix_len = 64
+        req.full_untruncated_fill_ids = list(range(1024))
+        self.assertIs(
+            adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+        )
+        self.assertEqual(req.extend_len, 192)
+        self.assertEqual(adder.memory_budget.remaining_current, 0)
+
+    def test_swa_continuation_respects_tight_full_pool(self):
+        """SWAPrefillBudget continuations also respect a tight FULL pool and, for
+        per-request SWA rings, do not re-charge remaining_window_tokens."""
+        self.mock_token_allocator.mock_add_spec(SWATokenToKVPoolAllocator)
+        self.mock_token_allocator.pools_share_memory = False
+        self.mock_token_allocator.has_window_pool = True
+        self.mock_token_allocator.size_swa = 1_000_000
+        self.mock_token_allocator.request_slot_reserve.return_value = 0
+        self.mock_token_allocator.swa_ring_cost_tokens = 4096
+        self.mock_tree_cache.sliding_window_size = 128
+        for ring, window in ((False, 100_000), (True, 0)):
+            for full, expected in ((100, None), (256, 192)):
+                with self.subTest(ring=ring, full=full):
+                    self.mock_token_allocator.swa_req_ring = ring
+                    self.mock_token_allocator.swa_available_size.return_value = window
+                    self.mock_token_allocator.full_available_size.return_value = full
+                    self.mock_token_allocator.available_size.return_value = full
+                    adder = self._swa_budget_adder(page_size=64, rem_chunk_tokens=2048)
+                    req = self.create_mock_req(
+                        "chunked", priority=0, max_new_tokens=128
+                    )
+                    req.full_untruncated_fill_ids = list(range(500))
+                    self.assertIs(
+                        adder.add_chunked_req(req, adder.chunk_reservation_budget(req)),
+                        req,
+                    )
+                    self.assertEqual(req.extend_end, expected)
+                    self.assertEqual(
+                        adder.can_run_list, [] if expected is None else [req]
+                    )
+                    if expected:
+                        self.assertEqual(adder.memory_budget.remaining_current, 0)
+                    if ring:
+                        self.assertEqual(adder.memory_budget.remaining_window_tokens, 0)
+
+    def test_finishing_chunk_needs_window_space_for_decode(self):
+        self.mock_tree_cache.sliding_window_size = 128
+        self.mock_token_allocator.full_available_size.return_value = 4096
+        self.mock_token_allocator.available_size.return_value = 4096
+        req = self.create_shared_req("last-chunk", max_new_tokens=8)
+        req.prefix_len = 64
+        req.full_untruncated_fill_ids = list(range(128))
+        # The last 64 prompt rows and one page fit, but decode still needs 8.
+        for window, admitted in ((128, False), (136, True)):
+            with self.subTest(window=window):
+                self.mock_token_allocator.swa_available_size.return_value = window
+                adder = self._swa_budget_adder(page_size=64, rem_chunk_tokens=512)
+                adder.add_chunked_req(req, adder.chunk_reservation_budget(req))
+                self.assertEqual(adder.can_run_list, [req] if admitted else [])
+                self.assertEqual(adder.chunked_req_waits, not admitted)
+
+    def test_cp_sharded_padded_continuation_fits_tail_and_overhead(self):
+        """CP padded continuations count existing prefix tail without exceeding
+        allocatable KV capacity."""
+        self.mock_tree_cache.supports_mamba.return_value = False
+        self.mock_tree_cache.supports_prefix_sharing.return_value = False
+        strategy = SimpleNamespace(cp_size=4)
+        schedule = SimpleNamespace(page_size=16)
+        with (
+            patch(
+                "sglang.srt.mem_cache.prefill_budget.is_cp_sharded_padded",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.prefill_admission.is_cp_sharded_padded",
+                return_value=True,
+            ),
+            patch(
+                "sglang.srt.mem_cache.prefill_budget.get_cp_strategy",
+                return_value=strategy,
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.prefill_admission.get_cp_strategy",
+                return_value=strategy,
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_cp_strategy",
+                return_value=strategy,
+            ),
+            patch(
+                "sglang.srt.layers.cp.utils.get_schedule",
+                return_value=schedule,
+            ),
+        ):
+            # 32 per-rank tokens * cp_size(4) = 128 global tokens:
+            # 128 global - 64 overhead = 64 fresh + 14 prefix tail = 78 tokens.
+            self.mock_token_allocator.available_size.return_value = 32
+            adder = self.create_adder(
+                self.create_running_batch(), page_size=16, rem_chunk_tokens=256
+            )
+            adder.per_req_token_overhead = 64
+            req = self.create_shared_req("cp-padded")
+            req.prefix_len = 50
+            req.full_untruncated_fill_ids = list(range(300))
+            self.assertIs(
+                adder.add_chunked_req(req, adder.chunk_reservation_budget(req)), req
+            )
+            self.assertEqual(req.extend_len, 78)
+            self.assertEqual(adder.memory_budget.remaining_current, 0)
 
     def test_exact_chunk_fill_keeps_mamba_chunks_page_aligned(self):
         # A Mamba checkpoint only lands on a page-aligned chunk end, so an
