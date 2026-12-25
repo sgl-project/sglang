@@ -271,6 +271,7 @@ _WIDTH_AND_GROUP = (
     ("tp_size", "tp_group"),
     ("pp_size", "pp_group"),
     ("attn_tp_size", "attn_tp_group"),
+    ("attn_dp_size", "dp_lane_group"),
     ("attn_cp_size", "attn_cp_group"),
     ("moe_ep_size", "moe_ep_group"),
 )

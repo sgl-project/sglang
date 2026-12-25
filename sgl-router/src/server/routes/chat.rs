@@ -534,6 +534,8 @@ async fn select_workers(
     let decode = pick_decode_worker(ctx, request, &prefill, resolver, &routing_context, true)?;
     record_prefill_route(ctx, routing_context.prefix_matches.as_ref(), &prefill.url);
     Ok(SelectedWorkers {
+        cold_prefill_dp_rank: None,
+        cold_reservation: None,
         prefill,
         decode,
         local_prefill: false,
