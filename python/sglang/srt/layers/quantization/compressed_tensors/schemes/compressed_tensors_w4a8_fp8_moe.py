@@ -2,7 +2,7 @@
 
 Loads INT4 weights from compressed-tensors pack-quantized format,
 converts to CUTLASS W4A8 layout, and runs CUTLASS grouped GEMM
-with dynamic 8-bit (FP8 or INT8) activation quantization.
+with dynamic FP8 activation quantization.
 """
 
 from __future__ import annotations
@@ -108,6 +108,9 @@ class CompressedTensorsW4AFP8MoE(CompressedTensorsMoEScheme):
 
         if not weight_quant.symmetric:
             raise ValueError("W4AFP8MoE only supports symmetric weight quantization")
+        if weight_quant.actorder in ("group", "dynamic"):
+            raise ValueError("W4AFP8MoE does not support weight_g_idx")
+
         effective_format = scheme_format or self.quant_config.quant_format
         allowed_formats = (
             (CompressionFormat.pack_quantized.value,)

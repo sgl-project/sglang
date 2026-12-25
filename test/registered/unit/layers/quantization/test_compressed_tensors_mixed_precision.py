@@ -566,6 +566,50 @@ class TestNestedConfigGroupsAndW4AFP8(CustomTestCase):
     """Mixed-precision nested config_groups with FP8 block, W4AFP8 MoE, W4AFP8
     linear, and block-FP8 ParallelLMHead."""
 
+    def test_repeated_child_names_preserve_target_order(self):
+        config = _mixed_precision_config(
+            dict(FP8_GROUP, proj=WNA16_GROUP),
+            dict(NVFP4_GROUP, proj=dict(WNA16_GROUP, targets=["lm_head"])),
+        )
+        qc = CompressedTensorsConfig.from_config(config)
+        self.assertEqual(
+            list(qc.target_scheme_map),
+            [FP8_TARGET, WNA16_TARGET, NVFP4_TARGET, "lm_head"],
+        )
+
+    def test_dynamic_int8_w4a8_does_not_select_fp8(self):
+        w4a8 = dict(
+            WNA16_GROUP,
+            targets=[NVFP4_TARGET],
+            input_activations=dict(FP8_GROUP["input_activations"], type="int"),
+        )
+        qc = CompressedTensorsConfig.from_config(
+            _mixed_precision_config(FP8_GROUP, w4a8)
+        )
+        with self.assertRaisesRegex(NotImplementedError, "W4A8Int8 Fused MoE"):
+            qc.get_moe_scheme(torch.nn.Module(), EXPERTS_LAYER)
+        with self.assertRaisesRegex(NotImplementedError, "No compressed-tensors"):
+            qc.get_linear_scheme(torch.nn.Linear(1, 1), GATE_PROJ)
+
+    def test_w4afp8_moe_rejects_unsupported_weights(self):
+        from sglang.srt.layers.quantization.compressed_tensors.schemes import (
+            CompressedTensorsW4AFP8MoE,
+        )
+
+        qc = CompressedTensorsConfig.from_config(self._nested_mixed_quant_config())
+        scheme = qc.target_scheme_map[NVFP4_TARGET]
+        for update, message in (
+            ({"actorder": "group"}, "weight_g_idx"),
+            ({"actorder": "dynamic"}, "weight_g_idx"),
+            ({"symmetric": False}, "symmetric"),
+        ):
+            with self.subTest(**update), self.assertRaisesRegex(ValueError, message):
+                CompressedTensorsW4AFP8MoE(
+                    qc,
+                    scheme["weights"].model_copy(update=update),
+                    scheme["input_activations"],
+                )
+
     @staticmethod
     def _nested_mixed_quant_config():
         def fp8_blk(act_strategy, **act_kw):

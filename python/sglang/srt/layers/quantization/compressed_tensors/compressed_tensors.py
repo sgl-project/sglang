@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from contextlib import suppress
 from typing import (
     TYPE_CHECKING,
@@ -126,20 +126,14 @@ _EXPERT_PROBE_TAILS = tuple(
 )
 
 
-def _flatten_config_groups(groups: Mapping[str, Any]) -> Dict[str, Any]:
-    """Flatten nested compressed-tensors config_groups whose child entries
-    declare their own ``targets``."""
-    flat: Dict[str, Any] = {}
-    for name, grp in groups.items():
-        if not isinstance(grp, Mapping):
+def _iter_config_groups(groups: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    """Visit parents before their children. Group names are local to each parent."""
+    for group in groups.values():
+        if not isinstance(group, Mapping):
             continue
-        nested = {
-            k: v for k, v in grp.items() if isinstance(v, Mapping) and "targets" in v
-        }
-        flat[name] = {k: v for k, v in grp.items() if k not in nested}
-        if nested:
-            flat.update(_flatten_config_groups(nested))
-    return flat
+        if "targets" in group:
+            yield group
+        yield from _iter_config_groups(group)
 
 
 def _lm_head_supports_block_quant(layer: torch.nn.Module, block_n: int) -> bool:
@@ -486,10 +480,7 @@ class CompressedTensorsConfig(QuantizationConfig):
         # pydantic model, which is used to verify the structure of the
         # quant_config and also store the details for later use.
 
-        config_groups = config.get("config_groups", dict())
-        if isinstance(config_groups, Mapping):
-            config_groups = _flatten_config_groups(config_groups)
-        for _, quant_config in config_groups.items():
+        for quant_config in _iter_config_groups(config.get("config_groups", {})):
             targets = quant_config.get("targets")
             for target in targets:
                 target_scheme_map[target] = {}
@@ -1315,7 +1306,9 @@ class CompressedTensorsConfig(QuantizationConfig):
                     "The W8A8Int8 Fused MoE scheme is implemented only for "
                     "NPU and SAIL for now."
                 )
-        elif self._is_wint4afp8(weight_quant, input_quant, scheme_format):
+        elif self._is_wint4afp8(weight_quant, input_quant, scheme_format) and (
+            _is_npu or input_quant.type == QuantizationType.FLOAT
+        ):
             # On NPU prefer the dedicated NPU W4A8Int8 path when activations are INT8.
             if _is_npu and self._is_dynamic_token_w4a8(weight_quant, input_quant):
                 logger.info_once("Using NPUCompressedTensorsW4A8Int8DynamicMoE")
