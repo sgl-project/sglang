@@ -889,15 +889,25 @@ class MultimodalInputs:
                 reset_buffer_offset,
                 try_add_to_buffer,
             )
+            from sglang.srt.multimodal.packed_pixels import has_packed_pixel_patches
 
-            device = torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
-            if not is_feature_buffer_initialized():
-                init_feature_buffer(device)
-            reset_buffer_offset()
-            for item in mm_items:
-                if item.feature is not None:
-                    if isinstance(item.feature, torch.Tensor):
-                        item.feature = try_add_to_buffer(item.feature)
+            # The hashing buffer is a float32 view, so packed uint8 items must
+            # bypass it to preserve uint8 dtype for device-side unpacking.
+            bufferable_items = [
+                item
+                for item in mm_items
+                if isinstance(item.feature, torch.Tensor)
+                and not has_packed_pixel_patches(item)
+            ]
+            if bufferable_items:
+                device = (
+                    torch.cuda.current_device() if torch.cuda.is_available() else "cpu"
+                )
+                if not is_feature_buffer_initialized():
+                    init_feature_buffer(device)
+                reset_buffer_offset()
+                for item in bufferable_items:
+                    item.feature = try_add_to_buffer(item.feature)
 
         if requires_mm_token_modalities:
             MultimodalProcessorOutput.check_token_offsets(obj.input_ids, mm_items)

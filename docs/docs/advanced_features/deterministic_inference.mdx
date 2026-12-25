@@ -76,7 +76,7 @@ The following table shows feature compatibility for deterministic inference on t
 Enable deterministic inference by adding the `--enable-deterministic-inference` flag:
 
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --attention-backend fa3 \
     --enable-deterministic-inference
@@ -115,7 +115,7 @@ python3 -m sglang.launch_server \
 
 #### Qwen3-8B
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-8B \
     --attention-backend flashinfer \
     --enable-deterministic-inference
@@ -123,7 +123,7 @@ python3 -m sglang.launch_server \
 
 #### Llama Models
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path meta-llama/Llama-3.1-8B-Instruct \
     --attention-backend fa3 \
     --enable-deterministic-inference
@@ -131,7 +131,7 @@ python3 -m sglang.launch_server \
 
 #### Qwen3-30B-A3B (MoE Model)
 ```bash Command
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path Qwen/Qwen3-30B-A3B \
     --attention-backend fa3 \
     --enable-deterministic-inference

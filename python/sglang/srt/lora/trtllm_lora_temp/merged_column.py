@@ -2,7 +2,7 @@
 
 Monkey-patched onto :class:`MergedColumnParallelLinearWithLoRA` by
 :func:`sglang.srt.lora.trtllm_lora_temp.install_two_stream_overrides` when
-``SGLANG_LORA_TWO_STREAM=1``. Covers the merged-column LoRA modules not handled
+``SGLANG_EXPERIMENTAL_LORA_OPTI=1``. Covers the merged-column LoRA modules not handled
 by O7 (QKV) / O8 (o_proj) / O1 (MoE experts):
 
   * Qwen3.5 mamba ``in_proj_qkvz`` (a MergedColumnParallelLinear, every mamba layer)
