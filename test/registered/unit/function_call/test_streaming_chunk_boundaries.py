@@ -623,6 +623,23 @@ def _stream(parser_name: str, chunks: List[str]):
 
 
 class TestStreamingChunkBoundaries(CustomTestCase):
+    def test_kimi_k2_quoted_end_marker(self):
+        """Splitting at the first end marker leaks the rest of a JSON string."""
+        marker = "<|tool_call_end|>"
+        args = json.dumps({"city": f'Paris "}}{marker}" and {marker} again\\'})
+        header = (
+            "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0"
+            "<|tool_call_argument_begin|>"
+        )
+        tail = marker + SAMPLES["kimi_k2"].calls[1] + "<|tool_calls_section_end|>"
+        for chunks in ([header + args + tail], [header, *args, tail]):
+            with self.subTest(chunks=len(chunks)):
+                content, names, arguments = _stream("kimi_k2", chunks)
+                self.assertEqual(content, "")
+                self.assertEqual(names, {0: ["get_weather"], 1: ["get_time"]})
+                self.assertEqual(arguments[0], args)
+                self.assertEqual(json.loads(arguments[1]), {"timezone": "UTC"})
+
     def test_every_registered_parser_is_covered(self):
         self.assertEqual(
             set(SAMPLES) | set(NOT_COVERED), set(FunctionCallParser.ToolCallParserEnum)
