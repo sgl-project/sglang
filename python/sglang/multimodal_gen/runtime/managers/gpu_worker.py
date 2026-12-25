@@ -81,8 +81,9 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.setup impo
 from sglang.multimodal_gen.runtime.managers.memory_managers.memory_occupation_controller import (
     MemoryOccupationController,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.residency.planner import (
-    rank_candidates_by_h2d_savings,
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.policy import (
+    COMPONENT_OFFLOAD,
+    SNAPSHOT_OFFLOAD,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.residency.targets import (
     collect_residency_targets,
@@ -1913,8 +1914,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
     ) -> List[str]:
         """Which currently offloaded components would fit in the headroom.
 
-        Reuses the auto-residency candidate frontier and benefit ranking, but
-        remains a raw-capacity hint rather than the phase-constrained joint
+        Reuses the auto-residency candidate frontier, ranking promotions by
+        incremental H2D savings over each component's current placement, while
+        remaining a raw-capacity hint rather than the phase-constrained joint
         plan. It omits components driven by fixed pipeline-custom residency
         strategies and applies no reserve or activation margin.
         """
@@ -1925,9 +1927,16 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         if not modules:
             return []
         workload = self._default_workload_for_hint()
+
+        def _hint_residency_mode(name: str) -> str:
+            mode = self.server_args.residency_mode(name)
+            # Snapshot offload is excluded from automatic planning, but the
+            # user-facing hint still reports when headroom allows resident mode.
+            return COMPONENT_OFFLOAD if mode == SNAPSHOT_OFFLOAD else mode
+
         candidates = collect_residency_targets(
             modules=modules,
-            residency_mode_of=self.server_args.residency_mode,
+            residency_mode_of=_hint_residency_mode,
             # The hint also covers explicitly offloaded components: the user
             # chose offload and should learn when the headroom no longer
             # requires it (automatic adjustment never touches explicit ones).
@@ -1943,17 +1952,40 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             h2d_bandwidth=self._resolve_h2d_bandwidth(),
         )
 
+        current_h2d_by_component = {
+            candidate.component_name: candidate.h2d_bytes_per_request
+            for candidate in candidates
+            if candidate.current_placement
+        }
+        permanent_candidates = [
+            candidate
+            for candidate in candidates
+            if candidate.permanent_residency and not candidate.current_placement
+        ]
+        permanent_candidates.sort(
+            key=lambda candidate: (
+                -(
+                    candidate.h2d_bytes_per_request
+                    - current_h2d_by_component.get(candidate.component_name, 0)
+                ),
+                candidate.component_name,
+                candidate.option_key(),
+            )
+        )
+
         can_stay_resident = []
         seen_components: set[str] = set()
-        for candidate in rank_candidates_by_h2d_savings(candidates):
-            if (
-                not candidate.permanent_residency
-                or candidate.current_placement
-                or candidate.component_name in seen_components
-            ):
+        for candidate in permanent_candidates:
+            if candidate.component_name in seen_components:
                 continue
             seen_components.add(candidate.component_name)
-            usage_gb = candidate.target_resident_weight_bytes / GIB_BYTES
+            # Charge the full resident footprint, including host-only non-layer
+            # parameters (such as detached vocab tables) that move on resident.
+            usage_bytes = (
+                candidate.target_device_weight_bytes
+                or candidate.target_resident_weight_bytes
+            )
+            usage_gb = usage_bytes / GIB_BYTES
             if usage_gb <= remaining_gpu_mem_gb:
                 can_stay_resident.append(candidate.component_name)
                 remaining_gpu_mem_gb -= usage_gb
@@ -1972,12 +2004,9 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
         return budget_bytes
 
     def _host_transition_headroom_bytes(self) -> int:
-        local_worker_count = max(
-            1, self.server_args.num_gpus // max(1, self.server_args.nnodes)
-        )
         return (
             max(0, host_memory_available_bytes() - HOST_COPY_RESERVE_BYTES)
-            // local_worker_count
+            // self.server_args.node_local_gpu_worker_count
         )
 
     def _resolve_h2d_bandwidth(
@@ -2536,16 +2565,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             skip_reason=skip_reason,
         )
 
-    def _auto_residency_all_gather(self, obj: Any) -> list[Any]:
-        replica_group = get_replica_group()
-        if replica_group.world_size == 1:
-            return [obj]
-        gathered: list[Any] = [None] * replica_group.world_size
-        torch.distributed.all_gather_object(
-            gathered, obj, group=replica_group.cpu_group
-        )
-        return gathered
-
     def _mixed_dtype_residency_components(self) -> set[str]:
         if self.pipeline is None:
             return set()
@@ -2575,12 +2594,6 @@ class GPUWorker(GPUWorkerPostTrainingMixin):
             fixed_loading_residency_components(self.server_args, self.pipeline.modules)
         )
         return fixed
-
-    @staticmethod
-    def _invalidate_component_strategies(component_names: List[str]) -> None:
-        manager = peek_global_component_residency_manager()
-        if manager is not None:
-            manager.invalidate_component_strategies(component_names)
 
     def set_lora(
         self,
