@@ -41,203 +41,93 @@ _GPTQ_DEFAULTS = {
 }
 
 _REGEX_SPECIAL_CHARS = set(r"*+?^$()[]{}|\\")
-_EXPERT_TAIL_RE = re.compile(r"^(.*?)(?:\.(?:experts|shared_experts?(?:\.|$)))")
-_SHARED_EXPERT_NAMES = ("shared_experts", "shared_expert")
-_SHARED_EXPERT_PROJS = ("gate_up_proj", "gate_proj", "up_proj", "down_proj")
-_FUSION_TARGET_TAILS = (
-    ".experts",
-    *(
-        f".{shared_name}.{proj}"
-        for shared_name in _SHARED_EXPERT_NAMES
-        for proj in _SHARED_EXPERT_PROJS
-    ),
-)
-_MLP_SPLIT_TOKEN = r"\.mlp\."
-_LITERAL_INT_RE = re.compile(r"\d+")
-_REGEX_LAYER_PROBE_LIMIT = 64
-_SAFE_LITERAL_ESCAPES = frozenset("._-")
-_SAFE_SHORTHAND_ESCAPES = frozenset("dDsSwW")
-_SAFE_BOUNDARY_ESCAPES = frozenset("bBAZ")
-
-
-class _LinearProbe:
-    pass
 
 
 class _FusedMoEProbe:
-    pass
+    """Trigger get_layer_config's FusedMoE lookup before model construction."""
 
 
-def _required_literal_suffix(pattern: str) -> Optional[str]:
-    """Return a guaranteed trailing literal suffix for ``re.fullmatch(pattern, s)``.
+def _moe_layout(model_class, hf_config) -> tuple[list[str], str]:
+    """Return raw MLP prefixes and the shared module used by the active role."""
+    # The loader passes the selected class. Standalone configs can also carry
+    # a list of HF candidates, including unsupported entries before the model.
+    architectures = getattr(hf_config, "architectures", None)
+    if model_class is None and architectures:
+        from sglang.srt.models.registry import ModelRegistry
 
-    Returns ``None`` when the pattern contains inline flags/extensions (``(?``),
-    top-level alternation (``|``), or ends with a non-literal/quantified token.
-    """
-    if "(?" in pattern:
-        return None
-    n = len(pattern)
-    depth_paren = 0
-    in_class = False
-    class_start = -1
-    suffix_chars: list[str] = []
-    i = 0
-    while i < n:
-        ch = pattern[i]
-        if in_class:
-            if ch == "\\" and i + 1 < n:
-                nxt = pattern[i + 1]
-                if nxt not in _SAFE_LITERAL_ESCAPES | _SAFE_SHORTHAND_ESCAPES:
-                    return None
-                i += 2
-                continue
-            if ch == "]" and not (
-                i == class_start + 1
-                or (i == class_start + 2 and pattern[class_start + 1] == "^")
-            ):
-                in_class = False
-            suffix_chars.clear()
-            i += 1
-            continue
-        if ch == "\\" and i + 1 < n:
-            nxt = pattern[i + 1]
-            quantified = i + 2 < n and pattern[i + 2] in "*?+{"
-            if nxt in _SAFE_LITERAL_ESCAPES:
-                if depth_paren == 0 and not quantified:
-                    suffix_chars.append(nxt)
-                else:
-                    suffix_chars.clear()
-            elif nxt in _SAFE_SHORTHAND_ESCAPES | _SAFE_BOUNDARY_ESCAPES:
-                suffix_chars.clear()
-            else:
-                # Hex, unicode, octal, named, or other non-trivial escapes
-                # (e.g. \x6a, \u006a, \N{...}, \0-\7) cannot be safely proven
-                # inert by literal-suffix scanning.
-                return None
-            i += 2
-            continue
-        if ch == "[":
-            in_class = True
-            class_start = i
-            suffix_chars.clear()
-            i += 1
-            continue
-        if ch == "(":
-            depth_paren += 1
-            suffix_chars.clear()
-            i += 1
-            continue
-        if ch == ")":
-            depth_paren = max(0, depth_paren - 1)
-            suffix_chars.clear()
-            i += 1
-            continue
-        if ch == "|" and depth_paren == 0:
-            return None
-        if ch == "$" and depth_paren == 0 and i == n - 1:
-            i += 1
-            continue
-        if ch in "^$.+*?{}":
-            suffix_chars.clear()
-            i += 1
-            continue
-        quantified = i + 1 < n and pattern[i + 1] in "*?+{"
-        if depth_paren == 0 and not quantified:
-            suffix_chars.append(ch)
+        model_class, _ = ModelRegistry.resolve_model_cls(architectures)
+
+    # Follow inherited constructors without importing unrelated model modules.
+    bases = {cls.__name__ for cls in model_class.__mro__} if model_class else set()
+    text = getattr(hf_config, "text_config", hf_config)
+    depth = getattr(text, "num_hidden_layers", 256)
+    root = "model"
+    ids = range(depth)
+    shared = "shared_experts"
+
+    # Qwen2MoeSparseMoeBlock appends its own shared slot. These models
+    # construct a sparse block at every layer, regardless of DeepSeek fields.
+    if getattr(model_class, "shared_experts_appended_by_layer", False):
+        shared = "shared_expert"
+        if "Qwen3_5ForCausalLMMTP" in bases:
+            return ["mtp.layers.0.mlp"], shared
+        if "Qwen3NextForCausalLMMTP" in bases:
+            return ["model.layers.0.mlp"], shared
+        if "Qwen3VLForConditionalGeneration" in bases:
+            root = "model.language_model"
+        elif "MiniCPMV" in bases:
+            root = "llm"
+    elif "DeepseekV4ForCausalLMDSpark" in bases:
+        from sglang.srt.speculative.dspark_components.dspark_config import (
+            parse_dspark_draft_config,
+        )
+
+        draft = parse_dspark_draft_config(draft_hf_config=hf_config)
+        stages = (
+            len(draft.target_layer_ids)
+            if draft.target_layer_ids is not None
+            else int(getattr(hf_config, "num_nextn_predict_layers", 1) or 1)
+        )
+        return [f"stages.{i}.mlp" for i in range(stages)], shared
+    elif "DeepseekV3ForCausalLMNextN" in bases:
+        # Only the V3 decoder keeps the appended layer name on a shared NPU checkpoint.
+        if _is_npu:
+            from sglang.srt.runtime_context import get_model, get_spec
+
+            if get_spec().speculative_draft_model_path == get_model().model_path:
+                return [f"model.layers.{depth}.mlp"], shared
+        return ["model.decoder.mlp"], shared
+    elif bases & {"Glm4MoeLiteForCausalLMNextN", "DeepseekV4ForCausalLMNextN"}:
+        return ["model.decoder.mlp"], shared
+    elif "Glm4MoeLiteForCausalLM" in bases:
+        # GLM Lite forces the MoE frequency to one after the dense prefix.
+        ids = range(getattr(text, "first_k_dense_replace", 0), depth)
+    elif bases & {
+        "MiniMaxM3SparseForConditionalGeneration",
+        "MiniMaxM3SparseForCausalLM",
+    }:
+        from sglang.srt.models.minimax_m3 import MiniMaxM3DecoderLayer
+
+        if "MiniMaxM3SparseForConditionalGeneration" in bases:
+            root = "language_model.model"
+        ids = [i for i in ids if MiniMaxM3DecoderLayer._is_layer_sparse(text, i)]
+    elif "DeepseekV4ForCausalLM" not in bases:
+        if "KimiVLForConditionalGeneration" in bases:
+            root = "language_model.model"
+        elif "DeepseekOCRForCausalLM" in bases:
+            root = "language.model"
+        if model_class is None and getattr(text, "shared_expert_intermediate_size", 0):
+            shared = "shared_expert"
+        first = getattr(text, "first_k_dense_replace", 0) or 0
+        freq = getattr(text, "moe_layer_freq", 1) or 1
+        if isinstance(freq, list):
+            ids = [i for i, sparse in enumerate(freq[:depth]) if sparse]
         else:
-            suffix_chars.clear()
-        i += 1
-    return "".join(suffix_chars) if suffix_chars else None
+            ids = [i for i in range(first, depth) if i % freq == 0]
 
-
-def _mlp_tail_subpattern(pattern: str) -> Optional[str]:
-    """Extract the tail regex after a top-level ``\\.mlp\\.`` separator, if safe."""
-    if "(?" in pattern:
-        return None
-    n = len(pattern)
-    depth_paren = 0
-    in_class = False
-    class_start = -1
-    split_end: Optional[int] = None
-    i = 0
-    while i < n:
-        ch = pattern[i]
-        if in_class:
-            if ch == "\\" and i + 1 < n:
-                nxt = pattern[i + 1]
-                if nxt not in _SAFE_LITERAL_ESCAPES | _SAFE_SHORTHAND_ESCAPES:
-                    return None
-                i += 2
-                continue
-            if ch == "]" and not (
-                i == class_start + 1
-                or (i == class_start + 2 and pattern[class_start + 1] == "^")
-            ):
-                in_class = False
-            i += 1
-            continue
-        if (
-            depth_paren == 0
-            and pattern.startswith(_MLP_SPLIT_TOKEN, i)
-            and not (
-                i + len(_MLP_SPLIT_TOKEN) < n
-                and pattern[i + len(_MLP_SPLIT_TOKEN)] in "*?+{"
-            )
-        ):
-            split_end = i + len(_MLP_SPLIT_TOKEN)
-            i = split_end
-            continue
-        if ch == "\\" and i + 1 < n:
-            nxt = pattern[i + 1]
-            if nxt not in _SAFE_LITERAL_ESCAPES | _SAFE_SHORTHAND_ESCAPES:
-                return None
-            i += 2
-            continue
-        if ch == "[":
-            in_class = True
-            class_start = i
-        elif ch == "(":
-            depth_paren += 1
-        elif ch == ")":
-            depth_paren -= 1
-            if depth_paren < 0:
-                return None
-        elif ch == "|" and depth_paren == 0:
-            return None
-        i += 1
-    if depth_paren != 0 or in_class or split_end is None:
-        return None
-    tail_pat = pattern[split_end:]
-    try:
-        re.compile(tail_pat)
-    except re.error:
-        return None
-    return tail_pat
-
-
-def _is_single_regex_inert(pattern: str) -> bool:
-    """Return True if ``pattern`` provably cannot fullmatch any fusion target."""
-    try:
-        re.compile(pattern)
-    except re.error:
-        return True
-    suffix = _required_literal_suffix(pattern)
-    if suffix and not any(
-        tail.endswith(suffix) or suffix.endswith(tail) for tail in _FUSION_TARGET_TAILS
-    ):
-        return True
-    tail_pat = _mlp_tail_subpattern(pattern)
-    if tail_pat is not None and not any(
-        re.fullmatch(tail_pat, tail[1:]) for tail in _FUSION_TARGET_TAILS
-    ):
-        return True
-    return False
-
-
-def _is_regex_entry_inert(pattern: str, normalized_pattern: str) -> bool:
-    return _is_single_regex_inert(pattern) and _is_single_regex_inert(
-        normalized_pattern
-    )
+    # Exact keys are normalized by get_layer_config, anchored regexes can
+    # still distinguish the original wrapper order.
+    return [f"{root}.layers.{i}.mlp" for i in ids], shared
 
 
 def _canonicalize_auto_round_layer_name(name: str) -> str:
@@ -284,6 +174,7 @@ class AutoRoundConfig(QuantizationConfig):
     Reference: https://arxiv.org/pdf/2309.05516
     """
 
+    needs_hf_config_for_sidecar = True
     SUPPORTED_BITS = {2, 3, 4, 8}
     SUPPORTED_DTYPES = {"int", "mx_fp"}
     SUPPORTED_FORMATS = {
@@ -314,6 +205,7 @@ class AutoRoundConfig(QuantizationConfig):
         act_bits: Optional[int] = None,
         act_dynamic: Optional[bool] = None,
         mx_delegate: Optional[QuantizationConfig] = None,
+        hf_config=None,
     ) -> None:
         super().__init__()
         self.packed_modules_mapping = packed_modules_mapping or {}
@@ -368,6 +260,8 @@ class AutoRoundConfig(QuantizationConfig):
         self._logged_gptq_default_assumptions = False
         self._logged_cpu_amx_activation_hint = False
         self.mx_delegate = mx_delegate
+        self.hf_config = hf_config
+        self.model_class = None
 
     def set_extra_config(self, extra_config: Optional[dict[str, Any]]) -> None:
         """Replace per-layer overrides and rebuild their lookup indexes."""
@@ -436,6 +330,7 @@ class AutoRoundConfig(QuantizationConfig):
         )
 
         return cls(
+            hf_config=config.get("hf_config"),
             weight_bits=cls.get_from_keys(config, ["bits"]),
             group_size=cls.get_from_keys(config, ["group_size"]),
             sym=cls.get_from_keys(config, ["sym"]),
@@ -516,117 +411,32 @@ class AutoRoundConfig(QuantizationConfig):
         if not (self.extra_config or self.block_name_to_quantize):
             return True
 
-        lin = _LinearProbe()
+        # Fusion is decided before the layers exist. FusedMoE resolves its
+        # entire expert bank at the root, while the shared MLP uses linears.
         moe = _FusedMoEProbe()
-        default_spec = (self.weight_bits, self.group_size, self.sym)
+        linear = torch.nn.Module()
 
-        def _runtime_spec(layer, name: str):
-            bits, gs, sym = self.get_layer_config(layer, name)
-            return (bits, gs, sym) if self.check_quantized(bits) else None
+        def spec(layer, name):
+            config = self.get_layer_config(layer, name)
+            return config if self.check_quantized(config[0]) else None
 
-        def _shared_info(prefix: str, shared_name: str):
-            root = f"{prefix}.{shared_name}"
-            canon_root = _canonicalize_auto_round_layer_name(root)
-            gate_up_name = f"{root}.gate_up_proj"
-            gate_name = f"{root}.gate_proj"
-            up_name = f"{root}.up_proj"
-            down_name = f"{root}.down_proj"
-
-            if self._find_extra_config(gate_up_name) is not None:
-                gate_up_specs = (_runtime_spec(lin, gate_up_name),)
-            else:
-                # Always resolve runtime ``gate_up_proj`` alongside split
-                # ``gate_proj``/``up_proj`` so split-only rules without a
-                # ``gate_up_proj`` packed mapping cannot mask a default-bit
-                # fused ``gate_up_proj`` layer.
-                gate_up_specs = (
-                    _runtime_spec(lin, gate_up_name),
-                    _runtime_spec(lin, gate_name),
-                    _runtime_spec(lin, up_name),
-                )
-
-            down = _runtime_spec(lin, down_name)
-            targeted = any(
-                self._find_extra_config(n) is not None
-                for n in (gate_up_name, gate_name, up_name, down_name)
-            ) or any(
-                b == canon_root or b.startswith(f"{canon_root}.")
-                for b in (self.block_name_to_quantize or ())
-            )
-            return (*gate_up_specs, down), targeted
-
-        prefixes: set[str] = set()
-        for key in self._exact_extra_config:
-            if (m := _EXPERT_TAIL_RE.match(key)) and m.group(1):
-                prefixes.add(f"model.{m.group(1)}")
-        for block in self.block_name_to_quantize or ():
-            if (m := _EXPERT_TAIL_RE.match(block)) and m.group(1):
-                prefixes.add(f"model.{m.group(1)}")
-            elif ".mlp." in block:
-                prefixes.add(f"model.{block.split('.mlp.', 1)[0]}.mlp")
-
-        active_regexes = [
-            (pattern, normalized_pattern, cfg)
-            for pattern, normalized_pattern, cfg in self._regex_extra_config
-            if not _is_regex_entry_inert(pattern, normalized_pattern)
-        ]
-        if active_regexes:
-            joined = "\n".join(p for p, _, _ in active_regexes)
-            wrappers = ["model"]
-            if "language_model" in joined:
-                wrappers.extend(("model.language_model", "language_model.model"))
-            idxs = set(range(_REGEX_LAYER_PROBE_LIMIT)) | {
-                int(m.group(0))
-                for p, _, _ in active_regexes
-                for m in _LITERAL_INT_RE.finditer(p)
-            }
-            for wrapper in wrappers:
-                for idx in idxs:
-                    prefixes.add(f"{wrapper}.layers.{idx}.mlp")
-            if "mtp" in joined:
-                for idx in (0, 1):
-                    prefixes.add(f"model.mtp.layers.{idx}.mlp")
-
+        prefixes, shared_name = _moe_layout(self.model_class, self.hf_config)
         try:
             for prefix in prefixes:
-                # Resolve FusedMoE via the exact runtime ``...experts`` root prefix.
-                routed = _runtime_spec(moe, f"{prefix}.experts")
-                # Check plural ``shared_experts`` independently so singular
-                # ``shared_expert`` rules never mask a plural mismatch.
-                plural_specs, _ = _shared_info(prefix, "shared_experts")
-                if any(proj_spec != routed for proj_spec in plural_specs):
-                    return False
-                singular_specs, singular_targeted = _shared_info(
-                    prefix, "shared_expert"
-                )
-                if singular_targeted and any(
-                    proj_spec != routed for proj_spec in singular_specs
+                routed = spec(moe, f"{prefix}.experts")
+                shared = f"{prefix}.{shared_name}"
+                projections = ["gate_up_proj", "down_proj"]
+                # A packed module already resolves its shards unless the
+                # checkpoint overrides the fused projection directly.
+                if "gate_up_proj" not in self.packed_modules_mapping and (
+                    self._find_extra_config(f"{shared}.gate_up_proj") is None
                 ):
+                    projections.extend(("gate_proj", "up_proj"))
+                if any(spec(linear, f"{shared}.{p}") != routed for p in projections):
                     return False
         except ValueError:
+            # Inconsistent fused shards cannot share a quantized buffer.
             return False
-
-        if active_regexes:
-            # Concrete probing passed, but an active regex may still match an
-            # unprobed layer index or model prefix differently for routed vs
-            # shared experts. Allow fusion only when compatibility is provable
-            # across all layers (all active rules are no-ops or the first rule
-            # uniformly matches every module).
-            all_noop = (not self.block_name_to_quantize) and all(
-                (
-                    cfg.get("bits", self.weight_bits),
-                    cfg.get("group_size", self.group_size),
-                    cfg.get("sym", self.sym),
-                )
-                == default_spec
-                for _, _, cfg in active_regexes
-            )
-            first_is_wildcard = active_regexes[0][0] in (".*", "^.*$") or (
-                active_regexes[0][1] in (".*", "^.*$")
-            )
-            if not (all_noop or first_is_wildcard):
-                return False
-
         return True
 
     def get_scaled_act_names(self) -> list[str]:

@@ -1,6 +1,9 @@
 """Unit tests for AutoRound mixed-precision CPU loading."""
 
+import json
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -188,6 +191,158 @@ class TestAutoRoundMixedConfig(CustomTestCase):
                 }
             )
 
+    def test_shared_expert_fusion_ignores_unrelated_rules(self):
+        """An attention override alone must leave shared expert fusion enabled."""
+        cfg = _make_mixed_config(
+            block_name_to_quantize=None, extra_config={".*self_attn.*": {"bits": 8}}
+        )
+        self.assertTrue(cfg.can_fuse_shared_expert())
+        self.assertTrue(_make_mixed_config().can_fuse_shared_expert())
+
+    def test_shared_expert_fusion_checks_only_the_active_model(self):
+        """The target and NextN decoder can have different expert precision."""
+        from sglang.srt.configs.model_config import ModelConfig
+
+        for model_type, arch, sparse in (
+            ("glm4_moe_lite", "Glm4MoeLiteForCausalLM", ("layers.1", "layers.2")),
+            ("deepseek_v3", "DeepseekV3ForCausalLM", ("layers.2",)),
+        ):
+            with TemporaryDirectory() as checkpoint:
+                config = dict(
+                    model_type=model_type,
+                    architectures=[arch],
+                    num_hidden_layers=3,
+                    num_nextn_predict_layers=1,
+                    first_k_dense_replace=1,
+                    moe_layer_freq=2,
+                )
+                Path(checkpoint, "config.json").write_text(json.dumps(config))
+                for draft in (False, True):
+                    model = ModelConfig(
+                        checkpoint, is_draft_model=draft, speculative_algorithm="EAGLE"
+                    )
+                    active = ("decoder",) if draft else sparse
+                    for layer in ("decoder", "layers.0", "layers.1", "layers.2"):
+                        with self.subTest(arch=arch, draft=draft, layer=layer):
+                            name = f"model.{layer}.mlp.shared_experts.down_proj"
+                            cfg = _make_mixed_config(
+                                hf_config=model.hf_config,
+                                block_name_to_quantize=None,
+                                extra_config={name: {"bits": 16}},
+                            )
+                            self.assertEqual(
+                                cfg.can_fuse_shared_expert(), layer not in active
+                            )
+
+    def test_shared_expert_fusion_uses_active_runtime_prefix(self):
+        mtp = "mtp.layers.0.mlp.shared_expert.down_proj"
+        target = "model.layers.2.mlp.shared_expert.down_proj"
+        vl = r"^model\.language_model\.layers\.1\.mlp\.shared_expert\.down_proj$"
+        minimax = r"^language_model\.model\.layers\.1\.mlp\.shared_experts\.down_proj$"
+        first = "model.layers.0.mlp.shared_expert.down_proj"
+        for arch, active, inactive in (
+            ("Qwen3_5ForCausalLMMTP", mtp, target),
+            ("Qwen4ExpForCausalLMMTP", mtp, target),
+            ("Qwen3NextForCausalLMMTP", first, target),
+            ("Qwen3NextForCausalLM", first, mtp),
+            ("Qwen3_5MoeForConditionalGeneration", vl, mtp),
+            ("Qwen4ExpForConditionalGeneration", vl, mtp),
+            (
+                "MiniMaxM3SparseForConditionalGeneration",
+                minimax,
+                minimax.replace("1", "0"),
+            ),
+        ):
+            # The registry skips unknown entries. Only the selected model's
+            # own fields determine sparse layers and shared projection names.
+            text = SimpleNamespace(
+                num_hidden_layers=4,
+                shared_expert_intermediate_size=512,
+                first_k_dense_replace=1,
+                moe_layer_freq=[0, 1, 1, 1] if arch.startswith("MiniMax") else 2,
+            )
+            hf = SimpleNamespace(architectures=["CustomModel", arch], text_config=text)
+            for key in (active, inactive):
+                with self.subTest(arch=arch, key=key):
+                    cfg = _make_mixed_config(
+                        hf_config=hf,
+                        block_name_to_quantize=None,
+                        extra_config={key: {"bits": 16}},
+                    )
+                    self.assertEqual(cfg.can_fuse_shared_expert(), key == inactive)
+
+    def test_shared_expert_fusion_per_layer(self):
+        """Precision can vary across layers when each expert bank agrees."""
+        hf_config = SimpleNamespace(num_hidden_layers=302, first_k_dense_replace=2)
+        extra = {
+            "model.layers.0.mlp.shared_experts.down_proj": {"bits": 16},
+            "model.layers.2.mlp.experts.0.gate_proj": {"bits": 8},
+            r".*layers\.2\.mlp\.shared_experts\..*": {"bits": 8},
+            r".*layers\.30[1-9]\.mlp\.shared_experts\.down_proj": {"bits": 16},
+        }
+        self.assertFalse(
+            _make_mixed_config(
+                hf_config=hf_config, extra_config=extra
+            ).can_fuse_shared_expert()
+        )
+        hf_config.num_hidden_layers = 301
+        self.assertTrue(
+            _make_mixed_config(
+                hf_config=hf_config, extra_config=extra
+            ).can_fuse_shared_expert()
+        )
+
+    def test_shared_expert_fusion_rejects_incompatible_projections(self):
+        """All shared projections must fit the runtime FusedMoE buffers."""
+        for name, override in (
+            ("experts", {"bits": 8}),
+            ("shared_experts.gate_proj", {"bits": 16}),
+            ("shared_experts.up_proj", {"group_size": 64}),
+            ("shared_experts.gate_up_proj", {"sym": False}),
+            ("shared_experts.down_proj", {"bits": 16}),
+        ):
+            with self.subTest(name=name):
+                cfg = _make_mixed_config(
+                    extra_config={f"model.layers.3.mlp.{name}": override}
+                )
+                self.assertFalse(cfg.can_fuse_shared_expert())
+
+    def test_shared_expert_fusion_uses_runtime_names(self):
+        """A routed sublayer regex does not configure the FusedMoE root."""
+        extra = {r".*\.experts\.\d+\..*": {"bits": 16}}
+        self.assertTrue(_make_mixed_config(extra_config=extra).can_fuse_shared_expert())
+        extra[r".*\.shared_experts\..*"] = {"bits": 16}
+        self.assertFalse(
+            _make_mixed_config(extra_config=extra).can_fuse_shared_expert()
+        )
+
+    def test_shared_expert_fusion_requires_matching_packed_shards(self):
+        """Split overrides only configure the merged linear through its mapping."""
+        extra = {
+            f"model.layers.1.mlp.{name}": {"bits": 16}
+            for name in (
+                "experts",
+                "shared_experts.gate_proj",
+                "shared_experts.up_proj",
+                "shared_experts.down_proj",
+            )
+        }
+        cfg = _make_mixed_config(extra_config=extra)
+        self.assertTrue(cfg.can_fuse_shared_expert())
+        cfg.update_packed_modules_mapping({})
+        self.assertFalse(cfg.can_fuse_shared_expert())
+
+    def test_shared_expert_fusion_respects_block_selection(self):
+        """A quantized shared MLP cannot fuse into an unquantized expert bank."""
+        cfg = _make_mixed_config(
+            hf_config=SimpleNamespace(
+                num_hidden_layers=2, shared_expert_intermediate_size=128
+            ),
+            block_name_to_quantize="model.layers.1.mlp.shared_expert",
+            extra_config=None,
+        )
+        self.assertFalse(cfg.can_fuse_shared_expert())
+
     def test_amx_activation_hint_is_logged_once(self):
         quant_config = _make_mixed_config(act_bits=16, act_dynamic=False)
         logger_name = "sglang.srt.layers.quantization.auto_round"
@@ -348,188 +503,6 @@ class TestAutoRoundW8Conversion(CustomTestCase):
                 torch.ones((2, 32), dtype=torch.float16),
                 is_symmetric=True,
             )
-
-
-class _DummyFusedMoE:
-    pass
-
-
-def _fusion_cfg(**overrides) -> AutoRoundConfig:
-    return AutoRoundConfig.from_config(
-        {
-            "bits": 4,
-            "group_size": 128,
-            "sym": True,
-            "packing_format": "auto_round:auto_gptq",
-            **overrides,
-        }
-    )
-
-
-class TestAutoRoundSharedExpertFusion(CustomTestCase):
-    @staticmethod
-    def _can_fuse(**overrides) -> bool:
-        return _fusion_cfg(**overrides).can_fuse_shared_expert()
-
-    def test_uniform_non_shared_exclusions_and_mx_delegate(self):
-        self.assertTrue(self._can_fuse())
-        self.assertTrue(
-            self._can_fuse(
-                block_name_to_quantize="model.layers",
-                extra_config={
-                    "model.layers.0.mlp.gate_proj": {"bits": 16},
-                    "model.layers.0.mlp.up_proj": {"bits": 16},
-                    "model.layers.0.mlp.down_proj": {"bits": 16},
-                    "model.layers.1.mlp.shared_expert_gate": {"bits": 16},
-                    r".*\.self_attn\.qkv_proj$": {"bits": 8},
-                },
-            )
-        )
-        for allow in (False, True):
-            with self.subTest(mx_delegate=allow):
-                cfg = _fusion_cfg(
-                    extra_config={
-                        "model.layers.1.mlp.shared_experts.gate_proj": {"bits": 16}
-                    }
-                )
-                cfg.mx_delegate = SimpleNamespace(
-                    can_fuse_shared_expert=lambda a=allow: a
-                )
-                self.assertEqual(cfg.can_fuse_shared_expert(), allow)
-
-    def test_mixed_precision_shapes_and_regex_rules(self):
-        fp16 = {"bits": 16, "data_type": "float"}
-
-        # Intel GLM-5 (group_size=64) and GLM-4.7-Flash (group_size=128) mixed shapes.
-        def _shared_fp16(layer: int) -> dict[str, dict]:
-            return {
-                f"model.layers.{layer}.mlp.shared_experts.{p}": fp16
-                for p in ("gate_proj", "up_proj", "down_proj")
-            }
-
-        glm5_extra = {
-            "model.layers.0.mlp.gate_proj": fp16,
-            "model.layers.3.self_attn.q_a_proj": {"bits": 8},
-            "model.mtp.extra_0": fp16,
-            **_shared_fp16(3),
-        }
-        glm47_extra = {"model.layers.0.mlp.gate_proj": fp16, **_shared_fp16(1)}
-        self.assertFalse(self._can_fuse(group_size=64, extra_config=glm5_extra))
-        self.assertFalse(self._can_fuse(group_size=128, extra_config=glm47_extra))
-
-        for pattern in (
-            "model.layers.1.mlp.shared_experts.gate_up_proj",
-            r".*\.mlp\.shared_experts\.gate_up_proj$",
-            r"^model\.layers\.[3-9]\.mlp\.shared_experts\.gate_up_proj$",
-            r"^model\.layers\.[3-9]\d\d\.mlp\.shared_experts\.gate_up_proj$",
-            r".*\.mlp\.shared_experts\.down_pro\x6a$",
-            r".*\.mlp\.shared_experts\.gate_up_pro\u006a$",
-        ):
-            with self.subTest(pattern=pattern):
-                self.assertFalse(self._can_fuse(extra_config={pattern: {"bits": 16}}))
-
-    def test_regex_experts_sublayer_matches_runtime_fused_moe_resolution(self):
-        moe, lin = _DummyFusedMoE(), torch.nn.Module()
-        mixed = _fusion_cfg(
-            extra_config={
-                r".*\.mlp\.experts\.\d+\..*": {"bits": 16},
-                r".*\.mlp\.shared_experts\..*": {"bits": 16},
-            }
-        )
-        self.assertEqual(
-            mixed.get_layer_config(moe, "model.layers.1.mlp.experts")[0], 4
-        )
-        self.assertEqual(
-            mixed.get_layer_config(
-                lin, "model.layers.1.mlp.shared_experts.gate_up_proj"
-            )[0],
-            16,
-        )
-        self.assertFalse(mixed.can_fuse_shared_expert())
-
-        inert = _fusion_cfg(
-            extra_config={r".*\.mlp\.experts\.0\.down_proj": {"bits": 16}}
-        )
-        self.assertEqual(
-            inert.get_layer_config(moe, "model.layers.1.mlp.experts")[0], 4
-        )
-        self.assertEqual(
-            inert.get_layer_config(lin, "model.layers.1.mlp.shared_experts.down_proj")[
-                0
-            ],
-            4,
-        )
-        self.assertTrue(inert.can_fuse_shared_expert())
-
-    def test_routed_vs_shared_matching_and_mismatch_rules(self):
-        moe, lin = _DummyFusedMoE(), torch.nn.Module()
-        gate_up_map = {"gate_up_proj": ["gate_proj", "up_proj"]}
-        for extra in (
-            {"model.layers.1.mlp.experts": {"bits": 16}},
-            {"model.layers.1.mlp.experts.0.gate_proj": {"bits": 8}},
-            {"model.layers.1.mlp.shared_experts.down_proj": {"group_size": 64}},
-            {"model.layers.1.mlp.shared_experts.down_proj": {"sym": False}},
-        ):
-            with self.subTest(extra=extra):
-                self.assertFalse(self._can_fuse(extra_config=extra))
-
-        # Runtime FusedMoE startswith("...experts") matches sibling prefix keys.
-        for mapping in ({}, gate_up_map):
-            with self.subTest(experts_gate_mapping=bool(mapping)):
-                cfg = _fusion_cfg(
-                    extra_config={"model.layers.3.mlp.experts_gate": {"bits": 16}},
-                    packed_modules_mapping=mapping,
-                )
-                self.assertEqual(
-                    cfg.get_layer_config(moe, "model.layers.3.mlp.experts")[0], 16
-                )
-                self.assertEqual(
-                    cfg.get_layer_config(
-                        lin, "model.layers.3.mlp.shared_experts.down_proj"
-                    )[0],
-                    4,
-                )
-                self.assertFalse(cfg.can_fuse_shared_expert())
-
-        split_16 = {
-            "model.layers.1.mlp.experts": {"bits": 16},
-            **{
-                f"model.layers.1.mlp.shared_experts.{p}": {"bits": 16}
-                for p in ("gate_proj", "up_proj", "down_proj")
-            },
-        }
-        self.assertFalse(self._can_fuse(extra_config=split_16))
-        self.assertTrue(
-            self._can_fuse(extra_config=split_16, packed_modules_mapping=gate_up_map)
-        )
-        self.assertTrue(
-            self._can_fuse(
-                extra_config={
-                    "model.layers.1.mlp.experts": {"bits": 16},
-                    "model.layers.1.mlp.shared_experts.gate_up_proj": {"bits": 16},
-                    "model.layers.1.mlp.shared_experts.down_proj": {"bits": 16},
-                }
-            )
-        )
-        # Singular shared_expert rules must not mask plural shared_experts.
-        self.assertFalse(
-            self._can_fuse(
-                extra_config={
-                    "model.layers.1.mlp.experts": {"bits": 16},
-                    **{
-                        f"model.layers.1.mlp.shared_expert.{p}": {"bits": 16}
-                        for p in ("gate_proj", "up_proj", "down_proj")
-                    },
-                },
-                packed_modules_mapping=gate_up_map,
-            )
-        )
-        for block in (
-            "model.layers.1.mlp.experts",
-            "model.layers.1.mlp.shared_experts",
-        ):
-            with self.subTest(block=block):
-                self.assertFalse(self._can_fuse(block_name_to_quantize=[block]))
 
 
 if __name__ == "__main__":
