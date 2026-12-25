@@ -546,12 +546,12 @@ If the `--attention-backend` argument is not specified, SGLang automatically sel
 ### Automatic Selection Logic
 
 **1. MHA Models (e.g., Llama, Qwen)**
-- **Hopper (e.g., H100, H200)**: Defaults to `fa3` if using CUDA 12.3+ and the model configuration is supported.
+- **Hopper (e.g., H100, H200)**: Defaults to `fa3` if using CUDA 12.3+, the `sgl-fa3` wheel is installed, and the model configuration is supported. `sgl-fa3` has x86_64 wheels only, so GH200 uses the rule for other architectures below.
 - **Blackwell (e.g., B200)**: Defaults to `trtllm_mha`, unless using speculative decoding with `topk > 1`. Models whose head dims `trtllm_mha` has no kernels for (anything other than 64, 128, 256 or 512 with equal K/V dims, e.g. Phi-3-mini at 96) default to `fa4`, or to `triton` if `fa4` does not support them either.
 - **Other Architectures (Ampere, Ada, etc.)**: Defaults to `flashinfer` if available and its FA2 prefill supports the model's head dims (multiples of 64); otherwise falls back to `triton`.
 
 **2. MLA Models (e.g., DeepSeek V3)**
-- **Hopper**: Defaults to `fa3` (requires CUDA 12.3+).
+- **Hopper**: Defaults to `fa3` (requires CUDA 12.3+ and the `sgl-fa3` wheel), otherwise to `triton`.
 - **Blackwell**: Defaults to `flashinfer`; `trtllm_mla` is auto-selected for DeepSeek V3 models specifically.
 - **Other Architectures**: Defaults to `triton`.
 
