@@ -706,4 +706,44 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn upsert_preserves_inflight_dp_rank_guards_and_turn() {
+        use crate::workers::worker::{EngineProfile, WireProtocol};
+        use std::time::{Duration, Instant};
+
+        let r = WorkerRegistry::default();
+        let profile = EngineProfile {
+            dp_ranks: 4,
+            ..WireProtocol::default().into()
+        };
+        r.add_with_cb(
+            spec("d1", WorkerMode::Decode, &["m"]),
+            None,
+            profile.clone(),
+        )
+        .unwrap();
+
+        let prev = r.get(&WorkerId("d1".into())).unwrap();
+        let cutoff = Instant::now() - Duration::from_secs(1);
+        let g1 = prev.dp_rank_guard(1);
+        let g2 = prev.dp_rank_timestamped_guard(2);
+        assert_eq!(prev.next_dp_rank_turn(), 0);
+
+        // Live upsert of the same worker ID (e.g. PUT /workers/{id} or reconcile).
+        r.add_with_cb(spec("d1", WorkerMode::Decode, &["m"]), None, profile)
+            .unwrap();
+        let replaced = r.get(&WorkerId("d1".into())).unwrap();
+
+        assert_eq!(replaced.dp_rank_inflight(1), 1);
+        assert_eq!(replaced.dp_rank_inflight(2), 1);
+        assert_eq!(replaced.dp_rank_dispatched_since(2, cutoff), 1);
+        assert_eq!(replaced.next_dp_rank_turn(), 1);
+
+        drop(g1);
+        drop(g2);
+        assert_eq!(replaced.dp_rank_inflight(1), 0);
+        assert_eq!(replaced.dp_rank_inflight(2), 0);
+        assert_eq!(replaced.dp_rank_dispatched_since(2, cutoff), 0);
+    }
 }
