@@ -2386,7 +2386,6 @@ class Envs:
     # with static verification, deterministic top-k v2 and overlap disabled.
     # Unset: on for DeepSeek-V4.1 on XPU, off elsewhere.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(None)
-    SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
     SGLANG_OPT_DSV4_NONPAGED_INDEXER_MIN_QUERY_TOKENS = EnvInt(8192)
