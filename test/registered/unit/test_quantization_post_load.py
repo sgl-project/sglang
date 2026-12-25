@@ -8,9 +8,10 @@ from torch import nn
 
 from sglang.srt.model_loader.loader import device_loading_context
 from sglang.srt.model_loader.post_load import stage_module_for_post_load
-from sglang.test.ci.ci_register import register_cuda_ci
+from sglang.test.ci.ci_register import register_amd_ci, register_cuda_ci
 
 register_cuda_ci(est_time=10, stage="base-b", runner_config="1-gpu-small")
+register_amd_ci(est_time=10, stage="base-b", runner_config="1-gpu-small-amd")
 
 
 def _process_device() -> torch.device | None:
@@ -200,6 +201,50 @@ class TestModulePostLoadValidation(unittest.TestCase):
             self.assertEqual(module.weight.device, PROCESS_DEVICE)
 
         self.assertEqual(module.weight.device, PROCESS_DEVICE)
+
+    @unittest.skipUnless(PROCESS_DEVICE is not None, "requires CUDA")
+    def test_loading_context_returns_replaced_weights_to_device(self):
+        """The memory of a replaced weight returns to the device when the context exits;
+        left in the allocator cache, the next module's tensors pin it."""
+        mib = 1 << 20
+        torch.cuda.empty_cache()
+        cached_before = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        modules = []
+        for _ in range(4):
+            module = nn.Module()
+            module.weight = nn.Parameter(
+                torch.empty(64 * mib, dtype=torch.uint8, device=PROCESS_DEVICE),
+                requires_grad=False,
+            )
+            modules.append(module)
+
+        for module in modules:
+            with device_loading_context(module, PROCESS_DEVICE):
+                # Larger than the weight it replaces, like a padded repack.
+                module.weight = nn.Parameter(
+                    torch.empty(128 * mib, dtype=torch.uint8, device=PROCESS_DEVICE),
+                    requires_grad=False,
+                )
+
+        cached_after = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        self.assertLess(cached_after - cached_before, 64 * mib)
+
+    @unittest.skipUnless(PROCESS_DEVICE is not None, "requires CUDA")
+    def test_loading_context_keeps_cache_when_hook_replaces_nothing(self):
+        """A hook that replaces no tensor leaves the allocator cache alone;
+        weight updates on a live engine go through this context too."""
+        module = nn.Module()
+        module.weight = nn.Parameter(torch.ones(4, device=PROCESS_DEVICE))
+        torch.cuda.empty_cache()
+        freed = torch.empty(64 << 20, dtype=torch.uint8, device=PROCESS_DEVICE)
+        del freed
+        cached_before = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+
+        with device_loading_context(module, PROCESS_DEVICE):
+            module.weight.data.add_(1)
+
+        cached_after = torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+        self.assertEqual(cached_after, cached_before)
 
     def test_parks_existing_meta_tensor_and_stages_the_rest(self):
         module = nn.Module()
