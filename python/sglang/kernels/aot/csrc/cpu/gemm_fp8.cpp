@@ -191,11 +191,11 @@ struct tinygemm_kernel_nn<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias,
     };
 
     if constexpr (scale_mode == FP8ScaleMode::BlockWise) {
-      const int64_t KB = div_up(K, (int64_t)BLOCK_K);
-      constexpr int64_t BLOCK_K2 = BLOCK_K >> 1;
+      const int64_t KB = div_up(K, block_size_K);
+      const int64_t block_k2 = block_size_K >> 1;
       for (int64_t kb = 0; kb < KB; ++kb) {
-        int64_t kb_start = kb * BLOCK_K2;
-        int64_t kb_end = std::min(K >> 1, kb_start + BLOCK_K2);
+        int64_t kb_start = kb * block_k2;
+        int64_t kb_end = std::min(K >> 1, kb_start + block_k2);
         __m512 vscale = _mm512_mul_ps(_mm512_set1_ps(scale[kb]), vexp);
         if constexpr (PREFETCH_SIZE_KB > 0) {
           _mm_prefetch(scale + kb + PREFETCH_SIZE_KB, _MM_HINT_T0);
@@ -273,6 +273,7 @@ struct brgemm {
       int lda,
       int ldb,
       int ldc,
+      int block_size_K,
       bool do_unpack = true) {
     TORCH_CHECK(false, "struct brgemm: primary template not implemented!");
   }
@@ -295,15 +296,15 @@ struct brgemm<at::BFloat16, at::Float8_e4m3fn, scale_mode, has_bias> {
       int lda,
       int ldb,
       int ldc,
+      int block_size_K,
       bool do_unpack = true) {
     constexpr int BLOCK_N = block_size_n();
     const int ldb_tmp = BLOCK_N;
 
     if (do_unpack) {
       if constexpr (scale_mode == FP8ScaleMode::BlockWise) {
-        for (int k = 0; k < K; k += BLOCK_K) {
-          int kb_size = std::min(BLOCK_K, K - k);
-          int idx = k >> 7;  // k / BLOCK_K where BLOCK_K = 128
+        for (int k = 0, idx = 0; k < K; k += block_size_K, ++idx) {
+          int kb_size = std::min(block_size_K, K - k);
           unpack_B(Btmp + k * ldb_tmp, B + k * ldb, N, kb_size, ldb, ldb_tmp, scale[idx]);
         }
       } else {
@@ -340,7 +341,7 @@ void tinygemm_kernel(
     bool do_unpack = true) {
   if (brg) {
     brgemm<scalar_t, packed_t, scale_mode, has_bias>::apply(
-        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, do_unpack);
+        A, B, C, Btmp, Ctmp, bias, scale, M, N, K, lda, ldb, ldc, block_size_K, do_unpack);
     return;
   }
 
@@ -591,8 +592,8 @@ at::Tensor fp8_w8a16_scaled_mm_cpu(
       per_channel || block_size_N % BLOCK_N == 0,
       "fp8_scaled_mm_cpu: expect block_size_N to be 1 (per-channel) or a multiple of BLOCK_N");
   TORCH_CHECK(
-      per_channel ? block_size_K == K : block_size_K == BLOCK_K,
-      "fp8_scaled_mm_cpu: expect block_size_K to equal K for per-channel scales, or BLOCK_K for block quant");
+      per_channel ? block_size_K == K : (block_size_K > 0 && block_size_K % 32 == 0),
+      "fp8_scaled_mm_cpu: expect block_size_K to equal K for per-channel scales, or a positive multiple of 32 for block quant");
   CHECK_EQ(scales2.size(0), div_up(N, block_size_N));
   CHECK_EQ(scales2.size(1), div_up(K, block_size_K));
 
