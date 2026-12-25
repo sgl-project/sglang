@@ -2508,6 +2508,8 @@ class KVCacheConfigurator:
             kv_layout_kwargs = dict(
                 kv_layout=kv_layout, compressed_kv_layout=compressed_kv_layout
             )
+            if self.kv_cache_dtype_str == "mxfp4_dsv41":
+                kv_layout_kwargs["native_mxfp4"] = True
             if self.model_config.mla_layer_ids:
                 from sglang.srt.mem_cache.ernie55_memory_pool import (
                     Ernie5_5TokenToKVPool,

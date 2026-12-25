@@ -1233,6 +1233,50 @@ def _deepseek_spec_moe_resolution(view: Any) -> dict:
     }
 
 
+def _validate_deepseek_v41_mxfp4(view: Any) -> None:
+    """``--kv-cache-dtype mxfp4_dsv41`` is the native row368 cache of DeepSeek-V4.1
+    on gfx950 behind ``mxfp4_sparse_mla``; reject everything else."""
+    from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache import dispatch
+
+    hf = model_config_of(view).hf_config
+    if hf.model_type != "deepseek_v41":
+        raise ValueError("mxfp4_dsv41 KV cache currently requires DeepSeek-V4.1")
+    if not get_platform().is_hip or not is_gfx95_supported():
+        raise ValueError("mxfp4_dsv41 KV cache currently requires ROCm gfx950")
+    if view.dsv4_attn_backend != dispatch.BACKEND_NAME:
+        raise ValueError(
+            f"--kv-cache-dtype mxfp4_dsv41 requires --dsv4-attn-backend {dispatch.BACKEND_NAME}"
+        )
+    if (view.tp_size, view.attn_dp_size, view.attn_cp_size) != (2, 1, 1):
+        # The kernels are tuned and validated for 32 query heads per rank.
+        raise ValueError("mxfp4_dsv41 KV cache currently requires --tp 2 attention")
+    incompatible = (
+        # The fused Q/K norm-rope path writes FP8 rows into the SWA buffer.
+        ("q_head_norm checkpoints", hf.q_head_norm),
+        ("PD disaggregation", view.disaggregation_mode != "null"),
+        ("hierarchical cache", view.enable_hierarchical_cache),
+        ("HiSparse", view.enable_hisparse),
+        ("encoder SWA replay", view.enable_encoder_swa_bounded_replay),
+        ("unified memory", view.enable_unified_memory),
+        ("decode context parallelism", view.dcp_size != 1),
+        ("prefill context parallelism", view.enable_prefill_cp),
+        ("a different draft dtype", view.speculative_draft_kv_cache_dtype is not None),
+        (
+            "speculative decoding other than DSPARK",
+            view.speculative_algorithm not in (None, "DSPARK"),
+        ),
+        (
+            "storage selectors other than V4/FP8",
+            envs.SGLANG_DSV4_KV_LAYOUT.get().lower() != "v4"
+            or envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.get().lower()
+            not in ("auto", "fp8"),
+        ),
+    )
+    for feature, enabled in incompatible:
+        if enabled:
+            raise ValueError(f"mxfp4_dsv41 KV cache does not support {feature} yet")
+
+
 @register_post_process
 def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
     """Slot pass in the DeepSeek V4 hook: default the kv-cache dtype to FP8
@@ -1240,6 +1284,9 @@ def _deepseek_v4_kv_cache_dtype(view: Any) -> dict:
     result. The NPU split-backend writes stay in the hook."""
     hf_config = model_config_of(view).hf_config
     model_arch = hf_config.architectures[0]
+    if view.kv_cache_dtype == "mxfp4_dsv41":
+        _validate_deepseek_v41_mxfp4(view)
+        return {}
     if model_arch != "DeepseekV4ForCausalLM":
         return {}
 
@@ -1862,6 +1909,14 @@ def _mla_backend_page_constraints(view: Any) -> dict:
 @register_post_process
 def _mla_kv_cache_dtype_checks(view: Any) -> dict:
     """Validate resolved KV-cache dtype for the TRTLLM MLA backend."""
+    if view.kv_cache_dtype == "mxfp4_dsv41":
+        _validate_deepseek_v41_mxfp4(view)
+    elif view.dsv4_attn_backend == "mxfp4_sparse_mla":
+        # The backend only exists for the native cache; reject it here as well so
+        # non-DeepSeek-V4 and CUDA servers fail at argument resolution.
+        raise ValueError(
+            "--dsv4-attn-backend mxfp4_sparse_mla requires --kv-cache-dtype mxfp4_dsv41"
+        )
     if (
         view.attention_backend == "trtllm_mla"
         or view.decode_attention_backend == "trtllm_mla"

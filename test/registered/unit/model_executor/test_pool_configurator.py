@@ -1358,6 +1358,105 @@ class TestSWAPoolFloor(CustomTestCase):
         ):
             return DSV4PoolConfigurator(kvc)
 
+    def test_native_mxfp4_budget_covers_owned_rows_draft_and_reserved_pages(self):
+        """Native sizing must cover the physical allocations, not FP8's draft guess.
+
+        The target's published dtype deliberately differs from this runner's
+        stamp: sizing another runner must not inherit the process target bag.
+        """
+        from sglang.srt.environ import envs
+        from sglang.srt.mem_cache.deepseek_v4_memory_pool import DSV41_INDEX_PAGE_SIZE
+        from sglang.srt.mem_cache.deepseek_v4_mxfp4_pool import DSV41MXFP4PoolConfig
+        from sglang.srt.model_executor.pool_configurator import DSV4PoolConfigurator
+
+        _publish_config(
+            self,
+            kv_cache_dtype="fp8_e4m3",
+            dsv4_attn_backend="flashmla",
+            enable_encoder_swa_bounded_replay=False,
+            speculative_algorithm="DSPARK",
+            speculative_num_draft_tokens=6,
+            speculative_dspark_block_size=5,
+            page_size=256,
+            max_running_requests=2,
+            chunked_prefill_size=256,
+        )
+        cfg = SimpleNamespace(
+            qk_nope_head_dim=448,
+            qk_rope_head_dim=64,
+            index_head_dim=128,
+            context_len=416000,
+            compress_ratios=[0, 0] + [2] * 18 + [1] * 20,
+            window_size=128,
+            hf_config=SimpleNamespace(kv_source_layer_ids=[2, 8, 14, 20]),
+        )
+        kvc = SimpleNamespace(
+            kv_cache_dtype_str="mxfp4_dsv41",
+            model_config=cfg,
+            layer_info=SimpleNamespace(start_layer=0, end_layer=40),
+            pp_size=1,
+            attn_dp_size=1,
+            sliding_window_size=128,
+            page_size=256,
+            spec_algorithm=SimpleNamespace(
+                is_dspark=lambda: True, is_none=lambda: False
+            ),
+            spec_aux_config=SimpleNamespace(
+                dspark_num_stages=3, dflash_draft_num_layers=40
+            ),
+        )
+        with envs.SGLANG_DSV4_KV_LAYOUT.override("v4"):
+            planner = DSV4PoolConfigurator(kvc)
+            budget = 256 * 1024 * 1024
+            sizes = planner.calculate_pool_sizes(budget, 256)
+        full = sizes.full_max_total_num_tokens
+        swa = sizes.swa_max_total_num_tokens
+        # Use the actual pool's geometry contract independently of the planner.
+        allocated = DSV41MXFP4PoolConfig(swa, 256, 256).num_rows * 368 * 43
+        for ratio, owners in ((1, 1), (2, 3)):
+            allocated += (
+                DSV41MXFP4PoolConfig(full // ratio, 256 // ratio, 256).num_rows
+                * 368
+                * owners
+            )
+            allocated += (
+                DSV41MXFP4PoolConfig(
+                    (full + 256) // ratio, DSV41_INDEX_PAGE_SIZE, DSV41_INDEX_PAGE_SIZE
+                ).num_rows
+                * 68
+                * owners
+            )
+        # C2: three FP32 (KV,score) rings for three request slots; a full
+        # reserved ring plus sentinel is padded to the pair size.
+        ring = planner.ring_sizes[2]
+        state_rows = ((3 * ring + ring + 1 + 1) // 2) * 2
+        allocated += state_rows * 1024 * 4 * 3
+        allocated += (full + 256 + 1) * 8  # full->SWA map, shared by draft
+        allocated += ((full + swa) // 256) * 8  # allocator free-page indices
+        estimated = (
+            full * planner.bytes_per_full_token
+            + planner._get_swa_fixed_bytes()
+            + planner._get_c2_state_fixed_bytes(2)
+            + planner._get_low_ratio_kv_padding_bytes(full)
+        )
+        self.assertEqual(estimated, allocated)
+        self.assertLessEqual(allocated, budget)
+        self.assertGreater(allocated + 256 * planner.bytes_per_full_token, budget)
+        self.assertEqual(planner.native_draft_layers, 3)
+        from sglang.srt.runtime_context import get_spec
+
+        kvc.spec_algorithm = SimpleNamespace(
+            is_dspark=lambda: False, is_none=lambda: True
+        )
+        with get_spec().override(
+            speculative_algorithm=None, speculative_num_draft_tokens=None
+        ):
+            diagnostic = DSV4PoolConfigurator(kvc)
+        self.assertEqual(diagnostic.native_draft_layers, 0)
+        self.assertEqual(
+            planner.bytes_per_swa_token - diagnostic.bytes_per_swa_token, 3 * 368
+        )
+
 
 class TestDSV4LowRatioBudget(CustomTestCase):
     """Price the real CPU tensors built by the FlashMLA pool factories.

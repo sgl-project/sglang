@@ -14,7 +14,7 @@ from sglang.kernels import spec
 from sglang.kernels.fused_op import register_cuda_fused_op
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import CapabilityRequirement, KernelBackend
+from sglang.kernels.spec import HIP_ONLY, CapabilityRequirement, KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -74,6 +74,20 @@ _TRITON_KERNELS = [
 ]
 for _mod, _fn in _TRITON_KERNELS:
     register_op(f"attention.{_fn}", KernelBackend.TRITON, module=_mod)
+del _mod, _fn
+
+_DSV41_MXFP4 = "sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache"
+for _mod, _fn in (
+    ("norm_rope_store", "dsv41_mxfp4_norm_rope_store"),
+    ("attention", "dsv41_mxfp4_prefill"),
+    ("attention", "dsv41_mxfp4_decode"),
+):
+    register_op(
+        f"attention.{_fn}",
+        KernelBackend.JIT,
+        capabilities=HIP_ONLY,
+        target=f"{_DSV41_MXFP4}.{_mod}:{_fn}",
+    )
 del _mod, _fn
 
 register_op("attention.qk_norm_rope", KernelBackend.JIT, spec.CUDA_ONLY)

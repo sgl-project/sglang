@@ -18,6 +18,7 @@ from unittest.mock import patch
 from transformers import PretrainedConfig
 
 from sglang.srt.arg_groups import model_override_base as base_module
+from sglang.srt.arg_groups import overrides as overrides_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
 from sglang.srt.arg_groups.model_overrides import beam as beam_module
@@ -2175,6 +2176,160 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 self.assertIsNone(kv_dtype(**feature))
         with self.assertRaisesRegex(ValueError, "requires a Blackwell GPU"):
             kv_dtype(blackwell=False, kv_cache_dtype="fp4_e4m3_block16")
+
+    def test_mxfp4_admission_is_limited_to_the_native_v41_cache(self):
+        """mxfp4_dsv41 routes only DeepSeek-V4.1 TP2 on gfx950 with its backend."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import (
+            _deepseek_v4_kv_cache_dtype,
+            _mla_kv_cache_dtype_checks,
+        )
+
+        hf = SimpleNamespace(
+            architectures=["DeepseekV4ForCausalLM"],
+            model_type="deepseek_v41",
+            q_head_norm=False,
+        )
+        defaults = dict(
+            _model_config=SimpleNamespace(hf_config=hf),
+            kv_cache_dtype="mxfp4_dsv41",
+            dsv4_attn_backend="mxfp4_sparse_mla",
+            tp_size=2,
+            attn_dp_size=1,
+            attn_cp_size=1,
+            dcp_size=1,
+            enable_prefill_cp=False,
+            disaggregation_mode="null",
+            enable_hierarchical_cache=False,
+            enable_hisparse=False,
+            enable_encoder_swa_bounded_replay=False,
+            enable_unified_memory=False,
+            speculative_draft_kv_cache_dtype=None,
+            speculative_algorithm=None,
+            attention_backend="dsv4",
+            prefill_attention_backend=None,
+            decode_attention_backend=None,
+        )
+
+        def view(**changes):
+            return ResolvedView(SimpleNamespace(**{**defaults, **changes}))
+
+        with (
+            override_platform(is_hip=True),
+            patch.object(overrides_module, "is_gfx95_supported", return_value=True),
+            envs.SGLANG_DSV4_KV_LAYOUT.override("v4"),
+            envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.override("fp8"),
+        ):
+            self.assertEqual(_deepseek_v4_kv_cache_dtype(view()), {})
+            self.assertEqual(
+                _mla_kv_cache_dtype_checks(view(speculative_algorithm="DSPARK")), {}
+            )
+            with self.assertRaisesRegex(ValueError, "hierarchical cache"):
+                _mla_kv_cache_dtype_checks(view(enable_hierarchical_cache=True))
+            for changes in (
+                {"dsv4_attn_backend": "flashmla"},
+                {"tp_size": 4},
+                {"tp_size": 1},
+                {"tp_size": 4, "attn_dp_size": 2},
+                {"attn_cp_size": 2},
+                {"dcp_size": 2},
+                {"enable_prefill_cp": True},
+                {"disaggregation_mode": "decode"},
+                {"enable_hisparse": True},
+                {"enable_encoder_swa_bounded_replay": True},
+                {"enable_unified_memory": True},
+                {"speculative_draft_kv_cache_dtype": "fp8_e4m3"},
+                {"speculative_algorithm": "EAGLE"},
+                {
+                    "_model_config": SimpleNamespace(
+                        hf_config=SimpleNamespace(**{**vars(hf), "q_head_norm": True})
+                    )
+                },
+                {
+                    "_model_config": SimpleNamespace(
+                        hf_config=SimpleNamespace(
+                            model_type="deepseek_v4",
+                            architectures=["DeepseekV4ForCausalLM"],
+                        )
+                    )
+                },
+            ):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    _mla_kv_cache_dtype_checks(view(**changes))
+            with (
+                override_platform(is_hip=False),
+                self.assertRaisesRegex(ValueError, "gfx950"),
+            ):
+                _mla_kv_cache_dtype_checks(view())
+            with (
+                envs.SGLANG_DSV4_COMPRESSED_KV_LAYOUT.override("fp4"),
+                self.assertRaisesRegex(ValueError, "selectors"),
+            ):
+                _mla_kv_cache_dtype_checks(view())
+        # The backend alone (FP8/auto cache, any platform or model) is rejected
+        # at argument resolution, before /server_info can describe it.
+        llama = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                model_type="llama", architectures=["LlamaForCausalLM"]
+            )
+        )
+        for is_hip in (True, False):
+            for kv_cache_dtype in ("auto", "fp8_e4m3"):
+                with (
+                    self.subTest(is_hip=is_hip, kv_cache_dtype=kv_cache_dtype),
+                    override_platform(is_hip=is_hip),
+                    self.assertRaisesRegex(ValueError, "mxfp4_dsv41"),
+                ):
+                    _mla_kv_cache_dtype_checks(
+                        view(kv_cache_dtype=kv_cache_dtype, _model_config=llama)
+                    )
+        self.assertEqual(
+            _mla_kv_cache_dtype_checks(
+                view(kv_cache_dtype="auto", dsv4_attn_backend="auto")
+            ),
+            {},
+        )
+
+    def test_mxfp4_storage_marker_preserves_the_draft_runner_dtype(self):
+        """Resolving a draft's own dtype must not overwrite the target stamp."""
+        import torch
+
+        from sglang.srt.mem_cache import kv_cache_dtype
+
+        options = dict(
+            server_args_kv_cache_dtype="mxfp4_dsv41",
+            quant_config=None,
+            model_dtype=torch.bfloat16,
+            is_draft_worker=False,
+            is_dflash=False,
+            speculative_draft_attention_backend="dsv4",
+        )
+        with patch.object(kv_cache_dtype, "_is_hip", True):
+            self.assertEqual(
+                kv_cache_dtype.configure_kv_cache_dtype(**options),
+                ("mxfp4_dsv41", torch.uint8),
+            )
+            self.assertEqual(
+                kv_cache_dtype.configure_kv_cache_dtype(
+                    **{**options, "is_draft_worker": True}
+                ),
+                ("mxfp4_dsv41", torch.uint8),
+            )
+            self.assertEqual(
+                kv_cache_dtype.configure_kv_cache_dtype(
+                    **{
+                        **options,
+                        "is_draft_worker": True,
+                        "speculative_draft_kv_cache_dtype": "bfloat16",
+                    }
+                ),
+                ("bfloat16", torch.bfloat16),
+            )
+        with (
+            patch.object(kv_cache_dtype, "_is_hip", False),
+            self.assertRaisesRegex(ValueError, "gfx950"),
+        ):
+            kv_cache_dtype.configure_kv_cache_dtype(**options)
 
     def test_dsa_family_detection_and_backend_guards(self):
         mistral = SimpleNamespace(

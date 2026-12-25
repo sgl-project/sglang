@@ -248,6 +248,9 @@ class DSparkAttention(MqaAttentionBase):
         local_q_heads = getattr(attn_backend, "supports_unpadded_dsv41_q", False)
         q_padded: Optional[torch.Tensor] = None
         q_out: Optional[torch.Tensor] = None
+        # Native MXFP4 attention takes the exact per-rank head count; padding
+        # would only add uninitialized heads that are computed and discarded.
+        native_mxfp4 = getattr(pool, "is_native_mxfp4", False)
         if (
             pool.uniform_fp8
             and not self.q_head_norm
@@ -258,7 +261,11 @@ class DSparkAttention(MqaAttentionBase):
                 dtype=torch.float8_e4m3fn,
                 device=hidden_states.device,
             )
-        elif self.n_local_heads < _PAD_NUM_HEADS and not local_q_heads:
+        elif (
+            self.n_local_heads < _PAD_NUM_HEADS
+            and not local_q_heads
+            and not native_mxfp4
+        ):
             q_padded = hidden_states.new_empty(
                 hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
             )
@@ -292,7 +299,11 @@ class DSparkAttention(MqaAttentionBase):
 
         if q_padded is not None:
             q = q_padded
-        attn_sink = self._local_attn_sink(self.n_local_heads if local_q_heads else None)
+        attn_sink = self._local_attn_sink(
+            q.shape[1]
+            if native_mxfp4
+            else (self.n_local_heads if local_q_heads else None)
+        )
 
         o = attn_backend.forward(
             q=q,

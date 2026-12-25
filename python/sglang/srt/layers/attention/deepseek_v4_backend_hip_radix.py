@@ -71,6 +71,7 @@ from sglang.srt.layers.attention.deepseek_v4_backend import (
     late_layer_num_tokens,
     late_layer_whole_extend,
 )
+from sglang.srt.layers.attention.dsv4 import mxfp4_backend_hip
 from sglang.srt.layers.attention.dsv4.compressor_v2 import (
     CompressorBackendMixin,
     FusedCompressMetadata,
@@ -957,6 +958,13 @@ class DeepseekV4HipRadixBackend(
 
         self.req_to_token_pool = model_runner.req_to_token_pool
         self.token_to_kv_pool: DeepSeekV4TokenToKVPool = model_runner.token_to_kv_pool
+        if getattr(self.token_to_kv_pool, "is_native_mxfp4", False):
+            from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache import dispatch
+
+            logger.info("MXFP4 KV attention: %s", dispatch.describe())
+            # Bound once here so the FP8 C1/C2 path keeps the plain base aliases.
+            self._low_ratio_compress_fused = self._native_low_ratio_compress_fused
+            self._low_ratio_write_group = self._native_low_ratio_write_group
         # The C4 state ring is addressed per SWA page, so a page holds whole windows.
         assert self.token_to_kv_pool.swa_page_size % SWA_WINDOW == 0
         self.hisparse_coordinator = model_runner.hisparse_coordinator
@@ -3581,6 +3589,21 @@ class DeepseekV4HipRadixBackend(
         token_to_kv_pool = self.token_to_kv_pool
         assert isinstance(token_to_kv_pool, DeepSeekV4TokenToKVPool)
 
+        if getattr(token_to_kv_pool, "is_native_mxfp4", False):
+            if save_kv_cache:
+                self.store_cache(layer_id, swa_k, forward_batch)
+            return mxfp4_backend_hip.forward_mxfp4_attention(
+                q=q,
+                pool=token_to_kv_pool,
+                core_attn_metadata=core_attn_metadata,
+                layer_id=layer_id,
+                compress_ratio=compress_ratio,
+                is_prefill=forward_batch.forward_mode.is_extend_without_speculative(),
+                attn_sink=attn_sink,
+                softmax_scale=self.softmax_scale,
+                inv_rope=inv_rope,
+            )
+
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
         )
@@ -3818,6 +3841,42 @@ class DeepseekV4HipRadixBackend(
             raise NotImplementedError(
                 f"low-ratio indexer for {forward_batch.forward_mode} on HIP"
             )
+
+    def _native_low_ratio_compress_fused(
+        self,
+        layer,
+        x,
+        req,
+        pos,
+        *,
+        draft_len=1,
+        extend_offsets=None,
+        projected=None,
+        compressor_ops=None,
+    ) -> None:
+        # Plugin compressor ops store FP8 rows, so native rows keep the stock kernels.
+        mxfp4_backend_hip.low_ratio_compress_fused(
+            pool=self.token_to_kv_pool,
+            core_metadata=self.forward_metadata.core_metadata,
+            layer=layer,
+            x=x,
+            req=req,
+            pos=pos,
+            draft_len=draft_len,
+            extend_offsets=extend_offsets,
+            projected=projected,
+        )
+
+    def _native_low_ratio_write_group(
+        self, layer, pooled, slots, group_pos, *, fuse_index_store=False
+    ) -> None:
+        mxfp4_backend_hip.low_ratio_write_group(
+            pool=self.token_to_kv_pool,
+            layer=layer,
+            pooled=pooled,
+            slots=slots,
+            group_pos=group_pos,
+        )
 
     def expand_extend_with_same_length(
         self,

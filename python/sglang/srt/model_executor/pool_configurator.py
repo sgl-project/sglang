@@ -1602,6 +1602,8 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     The bias covers request-scoped pools that do not scale with full tokens.
     """
 
+    native_mxfp4 = False
+    native_draft_layers = 0
     # object.__new__ stubs (SWA floor tests) skip __init__
     _dspark_draft_on_bf16 = False
     # A subclass that adds the draft's KV to the per-token bytes itself sets this,
@@ -1612,6 +1614,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self, kvc: KVCacheConfigurator, *, row_bytes: tuple[int, int] | None = None
     ):
         self.kv_cache_dtype_str = kvc.kv_cache_dtype_str
+        self.native_mxfp4 = self.kv_cache_dtype_str == "mxfp4_dsv41"
         cfg = kvc.model_config
         self.qk_nope_head_dim = cfg.qk_nope_head_dim
         self.qk_rope_head_dim = cfg.qk_rope_head_dim
@@ -1637,7 +1640,22 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         self._unified_row_bytes = dsv4_unified_row_bytes(
             self.qk_nope_head_dim, self.qk_rope_head_dim, self._unified_fp8
         )
-        if self._unified:
+        if self.native_mxfp4:
+            from sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache.format import (
+                DSV41_ROW_BYTES,
+            )
+
+            self.kv_bytes = DSV41_ROW_BYTES
+            self.native_draft_layers = (
+                int(
+                    kvc.spec_aux_config.dspark_num_stages
+                    or kvc.spec_aux_config.dflash_draft_num_layers
+                    or 0
+                )
+                if kvc.spec_algorithm.is_dspark()
+                else 0
+            )
+        elif self._unified:
             # Unified_kv stores the whole latent: one bf16 row, or fp8 nope + bf16 rope.
             self.kv_bytes = self._unified_row_bytes
         elif get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -1823,6 +1841,7 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             self.is_speculative
             and not self.encoder_replay
             and not self._draft_kv_priced_exactly
+            and not self.native_mxfp4
         ):
             # Reserve the draft worker by inflating per-token bytes by
             # (target+draft)/target, as scale_kv_cell_size_per_token_for_dflash does.
@@ -1927,6 +1946,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return ceil_align(cap + headroom, self.page_size)
 
     def _get_paged_kv_bytes_per_token(self, compress_ratio: int = 0) -> float:
+        if self.native_mxfp4:
+            # Row-interleaved native storage has no legacy FlashMLA page pad.
+            return self.kv_bytes
         # Unified rings, the NPU pool and the trtllm uniform-FP8 pool do not go
         # through DeepSeekV4SingleKVPool.create_buffer, so they carry no page pad.
         if self._unified or _is_npu or get_exec().kernel.dsv4_attn_backend == "trtllm":
@@ -1958,6 +1980,13 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
     def _get_bytes_per_swa_token(self) -> float:
         """Bytes one SWA slot costs across the stage. c4_state_pool_size = swa_tokens
         // page_size * ring, so c4 compress state is priced per SWA slot too."""
+        if self.native_mxfp4:
+            # Target and draft layers own separate rows at shared SWA locations,
+            # plus the SWA allocator's int64 free-page table.
+            return (
+                self.kv_bytes * (self.num_layers_total + self.native_draft_layers)
+                + 8 / self.page_size
+            )
         if self.encoder_replay:
             # Target SWA lives in the request window; only the draft owns paged SWA
             # bytes, and its layers carry no compressed state.
@@ -2026,10 +2055,31 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         swa_ratio = (
             0 if self._unified or self.swa_cap_tokens is not None else self.swa_ratio
         )
-        return swa_ratio * self.bytes_per_swa_token + sum(
+        total = swa_ratio * self.bytes_per_swa_token + sum(
             self._compressed_bytes_per_full_token(ratio) * len(layers)
             for ratio, layers in self.stage_owner_layers.items()
         )
+        if self.native_mxfp4:
+            # The shared full->SWA map is int64 per full slot; the full
+            # allocator also owns one int64 free-page index per logical page.
+            total += 8 + 8 / self.page_size
+        return total
+
+    def _native_fixed_padding_bytes(self) -> int:
+        """Reserved native rows the linear coefficients omit.
+
+        The SWA pools reserve one logical page per owner layer; the mapping holds
+        the full dummy page plus a trailing sentinel. Low-ratio reserved pages are
+        priced by ``_get_low_ratio_kv_padding_bytes``.
+        """
+        if not self.native_mxfp4:
+            return 0
+        swa = (
+            self.page_size
+            * self.kv_bytes
+            * (self.num_layers_total + self.native_draft_layers)
+        )
+        return swa + (self.page_size + 1) * 8
 
     def _get_swa_fixed_bytes(self) -> float:
         """Bias bytes of the encoder-replay request window plus the cap-mode pool."""
@@ -2038,7 +2088,9 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
             if self.swa_cap_tokens is None
             else self.swa_cap_tokens * self.bytes_per_swa_token
         )
-        return self.request_window_bytes + paged_bytes
+        return (
+            self.request_window_bytes + paged_bytes + self._native_fixed_padding_bytes()
+        )
 
     def _get_swa_tokens(self, full_token: int, page_size: int) -> int:
         # swa_cap_tokens was already page-aligned at resolve time.

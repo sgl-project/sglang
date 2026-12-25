@@ -456,8 +456,17 @@ class ExecKernel(msgspec.Struct):
             "through the flashinfer trtllm-gen sparse MLA kernel. "
             "'flashmla_mega' (DeepSeek-V4.1 on SM100/SM103) runs the fused "
             "Q-RoPE + sparse attention + inverse-RoPE + MXFP8 FlashMLA kernel. "
-            "The backend choice is shared by prefill and decode.",
-            choices=["auto", "flashmla", "flashmla_mega", "trtllm"],
+            "'mxfp4_sparse_mla' (ROCm gfx950, required with and only "
+            "valid with --kv-cache-dtype mxfp4_dsv41) runs the native MXFP4 KV path, "
+            "which picks its prefill and decode kernels automatically. The "
+            "backend choice is shared by prefill and decode.",
+            choices=[
+                "auto",
+                "flashmla",
+                "flashmla_mega",
+                "trtllm",
+                "mxfp4_sparse_mla",
+            ],
             resolvable=True,
         ),
     ] = "auto"

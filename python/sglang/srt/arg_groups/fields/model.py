@@ -288,7 +288,8 @@ class Model(msgspec.Struct):
                 "comparing precision. "
                 '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
-                'by the FA4 backend. "nvfp4" selects '
+                'by the FA4 backend. "mxfp4_dsv41" is experimental: DeepSeek-V4.1 on ROCm '
+                'gfx950 with --dsv4-attn-backend mxfp4_sparse_mla. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '
                 "selects the MX-style block-size-16 FP4 E2M1 KV cache "
                 'recipe; "fp4_e4m3_block16" selects the DeepSeek-V4.1 block-size-16 '

@@ -104,6 +104,9 @@ def test_import_stays_metadata_only():
         "'sglang.kernels.ops.attention.flash_attention_v4', "
         "'sglang.kernels.ops.attention.dsv4.cute_sparse_mla_h16', "
         "'sglang.kernels.ops.attention.gemma_qkv_norm_rope', "
+        "'sglang.kernels.ops.kvcache.dsv41_mxfp4_store', "
+        "'sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache.norm_rope_store', "
+        "'sglang.kernels.ops.attention.dsv4.mxfp4_kv_cache.attention', "
         "'sglang.kernels.ops.layernorm.rmsnorm_fanout', "
         "'sglang.kernels.ops.speculative.row_argmax')) or any("
         "m.startswith('sglang.kernels.jit') for m in sys.modules) else 'CLEAN')"
@@ -253,6 +256,9 @@ def test_reclassified_public_entry_points_are_inventoried():
         "attention.dsa.indexer_k",
         "attention.dsv4.wo_a",
         "attention.dsv4.cute_sparse_mla_h16",
+        "kvcache.dsv41_mxfp4_store",
+        "attention.dsv4.mxfp4_kv_cache.norm_rope_store",
+        "attention.dsv4.mxfp4_kv_cache.attention",
         "attention.helion.kda_replayssm",
         "attention.helion.kda_verify",
         "attention.minimax_sparse.common.index",

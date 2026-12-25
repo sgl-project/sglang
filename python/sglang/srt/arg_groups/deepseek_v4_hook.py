@@ -188,6 +188,11 @@ def apply_deepseek_v4_defaults(server_args: ServerArgs, model_arch: str) -> None
             and is_sm100_supported()
         ), "--dsv4-attn-backend flashmla_mega requires DeepSeek-V4.1 on SM100/SM103."
 
+    if cfg.dsv4_attn_backend == "mxfp4_sparse_mla":
+        assert cfg.kv_cache_dtype == "mxfp4_dsv41", (
+            "--dsv4-attn-backend mxfp4_sparse_mla requires --kv-cache-dtype mxfp4_dsv41."
+        )
+
     if cfg.dsv4_attn_backend == "trtllm":
         from sglang.srt.utils.device import is_sm100_supported
 

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
-from sglang.kernels.spec import KernelBackend
+from sglang.kernels.spec import HIP_ONLY, KernelBackend
 
 if TYPE_CHECKING:
     import torch
@@ -74,4 +74,11 @@ register_op(
     "kvcache.store_fp4_index_k_cache",
     KernelBackend.TRITON,
     module="dsv4_fp4_index_k_cache",
+)
+
+register_op(
+    "kvcache.dsv41_mxfp4_store_kv",
+    KernelBackend.JIT,
+    module="dsv41_mxfp4_store",
+    capabilities=HIP_ONLY,
 )
