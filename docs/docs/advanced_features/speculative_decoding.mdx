@@ -100,7 +100,7 @@ SGLang provides several speculative decoding options, including EAGLE-2/EAGLE-3,
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Target model with a trained UNO LoRA (linear chain or tree)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>No</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}><code>{"--speculative-algorithm UNO"}</code> + <code>{"--uno-lora-path ..."}</code></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA and FA3; currently requires TP=PP=1</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>CUDA (FA3), Intel XPU, or CPU with AMX; currently requires TP=PP=1</td>
     </tr>
 <tr>
       <td style={{padding: "9px 12px", fontWeight: 500, backgroundColor: "rgba(255,255,255,0.02)"}}>DFLASH</td>
@@ -552,7 +552,7 @@ sglang serve \
     --port 30000
 ```
 
-Both commands are for NVIDIA CUDA. On Intel XPU, replace `--attention-backend fa3` with `--device xpu --attention-backend intel_xpu --page-size 64`; add `--cuda-graph-backend-decode full` to enable XPU decode graphs.
+Both commands are for NVIDIA CUDA. On Intel XPU, replace `--attention-backend fa3` with `--device xpu --attention-backend intel_xpu --page-size 64`; add `--cuda-graph-backend-decode full` to enable XPU decode graphs. For CPU, see [UNO on CPU](#uno-on-cpu).
 
 Send requests through the standard OpenAI-compatible API:
 
@@ -572,13 +572,39 @@ print(response.choices[0].message.content)
 
 ### Key requirements and limitations
 
-- UNO requires the same attention backend for prefill and decode: `fa3` on CUDA, or `intel_xpu` or `triton` on Intel XPU. It also requires tensor and pipeline parallel sizes of 1, and no DP attention or context parallelism.
+- UNO requires the same attention backend for prefill and decode: `fa3` on CUDA, `intel_xpu` or `triton` on Intel XPU, or `intel_amx` on CPU. It also requires tensor and pipeline parallel sizes of 1, and no DP attention or context parallelism.
 - `--uno-lora-path` loads UNO's fixed internal adapter and cannot be combined with request-selectable Multi-LoRA serving.
 - UNO manages its own stochastic verification; do not set `--speculative-use-rejection-sampling`.
 - Grammar decoding, returned logprobs or hidden states, sampling penalties, `min_p`, logit bias, custom logit processors, strict thinking, and deterministic inference are not yet supported.
 - In tree mode, both speculative acceptance thresholds must remain at 1.0, `V` must be at least `B` and at most 128, and `V * K` must not exceed 2048. SGLang validates the remaining tree-capacity and EAGLE parent-representation constraints at startup.
 - Mixed chunked prefill is disabled for UNO.
 - Ordinary overlap scheduling is supported. Tree mode does not yet support the separate `--enable-two-batch-overlap` feature.
+
+### UNO on CPU
+
+UNO runs on x86 CPUs with AMX, through the `intel_amx` attention backend, which
+is the default there. The adapter lies in a subdirectory of its repository, so
+download it and pass the local path:
+
+```bash Command
+hf download s-sahoo/uno-qwen3-8B --include "adapter/*" --local-dir uno-qwen3-8B
+
+sglang serve \
+    --model-path Qwen/Qwen3-8B \
+    --device cpu \
+    --speculative-algorithm UNO \
+    --uno-lora-path uno-qwen3-8B/adapter \
+    --speculative-num-steps 1 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 8
+```
+
+- Scheduling is synchronous: the overlap scheduler is turned off.
+- In tree mode, a batch is verified by sampling only when every request in it
+  has a `top_k` of at most 128. Otherwise the whole batch is verified greedily.
+- Adapters that target the embedding, the LM head or a replicated linear layer
+  fail at startup.
+- `--enable-torch-compile` fails at startup.
 
 ---
 
