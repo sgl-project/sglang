@@ -154,6 +154,9 @@ _EXPORTS: dict[str, str] = {
     "conv1d_fp64acc": "conv.conv1d_fp64acc_triton",
     "conv1d_depthwise_fma": "conv.depthwise_conv1d_triton",
     "conv_transpose1d_depthwise": "conv.depthwise_conv1d_triton",
+    "can_use_alias_free_depthwise_resample": "conv.alias_free_resample_triton",
+    "conv1d_depthwise_replicate_pad_fma": "conv.alias_free_resample_triton",
+    "conv_transpose1d_depthwise_replicate_pad_fma": "conv.alias_free_resample_triton",
     "aten_head_rmsnorm": "norm.aten_head_rmsnorm_triton",
     "aten_rms_norm_rocm": "norm.aten_rms_norm_rocm_triton",
     "aten_rms_norm_neox_rope_qk_rocm": "norm.aten_rms_norm_rocm_triton",
@@ -485,6 +488,11 @@ _register(
     KernelBackend.TRITON,
     op="qk_rmsnorm_rope_native",
 )
+for _symbol in (
+    "conv1d_depthwise_replicate_pad_fma",
+    "conv_transpose1d_depthwise_replicate_pad_fma",
+):
+    _register(_symbol, KernelBackend.TRITON, spec.CUDA_ONLY)
 for _symbol in (
     "aten_rms_norm_rocm",
     "aten_rms_norm_neox_rope_qk_rocm",

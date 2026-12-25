@@ -20,10 +20,31 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.runtime.platforms import current_platform
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
+
+# First call per signature checks the fused replicate-pad depthwise resample
+# against the eager pad + conv chain; a mismatch disables the fast path.
+_UPSAMPLE_GATE = BitExactFusionGate(
+    "alias-free UpSample1d replicate-pad conv_transpose1d", per_signature=True
+)
+_LOWPASS_GATE = BitExactFusionGate(
+    "alias-free LowPassFilter1d replicate-pad conv1d", per_signature=True
+)
+
+
+def _fp32_bits_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return (
+        a.dtype == b.dtype
+        and a.shape == b.shape
+        and torch.equal(
+            a.contiguous().view(torch.int32), b.contiguous().view(torch.int32)
+        )
+    )
+
 
 sinc = torch.sinc
 
@@ -165,17 +186,49 @@ class LowPassFilter1d(nn.Module):
     def forward(self, x):
         _, C, _ = x.shape
 
-        if self.padding:
-            x = F.pad(x, (self.pad_left, self.pad_right), mode=self.padding_mode)
-        out = _depthwise(
-            _eager_conv1d,
-            _conv1d_replicas,
-            x,
-            self.filter.expand(C, -1, -1),
-            self.stride,
-        )
+        def eager():
+            padded = (
+                F.pad(x, (self.pad_left, self.pad_right), mode=self.padding_mode)
+                if self.padding
+                else x
+            )
+            return _depthwise(
+                _eager_conv1d,
+                _conv1d_replicas,
+                padded,
+                self.filter.expand(C, -1, -1),
+                self.stride,
+            )
 
-        return out
+        if self.padding and self.padding_mode == "replicate":
+            from sglang.kernels.ops.diffusion import (
+                can_use_alias_free_depthwise_resample,
+                conv1d_depthwise_replicate_pad_fma,
+            )
+
+            if can_use_alias_free_depthwise_resample(x, self.filter):
+                sig = (
+                    "lowpass",
+                    tuple(x.shape),
+                    self.stride,
+                    self.pad_left,
+                    self.pad_right,
+                )
+                if _LOWPASS_GATE.can_attempt(sig):
+                    return _LOWPASS_GATE.run(
+                        lambda: conv1d_depthwise_replicate_pad_fma(
+                            x,
+                            self.filter,
+                            stride=self.stride,
+                            pad_left=self.pad_left,
+                            pad_right=self.pad_right,
+                        ),
+                        eager,
+                        sig=sig,
+                        equal=_fp32_bits_equal,
+                        logger=logger,
+                    )
+        return eager()
 
 
 class UpSample1d(nn.Module):
@@ -228,18 +281,48 @@ class UpSample1d(nn.Module):
             return self._forward_polyphase(x)
         _, C, _ = x.shape
 
-        x = F.pad(x, (self.pad, self.pad), mode="replicate")
-        x = _depthwise(
-            _eager_conv_transpose1d,
-            _conv_transpose1d_replicas,
-            x,
-            self.filter.expand(C, -1, -1),
-            self.stride,
-        )
-        x.mul_(self.ratio)
-        x = x[..., self.pad_left : -self.pad_right]
+        def eager():
+            y = F.pad(x, (self.pad, self.pad), mode="replicate")
+            y = _depthwise(
+                _eager_conv_transpose1d,
+                _conv_transpose1d_replicas,
+                y,
+                self.filter.expand(C, -1, -1),
+                self.stride,
+            )
+            y.mul_(self.ratio)
+            return y[..., self.pad_left : -self.pad_right]
 
-        return x
+        from sglang.kernels.ops.diffusion import (
+            can_use_alias_free_depthwise_resample,
+            conv_transpose1d_depthwise_replicate_pad_fma,
+        )
+
+        if can_use_alias_free_depthwise_resample(x, self.filter):
+            sig = (
+                "upsample",
+                tuple(x.shape),
+                self.ratio,
+                self.pad,
+                self.pad_left,
+                self.pad_right,
+            )
+            if _UPSAMPLE_GATE.can_attempt(sig):
+                return _UPSAMPLE_GATE.run(
+                    lambda: conv_transpose1d_depthwise_replicate_pad_fma(
+                        x,
+                        self.filter,
+                        ratio=self.ratio,
+                        pad_in=self.pad,
+                        pad_left=self.pad_left,
+                        pad_right=self.pad_right,
+                    ),
+                    eager,
+                    sig=sig,
+                    equal=_fp32_bits_equal,
+                    logger=logger,
+                )
+        return eager()
 
 
 class DownSample1d(nn.Module):
