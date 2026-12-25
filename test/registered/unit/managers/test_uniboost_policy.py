@@ -63,8 +63,13 @@ class FakeReq:
         self._user_cache_salt = None
         self.priority = 0
 
+    def _compute_max_prefix_len(self, input_len):
+        return max(input_len - 1, 0)
+
 
 class FakeTreeCache:
+    page_size = 1
+
     def __init__(self, disable=True):
         self.disable = disable
 
