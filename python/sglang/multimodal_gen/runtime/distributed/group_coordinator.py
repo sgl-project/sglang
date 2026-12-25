@@ -1003,15 +1003,18 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
             # when Ring Attention is supported on CPU. The current SP handle
             # is only valid when ring_degree == 1.
             self.ulysses_shm_handle = self.shm_handle
-        # diffusion_ulysses_all_to_all reaches the group by name: only a group
-        # that owns its registry entry (not an over_group view, which shares
+        # diffusion_ulysses_all_to_all reaches the group by name: only a CUDA/ROCm
+        # group that owns its registry entry (not an over_group view, which shares
         # its parent's name) and whose Ulysses group is the whole SP group
         # (ring degree 1, so the group's communicator spans the Ulysses ranks)
         # takes the op.
         entry = _groups.get(self.unique_name)
         self.ulysses_all_to_all_op_group = (
             self.unique_name
-            if entry is not None and entry() is self and self.ring_world_size == 1
+            if current_platform.is_cuda_alike()
+            and entry is not None
+            and entry() is self
+            and self.ring_world_size == 1
             else None
         )
 
@@ -1020,7 +1023,9 @@ class SequenceParallelGroupCoordinator(GroupCoordinator):
 
         Raw NCCL send/recv in one group on the current stream through the
         group's pynccl communicator (created on first use, on every rank at
-        the same exchange); torch.distributed where there is none.
+        the same exchange); torch.distributed where there is none. Note: raw
+        pynccl calls have no c10d Work object and are not covered by
+        --dist-timeout / the NCCL watchdog.
         """
         output = torch.empty_like(input_)
         pynccl_comm = getattr(self.device_communicator, "pynccl_comm", None)
