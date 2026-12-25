@@ -49,7 +49,7 @@ def fresh_gates(monkeypatch):
         (1, 33, 1, 24, 8, torch.bfloat16, 1e-4),
         (1, 257, 1, 24, 8, torch.float32, 10.0),
         (2, 513, 1, 24, 8, torch.bfloat16, 100.0),
-        (2, 129, 2, 4, 2, torch.bfloat16, 1e-2),
+        (2, 129, 2, 4, 12, torch.bfloat16, 1e-2),
     ],
 )
 @torch.inference_mode()

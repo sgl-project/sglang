@@ -291,7 +291,6 @@ def _layout_mask(
     backend: str,
     device: torch.device,
 ) -> Tensor | BlockMask:
-    """Flex block mask on CUDA, tiled for the attention ``backend``; dense bool mask elsewhere."""
     kinds, chunks = token_layout(
         num_global=num_global,
         frames=frames,
