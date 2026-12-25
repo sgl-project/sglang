@@ -75,7 +75,7 @@ jobs:
           "${obsutil_bin}" config \
             -i="${OBS_ACCESS_KEY}" \
             -k="${OBS_SECRET_KEY}" \
-            -e=https://obs.cn-southwest-2.myhuaweicloud.com
+            -e=https://obs.cn-north-4.myhuaweicloud.com
 
           cd /tmp/dist
           "${obsutil_bin}" cp /tmp/dist/*.whl obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/sglang-npu/ -f
