@@ -16,6 +16,7 @@ import torch
 from sglang.srt.configs.beam import BeamConfig
 from sglang.srt.configs.glm5_next import Glm5NextTextConfig
 from sglang.srt.configs.laguna import LagunaConfig
+from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.lora.backend.uno_cublas_backend import UnoCublasLoRABackend
 from sglang.srt.lora.eviction_policy import get_eviction_policy
@@ -47,9 +48,7 @@ class TestStartupValidation(CustomTestCase):
     """Unsupported configurations are refused before any module is wrapped."""
 
     def test_uno_rejects_unsupported_targets(self):
-        backend = UnoCublasLoRABackend.__new__(UnoCublasLoRABackend)
-        backend._pending_lora_a = None
-        backend._use_cublas_lora_b = False
+        backend = UnoCublasLoRABackend(2, torch.device("cpu"))
         cases = {
             "unknown decoder layer": (
                 [("model.layers.0.custom_proj", torch.nn.Linear(2, 2))],
@@ -61,6 +60,12 @@ class TestStartupValidation(CustomTestCase):
                 {"gate_up_proj", "down_proj"},
                 "FusedMoE",
             ),
+            "Triton-only layer on CPU": (
+                [("model.layers.0.self_attn.q_a_proj", ReplicatedLinear(2, 2))],
+                {"q_a_proj"},
+                "ReplicatedLinear",
+            ),
+            "Triton-only LM head on CPU": ([], {"lm_head"}, "lm_head"),
         }
         for name, (modules, targets, expected) in cases.items():
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, expected):
