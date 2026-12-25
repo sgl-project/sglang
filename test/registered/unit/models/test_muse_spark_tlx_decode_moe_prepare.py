@@ -1,9 +1,9 @@
 """Unit tests for which TLX decode paths of ROCm Muse Spark ``tlx_decode_moe.prepare`` enables, on eight gloo ranks:
 the ranks agree before any of them gathers experts or builds a workspace -- no GPU, no model, no kernel."""
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_amd_ci
 
-register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+register_amd_ci(est_time=30, suite="base-b-test-1-gpu-small-amd-mi35x")
 
 import importlib.util
 import multiprocessing as mp
@@ -16,7 +16,7 @@ from unittest import mock
 
 import torch
 
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, run_in_child
 
 WORLD = 8
 ALIGNED = list(range(WORLD))
@@ -119,13 +119,15 @@ def _open_port():
 
 def _prepare(ep_ranks, runtime, paths, gated=False):
     """Every rank's events of ``prepare`` (in order), which must be the same on every rank."""
-    ctx = mp.get_context("spawn")
+    import sglang.srt.rocm_muse_spark.tlx_decode_moe  # noqa: F401
+
+    ctx = mp.get_context("fork")
     results = ctx.Queue()
     port = _open_port()
     procs = [
         ctx.Process(
-            target=_worker,
-            args=(r, port, ep_ranks, runtime, paths, gated, results),
+            target=run_in_child,
+            args=(_worker, r, port, ep_ranks, runtime, paths, gated, results),
         )
         for r in range(WORLD)
     ]

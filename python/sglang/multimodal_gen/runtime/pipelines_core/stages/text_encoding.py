@@ -334,39 +334,6 @@ class TextEncodingStage(ConditionEncodingStage):
                 )
             )
 
-    def _can_batch_cfg_prompts(self, batch: Req, server_args: ServerArgs) -> bool:
-        """Return True when positive and negative CFG prompts can share one
-        encoder forward pass.
-
-        Active only when the conditioning cache is disabled (otherwise the
-        negative prompt hits cache in <0.1 ms), CFG uses a single negative
-        prompt string without a positive-only max_sequence_length override, and
-        every encoder is a batch-independent ``TextEncoder`` using standard
-        batched tokenization and postprocessing.
-        """
-        if (
-            not server_args.disable_conditioning_cache
-            or not batch.do_classifier_free_guidance
-            or not isinstance(batch.negative_prompt, str)
-            or batch.max_sequence_length is not None
-            or not self.text_encoders
-        ):
-            return False
-        if not all(
-            isinstance(enc, TextEncoder) and enc.supports_dp_encode
-            for enc in self.text_encoders
-        ):
-            return False
-        pipeline_cfg = server_args.pipeline_config
-        if type(pipeline_cfg).tokenize_prompt is not PipelineConfig.tokenize_prompt:
-            return False
-        if any(
-            getattr(fn, "__name__", "") == "animate2_postprocess_text"
-            for fn in pipeline_cfg.postprocess_text_funcs
-        ):
-            return False
-        return True
-
     @torch.no_grad()
     def forward(
         self,
@@ -389,70 +356,31 @@ class TextEncodingStage(ConditionEncodingStage):
 
         max_seq_length = batch.max_sequence_length
 
-        if self._can_batch_cfg_prompts(batch, server_args):
-            pos_texts = (
-                [prompt_text] if isinstance(prompt_text, str) else list(prompt_text)
-            )
-            n_pos = len(pos_texts)
-            (
-                all_embeds_list,
-                all_masks_list,
-                all_pooler_list,
-                all_embeds_masks_list,
-                all_seq_lens_list,
-            ) = self.encode_text(
-                [*pos_texts, batch.negative_prompt],
-                server_args,
-                encoder_index=all_indices,
-                return_attention_mask=True,
-                max_length=None,
-            )
-            prompt_embeds_list = [e[:n_pos] for e in all_embeds_list]
-            neg_embeds_list = [e[n_pos:] for e in all_embeds_list]
-            prompt_masks_list = [
-                None if m is None else m[:n_pos] for m in all_masks_list
-            ]
-            neg_masks_list = [None if m is None else m[n_pos:] for m in all_masks_list]
-            pooler_embeds_list = [p[:n_pos] for p in all_pooler_list]
-            neg_pooler_embeds_list = [p[n_pos:] for p in all_pooler_list]
-            prompt_embeds_masks_list = [
-                None if m is None else m[:n_pos] for m in all_embeds_masks_list
-            ]
-            neg_embeds_masks_list = [
-                None if m is None else m[n_pos:] for m in all_embeds_masks_list
-            ]
-            prompt_seq_lens_list = [
-                None if s is None else s[:n_pos] for s in all_seq_lens_list
-            ]
-            neg_seq_lens_list = [
-                None if s is None else s[n_pos:] for s in all_seq_lens_list
-            ]
-        else:
-            (
-                prompt_embeds_list,
-                prompt_masks_list,
-                pooler_embeds_list,
-                prompt_embeds_masks_list,
-                prompt_seq_lens_list,
-            ) = self.encode_text(
-                prompt_text,
-                server_args,
-                encoder_index=all_indices,
-                return_attention_mask=True,
-                max_length=max_seq_length,
-            )
+        (
+            prompt_embeds_list,
+            prompt_masks_list,
+            pooler_embeds_list,
+            prompt_embeds_masks_list,
+            prompt_seq_lens_list,
+        ) = self.encode_text(
+            prompt_text,
+            server_args,
+            encoder_index=all_indices,
+            return_attention_mask=True,
+            max_length=max_seq_length,
+        )
 
-            if batch.do_classifier_free_guidance:
-                assert isinstance(batch.negative_prompt, str)
-                (
-                    neg_embeds_list,
-                    neg_masks_list,
-                    neg_pooler_embeds_list,
-                    neg_embeds_masks_list,
-                    neg_seq_lens_list,
-                ) = self.get_or_compute_negative_text_embedding(
-                    batch, server_args, all_indices
-                )
+        if batch.do_classifier_free_guidance:
+            assert isinstance(batch.negative_prompt, str)
+            (
+                neg_embeds_list,
+                neg_masks_list,
+                neg_pooler_embeds_list,
+                neg_embeds_masks_list,
+                neg_seq_lens_list,
+            ) = self.get_or_compute_negative_text_embedding(
+                batch, server_args, all_indices
+            )
 
         self._append_positive_text_outputs(
             batch,

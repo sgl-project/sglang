@@ -52,23 +52,25 @@ _needs_gfx950 = unittest.skipUnless(
 )
 
 
-_SPLIT_MODEL_ONLY = dict(
-    SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL=True, SGLANG_DSV4_FP8_HCA_PERSIST=False
-)
-_PS_ONLY = dict(
-    SGLANG_DSV4_FP8_DECODE_SPLIT_MODEL=False, SGLANG_DSV4_FP8_HCA_PERSIST=True
-)
-
-
 @contextlib.contextmanager
-def _asm_env(**env):
-    """asm decode (FlyDSL off) with the given switches"""
+def _asm_decode(*, persistent: bool):
+    """Isolate the two ASM paths independently of available FlyDSL packages."""
     with contextlib.ExitStack() as stack:
         stack.enter_context(
             mock.patch.object(runtime, "_flydsl_v4_decode", lambda: None)
         )
-        for name, value in env.items():
-            stack.enter_context(getattr(envs, name).override(value))
+        if persistent:
+            stack.enter_context(
+                mock.patch.object(
+                    runtime,
+                    "fp8_decode_split_plan",
+                    side_effect=AssertionError("Expected persistent HCA decode"),
+                )
+            )
+        else:
+            stack.enter_context(
+                mock.patch.object(runtime, "fp8_hca_persist_wanted", return_value=False)
+            )
         yield
 
 
@@ -417,7 +419,7 @@ class TestUnifiedFp8Decode(CustomTestCase):
                 port(n, h, kv, cu_num=cu), get_mla_v4_nm_num_kv_splits(n, h, kv)
             )
 
-    def _run_plan(self, lengths, num_heads, kv_len_hint, compress_ratio, **env):
+    def _run_plan(self, lengths, num_heads, kv_len_hint, compress_ratio, *, persistent):
         T = len(lengths)
         rows = max(self.rows, max(lengths) + 1)
         pool_nope, pool_rope, kv_silver = _make_latent(rows)
@@ -436,7 +438,7 @@ class TestUnifiedFp8Decode(CustomTestCase):
             compress_ratio=compress_ratio,
             kv_len_hint=kv_len_hint,
         )
-        with _asm_env(**env):
+        with _asm_decode(persistent=persistent):
             got = runtime.decode_fp8_2buff(**kw)
         want = _reference(q_silver, kv_silver, indices, indptr, sink)
         return got.float(), want, kw
@@ -460,9 +462,7 @@ class TestUnifiedFp8Decode(CustomTestCase):
                         torch.arange(T + 1, dtype=torch.int32) * s,
                     )
                 )
-                got, want, _ = self._run_plan(
-                    lengths, 128, hint, cr, **_SPLIT_MODEL_ONLY
-                )
+                got, want, _ = self._run_plan(lengths, 128, hint, cr, persistent=False)
                 self._assert_close(got, want)
 
     @_needs_gfx950
@@ -470,11 +470,11 @@ class TestUnifiedFp8Decode(CustomTestCase):
         """capture with the plan, rewrite the KV ranges, replay: matches eager"""
         T, hint = 96, 1152
         lengths = [hint - 7 * i for i in range(T)]
-        _, _, kw = self._run_plan(lengths, 128, hint, 4, **_SPLIT_MODEL_ONLY)
-        self._graph_replay_matches_eager(kw, **_SPLIT_MODEL_ONLY)
+        _, _, kw = self._run_plan(lengths, 128, hint, 4, persistent=False)
+        self._graph_replay_matches_eager(kw, persistent=False)
 
-    def _graph_replay_matches_eager(self, kw, **env):
-        with _asm_env(**env):
+    def _graph_replay_matches_eager(self, kw, *, persistent):
+        with _asm_decode(persistent=persistent):
             stream = torch.cuda.Stream()
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
@@ -503,7 +503,7 @@ class TestUnifiedFp8Decode(CustomTestCase):
             lengths = torch.randint(129, 1700, (T,), generator=gen).tolist()
             lengths[-3:] = [1, 1, 1]
             with self.subTest(T=T):
-                got, want, _ = self._run_plan(lengths, 128, 1690, 128, **_PS_ONLY)
+                got, want, _ = self._run_plan(lengths, 128, 1690, 128, persistent=True)
                 self.assertIn(runtime._dev_key(DEVICE), runtime._hca_ps_workspaces)
                 self._assert_close(got, want)
 
@@ -511,16 +511,16 @@ class TestUnifiedFp8Decode(CustomTestCase):
     @unittest.skipUnless(runtime._hca_ps_api() is not None, "aiter has no v4 nm ps")
     def test_hca_persistent_graph_replay_varying_kv(self):
         lengths = [1690 - 11 * i for i in range(128)]
-        _, _, kw = self._run_plan(lengths, 128, 1690, 128, **_PS_ONLY)
-        self._graph_replay_matches_eager(kw, **_PS_ONLY)
+        _, _, kw = self._run_plan(lengths, 128, 1690, 128, persistent=True)
+        self._graph_replay_matches_eager(kw, persistent=True)
 
     @_needs_gfx950
     @unittest.skipUnless(runtime._hca_ps_api() is not None, "aiter has no v4 nm ps")
     def test_hca_persistent_matches_split_kernel(self):
         """same inputs, ps vs the asm split kernel"""
         lengths = [1500, 300, 129, 1690, 1] * 20
-        got_ps, _, kw = self._run_plan(lengths, 128, 1690, 128, **_PS_ONLY)
-        with _asm_env(SGLANG_DSV4_FP8_HCA_PERSIST=False):
+        got_ps, _, kw = self._run_plan(lengths, 128, 1690, 128, persistent=True)
+        with _asm_decode(persistent=False):
             got_asm = runtime.decode_fp8_2buff(**kw).float()
         self._assert_close(got_ps, got_asm, atol=1e-2, rtol=1e-2)
 
