@@ -3,7 +3,6 @@ rank-uniform collective routing, local staging semantics, and aux-capture residu
 
 from __future__ import annotations
 
-import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -13,6 +12,7 @@ import torch
 from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
     CustomAllReduceV2,
 )
+from sglang.srt.environ import envs
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.layer_boundary import prepare
 from sglang.srt.layers.layer_boundary.layout import SumGroup
@@ -88,7 +88,7 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
         *,
         quant_format="fp8_ue8m0",
         post_residual_addition=None,
-        env_disable="",
+        env_disable=False,
         breakable_cg=False,
         flashinfer_applies=False,
         kernel_fn=None,
@@ -125,11 +125,8 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
             )
             return (q, s), res_target
 
-        env_patch = (
-            {"SGLANG_DISABLE_FUSED_AR_QUANT": env_disable} if env_disable else {}
-        )
         with (
-            mock.patch.dict(os.environ, env_patch, clear=False),
+            envs.SGLANG_DISABLE_FUSED_AR_QUANT.override(env_disable),
             mock.patch.object(add_norm, "_is_sm100_supported", True),
             mock.patch.object(add_norm, "get_exec", return_value=fake_exec),
             mock.patch.object(
@@ -289,7 +286,7 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
         self.assertEqual(called, [])
 
         # 2. Env disable switch
-        res, _ = self._run_with_mocks(*self._make_setup(), env_disable="1")
+        res, _ = self._run_with_mocks(*self._make_setup(), env_disable=True)
         self.assertIsNone(res)
 
         # 3. Rank-uniform observability hooks (--forward-hooks, --debug-tensor-dump, --enable-layerwise-nvtx-marker)
@@ -801,12 +798,9 @@ class TestBlackwellFusedARNormFP8Dispatch(unittest.TestCase):
                     sync_fused_ar_fp8_hook_eligibility(model)
 
             fused_calls = []
-            env_patch = (
-                {"SGLANG_DISABLE_FUSED_AR_QUANT": "1"} if mode == "env_disable" else {}
-            )
             try:
                 with (
-                    mock.patch.dict(os.environ, env_patch, clear=False),
+                    envs.SGLANG_DISABLE_FUSED_AR_QUANT.override(mode == "env_disable"),
                     mock.patch.object(add_norm, "_is_sm100_supported", True),
                     mock.patch.object(add_norm, "get_exec", return_value=fake_exec),
                     mock.patch.object(

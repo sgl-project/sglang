@@ -20,6 +20,7 @@ from typing import Callable, Optional, Tuple
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.layer_boundary.contracts import FfnInputFusion
 from sglang.srt.layers.layer_boundary.layout import SumGroup
 from sglang.srt.layers.layer_boundary.output import UnreducedOutput
@@ -34,7 +35,6 @@ from sglang.srt.layers.layernorm import GemmaRMSNorm, RMSNorm
 from sglang.srt.layers.moe import post_experts_reduction_group
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_exec, get_parallel
-from sglang.srt.utils import get_bool_env_var
 from sglang.srt.utils.aiter import use_aiter
 
 _use_aiter = use_aiter()
@@ -65,7 +65,7 @@ def attn_input_fusions(plan, read=NORM_QUANT_READOUT) -> Tuple[Callable, ...]:
         isinstance(read, NormQuantReadout)
         and read.fp8_input is not None
         and _use_aiter
-        and not get_bool_env_var("SGLANG_DISABLE_FUSED_AR_QUANT", default="false")
+        and not envs.SGLANG_DISABLE_FUSED_AR_QUANT.get()
         and get_exec().comm.enable_aiter_allreduce_fusion
         and hasattr(plan.norm, "forward_with_allreduce_fusion_quant_per_group")
     )

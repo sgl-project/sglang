@@ -21,6 +21,7 @@ from typing import Optional
 import torch
 import torch.nn as nn
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.flashinfer_comm_fusion import (
     is_flashinfer_allreduce_unavailable,
@@ -384,12 +385,10 @@ def sync_fused_ar_fp8_hook_eligibility(
     process-local ``dumper.may_enable`` or rank-local hook dicts), ensuring zero
     per-layer communication and zero collective protocol divergence.
     """
-    from sglang.srt.utils import get_bool_env_var
-
     if (
         not isinstance(model, nn.Module)
         or not _is_sm100_supported
-        or get_bool_env_var("SGLANG_DISABLE_FUSED_AR_QUANT", default="false")
+        or envs.SGLANG_DISABLE_FUSED_AR_QUANT.get()
     ):
         return
 
@@ -486,9 +485,8 @@ def try_fused_allreduce_residual_norm_cuda_fp8_group(
         is_in_breakable_cuda_graph,
     )
     from sglang.srt.runtime_context import get_observability
-    from sglang.srt.utils import get_bool_env_var
 
-    if get_bool_env_var("SGLANG_DISABLE_FUSED_AR_QUANT", default="false"):
+    if envs.SGLANG_DISABLE_FUSED_AR_QUANT.get():
         return None
 
     ca_comm = getattr(group, "ca_comm", None)
