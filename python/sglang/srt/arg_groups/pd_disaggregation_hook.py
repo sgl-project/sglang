@@ -404,6 +404,7 @@ def handle_encoder_disaggregation(server_args: Any):
         "InternS2PreviewForConditionalGeneration",
         "Qwen3OmniMoeForConditionalGeneration",
         "Qwen2AudioForConditionalGeneration",
+        "Qwen3ASRForConditionalGeneration",
         "Qwen2_5OmniForConditionalGeneration",
         "Dots3NoteForCausalLM",
         "KimiVLForConditionalGeneration",
@@ -419,7 +420,8 @@ def handle_encoder_disaggregation(server_args: Any):
         raise ValueError(
             f"Model type {model_arch} is not supported for encoder disaggregation. "
             f"Supported architectures: Qwen2VL, Qwen3VL, Qwen3.5, InternS2, "
-            f"Qwen2Audio, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, MuseSpark, "
+            f"Qwen2Audio, Qwen3ASR, Qwen2.5Omni, Dots3-Note, Kimi, MiMoV2, GLM5Next, MiniMax-M3, "
+            f"MuseSpark, "
             f"Inkling2."
         )
 

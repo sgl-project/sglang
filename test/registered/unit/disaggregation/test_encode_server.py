@@ -337,6 +337,60 @@ class TestEncoderCacheIdentity(CustomTestCase):
         self.assertTrue(all(a != b for a, b in zip(changed, keys())))
 
 
+class TestEncoderPreprocessorAudioWindow(CustomTestCase):
+    @staticmethod
+    def _audio_config(model_type, processor_name):
+        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
+        preprocessor.model_type = model_type
+        preprocessor.use_image_processor_gpu = False
+        preprocessor.audio_processor = type(processor_name, (), {})()
+        preprocessor._build_vision_config(None)
+        return preprocessor.vision_config["audio"]
+
+    def test_qwen2_audio_is_truncated_to_its_30s_window(self):
+        config = self._audio_config("qwen2_audio", "Qwen2AudioProcessor")
+        self.assertIs(config["truncation"], True)
+        self.assertEqual(config["padding"], "max_length")
+
+    def test_qwen3_asr_pads_to_the_whisper_window(self):
+        # Without it a clip shorter than the STFT window, such as the 10ms
+        # health-check sample, cannot be reflect-padded and /health fails.
+        config = self._audio_config("qwen3_asr", "Qwen3ASRProcessor")
+        self.assertEqual(config["padding"], "max_length")
+        self.assertNotIn("truncation", config)
+
+    def test_chunking_encoders_keep_long_audio(self):
+        config = self._audio_config("qwen3_omni_moe", "Qwen3OmniMoeProcessor")
+        self.assertIs(config["truncation"], False)
+
+
+class TestEncoderAudioEmbeddingDim(CustomTestCase):
+    @staticmethod
+    def _audio_dim(audio_config, model):
+        encoder = MMEncoder.__new__(MMEncoder)
+        encoder.model_config = SimpleNamespace(
+            hidden_size=4096,
+            hf_config=SimpleNamespace(audio_config=audio_config),
+        )
+        encoder.model = model
+        return encoder._infer_embedding_dims()[Modality.AUDIO]
+
+    def test_projected_audio_has_the_language_hidden_size(self):
+        # Qwen2-Audio: a 1280-wide tower, projected to the language model.
+        model = SimpleNamespace(multi_modal_projector=object())
+        self.assertEqual(self._audio_dim(SimpleNamespace(d_model=1280), model), 4096)
+
+    def test_output_dim_takes_precedence(self):
+        model = SimpleNamespace(multi_modal_projector=object())
+        audio_config = SimpleNamespace(d_model=1280, output_dim=3584)
+        self.assertEqual(self._audio_dim(audio_config, model), 3584)
+
+    def test_tower_without_a_projector_keeps_d_model(self):
+        self.assertEqual(
+            self._audio_dim(SimpleNamespace(d_model=1280), SimpleNamespace()), 1280
+        )
+
+
 class TestEncoderMetaRegistry(CustomTestCase):
     def test_stale_releases_do_not_block_each_other(self):
         async def run():
