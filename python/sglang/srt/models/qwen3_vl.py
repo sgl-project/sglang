@@ -19,7 +19,6 @@ import logging
 import re
 from array import array
 from collections import defaultdict
-from copy import copy
 from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
@@ -57,6 +56,10 @@ from sglang.srt.layers.parameter import BasevLLMParameter
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
+from sglang.srt.layers.quantization.vision import (
+    VISION_ATTN_QKV_MAPPER,
+    resolve_vision_quant_config,
+)
 from sglang.srt.layers.rotary_embedding import get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
@@ -67,6 +70,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 from sglang.srt.managers.mm_utils import (
     general_mm_embed_routine,
     pad_mm_tokens,
+    require_vision_tower,
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -93,7 +97,12 @@ from sglang.srt.multimodal.vision_geometry_cache import (
 )
 from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
-from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_mm,
+    get_parallel,
+    should_skip_vision_tower,
+)
 from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
 
 _is_npu = is_npu()
@@ -808,10 +817,7 @@ class Qwen3VLMoeVisionModel(nn.Module):
         It drops the per-image loop but has a fixed setup cost, so the loop is
         faster for a handful of images. Both give the same result.
         """
-        return (
-            envs.SGLANG_VIT_ENABLE_VECTORIZED_POS_EMBED.get()
-            and num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
-        )
+        return num_images >= _VECTORIZED_VL_POS_EMBED_MIN_IMAGES
 
     def fast_pos_embed_interpolate_vectorized(self, grid_thw):
         """Vectorized fast_pos_embed_interpolate_from_list (no per-image loop).
@@ -1383,6 +1389,7 @@ def check_not_image_generation_head(name: str) -> None:
 
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    vision_weight_prefixes = ("visual.",)
     # Vision attention, position embedding and rotary are per temporal patch, so
     # a long video is encoded one temporal patch per frame group. Read from this
     # class only: a subclass declares it once validated.
@@ -1391,15 +1398,20 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
         orig_to_new_substr={
-            "attn.qkv": "attn.qkv_proj",
+            ".attn.qkv.": ".attn.qkv_proj.",
         },
         orig_to_new_prefix={
+            "attn.qkv.": "attn.qkv_proj.",
             # mapping for new names in checkpoint saved after transformers v4.52
             "model.language_model.": "language_model.model.",
             "model.visual.": "visual.",
             # mapping for original checkpoint
             "lm_head.": "language_model.lm_head.",
             "model.": "language_model.model.",
+        },
+        orig_to_new_suffix={
+            ".attn.qkv": ".attn.qkv_proj",
+            "attn.qkv": "attn.qkv_proj",
         },
     )
 
@@ -1417,23 +1429,19 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
 
         self.language_model_only = getattr(config, "language_model_only", False)
-        if self.language_model_only:
+        if should_skip_vision_tower(config):
             self.visual = None
         else:
-            vision_quant_config = None
-            if isinstance(quant_config, ModelSlimConfig):
-                vision_quant_config = copy(quant_config)
-                # Derived models may disable the language-name mapper while
-                # retaining this vision tower and its checkpoint names.
-                vision_quant_config.apply_weight_name_mapper(
-                    Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
-                )
+            vision_quant_config = resolve_vision_quant_config(
+                quant_config,
+                vision_name_mapper=VISION_ATTN_QKV_MAPPER,
+                preserved_types=(ModelSlimConfig,),
+                preserved_name_mapper=Qwen3VLForConditionalGeneration.hf_to_sglang_mapper,
+            )
             # MoE and Qwen3.5 keep only the text config in self.config.
             self.vision_config = config.vision_config
             self.visual = Qwen3VLMoeVisionModel(
                 self.vision_config,
-                # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
-                # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
                 quant_config=vision_quant_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 prefix=add_prefix("model.visual", prefix),
@@ -1514,7 +1522,8 @@ class Qwen3VLForConditionalGeneration(nn.Module):
 
     def video_embedding_bytes_per_token(self) -> int:
         # The weights' element size; a quantized tower can only make this an underestimate.
-        return self.visual.out_hidden_size * self.visual.dtype.itemsize
+        visual = require_vision_tower(self.visual, type(self).__name__)
+        return visual.out_hidden_size * visual.dtype.itemsize
 
     # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
     def get_num_deepstack_embeddings(self) -> int:
@@ -1558,12 +1567,12 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         )
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        _require_vision(self)
+        require_vision_tower(self.visual, type(self).__name__)
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
         return self._get_visual_feature(items, image_grid_thw)
 
     def get_video_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
-        _require_vision(self)
+        require_vision_tower(self.visual, type(self).__name__)
         video_grid_thw = torch.concat([item.video_grid_thw for item in items], dim=0)
         return self._get_visual_feature(items, video_grid_thw)
 
@@ -1831,6 +1840,8 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                     weight_loader(lm_head_param, loaded_weight)
 
             is_visual = "visual" in name
+            if is_visual and self.visual is None:
+                continue
             if (
                 not is_visual
                 and layer_id is not None

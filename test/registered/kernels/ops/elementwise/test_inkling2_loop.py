@@ -38,15 +38,23 @@ def test_message_controllers_match_unfused_chain(tokens, layout):
     _check(tokens, layout, RANK)
 
 
+@pytest.mark.parametrize("tokens", [16, 17, 4096, 4097])
+def test_message_controllers_tile_count_boundaries(tokens):
+    _check(tokens, "views", RANK)
+
+
 @pytest.mark.parametrize("tokens", [1, 300, 1500])
 @pytest.mark.parametrize("rank", [8, 48])
 def test_message_controllers_any_rank(tokens, rank):
     _check(tokens, "views", rank)
 
 
-def _check(tokens, layout, rank):
+def test_message_controllers_single_controller_multi_tile():
+    _check(8192, "views", RANK, num=1)
+
+
+def _check(tokens, layout, rank, num=3):
     torch.manual_seed(tokens)
-    num = 3
     down = torch.randn(num, rank, 2 * WIDTH, device="cuda").mul(0.02).bfloat16()
     gain = torch.randn(num, WIDTH, rank, device="cuda").mul(0.2).bfloat16()
     forget = torch.randn(num, WIDTH, rank, device="cuda").mul(0.2).bfloat16()
