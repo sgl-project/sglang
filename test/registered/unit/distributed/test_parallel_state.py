@@ -620,10 +620,12 @@ def _run_pynccl_reduce_scatterv(rank, init_method):
         with parallel_state.envs.SGLANG_ENABLE_DETERMINISTIC_INFERENCE.override(False):
             for sizes, width, collective in (
                 ([2, 2], 3, "ReduceScatter"),
+                ([2, 2], 6, "ReduceScatter"),
                 ([0, 0], 3, "ReduceScatter"),
                 ([1, 3], 3, "grouped Reduce"),
             ):
                 base = torch.arange(sum(sizes) * 3.0).view(-1, 3)
+                # width > 3 makes the input a view with padding between rows.
                 source = torch.full((sum(sizes), width), -7.0)[:, :3]
                 source.copy_(base + rank)
                 expected = (2 * base + 1).split(sizes)[rank]
@@ -638,7 +640,7 @@ def _run_pynccl_reduce_scatterv(rank, init_method):
 
 
 def test_pynccl_reduce_scatterv_equal_sizes(tmp_path):
-    """Equal sizes take one ReduceScatter; uneven sizes stay grouped."""
+    """Equal sizes take one ReduceScatter, and padding in a view stays out of it."""
     fork_ranks(
         _run_pynccl_reduce_scatterv,
         args=(f"file://{tmp_path / 'pynccl_reduce_scatterv'}",),

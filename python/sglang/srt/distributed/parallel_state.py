@@ -1523,6 +1523,8 @@ class GroupCoordinator:
             # equal sizes take one ReduceScatter, not one ncclReduce per rank.
             if sizes is not None and all(s == sizes[0] for s in sizes):
                 sizes = None
+                # ReduceScatter reads the input as one packed buffer.
+                input_ = input_.contiguous()
             with pynccl_comm.change_state(enable=True):
                 pynccl_comm.reduce_scatter(output, input_, sizes=sizes)
         elif _is_cpu:
