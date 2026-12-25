@@ -4,7 +4,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Runtime, start};
 use crate::message::config::{
@@ -122,12 +122,34 @@ impl SchedulerlessServer {
         self.0.pushed.unpushed_requests()
     }
 
-    /// The next message on the scheduler ring, waiting up to `timeout`.
+    /// The scheduler's waker ([`crate::Server::scheduler_waker`]).
+    pub fn scheduler_waker(&self) -> crate::SchedulerWaker {
+        self.0.to_scheduler_rx.waker()
+    }
+
+    /// Park as the idle scheduler does (`wait_request`), up to `timeout`;
+    /// whether a message or a wake ended it.
+    pub fn wait(&self, timeout: Duration) -> bool {
+        self.0.to_scheduler_rx.wait(timeout)
+    }
+
+    /// The next message on the scheduler ring, waiting up to `timeout`. A
+    /// wake with no message (see [`Self::scheduler_waker`]) keeps waiting for
+    /// the rest of `timeout`.
     pub fn next_message(&self, timeout: Duration) -> Option<SchedulerMessage> {
-        if !self.0.to_scheduler_rx.wait(timeout) {
-            return None;
-        }
-        let request = self.0.to_scheduler_rx.drain(1).pop()?;
+        let deadline = Instant::now() + timeout;
+        let request = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if !self.0.to_scheduler_rx.wait(left) {
+                return None;
+            }
+            if let Some(request) = self.0.to_scheduler_rx.drain(1).pop() {
+                break request;
+            }
+            if left.is_zero() {
+                return None;
+            }
+        };
         let header = rmpv::decode::read_value(&mut &request.header[..]).ok()?;
         let field = |i: usize| header.as_array()?.get(i)?.as_str().map(str::to_owned);
         Some(SchedulerMessage {
