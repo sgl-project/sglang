@@ -1463,8 +1463,12 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         """
         if pertoken_scale is None:
             hidden_states, pertoken_scale = self.hidden_states_quantizer(hidden_states)
-        else:
-            # Incoming MXFP8 scales may be flat or already pair-split.
+        elif pertoken_scale.dim() != 3:
+            # Flat MXFP8 scales arrive from DeepEP low-latency dispatch (1D)
+            # or a plain per-token quant (2D); the grouped matmul takes the
+            # pair-split [T, H // 64, 2] view. Scales that are already
+            # pair-split (normalize_mxfp_scale on the standard Ascend
+            # routing path) pass through untouched.
             pertoken_scale = pertoken_scale.reshape(
                 hidden_states.shape[0], hidden_states.shape[1] // 64, 2
             )
