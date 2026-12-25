@@ -30,14 +30,18 @@ from sglang.test.scheduler_test_utils import idle_sampling_params_pool
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
-def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
+def _make_scheduler(
+    *,
+    spec_algorithm=SpeculativeAlgorithm.NONE,
+    token_id_vocab_size=120,
+):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.enable_session_radix_cache = False
     scheduler.enable_unified_cache_external_linker = False
     scheduler.model_config = SimpleNamespace(
         hf_eos_token_id={1},
         vocab_size=128,
-        token_id_vocab_size=120,
+        token_id_vocab_size=token_id_vocab_size,
         hf_config=SimpleNamespace(architectures=None),
     )
     scheduler.transfer_backend = TransferBackend.MOONCAKE
@@ -50,9 +54,6 @@ def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
     scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
     scheduler._record_kv_event_lora_name = MagicMock()
     scheduler.spec_algorithm = spec_algorithm
-    scheduler._add_request_to_queue = MagicMock()
-    scheduler._bind_pp_arrival_prefetch = MagicMock()
-    scheduler._finish_generate_request = scheduler._add_request_to_queue
     scheduler.output_streamer = MagicMock()
     scheduler.tree_cache = MagicMock()
     scheduler.beam_coordinator = MagicMock()
@@ -61,6 +62,14 @@ def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
     scheduler.send_abort_output = MagicMock()
     scheduler.sampling_params_pool = idle_sampling_params_pool()
     scheduler.init_request_retirer()
+    return scheduler
+
+
+def _handle_request(mode, req, *, spec_algorithm=SpeculativeAlgorithm.NONE):
+    scheduler = _make_scheduler(spec_algorithm=spec_algorithm)
+    scheduler._add_request_to_queue = MagicMock()
+    scheduler._bind_pp_arrival_prefetch = MagicMock()
+    scheduler._finish_generate_request = scheduler._add_request_to_queue
     recv_req = MagicMock(
         session_params=None,
         session_id=None,
@@ -194,30 +203,10 @@ class TestSchedulerSamplingMaskValidation(CustomTestCase):
         enter_scope(self, published_topology())
         for name in ("sampling_mask", "dllm"):
             with self.subTest(rejection=name):
-                scheduler = Scheduler.__new__(Scheduler)
-                scheduler.enable_session_radix_cache = False
-                scheduler.model_config = SimpleNamespace(
-                    hf_eos_token_id={1}, vocab_size=128, token_id_vocab_size=128
-                )
-                scheduler.metrics_reporter = SimpleNamespace(enable_metrics=False)
-                scheduler.tokenizer = None
-                scheduler.dllm_config = None
+                scheduler = _make_scheduler(token_id_vocab_size=128)
                 scheduler.validate_dllm_request = lambda req: (
                     "dllm rejection" if name == "dllm" else None
                 )
-                scheduler._maybe_namespace_elastic_radix_cache = MagicMock()
-                scheduler._record_kv_event_lora_name = MagicMock()
-                scheduler.spec_algorithm = SpeculativeAlgorithm.NONE
-                scheduler.send_abort_output = MagicMock()
-                scheduler.output_streamer = MagicMock()
-                scheduler.tree_cache = MagicMock()
-                scheduler.beam_coordinator = MagicMock()
-                scheduler.hisparse_coordinator = None
-                scheduler.uocr_runtime = None
-                scheduler.transfer_backend = TransferBackend.MOONCAKE
-                scheduler.sampling_params_pool = idle_sampling_params_pool()
-                scheduler.init_request_retirer()
-                scheduler.server_args = SimpleNamespace(sampling_mask_max_tokens=64)
                 scheduler._create_generation_req = lambda recv_req, **kw: Req(**kw)
                 scheduler.session_controller = SessionController(MagicMock())
                 scheduler.session_controller.open(

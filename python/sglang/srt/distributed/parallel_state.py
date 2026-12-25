@@ -2543,10 +2543,16 @@ def init_model_parallel_group(
 
 _TP: Optional[GroupCoordinator] = None
 _ATTN_TP: Optional[GroupCoordinator] = None
+_DP_LANE: Optional[GroupCoordinator] = None
 _SHARED_EXPERTS_TP: Optional[GroupCoordinator] = None
 _ATTN_CP: Optional[GroupCoordinator] = None
 _DCP: Optional[GroupCoordinator] = None
 _LM_HEAD_VP: Optional[GroupCoordinator] = None
+
+
+def _dp_lanes(dp: int, width: int) -> list[list[int]]:
+    # Attention TP varies fastest. Each lane contains one rank per DP replica.
+    return [list(range(i, dp * width, width)) for i in range(width)]
 
 
 def get_tp_group() -> GroupCoordinator:
@@ -2642,6 +2648,7 @@ def graph_capture(stream=None):
             for group in (
                 _DCP,
                 _ATTN_TP,
+                _DP_LANE,
                 _SHARED_EXPERTS_TP,
                 _MOE_EP,
                 _MOE_TP,
@@ -3208,6 +3215,37 @@ def initialize_model_parallel(
             max_world_size=max_world_size,
         )
 
+    global _DP_LANE
+    assert _DP_LANE is None
+    # All workers must use the same setting before initializing process groups.
+    if (
+        envs.SGLANG_ENABLE_DP_LANE.get()
+        and max_world_size is None
+        and parallel.max_ep_size is None
+        and backend == "nccl"
+        and is_cuda()
+        and not recovered_rank
+        and not rank_offset
+        and not enable_symm_mem
+        and pipeline_model_parallel_size == 1
+        and attn_cp_size == decode_context_parallel_size == 1
+        and attn_dp_size > 1
+        and attn_tp_size > 1
+        and expert_model_parallel_size == tensor_model_parallel_size
+        and attn_tp_size * attn_dp_size == tensor_model_parallel_size
+    ):
+        _DP_LANE = init_model_parallel_group(
+            _dp_lanes(attn_dp_size, attn_tp_size),
+            get_world_group().local_rank,
+            backend,
+            use_pynccl=False,
+            use_custom_allreduce=False,
+            use_quick_allreduce=False,
+            use_mscclpp=False,
+            use_torch_symm_mem_allreduce=False,
+            group_name="dp_lane",
+        )
+
     global _SHARED_EXPERTS_TP
     assert _SHARED_EXPERTS_TP is None, "shared-expert TP group already initialized"
     if (
@@ -3383,7 +3421,9 @@ def initialize_model_parallel(
         "lm_head_vp_group": _LM_HEAD_VP,
     }
     get_parallel().override_permanently(
-        **{name: group for name, group in built.items() if group is not None}
+        # Gather callers check for None to fall back when lanes are disabled.
+        dp_lane_group=_DP_LANE,
+        **{name: group for name, group in built.items() if group is not None},
     )
 
 
@@ -3534,6 +3574,7 @@ def patch_tensor_parallel_group(tp_group: GroupCoordinator, *, owns_attention: b
             attn_tp_group=tp_group,
             attn_dp_size=1,
             attn_dp_rank=0,
+            dp_lane_group=None,
             attn_cp_size=1,
             attn_cp_rank=0,
             attn_cp_group=None,
@@ -3669,7 +3710,7 @@ def destroy_model_parallel():
         set_global_dwdp_manager(None)
 
     global _SHARED_EXPERTS_TP, _TP, _PP, _DCP, _MOE_EP, _MOE_TP, _MOE_DP
-    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP
+    global _ATTN_CP, _ATTN_TP, _LM_HEAD_VP, _DP_LANE
     _destroy_groups_once(
         _SHARED_EXPERTS_TP,
         _TP,
@@ -3680,10 +3721,11 @@ def destroy_model_parallel():
         _MOE_DP,
         _ATTN_CP,
         _ATTN_TP,
+        _DP_LANE,
         _LM_HEAD_VP,
     )
     _SHARED_EXPERTS_TP = _TP = _PP = _DCP = _LM_HEAD_VP = None
-    _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = None
+    _MOE_EP = _MOE_TP = _MOE_DP = _ATTN_CP = _ATTN_TP = _DP_LANE = None
 
 
 def _destroy_groups_once(*groups: Optional[GroupCoordinator]) -> None:
