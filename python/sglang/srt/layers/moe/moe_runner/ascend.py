@@ -594,7 +594,14 @@ def _pre_permute_alltoallv(
         .repeat(recv_counts.shape[0], 1)
         .reshape(-1)
     )
-    local_ids = torch.repeat_interleave(local_ids, local_counts).view(-1, 1)
+    # The dispatched tensor already gives the output size without a device sync.
+    num_received = received.shape[0]
+    if num_received:
+        local_ids = torch.repeat_interleave(
+            local_ids, local_counts, output_size=num_received
+        ).view(-1, 1)
+    else:
+        local_ids = torch.repeat_interleave(local_ids, local_counts).view(-1, 1)
     if received.shape[0] == 0 and local_ids.numel() != 0:
         raise RuntimeError("Empty AllToAllV receive requires all-zero expert counts")
 
