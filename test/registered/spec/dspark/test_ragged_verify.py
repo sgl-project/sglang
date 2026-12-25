@@ -95,9 +95,7 @@ class TestFullCoverageCaptureSlots(CustomTestCase):
                     )
                     self.assertLessEqual(slots, tier)
                     for n in range(1, min(capacity, tier) + 1):
-                        self.assertLessEqual(
-                            n + (tier - n + width - 1) // width, slots
-                        )
+                        self.assertLessEqual(n + (tier - n + width - 1) // width, slots)
                     n = min(capacity, tier)
                     self.assertEqual(n + (tier - n + width - 1) // width, slots)
 

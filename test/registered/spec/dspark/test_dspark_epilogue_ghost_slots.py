@@ -1,4 +1,5 @@
 """Regression: query-only FA3 graph slots are not DSpark acceptance rows."""
+
 import unittest
 from types import SimpleNamespace
 
@@ -101,12 +102,17 @@ class TestDsparkEpilogueGhostSlots(unittest.TestCase):
                     torch.testing.assert_close(
                         getattr(actual, field)[: n * width],
                         getattr(reference, field)[: n * width],
-                        atol=0, rtol=0,
+                        atol=0,
+                        rtol=0,
                     )
                 a, b = actual.read_accept(n), reference.read_accept(n)
                 for field in (
-                    "num_correct_drafts", "bonus_tokens", "cap_trim_lens",
-                    "accept_lens", "new_seq_lens", "tokens",
+                    "num_correct_drafts",
+                    "bonus_tokens",
+                    "cap_trim_lens",
+                    "accept_lens",
+                    "new_seq_lens",
+                    "tokens",
                 ):
                     torch.testing.assert_close(
                         getattr(a, field), getattr(b, field), atol=0, rtol=0
