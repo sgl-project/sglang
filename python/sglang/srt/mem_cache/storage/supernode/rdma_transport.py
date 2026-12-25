@@ -60,9 +60,11 @@ def _resolve_transfer_engine(
 ) -> KVTransferEngine:
     from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
         MooncakeTransferEngine,
+        get_ib_devices_for_gpu,
         get_mooncake_transfer_engine,
         init_mooncake_transfer_engine,
     )
+    from sglang.srt.environ import envs
     from sglang.srt.utils.network import get_local_ip_auto
 
     if not standalone:
@@ -73,10 +75,25 @@ def _resolve_transfer_engine(
     resolved_hostname = hostname or get_local_ip_auto()
     resolved_ib_device = ib_device if ib_device is not None else _default_ib_device()
     if standalone:
-        return MooncakeTransferEngine(
-            hostname=resolved_hostname,
-            gpu_id=device,
-            ib_device=resolved_ib_device,
+        backend = envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.get()
+        if backend == "te":
+            return MooncakeTransferEngine(
+                hostname=resolved_hostname,
+                gpu_id=device,
+                ib_device=resolved_ib_device,
+            )
+        if backend == "tent":
+            from sglang.srt.distributed.device_communicators.tent_transfer_engine import (
+                TentTransferEngine,
+            )
+
+            return TentTransferEngine(
+                hostname=resolved_hostname,
+                ib_device=get_ib_devices_for_gpu(resolved_ib_device, device),
+                gpu_id=device,
+            )
+        raise ValueError(
+            f"SGLANG_MOONCAKE_TRANSFER_ENGINE must be 'te' or 'tent', got {backend!r}"
         )
     return init_mooncake_transfer_engine(
         hostname=resolved_hostname,
@@ -165,6 +182,15 @@ class MooncakeRdmaPeerTransport(PeerTransport):
 
         self._exports: dict[tuple[int, int], tuple[str, int, int]] = {}
         self._owned_registrations: set[tuple[int, int]] = set()
+        logger.info(
+            "MooncakeRdmaPeerTransport ready: device=%d session_id=%s ib_device=%r "
+            "intent=%s standalone=%s",
+            self.device,
+            self.session_id,
+            self.engine.get_ib_device(),
+            self.intent.value if self.intent is not None else None,
+            standalone,
+        )
 
     def validate_endpoints(self, endpoints: Sequence[str]) -> None:
         for address in endpoints:

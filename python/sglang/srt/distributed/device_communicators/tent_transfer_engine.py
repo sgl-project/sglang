@@ -227,6 +227,7 @@ class TentTransferEngine(KVTransferEngine):
         self._segment_lock = threading.Lock()
         # Registered region sizes, since TENT's unregister needs the length.
         self._registered: Dict[int, int] = {}
+        self._reg_lock = threading.Lock()
         self._submit_pool = ThreadPoolExecutor(
             max_workers=_SUBMIT_THREADS, thread_name_prefix="tent-submit"
         )
@@ -239,47 +240,76 @@ class TentTransferEngine(KVTransferEngine):
             config["metrics"],
         )
 
+    def _overlaps_registered_locked(self, ptr: int, length: int) -> bool:
+        end = ptr + length
+        return any(
+            ptr < reg_ptr + reg_len and reg_ptr < end
+            for reg_ptr, reg_len in self._registered.items()
+        )
+
     def register(self, ptr: int, length: int) -> None:
-        try:
-            self.engine.register_local_memory(ptr, length)
-        except self._tent.TentException as exc:
-            raise RuntimeError("TENT memory registration failed") from exc
-        self._registered[ptr] = length
+        with self._reg_lock:
+            try:
+                self.engine.register_local_memory(ptr, length)
+            except self._tent.TentException as exc:
+                raise RuntimeError("TENT memory registration failed") from exc
+            self._registered[ptr] = length
 
     def deregister(self, ptr: int) -> None:
-        try:
-            self.engine.unregister_local_memory(ptr, self._registered.pop(ptr, 0))
-        except self._tent.TentException as exc:
-            raise RuntimeError("TENT memory deregistration failed") from exc
+        with self._reg_lock:
+            try:
+                self.engine.unregister_local_memory(ptr, self._registered.pop(ptr, 0))
+            except self._tent.TentException as exc:
+                raise RuntimeError("TENT memory deregistration failed") from exc
 
     def batch_register(self, ptrs: List[int], lengths: List[int]) -> None:
         # Callers no longer check a return value (classic TE raises too), so a
         # rejected region must fail here rather than at the first transfer.
-        try:
-            self.engine.register_local_memory_batch(list(ptrs), list(lengths))
-        except self._tent.TentException as exc:
-            raise RuntimeError(
-                f"TENT failed to register {len(ptrs)} memory regions "
-                f"({sum(lengths)} bytes) on device {self.ib_device!r}"
-            ) from exc
-        self._registered.update(zip(ptrs, lengths))
+        # Skip regions already registered on this shared engine (e.g. KV pools
+        # exported by MooncakeRdmaPeerTransport before PD registers KV + aux).
+        if not ptrs:
+            return
+        with self._reg_lock:
+            new_ptrs: List[int] = []
+            new_lengths: List[int] = []
+            for ptr, length in zip(ptrs, lengths):
+                if not self._overlaps_registered_locked(ptr, length):
+                    new_ptrs.append(ptr)
+                    new_lengths.append(length)
+            if not new_ptrs:
+                return
+            try:
+                self.engine.register_local_memory_batch(new_ptrs, new_lengths)
+            except self._tent.TentException as exc:
+                raise RuntimeError(
+                    f"TENT failed to register {len(new_ptrs)} memory regions "
+                    f"({sum(new_lengths)} bytes) on device {self.ib_device!r}"
+                ) from exc
+            self._registered.update(zip(new_ptrs, new_lengths))
 
     def try_register(self, ptr: int, length: int) -> bool:
-        end = ptr + length
-        for reg_ptr, reg_len in self._registered.items():
-            if ptr < reg_ptr + reg_len and reg_ptr < end:
+        with self._reg_lock:
+            if self._overlaps_registered_locked(ptr, length):
                 return False
-        self.batch_register([ptr], [length])
-        return True
+            try:
+                self.engine.register_local_memory_batch([ptr], [length])
+            except self._tent.TentException as exc:
+                raise RuntimeError(
+                    f"TENT failed to register [{ptr:#x}, +{length}) "
+                    f"on device {self.ib_device!r}"
+                ) from exc
+            self._registered[ptr] = length
+            return True
 
     def batch_deregister(self, ptrs: List[int]) -> int:
-        lengths = [self._registered.pop(ptr, 0) for ptr in ptrs]
-        try:
-            self.engine.unregister_local_memory_batch(list(ptrs), lengths)
-        except self._tent.TentException as exc:
-            logger.debug("TENT batch memory deregistration failed: %s", exc)
-            return -1
-        return 0
+        with self._reg_lock:
+            lengths = [self._registered.pop(ptr, 0) for ptr in ptrs]
+            try:
+                self.engine.unregister_local_memory_batch(list(ptrs), lengths)
+            except self._tent.TentException as exc:
+                logger.debug("TENT batch memory deregistration failed: %s", exc)
+                return -1
+            return 0
 
     def batch_transfer_sync(
         self,

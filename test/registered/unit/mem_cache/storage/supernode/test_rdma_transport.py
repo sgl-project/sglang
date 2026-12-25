@@ -437,6 +437,30 @@ class TestMooncakeRdmaPeerTransport(CustomTestCase):
                 hostname="10.0.0.3", gpu_id=1, ib_device="mlx5_1"
             )
 
+        dedicated_tent = _FakeRdmaEngine("10.0.0.4:15003")
+        from sglang.srt.environ import envs
+
+        with (
+            envs.SGLANG_MOONCAKE_TRANSFER_ENGINE.override("tent"),
+            patch(
+                "sglang.srt.distributed.device_communicators.tent_transfer_engine."
+                "TentTransferEngine",
+                return_value=dedicated_tent,
+            ) as tent_cls,
+        ):
+            t = MooncakeRdmaPeerTransport(
+                1,
+                {
+                    "standalone": True,
+                    "hostname": "10.0.0.4",
+                    "ib_device": '{"1": "mlx5_3"}',
+                },
+            )
+            self.assertIs(t.engine, dedicated_tent)
+            tent_cls.assert_called_once_with(
+                hostname="10.0.0.4", ib_device="mlx5_3", gpu_id=1
+            )
+
 
 class TestTransferEngineReadMethods(CustomTestCase):
     def test_mooncake_transfer_engine_batch_read_native_and_fallback(self):
@@ -498,6 +522,51 @@ class TestTransferEngineReadMethods(CustomTestCase):
         self.assertEqual(
             legacy_te.engine.read_calls, [("s:1", 10, 30, 8), ("s:1", 20, 40, 16)]
         )
+
+    def test_mooncake_batch_register_mixed_overlap_registers_remaining_regions(self):
+        class _OverlapBinding:
+            def __init__(self):
+                self.registered: dict[int, int] = {}
+                self.fail_ptr: int | None = None
+
+            def initialize(self, hostname, metadata, protocol, device):
+                return 0
+
+            def get_rpc_port(self):
+                return 15102
+
+            def batch_register_memory(self, ptrs, lengths):
+                for ptr, length in zip(ptrs, lengths):
+                    if ptr == self.fail_ptr:
+                        return -1
+                    end = ptr + length
+                    if any(
+                        ptr < r_ptr + r_len and r_ptr < end
+                        for r_ptr, r_len in self.registered.items()
+                    ):
+                        return -7  # ERR_ADDRESS_OVERLAPPED
+                for ptr, length in zip(ptrs, lengths):
+                    self.registered[ptr] = length
+                return 0
+
+        fake_pkg = ModuleType("mooncake")
+        fake_mod = ModuleType("mooncake.engine")
+        fake_mod.TransferEngine = _OverlapBinding
+        with patch.dict(
+            sys.modules, {"mooncake": fake_pkg, "mooncake.engine": fake_mod}
+        ):
+            te = MooncakeTransferEngine(hostname="127.0.0.1", gpu_id=0)
+
+        # Simulate SupernodeLinker registering KV buffer before PD registers KV + aux.
+        self.assertTrue(te.try_register(1000, 256))
+        te.batch_register([1000, 4000], [256, 128])
+        self.assertEqual(te.engine.registered, {1000: 256, 4000: 128})
+        te.batch_register([], [])
+
+        # Real non-overlap errors during fallback still raise RuntimeError.
+        te.engine.fail_ptr = 8000
+        with self.assertRaisesRegex(RuntimeError, "Mooncake failed to register"):
+            te.batch_register([1000, 8000], [256, 64])
 
     def test_tent_transfer_engine_batch_read_uses_read_opcode_and_try_register_overlap(
         self,
@@ -569,7 +638,13 @@ class TestTransferEngineReadMethods(CustomTestCase):
         self.assertFalse(tent_eng.try_register(1100, 64))
         # Disjoint range delegates to register_local_memory_batch.
         self.assertTrue(tent_eng.try_register(2000, 128))
-        self.assertEqual(registered_batches, [([1000], [256]), ([2000], [128])])
+        # Mixed batch_register skips already-registered regions and registers new ones.
+        tent_eng.batch_register([1000, 3000], [256, 64])
+        tent_eng.batch_register([1000], [256])
+        self.assertEqual(
+            registered_batches,
+            [([1000], [256]), ([2000], [128]), ([3000], [64])],
+        )
 
         # batch_transfer_sync_read submits TENT requests with OpCode.READ.
         rc = tent_eng.batch_transfer_sync_read(
