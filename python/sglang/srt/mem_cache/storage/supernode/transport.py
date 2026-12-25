@@ -431,14 +431,19 @@ class NVLinkTransport(PeerTransport):
         )
 
         driver = _get_cuda_driver()
-        shared = driver.CUmemFabricHandle()
-        shared.data = data
-        alloc_handle = check_drv(
-            driver.cuMemImportFromShareableHandle(
-                shared, driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-            ),
-            "import FABRIC allocation",
-        )
+        fabric_type = driver.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        try:
+            alloc_handle = check_drv(
+                driver.cuMemImportFromShareableHandle(data, fabric_type),
+                "import FABRIC allocation",
+            )
+        except TypeError:
+            shared = driver.CUmemFabricHandle()
+            shared.data = data
+            alloc_handle = check_drv(
+                driver.cuMemImportFromShareableHandle(shared, fabric_type),
+                "import FABRIC allocation",
+            )
         with ExitStack() as rollback:
             rollback.callback(
                 lambda: check_drv(

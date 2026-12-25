@@ -4,6 +4,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import base64
 import os
 import tempfile
 import time
@@ -26,6 +27,7 @@ from sglang.srt.mem_cache.storage.supernode.linker import (
 from sglang.srt.mem_cache.storage.supernode.peer import SlotGuard
 from sglang.srt.mem_cache.storage.supernode.transport import (
     ControlService,
+    NVLinkTransport,
     _row_runs,
     create_peer_transport,
     rpc,
@@ -401,6 +403,86 @@ class TestMooncakeCoverageAndPackedNamespace(CustomTestCase):
         coverage = linker.lookup_coverage([], ["h1", "h2", "h3", "h4"])
         self.assertEqual(coverage.available_pages, [2, 3, 4])
         self.assertEqual(coverage.valid_end_pages, [3, 4])
+
+
+class TestFabricImport(CustomTestCase):
+    @staticmethod
+    def _fabric_transport() -> NVLinkTransport:
+        with patch("sglang.srt.mem_cache.storage.supernode.transport.C.CDLL"):
+            return NVLinkTransport(device=0, fabric=True)
+
+    def test_open_passes_the_raw_64_byte_handle_to_the_driver(self):
+        handle = base64.b64encode(bytes(range(64))).decode()
+        seen = {}
+
+        class _FakeDriver:
+            class CUmemAllocationHandleType:
+                CU_MEM_HANDLE_TYPE_FABRIC = 8
+
+            def cuMemImportFromShareableHandle(self, data, handle_type):
+                seen["data"] = data
+                seen["type"] = handle_type
+                raise RuntimeError("stop here: the import argument is what matters")
+
+        transport = self._fabric_transport()
+        with (
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils._get_cuda_driver",
+                return_value=_FakeDriver(),
+            ),
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils.check_drv",
+                side_effect=lambda value, msg: value,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                transport._open(handle, size=4096)
+        # Raw decoded 64 bytes go to cuMemImportFromShareableHandle, not a wrapped struct.
+        self.assertEqual(seen["data"], bytes(range(64)))
+        self.assertEqual(len(seen["data"]), 64)
+
+    def test_open_falls_back_to_fabric_handle_struct_on_type_error(self):
+        handle = base64.b64encode(bytes(range(64))).decode()
+        calls = []
+
+        class _FakeStruct:
+            def __init__(self):
+                self.data = None
+
+        class _FakeDriver:
+            class CUmemAllocationHandleType:
+                CU_MEM_HANDLE_TYPE_FABRIC = 8
+
+            CUmemFabricHandle = _FakeStruct
+
+            def cuMemImportFromShareableHandle(self, arg, handle_type):
+                calls.append(arg)
+                if isinstance(arg, (bytes, bytearray)):
+                    raise TypeError("older cuda-bindings expects CUmemFabricHandle")
+                raise RuntimeError("stop after verifying struct fallback")
+
+        transport = self._fabric_transport()
+        with (
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils._get_cuda_driver",
+                return_value=_FakeDriver(),
+            ),
+            patch(
+                "sglang.srt.utils.cuda_vmm_utils.check_drv",
+                side_effect=lambda value, msg: value,
+            ),
+        ):
+            with self.assertRaises(RuntimeError):
+                transport._open(handle, size=4096)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], bytes(range(64)))
+        self.assertIsInstance(calls[1], _FakeStruct)
+        self.assertEqual(calls[1].data, bytes(range(64)))
+
+    def test_open_rejects_a_handle_of_the_wrong_size(self):
+        transport = self._fabric_transport()
+        with self.assertRaises(ValueError):
+            transport._open(base64.b64encode(b"short").decode(), size=4096)
 
 
 if __name__ == "__main__":
