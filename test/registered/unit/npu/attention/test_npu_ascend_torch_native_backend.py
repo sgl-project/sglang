@@ -457,6 +457,65 @@ class TestRunSdpaForwardExtend(CustomTestCase):
         )
         self.assertEqual(result.shape, (total_q, H, D))
 
+    def test_extend_with_encoder_self_attention_mixed_decode(self):
+        """Encoder-decoder self-attention must read the full decoder KV history
+        for decode requests in a varlen extend batch, not only the new token."""
+        H, D = 2, 8
+        extend_prefix_lens = torch.tensor([0, 1], dtype=torch.int32)
+        extend_seq_lens = torch.tensor([2, 1], dtype=torch.int32)
+        seq_lens = extend_prefix_lens + extend_seq_lens
+        encoder_lens = torch.tensor([3, 4], dtype=torch.int32)
+        total_q = int(extend_seq_lens.sum().item())
+
+        query = torch.randn(total_q, H, D)
+        output = torch.empty_like(query)
+        k_cache, v_cache = self._make_caches(11, H, D)
+        req_to_token = torch.tensor(
+            [
+                [0, 1, 2, 3, 4, 0],
+                [5, 6, 7, 8, 9, 10],
+            ]
+        )
+        req_pool_indices = torch.tensor([0, 1], dtype=torch.int32)
+
+        result = self.backend.run_sdpa_forward_extend(
+            query,
+            output,
+            k_cache,
+            v_cache,
+            req_to_token,
+            req_pool_indices,
+            seq_lens,
+            extend_prefix_lens,
+            extend_seq_lens,
+            encoder_lens=encoder_lens,
+            is_cross_attention=False,
+            enable_gqa=False,
+            causal=False,
+        )
+
+        expected = []
+        start_q = 0
+        for seq_idx in range(seq_lens.shape[0]):
+            ext_len = int(extend_seq_lens[seq_idx].item())
+            pre_len = int(extend_prefix_lens[seq_idx].item())
+            enc_len = int(encoder_lens[seq_idx].item())
+            dec_len = int(seq_lens[seq_idx].item())
+            tokens = req_to_token[
+                req_pool_indices[seq_idx], enc_len : enc_len + dec_len
+            ]
+            k = k_cache[tokens].movedim(0, 1).unsqueeze(0)
+            v = v_cache[tokens].movedim(0, 1).unsqueeze(0)
+            q = torch.zeros(1, H, dec_len, D)
+            q[0, :, pre_len : pre_len + ext_len, :] = query[
+                start_q : start_q + ext_len
+            ].movedim(0, 1)
+            out = scaled_dot_product_attention(q, k, v, is_causal=False)
+            expected.append(out[0, :, pre_len : pre_len + ext_len, :].movedim(1, 0))
+            start_q += ext_len
+
+        self.assertTrue(torch.allclose(result, torch.cat(expected, dim=0), atol=1e-5))
+
     def test_extend_with_sw(self):
         H, D = 2, 8
         extend_prefix_lens = torch.tensor([4], dtype=torch.int32)

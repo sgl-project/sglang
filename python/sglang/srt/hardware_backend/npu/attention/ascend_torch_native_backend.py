@@ -124,7 +124,7 @@ class AscendTorchNativeAttnBackend:
                     atten_end_kv = int(encoder_lens[seq_idx].item())
                 else:
                     atten_start_kv = int(encoder_lens[seq_idx].item())
-                    atten_end_kv = atten_start_kv + extend_seq_len_q
+                    atten_end_kv = atten_start_kv + seq_len_kv
 
             is_swa_self_attn = (
                 sliding_window_size is not None
