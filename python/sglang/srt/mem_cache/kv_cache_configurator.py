@@ -3384,8 +3384,18 @@ class KVCacheConfigurator:
                 f"--qsa-indexer-dtype {qsa_indexer_dtype} needs a model with a "
                 "compressed QSA indexer (Qwen4-Exp); this model has none"
             )
-        from sglang.srt.configs.nemotron_shortcut import sdsa_index_head_dim
+        from sglang.srt.configs.nemotron_shortcut import (
+            sdsa_index_head_dim,
+            uses_sparse_mqa,
+        )
 
+        if uses_sparse_mqa(self.model_config.hf_config):
+            return self._build_sparse_mqa_kv_pool(
+                size=max_total_num_tokens,
+                full_attention_layer_ids=full_attention_layer_ids,
+                state_pool=state_pool,
+                quant_method=quant_method,
+            )
         sdsa_head_dim = sdsa_index_head_dim(self.model_config.hf_config)
         if sdsa_head_dim is not None:
             from sglang.srt.mem_cache.sdsa_kv_pool import SdsaTokenToKVPool
@@ -3435,6 +3445,29 @@ class KVCacheConfigurator:
             **extra_args,
         )
         return token_to_kv_pool
+
+    def _build_sparse_mqa_kv_pool(
+        self, *, size: int, full_attention_layer_ids, state_pool, quant_method
+    ) -> KVCache:
+        from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
+
+        if quant_method is not None or self.modelslim_cache_layout is not None:
+            raise ValueError(
+                "Sparse MQA attention stores bf16 or fp8_e4m3 rows only; "
+                f"--kv-cache-dtype {self.kv_cache_dtype_str} is not supported."
+            )
+        return SparseMqaTokenToKVPool(
+            size=size,
+            dtype=self.kv_cache_dtype,
+            page_size=self.pool_page_size,
+            full_attention_layer_ids=full_attention_layer_ids,
+            device=self.device,
+            mamba_pool=state_pool,
+            index_head_dim=self.model_config.hf_text_config.index_head_dim,
+            enable_memory_saver=get_exec().features.enable_memory_saver,
+            start_layer=self.layer_info.start_layer,
+            post_capture_active=self.post_capture_kv_active,
+        )
 
     def _dflash_draft_kv_ring_bytes(self) -> int:
         # Only the last PP stage builds the draft.
