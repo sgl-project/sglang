@@ -477,6 +477,7 @@ def test_verify_reads_custom_mask_matrix():
     assert _verify_reads_custom_mask(algo.UNO, 4)
     assert _verify_reads_custom_mask(algo.FROZEN_KV_MTP, 1)
     assert _verify_reads_custom_mask(algo.NGRAM, 1)
+    assert _verify_reads_custom_mask(algo.CLOVER, 1)
 
     # Unknown plugins must stay on the custom-mask path even if uses_block_verify() is True.
     class _PluginBlockVerifyAlgo(CustomSpecAlgo):
@@ -494,6 +495,7 @@ def test_verify_reads_custom_mask_matrix():
     assert _verify_reads_custom_mask(algo.EAGLE, 1, is_encoder_decoder=True)
     assert _verify_reads_custom_mask(algo.EAGLE, 1, is_generation=False)
     assert _verify_reads_custom_mask(algo.DFLASH, 1, is_dllm=True)
+    assert _verify_reads_custom_mask(algo.EAGLE3, 1, has_noncausal_attention=True)
 
 
 def test_none_spec_algorithm_preserves_custom_mask_on_target_verify():

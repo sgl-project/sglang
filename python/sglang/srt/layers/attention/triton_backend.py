@@ -131,9 +131,10 @@ def _verify_reads_custom_mask(
     *,
     is_encoder_decoder: bool = False,
     is_generation: bool = True,
+    has_noncausal_attention: bool = False,
     is_dllm: bool = False,
 ) -> bool:
-    if is_encoder_decoder or not is_generation or is_dllm:
+    if is_encoder_decoder or not is_generation or has_noncausal_attention or is_dllm:
         return True
     if not isinstance(spec_algorithm, SpeculativeAlgorithm):
         return True
@@ -547,6 +548,9 @@ class TritonAttnBackend(AttentionBackend):
             self.topk,
             is_encoder_decoder=model_runner.model_config.is_encoder_decoder,
             is_generation=getattr(model_runner.model_config, "is_generation", True),
+            has_noncausal_attention=getattr(
+                model_runner.model_config, "has_noncausal_attention", True
+            ),
             is_dllm=self.dllm_block_size is not None,
         )
 
