@@ -139,8 +139,8 @@ def launch_entmax_npu(
         return False
     if has_img and (img is None or img.shape[1] < n or img.stride(-1) != 1):
         return False
-    # The kernel writes the full M columns; a narrower row must keep the torch
-    # path's zero-filled padding.
+    # The kernel writes the full M columns; a narrower row falls back to the
+    # torch path so both paths emit the same -1 padding.
     if max(1, min(M, n)) != M:
         return False
 
