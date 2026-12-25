@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import (
@@ -36,6 +37,17 @@ _LAYER = "sglang.multimodal_gen.runtime.layers.attention.layer"
 requires_cuda = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="CUDA required"
 )
+
+
+def _nvidia_build():
+    """Mock an NVIDIA build, the only one the cuDNN / FlashInfer routes run on.
+
+    The tests attend through ``_RecordingImpl``, so the routing they check runs
+    on any GPU. Triton picks its driver from the same version attribute on first
+    use, so bind it to the real GPU before patching.
+    """
+    triton.runtime.driver.active.get_current_device()
+    return patch.object(torch.version, "hip", None)
 
 
 def _ref_masked_sdpa(q, k, v, mask, scale):
@@ -177,6 +189,7 @@ def test_single_rank_bs1_padded_routes_to_dense_attn_impl(backend, segmented):
     meta = build_varlen_mask_meta(mask)
 
     with (
+        _nvidia_build(),
         patch(
             f"{_LAYER}.get_forward_context",
             return_value=SimpleNamespace(attn_metadata=None),
@@ -234,6 +247,7 @@ def test_single_rank_bs2_ragged_routes_to_forward_varlen_and_caches_host_bounds(
     assert "cu_seqlens_host" not in meta
 
     with (
+        _nvidia_build(),
         patch(
             f"{_LAYER}.get_forward_context",
             return_value=SimpleNamespace(attn_metadata=None),
@@ -335,7 +349,8 @@ def test_masked_local_attention_routes_replicated_prefix_to_attn_impl():
     mask = torch.tensor([[True] * 3 + [False] * 3 + [True] * 10], device=device)
     meta = build_varlen_mask_meta(mask)
 
-    out = attn._masked_local_attention(q, k, v, mask, attn_mask_meta=meta)
+    with _nvidia_build():
+        out = attn._masked_local_attention(q, k, v, mask, attn_mask_meta=meta)
     assert impl.forward_calls == [(1, 13, H, D)]
     ref = _ref_masked_sdpa(q, k, v, mask, attn.softmax_scale)
     torch.testing.assert_close(out, ref, atol=2e-2, rtol=2e-2)
@@ -364,6 +379,7 @@ def test_sp_tail_pad_routes_to_attn_impl(pad_end):
     }
 
     with (
+        _nvidia_build(),
         patch(
             f"{_LAYER}.get_forward_context",
             return_value=SimpleNamespace(attn_metadata=None),
@@ -409,6 +425,7 @@ def test_kv_gather_masked_routes_to_asymmetric_varlen_on_dynamic_cudnn():
     )
 
     with (
+        _nvidia_build(),
         patch(f"{_LAYER}.get_ring_parallel_world_size", return_value=1),
         patch(
             f"{_LAYER}.sequence_model_parallel_all_gather",
