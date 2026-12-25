@@ -648,7 +648,7 @@ def test_cute_mxfp8_swiglu_chain_matches_triton(tokens, rank):
 def test_cute_mxfp8_poisoned_scale_tails_do_not_leak():
     """Uninitialized padding rows in swizzled x_scales (filled with 0xFF UE8M0
     NaN) and values (0x7F FP8 NaN) must not corrupt any valid output row."""
-    from sglang.kernels.ops.gemm.inkling2_cute_grouped_nvfp4 import (
+    from sglang.kernels.ops.gemm.inkling2_cute_grouped_mxfp8 import (
         routed_swap_mxfp8_matmul,
     )
     from sglang.kernels.ops.moe.inkling2_moe import _sm_count, routed_quant_module
@@ -799,14 +799,14 @@ def test_mxfp8_reload_reaches_captured_cuda_graph(monkeypatch):
 
 def test_cute_mxfp8_resolves_max_active_clusters_without_hardware_info(monkeypatch):
     """_RoutedSwapMxfp8Gemm queries the active device without HardwareInfo()."""
-    pytest.importorskip("cutlass")
+    cutlass_utils = pytest.importorskip("cutlass.utils")
     from sglang.kernels.jit.utils import occupancy
-    from sglang.kernels.ops.gemm import inkling2_cute_grouped_nvfp4 as mod
+    from sglang.kernels.ops.gemm import inkling2_cute_grouped_mxfp8 as mod
 
     def _forbid_hw_info(*args, **kwargs):
         raise AssertionError("cutlass.utils.HardwareInfo should not be called")
 
-    monkeypatch.setattr(mod.utils, "HardwareInfo", _forbid_hw_info)
+    monkeypatch.setattr(cutlass_utils, "HardwareInfo", _forbid_hw_info)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
 
     seen_props = []
@@ -839,6 +839,66 @@ def test_cute_mxfp8_resolves_max_active_clusters_without_hardware_info(monkeypat
         96, 4608, 4608, "sm_100", token_tile=128, max_active_clusters=60
     )
     assert gemm_explicit.max_active_clusters == 60
+
+
+def test_cute_mxfp8_aot_cache_wires_persistent_disk_key(monkeypatch):
+    """_compile_mxfp8 persists kernels via SGLANG_CUTE_AOT_CACHE_DIR keyed by
+    device capability and max_active_clusters."""
+    pytest.importorskip("cutlass")
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from sglang.kernels.jit.cute_aot_cache import JITCache
+    from sglang.kernels.ops.gemm import inkling2_cute_grouped_mxfp8 as mod
+
+    mod._get_grouped_mxfp8_aot_cache.cache_clear()
+    seen_get = []
+    sentinel = object()
+
+    def _fake_get_jit_cache(*args, **kwargs):
+        seen_get.append((args, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(mod, "get_jit_cache", _fake_get_jit_cache)
+    assert mod._get_grouped_mxfp8_aot_cache() is sentinel
+    assert len(seen_get) == 1
+    args, kwargs = seen_get[0]
+    assert args == ("inkling2_cute_grouped_mxfp8",)
+    assert kwargs["enable_tvm_ffi"] is True
+    assert len(kwargs["source_paths"]) == 2
+    assert all(Path(p).is_file() for p in kwargs["source_paths"])
+    mod._get_grouped_mxfp8_aot_cache.cache_clear()
+
+    mod._compile_mxfp8.cache_clear()
+    fake_cache = JITCache()
+    mig_compiled = MagicMock(name="mig")
+    full_compiled = MagicMock(name="full")
+    fake_cache[(96, 4608, 4608, 128, 10, 0, 20)] = mig_compiled
+    clusters = iter([20, 74])
+    compile_calls = []
+
+    def _fake_compile(*args, **kwargs):
+        compile_calls.append((args, kwargs))
+        return full_compiled
+
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev=0: (10, 0))
+    monkeypatch.setattr(
+        mod, "_resolve_max_active_clusters", lambda shape, dev=None: next(clusters)
+    )
+    monkeypatch.setattr(mod, "_get_grouped_mxfp8_aot_cache", lambda: fake_cache)
+    monkeypatch.setattr(mod.cute, "compile", _fake_compile)
+    try:
+        got_mig = mod._compile_mxfp8(96, 4608, 4608, 128)
+        mod._compile_mxfp8.cache_clear()
+        got_full = mod._compile_mxfp8(96, 4608, 4608, 128)
+    finally:
+        mod._compile_mxfp8.cache_clear()
+
+    assert got_mig is mig_compiled
+    assert got_full is full_compiled
+    assert (96, 4608, 4608, 128, 10, 0, 74) in fake_cache
+    assert len(compile_calls) == 1
 
 
 if __name__ == "__main__":

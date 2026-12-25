@@ -120,7 +120,7 @@ def _cute_routed_matmul(
 ):
     """SM100 CuTeDSL persistent grouped MXFP8 GEMM over routed rows with
     CUTLASS 128x4 swizzled activation and weight scales."""
-    from sglang.kernels.ops.gemm.inkling2_cute_grouped_nvfp4 import (
+    from sglang.kernels.ops.gemm.inkling2_cute_grouped_mxfp8 import (
         routed_swap_mxfp8_matmul,
     )
 
