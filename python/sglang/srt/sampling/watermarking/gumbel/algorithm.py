@@ -146,7 +146,7 @@ def force_watermark_tokens(
     output_token_ids: Optional[torch.Tensor] = None,
     max_probability: float = 1.0,
 ) -> torch.Tensor:
-    if logits.is_cuda:
+    if logits.device.type == "cuda":
         from sglang.kernels.ops.sampling.textseal_selector import (
             force_watermark_tokens_triton,
         )
