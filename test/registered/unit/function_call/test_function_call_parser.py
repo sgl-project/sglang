@@ -1477,6 +1477,29 @@ class TestDeepSeekV3Detector(unittest.TestCase):
         self.tools = _city_tools()
         self.detector = DeepSeekV3Detector()
 
+    def test_non_streaming_quoted_call_end(self):
+        """A literal end marker in an argument must not swallow either call."""
+        city = "see <｜tool▁call▁end｜> and ```<｜tool▁call▁end｜> here"
+        text = (
+            "Checking.<｜tool▁calls▁begin｜>"
+            "<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_weather\n"
+            f'```json\n{{"city": "{city}"}}\n```<｜tool▁call▁end｜>'
+            "\n<｜tool▁call▁begin｜>function<｜tool▁sep｜>get_tourist_attractions\n"
+            '```json\n{"city": "Tokyo"}\n```<｜tool▁call▁end｜>'
+            "<｜tool▁calls▁end｜>"
+        )
+
+        result = self.detector.detect_and_parse(text, self.tools)
+
+        self.assertEqual(result.normal_text, "Checking.")
+        self.assertEqual(
+            [(call.name, json.loads(call.parameters)) for call in result.calls],
+            [
+                ("get_weather", {"city": city}),
+                ("get_tourist_attractions", {"city": "Tokyo"}),
+            ],
+        )
+
     def test_parse_streaming_multiple_tool_calls_with_multi_token_chunk(self):
         """Test parsing multiple tool calls when streaming chunks contains multi-tokens (e.g. DeepSeekV3 enable MTP)"""
         # Simulate streaming chunks with multi-tokens for two consecutive tool calls
