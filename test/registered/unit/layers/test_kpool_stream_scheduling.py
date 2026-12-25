@@ -639,6 +639,44 @@ class TestKPoolPerRequestChunking(CustomTestCase):
         torch.testing.assert_close(expected, reference, rtol=0, atol=0)
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
+    def test_empty_kv_allocates_aligned_logits(self):
+        """When there are no complete pooled keys (kv_fp8 is None), the dummy
+        logits tensor must still satisfy top-k v2's stride(0) % 4 == 0 check."""
+        seen = []
+
+        def record_topk(*, logits, **kwargs):
+            seen.append(logits)
+            return torch.full(
+                (logits.shape[0], self.TOPK + self.POOL - 1),
+                -1,
+                dtype=torch.int32,
+            )
+
+        backend = _chunk_backend(
+            topk=record_topk, index_topk=self.TOPK, index_kpool=self.POOL
+        )
+        n_rows = 3
+        backend._kpool_topk_by_row_chunks(
+            q_fp8=_fp8_zeros(n_rows, 4),
+            weights=torch.ones((n_rows, 1), dtype=torch.float32),
+            kv_fp8=None,
+            logits_starts=None,
+            logits_ends=torch.zeros(n_rows, dtype=torch.int32),
+            pool_lens=torch.zeros(n_rows, dtype=torch.int32),
+            seq_lens=torch.ones(n_rows, dtype=torch.int32),
+            page_table=None,
+            page_table_row_index=None,
+            topk_offsets=None,
+            topk_row_starts=None,
+            row_chunks=(slice(0, n_rows),),
+            out_rows=None,
+        )
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].shape[0], n_rows)
+        self.assertEqual(seen[0].dtype, torch.float32)
+        self.assertEqual(seen[0].stride(1), 1)
+        self.assertEqual(seen[0].stride(0) % 4, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
