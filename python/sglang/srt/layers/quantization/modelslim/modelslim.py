@@ -213,6 +213,29 @@ class ModelSlimConfig(QuantizationConfig):
         ".visual.merger.post_projection_norm.bias",
     )
 
+    @staticmethod
+    def _hf_config_value(hf_config: Any, key: str, default: Any = None) -> Any:
+        """Read ``key`` from an attribute-style, dict-style, or nested config.
+
+        Multimodal checkpoints often nest the text model's parameters in a
+        ``text_config``, so both the config itself and its ``text_config``
+        (attribute- or dict-style) are consulted. Returns ``default`` when
+        the key is absent everywhere.
+        """
+        if isinstance(hf_config, dict):
+            configs = (hf_config, hf_config.get("text_config"))
+        else:
+            configs = (hf_config, getattr(hf_config, "text_config", None))
+        for cfg in configs:
+            if cfg is None:
+                continue
+            if isinstance(cfg, dict):
+                if key in cfg:
+                    return cfg[key]
+            elif hasattr(cfg, key):
+                return getattr(cfg, key)
+        return default
+
     @classmethod
     def _is_rmsnorm_bias_key(cls, name: Any, hf_config: Any) -> bool:
         """Whether ``name`` is a genuine RMSNorm-with-bias quant target.
@@ -227,13 +250,18 @@ class ModelSlimConfig(QuantizationConfig):
             return False
         if name.endswith(cls._LAYERNORM_BIAS_SUFFIXES):
             if name.endswith(".indexer.k_norm.bias"):
-                # RMSNorm k_norm when the hf config says so; LayerNorm
-                # otherwise. Without hf_config, stay conservative and
-                # treat it as a LayerNorm (skip the patch).
-                return (
-                    hf_config is not None
-                    and getattr(hf_config, "index_k_norm_type", "layer") == "rms"
+                if hf_config is None:
+                    # No config to consult: the norm type is undetermined,
+                    # so preserve the pre-guard behavior (patch) rather
+                    # than risk silently dropping a genuine RMSNorm bias.
+                    return True
+                # RMSNorm k_norm when the config says so; LayerNorm
+                # otherwise, including when the key is absent — the same
+                # "layer" default the indexer itself builds with.
+                k_norm_type = cls._hf_config_value(
+                    hf_config, "index_k_norm_type", default="layer"
                 )
+                return k_norm_type == "rms"
             return False
         return True
 
