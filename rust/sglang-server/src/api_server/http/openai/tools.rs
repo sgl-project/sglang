@@ -143,6 +143,7 @@ mod tests {
             data: Some(StreamResponse {
                 id: "chatcmpl-test".into(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: chat_delta(Some(text.into()), Some(Role::Assistant), None, None),
                     finish_reason: finish,
@@ -169,6 +170,7 @@ mod tests {
             data: Some(StreamResponse {
                 id: "chatcmpl-test".into(),
                 choices: vec![ChatChoiceStream {
+                    token_ids: None,
                     index: 0,
                     delta: chat_delta(None, Some(Role::Assistant), None, None),
                     finish_reason: Some(finish),

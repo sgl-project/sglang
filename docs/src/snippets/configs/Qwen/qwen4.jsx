@@ -192,7 +192,7 @@ export const config = {
         { id: "file",     label: "File" },
         { id: "mooncake", label: "Mooncake" },
         { id: "hf3fs",    label: "HF3FS" },
-        { id: "nixl",     label: "NiXL" },
+        { id: "nixl",     label: "NIXL" },
       ],
       writePolicies: [
         { id: "auto",                    label: "Auto" },

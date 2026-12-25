@@ -8,9 +8,6 @@ from torch import nn
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.moe import MoeA2ABackend
-from sglang.srt.layers.moe.utils import (
-    resolve_shared_experts_config,
-)
 from sglang.srt.models import deepseek_v4
 from sglang.srt.models.deepseek_v4 import DeepseekV4ForCausalLM
 from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
@@ -42,17 +39,6 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         override.install()
         self.addCleanup(override.restore)
 
-    def _install(self, model_class=DeepseekV4ForCausalLM, n_shared_experts=1):
-        config = resolve_shared_experts_config(
-            model_class,
-            SimpleNamespace(n_shared_experts=n_shared_experts),
-            None,
-        )
-
-        scope = get_model().override(shared_experts=config)
-        scope.__enter__()
-        self.addCleanup(scope.__exit__, None, None, None)
-
     def _make_dspark_config(self):
         return DeepSeekV4Config(
             architectures=["DeepseekV4ForCausalLMDSpark"],
@@ -68,10 +54,10 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
             num_nextn_predict_layers=1,
         )
 
-    def test_v41_vision_admits_cuda_megamoe_with_dp_attention(self):
+    def test_v41_vision_admits_megamoe_with_dp_attention(self):
         """A vision-capable checkpoint must initialize for text or image serving
-        with DP attention and prefill CP, using no A2A or CUDA MegaMoE.
-        PP and unsupported A2A paths must fail before constructing the tower.
+        with DP attention and prefill CP, using no A2A or CUDA MegaMoE. PP and
+        unsupported A2A paths must fail before constructing the tower.
         """
         self._publish(enforce=False)
         config = DeepSeekV4Config(
@@ -93,15 +79,15 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
         backbone.start_layer = 0
         backbone.end_layer = 0
         cases = (
-            (MoeA2ABackend.MEGAMOE, True, 1, 1, True),
-            (MoeA2ABackend.NONE, True, 1, 1, True),
-            (MoeA2ABackend.MEGAMOE, False, 1, 1, False),
-            (MoeA2ABackend.DEEPEP, True, 1, 1, False),
-            (MoeA2ABackend.DEEPEP, True, 2, 1, False),
-            (MoeA2ABackend.MEGAMOE, True, 1, 2, False),
+            (MoeA2ABackend.MEGAMOE, "cuda", 1, 1, True),
+            (MoeA2ABackend.NONE, "cuda", 1, 1, True),
+            (MoeA2ABackend.MEGAMOE, "other", 1, 1, False),
+            (MoeA2ABackend.DEEPEP, "cuda", 1, 1, False),
+            (MoeA2ABackend.DEEPEP, "cuda", 2, 1, False),
+            (MoeA2ABackend.MEGAMOE, "cuda", 1, 2, False),
         )
-        for backend, cuda, cp, pp, admitted in cases:
-            with self.subTest(backend=backend, cuda=cuda, cp=cp, pp=pp):
+        for backend, platform, cp, pp, admitted in cases:
+            with self.subTest(backend=backend, platform=platform, cp=cp, pp=pp):
                 with (
                     get_parallel().override(
                         tp_size=4,
@@ -116,7 +102,9 @@ class TestDeepseekV4SharedExpertFusionPolicy(CustomTestCase):
                     get_model().override(
                         shared_experts=SharedExpertsConfig(fusion_disabled=True)
                     ),
-                    patch.object(deepseek_v4, "_is_cuda", cuda),
+                    patch.object(deepseek_v4, "_is_cuda", platform == "cuda"),
+                    patch.object(deepseek_v4, "_is_hip", False),
+                    patch.object(deepseek_v4, "_is_gfx1250_supported", False),
                     patch.object(deepseek_v4, "ViT", return_value=nn.Identity()),
                     patch.object(deepseek_v4, "Aligner", return_value=nn.Identity()),
                     patch.object(deepseek_v4, "DeepseekV4Model", return_value=backbone),
