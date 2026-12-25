@@ -6,6 +6,7 @@
     "Wan-AI/Wan2.2-TI2V-5B": {"patterns": ["Wan2.2_VAE.pth"]},
     "baidu/Unlimited-OCR": {"revisions": ["07dea832e22aefee32ad281d4b80551282e1c168"]},
     "baidu/Unlimited-OCR-2": {"revisions": ["5632329a32e103d5f1add270681e0f5c1233c6e4"]},
+    "baidu/Unlimited-SVG": {"revisions": ["b639846504cd82058351bd2db65da17c4a848b6c"]},
     "ideogram-ai/ideogram-4-nf4": {"revisions": ["f664347839e0a87bc495f5c9483cc0014b8e344e"]},
     "inclusionAI/LLaDA-Image": {"revisions": ["e4e2703f410f7ddb6ee8d6b09dac6a8ec5093039"]},
     "meta-models/Muse-Spark-Open-816B-A42B-NVFP4": {"skip": "its stage downloads it with HF_MUSE_SPARK_TOKEN, never on PR runs"},
