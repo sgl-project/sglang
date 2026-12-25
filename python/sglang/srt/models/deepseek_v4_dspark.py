@@ -17,7 +17,12 @@ from sglang.kernels.ops.attention.dsv4.wo_a import (
     can_use_fused_wo_a,
     fused_rope_wo_a_bf16,
 )
-from sglang.kernels.ops.speculative.dspark.dspark_draft_model import CommitKvProj
+from sglang.kernels.ops.gemm import low_latency_mxfp8_linear
+from sglang.kernels.ops.layernorm.rmsnorm_mxfp8 import rmsnorm_mxfp8
+from sglang.kernels.ops.speculative.dspark.dspark_draft_model import (
+    CommitKvProj,
+    can_fuse_commit_kv_norm_mxfp8,
+)
 from sglang.srt.configs.deepseek_v4 import DeepSeekV4Config
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.distributed.device_communicators.vocab_gather import make_vocab_gather
@@ -37,7 +42,11 @@ from sglang.srt.layers.linear import ReplicatedLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.mxfp8_input import Mxfp8SwizzledInput
+from sglang.srt.layers.quantization.mxfp8_input import (
+    Mxfp8SwizzledInput,
+    accepts_mxfp8_swizzled_input,
+    batch_invariant_or_deterministic,
+)
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -837,11 +846,6 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
             self.lm_head = lm_head
         self.markov_head.configure_tp_shard(lm_head=self.lm_head)
 
-    def project_target_hidden(self, main_hidden: torch.Tensor) -> torch.Tensor:
-        stage0 = self.stages[0]
-        projected, _ = stage0.main_proj(main_hidden)
-        return stage0.main_norm(projected)
-
     def write_target_hidden_kv(
         self,
         *,
@@ -858,17 +862,71 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
     ) -> List[torch.Tensor]:
         """The context rows' per-stage KV, before norm / rope / store; reads no KV
         location, so it can run before the accept decides what is committed."""
-        main_x = self.project_target_hidden(main_hidden)
+        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_enabled
+
+        use_low_latency = (
+            megakernel_enabled() and not batch_invariant_or_deterministic()
+        )
+        projected = self._project_main_hidden(main_hidden, use_low_latency)
+        wkv_linears = [stage.self_attn.wkv for stage in self.stages]
+        main_x = self._commit_kv_input(projected, wkv_linears, use_low_latency)
         return CommitKvProj.execute(
             main_x=main_x,
-            wkv_linears=[stage.self_attn.wkv for stage in self.stages],
+            wkv_linears=wkv_linears,
             # The FlashMLA writer reads an explicit KV row stride, so views are fine.
             allow_strided_output=(
                 get_platform().is_blackwell
                 and not is_unified_kv_triton()
                 and not pool.uniform_fp8
             ),
+            use_low_latency=use_low_latency,
         )
+
+    def _project_main_hidden(
+        self, main_hidden: torch.Tensor, use_low_latency: bool
+    ) -> torch.Tensor:
+        from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+
+        proj = self.stages[0].main_proj
+        method = proj.quant_method
+        if (
+            use_low_latency
+            and isinstance(method, Fp8LinearMethod)
+            and accepts_mxfp8_swizzled_input(proj, method)
+            and method.mxfp8_dense_backend.is_flashinfer_cutedsl()
+        ):
+            projected = low_latency_mxfp8_linear(
+                main_hidden, proj.weight, proj.weight_scale_inv_swizzled
+            )
+            if projected is not None:
+                return projected
+        projected, _ = proj(main_hidden)
+        return projected
+
+    def _commit_kv_input(
+        self,
+        projected: torch.Tensor,
+        wkv_linears: list[nn.Module],
+        use_low_latency: bool,
+    ) -> torch.Tensor | Mxfp8SwizzledInput:
+        norm = self.stages[0].main_norm
+        if (
+            use_low_latency
+            and isinstance(norm, RMSNorm)
+            and norm.weight.dtype == torch.bfloat16
+            and can_fuse_commit_kv_norm_mxfp8(
+                projected=projected, wkv_linears=wkv_linears
+            )
+        ):
+            _, q, scales = rmsnorm_mxfp8(
+                projected,
+                norm.weight,
+                norm.variance_epsilon,
+                cast_x_before_out_mul=norm.cast_x_before_out_mul,
+                return_bf16=False,
+            )
+            return Mxfp8SwizzledInput(q, scales)
+        return norm(projected)
 
     def store_commit_kv(
         self,
