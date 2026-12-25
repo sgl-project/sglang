@@ -223,12 +223,12 @@ Each JSON value uses the same comma-separated device list format as the shared c
 ### Llama Single Node
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode prefill \
   --port 30000 \
   --disaggregation-ib-device mlx5_roce0
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode decode \
   --port 30001 \
@@ -241,7 +241,7 @@ sgl-router --model-id meta-llama/Llama-3.1-8B-Instruct --no-tokenizer --worker-u
 
 ```bash
 # prefill 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode prefill \
@@ -256,7 +256,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # prefill 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode prefill \
@@ -271,7 +271,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # decode 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode decode \
@@ -287,7 +287,7 @@ python -m sglang.launch_server \
   --mem-fraction-static 0.8 \
   --max-running-requests 128
 # decode 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-ib-device ${device_name} \
   --disaggregation-mode decode \
@@ -464,7 +464,7 @@ export SGLANG_DISAGG_STAGING_BUFFER=1
 export SGLANG_DISAGG_STAGING_POOL_SIZE_MB=4096
 
 # Prefill with TP=4
-python -m sglang.launch_server \
+sglang serve \
   --model-path $MODEL_PATH \
   --disaggregation-mode prefill \
   --port 30000 \
@@ -473,7 +473,7 @@ python -m sglang.launch_server \
   --disaggregation-ib-device mlx5_1,mlx5_2
 
 # Decode with TP=1 (or DP attention with effective attention TP=1)
-python -m sglang.launch_server \
+sglang serve \
   --model-path $MODEL_PATH \
   --disaggregation-mode decode \
   --port 30001 \
@@ -515,12 +515,12 @@ On Intel XPU, the PyPI wheel's bundled UCX has no Level Zero transport. Use the 
 ### Llama Single Node
 
 ```bash
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode prefill \
   --port 30000 \
   --disaggregation-transfer-backend nixl
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode decode \
   --port 30001 \
@@ -533,7 +533,7 @@ sgl-router --model-id meta-llama/Llama-3.1-8B-Instruct --no-tokenizer --worker-u
 
 ```bash
 # prefill 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode prefill \
@@ -548,7 +548,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # prefill 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode prefill \
@@ -563,7 +563,7 @@ python -m sglang.launch_server \
   --moe-a2a-backend deepep \
   --mem-fraction-static 0.8
 # decode 0
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode decode \
@@ -579,7 +579,7 @@ python -m sglang.launch_server \
   --mem-fraction-static 0.8 \
   --max-running-requests 128
 # decode 1
-python -m sglang.launch_server \
+sglang serve \
   --model-path deepseek-ai/DeepSeek-V3-0324 \
   --disaggregation-transfer-backend nixl \
   --disaggregation-mode decode \
@@ -609,7 +609,7 @@ Example: `export SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC`
 Example usage:
 ```bash
 export SGLANG_DISAGGREGATION_NIXL_BACKEND=LIBFABRIC
-python -m sglang.launch_server \
+sglang serve \
   --model-path meta-llama/Llama-3.1-8B-Instruct \
   --disaggregation-mode prefill \
   --disaggregation-transfer-backend nixl \
@@ -741,8 +741,6 @@ export HCCL_BUFFSIZE=1600
 export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=lo
 export GLOO_SOCKET_IFNAME=lo
-export SGLANG_NPU_PROFILING=0
-export SGLANG_NPU_PROFILING_STAGE="prefill"
 export DEEPEP_NORMAL_LONG_SEQ_ROUND=32
 export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=3584
 export ASCEND_MF_STORE_URL="tcp://127.0.0.1:24669"
@@ -753,7 +751,7 @@ export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export SGLANG_DEEPEP_BF16_DISPATCH=0
 export ASCEND_USE_FIA=1
 
-python3 -m sglang.launch_server \
+sglang serve \
         --model-path /path/to/MiMo-V2-Flash-w8a8-all-0512 \
         --attention-backend ascend \
         --device npu \
@@ -800,8 +798,6 @@ export HCCL_BUFFSIZE=1600
 export HCCL_OP_EXPANSION_MODE=AIV
 export HCCL_SOCKET_IFNAME=lo
 export GLOO_SOCKET_IFNAME=lo
-export SGLANG_NPU_PROFILING=0
-export SGLANG_NPU_PROFILING_STAGE="prefill"
 export DEEPEP_NORMAL_LONG_SEQ_ROUND=32
 export DEEPEP_NORMAL_LONG_SEQ_PER_ROUND_TOKENS=3584
 export ASCEND_MF_STORE_URL="tcp://127.0.0.1:24669"
@@ -812,7 +808,7 @@ export DEEP_NORMAL_MODE_USE_INT8_QUANT=1
 export SGLANG_DEEPEP_BF16_DISPATCH=0
 export ASCEND_USE_FIA=1
 
-python3 -m sglang.launch_server \
+sglang serve \
         --model-path  /path/to/MiMo-V2-Flash-w8a8-all-0512 \
         --attention-backend ascend \
         --device npu \
@@ -902,7 +898,7 @@ do
         export HCCL_BUFFSIZE=2600
         export HCCL_SOCKET_IFNAME=lo
         export GLOO_SOCKET_IFNAME=lo
-        python -m sglang.launch_server --model-path ${MODEL_PATH}  --disaggregation-mode prefill --host ${P_IP[$i]} \
+        sglang serve --model-path ${MODEL_PATH}  --disaggregation-mode prefill --host ${P_IP[$i]} \
         --port 8000 --disaggregation-bootstrap-port $((8998+$i)) --trust-remote-code --nnodes 1 --node-rank 0 \
         --tp-size 16 --mem-fraction-static 0.7 --attention-backend ascend --device npu --quantization modelslim \
         --disaggregation-transfer-backend ascend --max-running-requests 32 --context-length 8192  --disable-radix-cache \
@@ -931,7 +927,7 @@ do
         export TASK_QUEUE_ENABLE=1
         export HCCL_SOCKET_IFNAME=data0.3001
         export GLOO_SOCKET_IFNAME=data0.3001
-        python -m sglang.launch_server --model-path ${MODEL_PATH} --disaggregation-mode decode --host ${D_IP[$i]} \
+        sglang serve --model-path ${MODEL_PATH} --disaggregation-mode decode --host ${D_IP[$i]} \
         --port 8001 --trust-remote-code --nnodes 1 --node-rank 0 --tp-size 16 --attn-dp-size 16 \
         --mem-fraction-static 0.8 --max-running-requests 448 --attention-backend ascend --device npu --quantization modelslim \
         --moe-a2a-backend deepep --deepep-mode low_latency --enable-dp-lm-head \

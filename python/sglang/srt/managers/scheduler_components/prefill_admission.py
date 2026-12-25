@@ -36,7 +36,6 @@ gives, into one prefill batch within the token, KV, request, and state-slot
 budgets. Nothing here depends on the schedule policy."""
 
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
 from typing import (
@@ -62,7 +61,9 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     InitLoadBackParams,
 )
 from sglang.srt.mem_cache.capacity import capacity_decision, create_prefill_budget
+from sglang.srt.mem_cache.kv.alloc.demand import PrefillCost, PrefillWrite
 from sglang.srt.mem_cache.prefill_budget import DecodeProjection, DecodingRequest
+from sglang.srt.mem_cache.prefill_match import MatchScope
 from sglang.srt.mem_cache.prefill_plan import PrefillCuts
 from sglang.srt.mem_cache.radix_cache import TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -171,8 +172,8 @@ _ADMITTED = {
 }
 
 
-@dataclass(frozen=True, slots=True)
-class _PrefillAdmission:
+class _PrefillAdmission(msgspec.Struct, frozen=True, kw_only=True):
+    cost: PrefillCost
     prefix_len: int
     extend_len: int
     max_new_tokens: int
@@ -470,73 +471,88 @@ class PrefillAdder:
 
         return AddReqResult.CONTINUE
 
+    def _price_prefill(
+        self,
+        req: Req,
+        *,
+        prefix_len: int,
+        extend_len: int,
+        max_new_tokens: int,
+        state_slots: int,
+        chunk_limit: int | None,
+        is_chunked: bool,
+        commit_unfinished: bool,
+        continuation: bool = False,
+        slot_reserve: int | None = None,
+        host_hit_tokens: int = 0,
+        window_host_hit_lengths: Mapping[str, int] | None = None,
+    ) -> PrefillCost:
+        if slot_reserve is None:
+            slot_reserve = self.memory_budget.request_slot_reserve(
+                req, extend_input_len=extend_len
+            )
+        return self.memory_budget.price(
+            PrefillWrite(
+                extend_input_len=extend_len,
+                max_new_tokens=max_new_tokens,
+                storage_tokens=self._storage_tokens(
+                    extend_len, prefix_tokens=prefix_len
+                )
+                if is_cp_sharded_padded()
+                else None,
+                # The budget already charges one page for the write.
+                extra_tokens=slot_reserve
+                + self.per_req_token_overhead
+                - self.logical_page_size,
+                state_slots=state_slots,
+                request_rows=self.memory_budget.request_rows(req),
+                chunk_limit=self.rem_chunk_tokens,
+                admitted_chunk_limit=chunk_limit,
+                cached_tokens=prefix_len,
+                credited_window_tokens=self.memory_budget.credited_window_tokens(
+                    req, prefix_len
+                ),
+                is_chunked_continuation=continuation,
+                unfinished_input_len=len(req.full_untruncated_fill_ids)
+                - prefix_len
+                - extend_len
+                if is_chunked
+                else 0,
+                deferred_max_new_tokens=self._admitted_decode_tokens(req)
+                if is_chunked
+                else 0,
+                commit_unfinished=commit_unfinished,
+                decode_check_override=0
+                if is_chunked
+                else self._remaining_decode_tokens(req),
+                checked_input_tokens=(
+                    self.ceil_paged_tokens(host_hit_tokens + extend_len)
+                    + self.per_req_token_overhead
+                    + slot_reserve
+                    if host_hit_tokens or self.page_size != self.memory_budget.page_size
+                    else None
+                ),
+                window_host_hit_lengths=window_host_hit_lengths,
+            )
+        )
+
     def _update_prefill_budget(
         self,
         prefix_len: int,
         extend_input_len: int,
-        max_new_tokens: int,
+        cost: PrefillCost | None,
         retracted_stain: bool,
-        state_slots: int = 0,
-        request_rows: int = 0,
-        request_slot_reserve: int = 0,
-        is_chunked_continuation: bool = False,
         replay_len: int = 0,
-        unfinished_input_len: int = 0,
-        deferred_max_new_tokens: int = 0,
-        admitted_chunk_limit: Optional[int] = None,
-        cached_tokens: Optional[int] = None,
-        credited_window_tokens: Optional[Dict[str, int]] = None,
-        reuses_kv: bool = False,
-        commit_unfinished: bool = False,
-    ):
-        """Charge one admitted request against the prefill budgets.
-
-        A chunk's unfinished rest (``unfinished_input_len``, then
-        ``deferred_max_new_tokens``) goes to the KV budget; compute takes the chunk.
-
-        The compute budgets (`rem_chunk_tokens`, `rem_input_tokens`,
-        `rem_block_tokens`) take the rows the step runs: the extend, plus
-        `replay_len` cached tokens that encoder replay recomputes. The KV
-        budgets take only the page-ceiled extend. Exact-chunk-fill bills the
-        compute budgets the raw extend instead, all alike, so none runs out
-        first with rounding slack unspent. An extend that ``reuses_kv`` rows it
-        holds takes compute alone.
-        """
-        # TODO(lsyin): check this workaround logic, which only ensures the prefill will not out of memory, and may be too conservative
-        raw_extend_input_len = extend_input_len
-        rounded_extend_input_len = self.ceil_paged_tokens(extend_input_len)
+    ) -> None:
+        """Reserve the selected KV write. Replay needs compute alone, as
+        does a block whose fixed-pool rows are already resident."""
         compute_charge = (
-            raw_extend_input_len if self.cuts.exact_fill else rounded_extend_input_len
+            extend_input_len
+            if self.cuts.exact_fill
+            else self.ceil_paged_tokens(extend_input_len)
         ) + replay_len
-        extend_input_len = self._storage_tokens(
-            raw_extend_input_len, prefix_tokens=prefix_len
-        )
-
-        if not reuses_kv or self.memory_budget.prices_by_demand:
-            self.memory_budget.reserve(
-                0 if reuses_kv else extend_input_len,
-                max_new_tokens,
-                # reserve() already charges one page, add the remaining shard pages.
-                extra_tokens=(
-                    request_slot_reserve
-                    + self.per_req_token_overhead
-                    - self.logical_page_size
-                ),
-                # Debit only working/tracking state that still awaits allocation.
-                state_slots=state_slots,
-                request_rows=request_rows,
-                chunk_limit=self.rem_chunk_tokens,
-                is_chunked_continuation=is_chunked_continuation,
-                unfinished_input_len=unfinished_input_len,
-                deferred_max_new_tokens=deferred_max_new_tokens,
-                # Committed as admission priced it: at its chosen limit, with the
-                # prefix before the chunk cached (``prefix_len`` by default).
-                admitted_chunk_limit=admitted_chunk_limit,
-                cached_tokens=prefix_len if cached_tokens is None else cached_tokens,
-                credited_window_tokens=credited_window_tokens,
-                commit_unfinished=commit_unfinished,
-                raw_extend_input_len=0 if reuses_kv else raw_extend_input_len,
-            )
+        if cost is not None:
+            self.memory_budget.reserve(cost)
         self.rem_input_tokens -= compute_charge
 
         if self.rem_block_tokens is not None:
@@ -546,16 +562,12 @@ class PrefillAdder:
 
         # reprocessed_log_* is a subset of log_*; metrics_reporter subtracts it
         # when computing the first-attempt prefix cache hit rate.
-        if is_chunked_continuation:
-            # Earlier chunks already accounted for this prefix; do not log
-            # it again as prefix-cache hits. KV reservation above keeps it.
-            prefix_len = 0
         self.log_hit_tokens += prefix_len
-        self.log_input_tokens += raw_extend_input_len
+        self.log_input_tokens += extend_input_len
         self.log_replay_tokens += replay_len
         if retracted_stain:
             self.reprocessed_log_hit_tokens += prefix_len
-            self.reprocessed_log_input_tokens += raw_extend_input_len
+            self.reprocessed_log_input_tokens += extend_input_len
 
     def _account_prefill_cache_admission(self, req: Req, prefix_len: int) -> None:
         if req.retracted_stain:
@@ -647,15 +659,24 @@ class PrefillAdder:
         """Charge a continuation once, retaining its lock and prior hit count."""
         req.extend_end = req.prefix_len + extend_len
         self._admit(req)
-        self._update_prefill_budget(
-            0,
-            extend_len,
-            max_new_tokens,
-            req.retracted_stain,
-            state_slots=self.memory_budget.request_state_slots(req),
-            request_rows=self.memory_budget.request_rows(req),
-            reuses_kv=reuses_kv,
-        )
+        cost = None
+        if not reuses_kv or self.memory_budget.prices_by_demand:
+            cost = self.memory_budget.price(
+                PrefillWrite(
+                    extend_input_len=0 if reuses_kv else extend_len,
+                    max_new_tokens=max_new_tokens,
+                    storage_tokens=(
+                        self._storage_tokens(extend_len, prefix_tokens=0)
+                        if not reuses_kv and is_cp_sharded_padded()
+                        else None
+                    ),
+                    extra_tokens=self.per_req_token_overhead - self.logical_page_size,
+                    state_slots=self.memory_budget.request_state_slots(req),
+                    request_rows=self.memory_budget.request_rows(req),
+                    chunk_limit=self.rem_chunk_tokens,
+                )
+            )
+        self._update_prefill_budget(0, extend_len, cost, req.retracted_stain)
 
     @property
     def has_chunk_budget(self) -> bool:
@@ -686,6 +707,30 @@ class PrefillAdder:
                 self.chunked_req_waits = True
                 return req
             new_len, chunk_limit = fit
+        rest = len(req.full_untruncated_fill_ids) - req.prefix_len - new_len
+        slot_reserve = self.memory_budget.request_slot_reserve(
+            req, extend_input_len=new_len
+        )
+        cost = self._price_prefill(
+            req,
+            slot_reserve=slot_reserve,
+            prefix_len=req.prefix_len,
+            extend_len=new_len,
+            max_new_tokens=0 if rest else self._admitted_decode_tokens(req),
+            state_slots=self.memory_budget.request_state_slots(req),
+            chunk_limit=chunk_limit,
+            is_chunked=bool(rest),
+            continuation=True,
+            commit_unfinished=rest > 0,
+        )
+        # fit_chunk has already checked everything except a request slot reserve.
+        if (
+            new_len
+            and slot_reserve
+            and not self.memory_budget.can_allocate_prefill(cost)
+        ):
+            self.chunked_req_waits = True
+            return req
         req.extend_end = req.prefix_len + new_len
         if new_len:
             # The continuing chunk must fit. Keep reservation outside assert for -O.
@@ -699,32 +744,8 @@ class PrefillAdder:
             self._admit(req)
         else:
             self.counted_reqs.append(req)
-        rest = len(req.full_untruncated_fill_ids) - req.extend_end
-        decode = self._admitted_decode_tokens(req)
-        self._update_prefill_budget(
-            # Existing prefix padding can supply part of this chunk's KV rows.
-            req.prefix_len if is_cp_sharded_padded() else 0,
-            new_len,
-            0 if rest else decode,
-            req.retracted_stain,
-            state_slots=self.memory_budget.request_state_slots(req),
-            request_rows=self.memory_budget.request_rows(req),
-            request_slot_reserve=self.memory_budget.request_slot_reserve(
-                req, extend_input_len=new_len
-            ),
-            is_chunked_continuation=True,
-            # Its window rows behind the chunk are held, as its shape check
-            # credits them.
-            cached_tokens=req.prefix_len,
-            credited_window_tokens=self.memory_budget.credited_window_tokens(
-                req, req.prefix_len
-            ),
-            unfinished_input_len=rest,
-            deferred_max_new_tokens=decode if rest else 0,
-            admitted_chunk_limit=chunk_limit,
-            # Requests admitted after it must stay off the KV its rest needs.
-            commit_unfinished=rest > 0,
-        )
+        # Earlier chunks have already counted this prefix as a cache hit.
+        self._update_prefill_budget(0, new_len, cost, req.retracted_stain)
         return req if rest else None
 
     def _fit_next_chunk(
@@ -779,33 +800,9 @@ class PrefillAdder:
         )
         if _rem_tokens is None:
             return None
-        truncated = cand_extend_input_len > _rem_tokens
         new_len = self.cuts.continuation_length(_rem_tokens, cand_extend_input_len)
         if new_len <= 0:
             # No progress this pass: wait rather than run an empty chunk.
-            return None
-        request_slot_reserve = self.memory_budget.request_slot_reserve(
-            req, extend_input_len=new_len
-        )
-        # The memory budget chose this chunk (`fit_chunk`); only a request
-        # slot reserve, which it does not see, is checked again.
-        if request_slot_reserve and not self.memory_budget.can_allocate_prefill(
-            state_slots=self.memory_budget.request_state_slots(req),
-            request_rows=self.memory_budget.request_rows(req),
-            paged_input=(
-                self.ceil_paged_tokens(new_len)
-                + self.per_req_token_overhead
-                + request_slot_reserve
-            ),
-            extend_input_len=new_len,
-            max_new_tokens=self._remaining_decode_tokens(req) if not truncated else 0,
-            chunk_limit=self.rem_chunk_tokens,
-            admitted_chunk_limit=_rem_tokens,
-            cached_tokens=req.prefix_len,
-            credited_window_tokens=self.memory_budget.credited_window_tokens(
-                req, req.prefix_len
-            ),
-        ):
             return None
         return new_len, _rem_tokens
 
@@ -981,6 +978,7 @@ class PrefillAdder:
         truncation_align_size: Optional[int],
         *,
         block: Optional[BlockConstraint] = None,
+        match: MatchScope | None = None,
     ) -> PrefillOutcome:
         assert (block is None) == (self.rem_block_tokens is None), (
             "A block constraint and its compute quota must be supplied together"
@@ -1115,14 +1113,13 @@ class PrefillAdder:
                         max_new_tokens = min(
                             req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS
                         )
-                    admission = _PrefillAdmission(
-                        prefix_len,
-                        extend_len,
-                        max_new_tokens,
-                        is_chunked,
-                        prefill_replay_len(req, prefix_len),
-                        admission.chunk_limit,
-                        admission.branch_cut,
+                    admission = msgspec.structs.replace(
+                        admission,
+                        prefix_len=prefix_len,
+                        extend_len=extend_len,
+                        max_new_tokens=max_new_tokens,
+                        is_chunked=is_chunked,
+                        replay_len=prefill_replay_len(req, prefix_len),
                     )
                 elif req.host_loaded_length < promised_host_hit:
                     # No FULL was loaded; recomputation may no longer fit.
@@ -1141,6 +1138,23 @@ class PrefillAdder:
                 req.prefix_len += req.host_loaded_length
                 if self.tree_cache.load_back_is_cache_owned():
                     req.kv.protect_prefix(req.prefix_len)
+                # The transfer may have bound a slot, exposed additional FULL
+                # or changed the placement of the remaining write.
+                admission = msgspec.structs.replace(
+                    admission,
+                    cost=self._price_prefill(
+                        req,
+                        prefix_len=admission.prefix_len,
+                        extend_len=admission.extend_len,
+                        max_new_tokens=0
+                        if admission.is_chunked
+                        else beam_decode_budget(req, admission.max_new_tokens),
+                        state_slots=state_slots,
+                        chunk_limit=admission.chunk_limit,
+                        is_chunked=admission.is_chunked,
+                        commit_unfinished=admission.is_chunked and admission.branch_cut,
+                    ),
+                )
 
             if (
                 self.kv_shard_scratch_spec is not None
@@ -1156,8 +1170,10 @@ class PrefillAdder:
                 ):
                     return _REJECTED[AddReqResult.OTHER]
 
-            self._commit_prefill_admission(req, admission, state_slots)
+            self._commit_prefill_admission(req, admission)
 
+        if match is not None:
+            match.keep()
         return _ADMITTED[self.budget_state()]
 
     def _prefill_charge(
@@ -1289,29 +1305,22 @@ class PrefillAdder:
             max_new_tokens = 0
             tile_tokens = extend_len
 
+        cost = self._price_prefill(
+            req,
+            prefix_len=prefix_len,
+            extend_len=extend_len,
+            max_new_tokens=0 if is_chunked else beam_decode_budget(req, max_new_tokens),
+            state_slots=state_slots,
+            chunk_limit=chunk_tokens_limit,
+            is_chunked=is_chunked,
+            commit_unfinished=is_chunked and branch_cut is not None,
+            host_hit_tokens=host_hit_length,
+            window_host_hit_lengths=window_host_hit_lengths,
+        )
         if (
             block is None
             and self.memory_budget.requires_final_shape_check
-            and not self.memory_budget.can_allocate_prefill(
-                paged_input=(
-                    self.ceil_paged_tokens(host_hit_length + extend_len)
-                    + self.per_req_token_overhead
-                    + self.memory_budget.request_slot_reserve(
-                        req, extend_input_len=extend_len
-                    )
-                ),
-                extend_input_len=extend_len,
-                max_new_tokens=0 if is_chunked else self._remaining_decode_tokens(req),
-                chunk_limit=chunk_limit,
-                state_slots=state_slots,
-                request_rows=self.memory_budget.request_rows(req),
-                window_host_hit_lengths=window_host_hit_lengths,
-                admitted_chunk_limit=chunk_tokens_limit,
-                cached_tokens=prefix_len,
-                credited_window_tokens=self.memory_budget.credited_window_tokens(
-                    req, prefix_len
-                ),
-            )
+            and not self.memory_budget.can_allocate_prefill(cost)
         ):
             return AddReqResult.NO_TOKEN
 
@@ -1319,18 +1328,17 @@ class PrefillAdder:
             return verdict
 
         return _PrefillAdmission(
-            prefix_len,
-            extend_len,
-            max_new_tokens,
-            is_chunked,
-            replay_len,
-            chunk_tokens_limit,
+            cost=cost,
+            prefix_len=prefix_len,
+            extend_len=extend_len,
+            max_new_tokens=max_new_tokens,
+            is_chunked=is_chunked,
+            replay_len=replay_len,
+            chunk_limit=chunk_tokens_limit,
             branch_cut=branch_cut is not None,
         )
 
-    def _commit_prefill_admission(
-        self, req: Req, admission: _PrefillAdmission, state_slots: int
-    ) -> None:
+    def _commit_prefill_admission(self, req: Req, admission: _PrefillAdmission) -> None:
         assert req.prefix_len == admission.prefix_len
         req.extend_end = admission.prefix_len + admission.extend_len
         req.lock = self.tree_cache.lock(req.last_node)
@@ -1340,33 +1348,9 @@ class PrefillAdder:
         self._update_prefill_budget(
             admission.prefix_len,
             admission.extend_len,
-            (
-                0
-                if admission.is_chunked
-                else beam_decode_budget(req, admission.max_new_tokens)
-            ),
+            admission.cost,
             req.retracted_stain,
-            state_slots=state_slots,
-            request_rows=self.memory_budget.request_rows(req),
-            request_slot_reserve=self.memory_budget.request_slot_reserve(
-                req, extend_input_len=admission.extend_len
-            ),
             replay_len=admission.replay_len,
-            credited_window_tokens=self.memory_budget.credited_window_tokens(
-                req, admission.prefix_len
-            ),
-            unfinished_input_len=(
-                len(req.full_untruncated_fill_ids)
-                - admission.prefix_len
-                - admission.extend_len
-                if admission.is_chunked
-                else 0
-            ),
-            deferred_max_new_tokens=(
-                self._admitted_decode_tokens(req) if admission.is_chunked else 0
-            ),
-            admitted_chunk_limit=admission.chunk_limit,
-            commit_unfinished=admission.is_chunked and admission.branch_cut,
         )
         self._account_prefill_cache_admission(req, admission.prefix_len)
 
@@ -1402,8 +1386,7 @@ class PrefillAdder:
             len(req.full_untruncated_fill_ids)
             - req.prefix_len
             + min(req.sampling_params.max_new_tokens, CLIP_MAX_NEW_TOKENS)
-            + self.memory_budget.request_slot_reserve(req)
-            - self.rem_total_tokens
+            - self.memory_budget.remaining_for_preemption(req)
         )
         for running_req in sorted_valid_running_reqs:
             # Priority difference needs to meet the threshold to be preemptible.

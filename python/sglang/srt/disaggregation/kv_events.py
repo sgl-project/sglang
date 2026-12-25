@@ -661,6 +661,27 @@ class _SnapshotCounters:
         )
 
 
+class _Run(msgspec.Struct, array_like=True):
+    """Consecutive blocks of one published store that are still cached."""
+
+    hashes: list[int]
+    parent: Optional[int]
+    # Its msgpack bytes; a cut drops them, the next export makes them again.
+    encoded: Optional[bytes]
+    # One entry per block; None when the store had none.
+    spans: Optional[list]
+    block_size: int
+    lora_id: Optional[int]
+    # As published; medium_key is the plain string the indexes use.
+    medium: Optional[str]
+    medium_key: str
+    cache_salt: Optional[str]
+    lora_name: Optional[str]
+    request_cache_salt: str | None | msgspec.UnsetType
+    # Decoded by a cut, dropped by the next export; None otherwise.
+    tokens: Optional[list] = None
+
+
 class KVCacheShadow:
     """The cache state a subscriber that missed no event would hold, kept as
     the published stores themselves.
@@ -685,10 +706,8 @@ class KVCacheShadow:
     EVENTS_PER_CHUNK = 64
 
     def __init__(self) -> None:
-        # run id -> [hashes, parent, encoded or None, attrs, tokens or None, spans]
-        # attrs: (block_size, lora_id, medium as published, cache_salt,
-        #         lora_name, medium key, request_cache_salt)
-        self._runs: dict[int, list] = {}
+        # run id -> run
+        self._runs: dict[int, _Run] = {}
         # medium key -> block hash -> run id
         self._where: dict[str, dict[int, int]] = {}
         # medium key -> block hash -> run ids of the earlier copies of a block
@@ -744,26 +763,22 @@ class KVCacheShadow:
                         request_cache_salt=event.request_cache_salt,
                     )
                 )
-            attrs = (
-                event.block_size,
-                event.lora_id,
-                event.medium,
-                event.cache_salt,
-                event.lora_name,
-                key,
-                event.request_cache_salt,
-            )
             rid = self._next
             self._next += 1
             self._blocks += n
-            self._runs[rid] = [
-                list(event.block_hashes),
-                event.parent_block_hash,
-                encoded,
-                attrs,
-                None,
-                None if spans is None else list(spans),
-            ]
+            self._runs[rid] = _Run(
+                hashes=list(event.block_hashes),
+                parent=event.parent_block_hash,
+                encoded=encoded,
+                spans=None if spans is None else list(spans),
+                block_size=event.block_size,
+                lora_id=event.lora_id,
+                medium=event.medium,
+                medium_key=key,
+                cache_salt=event.cache_salt,
+                lora_name=event.lora_name,
+                request_cache_salt=event.request_cache_salt,
+            )
             for block_hash in event.block_hashes:
                 old = where.get(block_hash)
                 if old is not None:
@@ -816,29 +831,29 @@ class KVCacheShadow:
     def _drop(self, rid: int, block_hash: int, key: str) -> None:
         """Remove one block from its run; blocks after it become a new run."""
         run = self._runs[rid]
-        hashes, size = run[0], run[3][0]
+        hashes, size = run.hashes, run.block_size
         i = len(hashes) - 1 if hashes[-1] == block_hash else hashes.index(block_hash)
-        if run[4] is None:
-            run[4] = self._dec.decode(run[2])["token_ids"]
-        tokens = run[4]
+        if run.tokens is None:
+            run.tokens = self._dec.decode(run.encoded)["token_ids"]
+        tokens = run.tokens
         if i < len(hashes) - 1:
             rest = self._next
             self._next += 1
-            self._runs[rest] = [
-                hashes[i + 1 :],
-                block_hash,
-                None,
-                run[3],
-                tokens[(i + 1) * size :],
-                None if run[5] is None else run[5][i + 1 :],
-            ]
+            self._runs[rest] = msgspec.structs.replace(
+                run,
+                hashes=hashes[i + 1 :],
+                parent=block_hash,
+                encoded=None,
+                spans=None if run.spans is None else run.spans[i + 1 :],
+                tokens=tokens[(i + 1) * size :],
+            )
             for later in hashes[i + 1 :]:
                 self._move(key=key, block_hash=later, old=rid, new=rest)
         del hashes[i:]
         del tokens[i * size :]
-        if run[5] is not None:
-            del run[5][i:]
-        run[2] = None
+        if run.spans is not None:
+            del run.spans[i:]
+        run.encoded = None
         if not hashes:
             del self._runs[rid]
 
@@ -846,24 +861,23 @@ class KVCacheShadow:
         """The published bytes of run ``rid``; a run that a removal cut is
         encoded again, and keeps the bytes in place of its tokens."""
         run = self._runs[rid]
-        if run[2] is None:
-            size, lora_id, medium, salt, lora_name, _, request_salt = run[3]
-            run[2] = self._pack.encode(
+        if run.encoded is None:
+            run.encoded = self._pack.encode(
                 BlockStored(
-                    block_hashes=run[0],
-                    parent_block_hash=run[1],
-                    token_ids=run[4],
-                    block_size=size,
-                    lora_id=lora_id,
-                    medium=medium,
-                    cache_salt=salt,
-                    lora_name=lora_name,
-                    mm_routing_spans=run[5],
-                    request_cache_salt=request_salt,
+                    block_hashes=run.hashes,
+                    parent_block_hash=run.parent,
+                    token_ids=run.tokens,
+                    block_size=run.block_size,
+                    lora_id=run.lora_id,
+                    medium=run.medium,
+                    cache_salt=run.cache_salt,
+                    lora_name=run.lora_name,
+                    mm_routing_spans=run.spans,
+                    request_cache_salt=run.request_cache_salt,
                 )
             )
-            run[4] = None
-        return run[2]
+            run.tokens = None
+        return run.encoded
 
     def _parent_run(self, parent: Optional[int], key: str) -> Optional[int]:
         if parent is None:
@@ -884,7 +898,7 @@ class KVCacheShadow:
         waiting: dict[int, list[int]] = {}
         out: list[bytes] = []
         for rid, run in self._runs.items():
-            prid = self._parent_run(parent=run[1], key=run[3][5])
+            prid = self._parent_run(parent=run.parent, key=run.medium_key)
             if prid is not None and prid != rid and prid not in emitted:
                 waiting.setdefault(prid, []).append(rid)
                 continue
@@ -939,7 +953,8 @@ class ZmqEventPublisher(EventPublisher):
         that sends cursor instead gets the header alone, without an
         export: the sequence number and id of the stream right now.
     buffer_steps:
-        Number of past batches to keep for replay.
+        Number of past batches to keep for replay;
+        nothing is kept without ``replay_endpoint``.
     hwm:
         ZeroMQ high-water-mark for PUB socket.
     max_queue_size:
@@ -1307,7 +1322,8 @@ class ZmqEventPublisher(EventPublisher):
                 seq_bytes = seq.to_bytes(8, "big")
                 self._pub.send_multipart((self._topic_bytes, seq_bytes, payload))
 
-                self._buffer.append((seq, payload))
+                if self._replay is not None:
+                    self._buffer.append((seq, payload))
                 self._last_seq = seq
                 self._release_export()
                 self._event_queue.task_done()
@@ -1382,7 +1398,12 @@ class ZmqEventPublisher(EventPublisher):
                 break
             del self._waiting_snapshots[client_id]
             self._start_snapshot(client_id=client_id, arrived_at=arrived_at)
-        self._send_pending(what="Snapshot")
+        self._send_pending(
+            what="Snapshot",
+            socket=self._snapshot,
+            pending=self._pending_snapshots,
+            frames_of=self._snapshot_frames,
+        )
 
     def _receive_snapshot_request(self) -> None:
         assert self._snapshot is not None
@@ -1552,7 +1573,12 @@ class ZmqEventPublisher(EventPublisher):
                 logger.warning("Replay request of %r expired waiting", client_id)
                 continue
             self._start_replay(client_id=client_id, start_seq=start_seq)
-        self._send_pending(what="Replay")
+        self._send_pending(
+            what="Replay",
+            socket=self._replay,
+            pending=self._pending_replays,
+            frames_of=self._replay_frames,
+        )
 
     def _replay_frames(self, state: _ReplayState) -> tuple[tuple[bytes, ...], bool]:
         if state.batches:
@@ -1560,20 +1586,18 @@ class ZmqEventPublisher(EventPublisher):
             return (self._topic_bytes, seq.to_bytes(8, "big"), payload), False
         return (b"", self.END_SEQ, b""), True
 
-    def _send_pending(self, what: str) -> None:
+    def _send_pending(
+        self,
+        what: str,
+        socket: zmq.Socket,
+        pending: OrderedDict[bytes, Any],
+        frames_of: Callable[[Any], tuple[tuple[bytes, ...], bool]],
+    ) -> None:
         """Send queued messages to their requesters, up to the send budget.
 
-        ``what`` is ``"Replay"`` or ``"Snapshot"``; it picks the socket, the
-        pending requests and ``frames_of(state)``, which gives the next
-        message of a request and whether it is the last one.
+        ``frames_of(state)`` gives a request's next message and whether it is the last;
+        ``what`` only names the requests in the log.
         """
-        if what == "Replay":
-            socket, pending = self._replay, self._pending_replays
-            frames_of = self._replay_frames
-        else:
-            socket, pending = self._snapshot, self._pending_snapshots
-            frames_of = self._snapshot_frames
-        assert socket is not None
         budget = self.REPLAY_SEND_BUDGET
         for _ in range(len(pending)):
             if budget == 0:
