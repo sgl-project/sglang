@@ -13,6 +13,17 @@ import torch.nn as nn
 from einops import rearrange
 from torch.distributed.tensor import DTensor
 
+from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_GELU,
+    MOVA_FUSED_OPS,
+    can_use_fused_rmsnorm_interleaved_rope,
+    can_use_linear_gelu,
+    can_use_mova_fused_norm,
+    fused_linear_gelu_tanh,
+    fused_rmsnorm_interleaved_rope_,
+    mova_gated_residual_layernorm,
+    mova_mul_add,
+)
 from sglang.multimodal_gen.configs.models.dits.mova_video import MOVAVideoConfig
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.distributed import get_tp_world_size
@@ -154,8 +165,9 @@ class SelfAttention(_MOVAAttention):
             causal=False,
             softmax_scale=None,
         )
+        MOVA_FUSED_OPS.mark(self)
 
-    def forward(self, x, freqs, attn_mask_meta=None):
+    def forward(self, x, freqs, attn_mask_meta=None, cos_sin_cache=None):
         """
         Forward pass for self-attention.
 
@@ -163,6 +175,7 @@ class SelfAttention(_MOVAAttention):
             x: Input tensor [B, S_local, D] - already sharded by SP when SP > 1
             freqs: RoPE frequencies [S_local, 1, head_dim] - should match x's sequence length
             attn_mask_meta: sp_shard tail-pad meta; excludes SP padding from attention
+            cos_sin_cache: Optional FP32 [S_local, head_dim] cos/sin table for fused QK-norm+RoPE
 
         Returns:
             Output tensor [B, S_local, D]
@@ -175,25 +188,56 @@ class SelfAttention(_MOVAAttention):
         k, _ = self.k(x)
         v, _ = self.v(x)
 
-        # RMSNorm over sharded hidden dimension.
-        if self.tp_size > 1:
-            q = tensor_parallel_rms_norm(q, self.norm_q)
-            k = tensor_parallel_rms_norm(k, self.norm_k)
+        b, s, d = q.shape
+        q2d = q.view(b * s, d)
+        k2d = k.view(b * s, d)
+        if (
+            MOVA_FUSED_OPS.is_enabled(self)
+            and self.tp_size == 1
+            and cos_sin_cache is not None
+            and can_use_fused_rmsnorm_interleaved_rope(
+                q2d, self.norm_q.weight, cos_sin_cache, self.head_dim
+            )
+            and can_use_fused_rmsnorm_interleaved_rope(
+                k2d, self.norm_k.weight, cos_sin_cache, self.head_dim
+            )
+        ):
+            fused_rmsnorm_interleaved_rope_(
+                q2d,
+                self.norm_q.weight,
+                cos_sin_cache,
+                self.norm_q.variance_epsilon,
+                self.head_dim,
+            )
+            fused_rmsnorm_interleaved_rope_(
+                k2d,
+                self.norm_k.weight,
+                cos_sin_cache,
+                self.norm_k.variance_epsilon,
+                self.head_dim,
+            )
+            q = q.view(b, s, self.num_heads_per_rank, self.head_dim)
+            k = k.view(b, s, self.num_heads_per_rank, self.head_dim)
+            v = v.view(b, s, self.num_heads_per_rank, self.head_dim)
         else:
-            q = self.norm_q(q)
-            k = self.norm_k(k)
+            # RMSNorm over sharded hidden dimension.
+            if self.tp_size > 1:
+                q = tensor_parallel_rms_norm(q, self.norm_q)
+                k = tensor_parallel_rms_norm(k, self.norm_k)
+            else:
+                q = self.norm_q(q)
+                k = self.norm_k(k)
 
-        b, s, _ = q.shape
-        q = q.view(b, s, self.num_heads_per_rank, self.head_dim)
-        k = k.view(b, s, self.num_heads_per_rank, self.head_dim)
-        v = v.view(b, s, self.num_heads_per_rank, self.head_dim)
+            q = q.view(b, s, self.num_heads_per_rank, self.head_dim)
+            k = k.view(b, s, self.num_heads_per_rank, self.head_dim)
+            v = v.view(b, s, self.num_heads_per_rank, self.head_dim)
 
-        # Apply RoPE
-        q, k = self.rotary_emb(
-            query=q,
-            key=k,
-            complex_freqs=freqs,
-        )
+            # Apply RoPE
+            q, k = self.rotary_emb(
+                query=q,
+                key=k,
+                complex_freqs=freqs,
+            )
 
         # USPAttention expects [B, S_local, H, D] format
         # USPAttention handles SP communication internally; the tail meta keeps
@@ -268,6 +312,34 @@ class CrossAttention(_MOVAAttention):
         return x
 
 
+class _MOVAGELUMLP(MLP):
+    """MLP with quality-gated SM100/SM120 cuBLASLt Linear+GELU(tanh) fusion."""
+
+    def __init__(
+        self,
+        dim: int,
+        ffn_dim: int,
+        quant_config: QuantizationConfig | None = None,
+    ):
+        super().__init__(
+            dim,
+            ffn_dim,
+            output_dim=dim,
+            act_type="gelu_pytorch_tanh",
+            quant_config=quant_config,
+        )
+        FUSED_LINEAR_GELU.mark(self, "fc_in")
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if FUSED_LINEAR_GELU.is_enabled(self) and can_use_linear_gelu(self.fc_in, x):
+            x = fused_linear_gelu_tanh(x, self.fc_in.weight, self.fc_in.bias)
+        else:
+            x, bias = self.fc_in(x)
+            x = self._apply_activation(x, bias)
+        x, _ = self.fc_out(x)
+        return x
+
+
 class MulAdd(nn.Module):
     def forward(self, x, gate, residual):
         return residual + gate * x
@@ -298,20 +370,18 @@ class DiTBlock(nn.Module):
         self.cross_attn_residual_norm = ScaleResidualLayerNormScaleShift(
             dim, eps=eps, elementwise_affine=False, dtype=torch.float32
         )
-        self.ffn = MLP(
+        self.ffn = _MOVAGELUMLP(
             dim,
             ffn_dim,
-            output_dim=dim,
-            act_type="gelu_pytorch_tanh",
             quant_config=quant_config,
         )
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
         self.mlp_residual = MulAdd()
+        MOVA_FUSED_OPS.mark(self)
 
-    def forward(self, x, context, t_mod, freqs, attn_mask_meta=None):
+    def compute_modulations(self, t_mod: torch.Tensor):
         has_seq = len(t_mod.shape) == 4
         chunk_dim = 2 if has_seq else 1
-        # msa: multi-head self-attention  mlp: multi-layer perceptron
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
             self.modulation.to(dtype=t_mod.dtype, device=t_mod.device) + t_mod
         ).chunk(6, dim=chunk_dim)
@@ -324,6 +394,119 @@ class DiTBlock(nn.Module):
                 scale_mlp.squeeze(2),
                 gate_mlp.squeeze(2),
             )
+        return shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp
+
+    def forward_fused(
+        self,
+        x: torch.Tensor,
+        context: torch.Tensor,
+        t_mod: torch.Tensor,
+        freqs: torch.Tensor,
+        *,
+        attn_mask_meta=None,
+        cos_sin_cache: torch.Tensor | None = None,
+        pre_normed_input: torch.Tensor | None = None,
+        mods: tuple[torch.Tensor, ...] | None = None,
+        next_ln: nn.LayerNorm | None = None,
+        next_scale: torch.Tensor | None = None,
+        next_shift: torch.Tensor | None = None,
+        next_ln_eps: float | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            mods if mods is not None else self.compute_modulations(t_mod)
+        )
+        orig_dtype = x.dtype
+        input_x = (
+            pre_normed_input
+            if pre_normed_input is not None
+            else self.norm1(x, shift_msa, scale_msa)
+        )
+        sa_out = self.self_attn(
+            input_x, freqs, attn_mask_meta=attn_mask_meta, cos_sin_cache=cos_sin_cache
+        )
+        if can_use_mova_fused_norm(x, sa_out):
+            norm_x, x = mova_gated_residual_layernorm(
+                x,
+                sa_out,
+                gate_msa,
+                self.self_attn_norm.weight,
+                self.self_attn_norm.bias,
+                None,
+                None,
+                self.self_attn_norm.eps,
+            )
+        else:
+            x = self.mlp_residual(sa_out, gate_msa, x)
+            norm_x = self.self_attn_norm(x)
+
+        cross_output = self.cross_attn(norm_x, context)
+        if can_use_mova_fused_norm(x, cross_output):
+            input_x, x = mova_gated_residual_layernorm(
+                x,
+                cross_output,
+                None,
+                None,
+                None,
+                scale_mlp,
+                shift_mlp,
+                self.cross_attn_residual_norm.eps,
+            )
+        else:
+            input_x, x = self.cross_attn_residual_norm(
+                x, cross_output, 1, shift_mlp, scale_mlp
+            )
+
+        ffn_out = self.ffn(input_x)
+        next_aux: torch.Tensor | None = None
+        if can_use_mova_fused_norm(x, ffn_out):
+            if next_ln is not None:
+                next_aux, x = mova_gated_residual_layernorm(
+                    x,
+                    ffn_out,
+                    gate_mlp,
+                    next_ln.weight,
+                    next_ln.bias,
+                    None,
+                    None,
+                    next_ln.eps,
+                )
+            elif next_scale is not None and next_shift is not None:
+                next_aux, x = mova_gated_residual_layernorm(
+                    x,
+                    ffn_out,
+                    gate_mlp,
+                    None,
+                    None,
+                    next_scale,
+                    next_shift,
+                    next_ln_eps if next_ln_eps is not None else self.norm1.eps,
+                )
+            else:
+                x = mova_mul_add(x, ffn_out, gate_mlp)
+        else:
+            x = self.mlp_residual(ffn_out, gate_mlp, x)
+            if next_ln is not None:
+                next_aux = next_ln(x)
+        x = x.to(orig_dtype)
+        return x, next_aux
+
+    def forward(
+        self, x, context, t_mod, freqs, attn_mask_meta=None, cos_sin_cache=None
+    ):
+        if MOVA_FUSED_OPS.is_enabled(self):
+            out, _ = self.forward_fused(
+                x,
+                context,
+                t_mod,
+                freqs,
+                attn_mask_meta=attn_mask_meta,
+                cos_sin_cache=cos_sin_cache,
+            )
+            return out
+        # msa: multi-head self-attention  mlp: multi-layer perceptron
+        shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
+            self.compute_modulations(t_mod)
+        )
         orig_dtype = x.dtype
         # 1. Self-attention, fuse:
         # - layernorm(x) * (1 + scale_msa) + shift_msa
@@ -489,6 +672,7 @@ class WanModel(CachableDiT, LayerwiseOffloadableModuleMixin):
         self.num_attention_heads = num_heads
         self.num_channels_latents = out_dim
         self.layer_names = ["blocks"]
+        MOVA_FUSED_OPS.mark(self)
         self.__post_init__()
 
     def _init_freqs(self):

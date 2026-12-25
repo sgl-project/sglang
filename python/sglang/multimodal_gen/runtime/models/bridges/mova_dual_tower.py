@@ -9,6 +9,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang.kernels.ops.diffusion import (
+    MOVA_FUSED_OPS,
+    can_use_mova_rmsnorm_neox_rope,
+    mova_rmsnorm_neox_rope_,
+)
 from sglang.multimodal_gen.configs.models.bridges.mova_dual_tower import (
     MOVADualTowerConfig,
 )
@@ -244,6 +249,7 @@ class ConditionalCrossAttention(nn.Module):
             softmax_scale=None,
             is_cross_attention=True,
         )
+        MOVA_FUSED_OPS.mark(self)
 
     def forward(
         self,
@@ -258,34 +264,76 @@ class ConditionalCrossAttention(nn.Module):
         k, _ = self.k(ctx)
         v, _ = self.v(ctx)
 
-        # RMSNorm over sharded hidden dimension
-        if self.tp_size > 1:
-            q = tensor_parallel_rms_norm(q, self.norm_q)
-            k = tensor_parallel_rms_norm(k, self.norm_k)
+        if MOVA_FUSED_OPS.is_enabled(self) and self.tp_size == 1:
+            b, s_q, _ = q.shape
+            s_kv = k.shape[1]
+            if x_freqs is not None and can_use_mova_rmsnorm_neox_rope(
+                q, self.norm_q.weight, x_freqs, self.head_dim
+            ):
+                mova_rmsnorm_neox_rope_(
+                    q,
+                    self.norm_q.weight,
+                    x_freqs,
+                    self.norm_q.variance_epsilon,
+                    self.head_dim,
+                )
+                q = q.view(b, s_q, self.num_heads_per_rank, self.head_dim)
+            else:
+                q = self.norm_q(q).view(b, s_q, self.num_heads_per_rank, self.head_dim)
+                if x_freqs is not None:
+                    q, _ = apply_flashinfer_rope_qk_inplace(
+                        q, q.clone(), x_freqs, is_neox=True
+                    )
+
+            if y_freqs is not None and can_use_mova_rmsnorm_neox_rope(
+                k, self.norm_k.weight, y_freqs, self.head_dim
+            ):
+                mova_rmsnorm_neox_rope_(
+                    k,
+                    self.norm_k.weight,
+                    y_freqs,
+                    self.norm_k.variance_epsilon,
+                    self.head_dim,
+                )
+                k = k.view(b, s_kv, self.num_heads_per_rank, self.head_dim)
+            else:
+                k = self.norm_k(k).view(b, s_kv, self.num_heads_per_rank, self.head_dim)
+                if y_freqs is not None:
+                    k, _ = apply_flashinfer_rope_qk_inplace(
+                        k, k.clone(), y_freqs, is_neox=True
+                    )
+
+            v = v.view(b, s_kv, self.num_heads_per_rank, self.head_dim)
+            x = self.attn(q, k, v).reshape(b, s_q, -1)
         else:
-            q = self.norm_q(q)
-            k = self.norm_k(k)
+            # RMSNorm over sharded hidden dimension
+            if self.tp_size > 1:
+                q = tensor_parallel_rms_norm(q, self.norm_q)
+                k = tensor_parallel_rms_norm(k, self.norm_k)
+            else:
+                q = self.norm_q(q)
+                k = self.norm_k(k)
 
-        if x_freqs is not None:
-            q_view = rearrange(q, "b l (h d) -> b l h d", d=self.head_dim)
-            q_view, _ = apply_flashinfer_rope_qk_inplace(
-                q_view, q_view.clone(), x_freqs, is_neox=True
-            )
-            q = rearrange(q_view, "b l h d -> b l (h d)")
+            if x_freqs is not None:
+                q_view = rearrange(q, "b l (h d) -> b l h d", d=self.head_dim)
+                q_view, _ = apply_flashinfer_rope_qk_inplace(
+                    q_view, q_view.clone(), x_freqs, is_neox=True
+                )
+                q = rearrange(q_view, "b l h d -> b l (h d)")
 
-        if y_freqs is not None:
-            k_view = rearrange(k, "b l (h d) -> b l h d", d=self.head_dim)
-            k_view, _ = apply_flashinfer_rope_qk_inplace(
-                k_view, k_view.clone(), y_freqs, is_neox=True
-            )
-            k = rearrange(k_view, "b l h d -> b l (h d)")
+            if y_freqs is not None:
+                k_view = rearrange(k, "b l (h d) -> b l h d", d=self.head_dim)
+                k_view, _ = apply_flashinfer_rope_qk_inplace(
+                    k_view, k_view.clone(), y_freqs, is_neox=True
+                )
+                k = rearrange(k_view, "b l h d -> b l (h d)")
 
-        q = rearrange(q, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
-        k = rearrange(k, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
-        v = rearrange(v, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
+            q = rearrange(q, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
+            k = rearrange(k, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
+            v = rearrange(v, "b l (h d) -> b l h d", h=self.num_heads_per_rank)
 
-        x = self.attn(q, k, v)
-        x = rearrange(x, "b l h d -> b l (h d)")
+            x = self.attn(q, k, v)
+            x = rearrange(x, "b l h d -> b l (h d)")
         x, _ = self.o(x)
         return x
 
@@ -372,6 +420,7 @@ class ConditionalCrossAttentionBlock(nn.Module):
         x_freqs: Optional[torch.Tensor] = None,
         y_freqs: Optional[torch.Tensor] = None,
         video_grid_size: Optional[Tuple[int, int, int]] = None,
+        y_normed: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if self.pooled_adaln:
             assert video_grid_size is not None, "video_grid_size cannot be None"
@@ -384,7 +433,7 @@ class ConditionalCrossAttentionBlock(nn.Module):
                     align_corners=False,
                 ).permute(0, 2, 1)
             x = self.adaln(x, temb=pooled_y)
-        y = self.y_norm(y)
+        y = y_normed if y_normed is not None else self.y_norm(y)
         return self.inner(x=x, y=y, x_freqs=x_freqs, y_freqs=y_freqs)
 
 
@@ -504,6 +553,7 @@ class DualTowerConditionalBridge(
             "audio_to_video_conditioners",
             "video_to_audio_conditioners",
         ]
+        MOVA_FUSED_OPS.mark(self)
         self.__post_init__()
 
     @torch.no_grad()
@@ -573,7 +623,7 @@ class DualTowerConditionalBridge(
             layer_idx, direction, self.interaction_mapping
         )
 
-    def apply_conditional_control(
+    def compute_conditional_features(
         self,
         layer_idx: int,
         direction: str,
@@ -583,12 +633,13 @@ class DualTowerConditionalBridge(
         y_freqs: Optional[torch.Tensor] = None,
         condition_scale: Optional[float] = None,
         video_grid_size: Optional[Tuple[int, int, int]] = None,
-    ) -> torch.Tensor:
-        """Applies conditional control at the DiT hidden states level."""
+        y_normed: Optional[torch.Tensor] = None,
+    ) -> Tuple[Optional[torch.Tensor], float | torch.Tensor]:
+        """Compute unscaled conditional features and resolved scale for fused residual piping."""
         if not self.controller.should_interact(
             layer_idx, direction, self.interaction_mapping
         ):
-            return primary_hidden_states
+            return None, 1.0
 
         if direction == "a2v":
             conditioner = self.audio_to_video_conditioners[str(layer_idx)]
@@ -603,6 +654,7 @@ class DualTowerConditionalBridge(
             x_freqs=x_freqs,
             y_freqs=y_freqs,
             video_grid_size=video_grid_size,
+            y_normed=y_normed,
         )
 
         if self.trainable_condition_scale and condition_scale is not None:
@@ -614,6 +666,32 @@ class DualTowerConditionalBridge(
             )
 
         scale = condition_scale if condition_scale is not None else self.condition_scale
+        return conditioned_features, scale
+
+    def apply_conditional_control(
+        self,
+        layer_idx: int,
+        direction: str,
+        primary_hidden_states: torch.Tensor,
+        condition_hidden_states: torch.Tensor,
+        x_freqs: Optional[torch.Tensor] = None,
+        y_freqs: Optional[torch.Tensor] = None,
+        condition_scale: Optional[float] = None,
+        video_grid_size: Optional[Tuple[int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Applies conditional control at the DiT hidden states level."""
+        conditioned_features, scale = self.compute_conditional_features(
+            layer_idx=layer_idx,
+            direction=direction,
+            primary_hidden_states=primary_hidden_states,
+            condition_hidden_states=condition_hidden_states,
+            x_freqs=x_freqs,
+            y_freqs=y_freqs,
+            condition_scale=condition_scale,
+            video_grid_size=video_grid_size,
+        )
+        if conditioned_features is None:
+            return primary_hidden_states
 
         primary_hidden_states = primary_hidden_states + conditioned_features * scale
 
