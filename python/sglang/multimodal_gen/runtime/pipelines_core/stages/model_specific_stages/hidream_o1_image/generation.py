@@ -22,6 +22,7 @@ import torchvision.transforms.v2 as transforms
 from PIL import Image
 
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.configs.pipeline_configs.hidream_o1_image import (
     HIDREAM_O1_COND_KEY,
     HIDREAM_O1_NEG_COND_KEY,
@@ -41,7 +42,6 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_tp_group,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import CFGPolicy
 from sglang.multimodal_gen.runtime.managers.forward_context import get_forward_context
 from sglang.multimodal_gen.runtime.models.dits.hidream_o1_image import (
     HiO1CacheBlockAdapter,
