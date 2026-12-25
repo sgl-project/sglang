@@ -5196,6 +5196,7 @@ class Scheduler(
             self.abort_request(
                 AbortReq(
                     rid=req.rid,
+                    exact_match=True,
                     finished_reason=abort_reason and abort_reason.to_json(),
                     abort_message=abort_reason and abort_reason.message,
                 )

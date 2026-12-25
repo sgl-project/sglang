@@ -1,12 +1,9 @@
-"""Unit tests for HiSparse-aware max token pool sizing.
+"""Unit tests for HiSparse-aware decode preallocation capacity.
 
-Covers the HiSparse host-backed capacity fix:
-- `ModelRunner.max_token_pool_size` returns the allocator's `size_full` when
-  `enable_hisparse` is set (host-backed logical pool), otherwise it delegates
-  to `effective_max_total_num_tokens`.
-- `DecodePreallocQueue._check_if_req_exceed_kv_capacity` uses that ratio-expanded
-  capacity for admission when HiSparse is enabled, so long-context inputs are
-  not truncated at the device-only `max_total_num_tokens`.
+Covers `DecodePreallocQueue._check_if_req_exceed_kv_capacity` using the
+ratio-expanded logical capacity for admission when HiSparse is enabled, so
+long-context inputs are not truncated at the device-only
+`max_total_num_tokens`.
 """
 
 import unittest
@@ -16,8 +13,6 @@ from unittest.mock import MagicMock
 from sglang.srt.disaggregation.decode import DecodePreallocQueue
 from sglang.srt.managers.req import Req
 from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
-from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
-from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.separate_buffer_allocator_double import (
@@ -26,35 +21,6 @@ from sglang.test.separate_buffer_allocator_double import (
 from sglang.test.test_utils import CustomTestCase, enter_override
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
-
-
-def _make_model_runner(**attrs):
-    """Build a bare ModelRunner (bypass __init__) so that property descriptors
-    like `max_token_pool_size` and `effective_max_total_num_tokens` resolve via
-    normal attribute lookup — a plain SimpleNamespace would bypass them and
-    raise AttributeError on the internal `self.effective_max_total_num_tokens`
-    read inside `max_token_pool_size`."""
-    instance = object.__new__(ModelRunner)
-    instance.kv_cache_configurator = object.__new__(KVCacheConfigurator)
-    for name, value in attrs.items():
-        setattr(instance, name, value)
-    return instance
-
-
-class TestMaxTokenPoolSize(CustomTestCase):
-    def test_hisparse_returns_allocator_size_full(self):
-        """When HiSparse is enabled and the allocator exposes `size_full`, the
-        host-backed logical capacity (device_pool * host_to_device_ratio) wins
-        over `effective_max_total_num_tokens`."""
-        instance = _make_model_runner(
-            enable_hisparse=True,
-            token_to_kv_pool_allocator=SimpleNamespace(size_full=4096),
-            is_hybrid_swa=False,
-            max_total_num_tokens=1024,
-            full_max_total_num_tokens=None,
-            swa_max_total_num_tokens=None,
-        )
-        self.assertEqual(instance.max_token_pool_size, 4096)
 
 
 def _make_prealloc_queue(

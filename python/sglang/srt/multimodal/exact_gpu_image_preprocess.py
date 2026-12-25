@@ -48,7 +48,9 @@ _FILTERS = {
     InterpolationMode.BILINEAR: "bilinear",
 }
 _MAX_INDEX = 2**31 - 1
-_FAST_PREPROCESS_KWARG_KEYS = frozenset({"return_tensors", "device"})
+_FAST_PREPROCESS_KWARG_KEYS = frozenset(
+    {"return_tensors", "device", "do_rescale", "do_normalize", "temporal_patch_size"}
+)
 _PT_TENSOR_TYPES = (None, "pt", TensorType.PYTORCH)
 _CHW_DATA_FORMATS = (None, ChannelDimension.FIRST, "channels_first")
 _LUT_CACHE_MAX_SIZE = 64
@@ -251,6 +253,33 @@ def _try_fast_cuda_tensor_preprocess(
         image_processor,
         config_signature=config_signature,
     )
+    req_do_rescale = kwargs.get("do_rescale", resolved["do_rescale"])
+    req_do_normalize = kwargs.get("do_normalize", resolved["do_normalize"])
+    req_temporal = kwargs.get("temporal_patch_size", resolved["temporal_patch_size"])
+    if (
+        req_do_rescale != resolved["do_rescale"]
+        or req_do_normalize != resolved["do_normalize"]
+        or req_temporal != resolved["temporal_patch_size"]
+    ):
+        if (
+            isinstance(req_temporal, bool)
+            or not isinstance(req_temporal, int)
+            or req_temporal <= 0
+        ):
+            return None
+        if (
+            req_do_rescale != resolved["do_rescale"]
+            or req_do_normalize != resolved["do_normalize"]
+        ):
+            if req_do_rescale or req_do_normalize:
+                return None
+            lut = None
+        resolved = {
+            **resolved,
+            "do_rescale": req_do_rescale,
+            "do_normalize": req_do_normalize,
+            "temporal_patch_size": req_temporal,
+        }
     if _inexact_reason(images, resolved, reads_size=reads_size) is not None:
         return None
     return _resize_on_gpu(
