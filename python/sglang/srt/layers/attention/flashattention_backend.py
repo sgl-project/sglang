@@ -3987,13 +3987,9 @@ class FlashAttentionBackend(AttentionBackend):
                 seq_lens = self._ring_seq_lens(forward_mode, req_pool_indices, seq_lens)
                 if ragged_verify_layout is not None:
                     padded = ragged_verify_layout.padded_to_bucket(padded_bs=bs)
-                    geometry = build_ragged_target_verify_geometry(
-                        seq_lens=seq_lens, layout=padded
-                    )
-                    metadata.cu_seqlens_q.copy_(geometry.cu_seqlens_q)
-                    # Per-row verify lens; the builder re-derives
-                    # cache_seqlens from them at delta 0.
-                    verify_lens = geometry.cache_seqlens_int32
+                    metadata.cu_seqlens_q.copy_(padded.qo_indptr_device)
+                    # The fused decode metadata kernel already builds cu_seqlens_k.
+                    verify_lens = (seq_lens + padded.verify_lens).to(torch.int32)
                     verify_delta = 0
                 else:
                     verify_lens = seq_lens
