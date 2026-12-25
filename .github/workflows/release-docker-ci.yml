@@ -90,8 +90,7 @@ jobs:
             fi
           fi
 
-          # The toolkit minor may differ from the wheels' (cu130 wheels on a 13.4
-          # toolkit), but not the major.
+          # The toolkit and wheels must share a CUDA major version. Minor versions may differ.
           if [ "cu${CUDA_VERSION%%.*}" != "${CU_VERSION:0:4}" ]; then
             echo "::error::CUDA base image ${CUDA_VERSION} and CU_VERSION ${CU_VERSION} name different CUDA majors."
             exit 1

@@ -253,10 +253,7 @@ def ar_sconv_norm_fusable(
     consuming layer/tail -- it is a pure function of per-forward state."""
     if not is_cuda():
         return False
-    if not (
-        envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get()
-        and envs.SGLANG_OPT_USE_INKLING_FUSED_AR_SCONV_NORM.get()
-    ):
+    if not envs.SGLANG_OPT_USE_INKLING_CUSTOM_AR.get():
         return False
     if get_exec().comm.enable_scattered_sconv:
         # The decode {AR -> sconv -> norm} fusion is full-width; under scattered
@@ -455,7 +452,7 @@ def symm_mem_all_reduce(
         comm is not None
         and not comm.disabled
         and group.world_size in _INKLING_AR_WORLD_SIZES
-        and comm.should_torch_symm_mem_allreduce(input)
+        and comm.fits_buffer(input)
     ):
         n = input.numel()
         num_tokens = input.shape[0] if input.dim() >= 2 else n

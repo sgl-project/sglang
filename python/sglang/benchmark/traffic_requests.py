@@ -18,11 +18,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union
 
 import aiohttp
-import orjson
+import meteorjson
 import requests
 from tqdm.asyncio import tqdm
 
-from sglang.benchmark.utils import parse_custom_headers, remove_prefix
+from sglang.benchmark.utils import parse_custom_headers
 from sglang.srt.constants import ROUTING_KEY_HEADER
 from sglang.srt.environ import envs
 from sglang.srt.utils.auth import admin_auth_headers
@@ -96,7 +96,7 @@ class RequestFuncOutput:
     ttft: float = 0.0  # Time to first token
     tpot: Optional[float] = None  # Time per output token
     itl: List[float] = field(default_factory=list)  # List of inter-token latencies
-    text_chunks: List[str] = field(default_factory=list)
+    text_chunks: List[Union[str, Tuple[str, ...]]] = field(default_factory=list)
     prompt_len: int = 0
     error: str = ""
     output_len: int = 0
@@ -107,11 +107,21 @@ class RequestFuncOutput:
     spec_cap_length: float = 0.0
     spec_block_accept_length: float = 0.0
     spec_cap_lens_histogram: List[int] = field(default_factory=list)
+    # Defaults to True so direct callers (e.g. lora_bench) keep treating
+    # output_len as authoritative; init_new() resets it to False until the
+    # server explicitly reports completion_tokens.
+    output_len_reported: bool = True
+    # Additional generated text segments (e.g. n > 1 extra choices and
+    # tool-call names/arguments) kept separate from generated_text so
+    # multi-turn replay is unchanged while fallback retokenization encodes
+    # each segment independently.
+    extra_generated_texts: List[str] = field(default_factory=list)
 
     @staticmethod
     def init_new(request_func_input: RequestFuncInput):
         output = RequestFuncOutput()
         output.prompt_len = request_func_input.prompt_len
+        output.output_len_reported = False
         return output
 
 
@@ -124,6 +134,28 @@ def get_auth_headers() -> Dict[str, str]:
         if api_key:
             return {"Authorization": f"{api_key}"}
         return {}
+
+
+def get_server_info(base_url: str, timeout: Optional[float] = None) -> dict:
+    """The server's /server_info, requested with the benchmark's API key headers."""
+    response = requests.get(
+        base_url + "/server_info", headers=get_auth_headers(), timeout=timeout
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def server_accept_length(server_info: dict) -> Optional[float]:
+    """Mean speculative accept length over the ranks that report one; behind a PD
+    router, over its decode workers', where speculative decoding runs."""
+    workers = server_info["decode"] if "decode" in server_info else [server_info]
+    lengths = [
+        state["avg_spec_accept_length"]
+        for worker in workers
+        for state in worker.get("internal_states") or []
+        if state.get("avg_spec_accept_length") is not None
+    ]
+    return sum(lengths) / len(lengths) if lengths else None
 
 
 def get_request_headers(args: "TrafficArgs") -> Dict[str, str]:
@@ -140,6 +172,66 @@ def _combine_openai_chat_content(message: Dict[str, Any]) -> str:
     # twice on servers that expose aliases.
     reasoning = message.get("reasoning_content") or message.get("reasoning") or ""
     return reasoning + (message.get("content") or "")
+
+
+def _collect_openai_tool_call_texts(
+    message: Dict[str, Any],
+    choice_idx: int,
+    tool_names: Dict[Tuple[int, int], List[str]],
+    tool_args: Dict[Tuple[int, int], List[str]],
+) -> List[str]:
+    """Collect generated tool-call names/arguments without mutating generated_text."""
+    frame_parts: List[str] = []
+    for pos, tool_call in enumerate(message.get("tool_calls") or ()):
+        if not isinstance(tool_call, dict):
+            continue
+        func = tool_call.get("function")
+        if not isinstance(func, dict):
+            continue
+        tool_idx = tool_call.get("index")
+        key = (choice_idx, pos if tool_idx is None else tool_idx)
+        name = func.get("name")
+        if isinstance(name, str) and name:
+            tool_names.setdefault(key, []).append(name)
+            frame_parts.append(name)
+        arguments = func.get("arguments")
+        if isinstance(arguments, str):
+            if arguments:
+                tool_args.setdefault(key, []).append(arguments)
+                frame_parts.append(arguments)
+        elif arguments is not None:
+            serialized = json.dumps(arguments, ensure_ascii=False)
+            if serialized:
+                tool_args.setdefault(key, []).append(serialized)
+                frame_parts.append(serialized)
+    return frame_parts
+
+
+def _finalize_generated_texts(
+    choice_chunks: Dict[int, List[str]],
+    output: RequestFuncOutput,
+    tool_names: Optional[Dict[Tuple[int, int], List[str]]] = None,
+    tool_args: Optional[Dict[Tuple[int, int], List[str]]] = None,
+) -> None:
+    """Populate generated_text from choice 0 and keep extra segments separate."""
+    output.generated_text = "".join(choice_chunks.get(0, ()))
+    extras: List[str] = []
+    for key, parts in sorted(choice_chunks.items()):
+        if key == 0:
+            continue
+        joined = "".join(parts)
+        if joined:
+            extras.append(joined)
+    if tool_names or tool_args:
+        all_keys = sorted(set(tool_names or ()) | set(tool_args or ()))
+        for key in all_keys:
+            name_str = "".join((tool_names or {}).get(key, ()))
+            if name_str:
+                extras.append(name_str)
+            args_str = "".join((tool_args or {}).get(key, ()))
+            if args_str:
+                extras.append(args_str)
+    output.extra_generated_texts = extras
 
 
 def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
@@ -161,6 +253,47 @@ def wait_for_endpoint(url: str, timeout_sec: int = 60) -> bool:
             print(f"Server did not become ready within {timeout_sec}s timeout.")
             return False
         time.sleep(1)
+
+
+async def _stream_payloads(response: aiohttp.ClientResponse, prefix: bytes = b"data: "):
+    """Each non-empty line of a streamed response body, without its SSE prefix."""
+    async for line in response.content:
+        line = line.strip()
+        if line:
+            yield line[len(prefix) :] if line.startswith(prefix) else line
+
+
+class _TokenTimer:
+    """Fills a streamed request's TTFT and inter-token latencies from the arrival
+    times of the chunks its caller records."""
+
+    def __init__(self, output: RequestFuncOutput, start: float):
+        self.output = output
+        self.start = start
+        self.last_time = start
+
+    def record(
+        self,
+        num_tokens: int = 1,
+        text_chunk: Optional[Union[str, Tuple[str, ...]]] = None,
+    ) -> None:
+        """A chunk carrying num_tokens new tokens arrived now.
+
+        The first chunk sets the TTFT. A later one splits the gap since the last
+        recorded chunk evenly over its tokens, is skipped when it has none, and
+        keeps text_chunk, if given, in text_chunks.
+        """
+        now = time.perf_counter()
+        if self.output.ttft == 0.0:
+            self.output.ttft = now - self.start
+        elif num_tokens == 0:
+            return
+        else:
+            if text_chunk is not None:
+                self.output.text_chunks.append(text_chunk)
+            gap = (now - self.last_time) / num_tokens
+            self.output.itl.extend([gap] * num_tokens)
+        self.last_time = now
 
 
 # trt llm does not support ignore_eos
@@ -190,34 +323,17 @@ async def async_request_trt_llm(
             del payload["end_id"]
         output = RequestFuncOutput.init_new(request_func_input)
 
-        ttft = 0.0
         st = time.perf_counter()
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(url=api_url, json=payload) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
-                            continue
-
-                        chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data:")
-
-                        data = json.loads(chunk)
+                    async for payload_bytes in _stream_payloads(response, b"data:"):
+                        data = json.loads(payload_bytes)
                         output.generated_text += data["text_output"]
-                        timestamp = time.perf_counter()
-                        # First token
-                        if ttft == 0.0:
-                            ttft = timestamp - st
-                            output.ttft = ttft
+                        timer.record()
 
-                        # Decoding phase
-                        else:
-                            output.itl.append(timestamp - most_recent_timestamp)
-
-                        most_recent_timestamp = timestamp
-
-                    output.latency = most_recent_timestamp - st
+                    output.latency = timer.last_time - st
                     output.success = True
                     output.output_len = request_func_input.output_len
 
@@ -274,6 +390,89 @@ def _record_server_prompt_len(data, output):
         output.prompt_len = prompt_tokens
 
 
+def _record_server_output_len(
+    completion_tokens: Optional[int], output: RequestFuncOutput, fallback: int
+) -> int:
+    if completion_tokens is not None:
+        output.output_len_reported = True
+        return completion_tokens
+    return fallback
+
+
+class _StreamingUsageTracker:
+    """Tracks reported completion_tokens across OpenAI streaming chunks.
+
+    With ``continuous_usage_stats=true`` and ``n > 1``, each choice chunk
+    reports that choice's cumulative ``completion_tokens``, whereas a final
+    ``choices=[]`` frame (when ``include_usage=true``) reports the aggregate
+    total across all choices.
+    """
+
+    def __init__(self, output: RequestFuncOutput, fallback: int):
+        self.output = output
+        self.fallback = fallback
+        self._per_choice: Dict[int, int] = {}
+        self._aggregate: Optional[int] = None
+
+    def record(self, data: Dict[str, Any], choices: List[Dict[str, Any]]) -> int:
+        completion_tokens = (data.get("usage") or {}).get("completion_tokens")
+        if completion_tokens is None:
+            return self.output_len
+        self.output.output_len_reported = True
+        if len(choices) == 1:
+            choice_idx = choices[0].get("index")
+            self._per_choice[0 if choice_idx is None else choice_idx] = (
+                completion_tokens
+            )
+            self._aggregate = None
+        else:
+            self._aggregate = completion_tokens
+        return self.output_len
+
+    @property
+    def output_len(self) -> int:
+        if self._aggregate is not None:
+            return self._aggregate
+        if self._per_choice:
+            return sum(self._per_choice.values())
+        return self.fallback
+
+
+def _expected_echo_prefix(payload: Dict[str, Any], choice_index: int) -> str:
+    prompt = payload.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list) and prompt and isinstance(prompt[0], str):
+        n = payload.get("n") or 1
+        prompt_idx = choice_index // n if isinstance(n, int) and n > 0 else 0
+        return prompt[prompt_idx] if prompt_idx < len(prompt) else ""
+    return ""
+
+
+def _strip_echo_prefix(
+    text: str,
+    payload: Dict[str, Any],
+    choice_index: int,
+    remaining_echo: Dict[int, str],
+) -> str:
+    """Strip the echoed prompt prefix per choice when ``echo=true``."""
+    if not text or not payload.get("echo"):
+        return text
+    if choice_index not in remaining_echo:
+        remaining_echo[choice_index] = _expected_echo_prefix(payload, choice_index)
+    remaining = remaining_echo[choice_index]
+    if not remaining:
+        return text
+    if text.startswith(remaining):
+        remaining_echo[choice_index] = ""
+        return text[len(remaining) :]
+    if remaining.startswith(text):
+        remaining_echo[choice_index] = remaining[len(text) :]
+        return ""
+    remaining_echo[choice_index] = ""
+    return text
+
+
 # set ignore_eos True by default
 async def async_request_openai_completions(
     request_func_input: RequestFuncInput,
@@ -325,57 +524,77 @@ async def async_request_openai_completions(
 
         output = RequestFuncOutput.init_new(request_func_input)
 
-        generated_text = ""
+        generated_chunks: Dict[int, List[str]] = {}
         output_len = request_func_input.output_len
-        ttft = 0.0
+        usage_tracker = _StreamingUsageTracker(output, output_len)
+        remaining_echo: Dict[int, str] = {}
         st = time.perf_counter()
         output.start_time = st
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
+                    received_frame = False
+                    async for payload_bytes in _stream_payloads(response):
+                        latency = time.perf_counter() - st
+                        if payload_bytes == b"[DONE]":
+                            continue
+                        data = json.loads(payload_bytes)
+                        _record_server_prompt_len(data, output)
+
+                        if args.cache_report:
+                            _extract_cache_from_sglext(data, output)
+
+                        if data.get("error"):
+                            raise RuntimeError(
+                                f"Error in streaming response: {data['error']}"
+                            )
+
+                        choices = data.get("choices") or []
+                        if choices:
+                            if not all(
+                                isinstance(choice, dict) and "text" in choice
+                                for choice in choices
+                            ):
+                                raise ValueError(
+                                    "Malformed choice in completions response"
+                                )
+                            received_frame = True
+                        elif isinstance(data.get("usage"), dict):
+                            received_frame = True
+                        # A last usage-summary chunk may carry no text or choices.
+                        output_len = usage_tracker.record(data, choices)
+                        if not choices:
                             continue
 
-                        chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
-                        latency = time.perf_counter() - st
-                        if chunk == "[DONE]":
-                            pass
-                        else:
-                            data = json.loads(chunk)
-                            _record_server_prompt_len(data, output)
-
-                            if args.cache_report:
-                                _extract_cache_from_sglext(data, output)
-
-                            # NOTE: Some completion API might have a last
-                            # usage summary response without a token so we
-                            # want to check a token was generated
-                            if data["choices"][0]["text"]:
-                                timestamp = time.perf_counter()
-                                # First token
-                                if ttft == 0.0:
-                                    ttft = time.perf_counter() - st
-                                    output.ttft = ttft
-
-                                # Decoding phase
-                                else:
-                                    output.text_chunks.append(
-                                        data["choices"][0]["text"]
-                                    )
-                                    output.itl.append(timestamp - most_recent_timestamp)
-
-                                most_recent_timestamp = timestamp
-                                generated_text += data["choices"][0]["text"]
-                                output_len = (data.get("usage") or {}).get(
-                                    "completion_tokens", output_len
+                        frame_texts: List[str] = []
+                        for choice in choices:
+                            choice_idx = choice.get("index")
+                            choice_idx = 0 if choice_idx is None else choice_idx
+                            text = _strip_echo_prefix(
+                                choice.get("text") or "",
+                                payload,
+                                choice_idx,
+                                remaining_echo,
+                            )
+                            if text:
+                                frame_texts.append(text)
+                                generated_chunks.setdefault(choice_idx, []).append(text)
+                        if frame_texts:
+                            timer.record(
+                                text_chunk=(
+                                    frame_texts[0]
+                                    if len(frame_texts) == 1
+                                    else tuple(frame_texts)
                                 )
+                            )
 
-                    output.generated_text = generated_text
+                    if not received_frame:
+                        raise RuntimeError("Empty streaming response")
+
+                    _finalize_generated_texts(generated_chunks, output)
                     output.success = True
                     output.latency = latency
                     output.output_len = output_len
@@ -482,32 +701,62 @@ async def async_request_openai_chat_completions(
 
         output = RequestFuncOutput.init_new(request_func_input)
 
-        generated_text = ""
+        generated_chunks: Dict[int, List[str]] = {}
+        tool_names: Dict[Tuple[int, int], List[str]] = {}
+        tool_args: Dict[Tuple[int, int], List[str]] = {}
         output_len = request_func_input.output_len
-        ttft = 0.0
+        usage_tracker = _StreamingUsageTracker(output, output_len)
         st = time.perf_counter()
         output.start_time = st
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    if args.disable_stream:
+                    if not payload.get("stream"):
                         # Non-streaming response
                         response_json = await response.json()
-                        message = response_json["choices"][0]["message"]
-                        output.generated_text = _combine_openai_chat_content(message)
+                        if response_json.get("error"):
+                            raise RuntimeError(
+                                f"Error in response: {response_json['error']}"
+                            )
+                        choices = response_json.get("choices") or []
+                        if not choices or not all(
+                            isinstance(choice, dict)
+                            and isinstance(choice.get("message"), dict)
+                            for choice in choices
+                        ):
+                            raise ValueError(
+                                "Missing or malformed choices in non-streaming chat response"
+                            )
+                        for choice in choices:
+                            choice_idx = choice.get("index")
+                            choice_idx = 0 if choice_idx is None else choice_idx
+                            message = choice.get("message") or {}
+                            content = _combine_openai_chat_content(message)
+                            if content:
+                                generated_chunks.setdefault(choice_idx, []).append(
+                                    content
+                                )
+                            _collect_openai_tool_call_texts(
+                                message, choice_idx, tool_names, tool_args
+                            )
+                        _finalize_generated_texts(
+                            generated_chunks, output, tool_names, tool_args
+                        )
                         output.success = True
                         output.latency = time.perf_counter() - st
                         output.ttft = (
                             output.latency
                         )  # For non-streaming, TTFT = total latency
-                        output.output_len = response_json.get("usage", {}).get(
-                            "completion_tokens", output_len
+                        output.output_len = _record_server_output_len(
+                            (response_json.get("usage") or {}).get("completion_tokens"),
+                            output,
+                            output_len,
                         )
                         _record_server_prompt_len(response_json, output)
-                        _meta_info = response_json["choices"][0].get("meta_info") or {}
+                        _meta_info = choices[0].get("meta_info") or {}
                         output.spec_accept_length = (
                             _meta_info.get("spec_accept_length", 0.0) or 0.0
                         )
@@ -524,54 +773,77 @@ async def async_request_openai_chat_completions(
                             _extract_cache_from_sglext(response_json, output)
                     else:
                         # Streaming response
-                        async for chunk_bytes in response.content:
-                            chunk_bytes = chunk_bytes.strip()
-                            if not chunk_bytes:
+                        received_frame = False
+                        async for payload_bytes in _stream_payloads(response):
+                            latency = time.perf_counter() - st
+                            if payload_bytes == b"[DONE]":
+                                continue
+                            data = json.loads(payload_bytes)
+                            if data.get("error"):
+                                raise RuntimeError(
+                                    f"Error in streaming response: {data['error']}"
+                                )
+                            choices = data.get("choices") or []
+                            if choices:
+                                if not all(
+                                    isinstance(choice, dict)
+                                    and "delta" in choice
+                                    and (
+                                        choice["delta"] is None
+                                        or isinstance(choice["delta"], dict)
+                                    )
+                                    for choice in choices
+                                ):
+                                    raise ValueError(
+                                        "Malformed choice in streaming chat response"
+                                    )
+                                received_frame = True
+                            elif isinstance(data.get("usage"), dict):
+                                received_frame = True
+                            # Check for usage info in final chunks. OpenAI-compatible
+                            # servers may emit usage-only chunks with choices=[].
+                            output_len = usage_tracker.record(data, choices)
+                            _record_server_prompt_len(data, output)
+
+                            if args.cache_report:
+                                _extract_cache_from_sglext(data, output)
+
+                            if not choices:
                                 continue
 
-                            chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
-                            latency = time.perf_counter() - st
-                            if chunk == "[DONE]":
-                                pass
-                            else:
-                                data = json.loads(chunk)
-                                # Check for usage info in final chunks. OpenAI-compatible
-                                # servers may emit usage-only chunks with choices=[].
-                                output_len = (data.get("usage") or {}).get(
-                                    "completion_tokens", output_len
-                                )
-                                _record_server_prompt_len(data, output)
-
-                                if args.cache_report:
-                                    _extract_cache_from_sglext(data, output)
-
-                                choices = data.get("choices") or []
-                                if not choices:
-                                    continue
-
-                                # Reasoning models stream thoughts via
-                                # `reasoning_content`; count them like content.
-                                delta = choices[0].get("delta") or {}
+                            # Reasoning models stream thoughts via
+                            # `reasoning_content`; count them like content.
+                            frame_texts: List[str] = []
+                            for choice in choices:
+                                choice_idx = choice.get("index")
+                                choice_idx = 0 if choice_idx is None else choice_idx
+                                delta = choice.get("delta") or {}
                                 content = _combine_openai_chat_content(delta)
-
                                 if content:
-                                    timestamp = time.perf_counter()
-                                    # First token
-                                    if ttft == 0.0:
-                                        ttft = timestamp - st
-                                        output.ttft = ttft
+                                    frame_texts.append(content)
+                                    generated_chunks.setdefault(choice_idx, []).append(
+                                        content
+                                    )
+                                tool_parts = _collect_openai_tool_call_texts(
+                                    delta, choice_idx, tool_names, tool_args
+                                )
+                                if tool_parts:
+                                    frame_texts.extend(tool_parts)
+                            if frame_texts:
+                                timer.record(
+                                    text_chunk=(
+                                        frame_texts[0]
+                                        if len(frame_texts) == 1
+                                        else tuple(frame_texts)
+                                    )
+                                )
 
-                                    # Decoding phase
-                                    else:
-                                        output.text_chunks.append(content)
-                                        output.itl.append(
-                                            timestamp - most_recent_timestamp
-                                        )
+                        if not received_frame:
+                            raise RuntimeError("Empty streaming response")
 
-                                    most_recent_timestamp = timestamp
-                                    generated_text += content
-
-                        output.generated_text = generated_text
+                        _finalize_generated_texts(
+                            generated_chunks, output, tool_names, tool_args
+                        )
                         output.success = True
                         output.latency = latency
                         output.output_len = output_len
@@ -624,42 +896,24 @@ async def async_request_truss(
         output = RequestFuncOutput.init_new(request_func_input)
 
         generated_text = ""
-        ttft = 0.0
         st = time.perf_counter()
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
-                            continue
-
-                        chunk = remove_prefix(chunk_bytes.decode("utf-8"), "data: ")
+                    async for payload_bytes in _stream_payloads(response):
                         latency = time.perf_counter() - st
-                        if chunk == "[DONE]":
-                            pass
-                        else:
-                            data = json.loads(chunk)
+                        if payload_bytes == b"[DONE]":
+                            continue
+                        data = json.loads(payload_bytes)
 
-                            # NOTE: Some completion API might have a last
-                            # usage summary response without a token so we
-                            # want to check a token was generated
-                            if data["choices"][0]["text"]:
-                                timestamp = time.perf_counter()
-                                # First token
-                                if ttft == 0.0:
-                                    ttft = time.perf_counter() - st
-                                    output.ttft = ttft
-
-                                # Decoding phase
-                                else:
-                                    output.itl.append(timestamp - most_recent_timestamp)
-
-                                most_recent_timestamp = timestamp
-                                generated_text += data["choices"][0]["text"]
+                        # A last usage-summary chunk may carry no text.
+                        text = data["choices"][0]["text"]
+                        if text:
+                            timer.record()
+                            generated_text += text
 
                     output.generated_text = generated_text
                     output.success = True
@@ -723,73 +977,51 @@ async def async_request_sglang_generate(
 
         generated_text = ""
         output_len = request_func_input.output_len
-        ttft = 0.0
         st = time.perf_counter()
         output.start_time = st
-        most_recent_timestamp = st
+        timer = _TokenTimer(output, st)
         last_output_len = 0
         try:
             async with session.post(
                 url=api_url, json=payload, headers=headers
             ) as response:
                 if response.status == 200:
-                    async for chunk_bytes in response.content:
-                        chunk_bytes = chunk_bytes.strip()
-                        if not chunk_bytes:
-                            continue
-
-                        # Cumulative chunks make parsing O(n^2) per request on this
-                        # single asyncio thread; orjson on raw bytes is ~2.2x cheaper.
-                        sse_data = (
-                            chunk_bytes[6:]
-                            if chunk_bytes.startswith(b"data: ")
-                            else chunk_bytes
-                        )
+                    async for payload_bytes in _stream_payloads(response):
                         latency = time.perf_counter() - st
-                        if sse_data == b"[DONE]":
-                            pass
-                        else:
-                            data = orjson.loads(sse_data)
+                        if payload_bytes == b"[DONE]":
+                            continue
+                        # Cumulative chunks make parsing O(n^2) per request on this
+                        # single asyncio thread; meteorjson on raw bytes is ~2.2x cheaper.
+                        data = meteorjson.loads(payload_bytes)
 
-                            _meta_info = data.get("meta_info") or {}
-                            if _meta_info.get("spec_accept_length") is not None:
-                                output.spec_accept_length = _meta_info[
-                                    "spec_accept_length"
-                                ]
+                        _meta_info = data.get("meta_info") or {}
+                        if _meta_info.get("spec_accept_length") is not None:
+                            output.spec_accept_length = _meta_info["spec_accept_length"]
 
-                            # NOTE: Some completion API might have a last
-                            # usage summary response without a token so we
-                            # want to check a token was generated
-                            _record_server_prompt_len(data, output)
+                        _record_server_prompt_len(data, output)
 
-                            if args.cache_report:
-                                _meta = data.get("meta_info") or {}
-                                output.cached_tokens = _meta.get("cached_tokens", 0)
-                                output.cached_tokens_details = _meta.get(
-                                    "cached_tokens_details"
+                        if args.cache_report:
+                            output.cached_tokens = _meta_info.get("cached_tokens", 0)
+                            output.cached_tokens_details = _meta_info.get(
+                                "cached_tokens_details"
+                            )
+
+                        completion_tokens = _meta_info.get("completion_tokens")
+                        if completion_tokens is not None:
+                            output_len = _record_server_output_len(
+                                completion_tokens, output, output_len
+                            )
+                            if completion_tokens > last_output_len:
+                                timer.record(
+                                    num_tokens=completion_tokens - last_output_len
                                 )
+                                last_output_len = completion_tokens
 
-                            if "text" in data and data["text"]:
-                                timestamp = time.perf_counter()
-                                generated_text = data["text"]
-                                output_len = data["meta_info"]["completion_tokens"]
-
-                                # First token
-                                if ttft == 0.0:
-                                    ttft = time.perf_counter() - st
-                                    output.ttft = ttft
-
-                                # Decoding phase
-                                else:
-                                    num_new_tokens = output_len - last_output_len
-                                    if num_new_tokens == 0:
-                                        continue
-                                    chunk_gap = timestamp - most_recent_timestamp
-                                    adjust_itl = chunk_gap / num_new_tokens
-                                    output.itl.extend([adjust_itl] * num_new_tokens)
-
-                                most_recent_timestamp = timestamp
-                                last_output_len = output_len
+                        if data.get("text"):
+                            # Each chunk carries the whole text so far.
+                            generated_text = data["text"]
+                            if completion_tokens is None:
+                                timer.record()
 
                     output.generated_text = generated_text
                     output.success = True
@@ -847,6 +1079,7 @@ async def async_request_openai_embeddings(
                     output.latency = time.perf_counter() - st
                     output.success = True
                     output.output_len = 0
+                    output.output_len_reported = True
                 else:
                     output.error = (
                         (response.reason or "") + ": " + (await response.text())
@@ -860,13 +1093,6 @@ async def async_request_openai_embeddings(
     if pbar:
         pbar.update(1)
     return output
-
-
-async def async_request_gserver(
-    request_func_input: RequestFuncInput,
-    pbar: Optional[tqdm] = None,
-) -> RequestFuncOutput:
-    raise NotImplementedError()
 
 
 async def async_request_profile(
@@ -984,12 +1210,10 @@ ASYNC_REQUEST_FUNCS = {
     "lmdeploy": async_request_openai_completions,
     "lmdeploy-chat": async_request_openai_chat_completions,
     "trt": async_request_trt_llm,
-    "gserver": async_request_gserver,
     "truss": async_request_truss,
 }
 
-# API path appended to the base URL per backend. gserver is special (bare
-# host:port, no path) and is handled separately, so it is not listed here.
+# API path appended to the base URL per backend.
 BACKEND_API_PATHS = {
     "sglang": "/generate",
     "sglang-native": "/generate",

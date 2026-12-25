@@ -345,9 +345,11 @@ class LoraWorkspace:
         compute: Callable[[], _T],
         side: Callable[[], object],
         compute_first: bool = False,
+        current: torch.cuda.Stream | None = None,
     ) -> _T:
         """Enqueue work on two CUDA streams and join on the caller stream."""
-        current = torch.cuda.current_stream(device) if device.type == "cuda" else None
+        if current is None and device.type == "cuda":
+            current = torch.cuda.current_stream(device)
         side_stream = self.side_stream(device) if current is not None else None
         if side_stream == current:
             if compute_first:

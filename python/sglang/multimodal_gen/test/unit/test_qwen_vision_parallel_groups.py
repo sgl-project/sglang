@@ -38,6 +38,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=8),
                 prefix="visual",
                 model_name="Qwen",
+                allow_fa3=True,
             )
         self.assertEqual(module.num_attention_heads_per_partition, 2)
         tp = Mock(all_reduce=Mock(side_effect=lambda x: x * 2))
@@ -104,6 +105,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=8),
                 prefix="visual",
                 model_name="Qwen",
+                allow_fa3=True,
                 replicated=True,
             )
         # every head stays on this rank, whatever the TP width
@@ -149,6 +151,83 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
         tp.all_reduce.assert_not_called()
         attn.all_reduce.assert_not_called()
 
+    def test_qwen25_full_attention_keeps_native_backend(self):
+        from sglang.multimodal_gen.runtime.models.encoders import (
+            qwen2_5vl_vision,
+            qwen_vl_vision,
+        )
+
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=1, attn_dp_size=1)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=0))
+        initialize_dp_attention_flags(server)
+        config = SimpleNamespace(
+            hidden_size=32, num_heads=8, intermediate_size=64, hidden_act="silu"
+        )
+        # Switching even the full-attention layers changes Qwen-Image-Edit output.
+        with (
+            patch.object(qwen_vl_vision, "_vision_qkv_backend") as select,
+            patch.object(qwen_vl_vision, "VisionAttention"),
+            patch.object(qwen2_5vl_vision, "Qwen2_5_VLMLP"),
+        ):
+            qwen2_5vl_vision.Qwen2_5VLVisionBlock(config, layer_idx=7)
+        self.assertIs(select.call_args.kwargs["allow_fa3"], False)
+
+    def test_hopper_fa3_requires_opt_in_and_supported_dtype(self):
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            get_attn_backend,
+            global_force_attn_backend_context_manager,
+        )
+        from sglang.multimodal_gen.runtime.models.encoders import qwen_vl_vision
+        from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+
+        server = ServerArgs(model_path="dummy", device="cpu", tp_size=1, attn_dp_size=1)
+        publish(server, role="test", ranks=SpawnRanks(world_rank=0))
+        kwargs = dict(
+            head_dim=4,
+            local_heads=8,
+            softmax_scale=0.5,
+            prefix="visual",
+            model_name="Qwen",
+        )
+        with global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA):
+            sdpa = get_attn_backend(4, torch.float32)
+        chosen = {}
+        with (
+            patch.object(qwen_vl_vision, "get_attn_backend", return_value=sdpa),
+            patch.object(torch, "get_default_dtype", return_value=torch.bfloat16),
+        ):
+            for hopper in (True, False):
+                with patch.object(
+                    qwen_vl_vision.current_platform, "is_hopper", return_value=hopper
+                ):
+                    for allow_fa3 in (True, False):
+                        chosen[hopper, allow_fa3] = qwen_vl_vision._vision_qkv_backend(
+                            allow_fa3=allow_fa3, **kwargs
+                        )
+                    # an explicitly forced backend still applies to whole-image layers
+                    with global_force_attn_backend_context_manager(
+                        AttentionBackendEnum.TORCH_SDPA
+                    ):
+                        chosen[hopper, "forced"] = qwen_vl_vision._vision_qkv_backend(
+                            allow_fa3=True, **kwargs
+                        )
+                    with patch.object(
+                        torch, "get_default_dtype", return_value=torch.float32
+                    ):
+                        chosen[hopper, "fp32"] = qwen_vl_vision._vision_qkv_backend(
+                            allow_fa3=True, **kwargs
+                        )
+        self.assertEqual(chosen[True, True], "fa3")
+        for key in ((True, False), (False, True), (False, False)):
+            self.assertIsInstance(chosen[key], qwen_vl_vision._PackedVarlenAttention)
+        for hopper in (True, False):
+            self.assertIsInstance(
+                chosen[hopper, "fp32"], qwen_vl_vision._PackedVarlenAttention
+            )
+            self.assertIsInstance(
+                chosen[hopper, "forced"], qwen_vl_vision._PackedVarlenAttention
+            )
+
     def test_sdpa_fallback_reads_strided_qkv(self):
         from sglang.multimodal_gen.runtime.models.encoders import qwen_vl_vision
 
@@ -165,6 +244,7 @@ class TestQwenGenerationParallelGroups(unittest.TestCase):
                 SimpleNamespace(hidden_size=32, num_heads=4),
                 prefix="visual",
                 model_name="Qwen",
+                allow_fa3=True,
             )
         self.assertIsInstance(module.qkv_backend, qwen_vl_vision._StridedSdpaAttention)
         self.assertTrue(module.pass_strided_qkv)
