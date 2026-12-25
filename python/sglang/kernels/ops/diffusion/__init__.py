@@ -349,6 +349,12 @@ _EXPORTS: dict[str, str] = {
     "try_sana_video_linear_attention": "sites.sana_video_linear_attention_site",
     "SANA_VIDEO2_SOFTMAX_ATTENTION": "sites.sana_video2_softmax_attention_site",
     "try_sana_video2_softmax_attention": "sites.sana_video2_softmax_attention_site",
+    "LINGBOT_WORLD_FUSED_OPS": "sites.lingbot_world_fused_site",
+    "can_use_lingbot_frame_norm": "norm.lingbot_world_fused_triton",
+    "can_use_lingbot_qkv_rmsnorm_rope": "norm.lingbot_world_fused_triton",
+    "lingbot_frame_residual_layernorm_scale_shift": "norm.lingbot_world_fused_triton",
+    "lingbot_qkv_rmsnorm_interleaved_rope": "norm.lingbot_world_fused_triton",
+    "lingbot_self_attn_cam_layernorm": "norm.lingbot_world_fused_triton",
     "VIDU_S3_FUSED_OPS": "sites.vidu_s3_fused_site",
     "vidu_refiner_residual_and_norm": "norm.vidu_s3_fused_triton",
     "vidu_dense_rms_affine": "norm.vidu_s3_fused_triton",
@@ -392,6 +398,9 @@ for _symbol in (
     "vidu_dense_rms_affine",
     "vidu_dense_residual_and_norm",
     "vidu_qkv_qk_rmsnorm_rope",
+    "lingbot_frame_residual_layernorm_scale_shift",
+    "lingbot_qkv_rmsnorm_interleaved_rope",
+    "lingbot_self_attn_cam_layernorm",
 ):
     _register(_symbol, KernelBackend.TRITON)
 _register(

@@ -651,6 +651,9 @@ class LingBotWorldCausalDMDDenoisingStage(CausalDMDDenoisingStage):
                 current_timestep=-1,
                 attn_metadata=attn_metadata,
                 forward_batch=batch,
+                quality=getattr(
+                    getattr(batch, "sampling_params", None), "quality", "exact"
+                ),
             ),
         ):
             self.transformer(

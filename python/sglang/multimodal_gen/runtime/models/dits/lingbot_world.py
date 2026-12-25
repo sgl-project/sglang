@@ -17,8 +17,19 @@ from sglang.kernels.ops.attention.flash_attention import (
     flash_attn_varlen_func as _lingbot_fa_varlen,
 )
 from sglang.kernels.ops.diffusion import (
+    FUSED_LINEAR_GELU,
+    LINGBOT_WORLD_FUSED_OPS,
     BitExactFusionGate,
+    can_use_fused_rmsnorm_interleaved_rope,
+    can_use_linear_gelu,
+    can_use_lingbot_frame_norm,
+    can_use_lingbot_qkv_rmsnorm_rope,
     can_use_modulate_scale_shift_cuda,
+    fused_linear_gelu_tanh,
+    fused_rmsnorm_interleaved_rope_,
+    lingbot_frame_residual_layernorm_scale_shift,
+    lingbot_qkv_rmsnorm_interleaved_rope,
+    lingbot_self_attn_cam_layernorm,
     modulate_scale_shift,
     try_fused_fp32_layernorm_bf16,
     try_fused_scaled_residual_bf16,
@@ -332,6 +343,7 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
         cache_start: int | None = None,
         update_cache_only: bool = False,
         complex_freqs: torch.Tensor | None = None,
+        qk_already_roped: bool = False,
     ):
         cos, sin = freqs_cis[:2]
         cos_sin_cache = freqs_cis[2] if len(freqs_cis) > 2 else None
@@ -349,16 +361,19 @@ class LingBotWorldCausalSelfAttention(CausalWanSelfAttention):
                 current_start,
                 cache_start,
             )
-        roped_query, roped_key = self.rotary_emb(
-            query=q,
-            key=k,
-            cos=cos,
-            sin=sin,
-            cos_sin_cache=cos_sin_cache,
-            complex_freqs=complex_freqs,
-        )
-        roped_query = roped_query.type_as(v)
-        roped_key = roped_key.type_as(v)
+        if qk_already_roped:
+            roped_query, roped_key = q, k
+        else:
+            roped_query, roped_key = self.rotary_emb(
+                query=q,
+                key=k,
+                cos=cos,
+                sin=sin,
+                cos_sin_cache=cos_sin_cache,
+                complex_freqs=complex_freqs,
+            )
+            roped_query = roped_query.type_as(v)
+            roped_key = roped_key.type_as(v)
 
         forward_batch = get_forward_context().forward_batch
         seq_splits = None
@@ -648,6 +663,7 @@ class LingBotWorldTransformerBlock(nn.Module):
             prefix=add_prefix("ffn.net", prefix),
             quant_config=quant_config,
         )
+        FUSED_LINEAR_GELU.mark(self.ffn, "fc_in")
         self.mlp_residual = MulAdd()
         self.scale_shift_table = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
         self.cam_conditioner = LingBotWorldCamConditioner(dim)
@@ -753,7 +769,15 @@ class LingBotWorldTransformerBlock(nn.Module):
         norm_hidden_states = norm_hidden_states.to(orig_dtype)
         hidden_states = hidden_states.to(orig_dtype)
 
-        ff_output = self.ffn(norm_hidden_states)
+        if FUSED_LINEAR_GELU.is_enabled(self.ffn) and can_use_linear_gelu(
+            self.ffn.fc_in, norm_hidden_states
+        ):
+            ff_mid = fused_linear_gelu_tanh(
+                norm_hidden_states, self.ffn.fc_in.weight, self.ffn.fc_in.bias
+            )
+            ff_output, _ = self.ffn.fc_out(ff_mid)
+        else:
+            ff_output = self.ffn(norm_hidden_states)
         hidden_states = self.mlp_residual(ff_output, c_gate_msa, hidden_states)
         return hidden_states.to(orig_dtype)
 
@@ -816,6 +840,7 @@ class LingBotWorldTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
                 for i in range(config.num_layers)
             ]
         )
+        LINGBOT_WORLD_FUSED_OPS.mark(self)
         self.norm_out = LayerNormScaleShift(
             inner_dim,
             eps=config.eps,
@@ -1095,6 +1120,8 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
         self._self_residual_gate = BitExactFusionGate(
             "LingBot self-attention residual", per_signature=True
         )
+        FUSED_LINEAR_GELU.mark(self.ffn, "fc_in")
+        LINGBOT_WORLD_FUSED_OPS.mark(self)
 
     def _fp32_norm(
         self,
@@ -1362,6 +1389,265 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
             entries[entry_key] = scale_shift
         return scale_shift
 
+    def _run_ffn(self, x: torch.Tensor) -> torch.Tensor:
+        if FUSED_LINEAR_GELU.is_enabled(self.ffn) and can_use_linear_gelu(
+            self.ffn.fc_in, x
+        ):
+            mid = fused_linear_gelu_tanh(x, self.ffn.fc_in.weight, self.ffn.fc_in.bias)
+            out, _ = self.ffn.fc_out(mid)
+            return out
+        return self.ffn(x)
+
+    def compute_modulations(self, temb: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        e = self.scale_shift_table + temb.float()
+        return e.chunk(6, dim=2)
+
+    def _project_qkv_and_norm_rope(
+        self,
+        norm_hidden_states: torch.Tensor,
+        cos_sin_cache: torch.Tensor | None,
+        use_kv_cache: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool]:
+        if (
+            use_kv_cache
+            and not self.tp_rmsnorm
+            and cos_sin_cache is not None
+            and LINGBOT_WORLD_FUSED_OPS.is_enabled(self)
+        ):
+            layers = (self.to_q, self.to_k, self.to_v)
+            lora_active = any(
+                isinstance(layer, BaseLayerWithLoRA) and layer.lora_active
+                for layer in layers
+            )
+            if not lora_active and self.fuse_qkv_projection():
+                packed = self._packed_qkv_params()
+                if packed is None:
+                    self.repack_qkv_projection()
+                    packed = self._packed_qkv_params()
+                qkv = F.linear(norm_hidden_states, *packed)
+                if can_use_lingbot_qkv_rmsnorm_rope(
+                    qkv,
+                    self.norm_q.weight,
+                    self.norm_k.weight,
+                    cos_sin_cache,
+                    self.dim_head,
+                ):
+                    q, k, v = lingbot_qkv_rmsnorm_interleaved_rope(
+                        qkv,
+                        self.norm_q.weight,
+                        self.norm_k.weight,
+                        cos_sin_cache,
+                        self.norm_q.variance_epsilon,
+                        self.dim_head,
+                    )
+                    return q, k, v, True
+                query, key, value = qkv.chunk(3, dim=-1)
+            else:
+                query, _ = self.to_q(norm_hidden_states)
+                key, _ = self.to_k(norm_hidden_states)
+                value, _ = self.to_v(norm_hidden_states)
+
+            b, s, d = query.shape
+            q2d = query.view(b * s, d)
+            k2d = key.view(b * s, d)
+            if can_use_fused_rmsnorm_interleaved_rope(
+                q2d, self.norm_q.weight, cos_sin_cache, self.dim_head
+            ) and can_use_fused_rmsnorm_interleaved_rope(
+                k2d, self.norm_k.weight, cos_sin_cache, self.dim_head
+            ):
+                fused_rmsnorm_interleaved_rope_(
+                    q2d,
+                    self.norm_q.weight,
+                    cos_sin_cache,
+                    self.norm_q.variance_epsilon,
+                    self.dim_head,
+                )
+                fused_rmsnorm_interleaved_rope_(
+                    k2d,
+                    self.norm_k.weight,
+                    cos_sin_cache,
+                    self.norm_k.variance_epsilon,
+                    self.dim_head,
+                )
+                return (
+                    query.view(b, s, self.local_num_heads, self.dim_head),
+                    key.view(b, s, self.local_num_heads, self.dim_head),
+                    value.view(b, s, self.local_num_heads, self.dim_head),
+                    True,
+                )
+            query = self.norm_q(query)
+            key = self.norm_k(key)
+            return (
+                query.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head)),
+                key.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head)),
+                value.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head)),
+                False,
+            )
+
+        query, key, value = self._project_qkv(norm_hidden_states)
+        if self.tp_rmsnorm:
+            query = tensor_parallel_rms_norm(query, self.norm_q)
+            key = tensor_parallel_rms_norm(key, self.norm_k)
+        else:
+            query = self.norm_q(query)
+            key = self.norm_k(key)
+        return (
+            query.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head)),
+            key.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head)),
+            value.squeeze(1).unflatten(2, (self.local_num_heads, self.dim_head)),
+            False,
+        )
+
+    def forward_fused(
+        self,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        temb: torch.Tensor,
+        freqs_cis: tuple[torch.Tensor, ...],
+        block_mask,
+        kv_cache: CausalSelfAttentionKVCache | None = None,
+        crossattn_cache: CrossAttentionKVCache | None = None,
+        current_start: int = 0,
+        cache_start: int | None = None,
+        c2ws_plucker_emb: torch.Tensor | None = None,
+        cam_conditioner_scale_shift: tuple[torch.Tensor, torch.Tensor] | None = None,
+        update_cache_only: bool = False,
+        complex_freqs: torch.Tensor | None = None,
+        *,
+        pre_normed_input: torch.Tensor | None = None,
+        mods: tuple[torch.Tensor, ...] | None = None,
+        next_scale: torch.Tensor | None = None,
+        next_shift: torch.Tensor | None = None,
+        next_eps: float | None = None,
+        return_next_residual: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if hidden_states.dim() == 4:
+            hidden_states = hidden_states.squeeze(1)
+        orig_dtype = hidden_states.dtype
+        shift_msa, scale_msa, gate_msa, c_shift_msa, c_scale_msa, c_gate_msa = (
+            mods if mods is not None else self.compute_modulations(temb)
+        )
+        num_frames = scale_msa.shape[1]
+        can_fuse = can_use_lingbot_frame_norm(hidden_states, num_frames)
+
+        if pre_normed_input is not None:
+            norm_hidden_states = pre_normed_input
+        elif can_fuse:
+            norm_hidden_states, _ = lingbot_frame_residual_layernorm_scale_shift(
+                hidden_states,
+                None,
+                None,
+                scale_msa,
+                shift_msa,
+                self.norm1.eps,
+                return_residual=False,
+            )
+        else:
+            norm_hidden_states = self._fp32_norm(hidden_states, scale_msa, shift_msa)
+
+        cos_sin_cache = freqs_cis[2] if len(freqs_cis) > 2 else None
+        query, key, value, qk_roped = self._project_qkv_and_norm_rope(
+            norm_hidden_states, cos_sin_cache, kv_cache is not None
+        )
+
+        attn_output = self.attn1(
+            query,
+            key,
+            value,
+            freqs_cis,
+            block_mask,
+            kv_cache,
+            current_start,
+            cache_start,
+            update_cache_only=update_cache_only,
+            complex_freqs=complex_freqs,
+            qk_already_roped=qk_roped,
+        )
+        if update_cache_only:
+            return hidden_states, None
+        attn_output = attn_output.flatten(2)
+        attn_output, _ = self.to_out(attn_output)
+        attn_output = attn_output.squeeze(1)
+
+        if c2ws_plucker_emb is not None:
+            if c2ws_plucker_emb.shape != hidden_states.shape:
+                raise ValueError(
+                    "c2ws_plucker_emb shape must match hidden_states shape, "
+                    f"got {tuple(c2ws_plucker_emb.shape)} vs {tuple(hidden_states.shape)}"
+                )
+            cam_ss = (
+                cam_conditioner_scale_shift
+                if cam_conditioner_scale_shift is not None
+                else self._cam_conditioner_scale_shift(c2ws_plucker_emb)
+            )
+            cam_scale, cam_shift = cam_ss
+        else:
+            cam_scale, cam_shift = None, None
+
+        sa_norm = self.self_attn_residual_norm.norm
+        if can_fuse and sa_norm.weight is not None and sa_norm.bias is not None:
+            norm_hidden_states, hidden_states = lingbot_self_attn_cam_layernorm(
+                hidden_states,
+                attn_output,
+                gate_msa,
+                cam_scale,
+                cam_shift,
+                sa_norm.weight,
+                sa_norm.bias,
+                sa_norm.eps,
+            )
+        else:
+            hidden_states = self._self_attn_residual(
+                hidden_states, attn_output, gate_msa
+            )
+            hidden_states = self.cam_conditioner(
+                hidden_states.to(orig_dtype),
+                c2ws_plucker_emb,
+                (cam_scale, cam_shift) if cam_scale is not None else None,
+            )
+            norm_hidden_states = self._fp32_norm(hidden_states).to(orig_dtype)
+
+        attn_output = self._cross_attn_with_cache(
+            norm_hidden_states, encoder_hidden_states, crossattn_cache
+        )
+        if can_fuse:
+            norm_hidden_states, hidden_states = (
+                lingbot_frame_residual_layernorm_scale_shift(
+                    hidden_states,
+                    attn_output,
+                    None,
+                    c_scale_msa,
+                    c_shift_msa,
+                    self.cross_attn_residual_norm.eps,
+                    return_residual=True,
+                )
+            )
+        else:
+            norm_hidden_states, hidden_states = self.cross_attn_residual_norm(
+                hidden_states, attn_output, 1, c_shift_msa, c_scale_msa
+            )
+            norm_hidden_states = norm_hidden_states.to(orig_dtype)
+            hidden_states = hidden_states.to(orig_dtype)
+
+        ff_output = self._run_ffn(norm_hidden_states)
+        next_norm_out: torch.Tensor | None = None
+        if can_fuse and next_scale is not None and next_shift is not None:
+            next_norm_out, res_out = lingbot_frame_residual_layernorm_scale_shift(
+                hidden_states,
+                ff_output,
+                c_gate_msa,
+                next_scale,
+                next_shift,
+                next_eps if next_eps is not None else self.norm1.eps,
+                return_residual=return_next_residual,
+            )
+            hidden_states = res_out if res_out is not None else hidden_states
+        else:
+            hidden_states = self.mlp_residual(ff_output, c_gate_msa, hidden_states).to(
+                orig_dtype
+            )
+        return hidden_states, next_norm_out
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1378,6 +1664,23 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
         update_cache_only: bool = False,
         complex_freqs: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if LINGBOT_WORLD_FUSED_OPS.is_enabled(self):
+            out, _ = self.forward_fused(
+                hidden_states,
+                encoder_hidden_states,
+                temb,
+                freqs_cis,
+                block_mask,
+                kv_cache=kv_cache,
+                crossattn_cache=crossattn_cache,
+                current_start=current_start,
+                cache_start=cache_start,
+                c2ws_plucker_emb=c2ws_plucker_emb,
+                cam_conditioner_scale_shift=cam_conditioner_scale_shift,
+                update_cache_only=update_cache_only,
+                complex_freqs=complex_freqs,
+            )
+            return out
         if hidden_states.dim() == 4:
             hidden_states = hidden_states.squeeze(1)
         orig_dtype = hidden_states.dtype
@@ -1435,7 +1738,7 @@ class CausalLingBotWorldTransformerBlock(CausalWanTransformerBlock):
         norm_hidden_states, hidden_states = self.cross_attn_residual_norm(
             hidden_states, attn_output, 1, c_shift_msa, c_scale_msa
         )
-        ff_output = self.ffn(norm_hidden_states.to(orig_dtype))
+        ff_output = self._run_ffn(norm_hidden_states.to(orig_dtype))
         hidden_states = self.mlp_residual(
             ff_output, c_gate_msa, hidden_states.to(orig_dtype)
         )
@@ -1494,6 +1797,7 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
                 for i in range(config.num_layers)
             ]
         )
+        LINGBOT_WORLD_FUSED_OPS.mark(self)
 
     def post_load_weights(self) -> None:
         super().post_load_weights()
@@ -1897,37 +2201,120 @@ class CausalLingBotWorldTransformer3DModel(CausalWanTransformer3DModel):
         cam_conditioner_scale_shifts = self._prepare_cam_conditioner_scale_shifts(
             c2ws_plucker_emb, forward_batch
         )
-        # Built once per forward, not per block; forward_cuda ignores it.
-        complex_freqs = torch.complex(freqs_cis[0], freqs_cis[1]).unsqueeze(-2)
+        num_blocks = len(self.blocks)
+        use_fused_pipe = (
+            LINGBOT_WORLD_FUSED_OPS.is_enabled(self)
+            and not torch.compiler.is_compiling()
+            and can_use_lingbot_frame_norm(hidden_states, timestep_proj.shape[1])
+        )
+        # Built once per forward when needed; fused CUDA path uses cos_sin_cache directly.
+        if use_fused_pipe and len(freqs_cis) > 2 and freqs_cis[2] is not None:
+            complex_freqs = None
+        else:
+            complex_freqs = torch.complex(freqs_cis[0], freqs_cis[1]).unsqueeze(-2)
 
-        for block_index, block in enumerate(self.blocks):
-            hidden_states = block(
-                hidden_states,
-                encoder_hidden_states,
-                timestep_proj,
-                freqs_cis,
-                block_mask=self.block_mask,
-                kv_cache=kv_cache[block_index],
-                crossattn_cache=crossattn_cache[block_index],
-                current_start=current_start,
-                cache_start=cache_start,
-                c2ws_plucker_emb=c2ws_plucker_emb,
-                cam_conditioner_scale_shift=(
-                    None
-                    if cam_conditioner_scale_shifts is None
-                    else cam_conditioner_scale_shifts[block_index]
-                ),
-                update_cache_only=skip_final_projection
-                and block_index == len(self.blocks) - 1,
-                complex_freqs=complex_freqs,
-            )
+        if not use_fused_pipe:
+            for block_index, block in enumerate(self.blocks):
+                hidden_states = block(
+                    hidden_states,
+                    encoder_hidden_states,
+                    timestep_proj,
+                    freqs_cis,
+                    block_mask=self.block_mask,
+                    kv_cache=kv_cache[block_index],
+                    crossattn_cache=crossattn_cache[block_index],
+                    current_start=current_start,
+                    cache_start=cache_start,
+                    c2ws_plucker_emb=c2ws_plucker_emb,
+                    cam_conditioner_scale_shift=(
+                        None
+                        if cam_conditioner_scale_shifts is None
+                        else cam_conditioner_scale_shifts[block_index]
+                    ),
+                    update_cache_only=skip_final_projection
+                    and block_index == num_blocks - 1,
+                    complex_freqs=complex_freqs,
+                )
 
-        if skip_final_projection:
-            return hidden_states
+            if skip_final_projection:
+                return hidden_states
 
-        temb = temb.unflatten(dim=0, sizes=timestep.shape).unsqueeze(2)
-        shift, scale = (self.scale_shift_table.unsqueeze(1) + temb).chunk(2, dim=2)
-        hidden_states = self.norm_out(hidden_states, shift, scale)
+            temb = temb.unflatten(dim=0, sizes=timestep.shape).unsqueeze(2)
+            shift, scale = (self.scale_shift_table.unsqueeze(1) + temb).chunk(2, dim=2)
+            hidden_states = self.norm_out(hidden_states, shift, scale)
+        else:
+            out_shift: torch.Tensor | None = None
+            out_scale: torch.Tensor | None = None
+            if not skip_final_projection:
+                temb_4d = temb.unflatten(dim=0, sizes=timestep.shape).unsqueeze(2)
+                out_shift, out_scale = (
+                    self.scale_shift_table.unsqueeze(1) + temb_4d.float()
+                ).chunk(2, dim=2)
+
+            next_normed: torch.Tensor | None = None
+            next_mods: tuple[torch.Tensor, ...] | None = None
+            for block_index, block in enumerate(self.blocks):
+                cur_mods = (
+                    next_mods
+                    if next_mods is not None
+                    else block.compute_modulations(timestep_proj)
+                )
+                cur_normed = next_normed
+                next_mods = None
+                next_normed = None
+
+                is_last = block_index == num_blocks - 1
+                upd_only = skip_final_projection and is_last
+
+                if not is_last:
+                    next_block = self.blocks[block_index + 1]
+                    next_mods = next_block.compute_modulations(timestep_proj)
+                    n_shift = next_mods[0]
+                    n_scale = next_mods[1]
+                    n_eps = next_block.norm1.eps
+                    ret_res = True
+                elif not skip_final_projection:
+                    n_shift = out_shift
+                    n_scale = out_scale
+                    n_eps = self.norm_out.eps
+                    ret_res = False
+                else:
+                    n_shift = None
+                    n_scale = None
+                    n_eps = None
+                    ret_res = True
+
+                hidden_states, next_normed = block.forward_fused(
+                    hidden_states,
+                    encoder_hidden_states,
+                    timestep_proj,
+                    freqs_cis,
+                    block_mask=self.block_mask,
+                    kv_cache=kv_cache[block_index],
+                    crossattn_cache=crossattn_cache[block_index],
+                    current_start=current_start,
+                    cache_start=cache_start,
+                    c2ws_plucker_emb=c2ws_plucker_emb,
+                    cam_conditioner_scale_shift=(
+                        None
+                        if cam_conditioner_scale_shifts is None
+                        else cam_conditioner_scale_shifts[block_index]
+                    ),
+                    update_cache_only=upd_only,
+                    complex_freqs=complex_freqs,
+                    pre_normed_input=cur_normed,
+                    mods=cur_mods,
+                    next_scale=n_scale,
+                    next_shift=n_shift,
+                    next_eps=n_eps,
+                    return_next_residual=ret_res,
+                )
+
+            if skip_final_projection:
+                return hidden_states
+
+            assert next_normed is not None
+            hidden_states = next_normed
         hidden_states = self.proj_out(hidden_states)
         if sequence_shard_enabled:
             hidden_states = _sequence_all_gather_varlen(
