@@ -267,17 +267,10 @@ and NPU lanes in an [application trace](/docs/hardware-platforms/ascend-npus/opt
 Execution is host-bound when the NPU waits for the CPU to submit the next
 task. Rule out device dependencies and explicit synchronizations first.
 
-The timeline below comes from a separate application-level `msprof` capture
-of 12 Ascend C `add_custom` tasks on one stream. Each bar starts at
-`Task Start Time(us)` relative to the first task and spans
-`Task Duration(us)` from `op_summary_*.csv`.
-
-![Twelve vector add tasks on one stream, with gaps of 10.68 and 18.46 microseconds after tasks 5 and 10.](/images/ascend-msprof-timeline.png)
-
-The largest gap starts when task 10 ends at 73.059 µs. Task 11 starts at
-91.518 µs. Check the host timeline over those 18.459 µs. If the CPU already
-submitted task 11, investigate stream dependencies. If it submitted the
-task late, inspect the submitting thread for blocking calls or CPU contention.
+For two consecutive tasks on the same stream, compare the end of the first
+task with the start of the next. Check when the CPU submitted the second
+task. If it was already queued, investigate stream dependencies. If the CPU
+submitted it late, look for blocking calls or CPU contention on the host.
 
 If the submitting thread is frequently descheduled, test CPU affinity on
 Linux. Choose idle CPUs allowed by your process and local to the NPU's NUMA
