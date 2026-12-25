@@ -325,7 +325,8 @@ class TestDualGemm(CustomTestCase):
                     )
 
     def test_quack_swiglu_prefill_skips_non_extend_modes(self):
-        """A batch above the token gate takes QuACK only in an EXTEND or MIXED forward."""
+        """A batch above the token gate takes QuACK only in a mode the prefill CUDA graph
+        runner replays (EXTEND, MIXED, DRAFT_EXTEND_V2, DLLM_EXTEND)."""
 
         with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
@@ -339,7 +340,6 @@ class TestDualGemm(CustomTestCase):
                 ForwardMode.DECODE,
                 ForwardMode.TARGET_VERIFY,
                 ForwardMode.IDLE,
-                ForwardMode.DLLM_EXTEND,
             ):
                 with self.subTest(mode=mode.name), _forward_mode(mode):
                     self.assertFalse(
@@ -355,7 +355,12 @@ class TestDualGemm(CustomTestCase):
                 ):
                     actual = mlp(x)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-            for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            for mode in (
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DRAFT_EXTEND_V2,
+                ForwardMode.DLLM_EXTEND,
+            ):
                 with self.subTest(mode=mode.name), _forward_mode(mode):
                     self.assertTrue(
                         mlp.dual_gemm.select(x, mlp.gate_up_proj) == "prefill"
@@ -389,9 +394,22 @@ class TestDualGemm(CustomTestCase):
                 self.assertEqual(mlp.dual_gemm.select(x, mlp.gate_up_proj), "prefill")
                 self.assertEqual(mlp.dual_gemm.select(x[:16], mlp.gate_up_proj), "mode")
 
-    def test_dp_converted_decode_graph_replay_matches_eager(self):
-        """A CUDA graph captured with a DP-converted decode batch published replays
-        the same kernel the eager forward picks: outputs are bitwise equal."""
+    def test_prefill_graph_modes_match_the_runner(self):
+        """DualGemm and ModelRunner share ForwardMode.is_prefill_cuda_graph; pin its set."""
+        self.assertEqual(
+            {mode for mode in ForwardMode if mode.is_prefill_cuda_graph()},
+            {
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DRAFT_EXTEND_V2,
+                ForwardMode.DLLM_EXTEND,
+            },
+        )
+
+    def test_extend_graph_replay_matches_eager_in_every_replay_mode(self):
+        """A CUDA graph captured as EXTEND (as the prefill graph runner captures) and
+        replayed for a batch in each mode that runner replays gives bitwise the output
+        of the eager forward in that mode: eager picks the kernel the graph holds."""
         with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
 
@@ -403,29 +421,48 @@ class TestDualGemm(CustomTestCase):
                 generator=generator,
             )
 
-        static_x = rand()
-        with (
-            torch.inference_mode(),
-            get_parallel().override(tp_group=object()),
-            _dp_converted_decode_batch(64),
-        ):
-            self.assertEqual(
-                mlp.dual_gemm.select(static_x, mlp.gate_up_proj), "prefill"
+        def relabelled_decode():
+            return get_forward().scoped(
+                forward_batch=SimpleNamespace(
+                    forward_mode=ForwardMode.EXTEND,
+                    logical_forward_mode=ForwardMode.DECODE,
+                )
             )
-            stream = torch.cuda.Stream()
-            stream.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(stream):
-                mlp(static_x)  # compile before capture
-            torch.cuda.current_stream().wait_stream(stream)
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                static_out = mlp(static_x)
-            x = rand()
-            static_x.copy_(x)
-            graph.replay()
-            eager = mlp(x)
-            torch.cuda.synchronize()
-        self.assertTrue(torch.equal(static_out, eager))
+
+        static_x = rand()
+        with torch.inference_mode(), get_parallel().override(tp_group=object()):
+            with _forward_mode(ForwardMode.EXTEND):
+                stream = torch.cuda.Stream()
+                stream.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(stream):
+                    mlp(static_x)  # compile before capture
+                torch.cuda.current_stream().wait_stream(stream)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    static_out = mlp(static_x)
+            replay_modes = [
+                (mode.name, lambda mode=mode: _forward_mode(mode))
+                for mode in (
+                    ForwardMode.EXTEND,
+                    ForwardMode.MIXED,
+                    ForwardMode.DRAFT_EXTEND_V2,
+                    ForwardMode.DLLM_EXTEND,
+                )
+            ] + [
+                ("dp_converted_decode", lambda: _dp_converted_decode_batch(64)),
+                ("dp_relabelled_decode", relabelled_decode),
+            ]
+            for name, published in replay_modes:
+                with self.subTest(name), published():
+                    x = rand()
+                    self.assertEqual(
+                        mlp.dual_gemm.select(x, mlp.gate_up_proj), "prefill"
+                    )
+                    static_x.copy_(x)
+                    graph.replay()
+                    eager = mlp(x)
+                    torch.cuda.synchronize()
+                    self.assertTrue(torch.equal(static_out, eager))
 
     def test_cpu_input_keeps_unfused_path(self):
         """A CPU tensor (the CPU engine on a host with a CUDA GPU) never takes a
