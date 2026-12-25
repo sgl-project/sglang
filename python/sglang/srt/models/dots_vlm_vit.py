@@ -8,6 +8,7 @@ import torch.utils.checkpoint
 from torch.nn import LayerNorm
 from transformers.modeling_utils import PreTrainedModel
 
+from sglang.media_input.vision_grid import vision_position_ids
 from sglang.srt.configs.dots_vlm import DotsVisionConfig
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
@@ -17,7 +18,6 @@ from sglang.srt.layers.attention.vision import (
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
-from sglang.srt.multimodal.vision_grid import vision_position_ids
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
 

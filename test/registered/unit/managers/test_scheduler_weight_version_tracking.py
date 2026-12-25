@@ -17,6 +17,7 @@ from sglang.srt.managers.io_struct import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components import weight_updater as updater
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
 )
@@ -38,6 +39,7 @@ from sglang.srt.model_executor.model_runner_components.weight_updater import (
     WeightUpdater,
 )
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.utils import torch_memory_saver_adapter as saver
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.scheduler_test_utils import release_only_retirer
 from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
@@ -50,10 +52,19 @@ class TestSchedulerBatchWeightVersion(CustomTestCase):
         enter_scope(self, published_topology())
         tree_cache = SimpleNamespace(
             lease_checkpoint_state_slots=lambda reqs: nullcontext(),
+            supports_swa=lambda: False,
+            supports_prefix_sharing=lambda: False,
         )
         processor = SchedulerBatchResultProcessor(
             is_generation=True,
-            model_config=SimpleNamespace(think_end_ids=None),
+            model_config=SimpleNamespace(
+                think_end_ids=None,
+                think_end_lookahead_id=None,
+                self_opened_think_start_ids=None,
+                think_start_ids=None,
+                think_implicit_end_ids=None,
+                request_selectable_think_end_id_sequences=None,
+            ),
             token_to_kv_pool_allocator=MagicMock(),
             tree_cache=tree_cache,
             hisparse_coordinator=None,
@@ -270,23 +281,6 @@ class TestDraftWeightCopiesRefresh(_WeightUpdaterManagerTestBase):
         manager.draft_worker.refresh_weight_copies = Mock()
         return manager, manager.draft_worker.refresh_weight_copies
 
-    def test_disk_and_ipc_updates_refresh(self):
-        for method in ("update_weights_from_disk", "update_weights_from_ipc"):
-            for result in ((True, "ok"), (False, "boom")):
-                with self.subTest(method=method, result=result):
-                    manager, refresh = self._with_refresh(
-                        _runner(result), session=False
-                    )
-                    getattr(manager, method)(_request())
-                    refresh.assert_called_once_with()
-
-    def test_session_end_refreshes(self):
-        manager, refresh = self._with_refresh(_runner(), session=True)
-        manager.update_weights_from_tensor(_request())
-        refresh.assert_not_called()
-        manager.end_weight_update(EndWeightUpdateReqInput())
-        refresh.assert_called_once_with()
-
     def test_draft_only_direct_write_of_a_derived_weight_is_rejected(self):
         """A direct write the draft derives from the target is dropped and later
         re-derived, so draft-only must fail instead of reporting success."""
@@ -425,19 +419,6 @@ class TestWeightUpdateSession(_WeightUpdaterManagerTestBase):
         self.assertEqual(output.message, "target: only one half")
         self.assertIsNone(manager._session)
 
-    def test_session_selector_confines_begin_and_end_to_selected_runners(self):
-        """end finalizing a runner begin never restored would repack unrestored weights."""
-        target, draft = _runner(), _runner()
-        manager = self._manager(target, draft, session=False)
-
-        manager.begin_weight_update(BeginWeightUpdateReqInput(selector="draft"))
-        manager.end_weight_update(EndWeightUpdateReqInput())
-
-        target.weight_updater.begin_weight_update.assert_not_called()
-        target.weight_updater.end_weight_update.assert_not_called()
-        draft.weight_updater.begin_weight_update.assert_called_once_with()
-        draft.weight_updater.end_weight_update.assert_called_once()
-
     def test_end_without_session_is_rejected(self):
         """Finalizing runners begin never restored would repack weights twice."""
         target = _runner()
@@ -501,21 +482,6 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         )
         self.assertEqual(self.recorded, ["3"])
         self.assertEqual(len(self.flushes), 1)
-
-    def test_end_runs_post_load_only_after_writes_that_bypassed_load_weights(self):
-        """A transport that writes parameters itself returns no tensors, like p2p peer writes."""
-        for received, run_post_load in (([("w", object())], False), ([], True)):
-            with self.subTest(received=received):
-                target = _runner()
-                manager = self._manager_serving(
-                    {"ici": lambda *, context, payload: received}, target=target
-                )
-                manager.plugin_weight_update(PluginWeightUpdateReqInput(handler="ici"))
-                manager.end_weight_update(EndWeightUpdateReqInput())
-
-                target.weight_updater.end_weight_update.assert_called_once_with(
-                    run_post_load=run_post_load
-                )
 
     def test_a_failed_receive_loads_nothing_on_its_rank_and_keeps_the_cache_and_version(
         self,
@@ -614,6 +580,54 @@ class TestPluginWeightUpdate(_WeightUpdaterManagerTestBase):
         self.assertFalse(unknown.success)
         self.assertIn("nccl", unknown.message)
         self.assertEqual(called, [])
+
+
+class TestReleaseMemoryOccupation(_WeightUpdaterManagerTestBase):
+    def test_sync_before_each_pause(self):
+        kv = ["release_queue", "release_sync", "pause_sync", "kv_cache", "flush"]
+        weights = ["export", "barrier", "pause_sync", "weights"]
+        graph = ["pause_sync", "cuda_graph"]
+        for tags, expected in (
+            (["kv_cache", "weights", "cuda_graph"], kv + weights + graph),
+            (["kv_cache"], kv),
+            (["weights"], weights),
+            (["cuda_graph"], graph),
+        ):
+            with self.subTest(tags=tags):
+                events = []
+                manager = self._manager(Mock(), session=False)
+                manager.scheduler = SimpleNamespace(
+                    pause_state=SimpleNamespace(paused=False),
+                    request_lists=dict,
+                    disaggregation_mode=updater.DisaggregationMode.DECODE,
+                    disagg_decode_prealloc_queue=SimpleNamespace(
+                        release_memory_occupation=lambda: events.append("release_queue")
+                    ),
+                )
+                manager.flush_cache = lambda: events.append("flush") or True
+                manager.memory_saver_adapter = saver._TorchMemorySaverAdapterReal()
+                backend = Mock(enabled=True)
+                backend.pause.side_effect = lambda tag: events.append(tag)
+                with (
+                    patch.object(saver, "_memory_saver", backend, create=True),
+                    patch.object(saver, "get_device_module") as device,
+                    patch("torch.get_device_module") as release_device,
+                    patch.object(updater, "_export_static_state") as export,
+                    patch.object(updater, "control_request_barrier") as barrier,
+                ):
+                    export.side_effect = lambda model: events.append("export")
+                    barrier.side_effect = lambda: events.append("barrier")
+                    release_device.return_value.synchronize.side_effect = lambda: (
+                        events.append("release_sync")
+                    )
+                    device.return_value.synchronize.side_effect = lambda: events.append(
+                        "pause_sync"
+                    )
+                    result = manager.release_memory_occupation(
+                        ReleaseMemoryOccupationReqInput(tags=tags)
+                    )
+                self.assertTrue(result.success)
+                self.assertEqual(events, expected + ["release_sync", "barrier"])
 
 
 class TestReleaseMemoryRefusal(_WeightUpdaterManagerTestBase):

@@ -8,11 +8,11 @@ from torch.nn import LayerNorm
 from transformers.configuration_utils import PretrainedConfig
 from transformers.modeling_utils import PreTrainedModel
 
+from sglang.media_input.vision_grid import vision_position_ids
 from sglang.srt.layers.activation import SiluAndMul
 from sglang.srt.layers.attention.vision import VisionAttention as SGLVisionAttention
 from sglang.srt.layers.conv import Conv2dLayer
 from sglang.srt.layers.layernorm import RMSNorm
-from sglang.srt.multimodal.vision_grid import vision_position_ids
 
 
 class VisionRotaryEmbedding(nn.Module):

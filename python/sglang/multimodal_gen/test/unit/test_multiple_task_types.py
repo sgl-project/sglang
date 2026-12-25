@@ -175,7 +175,7 @@ def test_batch_signature_separates_tasks():
 
 
 def test_multi_task_warmup_uses_default_without_optional_image(monkeypatch):
-    from sglang.multimodal_gen.runtime import warmup_request_builder as warmup
+    from sglang.multimodal_gen.runtime.warmup import request_builder as warmup
 
     monkeypatch.setattr(
         warmup, "get_model_sampling_defaults", lambda _: SamplingParams()
@@ -493,6 +493,34 @@ def test_http_accepts_max_frame_interpolation_exp(http_client):
     )
     assert response.status_code == 200, response.text
     assert admitted[-1].frame_interpolation_exp == MAX_FRAME_INTERPOLATION_EXP
+
+
+@pytest.mark.parametrize("multipart", [False, True])
+def test_video_transports_forward_profiling_options(
+    http_client, monkeypatch, multipart
+):
+    """multipart form fields used to be dropped when building the request, so
+    profile=true silently produced no trace while the JSON path worked."""
+    monkeypatch.setenv("SGLANG_DIFFUSION_ENABLE_REQUEST_PROFILING", "1")
+    client, admitted, _ = http_client
+    payload = {
+        "prompt": "video",
+        "size": "64x64",
+        "profile": True,
+        "num_profiled_timesteps": 3,
+        "profile_all_stages": True,
+    }
+    if multipart:
+        form = {k: str(v).lower() for k, v in payload.items()}
+        response = client.post(
+            "/v1/videos", files={k: (None, v) for k, v in form.items()}
+        )
+    else:
+        response = client.post("/v1/videos", json=payload)
+    assert response.status_code == 200, response.text
+    assert admitted[-1].profile is True
+    assert admitted[-1].num_profiled_timesteps == 3
+    assert admitted[-1].profile_all_stages is True
 
 
 @pytest.mark.parametrize("multipart", [False, True])

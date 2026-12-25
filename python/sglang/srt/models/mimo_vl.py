@@ -11,6 +11,7 @@ import torch.nn.functional as F
 from einops import rearrange
 from transformers.configuration_utils import PretrainedConfig
 
+from sglang.media_input.vision_grid import vision_position_ids
 from sglang.srt.layers.attention.vision import (
     VisionAttention,
     VisionAttentionMetadata,
@@ -24,7 +25,6 @@ from sglang.srt.models.qwen2_5_vl import (
     Qwen2_5_VisionRotaryEmbedding,
     Qwen2_5_VLMLP,
 )
-from sglang.srt.multimodal.vision_grid import vision_position_ids
 from sglang.srt.runtime_context import get_mm, get_server_args
 
 

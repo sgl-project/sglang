@@ -4,7 +4,7 @@ import unittest
 
 import torch
 
-from sglang.srt.multimodal.vision_grid import (
+from sglang.media_input.vision_grid import (
     compute_cu_seqlens_from_grid_numpy,
     merge_block_positions,
     vision_interpolation_grid,

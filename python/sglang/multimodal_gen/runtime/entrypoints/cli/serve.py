@@ -15,7 +15,7 @@ from sglang.multimodal_gen.runtime.entrypoints.cli.cli_types import CLISubcomman
 from sglang.multimodal_gen.runtime.entrypoints.cli.utils import (
     add_resolved_pipeline_config_cli_args,
 )
-from sglang.multimodal_gen.runtime.launch_server import (
+from sglang.multimodal_gen.runtime.entrypoints.launch_server import (
     dispatch_launch,
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs

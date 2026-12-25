@@ -324,13 +324,16 @@ class MegaMoeTunedForward:
                 )
             import torch.distributed as dist
 
-            if (
-                dist.is_initialized()
-                and self.bootstrap.world_size != dist.get_world_size()
-            ):
-                raise RuntimeError(
-                    "FlashInfer MegaMoE startup tuning currently requires the full WORLD process group"
-                )
+            if dist.is_initialized():
+                group = self.bootstrap.process_group
+                if (
+                    dist.get_world_size(group) != self.bootstrap.world_size
+                    or dist.get_rank(group) != self.bootstrap.rank
+                ):
+                    raise RuntimeError(
+                        "FlashInfer MegaMoE startup tuning requires bootstrap "
+                        "rank/world_size to match its EP process group"
+                    )
             if self._decode_max_tokens_per_rank:
                 _log_decode_workspace_skipped()
             # The startup dummy can be much larger than captured decode batches.
