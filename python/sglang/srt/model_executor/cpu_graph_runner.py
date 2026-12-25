@@ -1034,6 +1034,17 @@ def register_fake_ops(tp_size: int):
         n = mat2.shape[0] * mat2.shape[3] if mat2.ndim == 4 else mat2.shape[0]
         return mat1.new_empty((*mat1.shape[:-1], n), dtype=out_dtype)
 
+    @register_cpu_compile_fake("fp8_scaled_bmm_cpu")
+    def _(
+        mat1,
+        mat2,
+        scales2,
+        block_size,
+        out_dtype,
+        is_vnni=True,
+    ):
+        return mat1.new_empty(mat1.shape[0], mat1.shape[1], mat2.shape[1], dtype=out_dtype)
+
     @register_cpu_compile_fake("mxfp4_scaled_mm_cpu")
     def _(mat1, mat2, scales2, bias, is_vnni):
         sizes = list(mat1.shape)
