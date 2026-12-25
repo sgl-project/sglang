@@ -502,6 +502,10 @@ class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
             def is_cuda(self):
                 return True
 
+            @property
+            def device(self):
+                return torch.device("cuda:0")
+
         class _FakeProxy(CudaIpcTensorTransportProxy):
             def __init__(self, source):
                 self.source = source
@@ -528,7 +532,9 @@ class TestQwenVLCudaIpcMixedTransport(CustomTestCase):
             wrapped_sources.append(tensor)
             return _FakeProxy(tensor)
 
-        transport.cudaipc_mmfeature_pool = SimpleNamespace(wrap_tensor=fake_wrap)
+        transport.cudaipc_mmfeature_pool = SimpleNamespace(
+            wrap_tensor=fake_wrap, fence_for_dispatch=lambda: None
+        )
         processor._feature_transport = transport
 
         hit_cpu_feature = torch.ones((4, 8), dtype=torch.bfloat16)
