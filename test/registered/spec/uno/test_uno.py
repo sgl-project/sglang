@@ -7,7 +7,8 @@ generation contract, short greedy comparisons guard lossless output parity
 with autoregressive decoding, and stochastic requests guard nontrivial TPF for
 both linear and tree sampling on a small, fixed GSM8K sample.
 
-_UnoDecodingMixin is shared with test/registered/e2e/xpu/test_uno_intel_xpu.py.
+_UnoDecodingMixin is shared with test/registered/e2e/xpu/test_uno_intel_xpu.py
+and test/registered/cpu/test_uno_decoding.py.
 """
 
 import os
@@ -269,13 +270,14 @@ class _UnoDecodingMixin:
             if divergence is None or expected_top2 is None:
                 self.assertEqual(actual_ids, expected_ids, message)
                 continue
-            (best_logprob, _), (runner_up_logprob, runner_up) = expected_top2[index][
+            (best_logprob, best), (runner_up_logprob, runner_up) = expected_top2[index][
                 divergence
             ]
-            self.assertEqual(
+            # An exact tie can list AR's own token second.
+            self.assertIn(
                 actual_ids[divergence],
-                runner_up,
-                f"{message}: position {divergence} is not AR's runner-up",
+                (best, runner_up),
+                f"{message}: position {divergence} is not in AR's top 2",
             )
             self.assertLessEqual(
                 best_logprob - runner_up_logprob,
