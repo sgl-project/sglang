@@ -1,30 +1,34 @@
 # SGLang Agent Guidelines
 
 Read this file before planning changes or writing tests in `sgl-project/sglang`.
+Detailed rules live in `.claude/rules/` (loaded automatically by Claude Code;
+other agents should read the matching files below before editing).
 
-## Unit Test Policy
+## Core Defaults
 
-- **Default to no new committed unit test.** Verify changes with existing tests, E2E suites (`/rerun-test`), or a throwaway script outside the repo. "More coverage" is not a reason to add a unit test.
-- **Admit a new unit test only** when it meets one of the four criteria in [`.claude/rules/unit-test-admission.md`](.claude/rules/unit-test-admission.md):
-  1. Bug regression with a concrete failure mechanism (verified red on pre-fix code).
-  2. Non-trivial invariant or consistency check (round-trips, parity, alignment math, protocol semantics).
-  3. Security or trust boundary.
-  4. Repo-wide structural rule with a single enforcement point.
-- **Do not create a new test file per PR by default.** When a new case is justified, add it to an existing test file in the same subsystem. Every new file pays a separate interpreter-import cost in per-commit CPU CI.
-- **Keep `base-a-test-cpu` strictly hardware-agnostic.** Never put AMD/ROCm/HIP/AITER/Gluon/Quark, Ascend NPU, Intel XPU, MLU, MUSA, SAIL, or MPS tests in `base-a-test-cpu` (even if they can be mocked on CPU), and never dual-register a file on both `base-a-test-cpu` and a hardware suite. Register hardware-specific tests on their own backend suite.
-- **No fake-runtime or anti-pattern tests.** Do not bypass constructors (`__new__`), write mock-only wiring assertions (`assert_called*`, `call_args*`, echoed mock returns), scan source text/ASTs, inject fake GPU/vendor packages into `sys.modules`, or use `mp.spawn` in CPU CI tests.
+- **Unit tests**: Default to **no new committed unit test**. Verify changes with
+  existing tests, E2E suites (`/rerun-test`), or a throwaway script outside the
+  repo. Do not create a new test file per PR by default, never put hardware- or
+  accelerator-specific logic (AMD/ROCm, NPU, XPU, MLU, MUSA, SAIL, MPS) or fake
+  `sys.modules` package stubs in `base-a-test-cpu`, and avoid `__new__`
+  bypasses, mock-only assertions, source/AST scans, or `mp.spawn` in CPU CI
+  ([unit-test-admission.md](.claude/rules/unit-test-admission.md)).
+- **Python code**: Use `msgspec.Struct` instead of `@dataclass`, avoid defensive
+  `getattr`/`hasattr`, keep `ForwardBatch.init_new` read-only on `ScheduleBatch`,
+  and mutate `ScheduleBatch` direct fields out of place.
+- **Models and evals**: Read the model's `docs/cookbook/` page before serving or
+  benchmarking it, and use `sgl-eval` for accuracy evaluations.
+- **Pre-commit**: Run `pre-commit run --files <changed files>` before pushing.
 
-## Repo Rules and Skills
+## Repo Rules (`.claude/rules/`)
 
-- Core rules (`.claude/rules/`):
-  - [Unit test admission](.claude/rules/unit-test-admission.md)
-  - [General code style](.claude/rules/general-code-style.md) and [Comment style](.claude/rules/comment-style.md)
-  - [Component must-reads](.claude/rules/modify-component-must-read.md) and [Cookbook first](.claude/rules/cookbook-first.md)
-- Skills (`.agents/skills/`, symlinked at `.claude/skills/`):
-  - Writing/registering tests: [`.agents/skills/write-sglang-test/SKILL.md`](.agents/skills/write-sglang-test/SKILL.md)
-  - Running targeted CI tests on a PR: [`.agents/skills/rerun-test/SKILL.md`](.agents/skills/rerun-test/SKILL.md)
-  - Kernel organization and runtime context: [`.agents/skills/kernel-organization/SKILL.md`](.agents/skills/kernel-organization/SKILL.md), [`.agents/skills/sglang-runtime-context/SKILL.md`](.agents/skills/sglang-runtime-context/SKILL.md)
+Read every rule matching the files or task you touch:
 
-## Pre-Commit
+- **Always**: [unit-test-admission.md](.claude/rules/unit-test-admission.md) (whether and how to add unit tests), [modify-component-must-read.md](.claude/rules/modify-component-must-read.md) (mandatory skills before editing speculative, `Scheduler`/`TokenizerManager`/`ModelRunner`, env vars, `rust/sglang-processor`, kernels, or scripted runtime), [cookbook-first.md](.claude/rules/cookbook-first.md) (serving/benchmarking models), [prefer-sgl-eval.md](.claude/rules/prefer-sgl-eval.md) (accuracy evals).
+- **Python (`**/*.py`)**: [general-code-style.md](.claude/rules/general-code-style.md), [no-dataclasses.md](.claude/rules/no-dataclasses.md), [no-getattr-defensive.md](.claude/rules/no-getattr-defensive.md), [forward-batch-init-new-purity.md](.claude/rules/forward-batch-init-new-purity.md), [schedule-batch-out-of-place-mutation.md](.claude/rules/schedule-batch-out-of-place-mutation.md) (`python/sglang/srt/**/*.py`).
+- **Comments (`*.py`, `*.cu`, `*.cuh`, `*.cpp`, `*.h`, `*.rs`)**: [comment-style.md](.claude/rules/comment-style.md).
+- **Kernel benchmarks (`**/bench_*.py`, `benchmark/kernels/**`)**: [kernel-benchmark.md](.claude/rules/kernel-benchmark.md).
 
-Run `pre-commit run --files <changed files>` before pushing. It enforces formatting, registered-test sanity checks, and `scripts/lint/check_test_anti_patterns.py`.
+## Skills (`.agents/skills/`, symlinked at `.claude/skills/`)
+
+Task-specific guides include [`write-sglang-test`](.agents/skills/write-sglang-test/SKILL.md), [`rerun-test`](.agents/skills/rerun-test/SKILL.md), [`kernel-organization`](.agents/skills/kernel-organization/SKILL.md), [`sglang-runtime-context`](.agents/skills/sglang-runtime-context/SKILL.md), and [`ci-workflow-guide`](.agents/skills/ci-workflow-guide/SKILL.md).
