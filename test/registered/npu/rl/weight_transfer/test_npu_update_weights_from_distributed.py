@@ -38,7 +38,6 @@ register_npu_ci(est_time=500, suite="nightly-test-2-npu-a3", nightly=True)
 
 CASE = weights.GLM52_CASE
 MASTER_ADDR = os.environ.get("SGLANG_TEST_HCCL_MASTER_ADDR", "127.0.0.1")
-UPDATE_ROUNDS = 2
 # The default HCCL port is machine-wide; use a private range on shared hosts.
 HCCL_PORT_RANGE = os.environ.setdefault(
     "HCCL_NPU_SOCKET_PORT_RANGE",
@@ -154,14 +153,13 @@ class TestNpuUpdateWeightsFromDistributed(CustomTestCase):
         self.assertEqual(response.status_code, 200, response.text)
         torch.distributed.destroy_process_group(pg)
 
-    def _post_update_async(self, base_url, group_name, *, flattened_bucket=False):
-        manifest = self.flattened_manifest if flattened_bucket else self.manifest
+    def _post_update_async(self, group_name, manifest, *, flattened_bucket=False):
         result = {}
 
         def _run():
             try:
                 response = requests.post(
-                    base_url + "/update_weights_from_distributed",
+                    self.lane_url + "/update_weights_from_distributed",
                     json={
                         "names": [name for name, _, _ in manifest],
                         "dtypes": [dtype for _, dtype, _ in manifest],
@@ -200,22 +198,42 @@ class TestNpuUpdateWeightsFromDistributed(CustomTestCase):
 
     def test_01_hccl_refit(self):
         group_name = "npu_rl_hccl_refit"
+
+        def update(manifest, *, bucket=False, tensor=None):
+            begin_weight_update(self.lane_url)
+            try:
+                thread, result = self._post_update_async(
+                    group_name, manifest, flattened_bucket=bucket
+                )
+                if tensor is None:
+                    self._broadcast_all(pg, flattened_bucket=bucket)
+                else:
+                    torch.distributed.broadcast(tensor, src=0, group=pg)
+                thread.join(timeout=1800)
+            finally:
+                end_weight_update(self.lane_url)
+            self.assertNotIn("error", result, f"update thread failed: {result}")
+            self.assertEqual(result.get("status"), 200, result.get("text"))
+
         pg = self._create_group(self.lane_url, group_name)
         try:
-            for round_idx in range(UPDATE_ROUNDS):
-                begin_weight_update(self.lane_url)
-                try:
-                    thread, result = self._post_update_async(self.lane_url, group_name)
-                    self._broadcast_all(pg)
-                    thread.join(timeout=1800)
-                finally:
-                    end_weight_update(self.lane_url)
+            update(self.manifest)
+            self._assert_reference("HCCL per-tensor refit differs from startup")
 
-                self.assertNotIn("error", result, f"update thread failed: {result}")
-                self.assertEqual(result.get("status"), 200, result.get("text"))
-                self._assert_reference(
-                    f"HCCL refit round {round_idx + 1} did not reproduce startup loading"
-                )
+            # Make a skipped bucket restore observable without another full transfer.
+            suffix = ".mlp.experts.0.gate_proj.weight"
+            expert = next(t for t in self.manifest if t[0].endswith(suffix))
+            weight = load_checkpoint_tensor(self.tensor_index, expert[0])
+            update([expert], tensor=torch.zeros_like(weight, device="npu:1"))
+            changed = logprob_signature(self.lane_url, weights.SIGNATURE_PROMPTS)
+            self.assertNotEqual(
+                [ids for ids, _ in changed],
+                [ids for ids, _ in self.reference],
+                f"zeroing {expert[0]} had no effect",
+            )
+
+            update(self.flattened_manifest, bucket=True)
+            self._assert_reference("HCCL bucket failed to restore the output")
         finally:
             self._destroy_group(self.lane_url, group_name, pg)
 
