@@ -15,8 +15,13 @@ from sglang.kernels.ops.layernorm.hy4_ihc_cluster import (
 )
 from sglang.kernels.ops.layernorm.hy4_ihc_single_pass import hy4_ihc_single_pass
 from sglang.srt.environ import envs
+from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
+
+
+def _use_cuda_kernel(tensor: torch.Tensor) -> bool:
+    return tensor.is_cuda and not is_npu()
 
 
 _HPC_IHC_CAPABILITIES = ((9, 0), (10, 0), (10, 3))
@@ -519,6 +524,11 @@ def fused_hy4_ihc_post(
             (0, hc_mult, hidden_size), dtype=output.dtype, device=output.device
         )
 
+    if not _use_cuda_kernel(output):
+        return (
+            post.float().unsqueeze(-1) * output.float().unsqueeze(1) + residual.float()
+        ).to(output.dtype)
+
     hpc_op = _selected_hpc_ihc_op("fuse_ihc_post", hc_mult, hidden_size, T)
     if hpc_op is not None:
         return hpc_op(output, residual, post)
@@ -821,6 +831,66 @@ def ihc_fuses_out_norm(num_tokens: int, single_pass: bool = False) -> bool:
     return single_pass or num_tokens < _IHC_TOKEN_BLOCKED_MIN_T
 
 
+def _hy4_ihc_post_pre_norm_eager(
+    output: torch.Tensor | None,
+    residual: torch.Tensor,
+    post: torch.Tensor | None,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    magnitude: float,
+    norm_eps: float,
+    hc_eps: float,
+    rms_weight: torch.Tensor,
+    rms_eps: float,
+    out_norm_weight: torch.Tensor | None = None,
+    out_norm_eps: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """PyTorch fallback for non-CUDA devices (NPU/CPU), matching the Triton rounding points."""
+    residual = residual.contiguous()
+    T, hc_mult, hidden_size = residual.shape
+    if T == 0:
+        return (
+            residual,
+            torch.empty((0, hidden_size), dtype=residual.dtype, device=residual.device),
+            torch.empty((0, hc_mult), dtype=torch.float32, device=residual.device),
+        )
+    if output is not None:
+        assert post is not None
+        if out_norm_weight is not None:
+            out_f = output.float()
+            output = (
+                out_f
+                * torch.rsqrt(out_f.square().mean(dim=-1, keepdim=True) + out_norm_eps)
+                * out_norm_weight.float()
+            ).to(residual.dtype)
+        new_residual = (
+            post.float().unsqueeze(-1) * output.float().unsqueeze(1) + residual.float()
+        ).to(residual.dtype)
+    else:
+        new_residual = residual
+
+    flat = new_residual.flatten(1).float()
+    scale = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + norm_eps)
+    gates = torch.nn.functional.linear(flat, hc_fn) * scale
+    pre = torch.sigmoid(gates[..., :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + hc_eps
+    next_post = (
+        magnitude
+        * torch.sigmoid(gates[..., hc_mult:] * hc_scale[1] + hc_base[hc_mult:])
+        + hc_eps
+    )
+    reduced = torch.sum(pre.unsqueeze(-1) * new_residual.float(), dim=1).to(
+        residual.dtype
+    )
+    reduced_f = reduced.float()
+    y = (
+        reduced_f
+        * torch.rsqrt(reduced_f.square().mean(dim=-1, keepdim=True) + rms_eps)
+        * rms_weight.float()
+    ).to(residual.dtype)
+    return new_residual, y, next_post
+
+
 def hy4_ihc_post_pre_norm(
     output: torch.Tensor | None,
     residual: torch.Tensor,
@@ -854,6 +924,23 @@ def hy4_ihc_post_pre_norm(
     block-fp8 linear (see `hy4_ihc_cluster`), or None where the token count took
     another kernel.
     """
+    if not _use_cuda_kernel(residual):
+        result = _hy4_ihc_post_pre_norm_eager(
+            output,
+            residual,
+            post,
+            hc_fn,
+            hc_scale,
+            hc_base,
+            magnitude,
+            norm_eps,
+            hc_eps,
+            rms_weight,
+            rms_eps,
+            out_norm_weight,
+            out_norm_eps,
+        )
+        return (*result, None) if quant else result
     T, hc_mult, hidden_size = residual.shape
     if cluster and 0 < T <= hy4_ihc_cluster_max_tokens(
         hc_mult=hc_mult,
