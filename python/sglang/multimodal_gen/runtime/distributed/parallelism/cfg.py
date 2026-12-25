@@ -135,6 +135,22 @@ def run_cfg_parallel(
     return final
 
 
+def _needs_cond_branch_for_postprocess(batch, pipeline_config) -> bool:
+    """Whether ``_apply_cfg_postprocess`` reads the conditional branch prediction."""
+    from sglang.multimodal_gen.configs.pipeline_configs.base import PipelineConfig
+
+    if batch.cfg_normalization and float(batch.cfg_normalization) > 0:
+        return True
+    if float(getattr(batch, "guidance_rescale", 0.0) or 0.0) > 0.0:
+        return True
+    if "postprocess_cfg_noise" in vars(pipeline_config):
+        return True
+    return (
+        type(pipeline_config).postprocess_cfg_noise
+        is not PipelineConfig.postprocess_cfg_noise
+    )
+
+
 def run_two_branch_cfg_parallel(
     policy: CFGPolicy,
     predict_fn: Callable[[CFGBranch], torch.Tensor | tuple[torch.Tensor, ...]],
@@ -152,16 +168,21 @@ def run_two_branch_cfg_parallel(
     cfg_rank = get_classifier_free_guidance_rank()
     pred_t = _run(predict_fn, cfg_rank, policy.branches)
 
+    needs_cond = _needs_cond_branch_for_postprocess(batch, pipeline_config)
     if cfg_rank == 0:
         partial = tuple(cfg_scale * p for p in pred_t)
-        cond_t = pred_t
+        cond_t = pred_t if needs_cond else None
     else:
         partial = tuple((1 - cfg_scale) * p for p in pred_t)
-        cond_t = tuple(torch.empty_like(p) for p in pred_t)
+        cond_t = tuple(torch.empty_like(p) for p in pred_t) if needs_cond else None
 
     results = [cfg_model_parallel_all_reduce(p) for p in partial]
-    cond_t = tuple(get_cfg_group().broadcast(p, src=0) for p in cond_t)
-    results[0] = _apply_cfg_postprocess(results[0], cond_t[0], batch, pipeline_config)
+    if needs_cond:
+        assert cond_t is not None
+        cond_t = tuple(get_cfg_group().broadcast(p, src=0) for p in cond_t)
+        results[0] = _apply_cfg_postprocess(
+            results[0], cond_t[0], batch, pipeline_config
+        )
     return _unwrap(tuple(results))
 
 
