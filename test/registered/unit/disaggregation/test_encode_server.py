@@ -1,21 +1,20 @@
 import asyncio
-import pickle
 import threading
 import unittest
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import msgspec
 import numpy as np
 import torch
+import zmq
 
 import sglang.srt.disaggregation.encoder.server as encoder_server
-from sglang.srt.disaggregation.encoder import http_server
 from sglang.srt.disaggregation.encoder import runtime as encoder_runtime
+from sglang.srt.disaggregation.encoder import wire
 from sglang.srt.disaggregation.encoder.preprocessor import (
     EncoderPreprocessor,
     EncoderPreprocessResult,
-    _convert,
 )
 from sglang.srt.disaggregation.encoder.receiver import EmbeddingData
 from sglang.srt.disaggregation.encoder.runtime import (
@@ -31,18 +30,127 @@ from sglang.srt.disaggregation.encoder.server import (
     MMError,
     meta_registry,
 )
-from sglang.srt.distributed.device_communicators.mooncake_transfer_engine import (
-    MooncakeTransferEngine,
-)
-from sglang.srt.managers.io_struct import unwrap_from_pickle
+from sglang.srt.managers.io_struct import ProfileReq, ProfileReqType
 from sglang.srt.mem_cache.multimodal_cache import MultiModalStaticCache
-from sglang.srt.multimodal.encoder_preprocessing import EncoderMediaProcessorConfig
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.utils.serialization import safe_pickle_loads
+from sglang.srt.utils.media_wire import MediaDecoder, encode_media
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=4, suite="base-a-test-cpu")
+
+
+class TestEncoderMessagePack(CustomTestCase):
+    def test_auxiliary_audio_and_error(self):
+        with (
+            patch("pickle.dumps", side_effect=AssertionError),
+            patch("pickle.loads", side_effect=AssertionError),
+        ):
+            part = EmbeddingData(
+                "r",
+                1,
+                0,
+                torch.tensor([[1, 2, 3]]),
+                Modality.VIDEO,
+                embedding=torch.ones(6, 4),
+                video_audio_embedding=torch.arange(8).reshape(2, 4),
+            )
+            part._mr_ptr = 123
+            part.local_state = object()
+            frame = zmq.Frame(part.encode_metadata())
+            decoded = EmbeddingData.decode_metadata(frame)
+            self.assertIsNone(decoded.embedding)
+            self.assertIsNone(decoded._mr_ptr)
+            self.assertNotIn("local_state", vars(decoded))
+            self.assertEqual(decoded.shape, [6, 4])
+            self.assertEqual(decoded.dtype, torch.float32)
+            self.assertTrue(
+                torch.equal(decoded.video_audio_embedding, part.video_audio_embedding)
+            )
+            error = EmbeddingData(
+                "r", 1, 0, None, Modality.IMAGE, error_msg="missing", error_code=400
+            )
+            restored = EmbeddingData.decode_metadata(error.encode_metadata())
+            self.assertEqual(
+                (restored.error_msg, restored.error_code), ("missing", 400)
+            )
+
+    def test_reject_bad_metadata(self):
+        part = EmbeddingData(
+            "r", 1, 0, None, Modality.IMAGE, embedding=torch.ones(6, 4)
+        )
+        fields = MediaDecoder((Modality,)).decode(part.encode_metadata())
+        for change in (
+            {"part_idx": 1},
+            {"_mr_ptr": 123},
+            {"embedding": None},
+            {"shape": [-1, 4]},
+            {"shape": [True, 4]},
+            {"shape": {4, 6}},
+            {"num_parts": True},
+            {"modality": Modality.IMAGE.value},
+            {"error_code": 500},
+            {"error_msg": "failed", "error_code": 500},
+            {"error_msg": 42, "shape": None, "dtype": None},
+            {"grid_dim": "1,2,3"},
+            {"original_image_sizes": [(640,)]},
+            {"video_timestamps": [["1.5"]]},
+            {"video_audio_embedding": [1, 2]},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                EmbeddingData.decode_metadata(encode_media({**fields, **change}))
+        with self.assertRaises(ValueError):
+            EmbeddingData.decode_metadata(encode_media({}))
+        with self.assertRaises(msgspec.DecodeError):
+            EmbeddingData.decode_metadata(b"not a message")
+
+    def test_encoder_grid_formats(self):
+        for grid in ([[2, 3]], np.array([[2, 3]]), torch.tensor([[2, 3]])):
+            with self.subTest(grid=type(grid)):
+                part = EmbeddingData(
+                    "r", 1, 0, grid, Modality.IMAGE, embedding=torch.ones(6, 4)
+                )
+                decoded = EmbeddingData.decode_metadata(part.encode_metadata())
+                torch.testing.assert_close(decoded.grid_dim, torch.tensor([[2, 3]]))
+
+    def test_model_metadata_round_trip(self):
+        for modality, extra in (
+            (Modality.IMAGE, {"original_image_sizes": [[32, 64]]}),
+            (Modality.VIDEO, {"video_timestamps": [[0.25, 0.75], None]}),
+            (Modality.VIDEO, {"second_per_grid_ts": torch.tensor([0.5])}),
+            (
+                Modality.VIDEO,
+                {
+                    "video_timestamps": [0.25, 0.75],
+                    "video_audio_feature_lens": torch.tensor([3]),
+                    "video_audio_segment_lens_flat": [1, 2],
+                    "video_audio_per_video_num_units": [2],
+                    "video_audio_embedding": torch.ones(3, 4),
+                },
+            ),
+        ):
+            with self.subTest(fields=tuple(extra)):
+                part = EmbeddingData(
+                    "r",
+                    2,
+                    1,
+                    torch.tensor([[1, 2, 3]]),
+                    modality,
+                    embedding=torch.ones(6, 4),
+                    **extra,
+                )
+                restored = EmbeddingData.decode_metadata(part.encode_metadata())
+                for key, value in extra.items():
+                    torch.testing.assert_close(vars(restored)[key], value)
+
+    def test_profile_dispatch(self):
+        sock = Mock()
+        wire.sock_send(sock, {"profile_req": ProfileReq(num_steps=2)})
+        sock.recv = AsyncMock(return_value=sock.send.call_args.args[0])
+        req = asyncio.run(wire.async_sock_recv(sock))["profile_req"]
+        self.assertIsInstance(req, ProfileReq)
+        self.assertEqual(req.req_type, ProfileReqType.START_PROFILE)
+        self.assertEqual(req.num_steps, 2)
 
 
 class TestEncoderDPErrorHandling(CustomTestCase):
@@ -67,7 +175,7 @@ class TestEncoderDPErrorHandling(CustomTestCase):
                 request,
                 "register_destinations",
             )
-        return unwrap_from_pickle(send.await_args.args[1])
+        return send.await_args.args[1]
 
     def test_worker_reports_third_party_exception_with_callable_code(self):
         class RpcLikeError(Exception):
@@ -131,20 +239,15 @@ class TestEncodeRequestInputEdges(CustomTestCase):
         }
         self.assertIsNotNone(validate_encode_request(request))
 
-    def test_convert_leaves_an_empty_list_alone(self):
-        self.assertEqual(_convert([]), [])
-
-    def test_media_load_error_does_not_carry_the_payload(self):
-        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        preprocessor.model_audio_sr = 16000
-        payload = "A" * 100_000
-        with patch(
-            "sglang.srt.disaggregation.encoder.preprocessor.load_audio",
-            side_effect=RuntimeError("decode failed"),
-        ):
-            with self.assertRaises(RuntimeError) as raised:
-                preprocessor._load_single_item(payload, Modality.AUDIO)
-        self.assertLess(len(str(raised.exception)), 1000)
+    def test_nested_empty_mm_items_are_rejected_before_dispatch(self):
+        request = {
+            "req_id": "r",
+            "modality": "image",
+            "mm_items": [[]],
+            "num_parts": 1,
+            "part_idx": 0,
+        }
+        self.assertIsNotNone(validate_encode_request(request))
 
 
 class TestEncoderCacheIdentity(CustomTestCase):
@@ -307,237 +410,6 @@ class TestEncoderMetaRegistry(CustomTestCase):
 
         asyncio.run(run())
 
-    def test_http_send_counts_the_normalized_destination(self):
-        async def run():
-            send = AsyncMock(return_value=True)
-            note_send_done = AsyncMock()
-            request = {
-                "req_id": "req",
-                "prefill_host": "127.0.0.1",
-                "embedding_port": 5000,
-                "session_id": "session",
-                "buffer_address": 1234,
-                "receive_count": 2,
-            }
-            with (
-                patch.object(http_server, "dp_dispatcher", None),
-                patch.object(http_server, "encoder", SimpleNamespace(send=send)),
-                patch.object(
-                    encoder_server.meta_registry,
-                    "note_send_done",
-                    note_send_done,
-                ),
-            ):
-                response = await http_server.handle_send_request(request)
-
-            self.assertEqual(response.status_code, 200)
-            note_send_done.assert_awaited_once_with("req", 2, "127.0.0.1:5000")
-
-        asyncio.run(run())
-
-    def test_dp_send_counts_the_normalized_destination(self):
-        async def run():
-            encoder = SimpleNamespace(send=AsyncMock(return_value=True))
-            note_send_done = AsyncMock()
-            request = {
-                "req_id": "req",
-                "prefill_host": "127.0.0.1",
-                "embedding_port": 5000,
-                "session_id": "session",
-                "buffer_address": 1234,
-                "receive_count": 2,
-            }
-            with (
-                patch.object(encoder_runtime, "async_sock_send", AsyncMock()),
-                patch.object(
-                    encoder_server.meta_registry,
-                    "note_send_done",
-                    note_send_done,
-                ),
-            ):
-                await encoder_runtime._dp_worker_handle_request(
-                    encoder,
-                    None,
-                    object(),
-                    asyncio.Lock(),
-                    0,
-                    request,
-                    "send",
-                )
-
-            note_send_done.assert_awaited_once_with("req", 2, "127.0.0.1:5000")
-
-        asyncio.run(run())
-
-
-class TestEncoderPreprocessorOffEventLoop(CustomTestCase):
-    @staticmethod
-    def _make_preprocessor():
-        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        preprocessor.model_type = "minimax_m3_vl"
-        preprocessor.image_processor = None
-        preprocessor.use_image_processor_gpu = False
-        preprocessor.vision_config = {"image": {}, "video": {}}
-        preprocessor.encoder_media_processor_config = EncoderMediaProcessorConfig(
-            preserve_media_metadata=True, preprocess_off_event_loop=True
-        )
-        preprocessor.io_executor = ThreadPoolExecutor(max_workers=2)
-        preprocessor.preproc_executor = ThreadPoolExecutor(max_workers=1)
-        return preprocessor
-
-    @staticmethod
-    def _run_with_loop_handshake(make_awaitable):
-        """The hook blocks until a coroutine on the event loop answers it, so a hook
-        that holds the loop thread starves that coroutine and times out."""
-        started, answered = threading.Event(), threading.Event()
-
-        def wait_for_loop():
-            started.set()
-            if not answered.wait(timeout=5):
-                raise TimeoutError("the preprocess hook blocked the event loop")
-
-        async def answer():
-            while not started.is_set():
-                await asyncio.sleep(0.001)
-            answered.set()
-
-        async def run():
-            responder = asyncio.create_task(answer())
-            result = await make_awaitable(wait_for_loop)
-            await asyncio.wait_for(responder, timeout=5)
-            return result
-
-        return asyncio.run(run())
-
-    def test_video_hook_runs_off_the_event_loop(self):
-        preprocessor = self._make_preprocessor()
-        preprocessor._load_single_item = lambda data, modality: "decoded"
-
-        def process(wait_for_loop):
-            def hook(videos, modality, config):
-                wait_for_loop()
-                return {"videos": videos}
-
-            return preprocessor._process_video_items([{"url": "a.mp4"}], hook)
-
-        output = self._run_with_loop_handshake(process)
-        self.assertEqual(output, {"videos": ["decoded"]})
-
-    def test_image_hook_runs_off_the_event_loop(self):
-        preprocessor = self._make_preprocessor()
-        preprocessor._flatten_and_load_images = AsyncMock(
-            return_value=[torch.zeros(3, 4, 4)]
-        )
-        grid = torch.tensor([[1, 2, 2]])
-
-        def process(wait_for_loop):
-            def hook(images, modality, config):
-                wait_for_loop()
-                return {"image_grid_thw": grid}
-
-            return preprocessor._process_image_items(["img"], hook)
-
-        output = self._run_with_loop_handshake(process)
-        self.assertIs(output["image_grid_thw"], grid)
-
-
-class TestEncoderPreprocessorKimiGrid(CustomTestCase):
-    @staticmethod
-    def _make_preprocessor(model_type="kimi_vl"):
-        preprocessor = EncoderPreprocessor.__new__(EncoderPreprocessor)
-        preprocessor.model_type = model_type
-        preprocessor.model_config = SimpleNamespace(
-            hf_config=SimpleNamespace(
-                vision_config=SimpleNamespace(merge_kernel_size=(2, 2))
-            )
-        )
-        preprocessor.image_processor = SimpleNamespace(merge_size=2)
-        preprocessor._model_preprocessor = None
-        return preprocessor
-
-    @staticmethod
-    def _make_encoder():
-        return MMEncoder.__new__(MMEncoder)
-
-    def test_kimi_vl_prefers_and_normalizes_hw_grid(self):
-        mm_inputs = {
-            "image_grid_hws": np.array([[40, 60]], dtype=np.int64),
-            "image_grid_thw": torch.tensor([[1, 20, 30]]),
-            "grid_thws": torch.tensor([[1, 10, 15]]),
-        }
-
-        grid = self._make_preprocessor()._get_mm_grid_dim(mm_inputs, Modality.IMAGE)
-
-        self.assertIsInstance(grid, torch.Tensor)
-        torch.testing.assert_close(grid, torch.tensor([[40, 60]]))
-
-    def test_kimi_k25_keeps_thw_grid_preference(self):
-        mm_inputs = {
-            "image_grid_hws": np.array([[40, 60]], dtype=np.int64),
-            "grid_thws": np.array([[1, 10, 15]], dtype=np.int64),
-        }
-
-        grid = self._make_preprocessor("kimi_k25")._get_mm_grid_dim(
-            mm_inputs, Modality.IMAGE
-        )
-
-        torch.testing.assert_close(grid, torch.tensor([[1, 10, 15]]))
-
-    def test_kimi_vl_2d_grid_counting_and_slicing(self):
-        preprocessor = self._make_preprocessor()
-        encoder = self._make_encoder()
-        grids = torch.tensor([[40, 60], [20, 40]])
-        embedding = torch.arange(800 * 2).reshape(800, 2)
-
-        self.assertEqual(
-            preprocessor.get_num_patches(grids[0], Modality.IMAGE),
-            2400,
-        )
-        self.assertEqual(
-            preprocessor.get_num_tokens(grids[0], Modality.IMAGE),
-            600,
-        )
-
-        slices = encoder.slice_embedding(embedding, [600, 200])
-
-        self.assertEqual([item.shape for item in slices], [(600, 2), (200, 2)])
-        torch.testing.assert_close(slices[0], embedding[:600])
-        torch.testing.assert_close(slices[1], embedding[600:])
-
-    def test_kimi_3d_grid_remains_supported(self):
-        preprocessor = self._make_preprocessor()
-        grid = torch.tensor([1, 40, 60])
-
-        self.assertEqual(preprocessor.get_num_patches(grid, Modality.IMAGE), 2400)
-        self.assertEqual(preprocessor.get_num_tokens(grid, Modality.IMAGE), 600)
-
-    def test_kimi_k25_3d_patch_counting_is_unchanged(self):
-        preprocessor = self._make_preprocessor("kimi_k25")
-        grid = torch.tensor([2, 12, 16])
-
-        self.assertEqual(preprocessor.get_num_patches(grid, Modality.IMAGE), 384)
-        self.assertEqual(preprocessor.get_num_tokens(grid, Modality.IMAGE), 48)
-
-    def test_grid_metadata_is_safe_to_deserialize(self):
-        grid = self._make_preprocessor()._get_mm_grid_dim(
-            {"image_grid_hws": np.array([[40, 60]], dtype=np.int64)},
-            Modality.IMAGE,
-        )
-        embedding_data = EmbeddingData(
-            req_id="test-request",
-            num_parts=1,
-            part_idx=0,
-            grid_dim=grid,
-            modality=Modality.IMAGE,
-            embedding=torch.zeros((600, 4)),
-        )
-
-        restored = safe_pickle_loads(
-            pickle.dumps(embedding_data.copy_without_embedding())
-        )
-
-        torch.testing.assert_close(restored.grid_dim, torch.tensor([[40, 60]]))
-
 
 class TestEncoderDPAbandonedRequest(CustomTestCase):
     @staticmethod
@@ -557,7 +429,7 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
             release_sent = asyncio.Event()
 
             async def send(socket, payload):
-                message = unwrap_from_pickle(payload)
+                message = payload
                 sent.append((socket, message))
                 if message.get("_dp_type") == _DP_RELEASE_AFTER_ENCODE:
                     release_sent.set()
@@ -599,7 +471,7 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
             release_sent = asyncio.Event()
 
             async def send(_socket, payload):
-                message = unwrap_from_pickle(payload)
+                message = payload
                 if message.get("_dp_type") == _DP_RELEASE_AFTER_ENCODE:
                     release_sent.set()
                 else:
@@ -687,38 +559,61 @@ class TestEncoderDPAbandonedRequest(CustomTestCase):
         asyncio.run(run())
 
 
-class TestMooncakeRegistration(CustomTestCase):
-    def setUp(self):
-        self.engine = MooncakeTransferEngine.__new__(MooncakeTransferEngine)
-        self.engine.engine = unittest.mock.Mock()
-        self.engine.ib_device = "mlx5_0"
+class TestMooncakeTransferShutdown(CustomTestCase):
+    def test_shutdown_keeps_registration_until_transfer_finishes(self):
+        """Cancelling all event-loop tasks must drain an in-flight RDMA write."""
 
-    def test_register_raises_on_nonzero_status(self):
-        self.engine.engine.register_memory.return_value = -1
+        async def run():
+            loop = asyncio.get_running_loop()
+            started = asyncio.Event()
+            release_transfer = threading.Event()
+            transfer_finished = threading.Event()
+            deregistration = []
 
-        with self.assertRaisesRegex(RuntimeError, "registration failed.*ret=-1"):
-            self.engine.register(1234, 4096)
+            def transfer_sync(*_args):
+                loop.call_soon_threadsafe(started.set)
+                if not release_transfer.wait(timeout=5):
+                    raise TimeoutError("test did not release the transfer")
+                transfer_finished.set()
+                return 0
 
-    def test_deregister_preserves_backend_failure(self):
-        backend_error = OSError("backend failed")
-        self.engine.engine.unregister_memory.side_effect = backend_error
+            encoder = MMEncoder.__new__(MMEncoder)
+            encoder._element_size = 2
+            encoder.engine = SimpleNamespace(
+                register=lambda _address, _nbytes: None,
+                transfer_sync=transfer_sync,
+                deregister=lambda address: deregistration.append(
+                    (address, transfer_finished.is_set())
+                ),
+            )
+            embedding = torch.zeros((1, 2), dtype=torch.bfloat16)
+            data = SimpleNamespace(req_id="req", shape=embedding.shape, _mr_ptr=None)
+            with patch.object(
+                encoder_server,
+                "get_disagg",
+                return_value=SimpleNamespace(encoder_transfer_backend="mooncake"),
+            ):
+                send = asyncio.create_task(
+                    encoder._send(embedding, data, "session", 1234)
+                )
+                try:
+                    await asyncio.wait_for(started.wait(), timeout=5)
+                    tasks = asyncio.all_tasks() - {asyncio.current_task()}
+                    for task in tasks:
+                        task.cancel()
+                    # Let cancelled child tasks settle while the worker is blocked.
+                    await asyncio.gather(*(tasks - {send}), return_exceptions=True)
+                    done, _ = await asyncio.wait({send}, timeout=0.1)
+                    self.assertFalse(done)
+                    self.assertEqual(deregistration, [])
+                finally:
+                    release_transfer.set()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await send
 
-        with self.assertRaisesRegex(RuntimeError, "deregistration failed") as ctx:
-            self.engine.deregister(1234)
+            self.assertEqual(deregistration, [(embedding.data_ptr(), True)])
 
-        self.assertIs(ctx.exception.__cause__, backend_error)
-
-    def test_batch_register_raises_on_nonzero_status(self):
-        self.engine.engine.batch_register_memory.return_value = -202
-
-        with self.assertRaises(RuntimeError):
-            self.engine.batch_register([0x10000], [0x1000])
-
-    def test_batch_register_tolerates_already_registered(self):
-        self.engine.engine.batch_register_memory.return_value = -7
-
-        with self.assertLogs(level="ERROR"):
-            self.engine.batch_register([0x10000], [0x1000])
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

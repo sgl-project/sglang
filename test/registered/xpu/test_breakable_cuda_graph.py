@@ -4,7 +4,7 @@ Two test classes:
 - TestBreakableCUDAGraphBasic / TestCopyOutput / TestBreakGraphHelper:
   unit tests for the core capture / replay mechanism (simple tensor ops).
 - TestXPUBreakableGraph: integration test — run a small Qwen model with the
-  breakable prefill CUDA graph backend via a single bench_one_batch invocation.
+  breakable prefill CUDA graph backend via a single model_batch invocation.
 """
 
 import unittest
@@ -17,7 +17,7 @@ from sglang.test.test_utils import (
     DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN,
     CustomTestCase,
     is_in_ci,
-    run_bench_one_batch,
+    run_bench_model_batch,
 )
 
 register_xpu_ci(est_time=600, suite="extra-test-1-gpu-xpu")
@@ -224,7 +224,7 @@ class TestBreakGraphHelper(CustomTestCase):
 
 
 class TestXPUBreakableGraph(CustomTestCase):
-    """Integration: breakable prefill CUDA graph on XPU via bench_one_batch.
+    """Integration: breakable prefill CUDA graph on XPU via model_batch.
 
     The prefill graph shapes are pinned with --cuda-graph-bs-prefill; capturing
     the full default shape range exhausts the level-zero backend on the current
@@ -245,7 +245,7 @@ class TestXPUBreakableGraph(CustomTestCase):
         else:
             args += _FULL_IO_ARGS
 
-        prefill_latency, decode_throughput, _ = run_bench_one_batch(
+        prefill_latency, decode_throughput, _ = run_bench_model_batch(
             DEFAULT_SMALL_MODEL_NAME_FOR_TEST_QWEN, args
         )
         self.assertGreater(

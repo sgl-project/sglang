@@ -9,13 +9,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::extract::{OriginalUri, Request};
+use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use tokio::sync::Semaphore;
 
+use crate::api_server::handlers::CoreHandle;
 use crate::message::config::ServerArgs;
+use crate::message::request::ReceivedBody;
 
 const COMPRESSION_HEADER: &str = "x-body-compressed";
 
@@ -31,6 +33,44 @@ pub(super) fn apply(app: Router, server_args: &ServerArgs) -> Router {
     } else {
         app
     }
+}
+
+/// Keep each native `/generate` body the MM processor asks for as received
+/// ([`ReceivedBody`]); installed outside the decompression, so the bytes and
+/// their `x-body-compressed` header are the client's.
+pub(super) fn keep_received_bodies(app: Router, core: CoreHandle) -> Router {
+    app.layer(axum::middleware::from_fn(
+        move |request: Request, next: Next| keep_received_body(core.clone(), request, next),
+    ))
+}
+
+/// Only a direct `/generate`: a wrapper's rewritten one keeps its own
+/// `OriginalUri`.
+async fn keep_received_body(core: CoreHandle, request: Request, next: Next) -> Response {
+    let generate = matches!(*request.method(), Method::POST | Method::PUT)
+        && request.uri().path() == "/generate"
+        && request
+            .extensions()
+            .get::<OriginalUri>()
+            .is_some_and(|uri| uri.0.path() == "/generate");
+    if !generate || !core.is_multimodal() {
+        return next.run(request).await;
+    }
+    let processor = core.wait_mm_processor().await;
+    let (mut parts, body) = request.into_parts();
+    if !processor.keeps_received_body(&parts) {
+        return next.run(Request::from_parts(parts, body)).await;
+    }
+    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(bytes) => bytes,
+        Err(error) => return bad_request(format!("Failed to buffer the request body: {error}")),
+    };
+    let compression = parts.headers.get(COMPRESSION_HEADER).cloned();
+    parts
+        .extensions
+        .insert(ReceivedBody::new(bytes.clone(), compression));
+    next.run(Request::from_parts(parts, Body::from(bytes)))
+        .await
 }
 
 /// Python decompresses on asyncio's default executor, so at most
@@ -267,6 +307,125 @@ mod tests {
             };
             assert_eq!(status, expected_status, "{case}");
             assert!(body == expected_body, "{case}: {} bytes", body.len());
+        }
+    }
+
+    /// A direct `/generate` POST or PUT keeps its body as received, the
+    /// compression header included, when the MM processor asks; the route
+    /// still reads the decompressed body. Another route or method, a
+    /// wrapper's rewritten `/generate`, or a request the processor declines
+    /// keeps nothing.
+    #[tokio::test]
+    async fn generate_bodies_are_kept_as_received_when_the_processor_asks() {
+        use crate::api_server::handlers::{CoreConfig, CoreHandle, CoreMetadata};
+        use crate::message::request::MmData;
+        use crate::multi_modality::worker::{MediaError, MmProcessOutput, MmProcessor};
+
+        /// Asks for the body of a request with `x-keep`.
+        struct Keeps;
+        impl MmProcessor for Keeps {
+            fn process(
+                &self,
+                _input_ids: crate::message::types::TokenIds,
+                _mm: MmData,
+            ) -> Result<MmProcessOutput, MediaError> {
+                unreachable!("no request is processed")
+            }
+            fn keeps_received_body(&self, parts: &http::request::Parts) -> bool {
+                parts.headers.contains_key("x-keep")
+            }
+        }
+
+        let core = CoreHandle::new(
+            flume::unbounded().0,
+            flume::unbounded().0,
+            CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                thread_panics: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Vec::new(),
+                multimodal: true,
+                metadata: CoreMetadata::default(),
+                metrics: None,
+                request_log: None,
+                peer_endpoints: Vec::new(),
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        assert!(core.set_mm_processor(Arc::new(Keeps)));
+        let echo = |request: Request| async move {
+            let kept = request.extensions().get::<ReceivedBody>().cloned();
+            let body = axum::body::to_bytes(request.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let kept = kept.map(|kept| {
+                (
+                    kept.bytes().clone(),
+                    kept.compression()
+                        .map(|value| value.to_str().unwrap().to_owned()),
+                )
+            });
+            axum::Json(serde_json::json!({
+                "body": String::from_utf8(body.to_vec()).unwrap(),
+                "kept": kept.map(|(bytes, compression)| (bytes.to_vec(), compression)),
+            }))
+        };
+        let app = keep_received_bodies(
+            with_decompression(
+                Router::new()
+                    .route("/generate", axum::routing::any(echo))
+                    .route("/other", post(echo)),
+                Arc::new(Semaphore::new(1)),
+            ),
+            core,
+        );
+        let compressed = zstd::bulk::compress(GENERATE, 3).unwrap();
+        let send = |method: &str, uri: &str, keep: bool, original: Option<&str>| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header(COMPRESSION_HEADER, "zstd");
+            if keep {
+                request = request.header("x-keep", "1");
+            }
+            if let Some(original) = original {
+                request = request.extension(OriginalUri(original.parse().unwrap()));
+            }
+            let request = request.body(Body::from(compressed.clone())).unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+            }
+        };
+        let generate = std::str::from_utf8(GENERATE).unwrap();
+        for method in ["POST", "PUT"] {
+            let echoed = send(method, "/generate", true, None).await;
+            assert_eq!(echoed["body"], generate, "{method}");
+            assert_eq!(
+                echoed["kept"],
+                serde_json::json!([compressed, "zstd"]),
+                "{method}"
+            );
+        }
+        for (method, uri, keep, original) in [
+            ("POST", "/generate", false, None),
+            ("GET", "/generate", true, None),
+            ("POST", "/other", true, None),
+            ("POST", "/generate", true, Some("/vertex_generate")),
+        ] {
+            let echoed = send(method, uri, keep, original).await;
+            assert_eq!(echoed["body"], generate, "{method} {uri} {original:?}");
+            assert!(
+                echoed["kept"].is_null(),
+                "{method} {uri} {original:?}: {echoed}"
+            );
         }
     }
 
