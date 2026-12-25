@@ -728,6 +728,8 @@ class TestLoadBackAdmission(_UnifiedHiCacheCase):
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = 0
         req.prefix_len = match.device_prefix_len
+        req.num_matched_prefix_tokens = req.prefix_len + match.host_hit_length
+        req.full_kv_hit_length = match.full_kv_hit_length
         req.last_node = match.last_device_node
         req.best_match_node = match.best_match_node
         req.full_untruncated_fill_ids = list(tokens)

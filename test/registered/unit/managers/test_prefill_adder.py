@@ -22,6 +22,7 @@ from sglang.srt.managers.req_types import (
 )
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.schedule_policies.planner import SchedulePlanner
+from sglang.srt.managers.scheduler_components.metrics_reporter import PrefillStats
 from sglang.srt.managers.scheduler_components.prefill_admission import (
     AddReqResult,
     BlockConstraint,
@@ -192,6 +193,8 @@ class TestPrefillAdder(CustomTestCase):
         req.cache_request_handle = CacheRequestHandle(req.rid, 0)
         req.priority = priority
         req.prefix_len = 0
+        req.num_matched_prefix_tokens = 0
+        req.full_kv_hit_length = 0
         req.bidir_prefix_len = -1
         # A spec=Req mock gets a per-instance class; derive extend_len like Req.
         type(req).extend_len = Req.extend_len
@@ -2333,6 +2336,26 @@ class TestPrefillAdder(CustomTestCase):
         }
         # Two 16-token chunks are done; the committed rest is the last 8 tokens.
         self.assertGreaterEqual(largest[False] - largest[True], 40 - 2 * 16)
+
+    def test_state_miss_counts_only_the_admitted_part_of_each_chunk(self):
+        """A cancelled prefill must not charge the unprocessed part of a state miss."""
+        req = self._create_delayer_req(16)
+        req.prefix_len = req.num_matched_prefix_tokens = 2
+        req.full_kv_hit_length = 12
+
+        chunks = ((2, 8, 6), (8, 14, 4), (14, 16, 0))
+        for i, (start, end, missed) in enumerate(chunks):
+            adder = self._create_delayer_adder(
+                available_tokens=1024, delayer=None, rem_chunk_tokens=6
+            )
+            if i == 0:
+                _add_req(adder, req)
+            else:
+                adder.add_chunked_req(req, adder.chunk_budget(req))
+            self.assertEqual((req.prefix_len, req.extend_end), (start, end))
+            stats = PrefillStats.from_adder(adder, running_reqs=[])
+            self.assertEqual(stats.log_state_miss_tokens, missed)
+            req.prefix_len = req.extend_end
 
     def test_mamba_chunk_continuation_does_not_charge_restored_state_again(self):
         """A continuation of a restored Mamba request holds its state slot, so
