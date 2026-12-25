@@ -37,6 +37,8 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
     to another backend (e.g. Triton).
     """
 
+    supports_direct_pool_track_state: bool = True
+
     def __init__(self):
         # The extend kernel uses tcgen05/TMA-bulk-swizzle features that exist
         # only on SM10x. The decode kernel does work on SM90+.
@@ -146,6 +148,25 @@ class CuteDSLGDNKernel(LinearAttnKernelBase):
         chunk_indices, chunk_offsets = self._prepare_meta_fn(
             cu_seqlens, total_seq_len, chunk_size=64
         )
+
+        track_chunk_idx = kwargs.get("track_chunk_idx")
+        track_state_indices = kwargs.get("track_state_indices")
+        if track_chunk_idx is not None and track_state_indices is not None:
+            output, _ = self._extend_fn(
+                q=q_norm,
+                k=k_norm,
+                v=v_in,
+                g=g_in,
+                beta=beta_in,
+                initial_state=ssm_states,
+                cu_seqlens=cu_seqlens,
+                chunk_indices=chunk_indices,
+                chunk_offsets=chunk_offsets,
+                initial_state_indices=ssm_cache_indices,
+                track_chunk_idx=track_chunk_idx.to(torch.int32),
+                track_state_indices=track_state_indices.to(torch.int32),
+            )
+            return output, None, None
 
         if needs_track_state:
             # reuse the per-chunk entering states already computed by h_cutedsl

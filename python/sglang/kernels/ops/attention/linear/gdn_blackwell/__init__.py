@@ -157,6 +157,8 @@ def chunk_gated_delta_rule_cutedsl(
     core_attn_out: torch.Tensor | None = None,
     initial_state_indices: torch.Tensor | None = None,
     return_intermediate_states: bool = False,
+    track_chunk_idx: torch.Tensor | None = None,
+    track_state_indices: torch.Tensor | None = None,
 ) -> (
     tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
@@ -252,6 +254,8 @@ def chunk_gated_delta_rule_cutedsl(
         cu_seqlens,
         chunk_offsets,
         state_indices,
+        track_chunk_idx=track_chunk_idx,
+        track_state_indices=track_state_indices,
     )
 
     output = core_attn_out if core_attn_out is not None else torch.empty_like(v_3d)

@@ -569,6 +569,130 @@ def test_gdn_chunk_cutedsl_correlated_long_sequence_stable(state_dtype: torch.dt
     assert state_error.mean().item() < 1.2e-3
 
 
+@pytest.mark.parametrize("state_dtype", [torch.bfloat16, torch.float32])
+def test_gdn_chunk_cutedsl_direct_pool_track_state(state_dtype: torch.dtype):
+    """Direct-pool prefix-cache tracking writes each tracked sequence's
+    chunk-boundary state directly into ``initial_state[track_state_indices[i]]``
+    in the pool's native dtype (preserving FP32 precision without BF16 rounding),
+    matches truncated-prefix final states, covers chunk 0 / interior / final
+    boundaries, leaves untracked and negative slots untouched, and does not
+    perturb ``o`` or live final states."""
+    torch.manual_seed(41351)
+    chunk_size = 64
+    # 5 sequences covering:
+    #   seq 0 (len=100): track chunk 1 (interior unaligned, after 64 tokens)
+    #   seq 1 (len=192): track chunk 3 (exact final boundary, after 192 tokens)
+    #   seq 2 (len=70):  track chunk 0 (initial state before chunk 0)
+    #   seq 3 (len=150): untracked (track_chunk_idx = -1, valid slot)
+    #   seq 4 (len=90):  untracked via negative slot (track_state_indices = -1)
+    seq_lens = torch.tensor([100, 192, 70, 150, 90], dtype=torch.int32)
+    num_seqs = len(seq_lens)
+    cu_seqlens = torch.zeros(num_seqs + 1, device="cuda", dtype=torch.int32)
+    cu_seqlens[1:] = seq_lens.to(device="cuda").cumsum(0)
+    total_tokens = int(cu_seqlens[-1].item())
+
+    num_k_heads, num_v_heads = 4, 8
+    head_k_dim, head_v_dim = 128, 128
+    dtype = torch.bfloat16
+
+    q = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    k = F.normalize(
+        torch.randn(1, total_tokens, num_k_heads, head_k_dim, device="cuda").float(),
+        p=2,
+        dim=-1,
+    ).to(dtype)
+    v = torch.randn(
+        1, total_tokens, num_v_heads, head_v_dim, device="cuda", dtype=dtype
+    )
+    g = (
+        -torch.rand(1, total_tokens, num_v_heads, device="cuda", dtype=torch.float32)
+        * 0.1
+    )
+    beta = torch.sigmoid(
+        torch.randn(1, total_tokens, num_v_heads, device="cuda", dtype=torch.float32)
+    )
+
+    num_slots = 24
+    pool = (
+        torch.randn(
+            num_slots,
+            num_v_heads,
+            head_v_dim,
+            head_k_dim,
+            device="cuda",
+            dtype=state_dtype,
+        )
+        * 0.05
+    )
+    live_slots = torch.tensor([1, 3, 5, 7, 9], device="cuda", dtype=torch.int32)
+    track_slots = torch.tensor([12, 14, 16, 18, -1], device="cuda", dtype=torch.int32)
+    track_chunks = torch.tensor([1, 3, 0, -1, 1], device="cuda", dtype=torch.int32)
+    pool_before = pool.clone()
+
+    chunk_indices, chunk_offsets = prepare_metadata_cutedsl(cu_seqlens, total_tokens)
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        cu_seqlens=cu_seqlens,
+        chunk_indices=chunk_indices,
+        chunk_offsets=chunk_offsets,
+        initial_state_indices=live_slots,
+    )
+
+    pool_plain = pool.clone()
+    o_plain, _ = chunk_gated_delta_rule_cutedsl(initial_state=pool_plain, **kwargs)
+    o_track, ht_track = chunk_gated_delta_rule_cutedsl(
+        initial_state=pool,
+        track_chunk_idx=track_chunks,
+        track_state_indices=track_slots,
+        **kwargs,
+    )
+    torch.cuda.synchronize()
+
+    assert ht_track is pool
+    assert torch.equal(o_track, o_plain)
+    assert torch.equal(pool[live_slots.long()], pool_plain[live_slots.long()])
+
+    # Untracked slots (including slot 18 whose track_chunk_idx == -1) stay untouched.
+    modified = {1, 3, 5, 7, 9, 12, 14, 16}
+    for slot in range(num_slots):
+        if slot not in modified:
+            assert torch.equal(pool[slot], pool_before[slot]), f"slot {slot} mutated"
+
+    # seq 2 (track_chunk == 0): exact copy of initial state before chunk 0.
+    assert torch.equal(pool[16], pool_before[5])
+    # seq 1 (track_chunk == num_chunks == 3): exact copy of final state.
+    assert torch.equal(pool[14], pool[3])
+
+    # seq 0 (track_chunk == 1): bit-exact match with a 64-token truncated run.
+    trunc_cu = torch.tensor([0, chunk_size], device="cuda", dtype=torch.int32)
+    trunc_ci, trunc_co = prepare_metadata_cutedsl(trunc_cu, chunk_size)
+    trunc_pool = pool_before[1:2].clone()
+    _, trunc_ht = chunk_gated_delta_rule_cutedsl(
+        q=q[:, :chunk_size],
+        k=k[:, :chunk_size],
+        v=v[:, :chunk_size],
+        g=g[:, :chunk_size],
+        beta=beta[:, :chunk_size],
+        initial_state=trunc_pool,
+        cu_seqlens=trunc_cu,
+        chunk_indices=trunc_ci,
+        chunk_offsets=trunc_co,
+    )
+    torch.cuda.synchronize()
+    assert torch.equal(pool[12], trunc_ht[0])
+    if state_dtype == torch.float32:
+        # Must preserve FP32 precision rather than BF16-rounded per-chunk h.
+        assert not torch.equal(pool[12], pool[12].to(torch.bfloat16).float())
+
+
 if __name__ == "__main__":
     import sys
 

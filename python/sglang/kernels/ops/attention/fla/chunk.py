@@ -52,6 +52,7 @@ def chunk_gated_delta_rule_fwd(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    track_state_indices: Optional[torch.Tensor] = None,
     release_intermediates: bool = False,
 ):
     g = chunk_local_cumsum(
@@ -84,6 +85,11 @@ def chunk_gated_delta_rule_fwd(
         chunk_offsets=chunk_offsets,
         track_state=track_state,
         track_chunk_idx=track_chunk_idx,
+        **(
+            {"track_state_indices": track_state_indices}
+            if track_state_indices is not None
+            else {}
+        ),
         **({"inplace_v_new": True} if (release_intermediates and not is_intel) else {}),
     )
     if release_intermediates:
@@ -112,9 +118,9 @@ def chunk_gated_delta_rule_fwd(
 
 class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @staticmethod
-    # The kernels step initial_state's slots by its stride(0), so a strided
-    # pool is read and updated in place; chunk_gated_delta_rule packs each slot.
-    @input_guard(keep_strides=("initial_state",))
+    # The kernels step initial_state and track_state slots by stride(0), so a
+    # strided pool is read and updated in place; chunk_gated_delta_rule packs each slot.
+    @input_guard(keep_strides=("initial_state", "track_state"))
     @autocast_custom_fwd
     def forward(
         ctx,
@@ -135,6 +141,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         output_indices: Optional[torch.Tensor] = None,
         track_state: Optional[torch.Tensor] = None,
         track_chunk_idx: Optional[torch.Tensor] = None,
+        track_state_indices: Optional[torch.Tensor] = None,
     ):
         q_orig = q
         k_orig = k
@@ -166,6 +173,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             output_indices=output_indices,
             track_state=track_state,
             track_chunk_idx=track_chunk_idx,
+            track_state_indices=track_state_indices,
             release_intermediates=True,
         )
         return o.to(q.dtype), h
@@ -191,6 +199,7 @@ def chunk_gated_delta_rule(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    track_state_indices: Optional[torch.Tensor] = None,
 ):
     r"""
     Args:
@@ -330,6 +339,12 @@ def chunk_gated_delta_rule(
         scale = k.shape[-1] ** -0.5
     if initial_state is not None and not has_packed_slots(initial_state):
         initial_state = initial_state.contiguous()
+    if (
+        track_state is not None
+        and track_state is not initial_state
+        and not has_packed_slots(track_state)
+    ):
+        track_state = track_state.contiguous()
     o, h = ChunkGatedDeltaRuleFunction.apply(
         q,
         k,
@@ -348,6 +363,7 @@ def chunk_gated_delta_rule(
         output_indices,
         track_state,
         track_chunk_idx,
+        track_state_indices,
     )
     if head_first:
         o = rearrange(o, "b t h ... -> b h t ...")
