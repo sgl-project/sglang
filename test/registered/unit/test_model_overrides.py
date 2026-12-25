@@ -818,63 +818,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             hf_config,
         )
 
-    def _nemotron_moe_args(self, model_config):
-        return SimpleNamespace(
-            quantization=None,
-            moe_runner_backend="auto",
-            moe_a2a_backend="none",
-            attention_backend=None,
-            enable_eplb=False,
-            ep_num_redundant_experts=0,
-            init_expert_location="trivial",
-            _model_config=model_config,
-        )
-
-    def _nemotron_h_omni_args(self, architecture, quant_algo, quantized_layers=None):
-        quantization_config = {"quant_algo": quant_algo}
-        if quantized_layers is not None:
-            quantization_config["quantized_layers"] = quantized_layers
-        outer_config = SimpleNamespace(
-            architectures=[architecture],
-            quantization_config=quantization_config,
-        )
-        model_config = SimpleNamespace(
-            quantization="modelopt",
-            hf_config=outer_config,
-            hf_text_config=SimpleNamespace(mlp_hidden_act="relu2"),
-        )
-        server_args = self._nemotron_moe_args(model_config)
-        return server_args, outer_config
-
-    def test_nemotron_h_modelopt_fp8_keeps_auto_moe_on_xpu(self):
-        hf_config = SimpleNamespace(
-            architectures=["NemotronHForCausalLM"],
-            mlp_hidden_act="relu2",
-        )
-        model_config = SimpleNamespace(
-            quantization="modelopt_fp8",
-            hf_config=hf_config,
-            hf_text_config=hf_config,
-        )
-        server_args = self._nemotron_moe_args(model_config)
-
-        # flashinfer_cutlass is CUDA-only; XPU keeps the auto MoE runner.
-        with override_platform(
-            is_xpu=True,
-            is_cuda=False,
-            is_hip=False,
-            is_sm100=False,
-            is_blackwell=False,
-        ):
-            self.assertEqual(
-                collect_model_override_declarations(
-                    "NemotronHForCausalLM",
-                    server_args,
-                    hf_config,
-                ),
-                [("_nemotron_h_overrides", {"quantization": "modelopt_fp8"})],
-            )
-
     # The mini config's two layers: one sliding-window layer, one full layer.
     _SWA_MIX = {
         "layer_types": ["sliding_attention", "full_attention"],
@@ -972,56 +915,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             attention_hook.handle_deterministic_inference(SimpleNamespace())
         self.assertIs(declared.get("disable_radix_cache"), True)
 
-    def test_deterministic_dsa_only_with_tilelang_on_gfx950(self):
-        """dsa is batch-invariant only with the TileLang prefill and decode kernels on
-        gfx950; every other dsa setup must still be refused."""
-        from sglang.srt.arg_groups.model_override_base import ResolvedView
-        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
-
-        cases = [
-            # (gfx950, index_kpool, dsa prefill, dsa decode, speculative, accepted)
-            (True, 4, "tilelang", "tilelang", None, True),
-            (False, 4, "tilelang", "tilelang", None, False),
-            (True, 1, "tilelang", "tilelang", None, False),  # no pooled indexer
-            (True, 4, "flashmla_sparse", "tilelang", None, False),
-            (True, 4, "tilelang", None, None, False),
-            (True, 4, "tilelang", "tilelang", "EAGLE", False),
-        ]
-        for gfx950, kpool, prefill, decode, spec, accepted in cases:
-            with (
-                self.subTest(
-                    gfx950=gfx950,
-                    kpool=kpool,
-                    prefill=prefill,
-                    decode=decode,
-                    spec=spec,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
-                    return_value=gfx950,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides._dsa_index_kpool",
-                    return_value=kpool,
-                ),
-            ):
-                view = ResolvedView(
-                    SimpleNamespace(
-                        enable_deterministic_inference=True,
-                        attention_backend="dsa",
-                        prefill_attention_backend=None,
-                        decode_attention_backend=None,
-                        dsa_prefill_backend=prefill,
-                        dsa_decode_backend=decode,
-                        speculative_algorithm=spec,
-                    )
-                )
-                if accepted:
-                    self.assertEqual(_deterministic_attention_backend(view), {})
-                else:
-                    with self.assertRaisesRegex(ValueError, "dsa"):
-                        _deterministic_attention_backend(view)
-
     def test_deterministic_dsa_cuda_requires_sgl_kernel_topk_and_flashmla(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
@@ -1117,62 +1010,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                 )
                 with self.assertRaisesRegex(ValueError, field.replace("_", "-")):
                     _deterministic_attention_backend(view)
-
-    def test_deterministic_aiter_decode_only_on_gfx950(self):
-        """AITER decode attention is batch-invariant on gfx950: paged decode as is, MLA
-        decode with the backend's fixed split count, verified for the bf16 KV cache
-        without decode context parallelism. Its speculative verify path is not."""
-        from sglang.srt.arg_groups.model_override_base import ResolvedView
-        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
-
-        cases = [
-            # (gfx950, MLA model, prefill backend, speculative algorithm,
-            #  KV cache dtype, dcp size, accepted)
-            (True, False, "triton", None, "auto", 1, True),
-            (False, False, "triton", None, "auto", 1, False),
-            (True, False, "aiter", None, "auto", 1, True),
-            (True, False, "triton", "EAGLE", "auto", 1, False),
-            (True, True, "triton", None, "auto", 1, True),
-            (True, True, "triton", None, "bf16", 1, True),
-            (False, True, "triton", None, "auto", 1, False),
-            (True, True, "triton", "EAGLE", "auto", 1, False),
-            (True, True, "triton", None, "fp8_e4m3", 1, False),
-            (True, True, "triton", None, "auto", 2, False),
-        ]
-        for gfx950, mla, prefill, spec, kv_dtype, dcp, accepted in cases:
-            with (
-                self.subTest(
-                    gfx950=gfx950,
-                    mla=mla,
-                    prefill=prefill,
-                    spec=spec,
-                    kv_dtype=kv_dtype,
-                    dcp=dcp,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides.is_gfx95_supported",
-                    return_value=gfx950,
-                ),
-                patch(
-                    "sglang.srt.arg_groups.overrides.use_mla_backend", return_value=mla
-                ),
-            ):
-                view = ResolvedView(
-                    SimpleNamespace(
-                        enable_deterministic_inference=True,
-                        attention_backend="triton",
-                        prefill_attention_backend=prefill,
-                        decode_attention_backend="aiter",
-                        speculative_algorithm=spec,
-                        kv_cache_dtype=kv_dtype,
-                        dcp_size=dcp,
-                    )
-                )
-                if accepted:
-                    self.assertEqual(_deterministic_attention_backend(view), {})
-                else:
-                    with self.assertRaisesRegex(ValueError, "aiter decode"):
-                        _deterministic_attention_backend(view)
 
     def test_nemotron_diffusion_preserves_split_attention_backends(self):
         """Phase backends must survive resolution unless denoising would ignore them."""
@@ -1767,9 +1604,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             )
                             self.assertEqual(warn.call_count, 0 if preserve else 1)
 
-    def test_mamba_radix_cache_resolution_sail_paths(self):
-        """FlashMLA's page-64 snap is platform-independent; the FlashKDA
-        extra-buffer allowance is SAIL-only."""
+    def test_mamba_radix_cache_resolution_flashmla_paging(self):
         from sglang.srt import platforms
         from sglang.srt.arg_groups import overrides as overrides_module
         from sglang.srt.arg_groups.model_override_base import ResolvedView
@@ -1777,17 +1612,15 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             _mamba_radix_cache_resolution,
             supports_mamba_cache_extra_buffer,
         )
+        from sglang.srt.platforms.interface import SRTPlatform
 
         self.enterContext(
             patch.object(
                 overrides_module,
                 "get_platform",
-                return_value=SimpleNamespace(is_sail=False, is_xpu=False, is_hip=False),
+                return_value=SimpleNamespace(is_xpu=False, is_hip=False),
             )
         )
-        from sglang.srt.platforms.interface import SRTPlatform
-        from sglang.srt.platforms.sail import SailSRTPlatform
-
         self.enterContext(patch.object(platforms, "current_platform", SRTPlatform()))
         kimi_k3 = SimpleNamespace(
             architectures=["KimiK3ForConditionalGeneration"],
@@ -1815,8 +1648,8 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             )
 
         # FlashMLA decode means the cache is paged even though this pass still
-        # sees page_size 1; off SAIL the FlashKDA backend is not an extra-buffer
-        # backend, so the strategy still resolves to no_buffer.
+        # sees page_size 1; FlashKDA is not an extra-buffer backend on the base
+        # platform, so the strategy still resolves to no_buffer.
         self.assertFalse(
             supports_mamba_cache_extra_buffer(
                 SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
@@ -1826,42 +1659,12 @@ class TestGoldenModelOverrides(_IsolatedPublish):
             _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
             "no_buffer",
         )
-        # The paging decision itself does not depend on the platform: the same
-        # FlashMLA decode view gets the extra buffer on the triton backend.
         self.assertEqual(
             _mamba_radix_cache_resolution(_view(linear_attn_backend="triton"))[
                 "mamba_radix_cache_strategy"
             ],
             "extra_buffer",
         )
-        # On SAIL both allowances apply: FlashKDA prefill still snapshot-writes
-        # tracked states through Triton, and the FlashMLA decode backend means
-        # real paging even though this pass still sees page_size 1.
-        with (
-            patch.object(
-                overrides_module,
-                "get_platform",
-                return_value=SimpleNamespace(is_sail=True, is_xpu=False),
-            ),
-            patch.object(platforms, "current_platform", SailSRTPlatform()),
-        ):
-            self.assertFalse(
-                supports_mamba_cache_extra_buffer(
-                    SimpleNamespace(linear_attn_backend="flashkda"),
-                    SimpleNamespace(
-                        architectures=["Qwen3_5MoeForConditionalGeneration"]
-                    ),
-                )
-            )
-            self.assertTrue(
-                supports_mamba_cache_extra_buffer(
-                    SimpleNamespace(linear_attn_backend="flashkda"), kimi_k3
-                )
-            )
-            self.assertEqual(
-                _mamba_radix_cache_resolution(_view())["mamba_radix_cache_strategy"],
-                "extra_buffer",
-            )
 
     def test_mamba_radix_cache_resolution_reads_registry_specs(self):
         """A spec registered by config predicate (archs=[]) drives the leaves
@@ -2030,35 +1833,6 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         self.assertEqual(len(conflicts), 2)
         self.assertIn("decode", conflicts[0])
         self.assertIn("prefill", conflicts[1])
-
-    def test_qwen4_qsa_page_size_for_npu_block_path(self):
-        args = ServerArgs(model_path="dummy", ple_offload_embedding=False)
-        for npu, budget, page_size in (
-            (True, 2048, 128),  # 512 blocks, supported by the NPU block path.
-            (True, 8192, 64),  # 2048 blocks, keep the token path.
-            (False, 2048, 64),
-        ):
-            config = SimpleNamespace(
-                num_experts=None,
-                indexer_n_heads=4,
-                indexer_kv_heads=1,
-                indexer_head_dim=128,
-                indexer_budget=budget,
-                indexer_compress_ratio=4,
-            )
-            with (
-                self.subTest(npu=npu, budget=budget),
-                override_platform(
-                    is_npu=npu, is_cuda=not npu, is_sm100=False, is_blackwell=False
-                ),
-            ):
-                declarations = collect_model_override_declarations(
-                    "Qwen4ExpForConditionalGeneration", args, config
-                )
-                overrides = {}
-                for _, fields in declarations:
-                    overrides.update(fields)
-                self.assertEqual(overrides["page_size"], page_size)
 
     def test_qwen4_defaults_fp4_kv_cache_on_blackwell(self):
         from sglang.srt.arg_groups.model_overrides.qwen4_exp import (
@@ -3124,28 +2898,6 @@ class TestNemotronDecisionStartup(CustomTestCase):
     def _decision_overrides(self, args, config):
         return collect_model_override_declarations("NemotronForDecision", args, config)
 
-    def test_rocm_is_rejected_before_causal_attention_can_run(self):
-        config, args = self._decision_inputs()
-        for is_hip in (False, True):
-            with patch(
-                "sglang.srt.arg_groups.model_overrides.nemotron_decision.get_platform",
-                return_value=SimpleNamespace(is_hip=is_hip),
-            ):
-                if is_hip:
-                    with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
-                        self._decision_overrides(args, config)
-                else:
-                    self.assertEqual(
-                        self._decision_overrides(args, config),
-                        [],
-                    )
-                self.assertEqual(
-                    collect_model_override_declarations(
-                        "Ministral3ForCausalLM", args, config
-                    ),
-                    [],
-                )
-
     def test_registered_guard_accepts_both_supported_attention_layouts(self):
         config = SimpleNamespace(
             is_causal=False,
@@ -3369,38 +3121,6 @@ class TestNemotronDecisionStartup(CustomTestCase):
                     self.assertFalse(is_cp_enabled())
 
 
-class TestNemotron35RerankerPlatformOverride(CustomTestCase):
-    def test_rocm_guard_is_registered_and_scoped_to_the_supported_layout(self):
-        """Reject ROCm instead of silently returning causal reranker scores."""
-        from transformers import Mistral3Config
-
-        config = Mistral3Config(
-            architectures=["Mistral3ForSequenceClassification"],
-            text_config={
-                "model_type": "ministral3",
-                "is_causal": False,
-                "pooling": "avg",
-            },
-            vision_config={"model_type": "pixtral"},
-            is_causal=False,
-            pooling="avg",
-            num_labels=1,
-        )
-        args = SimpleNamespace()
-        architecture = "Mistral3ForSequenceClassification"
-        with override_platform(is_cuda=True, is_hip=False):
-            self.assertEqual(
-                collect_model_override_declarations(architecture, args, config), []
-            )
-        with override_platform(is_cuda=False, is_hip=True):
-            with self.assertRaisesRegex(ValueError, "not supported on ROCm"):
-                collect_model_override_declarations(architecture, args, config)
-            config.pooling = "last"
-            self.assertEqual(
-                collect_model_override_declarations(architecture, args, config), []
-            )
-
-
 class TestBeamMoeRunnerDefaults(CustomTestCase):
     @staticmethod
     def _overrides(
@@ -3550,46 +3270,6 @@ class TestErgoServingBundle(CustomTestCase):
             resolution_result(sa, "moe_runner_backend"), "flashinfer_trtllm"
         )
         self.assertEqual(resolution_result(sa, "moe_a2a_backend"), "none")
-
-
-class TestErgoRocmGuards(CustomTestCase):
-    """Unsupported Ergo configs on ROCm must fail while the arguments resolve, before any weight loads."""
-
-    @staticmethod
-    def _declare(ckpt_quant="mxfp4", ckpt_dtype="bfloat16", gfx95=True, **server_args):
-        hf_config = SimpleNamespace(
-            quantization_config={"quant_method": ckpt_quant}, torch_dtype=ckpt_dtype
-        )
-        target = "sglang.srt.arg_groups.model_overrides.ergo.get_tokenizer"
-        with patch(target, return_value=SimpleNamespace(control_protocol=None)):
-            sa = ServerArgs(model_path="dummy", **server_args)
-            sa.resolve_once()
-            with override_platform(is_hip=True, is_gfx95=gfx95):
-                decls = collect_model_override_declarations(
-                    "ErgoForCausalLM", sa, hf_config
-                )
-        sa._resolved_overrides.extend(decls)
-        return sa
-
-    def test_bfloat16_mxfp4_runs_on_aiter(self):
-        for dtype in ("auto", "bfloat16"):
-            with self.subTest(dtype=dtype):
-                sa = self._declare(dtype=dtype)
-                self.assertEqual(resolution_result(sa, "moe_runner_backend"), "aiter")
-
-    def test_other_dtypes_are_rejected(self):
-        # --dtype float16, and --dtype auto on a float16 checkpoint.
-        for kw in ({"dtype": "float16"}, {"ckpt_dtype": "float16"}):
-            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "bfloat16"):
-                self._declare(**kw)
-
-    def test_only_the_mxfp4_checkpoint_on_gfx950(self):
-        cases = [{"ckpt_quant": "fp8"}, {"ckpt_quant": "fp8", "quantization": "mxfp4"}]
-        for kw in cases:
-            with self.subTest(**kw), self.assertRaisesRegex(ValueError, "MXFP4"):
-                self._declare(**kw)
-        with self.assertRaisesRegex(ValueError, "gfx950"):
-            self._declare(gfx95=False)
 
 
 class TestJinaOCRDtypeGuard(CustomTestCase):

@@ -100,11 +100,11 @@ Hy4.1-flash includes **DFly2.1** (also called **DFly v2**), a 0.85B-parameter sp
     <tr>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/tencent/Hy4.1-flash-INT4"><code>tencent/Hy4.1-flash-INT4</code></a></td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>Mixed-precision W4A8 INT4 routed experts + W4A8 <code>logit_correction</code> + block-FP8 draft/private LM head (~201 GiB on disk; ~53.3 GB/GPU at TP4)</td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>8×H200 (TP8 <code>--ep-size 2</code>), 4×B300 / GB300 (TP4)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>8×H200 (TP8 <code>{"--ep-size 2"}</code>), 4×B300 / GB300 (TP4)</td>
     </tr>
     <tr>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}><a href="https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4"><code>RadixArk/Hy4.1-flash-NVFP4</code></a></td>
-      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>ModelOpt NVFP4 routed experts (<code>--quantization modelopt_fp4</code>, BF16 attention/ViT/DFly2.1 preserved; ~211 GiB on disk; ~54.9 GB/GPU at TP4)</td>
+      <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.05)"}}>ModelOpt NVFP4 routed experts (<code>{"--quantization modelopt_fp4"}</code>, BF16 attention/ViT/DFly2.1 preserved; ~211 GiB on disk; ~54.9 GB/GPU at TP4)</td>
       <td style={{padding: "9px 12px", backgroundColor: "rgba(255,255,255,0.02)"}}>4×B300 / GB300 (TP4), or 1P1D TP2+TP2 on 4×B300 / GB300</td>
     </tr>
   </tbody>
