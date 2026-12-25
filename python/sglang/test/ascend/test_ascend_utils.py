@@ -116,6 +116,7 @@ INTERNLM2_7B_WEIGHTS_PATH = os.path.join(
 JAIS_3_0_9B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "inception42/Jais-3-0.9B")
 JAIS_3_3_7B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "inception42/Jais-3-3.7B")
 JAIS_3_7B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "inception42/Jais-3-7B")
+JAIS_3_32B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "inception42/Jais-3-32B")
 JAIS_3_MOVA_36B_A4B_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "inception42/Jais-3-MoVA-36B-A4B"
 )
