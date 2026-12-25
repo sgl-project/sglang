@@ -1,10 +1,4 @@
-"""HY4 DFly draft: block-parallel draft layers bundled in the target checkpoint.
-
-One forward runs ``N + 1`` queries per request (the bonus token, then mask
-tokens). Draft layer ``i`` keeps its KV in target layer ``target_kv_layers[i]``
-and attends over externally built sparse indices; the drafts then come from a
-sequential hidden-correction chain over the target LM head.
-"""
+"""HY4 block drafts share the target KV cache and sparse attention indices."""
 
 import copy
 from collections.abc import Mapping
@@ -681,10 +675,20 @@ def _lm_head_shard_range(lm_head: nn.Module) -> tuple[int, int]:
     return shard.org_vocab_start_index, shard.num_org_elements
 
 
-def _use_fp32_draft_lm_head(spec: HYV4DFlySpec) -> bool:
-    if spec.enable_lm_head_fp32 is not None:
-        return spec.enable_lm_head_fp32
-    return not spec.has_own_lm_head
+def _cast_draft_weight(name, weight, dtype):
+    if (
+        name.endswith((".weight_scale", ".weight_scale_inv"))
+        and dtype == torch.float32
+        and weight.dtype == torch.bfloat16
+    ):
+        return weight.float()
+    if (
+        name.endswith((".weight_shape", ".weight_packed"))
+        and dtype in (torch.int32, torch.int64)
+        and weight.dtype in (torch.int32, torch.int64)
+    ):
+        return weight.to(dtype)
+    return weight
 
 
 class DFlyDraftModel(nn.Module):
@@ -695,6 +699,66 @@ class DFlyDraftModel(nn.Module):
     logit_correction: Optional[HYV4DFlyLogitCorrection]
     confidence_head: Optional[HYV4DFlyConfidenceHead]
     confidence_head_with_lc: bool = False
+
+    def _init_draft_heads(self, config, spec: HYV4DFlySpec, quant_config, prefix: str):
+        self.mtp_fusion = HYV4DFlyFusion(
+            config, quant_config, f"{prefix}mtp_fusion", mode=spec.mtp_fusion
+        )
+        self.hidden_correction = (
+            HYV4DFlyHiddenCorrection(
+                config,
+                spec.hidden_correction_intermediate_size,
+                quant_config,
+                f"{prefix}hidden_correction",
+            )
+            if spec.enable_hidden_correction
+            else None
+        )
+        self.logit_correction = (
+            HYV4DFlyLogitCorrection(
+                config,
+                rank=spec.logit_correction_rank,
+                intermediate_size=spec.logit_correction_intermediate_size,
+                num_slots=spec.logit_correction_num_slots,
+                quant_config=quant_config,
+                prefix=f"{prefix}logit_correction",
+            )
+            if spec.enable_logit_correction
+            else None
+        )
+        self.confidence_head_with_lc = (
+            spec.enable_confidence_head and spec.confidence_head_with_lc
+        )
+        conf_in = config.hidden_size + (
+            self.logit_correction.rank
+            if self.confidence_head_with_lc and self.logit_correction is not None
+            else 0
+        )
+        self.confidence_head = (
+            HYV4DFlyConfidenceHead(conf_in) if spec.enable_confidence_head else None
+        )
+
+    def _skip_draft_weight(self, name: str, spec: HYV4DFlySpec) -> bool:
+        return (
+            self.confidence_head is None and name.startswith("confidence_head.")
+        ) or (not spec.has_own_lm_head and name.startswith("lm_head."))
+
+    def _resize_confidence_head(
+        self, weight, spec: HYV4DFlySpec, hidden_size: int
+    ) -> bool:
+        # Streaming loaders may not have had a local safetensors header at startup.
+        if (
+            self.confidence_head is None
+            or spec.confidence_head_with_lc_explicit
+            or self.logit_correction is None
+            or weight.shape != (1, hidden_size + self.logit_correction.rank)
+            or self.confidence_head.proj.in_features == weight.shape[1]
+        ):
+            return False
+        ref = self.confidence_head.proj.weight
+        self.confidence_head = HYV4DFlyConfidenceHead(weight.shape[1]).to(ref)
+        self.confidence_head_with_lc = True
+        return True
 
     def _embed_block(self, input_ids, target_hidden, width):
         hidden = self.embed_tokens(input_ids.reshape(-1))
@@ -718,75 +782,41 @@ class DFlyDraftModel(nn.Module):
         return torch.sigmoid(self.confidence_head(slot_hidden, lc_low))
 
     @staticmethod
-    def _project_lm_head_shard(
-        hidden_states: torch.Tensor, *, lm_head: nn.Module, spec: HYV4DFlySpec
+    def _project_lm_head(
+        hidden_states: torch.Tensor,
+        *,
+        lm_head: nn.Module,
+        spec: HYV4DFlySpec,
+        keep_padding: bool = False,
     ) -> torch.Tensor:
-        use_fp32 = _use_fp32_draft_lm_head(spec)
+        use_fp32 = spec.enable_lm_head_fp32
+        if use_fp32 is None:
+            use_fp32 = not spec.has_own_lm_head
         if isinstance(lm_head, ColumnParallelLinear):
-            if isinstance(lm_head.quant_method, CompressedTensorsLinearMethod) or (
-                getattr(lm_head, "scheme", None) is not None
+            if (
+                isinstance(lm_head.quant_method, CompressedTensorsLinearMethod)
+                or getattr(lm_head, "scheme", None) is not None
             ):
                 logits, _ = lm_head(hidden_states)
                 return logits.float() if use_fp32 else logits
             weight = lm_head.weight
         else:
-            _, part = _lm_head_shard_range(lm_head)
+            # Keep parallel LM head padding until every rank has gathered equal shards.
+            part = None if keep_padding else _lm_head_shard_range(lm_head)[1]
             quant_method = getattr(lm_head, "quant_method", None)
             if should_apply_lm_head_quant_method(lm_head, quant_method):
                 logits = quant_method.apply(lm_head, hidden_states)[:, :part]
                 return logits.float() if use_fp32 else logits
             weight = lm_head.weight[:part]
 
-        if use_fp32:
-            if (
-                hidden_states.is_cuda
-                and hidden_states.dtype == weight.dtype == torch.bfloat16
-            ):
-                return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
-            return hidden_states.float() @ weight.float().T
-        return torch.matmul(hidden_states.to(weight.dtype), weight.T)
-
-    @classmethod
-    def _project_lm_head_full(
-        cls,
-        hidden_states: torch.Tensor,
-        *,
-        lm_head: nn.Module,
-        spec: HYV4DFlySpec,
-        vocab_size: int,
-    ) -> torch.Tensor:
-        tp_group = get_parallel().tp_group
-        if isinstance(lm_head, ColumnParallelLinear) or tp_group.world_size == 1:
-            local = cls._project_lm_head_shard(
-                hidden_states, lm_head=lm_head, spec=spec
-            )
-            return (
-                local
-                if tp_group.world_size == 1
-                else tp_group.all_gather(local, dim=-1)[:, :vocab_size]
-            )
-        # Padded ParallelLMHead gather when vocab_size is not 64-aligned.
-        use_fp32 = _use_fp32_draft_lm_head(spec)
-        quant_method = getattr(lm_head, "quant_method", None)
-        if should_apply_lm_head_quant_method(lm_head, quant_method):
-            padded = quant_method.apply(lm_head, hidden_states)
-            if use_fp32:
-                padded = padded.float()
-        elif use_fp32:
-            if (
-                hidden_states.is_cuda
-                and hidden_states.dtype == lm_head.weight.dtype == torch.bfloat16
-            ):
-                padded = torch.mm(
-                    hidden_states, lm_head.weight.T, out_dtype=torch.float32
-                )
-            else:
-                padded = hidden_states.float() @ lm_head.weight.float().T
-        else:
-            padded = torch.matmul(
-                hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
-            )
-        return tp_group.all_gather(padded, dim=-1)[:, :vocab_size]
+        if not use_fp32:
+            return torch.matmul(hidden_states.to(weight.dtype), weight.T)
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype == weight.dtype == torch.bfloat16
+        ):
+            return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
+        return hidden_states.float() @ weight.float().T
 
     @staticmethod
     def _argmax_vocab_shard(
@@ -847,51 +877,37 @@ class DFlyDraftModel(nn.Module):
             local_vocab_aligned = tp_size == 1 or (
                 vocab_start == tp_rank * lc_part and part_vocab == lc_part
             )
-            if local_vocab_aligned:
-                base_logits = self._project_lm_head_shard(
-                    step_hiddens.reshape(num_steps * bs, -1),
-                    lm_head=lm_head,
-                    spec=spec,
-                ).view(num_steps, bs, -1)
-                for step in range(num_steps):
-                    slot_hidden = step_hiddens[step]
-                    corrected, lc_low = self.logit_correction(
-                        base_logits[step],
-                        slot_hidden,
-                        self.embed_tokens(previous),
-                        slot=step,
-                        gather_delta=False,
-                        inplace=True,
+            base_logits = self._project_lm_head(
+                step_hiddens.reshape(num_steps * bs, -1),
+                lm_head=lm_head,
+                spec=spec,
+                keep_padding=not local_vocab_aligned,
+            )
+            if not local_vocab_aligned:
+                base_logits = get_parallel().tp_group.all_gather(base_logits, dim=-1)[
+                    :, :vocab_size
+                ]
+            base_logits = base_logits.view(num_steps, bs, -1)
+            for step in range(num_steps):
+                slot_hidden = step_hiddens[step]
+                corrected, lc_low = self.logit_correction(
+                    base_logits[step],
+                    slot_hidden,
+                    self.embed_tokens(previous),
+                    slot=step,
+                    gather_delta=not local_vocab_aligned,
+                    inplace=True,
+                )
+                if confidence_out is not None and self.confidence_head is not None:
+                    confidence_out[:bs, step] = self.compute_confidence(
+                        slot_hidden, lc_low
                     )
-                    if confidence_out is not None and self.confidence_head is not None:
-                        confidence_out[:bs, step] = self.compute_confidence(
-                            slot_hidden, lc_low
-                        )
-                    previous = self._argmax_vocab_shard(corrected, lm_head=lm_head)
-                    drafts.append(previous)
-            else:
-                base_logits = self._project_lm_head_full(
-                    step_hiddens.reshape(num_steps * bs, -1),
-                    lm_head=lm_head,
-                    spec=spec,
-                    vocab_size=vocab_size,
-                ).view(num_steps, bs, -1)
-                for step in range(num_steps):
-                    slot_hidden = step_hiddens[step]
-                    corrected, lc_low = self.logit_correction(
-                        base_logits[step],
-                        slot_hidden,
-                        self.embed_tokens(previous),
-                        slot=step,
-                        gather_delta=True,
-                        inplace=True,
-                    )
-                    if confidence_out is not None and self.confidence_head is not None:
-                        confidence_out[:bs, step] = self.compute_confidence(
-                            slot_hidden, lc_low
-                        )
-                    previous = corrected.argmax(dim=-1)
-                    drafts.append(previous)
+                previous = (
+                    self._argmax_vocab_shard(corrected, lm_head=lm_head)
+                    if local_vocab_aligned
+                    else corrected.argmax(dim=-1)
+                )
+                drafts.append(previous)
             return torch.stack(drafts, dim=1)
 
         for step in range(num_steps):
@@ -903,9 +919,7 @@ class DFlyDraftModel(nn.Module):
             )
             if confidence_out is not None and self.confidence_head is not None:
                 confidence_out[:bs, step] = self.compute_confidence(corrected, None)
-            local_logits = self._project_lm_head_shard(
-                corrected, lm_head=lm_head, spec=spec
-            )
+            local_logits = self._project_lm_head(corrected, lm_head=lm_head, spec=spec)
             previous = self._argmax_vocab_shard(local_logits, lm_head=lm_head)
             drafts.append(previous)
         return torch.stack(drafts, dim=1)
@@ -944,42 +958,7 @@ class HYV4DFlyModel(DFlyDraftModel):
             layer.bind_target_kv_layer(target_layer_id)
         self.start_layer, self.end_layer = 0, spec.num_hidden_layers
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
-        self.mtp_fusion = HYV4DFlyFusion(
-            config, quant_config, f"{prefix}.mtp_fusion", mode=spec.mtp_fusion
-        )
-        self.hidden_correction = (
-            HYV4DFlyHiddenCorrection(
-                config,
-                spec.hidden_correction_intermediate_size,
-                quant_config,
-                f"{prefix}.hidden_correction",
-            )
-            if spec.enable_hidden_correction
-            else None
-        )
-        self.logit_correction = (
-            HYV4DFlyLogitCorrection(
-                config,
-                rank=spec.logit_correction_rank,
-                intermediate_size=spec.logit_correction_intermediate_size,
-                num_slots=spec.logit_correction_num_slots,
-                quant_config=quant_config,
-                prefix=f"{prefix}.logit_correction",
-            )
-            if spec.enable_logit_correction
-            else None
-        )
-        self.confidence_head_with_lc = (
-            spec.enable_confidence_head and spec.confidence_head_with_lc
-        )
-        conf_in = config.hidden_size + (
-            self.logit_correction.rank
-            if self.confidence_head_with_lc and self.logit_correction is not None
-            else 0
-        )
-        self.confidence_head = (
-            HYV4DFlyConfidenceHead(conf_in) if spec.enable_confidence_head else None
-        )
+        self._init_draft_heads(config, spec, quant_config, f"{prefix}.")
 
     def forward(self, input_ids, positions, forward_batch, target_hidden, topk_indices):
         hidden_states, zero_allocator = self._embed_block(
@@ -1098,15 +1077,6 @@ class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
             del self.lm_head.weight
             self.lm_head.weight = head
 
-    def _is_unused_checkpoint_weight(self, local_name: str) -> bool:
-        if self.model.confidence_head is None and local_name.startswith(
-            "confidence_head."
-        ):
-            return True
-        if not self.has_own_lm_head and local_name.startswith("lm_head."):
-            return True
-        return False
-
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         expected = self._checkpoint_manifest()
         ffn_shapes = self._ffn_checkpoint_shapes()
@@ -1118,26 +1088,14 @@ class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
                 if not name.startswith(DFLY_CHECKPOINT_PREFIX):
                     continue
                 local_name = name.removeprefix(DFLY_CHECKPOINT_PREFIX)
-                if self._is_unused_checkpoint_weight(local_name):
+                if self.model._skip_draft_weight(local_name, self.spec):
                     continue
                 if (
                     local_name == "confidence_head.proj.weight"
-                    and self.model.confidence_head is not None
-                    and not self.spec.confidence_head_with_lc_explicit
-                    and self.model.logit_correction is not None
-                    and tuple(loaded_weight.shape)
-                    == (
-                        1,
-                        self.config.hidden_size + self.model.logit_correction.rank,
+                    and self.model._resize_confidence_head(
+                        loaded_weight, self.spec, self.config.hidden_size
                     )
-                    and self.model.confidence_head.proj.in_features
-                    != loaded_weight.shape[1]
                 ):
-                    ref = self.model.confidence_head.proj.weight
-                    self.model.confidence_head = HYV4DFlyConfidenceHead(
-                        loaded_weight.shape[1]
-                    ).to(device=ref.device, dtype=ref.dtype)
-                    self.model.confidence_head_with_lc = True
                     expected = self._checkpoint_manifest()
                 if (
                     local_name.endswith(".weight_shape")
@@ -1146,19 +1104,9 @@ class HYV4ForCausalLMDFly(nn.Module, DeepseekV2WeightLoaderMixin):
                     in expected
                 ):
                     continue
-                target_dtype = expected.get(local_name)
-                if (
-                    local_name.endswith((".weight_scale", ".weight_scale_inv"))
-                    and target_dtype == torch.float32
-                    and loaded_weight.dtype == torch.bfloat16
-                ):
-                    loaded_weight = loaded_weight.to(torch.float32)
-                elif (
-                    local_name.endswith((".weight_shape", ".weight_packed"))
-                    and target_dtype in (torch.int32, torch.int64)
-                    and loaded_weight.dtype in (torch.int32, torch.int64)
-                ):
-                    loaded_weight = loaded_weight.to(target_dtype)
+                loaded_weight = _cast_draft_weight(
+                    local_name, loaded_weight, expected.get(local_name)
+                )
                 _check_checkpoint_weight(local_name, loaded_weight, expected, seen)
                 if local_name.endswith(".self_attn.post_proj_norm.weight") and tuple(
                     loaded_weight.shape

@@ -536,8 +536,16 @@ def _handle_dflash(server_args: ServerArgs) -> None:
 DEFAULT_DFLY_BLOCK_SIZE = 6
 
 
-def _resolve_dfly_verify_width_from_cli(cfg, text_config: Any) -> Optional[int]:
-    sample_from_anchor = getattr(text_config, "dfly_sample_from_anchor", False)
+def _resolve_dfly_verify_width_from_cli(
+    cfg, text_config: Any, hf_config=None
+) -> Optional[int]:
+    fallback = None
+    if (
+        cfg.speculative_dfly_block_size is None
+        and cfg.speculative_num_draft_tokens is None
+    ):
+        fallback = getattr(hf_config, "dfly_sample_from_anchor", None)
+    sample_from_anchor = getattr(text_config, "dfly_sample_from_anchor", fallback)
     if sample_from_anchor is not None and type(sample_from_anchor) is not bool:
         raise ValueError(
             f"DFly dfly_sample_from_anchor must be boolean, got {sample_from_anchor!r}"
@@ -561,25 +569,7 @@ def _resolve_dfly_verify_width_from_cli(cfg, text_config: Any) -> Optional[int]:
     return None
 
 
-def _dfly_block_size_from_checkpoint(cfg, hf_config: Any = None) -> Optional[int]:
-    if hf_config is None:
-        from sglang.srt.hf_transformers import get_config
-
-        hf_config = get_config(
-            cfg.model_path,
-            trust_remote_code=cfg.trust_remote_code,
-            revision=cfg.revision,
-        )
-    text_config = getattr(hf_config, "text_config", hf_config)
-    sample_from_anchor = getattr(
-        text_config,
-        "dfly_sample_from_anchor",
-        getattr(hf_config, "dfly_sample_from_anchor", False),
-    )
-    if sample_from_anchor is not None and type(sample_from_anchor) is not bool:
-        raise ValueError(
-            f"DFly dfly_sample_from_anchor must be boolean, got {sample_from_anchor!r}"
-        )
+def _dfly_block_size_from_checkpoint(hf_config, text_config) -> Optional[int]:
     block_size = getattr(
         text_config, "dfly_block_size", getattr(hf_config, "dfly_block_size", None)
     )
@@ -639,9 +629,9 @@ def _handle_flash_dfly(server_args: ServerArgs) -> None:
         declare_resolution(server_args, "_handle_dfly", **{name: 1})
     hf_config = model_config_of(server_args).hf_config
     text_config = getattr(hf_config, "text_config", hf_config)
-    verify_width = _resolve_dfly_verify_width_from_cli(cfg, text_config)
+    verify_width = _resolve_dfly_verify_width_from_cli(cfg, text_config, hf_config)
     if verify_width is None:
-        verify_width = _dfly_block_size_from_checkpoint(cfg, hf_config=hf_config)
+        verify_width = _dfly_block_size_from_checkpoint(hf_config, text_config)
         if verify_width is None:
             verify_width = DEFAULT_DFLY_BLOCK_SIZE
             logger.warning(

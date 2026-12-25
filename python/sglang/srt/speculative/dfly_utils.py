@@ -44,10 +44,10 @@ def dfly_query_positions(
     which keep RoPE in range; their writes and reads must be suppressed
     separately.
     """
-    effective_verify_width = query_width if verify_width is None else verify_width
+    verify_width = query_width if verify_width is None else verify_width
     offsets = torch.arange(query_width, device=anchors.device)
     anchors = anchors.to(torch.int64)
-    active = sampled & (anchors + effective_verify_width <= max_context_len)
+    active = sampled & (anchors + verify_width <= max_context_len)
     positions = torch.where(active[:, None], anchors[:, None] + offsets, offsets)
     return positions, active
 
@@ -163,22 +163,18 @@ def dfly_sparse_attention_metadata(
     metadata,
     *,
     lengths: torch.Tensor,
-    cu_lengths: torch.Tensor,
+    cu_lengths: Optional[torch.Tensor] = None,
     verify_width: Optional[int] = None,
     query_width: Optional[int] = None,
     cu_seqlens_q: Optional[torch.Tensor] = None,
 ):
-    """Draft DSA metadata whose per-row top-k length covers the external rows.
-
-    The backend derives ``dsa_cache_seqlens_int32`` from the logical sequence
-    length, which bounds how far a sparse kernel scans each row. External rows
-    keep valid entries past that bound, so every row scans the full width
-    (``dfly_full_width_lengths``); the kernel masks the -1 holes.
+    """Scan the full external top-k rows, including entries beyond the logical
+    sequence length. Flash uses per-row counts, VL also narrows verify metadata
+    when sampling from the anchor.
     """
-    updates = {
-        "dsa_cache_seqlens_int32": lengths,
-        "dsa_cu_seqlens_k": cu_lengths,
-    }
+    updates = {"dsa_cache_seqlens_int32": lengths}
+    if cu_lengths is not None:
+        updates["dsa_cu_seqlens_k"] = cu_lengths
     if (
         verify_width is not None
         and query_width is not None
@@ -268,13 +264,13 @@ def plan_dfly_block(
     (no sample this step, or a block past the context) writes the discard slot.
     """
     bs, query_width = verify_slots.shape
-    effective_verify_width = query_width if verify_width is None else verify_width
+    verify_width = query_width if verify_width is None else verify_width
     positions, active = dfly_query_positions(
         anchors=anchors,
         sampled=sampled,
         query_width=query_width,
         max_context_len=max_context_len,
-        verify_width=effective_verify_width,
+        verify_width=verify_width,
     )
     input_ids = torch.full(
         (bs, query_width), mask_token_id, dtype=torch.int64, device=anchors.device
@@ -285,7 +281,7 @@ def plan_dfly_block(
         positions=positions,
         verify_positions=dfly_verify_positions(
             anchors=anchors,
-            query_width=effective_verify_width,
+            query_width=verify_width,
             max_context_len=max_context_len,
         ),
         write_slots=dfly_draft_write_slots(verify_slots=verify_slots, active=active),
@@ -608,7 +604,7 @@ def vl_dfly_buffer_bytes(
     producers = len(dfly_producer_layers(spec.target_index_layers))
     max_requests = num_request_rows - 1
     query_width = spec.query_width
-    verify_width = getattr(spec, "verify_width", query_width)
+    verify_width = spec.verify_width
     draft_rows = max_requests * query_width
     verify_rows = max_requests * verify_width
     int32, int64 = 4, 8

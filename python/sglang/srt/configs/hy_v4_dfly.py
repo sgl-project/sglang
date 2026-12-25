@@ -329,31 +329,20 @@ def _resolve_num_speculative_tokens(
     verify_block_size: Optional[int],
     packed: bool,
 ) -> int:
-    if verify_block_size is None:
-        raw_block_size = _dfly_key(text_config, "block_size")
-        if (
-            not _is_int(raw_block_size)
-            or not 2 <= raw_block_size <= _MAX_NUM_SPECULATIVE_TOKENS + 1
-        ):
-            if packed:
-                raise ValueError("DFly requires a draft block of 2..17 tokens")
-            raise ValueError(
-                "HYV4 DFly requires dfly_block_size (anchor plus drafts) in "
-                f"[2, {_MAX_NUM_SPECULATIVE_TOKENS + 1}], got {raw_block_size!r}"
-            )
-        return raw_block_size - 1
-
-    if (
-        not _is_int(verify_block_size)
-        or not 2 <= verify_block_size <= _MAX_NUM_SPECULATIVE_TOKENS + 1
-    ):
-        if packed:
-            raise ValueError("DFly requires a verify block of 2..17 tokens")
-        raise ValueError(
-            "HYV4 DFly requires speculative_num_draft_tokens (anchor plus drafts) in "
-            f"[2, {_MAX_NUM_SPECULATIVE_TOKENS + 1}], got {verify_block_size!r}"
-        )
-    return verify_block_size - 1
+    from_checkpoint = verify_block_size is None
+    width = (
+        _dfly_key(text_config, "block_size") if from_checkpoint else verify_block_size
+    )
+    if _is_int(width) and 2 <= width <= _MAX_NUM_SPECULATIVE_TOKENS + 1:
+        return width - 1
+    if packed:
+        kind = "draft" if from_checkpoint else "verify"
+        raise ValueError(f"DFly requires a {kind} block of 2..17 tokens")
+    name = "dfly_block_size" if from_checkpoint else "speculative_num_draft_tokens"
+    raise ValueError(
+        f"HYV4 DFly requires {name} (anchor plus drafts) in "
+        f"[2, {_MAX_NUM_SPECULATIVE_TOKENS + 1}], got {width!r}"
+    )
 
 
 def _parse_and_validate_v2_fields(
@@ -377,29 +366,25 @@ def _parse_and_validate_v2_fields(
     if packed and _dfly_key(config, "context_local_window") not in (None, 0):
         raise ValueError("DFly context_local_window is not supported")
 
-    use_mtp_fuse012 = _dfly_key(config, "use_mtp_fuse012")
-    if use_mtp_fuse012 is not None and type(use_mtp_fuse012) is not bool:
-        raise ValueError(
-            f"DFly dfly_use_mtp_fuse012 must be boolean, got {use_mtp_fuse012!r}"
-        )
-    default_fusion = "fuse012" if use_mtp_fuse012 is True else "slot0"
+    def flag(name, default=None, *, label=None):
+        value = _dfly_key(config, name, default)
+        if type(value) is bool or (value is None and default is None):
+            return value
+        raise ValueError(f"DFly {label or name} must be boolean, got {value!r}")
+
+    fuse012 = flag("use_mtp_fuse012", label="dfly_use_mtp_fuse012")
     mtp_fusion = _dfly_key(config, "mtp_fusion")
     if mtp_fusion is None:
-        mtp_fusion = default_fusion
+        mtp_fusion = "fuse012" if fuse012 else "slot0"
     if mtp_fusion not in _VALID_MTP_FUSIONS:
         raise ValueError(f"DFly requires slot0 or fuse012 fusion, got {mtp_fusion!r}")
 
-    enable_lc = _dfly_key(config, "enable_logit_correction", False)
-    if type(enable_lc) is not bool:
-        raise ValueError(
-            f"DFly dfly_enable_logit_correction must be boolean, got {enable_lc!r}"
-        )
-    enable_hc_raw = _dfly_key(config, "enable_hidden_correction")
-    if enable_hc_raw is not None and type(enable_hc_raw) is not bool:
-        raise ValueError(
-            f"DFly dfly_enable_hidden_correction must be boolean, got {enable_hc_raw!r}"
-        )
-    enable_hc = (not enable_lc) if enable_hc_raw is None else enable_hc_raw
+    enable_lc = flag(
+        "enable_logit_correction", False, label="dfly_enable_logit_correction"
+    )
+    enable_hc = flag("enable_hidden_correction", label="dfly_enable_hidden_correction")
+    if enable_hc is None:
+        enable_hc = not enable_lc
     if enable_hc and enable_lc:
         raise ValueError(
             "DFly enable_logit_correction and enable_hidden_correction cannot "
@@ -415,42 +400,27 @@ def _parse_and_validate_v2_fields(
             f"got {hc_size!r}"
         )
 
-    lc_rank = _dfly_key(config, "logit_correction_rank")
-    lc_inter = _dfly_key(config, "logit_correction_intermediate_size")
-    if lc_inter is None and enable_lc:
-        lc_inter = config.hidden_size
-    lc_slots = _dfly_key(config, "logit_correction_num_slots")
+    lc_rank = lc_inter = lc_slots = None
     if enable_lc:
-        if not _is_int(lc_rank) or lc_rank < 1:
-            raise ValueError(
-                f"DFly logit_correction_rank must be positive, got {lc_rank!r}"
-            )
-        if not _is_int(lc_inter) or lc_inter < 1:
-            raise ValueError(
-                "DFly logit_correction_intermediate_size must be positive, "
-                f"got {lc_inter!r}"
-            )
-        if lc_slots is not None and (not _is_int(lc_slots) or lc_slots < 1):
-            raise ValueError(
-                f"DFly logit_correction_num_slots must be positive, got {lc_slots!r}"
-            )
+        lc_rank = _dfly_key(config, "logit_correction_rank")
+        lc_inter = _dfly_key(config, "logit_correction_intermediate_size")
+        if lc_inter is None:
+            lc_inter = config.hidden_size
+        lc_slots = _dfly_key(config, "logit_correction_num_slots")
+        for name, size in (
+            ("logit_correction_rank", lc_rank),
+            ("logit_correction_intermediate_size", lc_inter),
+            ("logit_correction_num_slots", lc_slots),
+        ):
+            if size is None and name == "logit_correction_num_slots":
+                continue
+            if not _is_int(size) or size < 1:
+                raise ValueError(f"DFly {name} must be positive, got {size!r}")
 
-    sample_from_anchor = _dfly_key(config, "sample_from_anchor", False)
-    has_own_lm_head = _dfly_key(config, "has_own_lm_head", False)
-    enable_confidence_head = _dfly_key(config, "enable_confidence_head", False)
-    for flag_name, flag_val in (
-        ("sample_from_anchor", sample_from_anchor),
-        ("has_own_lm_head", has_own_lm_head),
-        ("enable_confidence_head", enable_confidence_head),
-    ):
-        if type(flag_val) is not bool:
-            raise ValueError(f"DFly {flag_name} must be boolean, got {flag_val!r}")
-
-    enable_lm_head_fp32 = _dfly_key(config, "enable_lm_head_fp32")
-    if enable_lm_head_fp32 is not None and type(enable_lm_head_fp32) is not bool:
-        raise ValueError(
-            f"DFly enable_lm_head_fp32 must be boolean, got {enable_lm_head_fp32!r}"
-        )
+    sample_from_anchor = flag("sample_from_anchor", False)
+    has_own_lm_head = flag("has_own_lm_head", False)
+    enable_confidence_head = flag("enable_confidence_head", False)
+    enable_lm_head_fp32 = flag("enable_lm_head_fp32")
 
     attn_post_proj_norm = _dfly_key(config, "attn_post_proj_norm")
     if attn_post_proj_norm is not None and type(attn_post_proj_norm) is not bool:
@@ -471,22 +441,11 @@ def _parse_and_validate_v2_fields(
             f"DFly dfly_rms_norm_eps must be positive, got {rms_norm_eps!r}"
         )
 
-    conf_with_lc_raw = _dfly_key(config, "confidence_head_with_lc")
-    if conf_with_lc_raw is not None and type(conf_with_lc_raw) is not bool:
-        raise ValueError(
-            f"DFly confidence_head_with_lc must be boolean, got {conf_with_lc_raw!r}"
-        )
-    resolved_model_path = (
-        model_path if model_path is not None else getattr(config, "_name_or_path", None)
-    )
-    if (
-        conf_with_lc_raw is None
-        and enable_confidence_head
-        and enable_lc
-        and _is_int(lc_rank)
-        and lc_rank > 0
-    ):
-        shape = _dfly_tensor_shape(resolved_model_path, "confidence_head.proj.weight")
+    conf_with_lc_raw = flag("confidence_head_with_lc")
+    if conf_with_lc_raw is None and enable_confidence_head and enable_lc:
+        if model_path is None:
+            model_path = getattr(config, "_name_or_path", None)
+        shape = _dfly_tensor_shape(model_path, "confidence_head.proj.weight")
         conf_with_lc = bool(shape and shape[-1] == config.hidden_size + lc_rank)
         if conf_with_lc:
             logger.info(
@@ -505,9 +464,9 @@ def _parse_and_validate_v2_fields(
         enable_hidden_correction=enable_hc,
         hidden_correction_intermediate_size=hc_size if enable_hc else None,
         enable_logit_correction=enable_lc,
-        logit_correction_rank=lc_rank if enable_lc else None,
-        logit_correction_intermediate_size=lc_inter if enable_lc else None,
-        logit_correction_num_slots=lc_slots if enable_lc else None,
+        logit_correction_rank=lc_rank,
+        logit_correction_intermediate_size=lc_inter,
+        logit_correction_num_slots=lc_slots,
         sample_from_anchor=sample_from_anchor,
         has_own_lm_head=has_own_lm_head,
         enable_lm_head_fp32=enable_lm_head_fp32,
@@ -547,20 +506,6 @@ def build_hyv4_dfly_draft_config(text_config: Any, spec: HYV4DFlySpec) -> Any:
     # Every draft layer takes its top-k from the target, so none builds an indexer.
     config.indexer_types = ["shared"] * num_layers
     config.index_topk = spec.draft_index_topk
-    config.mtp_fusion = spec.mtp_fusion
-    config.enable_hidden_correction = spec.enable_hidden_correction
-    config.hidden_correction_intermediate_size = (
-        spec.hidden_correction_intermediate_size
-    )
-    config.enable_logit_correction = spec.enable_logit_correction
-    config.logit_correction_rank = spec.logit_correction_rank
-    config.logit_correction_intermediate_size = spec.logit_correction_intermediate_size
-    config.logit_correction_num_slots = spec.logit_correction_num_slots
-    config.sample_from_anchor = spec.sample_from_anchor
-    config.has_own_lm_head = spec.has_own_lm_head
-    config.dfly_enable_lm_head_fp32 = spec.enable_lm_head_fp32
-    config.enable_confidence_head = spec.enable_confidence_head
-    config.confidence_head_with_lc = spec.confidence_head_with_lc
     config.architectures = [DFLY_ARCHITECTURE]
     return config
 
@@ -575,7 +520,7 @@ def check_dfly_tp_divisibility(
 ) -> list[str]:
     """Return TP divisibility violations for DFly draft heads, FFN, and vocab."""
     checks: list[tuple[str, Optional[int]]] = [
-        ("num_attention_heads", num_attention_heads),
+        ("num_attention_heads", num_attention_heads)
     ]
     if check_ffn:
         checks.append(("intermediate_size", spec.intermediate_size))
@@ -587,15 +532,13 @@ def check_dfly_tp_divisibility(
             )
         )
     if spec.enable_logit_correction:
-        checks.extend(
-            [
-                (
-                    "dfly_logit_correction_intermediate_size",
-                    spec.logit_correction_intermediate_size,
-                ),
-                ("vocab_size", vocab_size),
-            ]
+        checks.append(
+            (
+                "dfly_logit_correction_intermediate_size",
+                spec.logit_correction_intermediate_size,
+            )
         )
+        checks.append(("vocab_size", vocab_size))
     return [
         f"{name}={size} not divisible by TP {tp_size}"
         for name, size in checks
@@ -741,7 +684,6 @@ def check_hyv4_dfly_serving(
             num_attention_heads=draft_config.num_attention_heads,
             vocab_size=draft_config.vocab_size,
             tp_size=tp_size,
-            check_ffn=True,
         )
     )
     if unsupported:

@@ -1,15 +1,12 @@
 import copy
 import dataclasses
+from contextlib import nullcontext
 from typing import Iterable, Optional, Tuple
 
-import msgspec
 import torch
 from torch import nn
 
 from sglang.srt.configs.hy_v4_dfly import DFLY_CHECKPOINT_PREFIX as CHECKPOINT_PREFIX
-from sglang.srt.configs.hy_v4_dfly import (
-    check_dfly_tp_divisibility,
-)
 from sglang.srt.configs.hy_v4_flash import HYV4FlashDFlyConfig, HYV4FlashTextConfig
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.layer_boundary.adapters.attention import AttentionInputs
@@ -24,17 +21,13 @@ from sglang.srt.model_executor.forward_context import (
     forward_context,
     get_attn_backend,
     get_forward_context,
-    has_forward_context,
 )
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.deepseek_v2 import DeepseekV2MLP
 from sglang.srt.models.hunyuan_v4_dfly import (
     DFlyDecoderLayer,
     DFlyDraftModel,
-    HYV4DFlyConfidenceHead,
-    HYV4DFlyFusion,
-    HYV4DFlyHiddenCorrection,
-    HYV4DFlyLogitCorrection,
+    _cast_draft_weight,
     _check_draft_linear_schemes,
     _dfly_quant_config,
 )
@@ -43,6 +36,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.dfly_utils import (
     DFlyRequestState,
     build_draft_topk,
+    dfly_sparse_attention_metadata,
     split_dfly_drafts_for_verify,
 )
 
@@ -133,59 +127,6 @@ class HYV4FlashDFlyLayer(DFlyDecoderLayer):
         return self.mlp(self.post_attention_layernorm(hidden)), residual
 
 
-class HYV4FlashDFlyFusion(HYV4DFlyFusion):
-    def __init__(
-        self, config: HYV4FlashTextConfig, *, mode: str = "slot0", quant_config=None
-    ):
-        super().__init__(
-            config,
-            quant_config=quant_config,
-            prefix=f"{CHECKPOINT_PREFIX}mtp_fusion",
-            mode=mode,
-        )
-
-
-class HYV4FlashDFlyHiddenCorrection(HYV4DFlyHiddenCorrection):
-    def __init__(
-        self,
-        config: HYV4FlashTextConfig,
-        width: Optional[int] = None,
-        *,
-        quant_config=None,
-    ):
-        resolved_width = (
-            width
-            or getattr(config, "dfly_hidden_correction_intermediate_size", None)
-            or config.hidden_size
-        )
-        super().__init__(
-            config,
-            resolved_width,
-            quant_config=quant_config,
-            prefix=f"{CHECKPOINT_PREFIX}hidden_correction",
-        )
-
-
-class HYV4FlashDFlyLogitCorrection(HYV4DFlyLogitCorrection):
-    def __init__(
-        self,
-        config: HYV4FlashTextConfig,
-        *,
-        rank: int,
-        intermediate_size: int,
-        num_slots: Optional[int],
-        quant_config=None,
-    ):
-        super().__init__(
-            config,
-            rank=rank,
-            intermediate_size=intermediate_size,
-            num_slots=num_slots,
-            quant_config=quant_config,
-            prefix=f"{CHECKPOINT_PREFIX}logit_correction",
-        )
-
-
 class HYV4FlashDFly(DFlyDraftModel):
     def __init__(
         self,
@@ -196,19 +137,7 @@ class HYV4FlashDFly(DFlyDraftModel):
         super().__init__()
         self.dfly_config = dfly_config
         spec = dfly_config.spec
-        tp_size = get_parallel().tp_size
-        violations = check_dfly_tp_divisibility(
-            spec,
-            num_attention_heads=config.num_attention_heads,
-            vocab_size=config.vocab_size,
-            tp_size=tp_size,
-            check_ffn=spec.declared_intermediate_size is not None,
-        )
-        if violations:
-            raise ValueError(
-                f"DFly heads, FFN and vocab dimensions must be divisible by TP: "
-                f"{', '.join(violations)}"
-            )
+        dfly_config.validate_tp(config, get_parallel().tp_size)
         draft_config = copy.copy(config)
         draft_config.rms_norm_eps = spec.rms_norm_eps
         self.config = draft_config
@@ -239,40 +168,7 @@ class HYV4FlashDFly(DFlyDraftModel):
             for i, target_layer in enumerate(dfly_config.target_kv_layers)
         )
         self.norm = RMSNorm(draft_config.hidden_size, eps=draft_config.rms_norm_eps)
-        self.mtp_fusion = HYV4FlashDFlyFusion(
-            draft_config, mode=spec.mtp_fusion, quant_config=aux_quant
-        )
-        self.hidden_correction = (
-            HYV4FlashDFlyHiddenCorrection(
-                draft_config,
-                spec.hidden_correction_intermediate_size,
-                quant_config=aux_quant,
-            )
-            if spec.enable_hidden_correction
-            else None
-        )
-        self.logit_correction = (
-            HYV4FlashDFlyLogitCorrection(
-                draft_config,
-                rank=spec.logit_correction_rank,
-                intermediate_size=spec.logit_correction_intermediate_size,
-                num_slots=spec.logit_correction_num_slots,
-                quant_config=aux_quant,
-            )
-            if spec.enable_logit_correction
-            else None
-        )
-        self.confidence_head_with_lc = (
-            spec.enable_confidence_head and spec.confidence_head_with_lc
-        )
-        conf_in = draft_config.hidden_size + (
-            self.logit_correction.rank
-            if self.confidence_head_with_lc and self.logit_correction is not None
-            else 0
-        )
-        self.confidence_head = (
-            HYV4DFlyConfidenceHead(conf_in) if spec.enable_confidence_head else None
-        )
+        self._init_draft_heads(draft_config, spec, aux_quant, CHECKPOINT_PREFIX)
         self.has_own_lm_head = spec.has_own_lm_head
         self.embed_tokens = None
         if self.has_own_lm_head:
@@ -360,54 +256,39 @@ class HYV4FlashDFly(DFlyDraftModel):
         verify_ids = input_ids.view(bs, verify_width)
         bonus_tokens = verify_ids[:, 0].clone()
         draft_block_ids = verify_ids[:, :query_width].contiguous()
-        if query_width == verify_width:
-            draft_positions = positions
-            draft_forward_batch = forward_batch
-        else:
-            draft_positions = (
-                positions.unflatten(-1, (bs, verify_width))[..., :query_width]
-                .contiguous()
-                .flatten(-2)
-            )
-            draft_mrope = (
-                forward_batch.mrope_positions.unflatten(-1, (bs, verify_width))[
-                    ..., :query_width
-                ]
-                .contiguous()
-                .flatten(-2)
-                if forward_batch.mrope_positions is not None
-                else None
-            )
+        draft_positions = positions
+        draft_forward_batch = forward_batch
+        if query_width != verify_width:
+
+            def draft_rows(tensor):
+                return (
+                    tensor.unflatten(-1, (bs, verify_width))[..., :query_width]
+                    .contiguous()
+                    .flatten(-2)
+                )
+
+            draft_positions = draft_rows(positions)
+            mrope = forward_batch.mrope_positions
             draft_forward_batch = dataclasses.replace(
                 forward_batch,
                 input_ids=draft_block_ids.view(-1),
                 positions=draft_positions,
                 out_cache_loc=draft_slots.view(-1),
                 origin_out_cache_loc=None,
-                mrope_positions=draft_mrope,
+                mrope_positions=draft_rows(mrope) if mrope is not None else None,
             )
         metadata = backend.forward_metadata
-        backend.forward_metadata = (
-            msgspec.structs.replace(
-                metadata, dsa_cache_seqlens_int32=self.draft_counts[:num_draft_rows]
-            )
-            if isinstance(metadata, msgspec.Struct)
-            else dataclasses.replace(
-                metadata, dsa_cache_seqlens_int32=self.draft_counts[:num_draft_rows]
-            )
+        backend.forward_metadata = dfly_sparse_attention_metadata(
+            metadata, lengths=self.draft_counts[:num_draft_rows]
         )
         try:
-            if has_forward_context() and draft_forward_batch is not forward_batch:
-                with forward_context(
+            with (
+                forward_context(
                     get_forward_context(), forward_batch=draft_forward_batch
-                ):
-                    drafts = self.propose(
-                        block_ids=draft_block_ids,
-                        positions=draft_positions,
-                        target_hidden=self.state.hidden[req_pool_indices],
-                        forward_batch=draft_forward_batch,
-                    )
-            else:
+                )
+                if draft_forward_batch is not forward_batch
+                else nullcontext()
+            ):
                 drafts = self.propose(
                     block_ids=draft_block_ids,
                     positions=draft_positions,
@@ -450,13 +331,6 @@ class HYV4FlashDFly(DFlyDraftModel):
             confidence_out=confidence_out,
         )
 
-    def _is_unused_checkpoint_weight(self, name: str) -> bool:
-        if self.confidence_head is None and name.startswith("confidence_head."):
-            return True
-        if not self.has_own_lm_head and name.startswith("lm_head."):
-            return True
-        return False
-
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
         pending_mlp: list[Tuple[str, torch.Tensor]] = []
@@ -498,18 +372,7 @@ class HYV4FlashDFly(DFlyDraftModel):
             if resolved is None:
                 return
             param = params[resolved]
-            if (
-                resolved.endswith((".weight_scale", ".weight_scale_inv"))
-                and param.dtype == torch.float32
-                and value.dtype == torch.bfloat16
-            ):
-                value = value.to(torch.float32)
-            elif (
-                resolved.endswith((".weight_shape", ".weight_packed"))
-                and param.dtype in (torch.int32, torch.int64)
-                and value.dtype in (torch.int32, torch.int64)
-            ):
-                value = value.to(param.dtype)
+            value = _cast_draft_weight(resolved, value, param.dtype)
             loader = getattr(param, "weight_loader", default_weight_loader)
             if shard_id is None:
                 loader(param, value)
@@ -518,22 +381,11 @@ class HYV4FlashDFly(DFlyDraftModel):
             loaded.add(resolved)
 
         for name, value in weights:
-            if self._is_unused_checkpoint_weight(name):
+            if self._skip_draft_weight(name, spec):
                 continue
-            if (
-                name == "confidence_head.proj.weight"
-                and self.confidence_head is not None
-                and not spec.confidence_head_with_lc_explicit
-                and self.logit_correction is not None
-                and tuple(value.shape)
-                == (1, self.config.hidden_size + self.logit_correction.rank)
-                and self.confidence_head.proj.in_features != value.shape[1]
+            if name == "confidence_head.proj.weight" and self._resize_confidence_head(
+                value, spec, self.config.hidden_size
             ):
-                ref = self.confidence_head.proj.weight
-                self.confidence_head = HYV4DFlyConfidenceHead(value.shape[1]).to(
-                    device=ref.device, dtype=ref.dtype
-                )
-                self.confidence_head_with_lc = True
                 params = dict(self.named_parameters())
             if name.startswith("final_norm."):
                 name = name.replace("final_norm.", "norm.", 1)

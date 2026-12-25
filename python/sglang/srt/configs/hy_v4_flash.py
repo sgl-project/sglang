@@ -394,6 +394,20 @@ class HYV4FlashDFlyConfig(msgspec.Struct, frozen=True, kw_only=True):
     verify_block_size: int
     num_speculative_tokens: int
 
+    def validate_tp(self, text_config: HYV4FlashTextConfig, tp_size: int) -> None:
+        violations = check_dfly_tp_divisibility(
+            self.spec,
+            num_attention_heads=text_config.num_attention_heads,
+            vocab_size=text_config.vocab_size,
+            tp_size=tp_size,
+            check_ffn=self.spec.declared_intermediate_size is not None,
+        )
+        if violations:
+            raise ValueError(
+                f"DFly heads, FFN and vocab dimensions must be divisible by TP: "
+                f"{', '.join(violations)}"
+            )
+
 
 def parse_dfly_config(
     text_config: HYV4FlashTextConfig,
@@ -410,20 +424,7 @@ def parse_dfly_config(
         ),
         model_path=model_path,
     )
-    if tp_size is not None:
-        violations = check_dfly_tp_divisibility(
-            spec,
-            num_attention_heads=text_config.num_attention_heads,
-            vocab_size=text_config.vocab_size,
-            tp_size=tp_size,
-            check_ffn=spec.declared_intermediate_size is not None,
-        )
-        if violations:
-            raise ValueError(
-                f"DFly heads, FFN and vocab dimensions must be divisible by TP: "
-                f"{', '.join(violations)}"
-            )
-    return HYV4FlashDFlyConfig(
+    config = HYV4FlashDFlyConfig(
         spec=spec,
         num_layers=spec.num_hidden_layers,
         mask_token_id=spec.mask_token_id,
@@ -436,6 +437,9 @@ def parse_dfly_config(
         verify_block_size=spec.verify_width,
         num_speculative_tokens=spec.num_speculative_tokens,
     )
+    if tp_size is not None:
+        config.validate_tp(text_config, tp_size)
+    return config
 
 
 @register_customized_processor(HYV4VLProcessor)

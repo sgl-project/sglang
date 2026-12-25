@@ -145,6 +145,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         self._target_worker = target_worker
         self._draft_worker = None
         self.model_runner = target_worker.model_runner
+        self.state: Optional[VLDFlyRequestState] = None
         self._init_draft(gpu_id, nccl_port)
         self._tp_sync = SpecTpSync(get_dp_tp_group())
         self._target_logits_processor = self._defer_target_verify_gather()
@@ -207,22 +208,25 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         pp_proxy_tensors=None,
     ) -> GenerationBatchResult:
         if batch.forward_mode.is_extend() or batch.is_extend_in_batch:
-            return self._forward_prefill(batch, on_publish)
-        if batch.forward_mode.is_idle():
-            return self._forward_idle(on_publish)
-        return self._forward_decode(batch, on_publish)
+            result = self._forward_prefill(batch)
+        elif batch.forward_mode.is_idle():
+            result = self._forward_idle()
+        else:
+            result = self._forward_decode(batch)
+        # Publish only after recording the request generation and committed length.
+        if on_publish is not None:
+            on_publish(result.new_seq_lens)
+        return result
 
     def _begin_prefill(self, batch):
         pass
 
-    def _forward_prefill(self, batch: ScheduleBatch, on_publish):
+    def _forward_prefill(self, batch: ScheduleBatch):
         self._begin_prefill(batch)
         result = self.target_worker.forward_batch_generation(
             batch, capture_hidden_mode=CaptureHiddenMode.LAST
         )
         result.new_seq_lens = batch.seq_lens
-        if on_publish is not None:
-            on_publish(result.new_seq_lens)
         if batch.forward_mode.is_idle():
             result.next_draft_input = DFlashDraftInputV2.create_idle_input(
                 device=self.device
@@ -236,13 +240,11 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         )
         return result
 
-    def _forward_idle(self, on_publish):
+    def _forward_idle(self):
         next_draft_input = make_draft_input_v2(
             bonus_tokens=torch.empty((0,), dtype=torch.int64, device=self.device),
             new_seq_lens=torch.empty((0,), dtype=torch.int64, device=self.device),
         )
-        if on_publish is not None:
-            on_publish(next_draft_input.new_seq_lens)
         return GenerationBatchResult(
             logits_output=None,
             next_token_ids=torch.empty((0,), dtype=torch.int64, device=self.device),
@@ -295,7 +297,7 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
             batch=None, forward_batch=forward_batch, is_verify=True
         )
 
-    def _forward_decode(self, batch: ScheduleBatch, on_publish):
+    def _forward_decode(self, batch: ScheduleBatch):
         draft_input = batch.spec_info
         if not isinstance(draft_input, DFlashDraftInputV2):
             raise RuntimeError(self._draft_input_error)
@@ -377,8 +379,6 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         if argmax_on_shard:
             logits_output.replace_next_token_logits(None)
         new_seq_lens = accept.new_seq_lens
-        if on_publish is not None:
-            on_publish(new_seq_lens)
         source_rows = dfly_source_rows(
             query_width=self.block_size, commit_lens=accept.accept_lens
         )
@@ -439,6 +439,57 @@ class _BaseDFlyWorkerV2(BaseSpecWorker):
         )
         return num_correct_drafts, bonus_tokens, target_predict
 
+    def clear_cache_pool(self):
+        if self.state is not None:
+            self.state.invalidate_all()
+
+    def _rows_cpu(self, batch: ScheduleBatch) -> torch.Tensor:
+        if batch.req_pool_indices_cpu is not None:
+            return batch.req_pool_indices_cpu
+        return batch.req_pool_indices.cpu()
+
+    def _write_state(self, batch: ScheduleBatch, **values) -> None:
+        rows_cpu = self._rows_cpu(batch)
+        self.state.write(
+            rows_cpu=rows_cpu,
+            rows=batch.req_pool_indices,
+            generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
+            **values,
+        )
+
+    def _live_rows(self, batch: ScheduleBatch) -> torch.Tensor:
+        rows_cpu = self._rows_cpu(batch)
+        live = self.state.live(
+            rows_cpu=rows_cpu,
+            rows=batch.req_pool_indices,
+            generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
+            committed_len=batch.seq_lens,
+        )
+        # Radix/HiCache insertion can rebind physical KV pages without reallocating the row.
+        if self._physical_ids:
+            for i, req in enumerate(batch.reqs):
+                if req.kv.row_rebound:
+                    live[i] = False
+        return live
+
+    def _wait_for_target_hicache_load(self, batch: ScheduleBatch) -> None:
+        # The draft reads late target layers before the target waits on their loads.
+        if batch.hicache_consumer_index >= 0:
+            counter = self.target_worker.hicache_layer_transfer_counter
+            counter.events[batch.hicache_consumer_index].wait(counter.num_layers - 1)
+
+    def _commit_rows(self, batch, hidden_states, topk, source_rows, new_seq_lens):
+        self._write_state(
+            batch,
+            hidden=hidden_states[source_rows],
+            topk=topk[:, source_rows],
+            committed_len=new_seq_lens,
+        )
+        if self._physical_ids:
+            for req in batch.reqs:
+                if req.kv.row_rebound:
+                    req.kv.row_rebound = False
+
 
 class DFlyWorkerV2(_BaseDFlyWorkerV2):
     """Hy4-Flash embeds its draft and binds sampling before launching the target."""
@@ -468,7 +519,7 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
         self._max_rows = max_bs * self.block_size
         self._max_draft_rows = max_bs * self.query_width
         self._topk_capture = self._bind_topk_capture()
-        self.state: Optional[VLDFlyRequestState] = None
+        self._physical_ids = True
 
     def _max_batch_size(self) -> int:
         graph = get_exec().graph.cuda_graph_config
@@ -537,24 +588,6 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
             live_buf=torch.zeros(max_batch_rows, dtype=torch.bool, device=self.device),
         )
 
-    def clear_cache_pool(self):
-        if self.state is not None:
-            self.state.invalidate_all()
-
-    def forward_batch_generation(
-        self,
-        batch: ScheduleBatch,
-        on_publish=None,
-        pp_proxy_tensors=None,
-    ) -> GenerationBatchResult:
-        # Publish only once generation and committed length are recorded in self.state.
-        result = super().forward_batch_generation(
-            batch, pp_proxy_tensors=pp_proxy_tensors
-        )
-        if on_publish is not None:
-            on_publish(result.new_seq_lens)
-        return result
-
     def init_attention_backends(self):
         backend = self.model_runner.attn_backend
         if not isinstance(backend, DeepseekSparseAttnBackend):
@@ -564,39 +597,6 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
                 "DFLY on Hy4-Flash requires fused DSA top-k (use_fused_topk=True) "
                 "because FlashIndexPool and build_draft_topk emit physical KV slots."
             )
-
-    def _rows_cpu(self, batch: ScheduleBatch) -> torch.Tensor:
-        if batch.req_pool_indices_cpu is not None:
-            return batch.req_pool_indices_cpu
-        return batch.req_pool_indices.cpu()
-
-    def _write_state(self, batch: ScheduleBatch, **values) -> None:
-        rows_cpu = self._rows_cpu(batch)
-        self.state.write(
-            rows_cpu=rows_cpu,
-            rows=batch.req_pool_indices,
-            generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
-            **values,
-        )
-
-    def _live_rows(self, batch: ScheduleBatch) -> torch.Tensor:
-        rows_cpu = self._rows_cpu(batch)
-        live = self.state.live(
-            rows_cpu=rows_cpu,
-            rows=batch.req_pool_indices,
-            generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
-            committed_len=batch.seq_lens,
-        )
-        # Radix/HiCache insertion can rebind physical KV pages without reallocating the row.
-        for i, req in enumerate(batch.reqs):
-            if req.kv.row_rebound:
-                live[i] = False
-        return live
-
-    def _wait_for_target_hicache_load(self, batch: ScheduleBatch) -> None:
-        if batch.hicache_consumer_index >= 0:
-            counter = self.target_worker.hicache_layer_transfer_counter
-            counter.events[batch.hicache_consumer_index].wait(counter.num_layers - 1)
 
     def _save_prefill(self, batch, hidden_states):
         bs = batch.batch_size()
@@ -648,15 +648,9 @@ class DFlyWorkerV2(_BaseDFlyWorkerV2):
         )
 
     def _commit_state(self, batch, hidden_states, source_rows, new_seq_lens) -> None:
-        self._write_state(
-            batch,
-            hidden=hidden_states[source_rows],
-            topk=self._topk_capture[:, source_rows],
-            committed_len=new_seq_lens,
+        self._commit_rows(
+            batch, hidden_states, self._topk_capture, source_rows, new_seq_lens
         )
-        for req in batch.reqs:
-            if req.kv.row_rebound:
-                req.kv.row_rebound = False
         hasher = self.model_runner.model.model.engram_hasher
         if hasher is not None:
             hasher.commit_verify(batch.req_pool_indices, source_rows)
@@ -705,7 +699,7 @@ class VLDFlyExecution:
         self._block_spec_info = block_spec_info
         self._max_requests = max_requests
         query_width = self._spec.query_width
-        verify_width = getattr(self._spec, "verify_width", query_width)
+        verify_width = self._spec.verify_width
         self._verify_width = verify_width
         draft_rows = max_requests * query_width
         verify_rows = max_requests * verify_width
@@ -927,11 +921,7 @@ class VLDFlyExecution:
         verify_width = self._verify_width
         bonus_tokens = input_ids.view(bs, verify_width)[:, 0].clone()
         verify_slots = forward_batch.out_cache_loc.view(bs, verify_width)
-        draft_slots = (
-            verify_slots
-            if query_width == verify_width
-            else verify_slots[:, :query_width].contiguous()
-        )
+        draft_slots = verify_slots[:, :query_width].contiguous()
         inputs = self.plan(
             req_pool_indices=forward_batch.req_pool_indices,
             anchors=forward_batch.seq_lens,
@@ -1093,7 +1083,6 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         self._producer_layers = dfly_producer_layers(self.spec.target_index_layers)
         self._draft_topk_planes = dfly_draft_topk_planes(self.spec.target_index_layers)
         self._capture: Optional[DFlyProducerCapture] = None
-        self._state: Optional[VLDFlyRequestState] = None
         self._draft_block_spec_info = make_draft_block_spec_info(
             draft_token_num=self.spec.query_width, device=self.device
         )
@@ -1136,7 +1125,7 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         num_rows = req_to_token_pool.req_to_token.shape[0]
         topk = self.spec.target_index_topk
-        self._state = VLDFlyRequestState(
+        self.state = VLDFlyRequestState(
             num_rows=num_rows,
             hidden_size=self._target_model.config.hidden_size,
             hidden_dtype=self.model_runner.model_config.dtype,
@@ -1157,9 +1146,6 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
             layer_ids=self._producer_layers,
         )
 
-    def clear_cache_pool(self):
-        self._state.invalidate_all()
-
     def init_attention_backends(self):
         self._draft_worker.init_attention_backends()
         self._physical_ids = self._check_attention_backends()
@@ -1173,7 +1159,7 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
         # Bound before the scheduler initializes the target's graphs and runners.
         self._execution = VLDFlyExecution(
             draft_model=self.draft_model,
-            state=self._state,
+            state=self.state,
             draft_topk_planes=self._draft_topk_planes,
             physical_ids=self._physical_ids,
             max_context_len=self._max_context_len,
@@ -1203,20 +1189,6 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
 
     def init_cuda_graphs(self):
         self._draft_worker.init_cuda_graphs(capture_decode_cuda_graph=False)
-
-    def forward_batch_generation(
-        self,
-        batch: ScheduleBatch,
-        on_publish=None,
-        pp_proxy_tensors=None,
-    ) -> GenerationBatchResult:
-        # Publish only once the generation and committed length have been recorded.
-        result = super().forward_batch_generation(
-            batch, pp_proxy_tensors=pp_proxy_tensors
-        )
-        if on_publish is not None:
-            on_publish(result.new_seq_lens)
-        return result
 
     def _begin_prefill(self, batch):
         extend_lens = torch.tensor(batch.extend_lens, device=self.device)
@@ -1281,52 +1253,9 @@ class HY4DFlyWorkerV2(_BaseDFlyWorkerV2):
             ),
         )
 
-    def _wait_for_target_hicache_load(self, batch: ScheduleBatch) -> None:
-        # The draft reads late target layers before the target's own per-layer
-        # load waits run.
-        if batch.hicache_consumer_index >= 0:
-            counter = self.target_worker.hicache_layer_transfer_counter
-            counter.events[batch.hicache_consumer_index].wait(counter.num_layers - 1)
-
     def _commit_state(self, batch, hidden_states, source_rows, new_seq_lens):
-        # Gathers copy out of the capture planes and the graph's hidden output
-        # before the next forward rewrites them.
-        target_topk = self._capture.finish()
-        self._write_state(
-            batch,
-            hidden=hidden_states[source_rows],
-            topk=target_topk[:, source_rows],
-            committed_len=new_seq_lens,
-        )
-        if self._physical_ids:
-            for req in batch.reqs:
-                if req.kv.row_rebound:
-                    req.kv.row_rebound = False
-
-    def _live_rows(self, batch: ScheduleBatch) -> torch.Tensor:
-        """``[bs]`` whether each request's state was written for its current
-        pool row, cache epoch and committed length; others draft nothing."""
-        rows_cpu = batch.req_pool_indices_cpu
-        live = self._state.live(
-            rows_cpu=rows_cpu,
-            rows=batch.req_pool_indices,
-            generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
-            committed_len=batch.seq_lens,
-        )
-        # Radix insertion can replace physical slots without reallocating the row.
-        if self._physical_ids:
-            for i, req in enumerate(batch.reqs):
-                if req.kv.row_rebound:
-                    live[i] = False
-        return live
-
-    def _write_state(self, batch: ScheduleBatch, **values) -> None:
-        rows_cpu = batch.req_pool_indices_cpu
-        self._state.write(
-            rows_cpu=rows_cpu,
-            rows=batch.req_pool_indices,
-            generations=self.model_runner.req_to_token_pool.req_generation[rows_cpu],
-            **values,
+        self._commit_rows(
+            batch, hidden_states, self._capture.finish(), source_rows, new_seq_lens
         )
 
     def _mrope_deltas(self, batch: ScheduleBatch) -> torch.Tensor:
