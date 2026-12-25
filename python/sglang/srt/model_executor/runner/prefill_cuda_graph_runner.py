@@ -579,9 +579,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         # A multimodal target prepares the EAGLE3 draft inputs as a merged
         # embedding sequence, so capture that path instead of baking
-        # embed_tokens(input_ids). EAGLE(MTP) drafts are excluded since
-        # they handle embeds in their own forward and reject an explicit
-        # input_embeds argument.
+        # embed_tokens(input_ids). MTP drafts prepare their transformer
+        # input in their own forward and use a separate body-input slot.
         self._use_draft_input_embeds = (
             is_breakable_eagle_draft and model_runner.spec_algorithm.is_eagle3()
         )
@@ -602,16 +601,22 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
 
         # --- buffers ---------------------------------------------------
-        # `hidden_size` here sizes only the multimodal `input_embeds` buffer,
-        # which `general_mm_embed_routine` copies the merged text+media
-        # embeddings into. A model whose merge happens above the embedding width
+        # `hidden_size` here sizes the `input_embeds` buffer. A model whose
+        # merge happens above the embedding width
         # (e.g. a residual-stream merge) writes a wider tensor than
         # `config.hidden_size`, so let it declare that width.
         input_embeds_hidden_size = self._input_embeds_hidden_size()
         input_embeds_dtype = self._input_embeds_dtype()
         need_input_embeds = (
-            self.is_multimodal and self.model_runner.pp_group.is_first_rank
-        ) or self._use_draft_input_embeds
+            (self.is_multimodal and self.model_runner.pp_group.is_first_rank)
+            or self._use_draft_input_embeds
+            or (
+                is_breakable_eagle_draft
+                and getattr(
+                    model_runner.model, "prefill_graph_body_input_embeds", False
+                )
+            )
+        )
         self.buffers: PrefillInputBuffers = PrefillInputBuffers.create(
             device=self.device,
             max_bs=self.max_bs,
