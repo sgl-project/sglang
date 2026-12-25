@@ -60,10 +60,9 @@ def case(monkeypatch):
     backend.q_scale = torch.ones(1)
     backend.k_scale = torch.tensor([0.2])
     backend.v_scale = torch.tensor([0.3])
-    backend.muse_reuse_extend_metadata = True
+    backend._muse_ck_block_prefill = True
     backend.use_muse_attention_paths = False
     backend.muse_extend_fp8_q = False
-    backend.muse_extend_swa_gluon = False
     backend.muse_extend_gfx1250 = False
     backend.muse_extend_gluon = False
     backend.muse_extend_fly = False
@@ -211,7 +210,6 @@ def test_muse_specialized_consumers_keep_dynamic_q_descale(
     configure(backend, enabled=enabled, model_type="muse_spark")
     backend.use_muse_attention_paths = True
     backend.muse_extend_fp8_q = True
-    backend.muse_extend_swa_gluon = True
     layer.sliding_window_size = window
     monkeypatch.setattr(aiter_backend, "_MUSE_EXTEND_FP8_MIN_Q", 1)
     monkeypatch.setattr(aiter_backend, "quantize_q_fp8", None)

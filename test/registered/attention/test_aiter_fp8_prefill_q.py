@@ -123,9 +123,9 @@ def _case(
     backend.q_scale = torch.ones(1, device=device)
     backend.k_scale = torch.tensor([0.2], device=device)
     backend.v_scale = torch.tensor([0.3], device=device)
-    # Reuse a fixed page table through Muse's metadata shortcut for kernel
+    # Reuse a fixed page table through Muse's block-table prefill for kernel
     # numerics; this fixture does not exercise generic page-table construction.
-    backend.muse_reuse_extend_metadata = True
+    backend._muse_ck_block_prefill = True
     backend.muse_extend_gluon = False
     block_table = torch.arange(8, device=device, dtype=torch.int32).view(2, 4)
     cu_q = torch.tensor([0, lengths[0], total], device=device, dtype=torch.int32)
