@@ -201,6 +201,12 @@ class MoeRowTransport(ComputeTransport):
         # its output is added after returning the routed experts' local slice.
         _shared_local = self._pending_shared = None
         do_shared_local = _use_tp_moe_gather and shared_expert_runs_locally(moe)
+        run_shared = not _use_cp and do_shared_local and hidden_states.shape[0] > 0
+        overlap_tp_size = (
+            parallel.attn_tp_size
+            if run_shared and not _is_hip and hidden_states.is_cuda
+            else 0
+        )
         if _use_cp:
             moe_a2a_backend = get_moe_a2a_backend()
             if moe_a2a_backend.is_none():
@@ -217,18 +223,15 @@ class MoeRowTransport(ComputeTransport):
                     f"got {moe_a2a_backend.value!r}."
                 )
         elif (
-            do_shared_local
-            and not _is_hip
-            and hidden_states.is_cuda
+            overlap_tp_size > 1
             and hidden_states.dtype == torch.bfloat16
-            and 0 < hidden_states.shape[0] <= 64
+            and hidden_states.shape[0] <= 64
             and forward_batch.dp_padding_mode is not None
             and forward_batch.dp_padding_mode.is_max_len()
             and forward_batch.forward_mode.is_decode()
-            and get_parallel().attn_tp_size > 1
-            and get_parallel().dp_lane_group is not None
+            and parallel.dp_lane_group is not None
         ):
-            gathered = get_global_dp_buffer(get_parallel().tp_group)
+            gathered = get_global_dp_buffer(parallel.tp_group)
             comm = get_dp_tbo_comm_stream()
             compute = torch.cuda.current_stream()
             comm.wait_stream(compute)
@@ -240,12 +243,8 @@ class MoeRowTransport(ComputeTransport):
             compute.wait_stream(comm)
             hidden_states = gathered
         elif _use_tp_moe_gather:
-            run_shared = do_shared_local and hidden_states.shape[0] > 0
             overlap = (
-                run_shared
-                and hidden_states.is_cuda
-                and not _is_hip
-                and parallel.attn_tp_size == 1
+                overlap_tp_size == 1
                 and moe.alt_stream is not None
                 and not is_in_breakable_cuda_graph()
                 and not is_in_tc_piecewise_cuda_graph()
