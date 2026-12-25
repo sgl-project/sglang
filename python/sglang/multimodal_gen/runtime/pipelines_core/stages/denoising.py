@@ -2306,20 +2306,22 @@ class DenoisingStage(PipelineStage):
             self._step_precision_scope(),
         ):
             precomputed_mods = None
+            transformer = getattr(self, "transformer", None)
+            transformer_2 = getattr(self, "transformer_2", None)
             if (
-                self.transformer is not None
-                and self.transformer_2 is None
-                and hasattr(self.transformer, "precompute_timestep_modulations")
+                transformer is not None
+                and transformer_2 is None
+                and hasattr(transformer, "precompute_timestep_modulations")
                 and quality_allows(batch.sampling_params.quality, "lossless")
                 and ctx.latents.shape[0] == 1
                 and not self._explicit_dit_layerwise_offload()
-                and not self._dit_streams_when_serving(self.transformer)
+                and not self._dit_streams_when_serving(transformer)
                 and all(
                     b.kwargs.get("additional_t_cond") is None
                     for b in ctx.cfg_policy.branches
                 )
             ):
-                precomputed_mods = self.transformer.precompute_timestep_modulations(
+                precomputed_mods = transformer.precompute_timestep_modulations(
                     ctx.timesteps, dtype=ctx.target_dtype
                 )
             ctx.extra["_precomputed_modulations"] = precomputed_mods
@@ -2549,9 +2551,8 @@ class DenoisingStage(PipelineStage):
                 quality=batch.sampling_params.quality,
             ):
                 step_kwargs = branch.kwargs
-                if (
-                    precomputed_mod_step is not None
-                    and current_model is self.transformer
+                if precomputed_mod_step is not None and current_model is getattr(
+                    self, "transformer", None
                 ):
                     step_kwargs = dict(
                         step_kwargs, precomputed_modulations=precomputed_mod_step
