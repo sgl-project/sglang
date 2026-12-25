@@ -269,7 +269,7 @@ class _TokenTimer:
 
     def __init__(self, output: RequestFuncOutput, start: float):
         self.output = output
-        self.start = start
+        self.output.start_time = start
         self.last_time = start
 
     def record(
@@ -285,7 +285,7 @@ class _TokenTimer:
         """
         now = time.perf_counter()
         if self.output.ttft == 0.0:
-            self.output.ttft = now - self.start
+            self.output.ttft = now - self.output.start_time
         elif num_tokens == 0:
             return
         else:
@@ -529,7 +529,6 @@ async def async_request_openai_completions(
         usage_tracker = _StreamingUsageTracker(output, output_len)
         remaining_echo: Dict[int, str] = {}
         st = time.perf_counter()
-        output.start_time = st
         timer = _TokenTimer(output, st)
         try:
             async with session.post(
@@ -707,7 +706,6 @@ async def async_request_openai_chat_completions(
         output_len = request_func_input.output_len
         usage_tracker = _StreamingUsageTracker(output, output_len)
         st = time.perf_counter()
-        output.start_time = st
         timer = _TokenTimer(output, st)
         try:
             async with session.post(
@@ -978,7 +976,6 @@ async def async_request_sglang_generate(
         generated_text = ""
         output_len = request_func_input.output_len
         st = time.perf_counter()
-        output.start_time = st
         timer = _TokenTimer(output, st)
         last_output_len = 0
         try:
