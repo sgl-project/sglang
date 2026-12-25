@@ -102,6 +102,8 @@ def process_single_module_weights_after_loading(
     method = module.quant_method
     if method is None:
         return
+    if not unquantized:
+        configure_quantization_device()
     if process_device is None or unquantized:
         method.process_weights_after_loading(module)
     else:
@@ -119,7 +121,6 @@ def process_model_weights_after_loading(
     skip_module_ids: set[int] | None = None,
 ) -> int:
     """Process native and SRT layers once, optionally staging one layer at a time."""
-    configure_quantization_device()
     processed_layers = 0
     for module in model.modules():
         if skip_module_ids and id(module) in skip_module_ids:

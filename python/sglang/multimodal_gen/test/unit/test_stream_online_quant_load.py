@@ -282,8 +282,16 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
                 patch.object(torch, "npu", create=True) as npu,
             ):
                 npu.config.allow_internal_format = False
-                configure()
-                configure()
+                plain = ReplicatedLinear(
+                    16, 16, bias=False, params_dtype=torch.bfloat16
+                )
+                quantization.process_model_weights_after_loading(plain)
+                self._load(_StreamingModel(None), _make_checkpoint())
+                detect.assert_not_called()
+                self.assertFalse(npu.config.allow_internal_format)
+
+                model = _StreamingModel(_DummyOnlineQuantConfig())
+                self._load(model, _make_checkpoint())
                 detect.assert_called_once()
                 self.assertEqual(npu.config.allow_internal_format, not ascend_950)
 
@@ -351,6 +359,44 @@ class TestStreamOnlineQuantLoad(unittest.TestCase):
             ValueError, "Shape mismatch for patch_embedding.weight"
         ):
             self._load(model, [("patch_embedding.weight", torch.zeros(8, 36, 1, 1, 1))])
+
+    def test_extra_lora_slice_respects_strict_mode(self):
+        model = _StreamingModel(_DummyOnlineQuantConfig())
+        mapping = get_param_names_mapping(
+            {
+                **model.param_names_mapping,
+                r"^layers\.0\.attention\.to_q\.lora_A$": (
+                    "layers.0.attention.to_qkv.lora_A",
+                    0,
+                    3,
+                ),
+            }
+        )
+        items = _make_checkpoint() + [
+            ("layers.0.attention.to_q.lora_A", torch.ones(4, 16))
+        ]
+        with self.assertRaisesRegex(ValueError, "Incomplete checkpoint slices.*lora_A"):
+            self._load(model, items, strict=True, param_names_mapping=mapping)
+        model = _StreamingModel(_DummyOnlineQuantConfig())
+        self._load(model, items, strict=False, param_names_mapping=mapping)
+        self.assertNotIn(
+            "layers.0.attention.to_qkv.lora_A", model.reverse_param_names_mapping
+        )
+        self.assertEqual(model.blocks[0].to_qkv.weight.dtype, torch.int8)
+
+    def test_non_strict_rejects_incomplete_model_qkv(self):
+        items = [(k, v) for k, v in _make_checkpoint() if k != "blocks.0.to_v.weight"]
+        with self.assertRaisesRegex(ValueError, "Incomplete checkpoint slices.*to_qkv"):
+            self._load(_StreamingModel(_DummyOnlineQuantConfig()), items, strict=False)
+
+    def test_non_strict_rejects_duplicate_qkv_slice(self):
+        items = _make_checkpoint()
+        with self.assertRaisesRegex(ValueError, "Duplicate checkpoint slice"):
+            self._load(
+                _StreamingModel(_DummyOnlineQuantConfig()),
+                [items[0]] + items,
+                strict=False,
+            )
 
     def test_rejects_packed_and_split_qkv(self):
         items = _make_checkpoint()

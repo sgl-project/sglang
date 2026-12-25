@@ -50,7 +50,6 @@ from sglang.multimodal_gen.runtime.loader.checkpoints import (
 )
 from sglang.multimodal_gen.runtime.loader.host_spill import HostSpill
 from sglang.multimodal_gen.runtime.loader.quantization import (
-    configure_quantization_device,
     is_quantized_post_load_module,
     process_model_weights_after_loading,
     process_single_module_weights_after_loading,
@@ -1027,13 +1026,13 @@ def _load_streaming_online_quantized_state_dict(
             return host_spill.tensor(name, shape, dtype)
         return None
 
-    configure_quantization_device()
     for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
         full_sd_iterator,
         param_names_mapping,
         valid_target_names=set(meta_sd.keys()),
         fused_tensor_factory=spill_fused if host_spill is not None else None,
-        strict=True,
+        strict=strict,
+        streaming=True,
     ):
         spill = host_spill if target_param_name not in param_to_modules else None
         if spill is not None:
