@@ -290,7 +290,12 @@ def handle_mlu_attention_backend_compatibility(server_args: Any):
 def handle_mps_backends(server_args: Any):
     cfg = resolving_view(server_args)
     if cfg.device == "mps":
-        if not use_mlx():
+        # Keep mlx-compiled on the normal loop because its lookahead path
+        # depends on it; standard Torch MPS eager uses the standard overlap loop.
+        if (
+            not use_mlx()
+            and getattr(cfg, "mps_execution_backend", None) == "mlx-compiled"
+        ):
             declare_resolution(
                 server_args,
                 "_handle_mps_backends",

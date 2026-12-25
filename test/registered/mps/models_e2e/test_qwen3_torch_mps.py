@@ -57,7 +57,6 @@ class TestQwen3TorchMps(CustomTestCase):
             device="mps",
             env=env,
             other_args=[
-                "--disable-overlap-schedule",
                 "--attention-backend",
                 "torch_native",
                 "--sampling-backend",
@@ -71,6 +70,8 @@ class TestQwen3TorchMps(CustomTestCase):
             ],
         )
         try:
+            info = requests.get(f"{self.base_url}/server_info", timeout=30).json()
+            self.assertFalse(info["disable_overlap_schedule"])
             prompt = (
                 "This is a deterministic prefix about science and geography. " * 24
                 + "The capital of France is"

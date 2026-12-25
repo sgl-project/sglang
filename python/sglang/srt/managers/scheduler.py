@@ -2112,8 +2112,13 @@ class Scheduler(
     def init_streams(self, model_runner) -> None:
         # A scheduler that runs ahead of forwards gets its own stream so its
         # work does not queue behind them; otherwise both share one stream.
+        # MPS has a single implicit command queue and torch.mps.Event.record()
+        # takes no stream argument, so MPS shares forward_stream.
         self.forward_stream = model_runner.forward_stream
-        if get_schedule().runs_ahead_of_forwards:
+        if (
+            get_schedule().runs_ahead_of_forwards
+            and str(model_runner.device).split(":", 1)[0] != "mps"
+        ):
             self.schedule_stream = torch.get_device_module(model_runner.device).Stream(
                 priority=envs.SGLANG_PLB_STREAM_PRIORITY.get()
             )
@@ -2121,6 +2126,10 @@ class Scheduler(
             self.schedule_stream = self.forward_stream
 
     def _gpu_work_on_forward_stream(self) -> bool:
+        # MPS exposes one implicit Metal command queue, so copy_stream shares
+        # forward_stream while host scheduling still overlaps queued GPU work.
+        if str(self.device).split(":", 1)[0] == "mps":
+            return True
         # Muse Spark's monokernel launches need every one of their workgroups resident
         # at once (they wait on each other); a kernel on another stream that takes a CU
         # while one is dispatched can leave it waiting forever. Keep the scheduler's GPU
@@ -2508,6 +2517,17 @@ class Scheduler(
             self.hbm_lender.close()
         destroy_global_experts_capturer()
         destroy_global_indexer_capturer()
+
+        # Release device event references before Python interpreter teardown
+        # (PyTorch MPS Event.__del__ can fail if finalized during shutdown).
+        while self.inflight_steps:
+            self.inflight_steps.popleft()
+        if getattr(self, "future_map", None) is not None:
+            self.future_map.publish_ready = None
+        self._copy_done_events = None
+        self._sched_to_fwd_event = None
+        self._fwd_to_sched_event = None
+        self._fwd_to_copy_event = None
 
         rank_consensus_checker.shutdown()
 
