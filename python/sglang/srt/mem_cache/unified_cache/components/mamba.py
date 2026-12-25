@@ -1168,12 +1168,6 @@ class MambaComponent(TreeComponent):
     def _defers_checkpoint(
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
-        """Below checkpoint level 3 a running request publishes a state only at
-        its branching point, a caller-targeted prefix boundary, or, on a PD
-        prefill worker, once its prompt is complete. A sliding-window tree
-        keeps every chunk: prefill frees window rows only behind a checkpoint
-        the tree takes. A streaming turn that publishes its KV keeps every
-        checkpoint: its finish inserts nothing."""
         if (
             self.checkpoints_level >= 3
             or self.cache.is_swa_enabled

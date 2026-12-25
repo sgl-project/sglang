@@ -796,14 +796,31 @@ class TestTargetedPrefixCheckpointDepth(unittest.TestCase):
                     ChatCompletionRequest(messages=msgs, **bad_kwargs)
 
     def test_chat_resolve_prefix_checkpoint_len(self):
-        from sglang.srt.entrypoints.openai.protocol import ChatCompletionRequest
-        from sglang.srt.entrypoints.openai.serving_chat import (
+        from sglang.srt.entrypoints.openai.protocol import (
+            ChatCompletionRequest,
             MessageProcessingResult,
-            OpenAIServingChat,
         )
+        from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 
-        serving = object.__new__(OpenAIServingChat)
-        serving.tokenizer_manager = SimpleNamespace(tokenizer=None)
+        tokenizer_manager = SimpleNamespace(
+            server_args=None,
+            tokenizer=None,
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(
+                    architectures=["LlamaForCausalLM"],
+                    model_type="llama",
+                    to_dict=lambda: {},
+                ),
+                get_default_sampling_params=lambda: {},
+            ),
+            config_value=lambda name: None,
+        )
+        template_manager = SimpleNamespace(
+            chat_template_name="llama-3",
+            python_chat_template=None,
+        )
+        with get_context().override_server_args(default_chat_template_kwargs=None):
+            serving = OpenAIServingChat(tokenizer_manager, template_manager)
         rendered_calls = []
 
         def fake_process_messages(req, is_multimodal):
