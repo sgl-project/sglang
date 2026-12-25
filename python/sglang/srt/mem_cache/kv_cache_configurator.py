@@ -1617,20 +1617,14 @@ class KVCacheConfigurator:
             )
         layer_types = get_dflash_layer_types(mc.hf_config)
         if layer_types is None:
-            return WindowMiss(
-                reason="the draft declares no layer_types", fixable_by_draft=True
-            )
+            return WindowMiss(reason="the draft declares no layer_types")
         if not len(layer_types) == mc.num_hidden_layers > 0:
             return WindowMiss(
                 reason=f"the draft declares {len(layer_types)} layer types for "
                 f"{mc.num_hidden_layers} layers",
-                fixable_by_draft=True,
             )
         if not all(kind == "sliding_attention" for kind in layer_types):
-            return WindowMiss(
-                reason="not every draft layer declares sliding_attention",
-                fixable_by_draft=True,
-            )
+            return WindowMiss(reason="not every draft layer declares sliding_attention")
         return None
 
     def _draft_window_layers(self, draft_model_config, *, draft_backend) -> tuple:
@@ -1663,10 +1657,7 @@ class KVCacheConfigurator:
             return (
                 (),
                 None,
-                WindowMiss(
-                    reason=f"the draft's sliding window resolves to {window}",
-                    fixable_by_draft=True,
-                ),
+                WindowMiss(reason=f"the draft's sliding window resolves to {window}"),
             )
         return tuple(range(draft_model_config.num_hidden_layers)), window, None
 
@@ -1800,33 +1791,52 @@ class KVCacheConfigurator:
 
         if decision.placement is None:
             return decision
-        # PD transfer of a fused draft is validated only for drafts riding in
-        # the target's window sub-pools.
-        refusal = (
-            window_sharing_refusal(
-                placement=decision.placement,
-                profile=profile,
-                ctx=ctx,
-                window_miss=window_miss,
+        # PD carries a fused draft whose parts ride in the full sub-pool or in
+        # window sub-pools (the target's, or a draft-only window band): each is
+        # sent as a whole entry envelope with its own retained length.
+        refusal = None
+        if get_disagg().disaggregation_mode != "null":
+            refusal = window_sharing_refusal(placement=decision.placement, ctx=ctx)
+            parallel = get_parallel()
+            # Only drafts in the target's own window sub-pools were carried
+            # with attention DP or CP before.
+            leaves_target_windows = "full" in decision.placement.hosts() or bool(
+                decision.placement.own_bands(ctx.target_lifetimes)
             )
-            if get_disagg().disaggregation_mode != "null"
-            else None
-        )
+            if (
+                refusal is None
+                and leaves_target_windows
+                and (parallel.attn_dp_enabled or parallel.attn_cp_size != 1)
+            ):
+                refusal = (
+                    "attention DP is enabled."
+                    if parallel.attn_dp_enabled
+                    else f"attention CP size is {parallel.attn_cp_size}."
+                )
         if refusal is not None:
             return FusedDraftDecision(
                 declined=(
                     "PD disaggregation with unified memory supports a speculative "
-                    "draft only when all its layers share the target's "
-                    f"sliding-window sub-pools; {refusal}"
+                    "draft only when its layers ride in the full sub-pool or in "
+                    "sliding-window sub-pools (no recurrent state), without "
+                    f"attention DP or CP; {refusal}"
                 )
             )
         draft = aux.draft_model_config
+        note = decision.note
+        if (
+            note is None
+            and window_miss is not None
+            and "full" in decision.placement.hosts()
+        ):
+            note = f"the draft rides in the full sub-pool: {window_miss.reason}"
         return msgspec.structs.replace(
             decision,
             placement=msgspec.structs.replace(
                 decision.placement,
                 source=(draft.model_path, draft.revision),
             ),
+            note=note,
         )
 
     def _replayssm_spec_model(self) -> bool:

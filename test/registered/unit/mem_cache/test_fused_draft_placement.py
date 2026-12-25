@@ -680,10 +680,14 @@ class TestFusedDraftDecision(CustomTestCase):
         platform=None,
         draft_overrides=None,
         disaggregation_mode="null",
+        compress=False,
+        recurrent=False,
     ):
         """``draft_quant_config`` is the quant config the draft model keeps
         once built; by default one declaring an FP8 KV cache exactly when the
-        host's dtype is FP8. ``quant_config_reads`` collects every read of it."""
+        host's dtype is FP8. ``quant_config_reads`` collects every read of it.
+        ``recurrent``: the target has recurrent state, and the draft is a
+        per-depth conv-chain head carrying a state block of its own."""
         from sglang.srt.configs.model_config import AttentionArch
         from sglang.srt.mem_cache import kv_cache_configurator as kvc
         from sglang.srt.speculative import draft_worker_common
@@ -693,8 +697,10 @@ class TestFusedDraftDecision(CustomTestCase):
         cfg.sliding_window_size = resolved_window
         cfg.draft_parallel_layout = draft_parallel_layout
         cfg.is_hybrid_swa = True
-        cfg.is_hybrid_swa_compress = False
-        cfg.mambaish_config = None
+        cfg.is_hybrid_swa_compress = compress
+        cfg.mambaish_config = _TRUNK_STATE if recurrent else None
+        cfg.hybrid_gdn_config = None
+        cfg.hybrid_kda_config = None
         cfg.use_mla_backend = False
         cfg.is_draft_worker = False
         cfg.spec_algorithm = SpeculativeAlgorithm.from_string(algorithm)
@@ -716,6 +722,13 @@ class TestFusedDraftDecision(CustomTestCase):
             get_swa_num_kv_heads=lambda tp: 4,
             swa_head_dim=64,
             swa_v_head_dim=64,
+            # A compressed hybrid-SWA target reads its window geometry here.
+            hf_text_config=SimpleNamespace(
+                v_head_dim=64,
+                swa_num_key_value_heads=4,
+                swa_head_dim=64,
+                swa_v_head_dim=64,
+            ),
         )
         cfg.kv_cache_dtype = host_kv_dtype
         cfg.kv_cache_dtype_str = kv_cache_dtype_flag
@@ -760,6 +773,12 @@ class TestFusedDraftDecision(CustomTestCase):
             speculative_draft_attention_backend=draft_backend,
             speculative_draft_window_size=draft_window_size,
         )
+        if recurrent:
+            draft_overrides = dict(
+                num_nextn_predict_layers=1,
+                hf_text_config=SimpleNamespace(mtp_local_layer_ids=[0]),
+                **(draft_overrides or {}),
+            )
         for name, value in (draft_overrides or {}).items():
             setattr(cfg.spec_aux_config.draft_model_config, name, value)
         if draft_quant_config is _LIKE_HOST:
@@ -790,8 +809,10 @@ class TestFusedDraftDecision(CustomTestCase):
                 return_value=SimpleNamespace(
                     disaggregation_decode_retraction_backup=retraction_backup,
                     disaggregation_mode=disaggregation_mode,
+                    enable_pd_role_switch=False,
                 ),
             ),
+            patch.object(kvc, "mamba_cache_chunk_size", return_value=64),
             patch.object(kvc, "get_spec", return_value=spec),
             patch.object(
                 kvc,
@@ -803,7 +824,10 @@ class TestFusedDraftDecision(CustomTestCase):
             patch.object(
                 draft_worker_common, "attention_backends", return_value=target_backends
             ),
-            patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None),
+            patch(
+                "sglang.srt.configs.hybrid_arch.mambaish_config",
+                return_value=_TRUNK_STATE if recurrent else None,
+            ),
             get_parallel().override(attn_dcp_size=dcp_size),
             override_platform(is_xpu=False, is_hip=False, **(platform or {})),
             patch(
@@ -870,68 +894,66 @@ class TestFusedDraftDecision(CustomTestCase):
 
     def test_an_all_window_dflash_draft_stays_full_unless_eligible(self):
         """A one-token window resolves to zero and cannot use a window band."""
-        for name, kwargs, reason, fixable_by_draft in (
-            ("window of one token", dict(sliding_window=1), "resolves to 0", True),
-            ("not CUDA", dict(platform={"is_cuda": False}), "needs CUDA", False),
-            ("EAGLE", dict(algorithm="EAGLE"), "needs DFLASH", False),
+        for name, kwargs, reason in (
+            ("window of one token", dict(sliding_window=1), "resolves to 0"),
+            ("not CUDA", dict(platform={"is_cuda": False}), "needs CUDA"),
+            ("EAGLE", dict(algorithm="EAGLE"), "needs DFLASH"),
             (
                 "no window index path",
                 dict(draft_backend="triton"),
                 "backend 'triton'",
-                False,
             ),
             (
                 "a full-attention layer",
                 dict(layer_types=["full_attention"]),
                 "declares sliding_attention",
-                True,
             ),
             (
                 "explicit draft window",
                 dict(draft_window_size=64),
                 "--speculative-draft-window-size=64",
-                False,
             ),
-            ("MLA draft", dict(draft_mla=True), "MLA", False),
-            ("attention DP", dict(tp_size=2, attn_dp_size=2), "attention DP", False),
+            ("MLA draft", dict(draft_mla=True), "MLA"),
+            ("attention DP", dict(tp_size=2, attn_dp_size=2), "attention DP"),
             (
                 "attention CP",
                 dict(tp_size=2, attn_cp_size=2),
                 "attention CP size is 2",
-                False,
             ),
-            ("decode CP", dict(dcp_size=2), "DCP size is 2", False),
+            ("decode CP", dict(dcp_size=2), "DCP size is 2"),
             (
                 "draft window memory off",
                 dict(draft_overrides={"disable_hybrid_swa_memory": True}),
                 "hybrid SWA memory is disabled",
-                False,
             ),
             (
                 "window geometry differs",
                 dict(draft_overrides={"swa_head_dim": 32}),
                 "KV geometry differs",
-                False,
             ),
             (
                 "window KV heads differ",
                 dict(draft_overrides={"get_swa_num_kv_heads": lambda tp: 2}),
                 "KV geometry differs",
-                False,
             ),
         ):
             with self.subTest(name):
                 placement = self._all_window_dflash(**kwargs)
                 self.assertIsNotNone(placement)
                 self.assertEqual(placement.hosts(), ("full",))
-                declined = self._all_window_dflash_decision(
+                # PD carries the draft in the full sub-pool; the note says why
+                # window placement did not apply.
+                decision = self._all_window_dflash_decision(
                     disaggregation_mode="prefill", **kwargs
-                ).declined
-                self.assertIn("would use ['full']", declined)
-                self.assertIn(reason, declined)
-                self.assertEqual(
-                    "Use an all-sliding-window" in declined, fixable_by_draft
                 )
+                if name in ("attention DP", "attention CP"):
+                    # PD keeps refusing a fused draft with attention DP or CP.
+                    self.assertIn("without attention DP or CP", decision.declined)
+                    continue
+                self.assertIsNone(decision.declined)
+                self.assertEqual(decision.placement.hosts(), ("full",))
+                self.assertIn("rides in the full sub-pool", decision.note)
+                self.assertIn(reason, decision.note)
 
     def test_a_draft_resolving_mxfp8_kv_is_declined(self):
         """A draft region stores no block scales, so a draft whose KV resolves
@@ -955,43 +977,61 @@ class TestFusedDraftDecision(CustomTestCase):
         (host,) = placement.hosts()
         self.assertEqual(placement.parts[host].geometry.kv_cache_dtype, torch.bfloat16)
 
-    def test_pd_admits_only_a_draft_in_the_target_window_sub_pools(self):
-        for mode in ("prefill", "decode"):
+    def test_pd_carries_a_compressed_targets_draft_in_the_full_sub_pool(self):
+        """A compressed hybrid-SWA target (MiMo-V2) takes no window placement,
+        so its all-window DFLASH draft rides in the full sub-pool, whose whole
+        envelope PD sends; a note says why window placement did not apply."""
+        for mode in ("null", "prefill", "decode"):
+            for name, kwargs in (
+                ("same window", {}),
+                ("another window", dict(sliding_window=65)),
+            ):
+                with self.subTest(mode=mode, draft=name):
+                    decision = self._all_window_dflash_decision(
+                        compress=True, disaggregation_mode=mode, **kwargs
+                    )
+                    self.assertIsNone(decision.declined)
+                    self.assertEqual(decision.placement.hosts(), ("full",))
+                    self.assertIn("rides in the full sub-pool", decision.note)
+                    self.assertIn("compressed hybrid-SWA", decision.note)
+
+    def test_a_draft_in_full_or_window_sub_pools_is_placed_in_every_mode(self):
+        for mode in ("null", "prefill", "decode"):
             with self.subTest(mode=mode, draft="target window"):
                 decision = self._all_window_dflash_decision(disaggregation_mode=mode)
                 self.assertEqual(decision.placement.hosts(), ("window_127",))
-            for name, kwargs, reason, fixable_by_draft in (
-                (
-                    "full band",
-                    dict(draft_window_size=64),
-                    "window-size=64 is set",
-                    False,
-                ),
-                (
-                    "own window band",
-                    dict(sliding_window=65),
-                    "(draft-only: ['window_64']) because 1 sliding-window draft "
-                    "layer(s) need a band of their own: its window 64 differs from "
-                    "the target's windows [127]",
-                    True,
-                ),
-            ):
-                with self.subTest(mode=mode, draft=name):
-                    self.assertIsNotNone(self._all_window_dflash(**kwargs))
-                    decision = self._all_window_dflash_decision(
-                        disaggregation_mode=mode, **kwargs
-                    )
-                    self.assertIsNone(decision.placement)
-                    self.assertRegex(
-                        decision.declined, "share the target's sliding-window"
-                    )
-                    self.assertIn(reason, decision.declined)
-                    self.assertEqual(
-                        "Use an all-sliding-window" in decision.declined,
-                        fixable_by_draft,
-                    )
+            with self.subTest(mode=mode, draft="own window band"):
+                # A window that differs from the target's gets a draft-only
+                # window band; PD sends it as its own wire entry.
+                decision = self._all_window_dflash_decision(
+                    disaggregation_mode=mode, sliding_window=65
+                )
+                self.assertIsNotNone(decision.placement, decision.declined)
+                self.assertEqual(decision.placement.hosts(), ("window_64",))
+            with self.subTest(mode=mode, draft="full band"):
+                # Window placement does not apply (a set draft window): the
+                # draft rides in the full sub-pool, whose envelope PD sends.
+                decision = self._all_window_dflash_decision(
+                    disaggregation_mode=mode, draft_window_size=64
+                )
+                self.assertIsNotNone(decision.placement, decision.declined)
+                self.assertEqual(decision.placement.hosts(), ("full",))
 
-    def test_pd_refusal_names_every_layer_kind_off_the_target_windows(self):
+    def test_pd_keeps_a_target_window_draft_under_attention_dp_or_cp(self):
+        """A draft whose layers all share the target's window sub-pools stays
+        admitted under PD with attention DP or CP, as before."""
+        for kwargs in (
+            dict(tp_size=2, attn_dp_size=2),
+            dict(tp_size=2, attn_cp_size=2),
+        ):
+            with self.subTest(**kwargs):
+                decision = self._decide(
+                    draft_window=128, disaggregation_mode="prefill", **kwargs
+                )
+                self.assertIsNone(decision.declined)
+                self.assertNotIn("full", decision.placement.hosts())
+
+    def test_pd_carries_full_and_window_draft_parts(self):
         from sglang.srt.mem_cache.layout.fused_draft import (
             PlacementContext,
             draft_kv_profile,
@@ -1014,43 +1054,64 @@ class TestFusedDraftDecision(CustomTestCase):
         )
         with patch("sglang.srt.configs.hybrid_arch.mambaish_config", return_value=None):
             profile = draft_kv_profile(draft, num_layers=2, attn_tp_size=1, window=64)
-        for name, ctx, hosts, hint in (
+        for name, ctx, hosts in (
             (
                 "matching target window",
                 PlacementContext(
                     target_lifetimes=(FullLifetime(), WindowLifetime(window=64))
                 ),
-                "['full', 'window_64']",
-                True,
+                ("full", "window_64"),
             ),
             (
                 "target window 127",
                 PlacementContext(
                     target_lifetimes=(FullLifetime(), WindowLifetime(window=127))
                 ),
-                "['full', 'window_64'] (draft-only: ['window_64'])",
-                True,
+                ("full", "window_64"),
             ),
             (
                 "no target window",
                 PlacementContext(target_lifetimes=(FullLifetime(),)),
-                "['full', 'window_64'] (draft-only: ['window_64'])",
-                False,
+                ("full", "window_64"),
+            ),
+            (
+                "target window of unknown length",
+                PlacementContext(
+                    target_lifetimes=(FullLifetime(), WindowLifetime(window=None))
+                ),
+                ("full", "window_64"),
             ),
         ):
             with self.subTest(name):
                 placement = place_fused_draft(
                     profile=profile, num_runners=1, ctx=ctx, store_dtype=_DTYPE
                 ).placement
-                refusal = window_sharing_refusal(
-                    placement=placement, profile=profile, ctx=ctx, window_miss=None
+                refusal = window_sharing_refusal(placement=placement, ctx=ctx)
+                self.assertEqual(placement.hosts(), hosts)
+                if name in ("no target window", "target window of unknown length"):
+                    # PD decode sizes its window paths by the target's windows.
+                    self.assertIn("the target has no sliding-window", refusal)
+                    continue
+                self.assertIsNone(refusal)
+
+    def test_pd_refuses_a_draft_carrying_recurrent_state(self):
+        """PD carries no draft part in a state sub-pool, and says only that;
+        aggregated, the state part rides in the target's state sub-pool."""
+        for mode in ("null", "prefill", "decode"):
+            with self.subTest(mode=mode):
+                decision = self._decide(recurrent=True, disaggregation_mode=mode)
+                if mode == "null":
+                    self.assertIsNone(decision.declined)
+                    self.assertEqual(decision.placement.hosts(), ("full", "mamba"))
+                    continue
+                self.assertIsNone(decision.placement)
+                self.assertTrue(
+                    decision.declined.endswith(
+                        "this draft would use ['full', 'mamba'] because the draft "
+                        "carries recurrent state."
+                    ),
+                    decision.declined,
                 )
-                self.assertIn(f"would use {hosts} because", refusal)
-                self.assertIn("1 draft layer(s) are full-attention layers", refusal)
-                self.assertEqual(
-                    "need a band of their own" in refusal, "draft-only" in hosts
-                )
-                self.assertEqual("Use an all-sliding-window" in refusal, hint)
 
     def test_a_draft_window_known_only_once_built_is_refused(self):
         with self.assertRaisesRegex(ValueError, "sliding_layer_window_size"):
