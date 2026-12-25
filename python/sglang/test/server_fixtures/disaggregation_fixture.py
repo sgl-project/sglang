@@ -24,6 +24,7 @@ from sglang.test.test_utils import (
     popen_with_error_check,
     start_subprocess_fail_fast_watcher,
     terminate_and_kill_process_tree,
+    try_cached_model,
 )
 from sglang.utils import wait_for_http_ready
 
@@ -286,6 +287,72 @@ class PDDisaggregationServerBase(CustomTestCase):
 
         # wait for 5 seconds
         time.sleep(5)
+
+
+class HeterogeneousTPServerBase(PDDisaggregationServerBase):
+    """Prefill and decode on disjoint four-GPU groups with different TP sizes."""
+
+    model_path: ClassVar[str]
+    staging_env: ClassVar[Optional[dict[str, str]]] = None
+    decode_base_gpu_id = 4
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        envs.SGLANG_ENABLE_JIT_DEEPGEMM.set(False)
+        cls.model = try_cached_model(cls.model_path)
+        cls.start_prefill()
+        cls.start_decode()
+        cls.wait_server_ready(cls.prefill_url + "/health", process=cls.process_prefill)
+        cls.wait_server_ready(cls.decode_url + "/health", process=cls.process_decode)
+        cls.launch_lb()
+
+    @classmethod
+    def _launch_worker(cls, mode, url, tp_size, gpu_ids, extra_args):
+        args = [
+            "--trust-remote-code",
+            "--disaggregation-mode",
+            mode,
+            "--disaggregation-bootstrap-port",
+            cls.bootstrap_port,
+            "--tp",
+            str(tp_size),
+            *extra_args,
+            "--enable-metrics",
+            "--enable-request-time-stats-logging",
+        ]
+        args += cls.transfer_backend + cls.rdma_devices_for(gpu_ids)
+        kwargs = {}
+        if cls.staging_env is not None:
+            kwargs["env"] = {**os.environ, **cls.staging_env}
+        return popen_launch_pd_server(
+            cls.model,
+            url,
+            timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
+            other_args=args,
+            **kwargs,
+        )
+
+    @classmethod
+    def start_prefill(cls):
+        cls.process_prefill = cls._launch_worker(
+            "prefill",
+            cls.prefill_url,
+            cls.prefill_tp_size,
+            range(cls.prefill_tp_size),
+            cls.extra_prefill_args,
+        )
+
+    @classmethod
+    def start_decode(cls):
+        start = cls.decode_base_gpu_id
+        cls.process_decode = cls._launch_worker(
+            "decode",
+            cls.decode_url,
+            cls.decode_tp_size,
+            range(start, start + cls.decode_tp_size),
+            ["--base-gpu-id", str(start), *cls.extra_decode_args],
+        )
 
 
 def find_sgl_router_binary() -> str:

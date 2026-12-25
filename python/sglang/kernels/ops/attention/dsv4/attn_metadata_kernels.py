@@ -710,3 +710,84 @@ def build_page_table_positions_small(
         page_table=table,
         swa_topk_lengths=swa,
     )
+
+
+@triton.jit
+def _refresh_dspark_draft_block_metadata_kernel(
+    req_to_token_ptr,
+    req_pool_indices_ptr,
+    seq_lens_ptr,
+    out_cache_loc_ptr,
+    raw_out_loc_ptr,
+    seq_lens_casual_ptr,
+    positions_casual_ptr,
+    page_table_ptr,
+    rt_stride,
+    out_loc_len,
+    n_q,
+    BLOCK_SIZE: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    BLOCK_Q: tl.constexpr,
+):
+    offs = tl.program_id(0) * BLOCK_Q + tl.arange(0, BLOCK_Q)
+    mask = offs < n_q
+    req_i = offs // BLOCK_SIZE
+    step = offs % BLOCK_SIZE
+    base_len = tl.load(seq_lens_ptr + req_i, mask=mask, other=0).to(tl.int32)
+    seq_len_causal = base_len + step + 1
+    pos_causal = base_len + step
+    rp = tl.load(req_pool_indices_ptr + req_i, mask=mask, other=0).to(tl.int64)
+    tok0 = tl.load(req_to_token_ptr + rp * rt_stride, mask=mask, other=0).to(tl.int32)
+    out_val = tl.load(
+        out_cache_loc_ptr + offs, mask=mask & (offs < out_loc_len), other=0
+    )
+    tl.store(
+        raw_out_loc_ptr + offs,
+        out_val.to(raw_out_loc_ptr.dtype.element_ty),
+        mask=mask,
+    )
+    tl.store(seq_lens_casual_ptr + offs, seq_len_causal, mask=mask)
+    tl.store(positions_casual_ptr + offs, pos_causal, mask=mask)
+    tl.store(page_table_ptr + offs, tok0 // PAGE_SIZE, mask=mask)
+
+
+def refresh_dspark_draft_block_metadata_inplace(
+    *,
+    req_to_token: torch.Tensor,
+    req_pool_indices: torch.Tensor,
+    seq_lens: torch.Tensor,
+    out_cache_loc: torch.Tensor,
+    raw_out_loc: torch.Tensor,
+    seq_lens_casual: torch.Tensor,
+    positions_casual: torch.Tensor,
+    page_table: torch.Tensor,
+    block_size: int,
+    page_size: int,
+) -> None:
+    """Refresh captured DSpark draft-block metadata buffers in one launch.
+
+    Replaces the multi-kernel prefill rebuild plus D2D ``copy_`` chain in
+    ``init_forward_metadata_out_graph`` (which otherwise emits a cast kernel
+    plus three 20 B D2D memcpy graph nodes on the forked head-prep stream).
+    """
+    bs = int(seq_lens.numel())
+    n_q = bs * block_size
+    block_q = min(256, max(16, triton.next_power_of_2(n_q)))
+    num_warps = 1 if block_q <= 32 else 4
+    _refresh_dspark_draft_block_metadata_kernel[(triton.cdiv(n_q, block_q),)](
+        req_to_token,
+        req_pool_indices,
+        seq_lens,
+        out_cache_loc,
+        raw_out_loc,
+        seq_lens_casual,
+        positions_casual,
+        page_table,
+        req_to_token.stride(0),
+        int(out_cache_loc.numel()),
+        n_q,
+        BLOCK_SIZE=block_size,
+        PAGE_SIZE=page_size,
+        BLOCK_Q=block_q,
+        num_warps=num_warps,
+    )

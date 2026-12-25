@@ -12,11 +12,12 @@ from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend impor
     AscendTorchNativeAttnBackend,
 )
 from sglang.test.ci.ci_register import register_npu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_npu_ci(est_time=4, suite="extra-a-test-npu")
 
 
-class TestScaledDotProductAttentionWithSoftcapping(unittest.TestCase):
+class TestScaledDotProductAttentionWithSoftcapping(CustomTestCase):
     def setUp(self):
         self.backend = AscendTorchNativeAttnBackend()
 
@@ -148,7 +149,7 @@ class TestScaledDotProductAttentionWithSoftcapping(unittest.TestCase):
         self.assertTrue(torch.allclose(out, ref, atol=1e-5))
 
 
-class TestRunSdpaForwardExtend(unittest.TestCase):
+class TestRunSdpaForwardExtend(CustomTestCase):
     def setUp(self):
         self.backend = AscendTorchNativeAttnBackend()
 
@@ -549,7 +550,7 @@ class TestRunSdpaForwardExtend(unittest.TestCase):
         self.assertEqual(result.dtype, torch.float32)
 
 
-class TestRunSdpaForwardDecode(unittest.TestCase):
+class TestRunSdpaForwardDecode(CustomTestCase):
     def setUp(self):
         self.backend = AscendTorchNativeAttnBackend()
 
