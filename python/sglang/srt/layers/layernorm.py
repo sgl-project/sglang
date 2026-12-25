@@ -36,12 +36,14 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    get_device_sm,
     is_cuda,
     is_flashinfer_available,
     is_hip,
     is_mlu,
     is_musa,
     is_npu,
+    is_sm90_supported,
     is_sm100_supported,
     is_xpu,
 )
@@ -141,6 +143,19 @@ if _is_hip:
     except ImportError:
         _has_rocm_triton_gemma_rms_norm = False
 
+# The JIT rmsnorm family is tuned on SM89 (Ada), SM90 (Hopper), and SM100 (Blackwell);
+# other archs keep flashinfer.
+_JIT_RMSNORM_DTYPES = (torch.bfloat16, torch.float16)
+
+
+def _is_jit_rmsnorm_arch_supported() -> bool:
+    return (
+        is_sm100_supported()
+        or is_sm90_supported()
+        or (is_cuda() and get_device_sm() == 89)
+    )
+
+
 if _is_cuda:
     from sglang.kernels.ops.layernorm.norm import (
         fused_add_rmsnorm as _jit_fused_add_rmsnorm,
@@ -154,12 +169,10 @@ if _is_cuda:
     from sglang.kernels.ops.layernorm.norm import rmsnorm as _jit_rmsnorm
     from sglang.kernels.ops.layernorm.norm import rmsnorm_quant as _jit_rmsnorm_quant
 
-    # The JIT rmsnorm family is tuned on SM100 (B200 / B300); other archs keep flashinfer.
-    _JIT_RMSNORM_DTYPES = (torch.bfloat16, torch.float16)
-
     def _jit_rmsnorm_family_available(hidden_size: int) -> bool:
-        return is_sm100_supported() and _is_supported_jit_rmsnorm_hidden_size(
-            hidden_size
+        return (
+            _is_jit_rmsnorm_arch_supported()
+            and _is_supported_jit_rmsnorm_hidden_size(hidden_size)
         )
 
 else:
