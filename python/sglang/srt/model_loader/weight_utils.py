@@ -1030,9 +1030,10 @@ def filter_duplicate_safetensors_files(
     weight_files_in_index = set()
     for weight_name in weight_map:
         weight_files_in_index.add(os.path.join(hf_folder, weight_map[weight_name]))
-    # Fail fast if the index references shard files that are not on disk (e.g. an
-    # incomplete or interrupted download). For subfolder-scoped loads, only
-    # validate the indexed shards that match the requested source patterns.
+    # Fail fast if the index references shard files missing from the directory
+    # listing or from disk (e.g. an incomplete download, or stale FUSE/cache
+    # metadata where stat and readdir disagree). For subfolder-scoped loads,
+    # only validate the indexed shards that match the requested source patterns.
     if allow_patterns is None:
         files_to_validate = weight_files_in_index
     else:
@@ -1042,18 +1043,35 @@ def filter_duplicate_safetensors_files(
             if any(fnmatch.fnmatch(rel_path, pattern) for pattern in allow_patterns):
                 files_to_validate.add(f)
 
-    if "://" in hf_folder:
-        missing_files = sorted(files_to_validate.difference(hf_weights_files))
-    else:
-        missing_files = sorted(f for f in files_to_validate if not os.path.isfile(f))
+    is_uri = "://" in hf_folder
+    norm = (lambda p: p) if is_uri else os.path.abspath
+
+    listed_files = {norm(f) for f in hf_weights_files}
+    sorted_files_to_validate = sorted(files_to_validate)
+    unlisted_files = [
+        f for f in sorted_files_to_validate if norm(f) not in listed_files
+    ]
+    missing_files = (
+        unlisted_files
+        if is_uri
+        else [f for f in sorted_files_to_validate if not os.path.isfile(f)]
+    )
     if missing_files:
         raise RuntimeError(
             f"{index_file} references {len(missing_files)} shard file(s) missing "
             f"from {hf_folder} (incomplete download?): "
             f"{[os.path.basename(f) for f in missing_files]}"
         )
+    if unlisted_files:
+        raise RuntimeError(
+            f"{index_file} references {len(unlisted_files)} shard file(s) that "
+            f"pass os.path.isfile() but are missing from the directory listing of "
+            f"{hf_folder} (stale FUSE or distributed-cache metadata?): "
+            f"{[os.path.basename(f) for f in unlisted_files]}"
+        )
     # Filter out any fields that are not found in the index file.
-    hf_weights_files = [f for f in hf_weights_files if f in weight_files_in_index]
+    indexed_files = {norm(f) for f in weight_files_in_index}
+    hf_weights_files = [f for f in hf_weights_files if norm(f) in indexed_files]
     return hf_weights_files
 
 
@@ -1180,6 +1198,66 @@ def np_cache_weights_iterator(
         with open(param_path, "rb") as f:
             param = np.load(f)
         yield name, torch.from_numpy(param)
+
+
+_PREFETCH_RAM_THRESHOLD_PCT = 90
+
+
+def should_auto_prefetch_checkpoints(files: List[str]) -> bool:
+    """Enable prefetch on shared storage when the checkpoint fits in available RAM."""
+    if not files:
+        return False
+
+    from sglang.srt.mem_cache.host_memory import host_memory_headroom_bytes
+    from sglang.srt.utils.weight_page_cache_prefetch import (
+        _filesystem_type,
+        _is_shared_filesystem,
+        _mount_table,
+    )
+
+    try:
+        fs_type = _filesystem_type(files[0], _mount_table())
+    except OSError:
+        fs_type = None
+    is_shared_fs = _is_shared_filesystem(fs_type)
+
+    try:
+        total_bytes = sum(os.path.getsize(f) for f in files)
+        avail_bytes = host_memory_headroom_bytes()
+    except (OSError, RuntimeError):
+        logger.debug("Could not size checkpoints or RAM; skipping auto-prefetch.")
+        return False
+
+    fits_in_ram = total_bytes <= (_PREFETCH_RAM_THRESHOLD_PCT / 100.0) * avail_bytes
+    fs_name = fs_type.upper() if fs_type else "unknown"
+
+    if not is_shared_fs:
+        logger.debug(
+            "Auto-prefetch disabled: %s is not a shared filesystem. "
+            "Pass --weight-loader-prefetch-checkpoints to force it.",
+            fs_name,
+        )
+        return False
+
+    if not fits_in_ram:
+        logger.warning(
+            "Shared filesystem (%s) detected, but checkpoint (%.2f GiB) "
+            "exceeds %d%% of available RAM (%.2f GiB); skipping auto-prefetch.",
+            fs_name,
+            total_bytes / 1024**3,
+            _PREFETCH_RAM_THRESHOLD_PCT,
+            avail_bytes / 1024**3,
+        )
+        return False
+
+    logger.info(
+        "Shared filesystem (%s) detected; enabling checkpoint prefetch (%.2f GiB / %.2f GiB available). "
+        "Pass --no-weight-loader-prefetch-checkpoints to disable.",
+        fs_name,
+        total_bytes / 1024**3,
+        avail_bytes / 1024**3,
+    )
+    return True
 
 
 def _prefetch_checkpoint_file(
@@ -1996,6 +2074,8 @@ def runai_safetensors_weights_iterator(
     """Iterate over the weights in the model safetensor files."""
     from runai_model_streamer import SafetensorsStreamer
 
+    from sglang.srt.distributed.parallel_state import model_parallel_is_initialized
+
     # RunAI's distributed mode spans the whole world; a stage-local draft load
     # must stream independently to avoid waiting for the other PP stages.
     if load_group is None or (
@@ -2007,7 +2087,16 @@ def runai_safetensors_weights_iterator(
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
-    device = device if is_distributed and (is_cuda_alike() or is_xpu()) else "cpu"
+    # Without distributed streaming every rank reads each whole tensor and keeps
+    # one slice of it. Streaming to the GPU would put the whole tensor on every
+    # rank's GPU, so those ranks stream to host memory and copy only the slice.
+    one_rank = model_parallel_is_initialized() and get_parallel().tp_size == 1
+    device = (
+        device
+        if (is_distributed and (is_cuda_alike() or is_xpu()))
+        or (one_rank and is_cuda_alike())
+        else "cpu"
+    )
 
     with SafetensorsStreamer() as streamer:
         streamer.stream_files(

@@ -141,7 +141,7 @@ class ViduS3SamplingParams(SamplingParams):
         import tempfile
         from pathlib import Path
 
-        from sglang.multimodal_gen.runtime.postprocess.ffmpeg_video_encoder import (
+        from sglang.multimodal_gen.runtime.postprocess.video.ffmpeg import (
             resolve_ffmpeg_exe,
         )
 
