@@ -80,6 +80,114 @@ def test_two_phase_validation_errors():
                 "initial_histogram": [0.5, 0.5],
             }
         )
+    with pytest.raises(ValueError, match="cannot combine 'initial_histograms'"):
+        CorrectDraftsDistribution(
+            {
+                "histogram": [1, 1],
+                "initial_steps": 1,
+                "initial_histogram": [1, 0],
+                "initial_histograms": [[1, 0]],
+            }
+        )
+    with pytest.raises(ValueError, match="nonempty initial_histograms"):
+        CorrectDraftsDistribution({"histogram": [1, 1], "initial_histograms": []})
+    with pytest.raises(ValueError, match="match steady width"):
+        CorrectDraftsDistribution(
+            {"histogram": [1, 1, 1], "initial_histograms": [[1, 0, 0], [1, 0]]}
+        )
+
+
+def test_per_step_initial_histograms_ramp_to_steady_state():
+    dist = CorrectDraftsDistribution(
+        {
+            "initial_histograms": [
+                [1, 0, 0, 0],
+                [0, 1, 0, 0],
+                [0, 0, 1, 0],
+            ],
+            "histogram": [0, 0, 0, 1],
+        },
+        seed=11,
+    )
+    assert dist.max_correct_drafts == 3
+    r1, r2 = SimpleNamespace(), SimpleNamespace()
+    # Zero-cap calls must not consume prefix steps.
+    assert dist.sample(0, r1) == 0
+    assert [dist.sample(3, r1) for _ in range(6)] == [0, 1, 2, 3, 3, 3]
+    assert [dist.sample(3, r2) for _ in range(4)] == [0, 1, 2, 3]
+    with pytest.raises(ValueError, match="requires a request"):
+        dist.sample(3)
+
+
+def test_bic_draft_profile_selection_and_trace_extraction(tmp_path):
+    import json
+
+    from sglang_simulator.tools.train_ml_time_predictor.draft_profile import (
+        fit_draft_profile,
+        fit_draft_profile_from_root,
+        load_rids_file,
+    )
+
+    stationary = [[6] * 10 for _ in range(40)]
+    fit_stat = fit_draft_profile(stationary, width=6, min_step_samples=20)
+    assert fit_stat.kind == "pooled"
+
+    two_phase = [[1, 1, 1, 6, 6, 6, 6, 6] for _ in range(50)]
+    fit_two = fit_draft_profile(two_phase, width=6, min_step_samples=20)
+    assert fit_two.kind == "two_phase"
+    assert fit_two.config["initial_steps"] == 3
+
+    ramping = [[1, 3, 6, 6, 6, 6, 6, 6] for _ in range(60)]
+    fit_ramp = fit_draft_profile(ramping, width=6, min_step_samples=20)
+    assert fit_ramp.kind == "per_step"
+    assert len(fit_ramp.config["initial_histograms"]) == 2
+    assert fit_ramp.config["initial_histograms"][0] == [60, 0, 0, 0, 0, 0]
+    assert fit_ramp.config["initial_histograms"][1] == [0, 0, 60, 0, 0, 0]
+
+    # Verify sparse verify_ct alignment, TP-peer dedup, and RID filtering.
+    run_a = tmp_path / "run_a"
+    run_a.mkdir()
+    rows = []
+    for req_idx in range(35):
+        rid = f"req-{req_idx}"
+        for step, committed in enumerate([1, 3, 5, 5, 5], start=1):
+            rows.append(
+                json.dumps(
+                    {
+                        "forward_mode": 5,
+                        "step_id": req_idx * 10 + step,
+                        "request_infos": [{"rid": rid}],
+                        "committed": [committed],
+                        "verify_ct": [step],
+                    }
+                )
+            )
+    # Extra request excluded by RID filter.
+    rows.append(
+        json.dumps(
+            {
+                "forward_mode": 5,
+                "step_id": 9999,
+                "request_infos": [{"rid": "dev-only"}],
+                "committed": [2],
+                "verify_ct": [1],
+            }
+        )
+    )
+    (run_a / "TP0.schedule_batch.jsonl").write_text("\n".join(rows) + "\n")
+    rids_file = tmp_path / "fit_rids.jsonl"
+    rids_file.write_text(
+        "\n".join(json.dumps({"rid": f"req-{i}"}) for i in range(35)) + "\n"
+    )
+    allowed = load_rids_file(rids_file)
+    assert len(allowed) == 35
+    fit_disk = fit_draft_profile_from_root(
+        run_a, allowed_rids=allowed, min_step_samples=20
+    )
+    assert fit_disk is not None
+    assert fit_disk.kind == "per_step"
+    assert fit_disk.matched_rids == 35
+    assert fit_disk.width == 5
 
 
 @pytest.mark.parametrize(

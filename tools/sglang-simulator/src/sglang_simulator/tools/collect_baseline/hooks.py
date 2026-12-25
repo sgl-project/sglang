@@ -370,8 +370,17 @@ class SchedulerCollectionHook(BaseHook):
                 )
 
             row.update(
-                start_timestamp=start, end_timestamp=end, iter_latency=end - start
+                start_timestamp=start,
+                end_timestamp=end,
+                iter_latency=end - start,
+                host_wall=scheduled_time,
             )
+            accepted = getattr(result, "accept_lens", None)
+            if accepted is not None and requests and batch.forward_mode.is_decode():
+                values = (
+                    accepted.tolist() if hasattr(accepted, "tolist") else list(accepted)
+                )
+                row["accept_lens"] = [int(t) for t in values[: len(requests)]]
             COLLECTION_STATE.schedule_batches.append(row)
             return result
 
@@ -382,6 +391,18 @@ class SchedulerCollectionHook(BaseHook):
             requests = [(req, len(req.output_ids)) for req in (batch.reqs or ())]
             result = original_result(self, batch, *args, **kwargs)
             event_time = time.time()
+            if COLLECTION_STATE.schedule_batches and requests:
+                step = COLLECTION_STATE.schedule_batches[-1]
+                if [str(req.rid) for req, _ in requests] == [
+                    info["rid"] for info in step["request_infos"]
+                ]:
+                    step["committed"] = [
+                        len(req.output_ids) - old for req, old in requests
+                    ]
+                    step["verify_ct"] = [
+                        int(getattr(req, "spec_verify_ct", 0)) for req, _ in requests
+                    ]
+                    step["result_wall"] = event_time
             for req, previous_length in requests:
                 record = COLLECTION_STATE.requests.get(str(req.rid))
                 if record is None:
