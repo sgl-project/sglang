@@ -1918,8 +1918,11 @@ class IndexerKPool(MultiPlatformOp):
         alt.wait_stream(cur)
         meta_s.wait_stream(cur)
 
-        with torch.cuda.stream(meta_s):
-            pre = self._h26_topk_meta(forward_batch, metadata)
+        # wq_b heads the critical q chain: captured first, it keeps the main lane in the graph
+        with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
+            query, _ = self.wq_b(q_lora)
+            query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+
         with torch.cuda.stream(side):
             head_weights = self._project_and_scale_head_gates(x)
             ev_hg = torch.cuda.Event()
@@ -1927,10 +1930,6 @@ class IndexerKPool(MultiPlatformOp):
 
         with torch.cuda.stream(gate):
             gate_score = F.linear(x, self.index_kpool_compress_gate)
-
-        with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
-            query, _ = self.wq_b(q_lora)
-            query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
 
         pool = get_token_to_kv_pool()
         tail_k_buf, tail_score_buf = pool.get_compress_tail_buffers(layer_id)
@@ -1957,6 +1956,9 @@ class IndexerKPool(MultiPlatformOp):
                 round_scale=self.scale_fmt is not None,
                 effective_n_per_batch=plan.effective_n_per_batch,
             )
+
+        with torch.cuda.stream(meta_s):
+            pre = self._h26_topk_meta(forward_batch, metadata)
 
         cur.wait_event(ev_hg)
         q_fp8, _, weights = _indexer_qpath.fused_indexer_qpath(
