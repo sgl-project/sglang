@@ -678,6 +678,13 @@ class Envs:
     SGLANG_DSPARK_BLOCK_ACCEPT_ONLINE_INTERVAL = EnvInt(0)
     SGLANG_DSPARK_ENABLE_SPS_RECORD = EnvBool(False)
     SGLANG_DSPARK_FP32_LM_HEAD = EnvBool(False)
+    # A sampled verify accepts on each rank's vocab shard of the target logits and skips the
+    # fp32 logits all-gather (HIP, TP vocab shards, sharded sampling accept); batches that need
+    # the whole vocab gather it after the forward, eagerly, into the graph's logits buffer through a
+    # rank-major staging of bounded size (where there is no such buffer, an eager step past the largest
+    # captured batch, into fresh fp32 memory that the KV pool sizing does not count).
+    # Off at startup, with a rank-0 warning, where every step would take that gather.
+    SGLANG_INKLING2_DSPARK_SHARDED_VERIFY = EnvBool(False)
     # Argmax every draft row, sampling requests included, accepted as a one-hot
     # draft: no step logits kept, lower acceptance at high temperatures.
     SGLANG_DSPARK_USE_GREEDY_DRAFT = EnvBool(False)
@@ -1306,6 +1313,10 @@ class Envs:
     # symmetric-memory kernel), OFF elsewhere (would fall back to RCCL); override
     # explicitly to force on/off on any platform.
     SGLANG_DP_USE_REDUCE_SCATTER = EnvBool(_default_hip)
+    SGLANG_ENABLE_DP_LANE = EnvBool(False)
+    # Set uniformly across all workers before graph capture.
+    SGLANG_DSV41_MOE_LEADER_LANE = EnvBool(False)
+    SGLANG_DSV41_MOE_CHECK_REPLICAS = EnvBool(False)
     # Quantize the variable-length DP-MoE gather payload (SGLANG_DP_USE_GATHERV
     # path, prefill/extend only) to fp8-e4m3 with per-token-group-128 scales:
     # halves the gathered hidden-state bytes over NCCL; the combine
@@ -1462,6 +1473,9 @@ class Envs:
     # Its fp8 Q scale: 1 casts Q unscaled (as the gfx950 asm path does),
     # 0 takes a dynamic per-tensor scale at the cost of a reduction per layer.
     SGLANG_AITER_MLA_GFX1250_ASM_STATIC_Q = EnvBool(True)
+    # Under DCP with --dcp-replicate-q-proj, run its RoPE, fp8 Q row and owned
+    # KV write as one AITER kernel instead of the pool path's separate launches.
+    SGLANG_AITER_MLA_GFX1250_DCP_FUSED_ROPE = EnvBool(False)
     # Run gfx942 block-FP8 linears with the AITER CK blockscale GEMM instead of Triton.
     SGLANG_AITER_GFX942_BLOCKSCALE_USE_CK = EnvBool(True)
 
@@ -2151,6 +2165,9 @@ class Envs:
     # whole groups. Unset is one call per request and chunk, or four groups per call
     # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
     SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
+    # XPU: cap tiles per InternVL ViT forward for stable tp>1 execution.
+    # 12 = InternVL per-image tile cap (IMAGE_MAX_NUM); 0 = off.
+    SGLANG_VIT_MAX_TILES = EnvInt(12)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)

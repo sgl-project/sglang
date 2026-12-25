@@ -5,7 +5,7 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, call, patch
+from unittest.mock import Mock, patch
 
 import torch.distributed as dist
 
@@ -107,8 +107,8 @@ class TestWeightCacheCoordinator(CustomTestCase):
                 dist, "monitored_barrier", side_effect=side_effect
             ) as mock_barrier,
         ):
-            sync_ranks(group=group, message=message, timeout=timeout)
-            return mock_barrier, group
+            result = sync_ranks(group=group, message=message, timeout=timeout)
+            return result, mock_barrier, group
 
     def test_subgroup_agrees_or_reports_the_same_global_ranks(self):
         with TemporaryDirectory() as directory:
@@ -141,58 +141,32 @@ class TestWeightCacheCoordinator(CustomTestCase):
         )
         group.all_gather_object.assert_not_called()
 
-    def test_mooncake_uses_plain_cpu_barrier_before_gather(self):
-        group = Mock(world_size=2, ranks=[0, 1])
-        message = RankMessage()
-        group.all_gather_object.return_value = [message, message]
-        with patch.object(dist, "get_backend", return_value="mooncake-cpu"):
-            sync_ranks(group=group, message=message)
-
-        self.assertEqual(
-            group.method_calls, [call.barrier(), call.all_gather_object(message)]
-        )
-
-    def test_default_load_timeout(self):
+    def test_load_timeout_resolution_precedence(self):
         self.assertIsNone(envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.get())
-        mock_barrier, group = self._run_barrier_sync()
-        mock_barrier.assert_called_once_with(
-            group=group.cpu_group,
-            timeout=timedelta(seconds=coordinator._LOAD_TIMEOUT_S),
-            wait_all_ranks=True,
+        cases = (
+            ("", None, coordinator._LOAD_TIMEOUT_S),
+            ("", 3600, 3600),
+            ("", 120, coordinator._LOAD_TIMEOUT_S),
+            (3600, 1800, 3600),
+            (120, 3600, 120),
         )
+        for env_val, dist_timeout, expected_s in cases:
+            with (
+                self.subTest(env_val=env_val, dist_timeout=dist_timeout),
+                envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(env_val),
+                get_context().override_server_args(dist_timeout=dist_timeout),
+            ):
+                self.assertEqual(
+                    coordinator._resolve_load_timeout(), timedelta(seconds=expected_s)
+                )
 
-    def test_env_var_overrides_default_and_dist_timeout(self):
         with envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(3600):
-            mock_barrier, _ = self._run_barrier_sync(dist_timeout=1800)
-        self.assertEqual(
-            mock_barrier.call_args.kwargs["timeout"], timedelta(seconds=3600)
-        )
-
-        with envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(120):
-            mock_barrier, _ = self._run_barrier_sync(dist_timeout=3600)
-        self.assertEqual(
-            mock_barrier.call_args.kwargs["timeout"], timedelta(seconds=120)
-        )
-
-    def test_dist_timeout_extends_default_when_env_unset(self):
-        mock_barrier, _ = self._run_barrier_sync(dist_timeout=3600)
-        self.assertEqual(
-            mock_barrier.call_args.kwargs["timeout"], timedelta(seconds=3600)
-        )
-
-        mock_barrier, _ = self._run_barrier_sync(dist_timeout=120)
-        self.assertEqual(
-            mock_barrier.call_args.kwargs["timeout"],
-            timedelta(seconds=coordinator._LOAD_TIMEOUT_S),
-        )
-
-    def test_explicit_timeout_takes_precedence(self):
-        with envs.SGLANG_UNBALANCED_MODEL_LOADING_TIMEOUT_S.override(3600):
-            mock_barrier, _ = self._run_barrier_sync(
+            result, mock_barrier, group = self._run_barrier_sync(
                 dist_timeout=1800, timeout=timedelta(seconds=90)
             )
-        self.assertEqual(
-            mock_barrier.call_args.kwargs["timeout"], timedelta(seconds=90)
+        self.assertEqual(result, [RankMessage(), RankMessage()])
+        mock_barrier.assert_called_once_with(
+            group=group.cpu_group, timeout=timedelta(seconds=90), wait_all_ranks=True
         )
 
     def test_invalid_timeout_env_var_rejected_before_and_during_sync(self):

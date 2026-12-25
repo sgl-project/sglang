@@ -92,9 +92,6 @@ export const config = {
 source /usr/local/Ascend/nnal/atb/set_env.sh &&
 if [[ -f /usr/local/memfabric_hybrid/set_env.sh ]]; then source /usr/local/memfabric_hybrid/set_env.sh; fi`
     : "",
-  pythonCommand: (sel) => sel.hw === "a3" || sel.hw === "a5"
-    ? "python3 -m sglang.launch_server"
-    : "sglang serve",
   pythonCommandNote: (sel) => sel.hw === "a3" || sel.hw === "a5"
     ? {
         text: "For Ascend NPU launch details, see",
