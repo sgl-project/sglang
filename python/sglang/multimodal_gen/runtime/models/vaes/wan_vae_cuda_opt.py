@@ -15,6 +15,7 @@ Install is all-or-nothing and fail-closed, per decoder and per encoder.
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
 from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
     VaeFastPathGate,
     register_vae_fast_path_gate,

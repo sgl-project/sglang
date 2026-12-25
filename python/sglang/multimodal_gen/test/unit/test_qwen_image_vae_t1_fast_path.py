@@ -3,6 +3,7 @@ import math
 import pytest
 import torch
 import torch.nn as nn
+
 from sglang.multimodal_gen.configs.models.vaes.qwenimage import (
     QwenImageVAEConfig,
 )
