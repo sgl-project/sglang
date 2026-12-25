@@ -169,6 +169,8 @@ _EXPORTS: dict[str, str] = {
     "rmsnorm_scale_shift_per_token": "norm.rmsnorm_scale_shift_triton",
     "h3_vae_rmsnorm": "norm.h3_vae_fused_norm",
     "h3_vae_scale_add_rmsnorm": "norm.h3_vae_fused_norm",
+    "can_use_group_norm_swish": "norm.group_norm_swish_bitexact",
+    "group_norm_swish": "norm.group_norm_swish_bitexact",
     # adaLN modulation, gating and timestep conditioning
     "indexed_gate_bf16": "modulate.indexed_modulation_triton",
     "indexed_gate_bf16_": "modulate.indexed_modulation_triton",
@@ -459,6 +461,7 @@ _register(
     spec.HIP_ONLY,
     op="scale_residual_norm_scale_shift",
 )
+_register("group_norm_swish", KernelBackend.TRITON)
 _register(
     "try_fused_scale_residual_norm_scale_shift_nvfp4",
     KernelBackend.KDA,

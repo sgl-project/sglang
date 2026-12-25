@@ -18,6 +18,7 @@ from diffusers.utils import BaseOutput
 from einops import rearrange
 from torch import Tensor, nn
 
+from sglang.kernels.ops.diffusion import BitExactFusionGate
 from sglang.multimodal_gen.runtime.models.vaes.common import blend_tile_overlap
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -32,6 +33,51 @@ class DecoderOutput(BaseOutput):
 
 def swish(x: Tensor) -> Tensor:
     return x * torch.sigmoid(x)
+
+
+_GROUP_NORM_SWISH_FUSION = BitExactFusionGate(
+    "HunyuanImage-3 VAE GroupNorm+swish", per_signature=True
+)
+
+
+def _swish_bits_equal(a: Tensor, b: Tensor) -> bool:
+    return torch.equal(a.view(torch.int32), b.view(torch.int32))
+
+
+def _group_norm_swish(x: Tensor, norm: nn.Module) -> Tensor:
+    """``swish(norm(x))`` with sigmoid+mul fused behind a bit-exact gate.
+
+    The GroupNorm stays aten's (its fp32 Welford statistics are the
+    reference); ``x * torch.sigmoid(x)`` runs as one fused pass. Falls back to
+    the eager chain whenever the op, dtype, layout, or first-sight bit check
+    does not match.
+    """
+    if (
+        x.is_cuda
+        and x.dtype == torch.float32
+        and not torch.is_grad_enabled()
+        and not x.requires_grad
+        and isinstance(norm, nn.GroupNorm)
+        and norm.affine
+        and norm.weight is not None
+        and norm.bias is not None
+    ):
+        from sglang.kernels.ops.diffusion import can_use_group_norm_swish
+
+        weight, bias = norm.weight, norm.bias
+        num_groups, eps = norm.num_groups, norm.eps
+        if can_use_group_norm_swish(x, weight, bias, num_groups, eps):
+            from sglang.kernels.ops.diffusion import group_norm_swish
+
+            return _GROUP_NORM_SWISH_FUSION.run(
+                lambda: group_norm_swish(x, weight, bias, num_groups, eps),
+                lambda: swish(norm(x)),
+                sig=(x.device, x.shape, weight.shape),
+                equal=_swish_bits_equal,
+                logger=logger,
+                reraise=(ValueError,),
+            )
+    return swish(norm(x))
 
 
 def forward_with_checkpointing(module, *inputs, use_checkpointing=False):
@@ -145,11 +191,9 @@ class ResnetBlock(nn.Module):
 
     def forward(self, x):
         h = x
-        h = self.norm1(h)
-        h = swish(h)
+        h = _group_norm_swish(h, self.norm1)
         h = self.conv1(h)
-        h = self.norm2(h)
-        h = swish(h)
+        h = _group_norm_swish(h, self.norm2)
         h = self.conv2(h)
         if self.in_channels != self.out_channels:
             x = self.nin_shortcut(x)
@@ -306,8 +350,7 @@ class Encoder(nn.Module):
             shortcut = rearrange(h, "b (c r) f h w -> b c r f h w", r=group_size).mean(
                 dim=2
             )
-            h = self.norm_out(h)
-            h = swish(h)
+            h = _group_norm_swish(h, self.norm_out)
             h = self.conv_out(h)
             h += shortcut
         return h
@@ -399,8 +442,7 @@ class Decoder(nn.Module):
                         use_checkpointing=use_checkpointing,
                     )
 
-            h = self.norm_out(h)
-            h = swish(h)
+            h = _group_norm_swish(h, self.norm_out)
             h = self.conv_out(h)
         return h
 
