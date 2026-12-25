@@ -12,6 +12,7 @@ from sglang.test.cpu_test_utils import (
     factor_for_scale,
     fp8_max,
     fp8_min,
+    fp8_w8a8_linear_reference,
     per_token_quant_int8,
     precision,
     scaled_weight,
@@ -35,6 +36,51 @@ class TestSharedExpert(CustomTestCase):
     M_fp8 = [2, 12]
     N_fp8 = [512]
     K_fp8 = [256]
+
+    def test_fp8_w8a8_shared_expert(self):
+        for m, n, k, inplace in [
+            (0, 128, 128, False),
+            (1, 128, 256, True),
+            (35, 256, 128, False),
+        ]:
+            with self.subTest(m=m, n=n, k=k, inplace=inplace):
+                x = torch.randn(m, k, dtype=torch.bfloat16) / math.sqrt(k)
+                if m > 1:
+                    x[0].zero_()
+                    x[-1, 0] = 4
+                w1 = (torch.randn(2 * n, k) * 8).to(torch.float8_e4m3fn)
+                w2 = (torch.randn(k, n) * 8).to(torch.float8_e4m3fn)
+                s1 = torch.rand(2 * n // 128, k // 128) * 0.1
+                s2 = torch.rand(k // 128, n // 128) * 0.1
+                p1, ps1 = torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+                    w1, s1, [128, 128], False
+                )
+                p2, ps2 = torch.ops.sgl_kernel.fp8_linear_prepack_cpu(
+                    w2, s2, [128, 128], False
+                )
+                if p1.ndim != 4:
+                    self.skipTest("native AMX-FP8 BRGEMM is unavailable")
+                routed = torch.randn_like(x) / 10
+                gate_up = fp8_w8a8_linear_reference(x, w1, s1)
+                gate, up = gate_up.float().chunk(2, dim=-1)
+                hidden = (torch.nn.functional.silu(gate) * up).bfloat16()
+                down = fp8_w8a8_linear_reference(hidden, w2, s2)
+                expected = (down.float() + routed.float() * 1.5).bfloat16()
+                actual = torch.ops.sgl_kernel.shared_expert_cpu(
+                    x.clone(),
+                    p1,
+                    p2,
+                    routed,
+                    1.5,
+                    inplace,
+                    False,
+                    True,
+                    ps1,
+                    ps2,
+                    [128, 128],
+                    True,
+                )
+                torch.testing.assert_close(actual, expected, atol=0.003, rtol=0.08)
 
     def _bf16_shared_expert(self, m, n, k, routed_scaling_factor, apply_scaling_factor):
         dtype = torch.bfloat16

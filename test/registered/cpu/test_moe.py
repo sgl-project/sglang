@@ -7,6 +7,10 @@ import sgl_kernel  # noqa: F401
 import torch
 
 from sglang.srt.layers.amx_utils import CPUQuantMethod
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.token_dispatcher import StandardDispatchOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod
 
 kernel = torch.ops.sgl_kernel
 
@@ -25,6 +29,7 @@ from sglang.test.cpu_test_utils import (
     factor_for_scale,
     fp8_max,
     fp8_min,
+    fp8_w8a8_linear_reference,
     native_fp8_fused_moe,
     precision,
     scaled_weight,
@@ -121,6 +126,136 @@ def make_fp8_weights(e, out_dim, in_dim):
 
     weight_scaled = scaled_weight(weight, weight_s)
     return weight, weight_s, weight_scaled
+
+
+@pytest.mark.parametrize(
+    "m,n,k,topk", [(0, 128, 128, 2), (1, 128, 256, 2), (37, 256, 128, 2)]
+)
+def test_fp8_w8a8_routed_experts(m, n, k, topk):
+    e = 3
+    x = torch.randn(m, k, dtype=torch.bfloat16) / math.sqrt(k)
+    if m > 1:
+        x[0].zero_()
+        x[-1, 0] = 4
+    weights = [
+        (torch.randn(e, rows, cols) * 8).to(torch.float8_e4m3fn)
+        for rows, cols in ((2 * n, k), (k, n))
+    ]
+    scales = [
+        torch.rand(e, w.shape[1] // 128, w.shape[2] // 128) * 0.1 for w in weights
+    ]
+    packed = []
+    for w, s in zip(weights, scales):
+        per_expert = [
+            kernel.fp8_linear_prepack_cpu(wi, si, [128, 128], False)
+            for wi, si in zip(w, s)
+        ]
+        if per_expert[0][0].ndim != 4:
+            pytest.skip("native AMX-FP8 BRGEMM is unavailable")
+        packed.append(tuple(torch.stack(values) for values in zip(*per_expert)))
+    routing_weights, ids = make_routing(m, e, topk, dtype=torch.bfloat16)
+    actual = run_fused_experts(
+        x,
+        packed[0][0],
+        packed[1][0],
+        routing_weights,
+        ids,
+        quant=CPUQuantMethod.FP8,
+        w1_scale=packed[0][1],
+        w2_scale=packed[1][1],
+        block_size=[128, 128],
+    )
+    expected = torch.zeros(m, topk, k, dtype=torch.bfloat16)
+    for expert in range(e):
+        tokens, slots = torch.where(ids == expert)
+        if tokens.numel() == 0:
+            continue
+        gate_up = fp8_w8a8_linear_reference(
+            x[tokens], weights[0][expert], scales[0][expert]
+        )
+        gate, up = gate_up.float().chunk(2, dim=-1)
+        hidden = (torch.nn.functional.silu(gate) * up).bfloat16()
+        down = fp8_w8a8_linear_reference(hidden, weights[1][expert], scales[1][expert])
+        expected[tokens, slots] = (
+            down.float() * routing_weights[tokens, slots, None]
+        ).bfloat16()
+    expected = expected.float().sum(dim=1).bfloat16()
+    torch.testing.assert_close(actual, expected, atol=0.003, rtol=0.08)
+    if m:
+        with pytest.raises(RuntimeError, match="no bias or clamp"):
+            run_fused_experts(
+                x,
+                packed[0][0],
+                packed[1][0],
+                routing_weights,
+                ids,
+                quant=CPUQuantMethod.FP8,
+                w1_scale=packed[0][1],
+                w2_scale=packed[1][1],
+                block_size=[128, 128],
+                limit=2.0,
+            )
+
+
+def test_fp8_w8a8_moe_pack_dispatch_and_reload():
+    method = Fp8MoEMethod(
+        Fp8Config(is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128])
+    )
+    layer = torch.nn.Module()
+    layer.moe_runner_config = MoeRunnerConfig(params_dtype=torch.bfloat16)
+    original = {}
+    for name, shape in (("w13", (2, 256, 128)), ("w2", (2, 128, 128))):
+        weight = (torch.randn(shape) * 8).to(torch.float8_e4m3fn)
+        scales = torch.rand(shape[0], shape[1] // 128, shape[2] // 128) * 0.1
+        original[name] = (weight.clone(), scales.clone())
+        setattr(
+            layer, f"{name}_weight", torch.nn.Parameter(weight, requires_grad=False)
+        )
+        setattr(
+            layer,
+            f"{name}_weight_scale_inv",
+            torch.nn.Parameter(scales, requires_grad=False),
+        )
+
+    probe, _ = kernel.fp8_linear_prepack_cpu(
+        layer.w13_weight[0], layer.w13_weight_scale_inv[0], [128, 128], False
+    )
+    native = method._pack_cpu_fp8_w8a8_experts(layer)
+    assert native == (probe.ndim == 4)
+    if native:
+        method.moe_runner_config = layer.moe_runner_config
+        x = torch.randn(4, 128, dtype=torch.bfloat16) / math.sqrt(128)
+        routing_weights, ids = make_routing(4, 2, 2, dtype=torch.bfloat16)
+        dispatch = StandardDispatchOutput(
+            x, None, StandardTopKOutput(routing_weights, ids, torch.empty(4, 2))
+        )
+        actual = method.apply(layer, dispatch).hidden_states
+        expected = run_fused_experts(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            routing_weights,
+            ids,
+            quant=CPUQuantMethod.FP8,
+            w1_scale=layer.w13_weight_scale_inv,
+            w2_scale=layer.w2_weight_scale_inv,
+            block_size=[128, 128],
+        )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        method.restore_weights_before_loading(layer)
+
+    for name, (weight, scales) in original.items():
+        torch.testing.assert_close(
+            getattr(layer, f"{name}_weight").view(torch.uint8),
+            weight.view(torch.uint8),
+            atol=0,
+            rtol=0,
+        )
+        torch.testing.assert_close(
+            getattr(layer, f"{name}_weight_scale_inv"), scales, atol=0, rtol=0
+        )
+    layer.moe_runner_config.swiglu_limit = 1.0
+    assert not method._pack_cpu_fp8_w8a8_experts(layer)
 
 
 def make_mxfp4_weights(e, out_dim, in_dim, dtype, with_bias=False):
@@ -246,7 +381,7 @@ class TestFusedExperts:
         [
             CPUQuantMethod.INT8_W8A8,
             CPUQuantMethod.INT4_W4A8,
-            CPUQuantMethod.FP8_W8A16,
+            CPUQuantMethod.FP8,
             CPUQuantMethod.MXFP4_W4A16,
             CPUQuantMethod.MXFP4_W4A8_INT8,
         ],
@@ -393,7 +528,7 @@ class TestFusedExperts:
             w2,
             topk_weight,
             topk_ids,
-            quant=CPUQuantMethod.FP8_W8A16,
+            quant=CPUQuantMethod.FP8,
             w1_scale=w1s,
             w2_scale=w2s,
             block_size=[BLOCK_N, BLOCK_K],
@@ -450,7 +585,7 @@ class TestFusedExperts:
             w2,
             topk_weight,
             topk_ids,
-            quant=CPUQuantMethod.FP8_W8A16,
+            quant=CPUQuantMethod.FP8,
             w1_scale=w1s,
             w2_scale=w2s,
             block_size=[BLOCK_N, BLOCK_K],
@@ -811,7 +946,7 @@ class TestFusedExperts:
     @pytest.mark.parametrize(
         "quant",
         [
-            CPUQuantMethod.FP8_W8A16,
+            CPUQuantMethod.FP8,
             CPUQuantMethod.MXFP4_W4A16,
             CPUQuantMethod.MXFP4_W4A8_INT8,
             CPUQuantMethod.UNQUANT,
@@ -826,7 +961,7 @@ class TestFusedExperts:
         topk_weight, topk_ids = make_routing(M, E, topk, dtype=dtype)
 
         w1_zp = w2_zp = None
-        if quant == CPUQuantMethod.FP8_W8A16:
+        if quant == CPUQuantMethod.FP8:
             w1, w1s, w1_ref = make_fp8_weights(E, 2 * N, K)
             w2, w2s, w2_ref = make_fp8_weights(E, K, N)
             # Keep w2 small so final output magnitude stays within bfloat16 precision.
