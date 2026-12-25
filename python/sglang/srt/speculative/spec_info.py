@@ -1,8 +1,22 @@
+"""Pre-worker and target-side speculative decoding contract (Gate A).
+
+Boundary rules (enforced by ``scripts/lint/check_spec_boundaries.py``):
+- Core layers (``managers``, ``mem_cache``, ``model_executor``, ``layers``)
+  never import concrete algorithm workers or algorithm-specific helpers.
+- Hooks needed before a worker exists or on the target runner (request
+  validation, verify-capture input construction, staged/disagg input builders,
+  capability predicates) live on ``SpeculativeAlgorithm`` and are mirrored on
+  ``CustomSpecAlgo`` in ``spec_registry.py``.
+- Shared data structures (``SpecInput``, ``SpecInputType``) stay here or under
+  ``sglang.srt.speculative.common`` so attention backends and core runners can
+  depend on them without reaching into algorithm implementations.
+"""
+
 from __future__ import annotations
 
 from abc import ABC
 from enum import Enum, IntEnum, auto
-from typing import TYPE_CHECKING, Callable, List, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Callable, List, Optional, Tuple, Type, Union
 
 import torch
 
@@ -296,6 +310,85 @@ class SpeculativeAlgorithm(Enum):
 
             return build_ngram_disagg_draft_input(batch, last_tokens_tensor, future_map)
         return None
+
+    def reject_invalid_request_immediately(self) -> bool:
+        """Whether a request rejected by ``validate_request`` must fail
+        immediately as HTTP 400 rather than entering the queued-abort path."""
+        return self.is_dfly()
+
+    def validate_request(
+        self,
+        req: Any,
+        *,
+        model_config: Any,
+        has_bound_runtime: bool = False,
+    ) -> Optional[str]:
+        """Validate a request against algorithm-specific constraints.
+
+        Returns an error message string to reject the request, or ``None``.
+        """
+        if self.is_dfly():
+            from sglang.srt.speculative.dfly_validation import validate_dfly_request
+
+            return validate_dfly_request(
+                req,
+                targets_hy4_flash=dfly_targets_hy4_flash(
+                    model_config.hf_config.architectures
+                ),
+            )
+        if self.uses_block_verify():
+            from sglang.srt.speculative.dflash_utils import validate_dflash_request
+
+            return validate_dflash_request(req, bound_runtime=has_bound_runtime)
+        if self.is_clover():
+            from sglang.srt.speculative.clover_config import validate_clover_request
+
+            return validate_clover_request(
+                req, generation_config=model_config.hf_generation_config
+            )
+        if self.is_uno():
+            from sglang.srt.speculative.uno_validation import validate_uno_request
+
+            return validate_uno_request(req)
+        return None
+
+    def build_verify_capture_input(
+        self,
+        *,
+        model_runner: Any,
+        custom_mask: Optional[torch.Tensor],
+        num_tokens: int,
+        captured_req_width: int,
+        speculative_num_steps: int,
+        speculative_num_draft_tokens: int,
+        ragged_verify_layout: Any = None,
+    ) -> Optional[SpecInput]:
+        """Build the verify ``SpecInput`` used during target decode graph capture."""
+        return _build_verify_capture_input(
+            self,
+            model_runner=model_runner,
+            custom_mask=custom_mask,
+            num_tokens=num_tokens,
+            captured_req_width=captured_req_width,
+            speculative_num_steps=speculative_num_steps,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
+            ragged_verify_layout=ragged_verify_layout,
+        )
+
+    def build_staged_spec_input(
+        self,
+        *,
+        device: torch.device,
+        future_indices: torch.Tensor,
+        future_dsa_topk_indices_available: bool,
+    ) -> SpecInput:
+        """Build the relay handle for a request leaving HiSparse staging."""
+        return _build_staged_spec_input(
+            self,
+            device=device,
+            future_indices=future_indices,
+            future_dsa_topk_indices_available=future_dsa_topk_indices_available,
+        )
 
     def need_topk(self) -> bool:
         return self.is_eagle() or self.is_standalone()
@@ -658,3 +751,134 @@ def create_dummy_verify_input(
         spec_info.capture_hidden_mode = CaptureHiddenMode.NULL
 
     return spec_info
+
+
+def _build_verify_capture_input(
+    spec_algorithm: Union[SpeculativeAlgorithm, CustomSpecAlgo],
+    *,
+    model_runner: Any,
+    custom_mask: Optional[torch.Tensor],
+    num_tokens: int,
+    captured_req_width: int,
+    speculative_num_steps: int,
+    speculative_num_draft_tokens: int,
+    ragged_verify_layout: Any = None,
+) -> Optional[SpecInput]:
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+
+    spec_info = None
+    if spec_algorithm.is_eagle() or spec_algorithm.is_standalone():
+        from sglang.srt.speculative.eagle_info import EagleVerifyInput
+
+        if model_runner.is_draft_worker:
+            raise RuntimeError("This should not happen.")
+        capture_mode = (
+            CaptureHiddenMode.NULL
+            if spec_algorithm.is_standalone()
+            else CaptureHiddenMode.FULL
+        )
+        spec_info = EagleVerifyInput(
+            draft_token=None,
+            custom_mask=custom_mask,
+            positions=None,
+            retrieve_index=None,
+            retrieve_next_token=None,
+            retrieve_next_sibling=None,
+            retrieve_cum_len=None,
+            spec_steps=speculative_num_steps,
+            topk=get_spec_config().speculative_eagle_topk,
+            draft_token_num=speculative_num_draft_tokens,
+            capture_hidden_mode=capture_mode,
+            seq_lens_sum=None,
+            seq_lens_cpu=None,
+        )
+        # MTP models (e.g. deepseek_nextn) read spec_info.hidden_states
+        spec_info.hidden_states = torch.zeros(
+            (num_tokens, model_runner.model_config.hidden_size),
+            dtype=model_runner.dtype,
+            device=model_runner.device,
+        )
+    elif spec_algorithm.uses_block_verify():
+        from sglang.srt.speculative.dflash_info import DFlashVerifyInput
+        from sglang.srt.speculative.dflash_utils import (
+            resolve_dflash_verify_mask_policy,
+        )
+
+        # Avoid enabling custom-mask modes during graph capture for backends that
+        # can express DFLASH verify via their built-in causal path.
+        _, build_custom_mask = resolve_dflash_verify_mask_policy(
+            model_runner.attn_backend
+        )
+        spec_info = DFlashVerifyInput(
+            draft_token=None,
+            positions=None,
+            draft_token_num=captured_req_width,
+            custom_mask=(
+                None
+                if (model_runner.is_draft_worker or not build_custom_mask)
+                else custom_mask
+            ),
+            capture_hidden_mode=(
+                CaptureHiddenMode.NULL
+                if model_runner.is_draft_worker
+                else CaptureHiddenMode.FULL
+            ),
+            ragged_verify_layout=ragged_verify_layout,
+        )
+    elif spec_algorithm.is_clover():
+        from sglang.srt.speculative.clover_info import CloverVerifyInput
+
+        spec_info = CloverVerifyInput(
+            draft_token=None,
+            positions=None,
+            draft_token_num=captured_req_width,
+        )
+    elif spec_algorithm.is_ngram():
+        from sglang.srt.speculative.ngram_info import NgramVerifyInput
+
+        spec_info = NgramVerifyInput(
+            draft_token=None,
+            custom_mask=custom_mask,
+            positions=None,
+            retrieve_index=None,
+            retrieve_next_token=None,
+            retrieve_next_sibling=None,
+            draft_token_num=captured_req_width,
+        )
+        spec_info.capture_hidden_mode = CaptureHiddenMode.NULL
+
+    return spec_info
+
+
+def _build_staged_spec_input(
+    spec_algorithm: Union[SpeculativeAlgorithm, CustomSpecAlgo],
+    *,
+    device: torch.device,
+    future_indices: torch.Tensor,
+    future_dsa_topk_indices_available: bool,
+) -> SpecInput:
+    if spec_algorithm.is_dspark():
+        from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
+
+        # The prefill already injected the draft KV and published the
+        # lengths; the relay restores the bonus token.
+        spec_input = DFlashDraftInputV2.create_idle_input(device)
+        spec_input.future_indices = future_indices
+        return spec_input
+    if not (spec_algorithm.is_eagle() or spec_algorithm.is_standalone()):
+        raise RuntimeError(
+            "HiSparse staging only supports EAGLE-family and DSPARK speculative inputs."
+        )
+
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
+    from sglang.srt.speculative.eagle_info import EagleDraftInput
+
+    return EagleDraftInput(
+        capture_hidden_mode=(
+            CaptureHiddenMode.NULL
+            if spec_algorithm.is_standalone()
+            else CaptureHiddenMode.LAST
+        ),
+        future_indices=future_indices,
+        future_dsa_topk_indices_available=future_dsa_topk_indices_available,
+    )

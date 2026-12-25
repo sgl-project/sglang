@@ -180,6 +180,12 @@ repos:
         language: system
         files: ^(python/sglang/(srt|kernels)/.*\.py|scripts/lint/check_srt_utils_imports\.py)$
         pass_filenames: false
+      - id: check-spec-boundaries
+        name: reject new core-layer imports of concrete speculative algorithm modules
+        entry: python3 scripts/lint/check_spec_boundaries.py
+        language: system
+        files: ^(python/sglang/srt/(managers|mem_cache|model_executor|layers)/.*\.py|scripts/lint/check_spec_boundaries\.py)$
+        pass_filenames: false
       - id: rustfmt-sgl-router
         name: rustfmt sgl-router
         entry: bash -c 'cd sgl-router && cargo fmt --all -- --check'

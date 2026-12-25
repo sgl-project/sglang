@@ -25,9 +25,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
-    from sglang.srt.speculative.eagle_info import EagleDraftInput
-    from sglang.srt.speculative.ngram_info import NgramVerifyInput
-    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 
 
 def decide_needs_cpu_seq_lens(
@@ -213,7 +211,7 @@ class RelayPayload:
     accept_lens: Optional[torch.Tensor] = None
 
     @classmethod
-    def from_ngram(cls, draft_input: NgramVerifyInput) -> RelayPayload:
+    def from_ngram(cls, draft_input: SpecInput) -> RelayPayload:
         return cls(
             bonus_tokens=None,
             accept_tokens=draft_input.accept_tokens.reshape(
@@ -223,7 +221,7 @@ class RelayPayload:
         )
 
     @classmethod
-    def from_draft_input(cls, draft_input: EagleDraftInput) -> RelayPayload:
+    def from_draft_input(cls, draft_input: SpecInput) -> RelayPayload:
         return cls(
             bonus_tokens=draft_input.bonus_tokens,
             topk_p=draft_input.topk_p,
@@ -399,9 +397,9 @@ class FutureMap:
         # An unchanged top-k-1 batch can consume the draft extend's outputs in place.
         # Keep its relay pending until the next batch establishes whether it can.
         self.relay_bypass = spec_relay_bypass_enabled(spec_algo)
-        self._deferred_relay: Optional[
-            tuple[torch.Tensor, RelayPayload, EagleDraftInput]
-        ] = None
+        self._deferred_relay: Optional[tuple[torch.Tensor, RelayPayload, SpecInput]] = (
+            None
+        )
         self._relay: Optional[FutureRelayBuffers] = None
         # (future_indices, bonus_tokens) gathered with the committed lengths, taken by
         # the next _resolve_spec_extras.
@@ -429,7 +427,7 @@ class FutureMap:
         self,
         future_indices: torch.Tensor,
         payload: RelayPayload,
-        draft_input: EagleDraftInput,
+        draft_input: SpecInput,
     ) -> None:
         """Hold a decode round's stash until the next batch shows whether it reads the
         draft input in place; the payload tensors must stay unwritten until then."""
@@ -441,7 +439,7 @@ class FutureMap:
         future_indices: torch.Tensor,
         payload: RelayPayload,
         *,
-        draft_input: EagleDraftInput | None,
+        draft_input: SpecInput | None,
         accepted_lengths: torch.Tensor | None,
         allow_defer: bool = True,
     ) -> None:
@@ -550,29 +548,8 @@ class FutureMap:
     def make_staged_spec_input(self, future_indices: torch.Tensor):
         """Build the relay handle for a request leaving HiSparse staging."""
         self.flush_deferred_relay()
-        if self.spec_algo.is_dspark():
-            from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-
-            # The prefill already injected the draft KV and published the
-            # lengths; the relay restores the bonus token.
-            spec_input = DFlashDraftInputV2.create_idle_input(self.device)
-            spec_input.future_indices = future_indices
-            return spec_input
-        if not (self.spec_algo.is_eagle() or self.spec_algo.is_standalone()):
-            raise RuntimeError(
-                "HiSparse staging only supports EAGLE-family and DSPARK speculative "
-                "inputs."
-            )
-
-        from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
-        from sglang.srt.speculative.eagle_info import EagleDraftInput
-
-        return EagleDraftInput(
-            capture_hidden_mode=(
-                CaptureHiddenMode.NULL
-                if self.spec_algo.is_standalone()
-                else CaptureHiddenMode.LAST
-            ),
+        return self.spec_algo.build_staged_spec_input(
+            device=self.device,
             future_indices=future_indices,
             future_dsa_topk_indices_available=(self.dsa_topk_indices_buf is not None),
         )
@@ -599,7 +576,7 @@ class FutureMap:
             draft_input.accept_tokens = self.accept_tokens_buf[indices].flatten()
             draft_input.accept_lens = self.accept_lens_buf[indices]
             return
-        draft_input: EagleDraftInput = batch.spec_info
+        draft_input: Optional[SpecInput] = batch.spec_info
         if draft_input is None:
             # FIXME(lsyin): only prefill; not compatible with mixed mode
             return

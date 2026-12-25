@@ -1,12 +1,18 @@
-"""Internal storage backing ``SpeculativeAlgorithm.register``. Plugins
-should use that classmethod API; do not import from this module directly.
+"""Internal storage backing ``SpeculativeAlgorithm.register`` (plugin Gate A).
+
+Boundary rules (enforced by ``scripts/lint/check_spec_boundaries.py``):
+- ``CustomSpecAlgo`` mirrors every public method on ``SpeculativeAlgorithm``
+  so core layers dispatch uniformly without algorithm-name branches or
+  ``isinstance`` checks.
+- Plugins should register through ``SpeculativeAlgorithm.register`` rather
+  than importing internal helpers from this module directly.
 """
 
 from __future__ import annotations
 
 import inspect
 import logging
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Type
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Type
 
 import torch
 
@@ -252,6 +258,58 @@ class CustomSpecAlgo:
         follows a runtime override where the startup record does not.
         """
         return None
+
+    def reject_invalid_request_immediately(self) -> bool:
+        return False
+
+    def validate_request(
+        self,
+        req: Any,
+        *,
+        model_config: Any,
+        has_bound_runtime: bool = False,
+    ) -> Optional[str]:
+        return None
+
+    def build_verify_capture_input(
+        self,
+        *,
+        model_runner: Any,
+        custom_mask: Optional[torch.Tensor],
+        num_tokens: int,
+        captured_req_width: int,
+        speculative_num_steps: int,
+        speculative_num_draft_tokens: int,
+        ragged_verify_layout: Any = None,
+    ) -> Optional[SpecInput]:
+        from sglang.srt.speculative.spec_info import _build_verify_capture_input
+
+        return _build_verify_capture_input(
+            self,
+            model_runner=model_runner,
+            custom_mask=custom_mask,
+            num_tokens=num_tokens,
+            captured_req_width=captured_req_width,
+            speculative_num_steps=speculative_num_steps,
+            speculative_num_draft_tokens=speculative_num_draft_tokens,
+            ragged_verify_layout=ragged_verify_layout,
+        )
+
+    def build_staged_spec_input(
+        self,
+        *,
+        device: torch.device,
+        future_indices: torch.Tensor,
+        future_dsa_topk_indices_available: bool,
+    ) -> SpecInput:
+        from sglang.srt.speculative.spec_info import _build_staged_spec_input
+
+        return _build_staged_spec_input(
+            self,
+            device=device,
+            future_indices=future_indices,
+            future_dsa_topk_indices_available=future_dsa_topk_indices_available,
+        )
 
 
 _REGISTRY: Dict[str, CustomSpecAlgo] = {}

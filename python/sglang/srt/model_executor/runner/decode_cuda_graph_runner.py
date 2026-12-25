@@ -94,7 +94,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     write_mlp_sync_counts,
 )
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
-from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
     BaseCudaGraphRunner,
     freeze_gc,
@@ -2247,91 +2247,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return output
 
     def get_spec_info(self, num_tokens: int, ragged_verify_layout=None):
-        spec_info = None
-        if (
-            self.model_runner.spec_algorithm.is_eagle()
-            or self.model_runner.spec_algorithm.is_standalone()
-        ):
-            from sglang.srt.speculative.eagle_info import EagleVerifyInput
-
-            if self.model_runner.is_draft_worker:
-                raise RuntimeError("This should not happen.")
-            else:
-                capture_mode = (
-                    CaptureHiddenMode.NULL
-                    if self.model_runner.spec_algorithm.is_standalone()
-                    else CaptureHiddenMode.FULL
-                )
-                spec_info = EagleVerifyInput(
-                    draft_token=None,
-                    custom_mask=self.buffers.custom_mask,
-                    positions=None,
-                    retrieve_index=None,
-                    retrieve_next_token=None,
-                    retrieve_next_sibling=None,
-                    retrieve_cum_len=None,
-                    spec_steps=self.speculative_num_steps,
-                    topk=get_spec().speculative_eagle_topk,
-                    draft_token_num=self.speculative_num_draft_tokens,
-                    capture_hidden_mode=capture_mode,
-                    seq_lens_sum=None,
-                    seq_lens_cpu=None,
-                )
-                # MTP models (e.g. deepseek_nextn) read spec_info.hidden_states
-                spec_info.hidden_states = torch.zeros(
-                    (num_tokens, self.model_runner.model_config.hidden_size),
-                    dtype=self.model_runner.dtype,
-                    device=self.model_runner.device,
-                )
-        elif self.model_runner.spec_algorithm.uses_block_verify():
-            from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-            from sglang.srt.speculative.dflash_utils import (
-                resolve_dflash_verify_mask_policy,
-            )
-
-            # Avoid enabling custom-mask modes during graph capture for backends that
-            # can express DFLASH verify via their built-in causal path.
-            _, build_custom_mask = resolve_dflash_verify_mask_policy(
-                self.model_runner.attn_backend
-            )
-            spec_info = DFlashVerifyInput(
-                draft_token=None,
-                positions=None,
-                draft_token_num=self.captured_req_width,
-                custom_mask=(
-                    None
-                    if (self.model_runner.is_draft_worker or not build_custom_mask)
-                    else self.buffers.custom_mask
-                ),
-                capture_hidden_mode=(
-                    CaptureHiddenMode.NULL
-                    if self.model_runner.is_draft_worker
-                    else CaptureHiddenMode.FULL
-                ),
-                ragged_verify_layout=ragged_verify_layout,
-            )
-
-        elif self.model_runner.spec_algorithm.is_clover():
-            from sglang.srt.speculative.clover_info import CloverVerifyInput
-
-            spec_info = CloverVerifyInput(
-                draft_token=None,
-                positions=None,
-                draft_token_num=self.captured_req_width,
-            )
-
-        elif self.model_runner.spec_algorithm.is_ngram():
-            from sglang.srt.speculative.ngram_info import NgramVerifyInput
-
-            spec_info = NgramVerifyInput(
-                draft_token=None,
-                custom_mask=self.buffers.custom_mask,
-                positions=None,
-                retrieve_index=None,
-                retrieve_next_token=None,
-                retrieve_next_sibling=None,
-                draft_token_num=self.captured_req_width,
-            )
-            spec_info.capture_hidden_mode = CaptureHiddenMode.NULL
-
-        return spec_info
+        return self.model_runner.spec_algorithm.build_verify_capture_input(
+            model_runner=self.model_runner,
+            custom_mask=self.buffers.custom_mask,
+            num_tokens=num_tokens,
+            captured_req_width=self.captured_req_width,
+            speculative_num_steps=self.speculative_num_steps,
+            speculative_num_draft_tokens=self.speculative_num_draft_tokens,
+            ragged_verify_layout=ragged_verify_layout,
+        )
