@@ -894,7 +894,10 @@ class TestForwardDsaPrepare(CustomTestCase):
 
         npu_patch, record_patch, main_stream = self._alt_patches(order)
         with (
-            patch.dict(os.environ, {"SGLANG_NPU_USE_MULTI_STREAM": "1"}),
+            # override(), not patch.dict: with frozen env reads the
+            # os.environ patch is invisible to envs...get(); override()
+            # drops the frozen cache so the gate sees the new value.
+            mod.envs.SGLANG_NPU_USE_MULTI_STREAM.override(True),
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
             patch.object(mod, "dsa_use_prefill_cp", return_value=False),
@@ -997,7 +1000,10 @@ class TestForwardDsaPrepare(CustomTestCase):
 
         npu_patch, record_patch, main_stream = self._alt_patches(order)
         with (
-            patch.dict(os.environ, {"SGLANG_NPU_USE_MULTI_STREAM": "1"}),
+            # override(), not patch.dict: frozen env reads would keep the
+            # cached default; override() drops the frozen cache (see the
+            # env=1 test above).
+            mod.envs.SGLANG_NPU_USE_MULTI_STREAM.override(True),
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_npu_arch35", return_value=True),
             npu_patch,
@@ -1086,8 +1092,11 @@ class TestForwardDsaPrepare(CustomTestCase):
         gather = MagicMock()
 
         npu_patch, record_patch, main_stream = self._alt_patches(order)
+        # Scoped clear inside an override: the test still exercises the
+        # unset default (the gate must see False), and the original value
+        # is restored afterward. clear() alone would not restore, and
+        # patch.dict(os.environ) is invisible under frozen env reads.
         with (
-            patch.dict(os.environ),
             patch.object(mod, "get_dsa_token_shard_plan", return_value=None),
             patch.object(mod, "is_mla_preprocess_enabled", return_value=False),
             patch.object(mod, "dsa_use_prefill_cp", return_value=False),
@@ -1112,17 +1121,18 @@ class TestForwardDsaPrepare(CustomTestCase):
                 side_effect=lambda layer_id, topk: topk,
             ),
         ):
-            os.environ.pop("SGLANG_NPU_USE_MULTI_STREAM", None)
-            m.alt_stream = stream
-            result = mod.forward_dsa_prepare_npu(
-                m,
-                positions=torch.arange(_TOKENS),
-                hidden_states=_zeros(_TOKENS, 8),
-                forward_batch=self._decode_batch(),
-                zero_allocator="zero",
-                input_on_attn_tp_slices=False,
-                prev_topk_indices=None,
-            )
+            with mod.envs.SGLANG_NPU_USE_MULTI_STREAM.override(None):
+                mod.envs.SGLANG_NPU_USE_MULTI_STREAM.clear()
+                m.alt_stream = stream
+                result = mod.forward_dsa_prepare_npu(
+                    m,
+                    positions=torch.arange(_TOKENS),
+                    hidden_states=_zeros(_TOKENS, 8),
+                    forward_batch=self._decode_batch(),
+                    zero_allocator="zero",
+                    input_on_attn_tp_slices=False,
+                    prev_topk_indices=None,
+                )
 
         # Serial path: wait on the q_event before the indexer, i.e. the
         # opposite interleaving of the overlap branch above.
