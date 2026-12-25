@@ -52,6 +52,7 @@ _LAZY_CONFIG_SPECS: Dict[str, tuple[str, str]] = {
     "bailingmm_moe_v2_lite": ("sglang.srt.configs.bailing_moe_v2", "BailingMM2Config"),
     "beam": ("sglang.srt.configs.beam", "BeamConfig"),
     "chatglm": ("sglang.srt.configs.chatglm", "ChatGLMConfig"),
+    "clover_moe": ("sglang.srt.configs.clover_moe", "CloverMoeConfig"),
     "dbrx": ("sglang.srt.configs.dbrx", "DbrxConfig"),
     "deepseek-ocr": ("sglang.srt.configs.deepseek_ocr", "DeepseekVLV2Config"),
     "deepseek_v41": ("sglang.srt.configs.deepseek_v41", "DeepseekV41Config"),
@@ -401,6 +402,38 @@ class _LazyConfigRegistry(Mapping):
 
 
 _CONFIG_REGISTRY = _LazyConfigRegistry(_LAZY_CONFIG_SPECS)
+
+
+def _install_autoconfig_lazy_hook() -> None:
+    """Resolve lazy SGLang custom configs when AutoConfig is used directly."""
+    try:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+    except ImportError:
+        return
+    cls = type(CONFIG_MAPPING)
+    if getattr(cls, "_sglang_lazy_hooked", False):
+        return
+    orig_getitem = cls.__getitem__
+    orig_contains = cls.__contains__
+
+    def _lazy_getitem(self, key):
+        if self is CONFIG_MAPPING and isinstance(key, str):
+            if key in _CONFIG_REGISTRY or key in _AUTOCONFIG_ONLY_SPECS:
+                _CONFIG_REGISTRY.ensure_registered(key)
+        return orig_getitem(self, key)
+
+    def _lazy_contains(self, key):
+        if self is CONFIG_MAPPING and isinstance(key, str):
+            if key in _CONFIG_REGISTRY or key in _AUTOCONFIG_ONLY_SPECS:
+                return True
+        return orig_contains(self, key)
+
+    cls.__getitem__ = _lazy_getitem
+    cls.__contains__ = _lazy_contains
+    cls._sglang_lazy_hooked = True
+
+
+_install_autoconfig_lazy_hook()
 
 
 def ensure_config_registered(config_dict_or_type) -> None:
