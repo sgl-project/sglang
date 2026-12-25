@@ -11,7 +11,7 @@ from sglang.test.test_utils import (
     DEFAULT_DRAFT_MODEL_EAGLE3,
     DEFAULT_TARGET_MODEL_EAGLE3,
     CustomTestCase,
-    run_bench_serving,
+    run_bench_server_traffic,
 )
 
 register_cuda_ci(est_time=139, stage="nightly", runner_config="1-gpu-large")
@@ -21,7 +21,7 @@ class TestEagle3Latency(CustomTestCase):
     def test_online_latency_eagle3(self):
         # The EAGLE3 draft derives a shorter context than the target.
         with envs.SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN.override(True):
-            res = run_bench_serving(
+            res = run_bench_server_traffic(
                 model=DEFAULT_TARGET_MODEL_EAGLE3,
                 num_prompts=300,
                 request_rate=8,

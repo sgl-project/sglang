@@ -173,6 +173,21 @@ def test_correction_matches_legacy_and_reference(decode, side):
     )
 
 
+@pytest.mark.parametrize("decode", [True, False])
+def test_grouped_wo_a_correction(decode):
+    # DeepSeek V4.1 Flash TP4 has two local groups and no K rows in B.
+    groups, dim, width = 2, 4096, 1024
+    info, slots = _batch(decode)
+    a, b = _pool(53, groups, qk_nope=0, v_dim=width, kv=dim)
+    layer = _attention(_engine(info, slots, decode), info, a, b).kv_b_proj
+    x = torch.randn(len(slots), groups, dim, device=DEVICE, dtype=DTYPE)
+    base = torch.randn(len(slots), groups, width, device=DEVICE, dtype=DTYPE)
+    prepared = mla_correction.prepare_grouped_correction(layer, x)
+    out = mla_correction.apply_correction(prepared, base.clone())
+    expected = base.float() + _reference(x, a, b, slots, "v", qk_nope=0)
+    torch.testing.assert_close(out.float(), expected, rtol=2e-2, atol=2e-2)
+
+
 @pytest.mark.parametrize("mode", ["eager", "decode_graph", "prefill_graph"])
 def test_pair_route_stream_reuse_and_replay(monkeypatch, mode):
     decode = mode != "prefill_graph"

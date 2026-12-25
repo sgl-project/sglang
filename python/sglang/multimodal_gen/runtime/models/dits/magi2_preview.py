@@ -18,6 +18,7 @@ from sglang.multimodal_gen.configs.models.dits.magi2 import (
 )
 from sglang.multimodal_gen.configs.models.fsdp import is_block
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+    get_sp_group,
     get_ulysses_parallel_rank,
     get_ulysses_parallel_world_size,
 )
@@ -29,7 +30,7 @@ from sglang.multimodal_gen.runtime.layers.attention.backends.flash_attn import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.selector import get_attn_backend
 from sglang.multimodal_gen.runtime.layers.utils import direct_register_custom_op
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.dits.base import CachableDiT
@@ -41,11 +42,15 @@ from sglang.multimodal_gen.runtime.models.dits.magi2_layers import (
     Magi2SegmentLayout,
     apply_partial_rope,
     gather_packed_rows,
-    shard_packed_rows,
+    local_row_range,
+    pad_local_rows,
     sharded_cu_seqlens,
     swiglu7_interleaved,
 )
-from sglang.multimodal_gen.runtime.models.dits.magi2_moe import Magi2MultiHeadMoE
+from sglang.multimodal_gen.runtime.models.dits.magi2_moe import (
+    Magi2MultiHeadMoE,
+    resolve_pipeline_groups,
+)
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
 
 MAGI2_PREVIEW_FORWARD_KWARGS = frozenset(
@@ -105,12 +110,23 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
 
         self.__post_init__()
 
+    def refresh_weight_derived_caches(self, *, weights_path: str | None) -> None:
+        """Sink impls hold a dtype-cast copy of the logits, and the rope projection is
+        memoized per coords tensor; a weight update makes both stale."""
+        self.pre_adapter.rope.clear_cache()
+        for module in self.modules():
+            if isinstance(module, Magi2SinkAttention):
+                module.clear_cached_impls()
+
     def forward(self, **kwargs) -> tuple[torch.Tensor, torch.Tensor | None]:
         unexpected = set(kwargs) - MAGI2_PREVIEW_FORWARD_KWARGS
         if unexpected:
             raise TypeError(f"unexpected forward kwargs: {sorted(unexpected)}")
 
         layout: Magi2SegmentLayout = kwargs["layout"]
+        # Each rank embeds and projects only its own rows: the adapters are per-row,
+        # and the full fp32 residual stream is 4x hidden wide.
+        plan, row_range = local_row_range(layout.total_tokens)
         rows, rope = self.pre_adapter(
             video=kwargs["video_latents"],
             audio=kwargs["audio_latents"],
@@ -120,13 +136,14 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
             timestep=kwargs["timestep"],
             ref_patches=kwargs.get("ref_patches"),
             ref_special=kwargs.get("ref_special"),
+            row_range=row_range,
         )
 
         streams = rows.view(-1, self.num_stream, self.hidden_size)
         streams = streams.to(self.blocks[0].attention.linear_qkv.weight.dtype)
-
-        (streams, rope, modality_ids), plan = shard_packed_rows(
-            streams, rope, layout.modality_ids
+        lo, hi = row_range or (0, layout.total_tokens)
+        streams, rope, modality_ids = pad_local_rows(
+            plan, streams, rope, layout.modality_ids[lo:hi]
         )
         # Not layout.cu_seqlens: pad rows from an uneven split get their own varlen
         # segment so real tokens cannot attend to them.
@@ -141,8 +158,10 @@ class Magi2PreviewDiT(CachableDiT, LayerwiseOffloadableModuleMixin):
                 max_seqlen=max_seqlen,
             )
 
-        rows = gather_packed_rows(streams.reshape(streams.shape[0], -1), plan=plan)
-        return self.post_adapter(rows, layout=layout)
+        projected = self.post_adapter.project(streams.reshape(streams.shape[0], -1))
+        return self.post_adapter(
+            gather_packed_rows(projected, plan=plan), layout=layout
+        )
 
 
 class Magi2PreviewBlock(nn.Module):
@@ -554,6 +573,20 @@ class Magi2SinkAttention(nn.Module):
         )
         self._impl = None
         self._impl_dtype: torch.dtype | None = None
+        self._group_impls: (
+            tuple[tuple[torch.dtype, int], list[FlashAttentionImpl]] | None
+        ) = None
+
+    def clear_cached_impls(self) -> None:
+        """Drop the impls built from ``sinks``.
+
+        A weight update writes the parameter in place, which leaves both the
+        storage and the version counter unchanged, so the cached copies have to
+        be dropped explicitly.
+        """
+        self._impl = None
+        self._impl_dtype = None
+        self._group_impls = None
 
     def _local_sinks(self) -> torch.Tensor | None:
         """``_usp_input_all_to_all_packed_qkv`` gives rank *r* heads ``[r * h_local, (r + 1) * h_local)``."""
@@ -579,6 +612,23 @@ class Magi2SinkAttention(nn.Module):
         # wrong width.
         if self._impl is not None and self._impl_dtype == dtype:
             return
+        world_size = get_ulysses_parallel_world_size()
+        self._impl = self._build_impl(
+            dtype,
+            heads=self.num_heads // world_size,
+            kv_heads=max(1, self.num_kv_heads // world_size),
+            sinks=self._local_sinks(),
+        )
+        self._impl_dtype = dtype
+
+    def _build_impl(
+        self,
+        dtype: torch.dtype,
+        *,
+        heads: int,
+        kv_heads: int,
+        sinks: torch.Tensor | None,
+    ) -> FlashAttentionImpl:
         backend = get_attn_backend(
             self.head_dim,
             dtype,
@@ -594,21 +644,50 @@ class Magi2SinkAttention(nn.Module):
                 f"window, but the platform resolved {backend.get_enum().name}; "
                 "run on a GPU with FA support"
             )
-        world_size = get_ulysses_parallel_world_size()
-        local_heads = self.num_heads // world_size
-        local_kv_heads = max(1, self.num_kv_heads // world_size)
-        sinks = self._local_sinks()
-        self._impl = impl_cls(
-            num_heads=local_heads,
+        return impl_cls(
+            num_heads=heads,
             head_size=self.head_dim,
             causal=False,
             softmax_scale=self.softmax_scale,
-            num_kv_heads=local_kv_heads,
+            num_kv_heads=kv_heads,
             # The parameter stays fp32, but FA3 wants sinks in the q dtype.
             sinks=None if sinks is None else sinks.to(dtype).contiguous(),
             window_size=self.window_size,
         )
-        self._impl_dtype = dtype
+
+    def _pipeline_groups(self) -> int:
+        world_size = get_ulysses_parallel_world_size()
+        if world_size <= 1:
+            return 1
+        # Measured on magi-2-preview with 6 local heads: 3 groups 17.82 s, 6 groups 18.17 s.
+        return resolve_pipeline_groups(
+            local_heads=self.num_heads // world_size,
+            preferred=4,
+            group=get_sp_group().ulysses_group,
+        )
+
+    def _ensure_group_impls(
+        self, dtype: torch.dtype, groups: int
+    ) -> list[FlashAttentionImpl]:
+        # Sinks are per head, so each group carries its own slice and the kernel
+        # sees exactly the heads it attends.
+        if self._group_impls is not None and self._group_impls[0] == (dtype, groups):
+            return self._group_impls[1]
+        world_size = get_ulysses_parallel_world_size()
+        heads = self.num_heads // (world_size * groups)
+        kv_heads = max(1, self.num_kv_heads // (world_size * groups))
+        sinks = self._local_sinks()
+        impls = [
+            self._build_impl(
+                dtype,
+                heads=heads,
+                kv_heads=kv_heads,
+                sinks=None if sinks is None else sinks[g * heads : (g + 1) * heads],
+            )
+            for g in range(groups)
+        ]
+        self._group_impls = ((dtype, groups), impls)
+        return impls
 
     def forward(
         self,
@@ -619,10 +698,27 @@ class Magi2SinkAttention(nn.Module):
         cu_seqlens: torch.Tensor,
         max_seqlen: int,
     ) -> torch.Tensor:
-        from sglang.multimodal_gen.runtime.layers.usp import (
+        from sglang.multimodal_gen.runtime.layers.attention.parallel.usp import (
             _usp_input_all_to_all_packed_qkv,
             _usp_output_all_to_all,
+            ulysses_head_group_pipelined_attention,
         )
+
+        groups = self._pipeline_groups()
+        if groups > 1:
+            pending = iter(self._ensure_group_impls(q.dtype, groups))
+
+            def attend(group_q, group_k, group_v):
+                # One call per group, in ascending order.
+                return next(pending).forward_varlen(
+                    group_q,
+                    group_k,
+                    group_v,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_seqlen,
+                )
+
+            return ulysses_head_group_pipelined_attention(q, k, v, attend, groups)
 
         ulysses = get_ulysses_parallel_world_size() > 1
         if ulysses:
