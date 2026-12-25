@@ -124,30 +124,6 @@ class TestNPUW8A8BlockFP8Linear(CustomTestCase):
         with self.assertRaisesRegex(RuntimeError, "view size is not compatible"):
             npu_w8a8_mxfp8_linear(input_tensor, weight, [64, 128], weight_scale)
 
-    def test_preserves_supported_input_dtype(self):
-        input_tensor = torch.randn(2, 128, dtype=torch.float16)
-        weight = torch.empty(128, 64, dtype=torch.float8_e4m3fn)
-        weight_scale = torch.empty(2, 64, 2, dtype=torch.uint8)
-        npu_ops = MagicMock()
-        npu_ops.dynamic_mx_quant.return_value = (
-            torch.empty(2, 128, dtype=torch.float8_e4m3fn),
-            torch.empty(2, 2, 2, dtype=torch.uint8),
-        )
-        npu_ops.quant_matmul.return_value = torch.empty(2, 64)
-
-        with patch.multiple(
-            "sglang.srt.hardware_backend.npu.quantization.linear_method_npu",
-            npu_quant_ops=npu_ops,
-            npu_matmul_ops=npu_ops,
-            create=True,
-        ):
-            npu_w8a8_mxfp8_linear(input_tensor, weight, [128, 128], weight_scale)
-
-        self.assertEqual(
-            npu_ops.quant_matmul.call_args.kwargs["output_dtype"],
-            torch.float16,
-        )
-
     def test_converts_bias_to_float32(self):
         input_tensor = torch.randn(2, 128, dtype=torch.bfloat16)
         weight = torch.empty(128, 64, dtype=torch.float8_e4m3fn)

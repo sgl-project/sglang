@@ -141,11 +141,19 @@ def _device_capability(device: int) -> tuple[int, int] | None:
 # FlashInfer cute-dsl beats cuDNN for H >= 4 while regressing for H < 4.
 # Measured 4xB200 H3 (14 local heads) is 0.25s faster at 3 groups (4, 5, 5) than
 # 2 groups (7, 7) by shrinking exposed first/last A2A while keeping every group
-# at >= 4 heads. For local_heads >= 8, take up to 4 groups with >= 4 heads/group
-# (e.g. 28 -> (7,7,7,7), 20 -> (5,5,5,5), 14 -> (4,5,5), 10 -> (5,5), 8 -> (4,4));
-# for local_heads < 8, rescue small/prime counts with up to 3 groups of >= 2 heads
-# (e.g. 7 -> (2,3,2), 5 -> (2,3), 4 -> (2,2)). Explicit
+# at >= 4 heads. At world == 2 with high local head counts (>= 24, e.g. 2xB200
+# MiniMax-H3 with 28 local heads), a single NVLink peer transfer (~0.45 ms) is
+# fully hidden behind 2 larger serialized FMHA groups while avoiding extra FMHA
+# waves, per-group QKNorm+RoPE launches, and inter-rank wait stalls: measured
+# 2xB200 H3 shows 2 groups (14, 14) beats 3 groups (9, 10, 9), 4 groups
+# (7, 7, 7, 7), and sequential (0 groups) with bit-exact outputs. Other
+# local_heads >= 8 cases keep up to 4 groups with >= 4 heads/group (e.g.
+# 20 -> (5,5,5,5), 14 -> (4,5,5), 10 -> (5,5), 8 -> (4,4)); local_heads < 8
+# rescues small/prime counts with up to 3 groups of >= 2 heads (e.g.
+# 7 -> (2,3,2), 5 -> (2,3), 4 -> (2,2)). Explicit
 # SGLANG_DIFFUSION_ULYSSES_PIPELINE_GROUPS still tests any count in [2, local_kv_heads].
+_SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS = 2
+_SM100_WORLD2_TWO_GROUP_MIN_HEADS = 24
 _SM100_MAX_AUTO_PIPELINE_GROUPS = 4
 _SM100_MIN_GROUP_HEADS = 4
 _SM100_SMALL_HEAD_MAX_GROUPS = 3
@@ -311,10 +319,13 @@ def _auto_pipeline_group_sizes(
     """Per-group query head counts whose calls each fill at least
     ``min_waves`` waves of 128-row tiles, or ``()`` for none.
 
-    On SM100 (B200): when ``local_heads >= 8``, chooses ``min(4, ...)`` groups
-    subject to both ``>= 4`` query heads per group (hitting FlashInfer cute-dsl
-    and avoiding cga2x1x1 contention) and the wave floor (e.g. 14 -> ``(4,5,5)``,
-    10 -> ``(5,5)``, 8 -> ``(4,4)``, 20 -> ``(5,5,5,5)``, 28 -> ``(7,7,7,7)``);
+    On SM100 (B200): at ``world == 2`` with ``local_heads >= 24`` (e.g. 28 ->
+    ``(14,14)``), caps at 2 groups since a single NVLink peer transfer is
+    hidden behind two larger serialized FMHA groups; for other
+    ``local_heads >= 8`` cases, chooses ``min(4, ...)`` groups subject to both
+    ``>= 4`` query heads per group (hitting FlashInfer cute-dsl and avoiding
+    cga2x1x1 contention) and the wave floor (e.g. 20 -> ``(5,5,5,5)``,
+    14 -> ``(4,5,5)``, 10 -> ``(5,5)``, 8 -> ``(4,4)``);
     when ``local_heads < 8``, rescues prime/small counts with up to 3 groups of
     ``>= 2`` heads (e.g. 7 -> ``(2,3,2)``, 5 -> ``(2,3)``).
 
@@ -350,6 +361,8 @@ def _auto_pipeline_group_sizes(
         else:
             min_q_heads = max(_SM100_SMALL_HEAD_MIN_HEADS, min_q_wave)
             cap = _SM100_SMALL_HEAD_MAX_GROUPS
+        if plan.world == 2 and hq_local >= _SM100_WORLD2_TWO_GROUP_MIN_HEADS:
+            cap = min(cap, _SM100_WORLD2_MAX_AUTO_PIPELINE_GROUPS)
         min_kv_heads = -(-min_q_heads // ratio)
         n_groups = min(cap, hk_local // min_kv_heads)
         if n_groups < 2:
