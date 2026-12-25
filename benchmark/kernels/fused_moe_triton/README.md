@@ -128,6 +128,24 @@ python benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py \
     --topk-ids-dir /path/to/topk_ids
 ```
 
+The separate tuner reads up to 100 files in snapshot index and layer order.
+If the capture has fewer files, it repeats them in order. Use one model and
+one capture configuration per directory. Each file must contain at least as
+many rows as the requested batch size.
+
+By default, the tuner divides global expert IDs by the EP size. Use
+`--ep-rank` to replay a single rank. For example, with 288 routed experts
+and `--tp-size 8 --ep-size 8 --ep-rank 4`, the tuner maps experts 144–179
+to 0–35 and marks other routed experts as inactive (`-1`). Fused shared
+experts remain active on every rank.
+
+Capture global IDs before dispatch and match the server's shared expert
+fusion setting. Rank replay requires exactly the configured top-k width,
+contiguous placement with standard dispatch, and any shared experts at the
+end. It does not model dynamic placement, redundant experts or all-to-all
+dispatch. Run each rank in its own output directory to avoid overwriting
+configuration files.
+
 #### Advanced Options
 ```bash
 # Channel-wise quantization
@@ -185,6 +203,7 @@ Move these files to `sglang/srt/layers/moe/moe_runner/triton_utils/configs/trito
 - `--model`: HuggingFace model name or local path
 - `--tp-size`: Tensor parallelism size (default: 2)
 - `--ep-size`: Expert parallelism size (default: 1, can be combined with TP mode, ensure tp_size is divisible by ep_size)
+- `--ep-rank`: Replay the selected zero-based EP rank (separate tuner only)
 - `--dtype`: Data type (`auto`, `fp8_w8a8`, `int8_w8a16`, `int8_w8a8`)
 - `--batch-size`: Specific batch size for tuning (optional)
 - `--tune`: Enable tuning mode
