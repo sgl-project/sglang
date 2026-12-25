@@ -92,6 +92,7 @@ _HEAD_GATE_SIDE = os.environ.get("SGLANG_OPT_INDEXER_HEAD_GATE_SIDE", "0").strip
 _H26_DSA_SCHED = os.environ.get("SGLANG_OPT_H26_DSA_SCHED", "0").strip() not in ("", "0")
 # SGLANG_OPT_H26_PRELAUNCH=1|2 (with DSA_SCHED): the x-only indexer ops are forked from the layer input,
 # before fused_a, instead of after the q/kv norms: 1 = head gate + compress gate, 2 = also wk -> k_norm.
+_H26_ABSORB_AFTER_WQB = os.environ.get("SGLANG_OPT_H26_ABSORB_AFTER_WQB", "0").strip() not in ("", "0")
 _H26_PRELAUNCH = int(os.environ.get("SGLANG_OPT_H26_PRELAUNCH", "0") or 0) if _H26_DSA_SCHED else 0
 # SGLANG_OPT_H26_KPOOL_PAR=1 (kpool_fp8_index.py): k-pool tail write + compress, one program per closed pool.
 
@@ -1981,6 +1982,12 @@ class IndexerKPool(MultiPlatformOp):
         with deep_gemm_wrapper.configure_deep_gemm_num_sms(self.half_device_sm_count):
             query, _ = self.wq_b(q_lora)
             query = rearrange(query, "l (h d) -> l h d", d=self.head_dim)
+        if _H26_ABSORB_AFTER_WQB and kstream is not alt:
+            # alt (free of the k chain when it is prelaunched) carries the absorb chain captured after the
+            # indexer: hold it until wq_b is done, so q_b does not share the SMs with wq_b
+            ev_wqb = torch.cuda.Event()
+            ev_wqb.record(cur)
+            alt.wait_event(ev_wqb)
 
         if pre_x is not None:
             head_weights, ev_hg, gate_score = pre_x["head_weights"], pre_x["ev_hg"], pre_x["gate_score"]
