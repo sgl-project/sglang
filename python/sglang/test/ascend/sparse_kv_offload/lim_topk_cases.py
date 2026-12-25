@@ -177,7 +177,8 @@ def run_adapter_lim_topk_threshold(length: int, capacity: int):
                     assert_lim_topk_matches_scores(
                         plan.source_ids[0][None], scores_by_row[1]
                     )
-            assert torch.all(plan.source_ids[2].cpu() == -1)
+            assert not bool(plan.valid_rows[2].cpu())
+            assert not bool(plan.sparse_rows[2].cpu())
             state = -3 if length < capacity else -2
             assert manager.lim_adapter._pre_states[:2].cpu().tolist() == [state] * 2
             if state == -3:
@@ -291,7 +292,8 @@ def run_adapter_lim_topk_compact_pd():
                     plan.source_ids[0][None], scores_by_row[1]
                 )
         assert plan.miss_counts[:2].cpu().tolist() == [2048, 2048]
-        assert torch.all(plan.source_ids[2].cpu() == -1)
+        assert not bool(plan.valid_rows[2].cpu())
+        assert not bool(plan.sparse_rows[2].cpu())
 
 
 def run_adapter_lim_topk_mtp_partial_reject():
@@ -398,7 +400,8 @@ def run_adapter_lim_topk_mtp_partial_reject():
                     scores,
                 )
             first_ids = plan.source_ids.cpu()
-            assert torch.all(plan.source_ids[2 * query_width :].cpu() == -1)
+            assert not bool(plan.valid_rows[2].cpu())
+            assert not bool(plan.sparse_rows[2].cpu())
 
             manager.lim_adapter.commit_forward(batch)
             # Simulate a partial rejection: only two tokens advance.
