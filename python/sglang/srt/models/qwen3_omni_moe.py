@@ -14,6 +14,9 @@
 # ==============================================================================
 """Inference-only Qwen3-VL model compatible with HuggingFace weights."""
 
+import fnmatch
+import re
+from dataclasses import dataclass, field
 from typing import Iterable, List, Optional, Tuple
 
 import numpy as np
@@ -40,6 +43,7 @@ from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.managers.mm_utils import require_vision_tower
 from sglang.srt.managers.req_types import MultimodalDataItem
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.models.qwen3_vl import Qwen3VLMoeVisionModel
 from sglang.srt.models.qwen3_vl_moe import (
     Qwen3MoeLLMModel,
@@ -187,7 +191,12 @@ class SinusoidsPositionEmbedding(nn.Module):
 class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
     config: Qwen3OmniMoeAudioEncoderConfig
 
-    def __init__(self, config: Qwen3OmniMoeAudioEncoderConfig, quant_config=None):
+    def __init__(
+        self,
+        config: Qwen3OmniMoeAudioEncoderConfig,
+        quant_config=None,
+        prefix: str = "",
+    ):
         super().__init__(config)
 
         embed_dim = config.d_model
@@ -198,8 +207,10 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
         )
         self.layers = nn.ModuleList(
             [
-                Qwen3OmniMoeAudioEncoderLayer(config)
-                for _ in range(config.encoder_layers)
+                Qwen3OmniMoeAudioEncoderLayer(
+                    config, prefix=add_prefix(f"layers.{layer_idx}", prefix)
+                )
+                for layer_idx in range(config.encoder_layers)
             ]
         )
         self.ln_post = nn.LayerNorm(config.d_model)
@@ -227,13 +238,20 @@ class Qwen3OmniMoeAudioEncoder(PreTrainedModel):
             config.d_model,
             bias=False,
             quant_config=quant_config,
+            prefix=add_prefix("conv_out", prefix),
         )
         self.proj1 = ReplicatedLinear(
-            config.d_model, config.d_model, quant_config=quant_config
+            config.d_model,
+            config.d_model,
+            quant_config=quant_config,
+            prefix=add_prefix("proj1", prefix),
         )
         self.act = ACT2FN[config.activation_function]
         self.proj2 = ReplicatedLinear(
-            config.d_model, config.output_dim, quant_config=quant_config
+            config.d_model,
+            config.output_dim,
+            quant_config=quant_config,
+            prefix=add_prefix("proj2", prefix),
         )
         self.n_window_infer = self.config.n_window_infer
         self.conv_chunksize = self.config.conv_chunksize
@@ -404,12 +422,18 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
             vision_config=config,
             quant_config=quant_config,
             norm_eps=getattr(config, "rms_norm_eps", 1e-6),
+            prefix=prefix,
         )
 
+    def _init_mergers(self, vision_config, quant_config, prefix, **kwargs) -> None:
+        # Built in place of Qwen3-VL's mergers rather than after them: those
+        # would be built under names the checkpoint does not exclude
+        # (`linear_fc2`, not `mlp.2`), and quantized at TP8 their 576-wide input
+        # per partition fails Marlin's 128 min_thread_k check.
         self.merger = Qwen3OmniMoeVisionPatchMerger(
-            dim=config.out_hidden_size,
-            context_dim=config.hidden_size,
-            spatial_merge_size=config.spatial_merge_size,
+            dim=vision_config.out_hidden_size,
+            context_dim=vision_config.hidden_size,
+            spatial_merge_size=vision_config.spatial_merge_size,
             quant_config=quant_config,
             use_postshuffle_norm=False,
             prefix=add_prefix("merger", prefix),
@@ -417,17 +441,16 @@ class Qwen3OmniMoeVisionEncoder(Qwen3VLMoeVisionModel):
         self.merger_list = nn.ModuleList(
             [
                 Qwen3OmniMoeVisionPatchMerger(
-                    dim=config.out_hidden_size,
-                    context_dim=config.hidden_size,
-                    spatial_merge_size=config.spatial_merge_size,
+                    dim=vision_config.out_hidden_size,
+                    context_dim=vision_config.hidden_size,
+                    spatial_merge_size=vision_config.spatial_merge_size,
                     use_postshuffle_norm=True,
                     quant_config=quant_config,
-                    prefix=add_prefix("merger_list", prefix),
+                    prefix=add_prefix(f"merger_list.{layer_idx}", prefix),
                 )
-                for _ in range(len(config.deepstack_visual_indexes))
+                for layer_idx in range(len(vision_config.deepstack_visual_indexes))
             ]
         )
-        del self.deepstack_merger_list
 
     @property
     def deepstack_merger_list(self):
@@ -460,7 +483,9 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
             self.visual = None
         else:
             self.audio_tower = Qwen3OmniMoeAudioEncoder(
-                config.audio_config, quant_config
+                config.audio_config,
+                quant_config,
+                prefix=add_prefix("audio_tower", prefix),
             )
             self.visual = Qwen3OmniMoeVisionEncoder(
                 config.vision_config,
@@ -495,6 +520,79 @@ class Qwen3OmniMoeThinkerForConditionalGeneration(Qwen3VLMoeForConditionalGenera
         return audio_features
 
 
+# The vision tower's unfused `attn.qkv` as a whole name component: a module
+# name (`blocks.0.attn.qkv`), a tensor name (`blocks.0.attn.qkv.weight`) or a
+# bare substring / glob entry (`attn.qkv`, `*attn.qkv*`). The fused
+# `attn.qkv_proj` and the text model's `self_attn.*` do not match.
+_VISION_QKV_NAME_RE = re.compile(r"(?<!\w)attn\.qkv(?!\w)")
+_GLOB_CHARS_RE = re.compile(r"[*?\[]")
+
+
+@dataclass
+class _Qwen3OmniQuantNameMapper(WeightsMapper):
+    vision_depth: int = 0
+    # the fused text and audio QKV layers SGLang builds; no checkpoint name
+    # spelled `attn.qkv` refers to them
+    non_vision_qkv_names: List[str] = field(default_factory=list)
+
+    def _renamed(self, key: str) -> Optional[str]:
+        return super()._map_name(_VISION_QKV_NAME_RE.sub("attn.qkv_proj", key, count=1))
+
+    def _narrows(self, key: str) -> bool:
+        """Whether `key` is a glob on `attn.qkv` whose rename reaches text or
+        audio QKV.
+
+        In a glob a wildcard before `attn.qkv` can also cover `self_`, so the
+        renamed `*attn.qkv_proj` would reach the text model's fused QKV, though
+        in the checkpoint the glob named only vision QKV.
+        """
+        if (
+            key.startswith("re:")
+            or not _GLOB_CHARS_RE.search(key)
+            or not _VISION_QKV_NAME_RE.search(key)
+        ):
+            return False
+        renamed = self._renamed(key)
+        return renamed is not None and any(
+            fnmatch.fnmatchcase(name, renamed) for name in self.non_vision_qkv_names
+        )
+
+    def _map_name(self, key: str) -> Optional[str]:
+        # A `re:` entry is matched against SGLang's module names as is, as it
+        # was before this mapper existed: rewriting an arbitrary pattern cannot
+        # be done safely (lookarounds, named groups, exclusions), and no
+        # published Qwen3-Omni checkpoint writes one against `attn.qkv`.
+        if key.startswith("re:"):
+            return key
+        # A narrowed glob has no one-name form that is safe under every
+        # matcher: its rename reaches text or audio QKV, compressed-tensors
+        # reads `*` literally, and ModelOpt reads `[!0]` unlike fnmatch. It is
+        # kept as written, as without this mapper, so a dict keyed by it keeps
+        # its entry; Quark's fnmatch fields resolve it in map_fnmatch_glob.
+        if self._narrows(key):
+            return key
+        return self._renamed(key)
+
+    def map_fnmatch_glob(self, glob: str) -> List[str]:
+        if not self._narrows(glob):
+            return self.apply_list([glob])
+        # name the vision blocks the glob matched in the checkpoint
+        blocks = [
+            i
+            for i in range(self.vision_depth)
+            if fnmatch.fnmatchcase(f"thinker.visual.blocks.{i}.attn.qkv", glob)
+        ]
+        if blocks and len(blocks) == self.vision_depth:
+            return ["visual.blocks.*.attn.qkv_proj"]
+        # With no vision block the glob named no checkpoint module (only the
+        # vision tower spells `attn.qkv`), so it selects nothing here either.
+        return [f"visual.blocks.{i}.attn.qkv_proj" for i in blocks]
+
+    def keeps_unmapped_glob(self, glob: str) -> bool:
+        # a narrowed glob as written would reach text or audio QKV
+        return not self._narrows(glob)
+
+
 class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
     vision_weight_prefixes = (
         "thinker.visual.",
@@ -502,6 +600,37 @@ class Qwen3OmniMoeForConditionalGeneration(PreTrainedModel):
         "thinker.audio_tower.",
         "thinker.model.audio_tower.",
     )
+
+    @staticmethod
+    def get_hf_to_sglang_mapper(config) -> WeightsMapper:
+        """Renames checkpoint module names (quantization ignore lists) to SGLang's."""
+        # The audio tower fuses q/k/v into attn.qkv_proj and names out_proj
+        # attn.proj; the rules are per layer so text-model names stay untouched.
+        thinker_config = config.thinker_config
+        audio_layers = thinker_config.audio_config.encoder_layers
+        audio_attn = {}
+        for layer_idx in range(audio_layers):
+            ckpt = f"audio_tower.layers.{layer_idx}.self_attn."
+            sglang = f"audio_tower.layers.{layer_idx}.attn."
+            for shard in ("q_proj", "k_proj", "v_proj"):
+                audio_attn[ckpt + shard] = sglang + "qkv_proj"
+            audio_attn[ckpt + "out_proj"] = sglang + "proj"
+        text_layers = thinker_config.text_config.num_hidden_layers
+        return _Qwen3OmniQuantNameMapper(
+            vision_depth=thinker_config.vision_config.depth,
+            non_vision_qkv_names=[
+                f"model.language_model.layers.{i}.self_attn.qkv_proj"
+                for i in range(text_layers)
+            ]
+            + [f"audio_tower.layers.{i}.attn.qkv_proj" for i in range(audio_layers)],
+            orig_to_new_substr=audio_attn,
+            orig_to_new_prefix={
+                "thinker.model.": "model.language_model.",
+                "thinker.lm_head": "lm_head",
+                "thinker.visual.": "visual.",
+                "thinker.audio_tower.": "audio_tower.",
+            },
+        )
 
     def __init__(
         self,
