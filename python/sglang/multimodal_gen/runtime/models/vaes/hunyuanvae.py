@@ -23,7 +23,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from sglang.kernels.ops.diffusion import apply_group_norm_silu
-from sglang.multimodal_gen.configs.models.vaes import HunyuanVAEConfig
+from sglang.multimodal_gen.configs.models.vaes import (
+    HunyuanVAEConfig,
+    HunyuanVideo15VAEConfig,
+)
+from sglang.multimodal_gen.runtime.cache.conditioning import cached_vae_encode
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_decode_parallel_rank,
     get_decode_parallel_world_size,
@@ -35,13 +39,20 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     disable_spatial_parallel_decode,
     gather_and_trim_height,
     gather_variable_height,
+    spatial_parallel_decode_disabled,
     split_height_for_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (
+    DiagonalGaussianDistribution,
     ParallelTiledVAE,
     can_install_spatial_shard_parallel_decode,
     should_run_spatial_shard_parallel_decode,
 )
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+    register_vae_fast_path_gate,
+)
+from sglang.multimodal_gen.runtime.models.vaes.wanvae import WanRMS_norm
 
 
 def prepare_causal_attention_mask(
@@ -84,17 +95,31 @@ def _make_spatial_parallel_conv3d(
     return spatial_conv
 
 
+def _group_norm_silu(
+    hidden_states: torch.Tensor,
+    norm: nn.GroupNorm,
+    nonlinearity: nn.Module,
+    decode_gate: VaeFastPathGate | None,
+) -> torch.Tensor:
+    # The fused kernel is not bit-identical to the eager chain, so a decoder
+    # site runs it only while its decode-scoped gate is on (not quality="exact").
+    if decode_gate is None or decode_gate.enabled:
+        return apply_group_norm_silu(hidden_states, norm, nonlinearity)
+    return nonlinearity(norm(hidden_states))
+
+
 def _apply_group_norm_silu(
     hidden_states: torch.Tensor,
     norm: nn.GroupNorm,
     nonlinearity: nn.Module,
     spatial_parallel: bool,
+    decode_gate: VaeFastPathGate | None,
 ) -> torch.Tensor:
     if not spatial_parallel:
-        return apply_group_norm_silu(hidden_states, norm, nonlinearity)
+        return _group_norm_silu(hidden_states, norm, nonlinearity, decode_gate)
     hidden_states, heights = gather_variable_height(hidden_states)
-    hidden_states = apply_group_norm_silu(
-        hidden_states.contiguous(), norm, nonlinearity
+    hidden_states = _group_norm_silu(
+        hidden_states.contiguous(), norm, nonlinearity, decode_gate
     )
     return chunk_height_by_sizes(hidden_states, heights)
 
@@ -125,7 +150,11 @@ class HunyuanVAEAttention(nn.Module):
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        *,
+        num_frames: int | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
 
@@ -145,10 +174,30 @@ class HunyuanVAEAttention(nn.Module):
         key = key.view(batch_size, -1, self.heads, head_dim).transpose(1, 2)
         value = value.view(batch_size, -1, self.heads, head_dim).transpose(1, 2)
 
-        # Perform scaled dot-product attention
-        hidden_states = F.scaled_dot_product_attention(
-            query, key, value, attn_mask=attention_mask, dropout_p=0.0, is_causal=False
-        )
+        if num_frames is None:
+            hidden_states = F.scaled_dot_product_attention(
+                query,
+                key,
+                value,
+                attn_mask=attention_mask,
+                dropout_p=0.0,
+                is_causal=False,
+            )
+        else:
+            # each frame sees all spatial tokens in itself and earlier frames
+            # slicing the key prefix avoids a quadratic whole-video mask
+            tokens_per_frame = sequence_length // num_frames
+            hidden_states = torch.cat(
+                [
+                    F.scaled_dot_product_attention(
+                        query[:, :, start : start + tokens_per_frame],
+                        key[:, :, : start + tokens_per_frame],
+                        value[:, :, : start + tokens_per_frame],
+                    )
+                    for start in range(0, sequence_length, tokens_per_frame)
+                ],
+                dim=2,
+            )
 
         # Reshape back
         hidden_states = hidden_states.transpose(1, 2).reshape(
@@ -278,6 +327,8 @@ class HunyuanVideoUpsampleCausal3D(nn.Module):
         else:
             hidden_states = first_frame
 
+        # release interpolation buffers before allocating convolution workspace
+        del first_frame, other_frames
         hidden_states = self.conv(hidden_states)
         return hidden_states
 
@@ -332,18 +383,28 @@ class HunyuanVideoResnetBlockCausal3D(nn.Module):
                 in_channels, out_channels, 1, 1, 0
             )
         self.spatial_parallel = False
+        # set on the decoder's blocks; the encoder's blocks carry no gate
+        self.decode_fast_path_gate: VaeFastPathGate | None = None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = hidden_states.contiguous()
         residual = hidden_states
 
         hidden_states = _apply_group_norm_silu(
-            hidden_states, self.norm1, self.nonlinearity, self.spatial_parallel
+            hidden_states,
+            self.norm1,
+            self.nonlinearity,
+            self.spatial_parallel,
+            self.decode_fast_path_gate,
         )
         hidden_states = self.conv1(hidden_states)
 
         hidden_states = _apply_group_norm_silu(
-            hidden_states, self.norm2, self.nonlinearity, self.spatial_parallel
+            hidden_states,
+            self.norm2,
+            self.nonlinearity,
+            self.spatial_parallel,
+            self.decode_fast_path_gate,
         )
         hidden_states = self.dropout(hidden_states)
         hidden_states = self.conv2(hidden_states)
@@ -416,25 +477,30 @@ class HunyuanVideoMidBlock3D(nn.Module):
         self.resnets = nn.ModuleList(resnets)
 
         self.spatial_parallel = False
-        self.gradient_checkpointing = False
 
     def _run_attention(
         self, attn: HunyuanVAEAttention, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         heights = None
-        if self.spatial_parallel:
+        spatial_parallel = (
+            self.spatial_parallel and not spatial_parallel_decode_disabled()
+        )
+        if spatial_parallel:
             hidden_states, heights = gather_variable_height(hidden_states)
 
         batch_size, num_channels, num_frames, height, width = hidden_states.shape
         hidden_states = hidden_states.permute(0, 2, 3, 4, 1).flatten(1, 3)
-        attention_mask = prepare_causal_attention_mask(
-            num_frames,
-            height * width,
-            hidden_states.dtype,
-            hidden_states.device,
-            batch_size=batch_size,
-        )
-        hidden_states = attn(hidden_states, attention_mask=attention_mask)
+        if spatial_parallel:
+            hidden_states = attn(hidden_states, num_frames=num_frames)
+        else:
+            attention_mask = prepare_causal_attention_mask(
+                num_frames,
+                height * width,
+                hidden_states.dtype,
+                hidden_states.device,
+                batch_size=batch_size,
+            )
+            hidden_states = attn(hidden_states, attention_mask=attention_mask)
         hidden_states = hidden_states.unflatten(1, (num_frames, height, width)).permute(
             0, 4, 1, 2, 3
         )
@@ -443,25 +509,13 @@ class HunyuanVideoMidBlock3D(nn.Module):
         return hidden_states
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            hidden_states = self._gradient_checkpointing_func(
-                self.resnets[0], hidden_states
-            )
+        hidden_states = self.resnets[0](hidden_states)
 
-            for attn, resnet in zip(self.attentions, self.resnets[1:], strict=True):
-                if attn is not None:
-                    hidden_states = self._run_attention(attn, hidden_states)
+        for attn, resnet in zip(self.attentions, self.resnets[1:], strict=True):
+            if attn is not None:
+                hidden_states = self._run_attention(attn, hidden_states)
 
-                hidden_states = self._gradient_checkpointing_func(resnet, hidden_states)
-
-        else:
-            hidden_states = self.resnets[0](hidden_states)
-
-            for attn, resnet in zip(self.attentions, self.resnets[1:], strict=True):
-                if attn is not None:
-                    hidden_states = self._run_attention(attn, hidden_states)
-
-                hidden_states = resnet(hidden_states)
+            hidden_states = resnet(hidden_states)
 
         return hidden_states
 
@@ -512,15 +566,9 @@ class HunyuanVideoDownBlock3D(nn.Module):
         else:
             self.downsamplers = None
 
-        self.gradient_checkpointing = False
-
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            for resnet in self.resnets:
-                hidden_states = self._gradient_checkpointing_func(resnet, hidden_states)
-        else:
-            for resnet in self.resnets:
-                hidden_states = resnet(hidden_states)
+        for resnet in self.resnets:
+            hidden_states = resnet(hidden_states)
 
         if self.downsamplers is not None:
             for downsampler in self.downsamplers:
@@ -574,16 +622,9 @@ class HunyuanVideoUpBlock3D(nn.Module):
         else:
             self.upsamplers = None
 
-        self.gradient_checkpointing = False
-
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            for resnet in self.resnets:
-                hidden_states = self._gradient_checkpointing_func(resnet, hidden_states)
-
-        else:
-            for resnet in self.resnets:
-                hidden_states = resnet(hidden_states)
+        for resnet in self.resnets:
+            hidden_states = resnet(hidden_states)
 
         if self.upsamplers is not None:
             for upsampler in self.upsamplers:
@@ -686,25 +727,13 @@ class HunyuanVideoEncoder3D(nn.Module):
             block_out_channels[-1], conv_out_channels, kernel_size=3
         )
 
-        self.gradient_checkpointing = False
-
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv_in(hidden_states)
 
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            for down_block in self.down_blocks:
-                hidden_states = self._gradient_checkpointing_func(
-                    down_block, hidden_states
-                )
-
-            hidden_states = self._gradient_checkpointing_func(
-                self.mid_block, hidden_states
-            )
-        else:
-            for down_block in self.down_blocks:
-                hidden_states = down_block(hidden_states)
-            assert self.mid_block is not None
-            hidden_states = self.mid_block(hidden_states)
+        for down_block in self.down_blocks:
+            hidden_states = down_block(hidden_states)
+        assert self.mid_block is not None
+        hidden_states = self.mid_block(hidden_states)
 
         hidden_states = apply_group_norm_silu(
             hidden_states, self.conv_norm_out, self.conv_act
@@ -809,25 +838,15 @@ class HunyuanVideoDecoder3D(nn.Module):
         )
 
         self.spatial_parallel = False
-        self.gradient_checkpointing = False
+        self.decode_fast_path_gate: VaeFastPathGate | None = None
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         hidden_states = self.conv_in(hidden_states)
 
-        if torch.is_grad_enabled() and self.gradient_checkpointing:
-            hidden_states = self._gradient_checkpointing_func(
-                self.mid_block, hidden_states
-            )
+        hidden_states = self.mid_block(hidden_states)
 
-            for up_block in self.up_blocks:
-                hidden_states = self._gradient_checkpointing_func(
-                    up_block, hidden_states
-                )
-        else:
-            hidden_states = self.mid_block(hidden_states)
-
-            for up_block in self.up_blocks:
-                hidden_states = up_block(hidden_states)
+        for up_block in self.up_blocks:
+            hidden_states = up_block(hidden_states)
 
         # post-process
         hidden_states = _apply_group_norm_silu(
@@ -835,6 +854,7 @@ class HunyuanVideoDecoder3D(nn.Module):
             self.conv_norm_out,
             self.conv_act,
             self.spatial_parallel,
+            self.decode_fast_path_gate,
         )
         hidden_states = self.conv_out(hidden_states)
 
@@ -861,8 +881,6 @@ class AutoencoderKLHunyuanVideo(ParallelTiledVAE):
     This model inherits from [`ModelMixin`]. Check the superclass documentation for it's generic methods implemented
     for all models (such as downloading or saving).
     """
-
-    _supports_gradient_checkpointing = True
 
     def __init__(
         self,
@@ -913,6 +931,13 @@ class AutoencoderKLHunyuanVideo(ParallelTiledVAE):
             if can_install_spatial_shard_parallel_decode(self.config):
                 _enable_hunyuan_decoder_spatial_parallel(self.decoder)
                 self._spatial_parallel_decode_enabled = True
+            decode_gate = VaeFastPathGate()
+            for module in self.decoder.modules():
+                if isinstance(
+                    module, (HunyuanVideoResnetBlockCausal3D, HunyuanVideoDecoder3D)
+                ):
+                    module.decode_fast_path_gate = decode_gate
+            register_vae_fast_path_gate(self, decode_gate)
 
     def _should_use_spatial_parallel_decode(self, z: torch.Tensor) -> bool:
         return (
@@ -945,26 +970,304 @@ class AutoencoderKLHunyuanVideo(ParallelTiledVAE):
             dec = self.decoder(z)
         return dec
 
-    def forward(
+
+def _dcae_pack(x: torch.Tensor, r1: int) -> torch.Tensor:
+    """(b, c, r1*f, 2h, 2w) -> (b, r1*2*2*c, f, h, w)."""
+    b, c, f, h, w = x.shape
+    x = x.view(b, c, f // r1, r1, h // 2, 2, w // 2, 2)
+    return x.permute(0, 3, 5, 7, 1, 2, 4, 6).reshape(
+        b, r1 * 4 * c, f // r1, h // 2, w // 2
+    )
+
+
+def _dcae_unpack(x: torch.Tensor, r1: int) -> torch.Tensor:
+    """(b, r1*2*2*c, f, h, w) -> (b, c, r1*f, 2h, 2w)."""
+    b, packed_c, f, h, w = x.shape
+    c = packed_c // (r1 * 4)
+    x = x.view(b, r1, 2, 2, c, f, h, w)
+    return x.permute(0, 4, 5, 1, 6, 2, 7, 3).reshape(b, c, f * r1, h * 2, w * 2)
+
+
+class HunyuanVideo15ResnetBlock(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int) -> None:
+        super().__init__()
+        self.norm1 = WanRMS_norm(in_channels, images=False)
+        self.conv1 = HunyuanVideoCausalConv3d(in_channels, out_channels, kernel_size=3)
+        self.norm2 = WanRMS_norm(out_channels, images=False)
+        self.conv2 = HunyuanVideoCausalConv3d(out_channels, out_channels, kernel_size=3)
+        self.conv_shortcut = (
+            nn.Conv3d(in_channels, out_channels, kernel_size=1)
+            if in_channels != out_channels
+            else None
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv1(F.silu(self.norm1(x)))
+        h = self.conv2(F.silu(self.norm2(h)))
+        if self.conv_shortcut is not None:
+            x = self.conv_shortcut(x)
+        return x + h
+
+
+class HunyuanVideo15AttnBlock(nn.Module):
+    """Single-head attention in which every frame sees itself and earlier frames."""
+
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.norm = WanRMS_norm(channels, images=False)
+        self.to_q = nn.Conv3d(channels, channels, kernel_size=1)
+        self.to_k = nn.Conv3d(channels, channels, kernel_size=1)
+        self.to_v = nn.Conv3d(channels, channels, kernel_size=1)
+        self.proj_out = nn.Conv3d(channels, channels, kernel_size=1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        b, c, f, height, width = h.shape
+        q, k, v = (
+            proj(h).flatten(2).transpose(1, 2).unsqueeze(1)
+            for proj in (self.to_q, self.to_k, self.to_v)
+        )
+        # slicing the key prefix per frame avoids a quadratic whole-clip mask
+        tokens_per_frame = height * width
+        out = torch.cat(
+            [
+                F.scaled_dot_product_attention(
+                    q[:, :, start : start + tokens_per_frame],
+                    k[:, :, : start + tokens_per_frame],
+                    v[:, :, : start + tokens_per_frame],
+                )
+                for start in range(0, f * tokens_per_frame, tokens_per_frame)
+            ],
+            dim=2,
+        )
+        out = out.squeeze(1).transpose(1, 2).reshape(b, c, f, height, width)
+        return x + self.proj_out(out)
+
+
+class HunyuanVideo15Downsample(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, temporal: bool) -> None:
+        super().__init__()
+        factor = 8 if temporal else 4
+        self.conv = HunyuanVideoCausalConv3d(
+            in_channels, out_channels // factor, kernel_size=3
+        )
+        self.temporal = temporal
+        self.group_size = factor * in_channels // out_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv(x)
+        if not self.temporal:
+            shortcut = _dcae_pack(x, r1=1)
+            shortcut = shortcut.unflatten(1, (h.shape[1] * 4, self.group_size))
+            return _dcae_pack(h, r1=1) + shortcut.mean(dim=2)
+        # the first frame has no temporal partner and is packed alone
+        h_first = _dcae_pack(h[:, :, :1], r1=1)
+        h = torch.cat(
+            [torch.cat([h_first, h_first], dim=1), _dcae_pack(h[:, :, 1:], r1=2)],
+            dim=2,
+        )
+        x_first = _dcae_pack(x[:, :, :1], r1=1)
+        x_first = x_first.unflatten(1, (h.shape[1], self.group_size // 2)).mean(dim=2)
+        x_next = _dcae_pack(x[:, :, 1:], r1=2)
+        x_next = x_next.unflatten(1, (h.shape[1], self.group_size)).mean(dim=2)
+        return h + torch.cat([x_first, x_next], dim=2)
+
+
+class HunyuanVideo15Upsample(nn.Module):
+    def __init__(self, in_channels: int, out_channels: int, temporal: bool) -> None:
+        super().__init__()
+        factor = 8 if temporal else 4
+        self.conv = HunyuanVideoCausalConv3d(
+            in_channels, out_channels * factor, kernel_size=3
+        )
+        self.temporal = temporal
+        self.repeats = factor * out_channels // in_channels
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.conv(x)
+        if not self.temporal:
+            shortcut = x.repeat_interleave(repeats=self.repeats, dim=1)
+            return _dcae_unpack(h, r1=1) + _dcae_unpack(shortcut, r1=1)
+        # the first frame expands spatially only
+        h_first = _dcae_unpack(h[:, :, :1], r1=1)
+        h = torch.cat(
+            [h_first[:, : h_first.shape[1] // 2], _dcae_unpack(h[:, :, 1:], r1=2)],
+            dim=2,
+        )
+        x_first = _dcae_unpack(x[:, :, :1], r1=1).repeat_interleave(
+            repeats=self.repeats // 2, dim=1
+        )
+        x_next = _dcae_unpack(x[:, :, 1:], r1=2).repeat_interleave(
+            repeats=self.repeats, dim=1
+        )
+        return h + torch.cat([x_first, x_next], dim=2)
+
+
+class HunyuanVideo15MidBlock(nn.Module):
+    def __init__(self, channels: int) -> None:
+        super().__init__()
+        self.resnets = nn.ModuleList(
+            [
+                HunyuanVideo15ResnetBlock(channels, channels),
+                HunyuanVideo15ResnetBlock(channels, channels),
+            ]
+        )
+        self.attentions = nn.ModuleList([HunyuanVideo15AttnBlock(channels)])
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.resnets[0](x)
+        return self.resnets[1](self.attentions[0](x))
+
+
+class HunyuanVideo15Block3D(nn.Module):
+    """A stage of resnets followed by an optional DCAE down- or upsampler."""
+
+    def __init__(
         self,
-        sample: torch.Tensor,
-        sample_posterior: bool = False,
-        generator: torch.Generator | None = None,
-    ) -> torch.Tensor:
-        r"""
-        Args:
-            sample (`torch.Tensor`): Input sample.
-            sample_posterior (`bool`, *optional*, defaults to `False`):
-                Whether to sample from the posterior.
-        """
-        x = sample
-        posterior = self.encode(x).latent_dist
-        if sample_posterior:
-            z = posterior.sample(generator=generator)
-        else:
-            z = posterior.mode()
-        dec = self.decode(z)
-        return dec
+        in_channels: int,
+        out_channels: int,
+        num_layers: int,
+        resampler_name: str,
+        resampler: nn.Module | None,
+    ) -> None:
+        super().__init__()
+        self.resnets = nn.ModuleList(
+            [
+                HunyuanVideo15ResnetBlock(
+                    in_channels if i == 0 else out_channels, out_channels
+                )
+                for i in range(num_layers)
+            ]
+        )
+        # checkpoint names: "downsamplers" in the encoder, "upsamplers" in the decoder
+        self.resampler_name = resampler_name
+        setattr(
+            self,
+            resampler_name,
+            nn.ModuleList([resampler]) if resampler is not None else None,
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        for resnet in self.resnets:
+            x = resnet(x)
+        resamplers = getattr(self, self.resampler_name)
+        if resamplers is not None:
+            x = resamplers[0](x)
+        return x
 
 
-EntryClass = AutoencoderKLHunyuanVideo
+class HunyuanVideo15Encoder3D(nn.Module):
+    def __init__(self, arch) -> None:
+        super().__init__()
+        channels = arch.block_out_channels
+        num_spatial = int(np.log2(arch.spatial_compression_ratio))
+        first_temporal = int(
+            np.log2(arch.spatial_compression_ratio // arch.temporal_compression_ratio)
+        )
+        self.conv_in = HunyuanVideoCausalConv3d(
+            arch.in_channels, channels[0], kernel_size=3
+        )
+        self.down_blocks = nn.ModuleList()
+        in_ch = channels[0]
+        for i, ch in enumerate(channels):
+            down = i < num_spatial
+            out_ch = channels[i + 1] if down and arch.downsample_match_channel else ch
+            self.down_blocks.append(
+                HunyuanVideo15Block3D(
+                    in_ch,
+                    ch,
+                    arch.layers_per_block,
+                    "downsamplers",
+                    (
+                        HunyuanVideo15Downsample(ch, out_ch, i >= first_temporal)
+                        if down
+                        else None
+                    ),
+                )
+            )
+            in_ch = out_ch if down else ch
+        self.mid_block = HunyuanVideo15MidBlock(channels[-1])
+        self.norm_out = WanRMS_norm(channels[-1], images=False)
+        self.conv_out = HunyuanVideoCausalConv3d(
+            channels[-1], 2 * arch.latent_channels, kernel_size=3
+        )
+        self.group_size = channels[-1] // (2 * arch.latent_channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.conv_in(x)
+        for block in self.down_blocks:
+            x = block(x)
+        x = self.mid_block(x)
+        shortcut = x.unflatten(1, (-1, self.group_size)).mean(dim=2)
+        return self.conv_out(F.silu(self.norm_out(x))) + shortcut
+
+
+class HunyuanVideo15Decoder3D(nn.Module):
+    def __init__(self, arch) -> None:
+        super().__init__()
+        channels = tuple(reversed(arch.block_out_channels))
+        num_spatial = int(np.log2(arch.spatial_compression_ratio))
+        num_temporal = int(np.log2(arch.temporal_compression_ratio))
+        self.repeat = channels[0] // arch.latent_channels
+        self.conv_in = HunyuanVideoCausalConv3d(
+            arch.latent_channels, channels[0], kernel_size=3
+        )
+        self.mid_block = HunyuanVideo15MidBlock(channels[0])
+        self.up_blocks = nn.ModuleList()
+        in_ch = channels[0]
+        for i, ch in enumerate(channels):
+            up = i < num_spatial or i < num_temporal
+            out_ch = channels[i + 1] if up and arch.upsample_match_channel else ch
+            self.up_blocks.append(
+                HunyuanVideo15Block3D(
+                    in_ch,
+                    ch,
+                    arch.layers_per_block + 1,
+                    "upsamplers",
+                    (
+                        HunyuanVideo15Upsample(ch, out_ch, i < num_temporal)
+                        if up
+                        else None
+                    ),
+                )
+            )
+            in_ch = out_ch if up else ch
+        self.norm_out = WanRMS_norm(channels[-1], images=False)
+        self.conv_out = HunyuanVideoCausalConv3d(
+            channels[-1], arch.out_channels, kernel_size=3
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        x = self.conv_in(z) + z.repeat_interleave(repeats=self.repeat, dim=1)
+        x = self.mid_block(x)
+        for block in self.up_blocks:
+            x = block(x)
+        return self.conv_out(F.silu(self.norm_out(x)))
+
+
+class AutoencoderKLHunyuanVideo15(ParallelTiledVAE):
+    """HunyuanVideo-1.5 causal 3D VAE: 32 latent channels, 16x space, 4x time."""
+
+    def __init__(self, config: HunyuanVideo15VAEConfig) -> None:
+        nn.Module.__init__(self)
+        ParallelTiledVAE.__init__(self, config)
+        arch = config.arch_config
+        if config.load_encoder:
+            self.encoder = HunyuanVideo15Encoder3D(arch)
+        if config.load_decoder:
+            self.decoder = HunyuanVideo15Decoder3D(arch)
+
+    @cached_vae_encode
+    def encode(self, x: torch.Tensor) -> DiagonalGaussianDistribution:
+        # the reference encodes the condition image whole, without tiles
+        latent_frames = (x.shape[2] - 1) // self.temporal_compression_ratio + 1
+        return DiagonalGaussianDistribution(self._encode(x)[:, :, :latent_frames])
+
+    def _encode(self, x: torch.Tensor) -> torch.Tensor:
+        return self.encoder(x)
+
+    def _decode(self, z: torch.Tensor) -> torch.Tensor:
+        return self.decoder(z)
+
+
+EntryClass = [AutoencoderKLHunyuanVideo, AutoencoderKLHunyuanVideo15]

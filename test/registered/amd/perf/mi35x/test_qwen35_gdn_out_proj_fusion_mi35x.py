@@ -29,7 +29,7 @@ from sglang.test.test_utils import (
 )
 from sglang.utils import download_and_cache_file, read_jsonl
 
-register_amd_ci(est_time=4800, suite="stage-c-test-large-8-gpu-amd-mi35x")
+register_amd_ci(est_time=4800, suite="base-c-test-large-8-gpu-amd-mi35x")
 
 INVALID = -9999999
 

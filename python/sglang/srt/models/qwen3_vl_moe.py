@@ -16,7 +16,6 @@
 
 import logging
 import re
-from functools import lru_cache
 from typing import Iterable, Optional, Tuple, Union
 
 import torch
@@ -24,19 +23,19 @@ import torch.nn as nn
 
 from sglang.srt.configs.qwen3_vl import Qwen3VLMoeConfig, Qwen3VLMoeTextConfig
 from sglang.srt.eplb.expert_location import ModelConfigForExpertLocation
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.utils import get_layer_id
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import VL_STACKED_MAPPING
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3_moe import Qwen3MoeDecoderLayer, Qwen3MoeModel
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils.hf_transformers_utils import get_processor
 
 logger = logging.getLogger(__name__)
-
-cached_get_processor = lru_cache(get_processor)
 
 
 class Qwen3MoeLLMModel(Qwen3MoeModel):
@@ -94,21 +93,18 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
                 hidden_states = self.embed_tokens(input_ids)
             else:
                 hidden_states = input_embeds
-            residual = None
+            residual_batch.start(forward_batch)
         else:
             assert pp_proxy_tensors is not None
-            hidden_states = pp_proxy_tensors["hidden_states"]
-            residual = pp_proxy_tensors["residual"]
+            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
+                pp_proxy_tensors, forward_batch
+            )
 
-        aux_hidden_states = []
+        aux_hidden_states = AuxHiddenStateList()
         for layer_idx, layer in enumerate(
             self.layers[self.start_layer : self.end_layer]
         ):
             layer_idx += self.start_layer
-            if layer_idx in self.layers_to_capture:
-                aux_hidden_states.append(
-                    hidden_states + residual if residual is not None else hidden_states
-                )
 
             if self.use_hf_deepstack_order:
                 # HF-order path (RL on-policy / FSDP). SGLang applies residual at the START of the
@@ -117,29 +113,35 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
                 deepstack_embeds = self.get_deepstack_embeds(
                     layer_idx - 1, input_deepstack_embeds
                 )
-                hidden_states, residual = layer(
+                hidden_states = layer(
                     positions,
                     hidden_states,
                     forward_batch,
-                    residual,
                     post_residual_addition=deepstack_embeds,
+                    capture_output=aux_hidden_states.capture
+                    if layer_idx in self.layers_to_capture
+                    else None,
                 )
             else:
                 # Inference path: add deepstack directly to hidden_states at the end of the layer
                 # (original, grounding-correct order).
-                hidden_states, residual = layer(
+                hidden_states = layer(
                     positions,
                     hidden_states,
                     forward_batch,
-                    residual,
+                    capture_output=aux_hidden_states.capture
+                    if layer_idx in self.layers_to_capture
+                    else None,
                 )
                 if (
                     input_deepstack_embeds is not None
                     and layer_idx in self.deepstack_embed_to_decoder_layer
                 ):
                     sep = self.hidden_size * layer_idx
-                    hidden_states.add_(
-                        input_deepstack_embeds[:, sep : sep + self.hidden_size]
+                    hidden_states = residual_batch.add_to_output(
+                        hidden_states,
+                        forward_batch,
+                        input_deepstack_embeds[:, sep : sep + self.hidden_size],
                     )
 
         # Handle deepstack for the last processed layer (HF-order path only).
@@ -150,20 +152,15 @@ class Qwen3MoeLLMModel(Qwen3MoeModel):
         )
 
         if not self.pp_group.is_last_rank:
-            return PPProxyTensors(
-                {
-                    "hidden_states": hidden_states,
-                    "residual": residual,
-                }
-            )
+            return residual_batch.to_pp(hidden_states, forward_batch)
         else:
-            if hidden_states.shape[0] != 0:
-                if residual is None:
-                    hidden_states = self.norm(hidden_states)
-                else:
-                    hidden_states, _ = self.norm(
-                        hidden_states, residual, post_residual_addition=last_deepstack
-                    )
+            hidden_states = residual_batch.final_norm(
+                hidden_states,
+                forward_batch,
+                self.norm,
+                post_residual_addition=last_deepstack,
+                skip_empty=True,
+            )
 
         if len(aux_hidden_states) == 0:
             return hidden_states
@@ -176,22 +173,35 @@ def load_fused_expert_weights(
     params_dict: dict,
     loaded_weight: torch.Tensor,
     shard_id: str,
-    num_experts: int,
 ):
-    param = params_dict[name]
-    # weight_loader = typing.cast(Callable[..., bool], param.weight_loader)
-    weight_loader = param.weight_loader
-    # let ep moe layer to gracefully handle expert_ids that do not belong to local moe rank
-    for expert_id in range(num_experts):
-        curr_expert_weight = loaded_weight[expert_id]
-        weight_loader(
-            param,
-            curr_expert_weight,
-            name,
-            shard_id,
-            expert_id,
-        )
+    """Load a checkpoint tensor that stacks every expert on its leading dim."""
+    FusedMoE.load_stacked_expert_weights(
+        param=params_dict[name],
+        loaded_weight=loaded_weight,
+        weight_name=name,
+        shard_id=shard_id,
+    )
     return True
+
+
+QWEN_VL_FUSED_EXPERT_PARAMS_MAPPING = (
+    ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
+    ("experts.w2_weight", "experts.down_proj", 0, "w2"),
+)
+
+# GPTQ and ModelOpt can supply extra parameters absent from the model.
+QWEN_VL_IGNORE_SUFFIXES = (
+    ".bias",
+    "_bias",
+    ".k_scale",
+    "_k_scale",
+    ".v_scale",
+    "_v_scale",
+    ".weight_scale",
+    "_weight_scale",
+    ".input_scale",
+    "_input_scale",
+)
 
 
 class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
@@ -212,14 +222,7 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         return bool(self._lora_pattern_moe.match(module_name))
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
-        stacked_params_mapping = [
-            # (param_name, shard_name, shard_id)
-            (".qkv_proj", ".q_proj", "q"),
-            (".qkv_proj", ".k_proj", "k"),
-            (".qkv_proj", ".v_proj", "v"),
-            ("gate_up_proj", "up_proj", 1),
-            ("gate_up_proj", "gate_proj", 0),
-        ]
+        stacked_params_mapping = VL_STACKED_MAPPING.mappings
 
         expert_params_mapping = FusedMoE.make_expert_params_mapping(
             ckpt_gate_proj_name="gate_proj",
@@ -229,31 +232,17 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
 
         # Skip loading extra parameters for GPTQ/modelopt models.
-        ignore_suffixes = (
-            ".bias",
-            "_bias",
-            ".k_scale",
-            "_k_scale",
-            ".v_scale",
-            "_v_scale",
-            ".weight_scale",
-            "_weight_scale",
-            ".input_scale",
-            "_input_scale",
-        )
+        ignore_suffixes = QWEN_VL_IGNORE_SUFFIXES
 
         is_fused_expert = False
-        fused_expert_params_mapping = [
-            ("experts.w13_weight", "experts.gate_up_proj", 0, "w1"),
-            ("experts.w2_weight", "experts.down_proj", 0, "w2"),
-        ]
-
-        num_experts = self.config.num_experts
+        fused_expert_params_mapping = QWEN_VL_FUSED_EXPERT_PARAMS_MAPPING
 
         # Pre-define `params_dict` to avoid repeated expensive traversal of model parameters.
         params_dict = dict(self.named_parameters())
 
         for name, loaded_weight in weights:
+            if "visual" in name and self.visual is None:
+                continue
             name = name.replace(r"model.language_model.", r"model.")
             layer_id = get_layer_id(name)
             if (
@@ -291,9 +280,6 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 # Skip loading extra parameters for GPTQ/modelopt models.
                 if name.endswith(ignore_suffixes) and name not in params_dict:
                     continue
-                # [TODO] Skip layers that are on other devices (check if sglang has a similar function)
-                # if is_pp_missing_parameter(name, self):
-                #     continue
 
                 if name not in params_dict:
                     continue
@@ -325,14 +311,12 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight[0],
                                 "w1",
-                                num_experts,
                             )
                             load_fused_expert_weights(
                                 name_mapped,
                                 params_dict,
                                 loaded_weight[1],
                                 "w3",
-                                num_experts,
                             )
                         else:
                             load_fused_expert_weights(
@@ -340,7 +324,6 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                                 params_dict,
                                 loaded_weight,
                                 shard_id,
-                                num_experts,
                             )
                     else:
                         # Skip loading extra parameters for GPTQ/modelopt models.
@@ -390,15 +373,6 @@ class Qwen3VLMoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
                         weight_loader(param, loaded_weight)
                     else:
                         logger.warning(f"Parameter {name} not found in params_dict")
-
-        # TODO mimic deepseek
-        # Lazy initialization of expert weights cache to avoid slowing down load_weights
-        # if not hasattr(self, "routed_experts_weights_of_layer"):
-        #     self.routed_experts_weights_of_layer = {
-        #         layer_id: self.model.layers[layer_id].mlp.get_moe_weights()
-        #         for layer_id in range(self.start_layer, self.end_layer)
-        #         if isinstance(self.model.layers[layer_id].mlp, Qwen3MoeSparseMoeBlock)
-        #     }
 
     @classmethod
     def get_model_config_for_expert_location(cls, config):

@@ -12,7 +12,7 @@ from sglang.kernels.ops.attention.inkling_attn_prologue import (
 )
 from sglang.test.ci.ci_register import register_cuda_ci
 
-register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-large")
+register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="1-gpu-small")
 register_cuda_ci(est_time=40, stage="base-b-kernel-unit", runner_config="4-gpu-b200")
 
 HEAD = 128
@@ -111,7 +111,7 @@ def test_prologue_decode_tau_fold(t):
 def test_rel_logits_proj_prescale_tau(t):
     """RelLogitsProj's operand-side tau fold (r*tau before the einsum) must
     match the legacy output-side scale within bf16 rounding."""
-    from sglang.kernels.ops.attention.log_scaling_tau import apply_log_scaling_tau
+    from sglang.kernels.ops.elementwise.row_scale import apply_log_scaling_tau
     from sglang.srt.models.inkling_common.attn import RelLogitsProj
 
     torch.manual_seed(t)
@@ -155,7 +155,7 @@ def test_rel_logits_proj_strided_dispatch(t):
     h, d_rel, e = 16, 16, 1024
     m = RelLogitsProj(d_rel, e).cuda()
     m.proj.data = torch.randn(d_rel, e, device="cuda", dtype=torch.bfloat16) * 0.1
-    assert m._proj_dispatch  # default-on flag
+    assert m._proj_dispatch
 
     r = _strided_r(t, h, d_rel)
     ref = torch.einsum("thd,de->the", r.contiguous(), m.proj)
@@ -164,7 +164,7 @@ def test_rel_logits_proj_strided_dispatch(t):
     assert torch.equal(out, ref)
 
     # The tau path on the same strided layout (prescale compacts first).
-    from sglang.kernels.ops.attention.log_scaling_tau import apply_log_scaling_tau
+    from sglang.kernels.ops.elementwise.row_scale import apply_log_scaling_tau
 
     tau = 1.0 + 0.1 * torch.rand(t, device="cuda", dtype=torch.float32)
     ref_tau = apply_log_scaling_tau(ref, tau.view(-1, 1, 1))
@@ -174,8 +174,7 @@ def test_rel_logits_proj_strided_dispatch(t):
 def test_rel_logits_proj_dispatch_fallbacks():
     """The compact band must fall back to the plain einsum (and stay exact)
     when the JIT copy is ineligible -- e.g. a 2-byte-aligned r slice -- and
-    flag-off must restore the undispatched einsum on every input."""
-    from sglang.srt.environ import envs
+    deterministic inference must use plain einsum on every input."""
     from sglang.srt.models.inkling_common.attn import (
         _REL_PROJ_MATMUL_MAX_T,
         RelLogitsProj,
@@ -191,12 +190,13 @@ def test_rel_logits_proj_dispatch_fallbacks():
     ref = torch.einsum("thd,de->the", r_misaligned.contiguous(), m.proj)
     assert torch.equal(m(r_misaligned), ref)
 
-    with envs.SGLANG_OPT_USE_INKLING_REL_PROJ_DISPATCH.override(False):
-        m_off = RelLogitsProj(d_rel, e).cuda()
-        m_off.proj.data = m.proj.data
-        assert not m_off._proj_dispatch
-        r = _strided_r(t, h, d_rel)
-        assert torch.equal(m_off(r), torch.einsum("thd,de->the", r, m_off.proj))
+    deterministic = RelLogitsProj(d_rel, e, deterministic=True).cuda()
+    deterministic.proj.data = m.proj.data
+    assert not deterministic._proj_dispatch
+    r = _strided_r(t, h, d_rel)
+    assert torch.equal(
+        deterministic(r), torch.einsum("thd,de->the", r, deterministic.proj)
+    )
 
 
 if __name__ == "__main__":

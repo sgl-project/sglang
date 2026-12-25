@@ -14,11 +14,11 @@
 # limitations under the License.
 """BailingHybrid model configuration"""
 
+import copy
 import enum
 from typing import Union
 
 from transformers.configuration_utils import PretrainedConfig
-from transformers.utils import logging
 
 from sglang.srt.configs.mamba_utils import (
     KimiLinearCacheParams,
@@ -26,9 +26,16 @@ from sglang.srt.configs.mamba_utils import (
     Mamba2CacheParams,
     Mamba2StateShape,
 )
+from sglang.srt.configs.qwen3_vl import Qwen3VLMoeVisionConfig
 from sglang.srt.runtime_context import get_parallel
 
-logger = logging.get_logger(__name__)
+
+def is_bailing_multi_gate_enabled(config: PretrainedConfig) -> bool:
+    """Select MultiRouter only when the checkpoint config declares it."""
+    return (
+        bool(getattr(config, "multi_gate", False))
+        or getattr(config, "router_type", "topN") == "MultiRouter"
+    )
 
 
 class HybridLayerType(enum.Enum):
@@ -38,6 +45,7 @@ class HybridLayerType(enum.Enum):
 
 class BailingHybridConfig(PretrainedConfig):
     model_type = "bailing_hybrid"
+    ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
     keys_to_ignore_at_inference = ["past_key_values"]
 
     def __init__(
@@ -76,7 +84,7 @@ class BailingHybridConfig(PretrainedConfig):
         use_qk_norm=True,
         num_nextn_predict_layers=0,
         mtp_loss_scaling_factor=0,
-        moe_router_enable_expert_bias=True,
+        moe_router_enable_expert_bias=False,
         routed_scaling_factor=1.0,
         layer_group_size=1,
         group_norm_size=1,
@@ -225,3 +233,128 @@ class BailingHybridConfig(PretrainedConfig):
         )
 
         return Mamba2CacheParams(shape=shape, layers=self.linear_layer_ids)
+
+
+def _resolve_vl_token_id(value, text_config, legacy_name: str, default: int) -> int:
+    if value is not None:
+        return value
+    legacy_value = getattr(text_config, legacy_name, None)
+    return default if legacy_value is None else legacy_value
+
+
+class BailingMoeV3VLConfig(PretrainedConfig):
+    model_type = "bailing_moe_v3_vl"
+    ignore_keys_at_rope_validation = {"mrope_section", "video_rope"}
+
+    def __init__(
+        self,
+        text_config=None,
+        vision_config=None,
+        image_token_id=None,
+        video_token_id=None,
+        vision_start_token_id=None,
+        vision_end_token_id=157159,
+        tie_word_embeddings=False,
+        mrope_section=None,
+        video_start_token_id=None,
+        video_end_token_id=157161,
+        **kwargs,
+    ):
+        if isinstance(vision_config, dict):
+            vision_config = dict(vision_config)
+            # The public Bailing checkpoint omits deepstack entirely. Do not
+            # inherit Qwen3-VL's architecture-specific deepstack defaults.
+            vision_config.setdefault("deepstack_visual_indexes", [])
+            vision_config = Qwen3VLMoeVisionConfig(**vision_config)
+        elif vision_config is None:
+            vision_config = Qwen3VLMoeVisionConfig(deepstack_visual_indexes=[])
+
+        if isinstance(text_config, dict):
+            text_config = BailingHybridConfig(**text_config)
+        elif text_config is None:
+            text_config = BailingHybridConfig()
+
+        self.vision_config = vision_config
+        self.text_config = text_config
+        # Resolve once so the processor and mRoPE read the same token ids.
+        self.image_token_id = _resolve_vl_token_id(
+            image_token_id, text_config, "image_patch_token", 157157
+        )
+        self.video_token_id = _resolve_vl_token_id(
+            video_token_id, text_config, "video_patch_token", 156909
+        )
+        self.vision_start_token_id = _resolve_vl_token_id(
+            vision_start_token_id, text_config, "image_start_token", 157158
+        )
+        self.video_start_token_id = _resolve_vl_token_id(
+            video_start_token_id, text_config, "video_start_token", 157160
+        )
+        self.vision_end_token_id = vision_end_token_id
+        self.video_end_token_id = video_end_token_id
+
+        if mrope_section is None:
+            mrope_section = getattr(text_config, "mrope_section", None)
+        if mrope_section is None:
+            mrope_section = text_config.rope_parameters.get(
+                "mrope_section", [8, 12, 12]
+            )
+        self.mrope_section = mrope_section
+        text_config.rope_parameters.setdefault("rope_type", "default")
+        text_config.rope_parameters.update(
+            mrope_section=mrope_section,
+            video_rope=True,
+        )
+
+        if self.text_config.architectures is None:
+            self.text_config.architectures = ["BailingMoeV3ForCausalLM"]
+
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
+
+    def get_nextn_config(self):
+        config = copy.deepcopy(self.text_config)
+        config.architectures = ["BailingMoeForCausalLMNextN"]
+        config.num_nextn_predict_layers = max(
+            1, int(getattr(config, "num_nextn_predict_layers", 0) or 0)
+        )
+        config.for_nextn_model = True
+        config.is_vl_nextn = True
+        quantization_config = getattr(self, "quantization_config", None)
+        if quantization_config is not None:
+            config.quantization_config = copy.deepcopy(quantization_config)
+            config.quantization_config.setdefault("modules_to_not_convert", []).append(
+                f"model.layers.{config.num_hidden_layers}.eh_proj"
+            )
+        return config
+
+    @property
+    def max_position_embeddings(self):
+        return self.text_config.max_position_embeddings
+
+    @max_position_embeddings.setter
+    def max_position_embeddings(self, value):
+        self.text_config.max_position_embeddings = value
+
+    @property
+    def rope_parameters(self):
+        return self.text_config.rope_parameters
+
+    @rope_parameters.setter
+    def rope_parameters(self, value):
+        if value is not None:
+            self.text_config.rope_parameters.update(value)
+
+    @property
+    def rope_scaling(self):
+        """The language model's effective RoPE parameters (v5 backcompat alias)."""
+        return self.text_config.rope_parameters
+
+    @rope_scaling.setter
+    def rope_scaling(self, value):
+        # A top-level rope_scaling override (e.g. --json-model-override-args
+        # '{"rope_scaling": ...}') targets the language model's rope. Merge it
+        # into the text config's rope_parameters so the mrope_section and
+        # video_rope markers injected above survive the override.
+        if isinstance(value, dict) and hasattr(self, "text_config"):
+            self.text_config.rope_parameters.update(value)
+        else:
+            PretrainedConfig.rope_scaling.fset(self, value)

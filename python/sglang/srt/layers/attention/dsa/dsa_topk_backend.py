@@ -5,8 +5,10 @@ from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.runtime_context import get_exec, get_spec
+from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
     from sglang.srt.model_executor.model_runner import ModelRunner
@@ -15,6 +17,12 @@ _FLASHINFER_TIE_BREAK_VALUES = {
     "small": 1,
     "large": 2,
 }
+
+
+def _sort_valid_indices(indices: torch.Tensor) -> torch.Tensor:
+    sentinel = torch.iinfo(indices.dtype).max
+    out = indices.masked_fill(indices < 0, sentinel).sort(dim=-1).values
+    return out.masked_fill(out == sentinel, -1)
 
 
 class TopkTransformMethod(IntEnum):
@@ -59,6 +67,8 @@ class DSATopKBackend(Enum):
         topk: int,
         row_starts: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if self.should_use_topk_v2():
+            return topk_unfused_v2(score, lengths, topk, row_starts)
         if self.is_sgl_kernel():
             from sgl_kernel import fast_topk_v2
 
@@ -148,6 +158,51 @@ class DSATopKBackend(Enum):
                 logits, lengths, topk, topk_indices_offset, row_starts
             )
 
+        # Packed PAGED extend (DSA prefill with a paged-KV prefill backend, e.g.
+        # trtllm with an fp8 KV cache): exact in the default top-k mode, where the
+        # legacy fused transform truncates the threshold bin. Unsupported shapes
+        # fall back off CUDA and raise on it.
+        # The row -> request map is `token_to_batch_idx` for a whole-forward call
+        # (a prefill-CP shard's own token rows included) and the chunk's own
+        # `batch_idx_list` when the indexer split the logits.
+        if batch_idx_list is None:
+            row_to_batch = attn_metadata.token_to_batch_idx
+        elif isinstance(batch_idx_list, torch.Tensor):
+            row_to_batch = batch_idx_list
+        else:
+            # A Python list selects requests, not rows: leave it on legacy.
+            row_to_batch = None
+        if (
+            self.should_use_topk_v2()
+            and topk_transform_method == TopkTransformMethod.PAGED
+            and 0 < topk <= 2048
+            and lengths.shape[0] == logits.shape[0]
+            and logits.dtype == torch.float32
+            and logits.stride(1) == 1
+            and logits.stride(0) % 4 == 0
+            and row_starts is not None
+            and row_to_batch is not None
+            and row_to_batch.shape[0] == logits.shape[0]
+        ):
+            return _topk_transform_v2_packed(
+                logits,
+                lengths,
+                topk,
+                attn_metadata,
+                row_starts=row_starts,
+                row_to_batch=row_to_batch,
+            )
+
+        if self.is_sgl_kernel() and is_cuda():
+            # CUDA has no legacy fallback: every DSA top-k shape takes a v2 entry point.
+            raise RuntimeError(
+                f"No top-k v2 entry point takes this {topk_transform_method.name} "
+                f"call: {logits.dtype=} {tuple(logits.shape)=} {logits.stride()=} "
+                f"{tuple(lengths.shape)=} {topk=} row_starts={row_starts is not None} "
+                f"batch_idx_list={type(batch_idx_list).__name__} "
+                f"offset={topk_indices_offset is not None}"
+            )
+
         # The legacy transforms below read attn_metadata.page_table_1 (page_size=1),
         # which is always present here: the fold only drops it for the decode case
         # dispatched to v2 above.
@@ -233,6 +288,24 @@ class DSATopKBackend(Enum):
         raise RuntimeError(f"Unsupported {self = } for SGLANG_DSA_FUSE_TOPK.")
 
 
+def topk_unfused_v2(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    row_starts: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Select row-local indices for DSA and QSA. The scorer supplies aligned
+    rows and must not reuse logits after the ragged transform."""
+    lengths = lengths.to(torch.int32)
+    return _topk_transform_v2_ragged(
+        logits,
+        lengths,
+        topk,
+        torch.zeros_like(lengths),
+        None if row_starts is None else row_starts.to(torch.int32),
+    )
+
+
 def _topk_unfused(
     score: torch.Tensor,
     lengths: torch.Tensor,
@@ -291,6 +364,9 @@ def _topk_transform_v2_paged(
     typically 64) yields the same physical slots as gathering the page_size=1
     table, without materializing that wide table.
 
+    For DSA extend's packed batch-global scores see
+    :func:`_topk_transform_v2_packed`.
+
     This is a committed contract, not a best-effort path: ``topk_transform`` routes
     here only for the decode-shaped PAGED case, and the fused-decode CUDA graph
     drops the page_size=1 table for exactly this case (see
@@ -337,7 +413,100 @@ def _topk_transform_v2_paged(
 
     page_size = attn_metadata.page_size
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
-    topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
+    raw = (
+        logits.new_empty((num_rows, topk), dtype=torch.int32)
+        if is_batch_invariant_mode_enabled()
+        else None
+    )
+    topk_transform_paged_v2(
+        logits,
+        lengths,
+        page_table,
+        out,
+        page_size,
+        plan,
+        out_raw_indices=raw,
+        deterministic=is_batch_invariant_mode_enabled(),
+    )
+    if raw is not None:
+        order = raw.masked_fill(raw < 0, torch.iinfo(raw.dtype).max).argsort(dim=-1)
+        return out.gather(-1, order)
+    return out
+
+
+def _topk_transform_v2_packed(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+    row_starts: torch.Tensor,
+    row_to_batch: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused packed-row top-k + page-table transform (DSA extend prefill).
+
+    Same output contract as :func:`_topk_transform_v2_paged` -- ``(num_rows,
+    topk)`` int32 physical KV slots, ``-1`` padded -- but the scores are packed:
+    row ``i`` owns the window at ``row_starts[i]`` of one batch-global buffer and
+    maps through page-table row ``row_to_batch[i]`` (prefill expands one request
+    into many query-token rows). Selected indices stay row-local.
+
+    Being a prefill-only path it dispatches per row inside the kernel, so unlike
+    the paged entry point it needs no ``topk_v2_plan``.
+
+    NOTE: ``logits`` is MODIFIED IN PLACE (the <= 3 columns ahead of each window
+    are masked); the caller must not reuse it. ``lengths`` must be NON-NEGATIVE,
+    for the same reason as in :func:`_topk_transform_v2_paged`.
+    """
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        topk_transform_packed_v2,
+        topk_transform_ragged_v2,
+    )
+
+    num_rows = logits.shape[0]
+    assert (
+        logits.dtype == torch.float32
+        and logits.stride(1) == 1
+        and logits.stride(0) % 4 == 0
+    ), (
+        f"v2 top-k expects fp32 scores with unit row stride and 16B-aligned score_stride, got {logits.dtype=} {logits.stride()=}"
+    )
+    assert 0 < topk <= 2048, f"v2 top-k supports 0 < topk <= 2048, got {topk=}"
+
+    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    if is_batch_invariant_mode_enabled():
+        topk_transform_ragged_v2(
+            logits,
+            lengths,
+            out_offsets=torch.zeros(num_rows, dtype=torch.int32, device=logits.device),
+            out_indices=out,
+            row_starts=row_starts.to(torch.int32),
+            deterministic=True,
+        )
+        raw = _sort_valid_indices(out)
+        pt = attn_metadata.real_page_table
+        if pt.shape[1] == 0:
+            return torch.full_like(raw, -1)
+        req_rows = (
+            torch.arange(num_rows, dtype=torch.int64, device=logits.device)
+            if row_to_batch is None
+            else row_to_batch.to(torch.int64)
+        )
+        pos = raw.clamp(min=0)
+        page_size = attn_metadata.page_size
+        slots = pt[req_rows.unsqueeze(1), pos // page_size] * page_size + (
+            pos % page_size
+        )
+        return torch.where(raw >= 0, slots, -1)
+
+    topk_transform_packed_v2(
+        logits,
+        lengths,
+        attn_metadata.real_page_table,
+        out,
+        attn_metadata.page_size,
+        row_starts=row_starts.to(torch.int32),
+        row_to_batch=(None if row_to_batch is None else row_to_batch.to(torch.int32)),
+    )
     return out
 
 
@@ -368,7 +537,10 @@ def _topk_transform_v2_ragged(
         out_offsets=topk_indices_offset,
         out_indices=out,
         row_starts=row_starts,
+        deterministic=is_batch_invariant_mode_enabled(),
     )
+    if is_batch_invariant_mode_enabled():
+        return _sort_valid_indices(out)
     return out
 
 
