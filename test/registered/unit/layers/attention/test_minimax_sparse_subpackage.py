@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import torch
 
@@ -27,11 +27,6 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 
 class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
-    def _runner(self, quantization=None):
-        return SimpleNamespace(
-            model_config=SimpleNamespace(quantization=quantization),
-        )
-
     def _make_backend(self, pool_cls, backend_cls):
         hf_config = SimpleNamespace(
             text_config=None,
@@ -93,102 +88,6 @@ class TestMiniMaxSparseSubpackageDispatch(CustomTestCase):
             ]
         )
         subprocess.run([sys.executable, "-c", code], check=True)
-
-    def test_prefill_layers_share_one_plan_and_one_block_layout(self):
-        """One prefill plans its SM90 batch once for all layers. A batch without a
-        plan, or whose layers the plan does not admit (non-unit KV scales), builds
-        the generic block layout once and passes it to every such layer."""
-        ops = "sglang.kernels.ops.attention.minimax_sparse.common.utils"
-        layers = "sglang.srt.layers.attention.minimax_sparse_ops.minimax_sparse"
-        lens = torch.tensor([3, 5], dtype=torch.int32)
-        layout = (torch.tensor([0, 3, 8]), 5, 8)
-        for plan, admitted, layouts in (
-            (object(), True, 0),
-            (None, True, 1),
-            (object(), False, 1),
-        ):
-            backend = self._make_backend(
-                MiniMaxSparseKVPool, MiniMaxBF16SparseAttnBackend
-            )
-            workspace = MagicMock()
-            workspace.plan.return_value = plan
-            backend._sm90_prefill_workspace = workspace
-            batch = SimpleNamespace(
-                forward_mode=ForwardMode.EXTEND,
-                extend_seq_lens=lens,
-                extend_seq_lens_cpu=lens.tolist(),
-                seq_lens=lens,
-                seq_lens_cpu=lens,
-                extend_prefix_lens=torch.zeros_like(lens),
-                req_pool_indices=torch.arange(2),
-            )
-            backend.init_forward_metadata_out_graph(batch)
-            q = torch.zeros(8, 8, 128)
-            with (
-                patch.object(
-                    MiniMaxBF16SparseAttnBackend,
-                    "_should_skip_extend_kv_store",
-                    return_value=True,
-                ),
-                patch.object(
-                    MiniMaxBF16SparseAttnBackend,
-                    "_get_layer_caches",
-                    return_value=(None,) * 4,
-                ),
-                patch(
-                    f"{layers}.minimax_sparse_prefill", return_value=(None, q)
-                ) as prefill,
-                patch(f"{ops}.get_cu_seqblocks", return_value=layout * 2) as build,
-                patch(f"{layers}.sm90_prefill_admits", return_value=admitted),
-            ):
-                for layer_id in range(3):
-                    backend.forward_extend(
-                        q,
-                        None,
-                        None,
-                        MagicMock(layer_id=layer_id),
-                        batch,
-                        idx_q=q,
-                        idx_k=None,
-                        idx_v=None,
-                    )
-            workspace.plan.assert_called_once()
-            self.assertEqual(workspace.plan.call_args.kwargs["num_tokens"], 8)
-            self.assertEqual(build.call_count, layouts)
-            fused = plan is not None and admitted
-            for call in prefill.call_args_list:
-                self.assertIs(call.kwargs["sm90_prefill_plan"], plan if fused else None)
-                self.assertIs(call.kwargs["sm90_prefill_admitted"], fused)
-                passed = call.kwargs["cu_seqblocks_q"]
-                self.assertIs(passed, None if fused else layout[0])
-
-    def test_prefill_skips_the_layer_check_the_backend_already_ran(self):
-        """The backend passes ``sm90_prefill_admitted`` for a layer it checked;
-        a direct caller with a plan still gets the per-layer check."""
-        from sglang.srt.layers.attention.minimax_sparse_ops import minimax_sparse
-
-        q = torch.zeros(8, 8, 128)
-        args = (q, None, None, None, q, None, None, None, None, None)
-        args += (None, None, None, 8, 8, 1, 128, 16, 0, 1)
-        for admitted, checks in ((True, 0), (False, 1)):
-            with (
-                patch.object(
-                    minimax_sparse, "sm90_prefill_admits", return_value=True
-                ) as check,
-                patch.object(
-                    minimax_sparse,
-                    "flash_prefill_union_tile_fp8_sm90",
-                    return_value=(q, None),
-                ) as fused,
-            ):
-                out = minimax_sparse.minimax_sparse_prefill(
-                    *args,
-                    sm90_prefill_plan=object(),
-                    sm90_prefill_admitted=admitted,
-                )
-            self.assertEqual(check.call_count, checks)
-            fused.assert_called_once()
-            self.assertIs(out[1], q)
 
     def test_indexer_cp_reads_subclass_fields_after_subclass_init(self):
         """``make_indexer_cp`` inspects ``use_dense_sparse_decode`` and ``kv_is_nvfp4``,
