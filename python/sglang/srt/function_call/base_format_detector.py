@@ -581,23 +581,65 @@ class InvokeFormatDetector(BaseFormatDetector):
         self, fname: str, pname: str, pval: str, tools: List[Tool]
     ) -> Any: ...
 
+    @staticmethod
+    def _find_outside_parameter(text: str, token: str, start: int = 0) -> int:
+        """Find token after start, skipping occurrences inside a parameter block."""
+        pos = start
+        while True:
+            token_pos = text.find(token, pos)
+            if token_pos == -1:
+                return -1
+            param_pos = text.find('<parameter name="', pos, token_pos)
+            if param_pos == -1:
+                return token_pos
+            tag_end = text.find('">', param_pos + len('<parameter name="'))
+            if tag_end == -1 or tag_end >= token_pos:
+                return token_pos
+            close_pos = text.find("</parameter>", tag_end + 2)
+            if close_pos == -1:
+                return -1
+            pos = close_pos + len("</parameter>")
+
     def _parse_block(self, block: str, tools: List[Tool]) -> List[ToolCallItem]:
         res: List[ToolCallItem] = []
-        for m in self.tool_call_function_regex.findall(block):
-            txt = m[0] or m[1]
-            if '">' not in txt:
-                continue
-            idx = txt.index('">')
-            fname = txt[:idx].strip()
-            body = txt[idx + 2 :]
+        pos = 0
+        invoke_open = '<invoke name="'
+        parameter_open = '<parameter name="'
+        while True:
+            start = block.find(invoke_open, pos)
+            if start == -1:
+                break
+            name_end = block.find('">', start + len(invoke_open))
+            if name_end == -1:
+                break
+            fname = block[start + len(invoke_open) : name_end].strip()
+            body_start = name_end + 2
+            body_end = self._find_outside_parameter(block, "</invoke>", body_start)
+            if body_end == -1:
+                body = block[body_start:]
+                pos = len(block)
+            else:
+                body = block[body_start:body_end]
+                pos = body_end + len("</invoke>")
             params: Dict[str, Any] = {}
-            for pm in self.tool_call_parameter_regex.findall(body):
-                ptxt = pm[0] or pm[1]
-                if '">' not in ptxt:
-                    continue
-                pidx = ptxt.index('">')
-                pname = ptxt[:pidx].strip()
-                pval = ptxt[pidx + 2 :].lstrip("\n").rstrip("\n")
+            param_pos = 0
+            while True:
+                pstart = body.find(parameter_open, param_pos)
+                if pstart == -1:
+                    break
+                pname_end = body.find('">', pstart + len(parameter_open))
+                if pname_end == -1:
+                    break
+                pname = body[pstart + len(parameter_open) : pname_end].strip()
+                value_start = pname_end + 2
+                pclose = body.find("</parameter>", value_start)
+                if pclose == -1:
+                    pval = body[value_start:]
+                    param_pos = len(body)
+                else:
+                    pval = body[value_start:pclose]
+                    param_pos = pclose + len("</parameter>")
+                pval = pval.lstrip("\n").rstrip("\n")
                 params[pname] = self._parse_parameter(fname, pname, pval, tools)
             raw = {"name": fname, "arguments": params}
             try:

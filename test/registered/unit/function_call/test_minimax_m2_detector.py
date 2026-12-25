@@ -72,6 +72,22 @@ class TestMinimaxM2DetectorStreaming(CustomTestCase):
             f'<parameter name="city">a}}b</parameter></invoke>{TOOL_CALL_END}'
         )
 
+    def test_closing_tags_inside_string_argument(self):
+        """Close tags in a parameter value stay text in both parse paths."""
+        for marker in ("</invoke>", TOOL_CALL_END):
+            with self.subTest(marker=marker):
+                text = (
+                    f'{TOOL_CALL_START}<invoke name="get_weather">'
+                    f'<parameter name="city">see {marker} here</parameter>'
+                    f"</invoke>{TOOL_CALL_END}"
+                )
+                reference = MinimaxM2Detector().detect_and_parse(text, self.tools)
+                self.assertEqual(
+                    [(c.name, json.loads(c.parameters)) for c in reference.calls],
+                    [("get_weather", {"city": f"see {marker} here"})],
+                )
+                self.assert_stream_matches_final(text)
+
     def test_two_calls_keep_their_own_arguments(self):
         self.assert_stream_matches_final(
             f'{TOOL_CALL_START}<invoke name="get_weather">'
