@@ -236,7 +236,16 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
 
         # INPUT SCALE
         if self.is_static_input_scheme and hasattr(layer, "input_scale"):
-            layer.input_scale = Parameter(layer.input_scale.max(), requires_grad=False)
+            if self.strategy == QuantizationStrategy.CHANNEL:
+                # Keep the scale of each fused module (Q/K/V) for a later update.
+                layer.loaded_input_scale = layer.input_scale.data
+                max_scale = layer.loaded_input_scale.max()
+                served = getattr(layer, "served_input_scale", max_scale)
+                layer.input_scale.data = served.copy_(max_scale)
+            else:
+                layer.input_scale = Parameter(
+                    layer.input_scale.max(), requires_grad=False
+                )
         else:
             layer.input_scale = None
 
@@ -247,6 +256,9 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
             layer.weight.data.copy_(unshuffle_aiter_fp8_weight(layer.weight.data))
         else:
             layer.weight.data = layer.weight.data.t()
+        if self.is_static_input_scheme:
+            layer.served_input_scale = layer.input_scale.data
+            layer.input_scale.data = layer.loaded_input_scale
         if is_fp8_fnuz():
             restore_e4m3fn_from_e4m3fnuz(
                 layer.weight, layer.weight_scale, getattr(layer, "input_scale", None)
