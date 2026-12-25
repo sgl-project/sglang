@@ -1,6 +1,7 @@
 import json
 import re
 import struct
+from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -56,33 +57,6 @@ from sglang.srt.utils import is_npu
 logger = init_logger(__name__)
 
 
-def is_quantized_post_load_module(module: nn.Module) -> tuple[bool, bool]:
-    """Return ``(is_supported_layer, is_unquantized_method)`` for post-load hooks."""
-    if not isinstance(
-        module,
-        (
-            LinearBase,
-            SrtLinearBase,
-            VocabParallelEmbedding,
-            SrtVocabParallelEmbedding,
-        ),
-    ):
-        return False, True
-    method = module.quant_method
-    if method is None:
-        return False, True
-    unquantized = isinstance(
-        method,
-        (
-            UnquantizedLinearMethod,
-            SrtUnquantizedLinearMethod,
-            UnquantizedEmbeddingMethod,
-            SrtUnquantizedEmbeddingMethod,
-        ),
-    )
-    return True, unquantized
-
-
 @cache
 def configure_quantization_device() -> None:
     if is_npu():
@@ -113,6 +87,34 @@ def process_single_module_weights_after_loading(
         torch.npu.empty_cache()
 
 
+def iter_post_load_modules(model: nn.Module) -> Iterator[tuple[nn.Module, bool]]:
+    """Yield supported layers and whether they use an unquantized method."""
+    for module in model.modules():
+        if not isinstance(
+            module,
+            (
+                LinearBase,
+                SrtLinearBase,
+                VocabParallelEmbedding,
+                SrtVocabParallelEmbedding,
+            ),
+        ):
+            continue
+        method = module.quant_method
+        if method is None:
+            continue
+        unquantized = isinstance(
+            method,
+            (
+                UnquantizedLinearMethod,
+                SrtUnquantizedLinearMethod,
+                UnquantizedEmbeddingMethod,
+                SrtUnquantizedEmbeddingMethod,
+            ),
+        )
+        yield module, unquantized
+
+
 def process_model_weights_after_loading(
     model: nn.Module,
     process_device: torch.device | None = None,
@@ -122,18 +124,13 @@ def process_model_weights_after_loading(
 ) -> int:
     """Process native and SRT layers once, optionally staging one layer at a time."""
     processed_layers = 0
-    for module in model.modules():
+    for module, unquantized in iter_post_load_modules(model):
         if skip_module_ids and id(module) in skip_module_ids:
-            continue
-        supported, unquantized = is_quantized_post_load_module(module)
-        if not supported:
             continue
         if quantized_only and unquantized:
             continue
         process_single_module_weights_after_loading(
-            module,
-            process_device,
-            unquantized=unquantized,
+            module, process_device, unquantized=unquantized
         )
         processed_layers += 1
     return processed_layers

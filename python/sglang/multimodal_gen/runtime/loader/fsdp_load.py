@@ -50,7 +50,7 @@ from sglang.multimodal_gen.runtime.loader.checkpoints import (
 )
 from sglang.multimodal_gen.runtime.loader.host_spill import HostSpill
 from sglang.multimodal_gen.runtime.loader.quantization import (
-    is_quantized_post_load_module,
+    iter_post_load_modules,
     process_model_weights_after_loading,
     process_single_module_weights_after_loading,
 )
@@ -489,27 +489,23 @@ def maybe_load_fsdp_model(
         weight_iterator = iter(())
 
     processed_module_ids: set[int] = set()
-    load_kwargs: dict[str, Any] = {
-        "strict": strict,
-        "cpu_offload": load_on_cpu,
-        "param_names_mapping": param_names_mapping_fn,
-        "keep_checkpoint_mapping": keep_checkpoint_mapping,
-        "allow_device_tensor_assignment": (
-            weight_load_plan.load_full_state_dict_on_device
-        ),
-        "preconverted_state_dict": preconverted_state_dict,
-        "host_spill": host_spill,
-        "replicated_group": None if use_fsdp else replicated_group,
-    }
-    if stream_online_quant_device is not None:
-        load_kwargs["stream_online_quant_device"] = stream_online_quant_device
-        load_kwargs["processed_module_ids"] = processed_module_ids
     load_model_from_full_model_state_dict(
         model,
         weight_iterator,
         weight_load_plan.checkpoint_load_device,
         param_dtype,
-        **load_kwargs,
+        strict=strict,
+        cpu_offload=load_on_cpu,
+        param_names_mapping=param_names_mapping_fn,
+        keep_checkpoint_mapping=keep_checkpoint_mapping,
+        allow_device_tensor_assignment=(
+            weight_load_plan.load_full_state_dict_on_device
+        ),
+        preconverted_state_dict=preconverted_state_dict,
+        host_spill=host_spill,
+        replicated_group=None if use_fsdp else replicated_group,
+        stream_online_quant_device=stream_online_quant_device,
+        processed_module_ids=processed_module_ids,
     )
     if host_spill is not None:
         host_spill.log_summary(type(model).__name__)
@@ -523,21 +519,16 @@ def maybe_load_fsdp_model(
         # move to device to perform postprocessing
         _move_to_device_preserving_meta(model, weight_postprocess_device)
 
-    postprocess_device = None
-    if not use_fsdp:
-        if weight_load_plan.layerwise_postprocess_device is not None:
-            postprocess_device = weight_load_plan.layerwise_postprocess_device
-        elif (
-            stream_online_quant_device is not None
-            and weight_load_plan.checkpoint_load_device.type == "cpu"
-            and stream_online_quant_device.type != "cpu"
-        ):
-            postprocess_device = stream_online_quant_device
+    postprocess_device = (
+        None if use_fsdp else weight_load_plan.layerwise_postprocess_device
+    )
+    if stream_online_quant_device is not None and postprocess_device is None:
+        postprocess_device = _stage_device(
+            weight_load_plan.checkpoint_load_device, stream_online_quant_device
+        )
     if processed_module_ids:
         process_model_weights_after_loading(
-            model,
-            postprocess_device,
-            skip_module_ids=processed_module_ids,
+            model, postprocess_device, skip_module_ids=processed_module_ids
         )
     else:
         process_model_weights_after_loading(model, postprocess_device)
@@ -626,544 +617,67 @@ def shard_model(
     )
 
 
-_LEGACY_ALLOWED_NEW_PARAM_PATTERNS = [
-    "gate_compress",
-    "wcscales",
-    "wtscale",
-    "input_scale",
-    "weight_scale",
-    "bias",
-    "norm_q",
-    "norm_k",
-    "weight_scale",
-]
+def _stage_device(source: torch.device, target: torch.device) -> torch.device | None:
+    return target if source.type == "cpu" and target.type != "cpu" else None
 
 
-def _record_dtype_mismatch(
-    target_param_name: str,
-    full_tensor: torch.Tensor,
-    target_dtype: torch.dtype,
-    non_quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]],
-    non_quantized_dtype_mismatch_examples: dict[
-        tuple[torch.dtype, torch.dtype], list[str]
-    ],
-    quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]],
-    quantized_dtype_mismatch_examples: dict[tuple[torch.dtype, torch.dtype], list[str]],
-) -> None:
-    if full_tensor.dtype == target_dtype:
-        return
-    mismatch_key = (full_tensor.dtype, target_dtype)
-    if (
-        full_tensor.dtype in rank_local_checkpoint.QUANTIZED_DTYPES
-        or target_dtype in rank_local_checkpoint.QUANTIZED_DTYPES
-    ):
-        quantized_dtype_mismatch_counts[mismatch_key] += 1
-        examples = quantized_dtype_mismatch_examples[mismatch_key]
-    else:
-        non_quantized_dtype_mismatch_counts[mismatch_key] += 1
-        examples = non_quantized_dtype_mismatch_examples[mismatch_key]
-    if len(examples) < _DTYPE_MISMATCH_EXAMPLE_LIMIT:
-        examples.append(target_param_name)
+class _StreamingLoad:
+    """Track checkpoint paths separately from the physical slots shared by aliases."""
 
-
-def _materialize_non_dtensor_param(
-    *,
-    model: torch.nn.Module,
-    param_dict: dict[str, torch.nn.Parameter],
-    target_param_name: str,
-    full_tensor: torch.Tensor,
-    meta_sharded_param: torch.Tensor,
-    target_dtype: torch.dtype,
-    checkpoint_load_device: torch.device,
-    keep_checkpoint_mapping: bool,
-    allow_device_tensor_assignment: bool,
-    host_spill: HostSpill | None,
-    replicated_group: dist.ProcessGroup | None,
-    cpu_offload: bool,
-    is_fsdp_model: bool,
-) -> torch.Tensor:
-    if replicated_group is not None and uses_replicated_copy(full_tensor):
-        full_tensor = replicated_copy_to_device(
-            full_tensor, checkpoint_load_device, replicated_group
-        )
-    full_tensor = full_tensor.to(
-        device=checkpoint_load_device,
-        dtype=target_dtype,
-    )
-    actual_param = rank_local_checkpoint.get_param_for_weight_loading(
-        model, param_dict, target_param_name
-    )
-    weight_loader = (
-        getattr(actual_param, "weight_loader", None)
-        if actual_param is not None
-        else None
-    )
-    use_checkpoint_tensor_directly = bool(
-        keep_checkpoint_mapping
-        and actual_param is not None
-        and not getattr(actual_param, "checkpoint_mapping_unsafe", False)
-        and tuple(meta_sharded_param.shape) == tuple(full_tensor.shape)
-        and full_tensor.device.type == "cpu"
-        and full_tensor.dtype == target_dtype
-    )
-    if use_checkpoint_tensor_directly:
-        sharded_tensor = full_tensor
-    elif weight_loader is not None:
-        assert actual_param is not None
-        if (
-            full_tensor.device.type == "cpu" or allow_device_tensor_assignment
-        ) and _can_assign_tensor_without_copy(
-            actual_param, full_tensor, meta_sharded_param
-        ):
-            sharded_tensor = full_tensor
-        else:
-            spilled = (
-                None
-                if host_spill is None or checkpoint_load_device.type != "cpu"
-                else host_spill.tensor(
-                    target_param_name, meta_sharded_param.shape, target_dtype
-                )
-            )
-            if spilled is not None:
-                sharded_tensor = spilled[0]
-            else:
-                sharded_tensor = torch.empty_like(
-                    meta_sharded_param,
-                    device=checkpoint_load_device,
-                    dtype=target_dtype,
-                )
-            # Preserve requires_grad flag to avoid errors with non-floating dtypes
-            requires_grad = meta_sharded_param.requires_grad
-            temp_param = _make_param_like(actual_param, sharded_tensor)
-            if not (sharded_tensor.is_floating_point() or sharded_tensor.is_complex()):
-                requires_grad = False
-            temp_param.requires_grad = requires_grad
-            try:
-                weight_loader(temp_param, full_tensor)
-            except AssertionError as exc:
-                raise AssertionError(
-                    "Failed to shard/load parameter "
-                    f"{target_param_name}: full_tensor.shape={tuple(full_tensor.shape)}, "
-                    f"meta_sharded_param.shape={tuple(meta_sharded_param.shape)}, "
-                    f"temp_param.shape={tuple(temp_param.shape)}, "
-                    f"param_cls={type(actual_param).__name__}"
-                ) from exc
-            sharded_tensor = temp_param.data
-            if host_spill is not None and spilled is not None:
-                host_spill.seal(
-                    target_param_name, meta_sharded_param.shape, target_dtype
-                )
-    else:
-        # In cases where parts of the model aren't sharded, some parameters will be plain tensors
-        sharded_tensor = full_tensor
-
-    # Important: `cpu_offload` is intended for FSDP-managed parameter movement.
-    # If a parameter is not sharded into a DTensor (i.e., no `device_mesh`), FSDP
-    # will NOT manage it. Offloading it here would leave CPU parameters that
-    # later participate in GPU kernels (e.g., conv/embedding), causing device/dtype
-    # mismatches like "Input type (CUDABFloat16Type) and weight type (CPUBFloat16Type)".
-    #
-    # Therefore:
-    # - For non-FSDP models, keep the historical behavior (allow CPU offload).
-    # - For FSDP models, do NOT offload non-sharded parameters here.
-    if cpu_offload and not is_fsdp_model:
-        sharded_tensor = sharded_tensor.cpu()
-    return sharded_tensor
-
-
-def _synthesize_missing_param(
-    *,
-    new_param_name: str,
-    meta_sharded_param: torch.Tensor,
-    actual_param: torch.nn.Parameter | None,
-    checkpoint_load_device: torch.device,
-    cpu_offload: bool,
-    is_fsdp_model: bool,
-) -> torch.Tensor:
-    meta_sharded_param_dtype = meta_sharded_param.dtype
-    missing_param_init = (
-        getattr(actual_param, "missing_param_init", None)
-        if actual_param is not None
-        else None
-    )
-
-    if missing_param_init == "error":
-        raise ValueError(
-            f"Required checkpoint parameter '{new_param_name}' was not loaded. "
-            "This usually indicates a checkpoint/model-arch mismatch or a "
-            "broken weight-name mapping."
-        )
-
-    if missing_param_init is None and not any(
-        pattern in new_param_name for pattern in _LEGACY_ALLOWED_NEW_PARAM_PATTERNS
-    ):
-        logger.error(
-            "Unsupported new parameter: %s. Allowed legacy patterns: %s",
-            new_param_name,
-            _LEGACY_ALLOWED_NEW_PARAM_PATTERNS,
-        )
-        raise ValueError(
-            f"New parameter '{new_param_name}' is not supported. "
-            "Checkpoint-specific synthesized parameters should either match "
-            f"{_LEGACY_ALLOWED_NEW_PARAM_PATTERNS} or declare missing_param_init."
-        )
-
-    if missing_param_init == "ones" or any(
-        p in new_param_name
-        for p in (
-            "wcscales",
-            "wtscale",
-            "input_scale",
-            "weight_scale",
-            "norm_q",
-            "norm_k",
-        )
-    ):
-        init_like = torch.ones_like
-    elif missing_param_init == "zeros" or missing_param_init is None:
-        init_like = torch.zeros_like
-    else:
-        raise ValueError(
-            f"Unsupported missing_param_init={missing_param_init!r} for {new_param_name}"
-        )
-
-    if not hasattr(meta_sharded_param, "device_mesh"):
-        sharded_tensor = init_like(
-            meta_sharded_param,
-            device=checkpoint_load_device,
-            dtype=meta_sharded_param_dtype,
-        )
-        if cpu_offload and not is_fsdp_model:
-            sharded_tensor = sharded_tensor.cpu()
-        return sharded_tensor
-
-    full_tensor = init_like(
-        meta_sharded_param,
-        device=checkpoint_load_device,
-        dtype=meta_sharded_param_dtype,
-    )
-    sharded_tensor = distribute_tensor(
-        full_tensor,
-        meta_sharded_param.device_mesh,
-        meta_sharded_param.placements,
-    )
-    if cpu_offload:
-        sharded_tensor = sharded_tensor.to("cpu")
-    return sharded_tensor
-
-
-def _log_load_diagnostics(
-    *,
-    non_quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]],
-    non_quantized_dtype_mismatch_examples: dict[
-        tuple[torch.dtype, torch.dtype], list[str]
-    ],
-    quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]],
-    quantized_dtype_mismatch_examples: dict[tuple[torch.dtype, torch.dtype], list[str]],
-    skipped_checkpoint_keys: list[str],
-) -> None:
-    if non_quantized_dtype_mismatch_counts:
-        logger.debug(
-            "Casting checkpoint tensors to target dtype during load: %s",
-            _format_dtype_mismatch_summary(
-                non_quantized_dtype_mismatch_counts,
-                non_quantized_dtype_mismatch_examples,
-            ),
-            main_process_only=True,
-            local_main_process_only=True,
-        )
-
-    if quantized_dtype_mismatch_counts:
-        logger.warning(
-            "Dtype mismatches detected for quantized parameters during load: %s",
-            _format_dtype_mismatch_summary(
-                quantized_dtype_mismatch_counts,
-                quantized_dtype_mismatch_examples,
-            ),
-            main_process_only=True,
-            local_main_process_only=True,
-        )
-
-    if skipped_checkpoint_keys:
-        logger.warning(
-            "Checkpoint keys not loaded (no matching model parameter) %s",
-            (
-                skipped_checkpoint_keys[:20]
-                if len(skipped_checkpoint_keys) > 20
-                else skipped_checkpoint_keys
-            ),
-        )
-        if len(skipped_checkpoint_keys) > 20:
-            logger.warning(
-                "... and %d more skipped keys.",
-                len(skipped_checkpoint_keys) - 20,
-            )
-
-
-def _build_streaming_module_index(
-    model: torch.nn.Module, meta_sd: dict[str, torch.Tensor]
-) -> tuple[
-    dict[str, list[tuple[torch.nn.Module, str, str]]],
-    dict[int, tuple[torch.nn.Module, set[str]]],
-    dict[str, list[int]],
-]:
-    slot_targets: dict[str, list[tuple[torch.nn.Module, str, str]]] = defaultdict(list)
-    pending_params: dict[int, tuple[torch.nn.Module, set[str]]] = {}
-    param_to_modules: dict[str, list[int]] = defaultdict(list)
-
-    for mod_prefix, owner in model.named_modules(remove_duplicate=False):
-        prefix = f"{mod_prefix}." if mod_prefix else ""
-        for name, param in owner._parameters.items():
-            if param is not None:
-                slot_targets[f"{prefix}{name}"].append((owner, "_parameters", name))
-        for name, buf in owner._buffers.items():
-            if buf is not None and name not in owner._non_persistent_buffers_set:
-                slot_targets[f"{prefix}{name}"].append((owner, "_buffers", name))
-
-        supported, unquantized = is_quantized_post_load_module(owner)
-        if not supported or unquantized:
-            continue
-        expected_params = {
-            f"{prefix}{name}"
-            for name, param in owner._parameters.items()
-            if param is not None and f"{prefix}{name}" in meta_sd
+    def __init__(
+        self,
+        model: nn.Module,
+        meta_sd: dict[str, torch.Tensor],
+        stage_device: torch.device | None,
+        processed: set[int] | None,
+    ) -> None:
+        self.stage_device = stage_device
+        self.processed = processed if processed is not None else set()
+        self.slots: dict[str, tuple[nn.Module, str, int]] = {}
+        self.winners: dict[tuple[int, str], int] = {}
+        self.quantized: set[str] = set()
+        self.pending: dict[int, set[str]] = defaultdict(set)
+        quantized_ids = {
+            id(m) for m, plain in iter_post_load_modules(model) if not plain
         }
-        if expected_params:
-            mod_id = id(owner)
-            if mod_id in pending_params:
-                pending_params[mod_id][1].update(expected_params)
+        for path, owner in model.named_modules(remove_duplicate=False):
+            for name, value in (*owner._parameters.items(), *owner._buffers.items()):
+                key = f"{path}.{name}" if path else name
+                if value is None or key not in meta_sd:
+                    continue
+                self.slots[key] = (owner, name, len(self.slots))
+                if id(owner) in quantized_ids and name in owner._parameters:
+                    self.quantized.add(key)
+                    self.pending[id(owner)].add(key)
+
+    def loaded(self, key: str) -> bool:
+        owner, name, _ = self.slots[key]
+        return (id(owner), name) in self.winners
+
+    def assign(
+        self, key: str, tensor: torch.Tensor, param: nn.Parameter | None
+    ) -> None:
+        owner, name, priority = self.slots[key]
+        slot = (id(owner), name)
+        # Match load_state_dict registration order even for reversed shards.
+        if priority > self.winners.get(slot, -1):
+            self.winners[slot] = priority
+            if name in owner._buffers:
+                owner._buffers[name] = tensor.detach()
             else:
-                pending_params[mod_id] = (owner, expected_params)
-            for full_name in expected_params:
-                if mod_id not in param_to_modules[full_name]:
-                    param_to_modules[full_name].append(mod_id)
+                assert param is not None
+                owner._parameters[name] = _make_param_like(param, tensor)
 
-    return slot_targets, pending_params, param_to_modules
-
-
-def _all_slots_loaded(
-    slots: list[tuple[torch.nn.Module, str, str]],
-    loaded_slots: dict[tuple[int, str, str], int],
-) -> bool:
-    return bool(slots) and all(
-        (id(owner), registry_name, name) in loaded_slots
-        for owner, registry_name, name in slots
-    )
+    def quantize_if_ready(self, key: str) -> None:
+        if key in self.quantized:
+            owner = self.slots[key][0]
+            pending = self.pending[id(owner)]
+            pending.remove(key)
+            if not pending and id(owner) not in self.processed:
+                process_single_module_weights_after_loading(owner, self.stage_device)
+                self.processed.add(id(owner))
 
 
-def _assign_target_slots(
-    slots: list[tuple[torch.nn.Module, str, str]],
-    actual_param: torch.nn.Parameter | None,
-    tensor: torch.Tensor,
-) -> None:
-    for owner, registry_name, name in slots:
-        if registry_name == "_parameters":
-            value = (
-                _make_param_like(actual_param, tensor)
-                if actual_param is not None
-                else nn.Parameter(tensor, requires_grad=False)
-            )
-            owner._parameters[name] = value
-        else:
-            owner._buffers[name] = tensor.detach()
-
-
-def _load_streaming_online_quantized_state_dict(
-    *,
-    model: torch.nn.Module,
-    meta_sd: dict[str, torch.Tensor],
-    param_dict: dict[str, torch.nn.Parameter],
-    full_sd_iterator: Generator[tuple[str, torch.Tensor], None, None],
-    checkpoint_load_device: torch.device,
-    stream_online_quant_device: torch.device,
-    strict: bool,
-    cpu_offload: bool,
-    param_names_mapping: Callable[[str], tuple[str, Any, Any]] | None,
-    keep_checkpoint_mapping: bool,
-    allow_device_tensor_assignment: bool,
-    host_spill: HostSpill | None,
-    replicated_group: dist.ProcessGroup | None,
-    processed_module_ids: set[int],
-) -> _IncompatibleKeys:
-    slot_targets, pending_params, param_to_modules = _build_streaming_module_index(
-        model, meta_sd
-    )
-    if param_names_mapping is None:
-        param_names_mapping = get_param_names_mapping(
-            model.param_names_mapping, valid_target_names=set(meta_sd.keys())
-        )
-
-    stage_device = (
-        stream_online_quant_device
-        if (
-            checkpoint_load_device.type == "cpu"
-            and stream_online_quant_device.type != "cpu"
-        )
-        else None
-    )
-    loaded_keys: set[str] = set()
-    # Small unquantized CPU parameters can keep entire safetensors shards
-    # mapped after NPU staging. Preserve intentional file-backed placement.
-    detach_cpu_views = (
-        stage_device is not None
-        and stage_device.type == "npu"
-        and not keep_checkpoint_mapping
-        and host_spill is None
-    )
-    # load_state_dict visits shared modules in registration order, even
-    # when the checkpoint supplies their aliases in the opposite order.
-    registration_order = {key: i for i, key in enumerate(slot_targets)}
-    loaded_slots: dict[tuple[int, str, str], int] = {}
-    reverse_param_names_mapping: dict[str, tuple[str, Any, Any]] = {}
-    skipped_checkpoint_keys: list[str] = []
-    non_quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]] = (
-        Counter()
-    )
-    non_quantized_dtype_mismatch_examples: dict[
-        tuple[torch.dtype, torch.dtype], list[str]
-    ] = defaultdict(list)
-    quantized_dtype_mismatch_counts: Counter[tuple[torch.dtype, torch.dtype]] = (
-        Counter()
-    )
-    quantized_dtype_mismatch_examples: dict[
-        tuple[torch.dtype, torch.dtype], list[str]
-    ] = defaultdict(list)
-
-    def spill_fused(name, shape, dtype):
-        if host_spill is not None and name not in param_to_modules:
-            return host_spill.tensor(name, shape, dtype)
-        return None
-
-    for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
-        full_sd_iterator,
-        param_names_mapping,
-        valid_target_names=set(meta_sd.keys()),
-        fused_tensor_factory=spill_fused if host_spill is not None else None,
-        strict=strict,
-        streaming=True,
-    ):
-        spill = host_spill if target_param_name not in param_to_modules else None
-        if spill is not None:
-            spill.seal(target_param_name, full_tensor.shape, full_tensor.dtype)
-        reverse_param_names_mapping[target_param_name] = reverse_entry
-        meta_sharded_param = meta_sd.get(target_param_name)
-        if meta_sharded_param is None:
-            if owned_by_other_stage(model, target_param_name):
-                continue
-            if strict:
-                raise ValueError(
-                    f"Parameter {target_param_name} not found in custom model state dict. The hf to custom mapping may be incorrect."
-                )
-            skipped_checkpoint_keys.append(target_param_name)
-            continue
-
-        target_dtype = meta_sharded_param.dtype
-        if full_tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
-            raise ValueError(
-                f"FP8 checkpoint tensor {target_param_name} requires scale-aware "
-                "loading. Disable streaming online quantization."
-            )
-        _record_dtype_mismatch(
-            target_param_name,
-            full_tensor,
-            target_dtype,
-            non_quantized_dtype_mismatch_counts,
-            non_quantized_dtype_mismatch_examples,
-            quantized_dtype_mismatch_counts,
-            quantized_dtype_mismatch_examples,
-        )
-        sharded_tensor = _materialize_non_dtensor_param(
-            model=model,
-            param_dict=param_dict,
-            target_param_name=target_param_name,
-            full_tensor=full_tensor,
-            meta_sharded_param=meta_sharded_param,
-            target_dtype=target_dtype,
-            checkpoint_load_device=checkpoint_load_device,
-            keep_checkpoint_mapping=keep_checkpoint_mapping,
-            allow_device_tensor_assignment=allow_device_tensor_assignment,
-            host_spill=spill,
-            replicated_group=replicated_group,
-            cpu_offload=cpu_offload,
-            is_fsdp_model=False,
-        )
-        if (
-            detach_cpu_views
-            and sharded_tensor is full_tensor
-            and target_param_name not in param_to_modules
-            and reverse_entry[1] is None  # fused tensors already own their storage
-        ):
-            sharded_tensor = sharded_tensor.clone()
-        del full_tensor
-
-        if sharded_tensor.shape != meta_sharded_param.shape:
-            raise ValueError(
-                f"Shape mismatch for {target_param_name}: expected "
-                f"{tuple(meta_sharded_param.shape)}, got {tuple(sharded_tensor.shape)}"
-            )
-
-        priority = registration_order[target_param_name]
-        slots = []
-        for owner, registry, name in slot_targets[target_param_name]:
-            key = (id(owner), registry, name)
-            if priority > loaded_slots.get(key, -1):
-                slots.append((owner, registry, name))
-                loaded_slots[key] = priority
-        _assign_target_slots(slots, param_dict.get(target_param_name), sharded_tensor)
-        del sharded_tensor
-        loaded_keys.add(target_param_name)
-
-        for mod_id in param_to_modules.get(target_param_name, ()):
-            owner, expected = pending_params[mod_id]
-            expected.discard(target_param_name)
-            if not expected and mod_id not in processed_module_ids:
-                process_single_module_weights_after_loading(owner, stage_device)
-                processed_module_ids.add(mod_id)
-
-    model.reverse_param_names_mapping = reverse_param_names_mapping
-    _log_load_diagnostics(
-        non_quantized_dtype_mismatch_counts=non_quantized_dtype_mismatch_counts,
-        non_quantized_dtype_mismatch_examples=non_quantized_dtype_mismatch_examples,
-        quantized_dtype_mismatch_counts=quantized_dtype_mismatch_counts,
-        quantized_dtype_mismatch_examples=quantized_dtype_mismatch_examples,
-        skipped_checkpoint_keys=skipped_checkpoint_keys,
-    )
-
-    unused_keys = [
-        key
-        for key in sorted(set(meta_sd.keys()) - loaded_keys)
-        if not _all_slots_loaded(slot_targets.get(key, []), loaded_slots)
-    ]
-    if unused_keys:
-        logger.warning("Found unloaded parameters in meta state dict: %s", unused_keys)
-    for new_param_name in unused_keys:
-        slots = slot_targets.get(new_param_name, [])
-        if _all_slots_loaded(slots, loaded_slots):
-            continue
-        meta_sharded_param = meta_sd[new_param_name]
-        actual_param = param_dict.get(new_param_name)
-        sharded_tensor = _synthesize_missing_param(
-            new_param_name=new_param_name,
-            meta_sharded_param=meta_sharded_param,
-            actual_param=actual_param,
-            checkpoint_load_device=checkpoint_load_device,
-            cpu_offload=cpu_offload,
-            is_fsdp_model=False,
-        )
-        _assign_target_slots(
-            slots,
-            actual_param,
-            sharded_tensor,
-        )
-        for owner, registry_name, name in slots:
-            loaded_slots[(id(owner), registry_name, name)] = registration_order[
-                new_param_name
-            ]
-
-    return _IncompatibleKeys([], [])
-
-
-# TODO(mick): need refactor, to move out checkpoint-specific adjustments
 def load_model_from_full_model_state_dict(
     model: FSDPModule | torch.nn.Module,
     full_sd_iterator: Generator[tuple[str, torch.Tensor], None, None],
@@ -1211,12 +725,8 @@ def load_model_from_full_model_state_dict(
             loads the same checkpoint into the same model at the same time; large
             host tensors then reach the device through one host slice per rank
             and an all-gather (same bytes).
-        stream_online_quant_device (torch.device | None): when provided for a
-            non-FSDP model, quantize each linear module in-place as soon as its
-            logical parameters finish loading instead of buffering the full
-            float state dict.
-        processed_module_ids (set[int] | None): populated with ``id(module)``
-            for modules quantized during streaming load so post-load skips them.
+        stream_online_quant_device: quantize complete non-FSDP layers on this device.
+        processed_module_ids: record streamed modules to skip during postprocessing.
     Returns:
         ``NamedTuple`` with ``missing_keys`` and ``unexpected_keys`` fields:
             * **missing_keys** is a list of str containing the missing keys
@@ -1229,32 +739,34 @@ def load_model_from_full_model_state_dict(
         isinstance(param, dist_tensor.DTensor) for param in meta_sd.values()
     )
 
+    stream = None
     if (
         stream_online_quant_device is not None
         and not is_fsdp_model
         and preconverted_state_dict is None
     ):
-        return _load_streaming_online_quantized_state_dict(
-            model=model,
-            meta_sd=meta_sd,
-            param_dict=param_dict,
-            full_sd_iterator=full_sd_iterator,
-            checkpoint_load_device=checkpoint_load_device,
-            stream_online_quant_device=stream_online_quant_device,
-            strict=strict,
-            cpu_offload=cpu_offload,
-            param_names_mapping=param_names_mapping,
-            keep_checkpoint_mapping=keep_checkpoint_mapping,
-            allow_device_tensor_assignment=allow_device_tensor_assignment,
-            host_spill=host_spill,
-            replicated_group=replicated_group,
-            processed_module_ids=(
-                processed_module_ids if processed_module_ids is not None else set()
-            ),
-        )
+        stage = _stage_device(checkpoint_load_device, stream_online_quant_device)
+        stream = _StreamingLoad(model, meta_sd, stage, processed_module_ids)
+        reverse_param_names_mapping = {}
+        if param_names_mapping is None:
+            param_names_mapping = get_param_names_mapping(
+                model.param_names_mapping, valid_target_names=set(meta_sd)
+            )
 
-    # map names from checkpoint to customized names
-    if preconverted_state_dict is None:
+        def spill_fused(name, shape, dtype):
+            if host_spill is not None and name not in stream.quantized:
+                return host_spill.tensor(name, shape, dtype)
+            return None
+
+        entries = iter_hf_to_custom_state_dict(
+            full_sd_iterator,
+            param_names_mapping,
+            valid_target_names=set(meta_sd),
+            fused_tensor_factory=spill_fused if host_spill is not None else None,
+            strict=strict,
+            streaming=True,
+        )
+    elif preconverted_state_dict is None:
         custom_param_sd, reverse_param_names_mapping = hf_to_custom_state_dict(
             full_sd_iterator,
             param_names_mapping,
@@ -1268,8 +780,11 @@ def load_model_from_full_model_state_dict(
     else:
         custom_param_sd, reverse_param_names_mapping = preconverted_state_dict
 
-    # sort parameter names to ensure all ranks process parameters in the same order
-    sorted_param_names = sorted(custom_param_sd.keys())
+    if stream is None:
+        # All ranks must process the same keys in the same order.
+        entries = (
+            (name, custom_param_sd[name], None) for name in sorted(custom_param_sd)
+        )
 
     sharded_sd = {}
     skipped_checkpoint_keys: list[str] = []
@@ -1286,9 +801,15 @@ def load_model_from_full_model_state_dict(
         tuple[torch.dtype, torch.dtype], list[str]
     ] = defaultdict(list)
 
-    # shard from loaded state_dict, custom_param_sd -> sharded_sd
-    for target_param_name in sorted_param_names:
-        loaded_tensor = custom_param_sd[target_param_name]
+    # Both paths use the same dtype conversion, TP slicing and weight loaders.
+    for target_param_name, loaded_tensor, reverse_entry in entries:
+        spill = host_spill
+        if stream is not None:
+            reverse_param_names_mapping[target_param_name] = reverse_entry
+            if target_param_name in stream.quantized:
+                spill = None
+            elif spill is not None:
+                spill.seal(target_param_name, loaded_tensor.shape, loaded_tensor.dtype)
         meta_sharded_param = meta_sd.get(target_param_name)
 
         if meta_sharded_param is None:
@@ -1313,7 +834,12 @@ def load_model_from_full_model_state_dict(
         is_rank_local_shard = is_rank_local_fsdp_shard or is_rank_local_tp_shard
         full_tensor = loaded_tensor.tensor if is_rank_local_shard else loaded_tensor
 
-        if not is_rank_local_shard:
+        if stream is not None:
+            if full_tensor.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                raise ValueError(
+                    f"FP8 checkpoint tensor {target_param_name} requires scale-aware loading"
+                )
+        elif not is_rank_local_shard:
             full_tensor = _maybe_dequantize_fp8(
                 full_tensor,
                 target_dtype,
@@ -1321,15 +847,29 @@ def load_model_from_full_model_state_dict(
                 custom_param_sd,  # type: ignore[arg-type]
             )
 
-        _record_dtype_mismatch(
-            target_param_name,
-            full_tensor,
-            target_dtype,
-            non_quantized_dtype_mismatch_counts,
-            non_quantized_dtype_mismatch_examples,
-            quantized_dtype_mismatch_counts,
-            quantized_dtype_mismatch_examples,
-        )
+        if full_tensor.dtype != target_dtype:
+            mismatch_key = (full_tensor.dtype, target_dtype)
+            if (
+                full_tensor.dtype in rank_local_checkpoint.QUANTIZED_DTYPES
+                or target_dtype in rank_local_checkpoint.QUANTIZED_DTYPES
+            ):
+                quantized_dtype_mismatch_counts[mismatch_key] += 1
+                if (
+                    len(quantized_dtype_mismatch_examples[mismatch_key])
+                    < _DTYPE_MISMATCH_EXAMPLE_LIMIT
+                ):
+                    quantized_dtype_mismatch_examples[mismatch_key].append(
+                        target_param_name
+                    )
+            else:
+                non_quantized_dtype_mismatch_counts[mismatch_key] += 1
+                if (
+                    len(non_quantized_dtype_mismatch_examples[mismatch_key])
+                    < _DTYPE_MISMATCH_EXAMPLE_LIMIT
+                ):
+                    non_quantized_dtype_mismatch_examples[mismatch_key].append(
+                        target_param_name
+                    )
 
         if is_rank_local_fsdp_shard:
             if not isinstance(meta_sharded_param, dist_tensor.DTensor):
@@ -1362,21 +902,96 @@ def load_model_from_full_model_state_dict(
             if cpu_offload:
                 sharded_tensor = sharded_tensor.cpu()
         elif not isinstance(meta_sharded_param, dist_tensor.DTensor):
-            sharded_tensor = _materialize_non_dtensor_param(
-                model=model,
-                param_dict=param_dict,
-                target_param_name=target_param_name,
-                full_tensor=full_tensor,
-                meta_sharded_param=meta_sharded_param,
-                target_dtype=target_dtype,
-                checkpoint_load_device=checkpoint_load_device,
-                keep_checkpoint_mapping=keep_checkpoint_mapping,
-                allow_device_tensor_assignment=allow_device_tensor_assignment,
-                host_spill=host_spill,
-                replicated_group=replicated_group,
-                cpu_offload=cpu_offload,
-                is_fsdp_model=is_fsdp_model,
+            if replicated_group is not None and uses_replicated_copy(full_tensor):
+                full_tensor = replicated_copy_to_device(
+                    full_tensor, checkpoint_load_device, replicated_group
+                )
+            full_tensor = full_tensor.to(
+                device=checkpoint_load_device,
+                dtype=target_dtype,
             )
+            actual_param = rank_local_checkpoint.get_param_for_weight_loading(
+                model, param_dict, target_param_name
+            )
+            weight_loader = (
+                getattr(actual_param, "weight_loader", None)
+                if actual_param is not None
+                else None
+            )
+            use_checkpoint_tensor_directly = bool(
+                keep_checkpoint_mapping
+                and actual_param is not None
+                and not getattr(actual_param, "checkpoint_mapping_unsafe", False)
+                and tuple(meta_sharded_param.shape) == tuple(full_tensor.shape)
+                and full_tensor.device.type == "cpu"
+                and full_tensor.dtype == target_dtype
+            )
+            if use_checkpoint_tensor_directly:
+                sharded_tensor = full_tensor
+            elif weight_loader is not None:
+                assert actual_param is not None
+                if (
+                    full_tensor.device.type == "cpu" or allow_device_tensor_assignment
+                ) and _can_assign_tensor_without_copy(
+                    actual_param, full_tensor, meta_sharded_param
+                ):
+                    sharded_tensor = full_tensor
+                else:
+                    spilled = (
+                        None
+                        if spill is None or checkpoint_load_device.type != "cpu"
+                        else spill.tensor(
+                            target_param_name, meta_sharded_param.shape, target_dtype
+                        )
+                    )
+                    if spilled is not None:
+                        sharded_tensor = spilled[0]
+                    else:
+                        sharded_tensor = torch.empty_like(
+                            meta_sharded_param,
+                            device=checkpoint_load_device,
+                            dtype=target_dtype,
+                        )
+                    # Preserve requires_grad flag to avoid errors with non-floating dtypes
+                    requires_grad = meta_sharded_param.requires_grad
+                    temp_param = _make_param_like(actual_param, sharded_tensor)
+                    if not (
+                        sharded_tensor.is_floating_point()
+                        or sharded_tensor.is_complex()
+                    ):
+                        requires_grad = False
+                    temp_param.requires_grad = requires_grad
+                    try:
+                        weight_loader(temp_param, full_tensor)
+                    except AssertionError as exc:
+                        raise AssertionError(
+                            "Failed to shard/load parameter "
+                            f"{target_param_name}: full_tensor.shape={tuple(full_tensor.shape)}, "
+                            f"meta_sharded_param.shape={tuple(meta_sharded_param.shape)}, "
+                            f"temp_param.shape={tuple(temp_param.shape)}, "
+                            f"param_cls={type(actual_param).__name__}"
+                        ) from exc
+                    sharded_tensor = temp_param.data
+                    del temp_param
+                    if spill is not None and spilled is not None:
+                        spill.seal(
+                            target_param_name, meta_sharded_param.shape, target_dtype
+                        )
+            else:
+                # In cases where parts of the model aren't sharded, some parameters will be plain tensors
+                sharded_tensor = full_tensor
+
+            # Important: `cpu_offload` is intended for FSDP-managed parameter movement.
+            # If a parameter is not sharded into a DTensor (i.e., no `device_mesh`), FSDP
+            # will NOT manage it. Offloading it here would leave CPU parameters that
+            # later participate in GPU kernels (e.g., conv/embedding), causing device/dtype
+            # mismatches like "Input type (CUDABFloat16Type) and weight type (CPUBFloat16Type)".
+            #
+            # Therefore:
+            # - For non-FSDP models, keep the historical behavior (allow CPU offload).
+            # - For FSDP models, do NOT offload non-sharded parameters here.
+            if cpu_offload and not is_fsdp_model:
+                sharded_tensor = sharded_tensor.cpu()
         else:
             full_tensor = full_tensor.to(
                 device=checkpoint_load_device, dtype=target_dtype
@@ -1422,7 +1037,27 @@ def load_model_from_full_model_state_dict(
                 sharded_tensor = sharded_tensor.to("cpu")
 
         actual_param = param_dict.get(target_param_name)
-        if actual_param is not None:
+        if stream is not None:
+            if sharded_tensor.shape != meta_sharded_param.shape:
+                raise ValueError(
+                    f"Shape mismatch for {target_param_name}: expected "
+                    f"{tuple(meta_sharded_param.shape)}, got {tuple(sharded_tensor.shape)}"
+                )
+            # Small CPU parameters must not retain whole checkpoint mappings.
+            if (
+                stream.stage_device is not None
+                and stream.stage_device.type == "npu"
+                and not keep_checkpoint_mapping
+                and host_spill is None
+                and sharded_tensor is loaded_tensor
+                and target_param_name not in stream.quantized
+                and reverse_entry[1] is None
+            ):
+                sharded_tensor = sharded_tensor.clone()
+            stream.assign(target_param_name, sharded_tensor, actual_param)
+            del loaded_tensor, full_tensor, sharded_tensor
+            stream.quantize_if_ready(target_param_name)
+        elif actual_param is not None:
             sharded_sd[target_param_name] = _make_param_like(
                 actual_param, sharded_tensor
             )
@@ -1433,29 +1068,144 @@ def load_model_from_full_model_state_dict(
 
     model.reverse_param_names_mapping = reverse_param_names_mapping
 
-    _log_load_diagnostics(
-        non_quantized_dtype_mismatch_counts=non_quantized_dtype_mismatch_counts,
-        non_quantized_dtype_mismatch_examples=non_quantized_dtype_mismatch_examples,
-        quantized_dtype_mismatch_counts=quantized_dtype_mismatch_counts,
-        quantized_dtype_mismatch_examples=quantized_dtype_mismatch_examples,
-        skipped_checkpoint_keys=skipped_checkpoint_keys,
-    )
+    if non_quantized_dtype_mismatch_counts:
+        logger.debug(
+            "Casting checkpoint tensors to target dtype during load: %s",
+            _format_dtype_mismatch_summary(
+                non_quantized_dtype_mismatch_counts,
+                non_quantized_dtype_mismatch_examples,
+            ),
+            main_process_only=True,
+            local_main_process_only=True,
+        )
+
+    if quantized_dtype_mismatch_counts:
+        logger.warning(
+            "Dtype mismatches detected for quantized parameters during load: %s",
+            _format_dtype_mismatch_summary(
+                quantized_dtype_mismatch_counts,
+                quantized_dtype_mismatch_examples,
+            ),
+            main_process_only=True,
+            local_main_process_only=True,
+        )
+
+    if skipped_checkpoint_keys:
+        logger.warning(
+            "Checkpoint keys not loaded (no matching model parameter) %s",
+            (
+                skipped_checkpoint_keys[:20]
+                if len(skipped_checkpoint_keys) > 20
+                else skipped_checkpoint_keys
+            ),
+        )
+        if len(skipped_checkpoint_keys) > 20:
+            logger.warning(
+                "... and %d more skipped keys.",
+                len(skipped_checkpoint_keys) - 20,
+            )
 
     # parameters in nn.Module that doesn't exist in safetensor files
-    unused_keys = set(meta_sd.keys()) - set(sharded_sd.keys())
+    if stream is None:
+        unused_keys = set(meta_sd.keys()) - set(sharded_sd.keys())
+    else:
+        unused_keys = sorted(key for key in meta_sd if not stream.loaded(key))
     if unused_keys:
         logger.warning("Found unloaded parameters in meta state dict: %s", unused_keys)
 
+    # Legacy allowlist for parameter families synthesized after loading.
+    # New formats should declare missing_param_init on the parameter instead.
+    LEGACY_ALLOWED_NEW_PARAM_PATTERNS = [
+        "gate_compress",
+        "wcscales",
+        "wtscale",
+        "input_scale",
+        "weight_scale",
+        "bias",
+        "norm_q",
+        "norm_k",
+        "weight_scale",
+    ]
     for new_param_name in unused_keys:
-        sharded_tensor = _synthesize_missing_param(
-            new_param_name=new_param_name,
-            meta_sharded_param=meta_sd[new_param_name],
-            actual_param=param_dict.get(new_param_name),
-            checkpoint_load_device=checkpoint_load_device,
-            cpu_offload=cpu_offload,
-            is_fsdp_model=is_fsdp_model,
+        if stream is not None and stream.loaded(new_param_name):
+            continue
+        meta_sharded_param = meta_sd.get(new_param_name)
+        meta_sharded_param_dtype = meta_sharded_param.dtype
+        actual_param = param_dict.get(new_param_name)
+        missing_param_init = (
+            getattr(actual_param, "missing_param_init", None)
+            if actual_param is not None
+            else None
         )
-        sharded_sd[new_param_name] = nn.Parameter(sharded_tensor)
+
+        if missing_param_init == "error":
+            raise ValueError(
+                f"Required checkpoint parameter '{new_param_name}' was not loaded. "
+                "This usually indicates a checkpoint/model-arch mismatch or a "
+                "broken weight-name mapping."
+            )
+
+        if missing_param_init is None and not any(
+            pattern in new_param_name for pattern in LEGACY_ALLOWED_NEW_PARAM_PATTERNS
+        ):
+            logger.error(
+                "Unsupported new parameter: %s. Allowed legacy patterns: %s",
+                new_param_name,
+                LEGACY_ALLOWED_NEW_PARAM_PATTERNS,
+            )
+            raise ValueError(
+                f"New parameter '{new_param_name}' is not supported. "
+                "Checkpoint-specific synthesized parameters should either match "
+                f"{LEGACY_ALLOWED_NEW_PARAM_PATTERNS} or declare missing_param_init."
+            )
+
+        if missing_param_init == "ones" or any(
+            p in new_param_name
+            for p in (
+                "wcscales",
+                "wtscale",
+                "input_scale",
+                "weight_scale",
+                "norm_q",
+                "norm_k",
+            )
+        ):
+            init_like = torch.ones_like
+        elif missing_param_init == "zeros" or missing_param_init is None:
+            init_like = torch.zeros_like
+        else:
+            raise ValueError(
+                f"Unsupported missing_param_init={missing_param_init!r} for {new_param_name}"
+            )
+
+        if not hasattr(meta_sharded_param, "device_mesh"):
+            sharded_tensor = init_like(
+                meta_sharded_param,
+                device=checkpoint_load_device,
+                dtype=meta_sharded_param_dtype,
+            )
+            if cpu_offload and not is_fsdp_model:
+                sharded_tensor = sharded_tensor.cpu()
+        else:
+            full_tensor = init_like(
+                meta_sharded_param,
+                device=checkpoint_load_device,
+                dtype=meta_sharded_param_dtype,
+            )
+            sharded_tensor = distribute_tensor(
+                full_tensor,
+                meta_sharded_param.device_mesh,
+                meta_sharded_param.placements,
+            )
+            if cpu_offload:
+                sharded_tensor = sharded_tensor.cpu()
+        if stream is None:
+            sharded_sd[new_param_name] = nn.Parameter(sharded_tensor)
+        else:
+            stream.assign(new_param_name, sharded_tensor, actual_param)
+
+    if stream is not None:
+        return _IncompatibleKeys([], [])
 
     # choose `assign=True` since we cannot call `copy_` on meta tensor
     return model.load_state_dict(sharded_sd, strict=strict, assign=True)

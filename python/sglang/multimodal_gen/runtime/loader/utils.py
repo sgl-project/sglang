@@ -244,6 +244,42 @@ def _fuse_tensors(
     return out
 
 
+def hf_to_custom_state_dict(
+    hf_param_sd: dict[str, torch.Tensor] | Iterator[tuple[str, torch.Tensor]],
+    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
+    valid_target_names: set[str] | None = None,
+    fused_tensor_factory: (
+        Callable[[str, torch.Size, torch.dtype], tuple[torch.Tensor, bool] | None]
+        | None
+    ) = None,
+    *,
+    strict: bool = False,
+) -> tuple[dict[str, torch.Tensor], dict[str, tuple[str, Any, Any]]]:
+    """
+    Converts a Hugging Face parameter state dictionary to a custom parameter state dictionary.
+
+    Args:
+        hf_param_sd (Dict[str, torch.Tensor]): The Hugging Face parameter state dictionary
+        param_names_mapping (Callable[[str], tuple[str, Any, Any]]): A function that maps parameter names from source to target format
+
+    Returns:
+        custom_param_sd (Dict[str, torch.Tensor]): The custom formatted parameter state dict
+        reverse_param_names_mapping (Dict[str, Tuple[str, Any, Any]]): Maps back from custom to hf
+    """
+    custom_param_sd = {}
+    reverse_param_names_mapping = {}
+    for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
+        hf_param_sd,
+        param_names_mapping,
+        valid_target_names=valid_target_names,
+        fused_tensor_factory=fused_tensor_factory,
+        strict=strict,
+    ):
+        custom_param_sd[target_param_name] = full_tensor
+        reverse_param_names_mapping[target_param_name] = reverse_entry
+    return custom_param_sd, reverse_param_names_mapping
+
+
 def iter_hf_to_custom_state_dict(
     hf_param_sd: dict[str, torch.Tensor] | Iterable[tuple[str, torch.Tensor]],
     param_names_mapping: Callable[[str], tuple[str, Any, Any]],
@@ -336,42 +372,6 @@ def iter_hf_to_custom_state_dict(
     # missing parameter in place of a partially supplied model weight.
     if (strict or streaming) and to_merge_params:
         raise ValueError(f"Incomplete checkpoint slices for {sorted(to_merge_params)}")
-
-
-def hf_to_custom_state_dict(
-    hf_param_sd: dict[str, torch.Tensor] | Iterator[tuple[str, torch.Tensor]],
-    param_names_mapping: Callable[[str], tuple[str, Any, Any]],
-    valid_target_names: set[str] | None = None,
-    fused_tensor_factory: (
-        Callable[[str, torch.Size, torch.dtype], tuple[torch.Tensor, bool] | None]
-        | None
-    ) = None,
-    *,
-    strict: bool = False,
-) -> tuple[dict[str, torch.Tensor], dict[str, tuple[str, Any, Any]]]:
-    """
-    Converts a Hugging Face parameter state dictionary to a custom parameter state dictionary.
-
-    Args:
-        hf_param_sd (Dict[str, torch.Tensor]): The Hugging Face parameter state dictionary
-        param_names_mapping (Callable[[str], tuple[str, Any, Any]]): A function that maps parameter names from source to target format
-
-    Returns:
-        custom_param_sd (Dict[str, torch.Tensor]): The custom formatted parameter state dict
-        reverse_param_names_mapping (Dict[str, Tuple[str, Any, Any]]): Maps back from custom to hf
-    """
-    custom_param_sd = {}
-    reverse_param_names_mapping = {}
-    for target_param_name, full_tensor, reverse_entry in iter_hf_to_custom_state_dict(
-        hf_param_sd,
-        param_names_mapping,
-        valid_target_names=valid_target_names,
-        fused_tensor_factory=fused_tensor_factory,
-        strict=strict,
-    ):
-        custom_param_sd[target_param_name] = full_tensor
-        reverse_param_names_mapping[target_param_name] = reverse_entry
-    return custom_param_sd, reverse_param_names_mapping
 
 
 class skip_init_modules:

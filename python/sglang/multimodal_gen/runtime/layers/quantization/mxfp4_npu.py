@@ -18,7 +18,6 @@ calibrated path.
 
 from __future__ import annotations
 
-import logging
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -164,12 +163,6 @@ class NPUMXFP4DiffusionLinearMethod(LinearMethodBase):
         layer.weight = Parameter(qw, requires_grad=False)
         layer.weight_dual_scale = Parameter(w_dual_scale, requires_grad=False)
         layer.weight_scale = Parameter(w_scale, requires_grad=False)
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "MXFP4 %s after quantization: format=%s",
-                layer.prefix,
-                torch_npu.get_npu_format(layer.weight),
-            )
 
     def apply(
         self,
@@ -201,12 +194,6 @@ class NPUMXFP4DiffusionLinearMethod(LinearMethodBase):
         # Arg order: act_quant, weight_quant, act_l0_scale, weight_dual_scale,
         #            act_l1_scale, weight_scale, bias=, output_dtype=
         # NOTE: weight is NOT transposed (unlike MXFP8's npu_quant_matmul).
-        if logger.isEnabledFor(logging.DEBUG):
-            logger.debug(
-                "MXFP4 %s before matmul: format=%s",
-                layer.prefix,
-                torch_npu.get_npu_format(layer.weight),
-            )
         output = npu_matmul_ops.dual_level_quant_matmul(
             qx,
             layer.weight,
