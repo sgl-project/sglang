@@ -9,7 +9,7 @@ from sglang.srt.layers.clippable_linear import (
     ClippableQKVParallelLinear,
     ClippableRowParallelLinear,
 )
-from sglang.srt.models.gemma4_vision import Gemma4VisionEncoderLayer
+from sglang.srt.models.gemma_common.gemma4_vision import Gemma4VisionEncoderLayer
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
