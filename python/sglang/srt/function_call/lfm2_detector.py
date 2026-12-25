@@ -21,7 +21,6 @@ import ast
 import json
 import keyword as _python_keyword
 import logging
-import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from sglang.srt.entrypoints.openai.protocol import Tool
@@ -757,6 +756,36 @@ class Lfm2Detector(BaseFormatDetector):
 
         return []
 
+    def _find_eot_token(self, text: str, start: int) -> int:
+        """Find the first eot_token at or after start outside any quoted string."""
+        quote: Optional[str] = None
+        i = start
+        length = len(text)
+        while i < length:
+            ch = text[i]
+            if quote is not None:
+                if ch == "\\" and i + 1 < length:
+                    i += 2
+                    continue
+                if text.startswith(quote, i):
+                    i += len(quote)
+                    quote = None
+                    continue
+                i += 1
+                continue
+            if text.startswith(self.eot_token, i):
+                return i
+            if ch in ("'", '"'):
+                if text.startswith(ch * 3, i):
+                    quote = ch * 3
+                    i += 3
+                else:
+                    quote = ch
+                    i += 1
+                continue
+            i += 1
+        return -1
+
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         """
         One-time parsing: Detects and parses tool calls in the provided text.
@@ -764,17 +793,29 @@ class Lfm2Detector(BaseFormatDetector):
         idx = text.find(self.bot_token)
         normal_text = text[:idx].strip() if idx != -1 else text
 
-        if self.bot_token not in text:
+        if idx == -1:
             return StreamingParseResult(normal_text=normal_text, calls=[])
 
-        # Find all <|tool_call_start|>...<|tool_call_end|> blocks
-        pattern = rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}"
-        match_result_list = re.findall(pattern, text, re.DOTALL)
-
+        # Find all <|tool_call_start|>...<|tool_call_end|> blocks without
+        # splitting on <|tool_call_end|> inside quoted string arguments.
         calls = []
-        for match_result in match_result_list:
+        pos = idx
+        while pos != -1:
+            body_start = pos + len(self.bot_token)
+            eot_pos = self._find_eot_token(text, body_start)
+            if eot_pos == -1:
+                # Fall back to raw marker lookup before the next block when an
+                # unbalanced nested quote leaves the string scanner open so
+                # downstream recovery / partial-block splitting can still run.
+                next_bot = text.find(self.bot_token, body_start)
+                search_end = next_bot if next_bot != -1 else len(text)
+                eot_pos = text.rfind(self.eot_token, body_start, search_end)
+            if eot_pos == -1:
+                break
+            match_result = text[body_start:eot_pos]
             parsed_calls = self._parse_tool_calls_content(match_result, tools)
             calls.extend(parsed_calls)
+            pos = text.find(self.bot_token, eot_pos + len(self.eot_token))
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
@@ -819,8 +860,8 @@ class Lfm2Detector(BaseFormatDetector):
         # We have bot_token - extract any normal text before it
         normal_text_before = self._buffer[:bot_pos] if bot_pos > 0 else ""
 
-        # Look for the end token
-        eot_pos = self._buffer.find(self.eot_token, bot_pos + len(self.bot_token))
+        # Look for the end token outside quoted string literals
+        eot_pos = self._find_eot_token(self._buffer, bot_pos + len(self.bot_token))
 
         if eot_pos == -1:
             # No end token yet - keep buffering but emit normal text
