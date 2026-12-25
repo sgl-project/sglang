@@ -13,7 +13,7 @@ from sglang.test.kl_multiturn_utils import (
 )
 from sglang.test.server_fixtures.dsa_mtp_fixture import DsaMtpServerBase
 
-register_amd_ci(est_time=600, suite="stage-c-test-large-8-gpu-amd-mi35x")
+register_amd_ci(est_time=600, suite="base-c-test-large-8-gpu-amd-mi35x")
 
 GLM52_MODEL_PATH = os.environ.get("GLM52_MODEL_PATH", "amd/GLM-5.2-MXFP4")
 DCP_SIZE = 4
@@ -76,6 +76,9 @@ class TestGLM52MXFP4DCP4MTPHiCacheEvicted(TestGLM52MXFP4DCP4MTPHiCache):
         "--hicache-write-policy",
         "write_through",
     ]
+    # The pool holds 16384 tokens (4096 rows x DCP4); a request needing more is
+    # rejected, so leave room for the few-shot prompt.
+    gsm8k_max_new_tokens = 9000
 
     def _generate(self, input_ids):
         response = requests.post(

@@ -52,13 +52,13 @@ Use SP when sequence length or video shape makes the DiT forward pass the bottle
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--ulysses-degree</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--ulysses-degree"}</code></td>
       <td style={{padding: "9px 12px"}}>All-to-all before and after attention</td>
       <td style={{padding: "9px 12px"}}>Full sequence with a shard of the attention heads during attention</td>
       <td style={{padding: "9px 12px"}}>Attention head divisibility must match the Ulysses degree</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--kv-gather-degree</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--kv-gather-degree"}</code></td>
       <td style={{padding: "9px 12px"}}>All-gather K and V; Q and output remain sequence-sharded</td>
       <td style={{padding: "9px 12px"}}>Replicates full K and V within the SP group</td>
       <td style={{padding: "9px 12px"}}>Non-causal attention; no Ulysses or ring degree; no legacy varlen or video sparse attention</td>
@@ -231,19 +231,19 @@ sglang serve \
   </thead>
   <tbody>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--sp-degree 1</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--sp-degree 1"}</code></td>
       <td style={{padding: "9px 12px"}}>Single-GPU or no sequence splitting</td>
       <td style={{padding: "9px 12px"}}>Use this as the baseline.</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--ulysses-degree N</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--ulysses-degree N"}</code></td>
       <td style={{padding: "9px 12px"}}>Ulysses-only sequence parallelism</td>
-      <td style={{padding: "9px 12px"}}>When ring parallelism is not needed, keep <code>--ring-degree 1</code>.</td>
+      <td style={{padding: "9px 12px"}}>When ring parallelism is not needed, keep <code>{"--ring-degree 1"}</code>.</td>
     </tr>
     <tr>
-      <td style={{padding: "9px 12px"}}><code>--ring-degree N</code></td>
+      <td style={{padding: "9px 12px"}}><code>{"--ring-degree N"}</code></td>
       <td style={{padding: "9px 12px"}}>Ring-based sequence splitting over long sequences</td>
-      <td style={{padding: "9px 12px"}}>Keep <code>--sp-degree</code> equal to <code>ulysses_degree * ring_degree</code>.</td>
+      <td style={{padding: "9px 12px"}}>Keep <code>{"--sp-degree"}</code> equal to <code>ulysses_degree * ring_degree</code>.</td>
     </tr>
   </tbody>
 </table>
@@ -299,9 +299,9 @@ sglang serve \
   --port 30010
 ```
 
-`--encoder-parallel replicate` is required for cross-node deployments today:
-the `auto` fold decision is not yet node-boundary aware and will try to fold
-the text encoder across nodes, which crashes reference-conditioned encoders.
+`--encoder-parallel replicate` keeps the text encoder replicated on every rank.
+It is optional here: `auto` already stays replicated when the SP group spans
+nodes, and the flag only makes that choice explicit.
 See [Encoder Parallelism](/docs/sglang-diffusion/encoder_parallel).
 
 <Warning>

@@ -12,7 +12,7 @@ from sglang.test.server_fixtures.disaggregation_fixture import (
 )
 from sglang.test.test_utils import try_cached_model
 
-register_cuda_ci(est_time=1800, stage="extra-b", runner_config="8-gpu-b300")
+register_cuda_ci(est_time=1450, stage="extra-b", runner_config="8-gpu-b300")
 
 COMMON_ARGS = [
     "--dsa-prefill-backend",
@@ -41,31 +41,13 @@ COMMON_ARGS = [
 ]
 
 
-class TestGlm53CpBcgDflashPD(PDDisaggregationServerBase, GSM8KMixin):
-    gsm8k_score_threshold = 0.96
-    gsm8k_num_examples = 1319
-    gsm8k_num_threads = 256
-    gsm8k_backend = "sgl_eval"
-    gsm8k_thinking = True
-    gsm8k_max_tokens = 8192
-    gsm8k_temperature = 1.0
-    gsm8k_top_p = 0.95
+class Glm53CpBcgPDMixin:
+    """CP4/BCG prefill -> TP4 decode launch and its padding and prefix replay checks."""
 
     prefill_tp_size = 4
     decode_tp_size = 4
     decode_base_gpu_id = 4
     lb_request_timeout_secs = 7200
-
-    @classmethod
-    def speculative_args(cls):
-        return [
-            "--speculative-algorithm",
-            "DFLASH",
-            "--speculative-draft-attention-backend",
-            "fa4",
-            "--speculative-draft-model-path",
-            try_cached_model("incoai/GLM-5.3-Flash-DFlash2"),
-        ]
 
     @classmethod
     def setUpClass(cls):
@@ -197,7 +179,29 @@ class TestGlm53CpBcgDflashPD(PDDisaggregationServerBase, GSM8KMixin):
         )
 
 
-class TestGlm53CpBcgMtpPD(TestGlm53CpBcgDflashPD):
+class TestGlm53CpBcgDflashPD(Glm53CpBcgPDMixin, PDDisaggregationServerBase, GSM8KMixin):
+    gsm8k_score_threshold = 0.96
+    gsm8k_num_examples = 1319
+    gsm8k_num_threads = 256
+    gsm8k_backend = "sgl_eval"
+    gsm8k_thinking = True
+    gsm8k_max_tokens = 8192
+    gsm8k_temperature = 1.0
+    gsm8k_top_p = 0.95
+
+    @classmethod
+    def speculative_args(cls):
+        return [
+            "--speculative-algorithm",
+            "DFLASH",
+            "--speculative-draft-attention-backend",
+            "fa4",
+            "--speculative-draft-model-path",
+            try_cached_model("incoai/GLM-5.3-Flash-DFlash2"),
+        ]
+
+
+class TestGlm53CpBcgMtpPD(Glm53CpBcgPDMixin, PDDisaggregationServerBase):
     """Native MTP: the CP prefill runs the draft extend and hands decode its seed."""
 
     @classmethod
