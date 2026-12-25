@@ -314,15 +314,12 @@ class Glm4MoeDetector(BaseFormatDetector):
         r"\A(?:(?!<tool_call>).)*<tool_call>(.*?)(?:\\n|\n)(.*?)(</tool_call>|$)",
         re.DOTALL,
     )
-    _TOOL_CALL_END_PATTERN = re.compile(r"</tool_call>|$")
+    _ARG_OR_CALL_END_PATTERN = re.compile(r"<arg_value>|</tool_call>")
 
     def __init__(self):
         super().__init__()
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
-        # An unclosed trailing call matches the second branch and yields "" (skipped
-        # by the caller), so findall does not rescan the tail from every opener.
-        self.func_call_regex = r"(<tool_call>.*?</tool_call>)|<tool_call>.*"
         # Each split call starts at its opener, and a later opener sees a subset of
         # the text, so anchoring keeps a failed search from rescanning per opener.
         self.func_detail_regex = re.compile(
@@ -339,8 +336,32 @@ class Glm4MoeDetector(BaseFormatDetector):
         self._end_scan_pos = 0
         self._reset_streaming_state()
 
+    def _scan_call_end(
+        self, text: str, pos: int, in_value: bool
+    ) -> Tuple[int, bool, bool]:
+        """Return the closing tag offset or a resume position for the next chunk."""
+        while True:
+            if in_value:
+                end = text.find(_ARG_VALUE_END_TAG, pos)
+                if end == -1:
+                    return (
+                        max(pos, len(text) - len(_ARG_VALUE_END_TAG) + 1),
+                        True,
+                        False,
+                    )
+                pos = end + len(_ARG_VALUE_END_TAG)
+                in_value = False
+            tag = self._ARG_OR_CALL_END_PATTERN.search(text, pos)
+            if tag is None:
+                # Keep a partial <arg_value> or </tool_call> across chunks.
+                return max(pos, len(text) - len(self.eot_token) + 1), False, False
+            if tag.group() == self.eot_token:
+                return tag.start(), False, True
+            pos = tag.end()
+            in_value = True
+
     def _match_tool_call(self, text: str) -> Optional[Tuple[str, str, str, int]]:
-        """Same groups 1-3 and end(3) as `_STREAMING_PARTIAL_PATTERN.search(text)`.
+        """Match the call without treating a closing tag in a value as markup.
 
         While the call is open, text only grows at the end, so the name and args
         start stay put and only the new tail needs scanning for the closer.
@@ -352,13 +373,21 @@ class Glm4MoeDetector(BaseFormatDetector):
                 return None
             self._open_call = match.group(1), match.start(2)
             self._end_scan_pos = match.start(2)
+            self._in_arg_value = False
         func_name_raw, args_start = self._open_call
-        end = self._TOOL_CALL_END_PATTERN.search(text, self._end_scan_pos)
-        if end.group():
-            self._open_call = None
-        else:
-            self._end_scan_pos = max(args_start, len(text) - len(self.eot_token) + 1)
-        return func_name_raw, text[args_start : end.start()], end.group(), end.end()
+        self._end_scan_pos, self._in_arg_value, closed = self._scan_call_end(
+            text, self._end_scan_pos, self._in_arg_value
+        )
+        if not closed:
+            return func_name_raw, text[args_start:], "", len(text)
+        self._open_call = None
+        end = self._end_scan_pos
+        return (
+            func_name_raw,
+            text[args_start:end],
+            self.eot_token,
+            end + len(self.eot_token),
+        )
 
     def _reset_streaming_state(self) -> None:
         """Reset the streaming state machine for a new tool call."""
@@ -389,10 +418,17 @@ class Glm4MoeDetector(BaseFormatDetector):
         normal_text = text[:idx].strip() if idx != -1 else text
         if self.bot_token not in text:
             return StreamingParseResult(normal_text=normal_text, calls=[])
-        match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
         calls = []
         try:
-            for match_result in match_result_list:
+            while idx != -1:
+                end, _, closed = self._scan_call_end(
+                    text, idx + len(self.bot_token), False
+                )
+                if not closed:
+                    break
+                end += len(self.eot_token)
+                match_result = text[idx:end]
+                idx = text.find(self.bot_token, end)
                 # Get function name
                 func_detail = self.func_detail_regex.search(match_result)
                 if func_detail is None:

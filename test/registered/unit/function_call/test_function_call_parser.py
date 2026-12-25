@@ -2763,6 +2763,25 @@ class TestGlm4MoeDetector(CustomTestCase):
             tool_calls[1]["parameters"], '{"city": "Shanghai", "date": "2024-06-28"}'
         )
 
+    def test_call_end_tag_inside_string_argument(self):
+        """A literal closing tag in a value must not drop it or the next argument."""
+        text = (
+            "<tool_call>get_weather\n"
+            "<arg_key>city</arg_key><arg_value>a </tool_call> b</arg_value>\n"
+            "<arg_key>date</arg_key><arg_value>2024-06-27</arg_value>\n"
+            "</tool_call>"
+        )
+        expected = {"city": "a </tool_call> b", "date": "2024-06-27"}
+        result = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual(len(result.calls), 1)
+        self.assertEqual(json.loads(result.calls[0].parameters), expected)
+
+        calls = _collect_tool_list(
+            self.detector, self.tools, list(text), skip_unindexed=True
+        )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(json.loads(calls[0]["parameters"]), expected)
+
     def test_streaming_long_argument_is_not_rescanned(self):
         from unittest.mock import patch
 
