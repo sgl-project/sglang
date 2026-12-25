@@ -185,6 +185,11 @@ def get_pipeline_class_name(extra_argv):
         elif any(arg.startswith(f"{flag}=") for flag in pipeline_flags):
             return arg.split("=", 1)[1]
 
+    config = try_get_cli_config(extra_argv)
+    return config.get("pipeline_class_name") or config.get("pipeline")
+
+
+def try_get_cli_config(extra_argv) -> dict:
     config_path = None
     for i, arg in enumerate(extra_argv):
         if arg == "--config" and i + 1 < len(extra_argv):
@@ -195,7 +200,7 @@ def get_pipeline_class_name(extra_argv):
             break
     if config_path:
         try:
-            with open(config_path) as f:
+            with open(config_path, encoding="utf-8") as f:
                 if config_path.endswith(".json"):
                     config = json.load(f)
                 elif config_path.endswith((".yaml", ".yml")):
@@ -203,14 +208,12 @@ def get_pipeline_class_name(extra_argv):
 
                     config = yaml.safe_load(f)
                 else:
-                    return None
+                    return {}
             if isinstance(config, dict):
-                return config.get("pipeline_class_name") or config.get("pipeline")
+                return config
         except (ImportError, OSError, ValueError) as exc:
-            logger.debug(
-                "Failed to pre-parse pipeline class from %s: %s", config_path, exc
-            )
-    return None
+            logger.debug("Failed to pre-parse config from %s: %s", config_path, exc)
+    return {}
 
 
 @lru_cache(maxsize=1)
