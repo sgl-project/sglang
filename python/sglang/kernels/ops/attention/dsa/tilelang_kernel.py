@@ -1368,14 +1368,15 @@ def tilelang_sparse_fwd(
             and tail_dim == 64
             and num_heads > 32
         ):
-            # SM10x has no wgmma, so the QK gemm of a 64-head tile lowers to
-            # mma.sync with two warps across the KV columns. Its softmax row max
-            # and row sum then cross warps and each gets a 512-byte shared
-            # workspace: 231680 bytes of dynamic shared memory at 64-row KV tiles
-            # (229632 on SM90), above the 231424 the kernel can use. 32-row KV
-            # tiles fit; up to 32 heads the default fits and is faster.
-            kernel = kernel_factory(
-                num_heads, d_v, tail_dim, topk, sm_scale=sm_scale, block_I=32
+            # SM10x has no wgmma, so a 64-head tile with 64-row KV tiles needs 231680
+            # bytes of shared memory, above the 231424 it can use; 32-row tiles fit.
+            kernel = sparse_attention_fwd_kernel_v2(
+                num_heads,
+                d_v,
+                tail_dim,
+                topk,
+                sm_scale=sm_scale,
+                block_I=32,
             )
         elif (
             _is_sm90
