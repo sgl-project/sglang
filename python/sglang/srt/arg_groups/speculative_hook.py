@@ -651,9 +651,10 @@ def _handle_flash_dfly(server_args: ServerArgs) -> None:
 def _handle_uno(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
 
-    is_xpu = cfg.device == "xpu"
-    if not (cfg.device.startswith("cuda") or is_xpu):
-        raise ValueError("UNO only supports CUDA and XPU.")
+    if not (cfg.device.startswith("cuda") or cfg.device in ("cpu", "xpu")):
+        raise ValueError("UNO only supports CUDA, XPU and CPU.")
+    _validate_block_speculation_on_cpu(server_args, "UNO")
+    _disable_overlap_schedule_for_cpu(server_args)
     if cfg.speculative_draft_model_path is not None:
         raise ValueError(
             "UNO reuses the target model and does not accept "
@@ -810,7 +811,9 @@ def _handle_uno(server_args: ServerArgs) -> None:
         )
 
     prefill_backend, decode_backend = attention_backends_of(resolved_view(server_args))
-    supported_backends = ("intel_xpu", "triton") if is_xpu else ("fa3",)
+    supported_backends = {"cpu": ("intel_amx",), "xpu": ("intel_xpu", "triton")}.get(
+        cfg.device, ("fa3",)
+    )
     if prefill_backend != decode_backend or decode_backend not in supported_backends:
         raise ValueError(
             "UNO requires the same attention backend for prefill and decode, "
