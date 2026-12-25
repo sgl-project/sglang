@@ -65,7 +65,7 @@ see [Ascend NPU Reference — Hardware](/docs/hardware-platforms/ascend-npus/ref
 Reserve at least **30 GB** of free disk space for the Docker image in addition to the space required for the model weights.
 </Warning>
 
-The following example uses the `cann9.2.0-950-B050` image for the 950PR Series.
+The following example uses the `cann9.2.0-950-glm54` image for 950PR and 950DT.
 For details, see [Docker image versions](/docs/hardware-platforms/ascend-npus/faq#8-docker-image-versions-stable-release-vs-daily-build).
 
 Install [Ascend Docker Runtime](/docs/hardware-platforms/ascend-npus/getting-started/installation#install-ascend-docker-runtime)
@@ -81,7 +81,7 @@ on each host. The following commands select all eight NPUs and mount the model d
 NAME=sglang-glm54
 WEIGHTS='/path/to/GLM-5.4'
 SGLANG_ROOT='/path/to/sglang'
-IMAGE=swr.cn-southwest-2.myhuaweicloud.com/base_image/dockerhub/lmsysorg/sglang:cann9.2.0-950-B050
+IMAGE=quay.io/ascend/sglang:cann9.2.0-950-glm54
 
 # Pull the image.
 docker pull "$IMAGE"
