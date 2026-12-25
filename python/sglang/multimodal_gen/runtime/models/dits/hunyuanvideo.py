@@ -6,13 +6,14 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-
+import torch.nn.functional as F
 from sglang.kernels.ops.diffusion import (
     FUSED_LINEAR_GELU,
     HUNYUAN_QKNORM,
     BitExactFusionGate,
     can_use_linear_gelu,
     fused_linear_gelu_tanh,
+    hunyuan_qkv_qknorm_rope_pack,
     hunyuan_qkv_rope_pack,
     tensors_equal,
     try_hunyuan_qknorm,
@@ -54,7 +55,9 @@ from sglang.multimodal_gen.runtime.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
+from sglang.multimodal_gen.runtime.layers.lora.linear import BaseLayerWithLoRA
 from sglang.multimodal_gen.runtime.layers.mlp import MLP
 from sglang.multimodal_gen.runtime.layers.quantization.configs.base_config import (
     QuantizationConfig,
@@ -105,6 +108,77 @@ def _hunyuan_qknorm(
     if fused is not None:
         return fused
     return q_norm(q.contiguous()).to(q), k_norm(k.contiguous()).to(k)
+
+
+def _try_hunyuan_qknorm_rope_pack(
+    site: nn.Module,
+    img_q: torch.Tensor,
+    img_k: torch.Tensor,
+    img_v: torch.Tensor,
+    txt_q: torch.Tensor,
+    txt_k: torch.Tensor,
+    txt_v: torch.Tensor,
+    img_q_norm: RMSNorm,
+    img_k_norm: RMSNorm,
+    txt_q_norm: RMSNorm,
+    txt_k_norm: RMSNorm,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Fuse Q/K per-head RMSNorm, image RoPE, and QKV pack under HUNYUAN_QKNORM."""
+    eps = img_q_norm.variance_epsilon
+    if not (
+        HUNYUAN_QKNORM.is_enabled(site)
+        and not torch.compiler.is_compiling()
+        and img_q.is_cuda
+        and img_q.dtype == torch.bfloat16
+        and img_q.shape[-1] <= 128
+        and img_q.shape[-1] % 2 == 0
+        and img_q.shape[1] + txt_q.shape[1] > 0
+        and img_k_norm.variance_epsilon == eps
+        and txt_q_norm.variance_epsilon == eps
+        and txt_k_norm.variance_epsilon == eps
+        and all(
+            t.is_cuda and t.dtype == torch.bfloat16 and t.stride(-1) == 1
+            for t in (img_q, img_k, img_v, txt_q, txt_k, txt_v)
+        )
+        and all(
+            w.is_cuda
+            and w.dtype in (torch.bfloat16, torch.float32)
+            and w.stride(0) == 1
+            for w in (
+                img_q_norm.weight,
+                img_k_norm.weight,
+                txt_q_norm.weight,
+                txt_k_norm.weight,
+            )
+        )
+    ):
+        return None
+    if img_q.shape[1] > 0 and not (
+        cos.is_cuda
+        and sin.is_cuda
+        and cos.stride(-1) == 1
+        and sin.stride(-1) == 1
+        and cos.device == img_q.device
+        and sin.device == img_q.device
+    ):
+        return None
+    return hunyuan_qkv_qknorm_rope_pack(
+        img_q,
+        img_k,
+        img_v,
+        txt_q,
+        txt_k,
+        txt_v,
+        img_q_norm.weight,
+        img_k_norm.weight,
+        txt_q_norm.weight,
+        txt_k_norm.weight,
+        cos,
+        sin,
+        eps=eps,
+    )
 
 
 class HunyuanMLP(MLP):
@@ -244,6 +318,9 @@ class MMDoubleStreamBlock(nn.Module):
         self.img_attn_norm = LayerNormScaleShift(
             hidden_size, elementwise_affine=False, dtype=dtype
         )
+        self.img_prev_residual_attn_norm = ScaleResidualLayerNormScaleShift(
+            hidden_size, elementwise_affine=False, dtype=dtype
+        )
         self.img_attn_residual_mlp_norm = ScaleResidualLayerNormScaleShift(
             hidden_size, elementwise_affine=False, dtype=dtype
         )
@@ -295,6 +372,9 @@ class MMDoubleStreamBlock(nn.Module):
         self.txt_attn_norm = LayerNormScaleShift(
             hidden_size, elementwise_affine=False, dtype=dtype
         )
+        self.txt_prev_residual_attn_norm = ScaleResidualLayerNormScaleShift(
+            hidden_size, elementwise_affine=False, dtype=dtype
+        )
         self.txt_attn_residual_mlp_norm = ScaleResidualLayerNormScaleShift(
             hidden_size, elementwise_affine=False, dtype=dtype
         )
@@ -344,25 +424,73 @@ class MMDoubleStreamBlock(nn.Module):
         )
         HUNYUAN_QKNORM.mark(self)
 
+    @property
+    def chains_residual(self) -> bool:
+        """Whether the MLP residual (MulAdd) and next attn_norm fuse bit-identically."""
+        hidden_size = self.img_attn_norm.norm.normalized_shape[0]
+        return (
+            hidden_size % 256 == 0
+            and hidden_size <= 8192
+            and all(
+                op._forward_method == op.forward_cuda
+                for op in (
+                    self.img_mlp_residual,
+                    self.img_attn_norm,
+                    self.img_prev_residual_attn_norm,
+                    self.txt_mlp_residual,
+                    self.txt_attn_norm,
+                    self.txt_prev_residual_attn_norm,
+                )
+            )
+        )
+
+    def _empty_stream_qkv(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch_size, _, hidden_size = x.shape
+        device_type = x.device.type
+        empty = x.new_empty(
+            batch_size,
+            0,
+            self.local_num_attention_heads,
+            hidden_size // self.num_attention_heads,
+            dtype=(
+                torch.get_autocast_dtype(device_type)
+                if torch.is_autocast_enabled(device_type)
+                else x.dtype
+            ),
+        )
+        return empty, empty, empty
+
+    def _stream_qkv_raw(
+        self,
+        x: torch.Tensor,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        attn_norm: LayerNormScaleShift,
+        prev_residual_norm: ScaleResidualLayerNormScaleShift,
+        attn_qkv: MergedColumnParallelLinear,
+        pending_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Raw (pre-QKNorm) Q, K, V and updated residual stream for one stream."""
+        batch_size, seq_len, _ = x.shape
+        if seq_len == 0:
+            q, k, v = self._empty_stream_qkv(x)
+            return q, k, v, x
+        if pending_residual is not None:
+            prev_out, prev_gate = pending_residual
+            x_norm, x = prev_residual_norm(x, prev_out, prev_gate, shift, scale)
+        else:
+            x_norm = attn_norm(x, shift, scale)
+        qkv, _ = attn_qkv(x_norm)
+        qkv = qkv.view(batch_size, seq_len, 3, self.local_num_attention_heads, -1)
+        return qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2], x
+
     def _stream_qkv(self, x, shift, scale, attn_norm, attn_qkv, q_norm, k_norm):
         """Q, K, V of one stream; a sequence-parallel rank may hold no rows of it."""
-        batch_size, seq_len, hidden_size = x.shape
+        batch_size, seq_len, _ = x.shape
         if seq_len == 0:
-            # in the projection's output dtype: concatenating a wider empty
-            # tensor would promote the other stream, and SP ranks would diverge
-            device_type = x.device.type
-            empty = x.new_empty(
-                batch_size,
-                0,
-                self.local_num_attention_heads,
-                hidden_size // self.num_attention_heads,
-                dtype=(
-                    torch.get_autocast_dtype(device_type)
-                    if torch.is_autocast_enabled(device_type)
-                    else x.dtype
-                ),
-            )
-            return empty, empty, empty
+            return MMDoubleStreamBlock._empty_stream_qkv(self, x)
         qkv, _ = attn_qkv(attn_norm(x, shift, scale))
         qkv = qkv.view(batch_size, seq_len, 3, self.local_num_attention_heads, -1)
         q, k = _hunyuan_qknorm(self, qkv[:, :, 0], qkv[:, :, 1], q_norm, k_norm)
@@ -380,15 +508,19 @@ class MMDoubleStreamBlock(nn.Module):
         residual_mlp_norm,
         mlp,
         mlp_residual,
+        defer_residual: bool = False,
     ):
         """Attention projection, gated residual and MLP of one stream."""
         if x.shape[1] == 0:
-            return x
+            return (x, None) if defer_residual else x
         attn_out, _ = attn_proj(attn.reshape(*x.shape[:2], -1))
         mlp_input, residual = residual_mlp_norm(
             x, attn_out, attn_gate, mlp_shift, mlp_scale
         )
-        return mlp_residual(mlp(mlp_input), mlp_gate, residual)
+        mlp_out = mlp(mlp_input)
+        if defer_residual:
+            return residual, (mlp_out, mlp_gate)
+        return mlp_residual(mlp_out, mlp_gate, residual)
 
     def forward(
         self,
@@ -399,7 +531,18 @@ class MMDoubleStreamBlock(nn.Module):
         txt_is_sharded: bool = False,
         seq_lens: list[int] | None = None,
         joint_attn_kwargs: dict | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        pending_img_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
+        pending_txt_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
+        defer_residual: bool = False,
+    ) -> (
+        tuple[torch.Tensor, torch.Tensor]
+        | tuple[
+            torch.Tensor,
+            torch.Tensor,
+            tuple[torch.Tensor, torch.Tensor] | None,
+            tuple[torch.Tensor, torch.Tensor] | None,
+        ]
+    ):
         # Process modulation vectors
         img_mod_outputs = self.img_mod(vec)
         (
@@ -421,28 +564,68 @@ class MMDoubleStreamBlock(nn.Module):
             txt_mlp_gate,
         ) = torch.chunk(txt_mod_outputs, 6, dim=-1)
 
-        img_q, img_k, img_v = self._stream_qkv(
+        img_q_raw, img_k_raw, img_v, img = self._stream_qkv_raw(
             img,
             img_attn_shift,
             img_attn_scale,
             self.img_attn_norm,
+            self.img_prev_residual_attn_norm,
             self.img_attn_qkv,
-            self.img_attn_q_norm,
-            self.img_attn_k_norm,
+            pending_residual=pending_img_residual,
         )
-        txt_q, txt_k, txt_v = self._stream_qkv(
+        txt_q_raw, txt_k_raw, txt_v, txt = self._stream_qkv_raw(
             txt,
             txt_attn_shift,
             txt_attn_scale,
             self.txt_attn_norm,
+            self.txt_prev_residual_attn_norm,
             self.txt_attn_qkv,
-            self.txt_attn_q_norm,
-            self.txt_attn_k_norm,
+            pending_residual=pending_txt_residual,
         )
         image_seq_len, text_seq_len = img.shape[1], txt.shape[1]
 
         cos, sin = freqs_cis
-        q, k, v = _hunyuan_pack_qkv(img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin)
+        packed = _try_hunyuan_qknorm_rope_pack(
+            self,
+            img_q_raw,
+            img_k_raw,
+            img_v,
+            txt_q_raw,
+            txt_k_raw,
+            txt_v,
+            self.img_attn_q_norm,
+            self.img_attn_k_norm,
+            self.txt_attn_q_norm,
+            self.txt_attn_k_norm,
+            cos,
+            sin,
+        )
+        if packed is not None:
+            q, k, v = packed
+        else:
+            if image_seq_len > 0:
+                img_q, img_k = _hunyuan_qknorm(
+                    self,
+                    img_q_raw,
+                    img_k_raw,
+                    self.img_attn_q_norm,
+                    self.img_attn_k_norm,
+                )
+            else:
+                img_q, img_k = img_q_raw, img_k_raw
+            if text_seq_len > 0:
+                txt_q, txt_k = _hunyuan_qknorm(
+                    self,
+                    txt_q_raw,
+                    txt_k_raw,
+                    self.txt_attn_q_norm,
+                    self.txt_attn_k_norm,
+                )
+            else:
+                txt_q, txt_k = txt_q_raw, txt_k_raw
+            q, k, v = _hunyuan_pack_qkv(
+                img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+            )
 
         # Run distributed attention
         if joint_attn_kwargs is not None:
@@ -463,7 +646,7 @@ class MMDoubleStreamBlock(nn.Module):
                 num_replicated_suffix=text_seq_len,
             )
         img_attn, txt_attn = attn.split([image_seq_len, text_seq_len], dim=1)
-        img = self._stream_out(
+        img_res = self._stream_out(
             img,
             img_attn,
             img_attn_gate,
@@ -474,8 +657,9 @@ class MMDoubleStreamBlock(nn.Module):
             self.img_attn_residual_mlp_norm,
             self.img_mlp,
             self.img_mlp_residual,
+            defer_residual=defer_residual,
         )
-        txt = self._stream_out(
+        txt_res = self._stream_out(
             txt,
             txt_attn,
             txt_attn_gate,
@@ -486,9 +670,14 @@ class MMDoubleStreamBlock(nn.Module):
             self.txt_attn_residual_mlp_norm,
             self.txt_mlp,
             self.txt_mlp_residual,
+            defer_residual=defer_residual,
         )
+        if defer_residual:
+            img_out, next_img_pending = img_res
+            txt_out, next_txt_pending = txt_res
+            return img_out, txt_out, next_img_pending, next_txt_pending
 
-        return img, txt
+        return img_res, txt_res
 
 
 class MMSingleStreamBlock(nn.Module):
@@ -557,6 +746,12 @@ class MMSingleStreamBlock(nn.Module):
             elementwise_affine=False,
             dtype=dtype,
         )
+        self.prev_residual_input_norm = ScaleResidualLayerNormScaleShift(
+            hidden_size,
+            eps=1e-6,
+            elementwise_affine=False,
+            dtype=dtype,
+        )
         self.output_residual = MulAdd()
 
         # Activation function
@@ -580,6 +775,67 @@ class MMSingleStreamBlock(nn.Module):
             prefix=f"{attn_prefix}.attn",
         )
         HUNYUAN_QKNORM.mark(self)
+        FUSED_LINEAR_GELU.mark(self, "linear1")
+
+    @property
+    def chains_residual(self) -> bool:
+        """Whether output_residual and next input_norm_scale_shift fuse bit-identically."""
+        return (
+            self.hidden_size % 256 == 0
+            and self.hidden_size <= 8192
+            and all(
+                op._forward_method == op.forward_cuda
+                for op in (
+                    self.output_residual,
+                    self.input_norm_scale_shift,
+                    self.prev_residual_input_norm,
+                )
+            )
+        )
+
+    def _can_use_split_linear_path(self, x_mod: torch.Tensor) -> bool:
+        """Whether split linear1 (qkv + cublasLt gelubias) and split linear2 addmm apply."""
+        if not (
+            FUSED_LINEAR_GELU.is_enabled(self)
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and x_mod.numel() > 0
+            and can_use_linear_gelu(self.linear1, x_mod)
+        ):
+            return False
+        l1 = self.linear1
+        l2 = self.linear2
+        if getattr(l1, "skip_bias_add", False) or getattr(l1, "gather_output", False):
+            return False
+        if isinstance(l2, BaseLayerWithLoRA) and l2.lora_active:
+            return False
+        if (
+            type(getattr(l2, "quant_method", None)) is not UnquantizedLinearMethod
+            or getattr(l2, "skip_bias_add", False)
+            or not getattr(l2, "input_is_parallel", False)
+        ):
+            return False
+        w1 = getattr(l1, "weight", None)
+        b1 = getattr(l1, "bias", None)
+        w2 = getattr(l2, "weight", None)
+        b2 = getattr(l2, "bias", None)
+        local_attn_dim = self.local_num_attention_heads * self.head_dim
+        local_qkv_dim = 3 * local_attn_dim
+        if (
+            w1 is None
+            or b1 is None
+            or w2 is None
+            or not w2.is_cuda
+            or w1.ndim != 2
+            or w2.ndim != 2
+            or w1.shape[0] != local_qkv_dim + self.local_mlp_hidden_dim
+            or w1.shape[1] != x_mod.shape[-1]
+            or b1.shape[0] != w1.shape[0]
+            or w2.dtype != x_mod.dtype
+            or w2.shape[1] != local_attn_dim + self.local_mlp_hidden_dim
+        ):
+            return False
+        return b2 is None or (b2.is_cuda and b2.dtype == x_mod.dtype)
 
     def forward(
         self,
@@ -589,38 +845,76 @@ class MMSingleStreamBlock(nn.Module):
         freqs_cis: tuple[torch.Tensor, torch.Tensor],
         txt_is_sharded: bool = False,
         seq_lens: list[int] | None = None,
-    ) -> torch.Tensor:
+        pending_residual: tuple[torch.Tensor, torch.Tensor] | None = None,
+        defer_residual: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
         # Process modulation
         mod_shift, mod_scale, mod_gate = self.modulation(vec).chunk(3, dim=-1)
 
-        # Apply pre-norm and modulation using fused operation
-        x_mod = self.input_norm_scale_shift(x, mod_shift, mod_scale)
+        # Apply pre-norm and modulation using fused operation (or fuse previous residual)
+        if pending_residual is not None:
+            prev_output, prev_gate = pending_residual
+            x_mod, x = self.prev_residual_input_norm(
+                x, prev_output, prev_gate, mod_shift, mod_scale
+            )
+        else:
+            x_mod = self.input_norm_scale_shift(x, mod_shift, mod_scale)
 
-        # Get combined projections
-        linear1_out, _ = self.linear1(x_mod)
-
-        # Split into QKV and MLP parts
-        local_qkv_dim = 3 * self.local_num_attention_heads * self.head_dim
-        qkv, mlp = torch.split(
-            linear1_out,
-            [local_qkv_dim, self.local_mlp_hidden_dim],
-            dim=-1,
-        )
+        local_attn_dim = self.local_num_attention_heads * self.head_dim
+        local_qkv_dim = 3 * local_attn_dim
+        use_split_linear = self._can_use_split_linear_path(x_mod)
+        if use_split_linear:
+            # Compute only QKV before attention so MLP hidden states are not live
+            # across peak attention memory, and defer MLP up-projection to cublasLt
+            # fused linear+GELU right before the in-place addmm linear2 accumulation.
+            w1 = self.linear1.weight
+            b1 = self.linear1.bias
+            qkv = F.linear(x_mod, w1[:local_qkv_dim], b1[:local_qkv_dim])
+            mlp = None
+        else:
+            # Get combined projections
+            linear1_out, _ = self.linear1(x_mod)
+            # Split into QKV and MLP parts
+            qkv, mlp = torch.split(
+                linear1_out,
+                [local_qkv_dim, self.local_mlp_hidden_dim],
+                dim=-1,
+            )
 
         # Process QKV
         batch_size, seq_len = qkv.shape[0], qkv.shape[1]
+        img_len = seq_len - txt_len
         qkv = qkv.view(batch_size, seq_len, 3, self.local_num_attention_heads, -1)
-        q, k, v = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
+        q_raw, k_raw, v_raw = qkv[:, :, 0], qkv[:, :, 1], qkv[:, :, 2]
 
-        # Apply QK-Norm
-        q, k = _hunyuan_qknorm(self, q, k, self.q_norm, self.k_norm)
-
-        # Split into image and text parts
-        img_q, txt_q = q[:, :-txt_len], q[:, -txt_len:]
-        img_k, txt_k = k[:, :-txt_len], k[:, -txt_len:]
-        img_v, txt_v = v[:, :-txt_len], v[:, -txt_len:]
         cos, sin = freqs_cis
-        q, k, v = _hunyuan_pack_qkv(img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin)
+        packed = _try_hunyuan_qknorm_rope_pack(
+            self,
+            q_raw[:, :img_len],
+            k_raw[:, :img_len],
+            v_raw[:, :img_len],
+            q_raw[:, img_len:],
+            k_raw[:, img_len:],
+            v_raw[:, img_len:],
+            self.q_norm,
+            self.k_norm,
+            self.q_norm,
+            self.k_norm,
+            cos,
+            sin,
+        )
+        if packed is not None:
+            q, k, v = packed
+        else:
+            # Apply QK-Norm
+            q, k = _hunyuan_qknorm(self, q_raw, k_raw, self.q_norm, self.k_norm)
+            # Split into image and text parts
+            img_q, txt_q = q[:, :img_len], q[:, img_len:]
+            img_k, txt_k = k[:, :img_len], k[:, img_len:]
+            img_v, txt_v = v_raw[:, :img_len], v_raw[:, img_len:]
+            q, k, v = _hunyuan_pack_qkv(
+                img_q, img_k, img_v, txt_q, txt_k, txt_v, cos, sin
+            )
 
         # Run distributed attention
         if txt_is_sharded:
@@ -637,15 +931,43 @@ class MMSingleStreamBlock(nn.Module):
                 v,
                 num_replicated_suffix=txt_len,
             )
-        attn_output = attn_output.view(batch_size, seq_len, -1)
-        # Process MLP activation
-        mlp_output = self.mlp_act(mlp)
+        attn_output = attn_output.reshape(batch_size, seq_len, -1)
 
-        # Combine attention and MLP outputs
-        combined = torch.cat((attn_output, mlp_output), dim=-1)
+        if use_split_linear:
+            w1 = self.linear1.weight
+            b1 = self.linear1.bias
+            w2 = self.linear2.weight
+            b2 = self.linear2.bias if self.linear2.tp_rank == 0 else None
+            attn_2d = attn_output.reshape(-1, local_attn_dim)
+            w2_attn_t = w2[:, :local_attn_dim].t()
+            w2_mlp_t = w2[:, local_attn_dim:].t()
+            out_2d = (
+                torch.addmm(b2, attn_2d, w2_attn_t)
+                if b2 is not None
+                else torch.mm(attn_2d, w2_attn_t)
+            )
+            mlp_output = fused_linear_gelu_tanh(
+                x_mod, w1[local_qkv_dim:], b1[local_qkv_dim:]
+            )
+            out_2d.addmm_(
+                mlp_output.reshape(-1, self.local_mlp_hidden_dim),
+                w2_mlp_t,
+                beta=1.0,
+                alpha=1.0,
+            )
+            output = self.linear2.collect_output(out_2d.view(batch_size, seq_len, -1))
+        else:
+            # Process MLP activation
+            mlp_output = self.mlp_act(mlp)
 
-        # Final projection
-        output, _ = self.linear2(combined)
+            # Combine attention and MLP outputs
+            combined = torch.cat((attn_output, mlp_output), dim=-1)
+
+            # Final projection
+            output, _ = self.linear2(combined)
+
+        if defer_residual:
+            return x, (output, mod_gate)
 
         # Apply residual connection with gating using fused operation
         return self.output_residual(output, mod_gate, x)
@@ -940,31 +1262,78 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
             img = self.retrieve_cached_states(img)
         else:
             # Process through double stream blocks
-            for index, block in enumerate(self.double_blocks):
-                double_block_args = [
+            if self._can_chain_blocks(self.double_blocks, MMDoubleStreamBlock):
+                pending_img = None
+                pending_txt = None
+                for block in self.double_blocks[:-1]:
+                    img, txt, pending_img, pending_txt = block(
+                        img,
+                        txt,
+                        vec,
+                        freqs_cis,
+                        txt_is_sharded,
+                        seq_lens,
+                        pending_img_residual=pending_img,
+                        pending_txt_residual=pending_txt,
+                        defer_residual=True,
+                    )
+                img, txt = self.double_blocks[-1](
                     img,
                     txt,
                     vec,
                     freqs_cis,
                     txt_is_sharded,
                     seq_lens,
-                ]
-                img, txt = block(*double_block_args)
+                    pending_img_residual=pending_img,
+                    pending_txt_residual=pending_txt,
+                )
+            else:
+                for block in self.double_blocks:
+                    img, txt = block(
+                        img,
+                        txt,
+                        vec,
+                        freqs_cis,
+                        txt_is_sharded,
+                        seq_lens,
+                    )
             # Merge txt and img to pass through single stream blocks
             x = torch.cat((img, txt), 1)
 
             # Process through single stream blocks
             if len(self.single_blocks) > 0:
-                for index, block in enumerate(self.single_blocks):
-                    single_block_args = [
+                if self._can_chain_blocks(self.single_blocks, MMSingleStreamBlock):
+                    pending_res = None
+                    for block in self.single_blocks[:-1]:
+                        x, pending_res = block(
+                            x,
+                            vec,
+                            txt_seq_len,
+                            freqs_cis,
+                            txt_is_sharded,
+                            seq_lens,
+                            pending_residual=pending_res,
+                            defer_residual=True,
+                        )
+                    x = self.single_blocks[-1](
                         x,
                         vec,
                         txt_seq_len,
                         freqs_cis,
                         txt_is_sharded,
                         seq_lens,
-                    ]
-                    x = block(*single_block_args)
+                        pending_residual=pending_res,
+                    )
+                else:
+                    for block in self.single_blocks:
+                        x = block(
+                            x,
+                            vec,
+                            txt_seq_len,
+                            freqs_cis,
+                            txt_is_sharded,
+                            seq_lens,
+                        )
 
             # Extract image features
             img = x[:, :img_seq_len, ...]
@@ -978,6 +1347,23 @@ class HunyuanVideoTransformer3DModel(CachableDiT, LayerwiseOffloadableModuleMixi
         img = unpatchify(img, tt, th, tw, self.patch_size, self.out_channels)
 
         return img
+
+    def _can_chain_blocks(
+        self, blocks: nn.ModuleList, block_cls: type[nn.Module]
+    ) -> bool:
+        return (
+            len(blocks) > 1
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not self.layerwise_offload_managers
+            and all(
+                type(block) is block_cls
+                and block.chains_residual
+                and not block._forward_pre_hooks
+                and not block._forward_hooks
+                for block in blocks
+            )
+        )
 
     def should_skip_forward_for_cached_states(self, **kwargs) -> bool:
         forward_batch = get_forward_context().forward_batch
@@ -1480,10 +1866,46 @@ class HunyuanVideo15Transformer3DModel(CachableDiT, LayerwiseOffloadableModuleMi
                 joint_attn_kwargs["attn_mask_meta"] = meta
         freqs_cis = self._image_rope(grid, img_rows.start, img_rows.stop, img.device)
 
-        for block in self.double_blocks:
-            img, txt = block(
-                img, txt, vec, freqs_cis, joint_attn_kwargs=joint_attn_kwargs
+        if (
+            len(self.double_blocks) > 1
+            and not torch.is_grad_enabled()
+            and not torch.compiler.is_compiling()
+            and not self.layerwise_offload_managers
+            and all(
+                type(block) is MMDoubleStreamBlock
+                and block.chains_residual
+                and not block._forward_pre_hooks
+                and not block._forward_hooks
+                for block in self.double_blocks
             )
+        ):
+            pending_img = None
+            pending_txt = None
+            for block in self.double_blocks[:-1]:
+                img, txt, pending_img, pending_txt = block(
+                    img,
+                    txt,
+                    vec,
+                    freqs_cis,
+                    joint_attn_kwargs=joint_attn_kwargs,
+                    pending_img_residual=pending_img,
+                    pending_txt_residual=pending_txt,
+                    defer_residual=True,
+                )
+            img, txt = self.double_blocks[-1](
+                img,
+                txt,
+                vec,
+                freqs_cis,
+                joint_attn_kwargs=joint_attn_kwargs,
+                pending_img_residual=pending_img,
+                pending_txt_residual=pending_txt,
+            )
+        else:
+            for block in self.double_blocks:
+                img, txt = block(
+                    img, txt, vec, freqs_cis, joint_attn_kwargs=joint_attn_kwargs
+                )
 
         img = self.final_layer(img, vec)
         if shard.sp_size > 1:
