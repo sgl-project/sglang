@@ -1840,9 +1840,13 @@ def append_state_component(
     kv_args.state_layer_ids.append(layer_ids or [])
 
 
+def _dsa_view(pool):
+    # A plain DSA pool also has use_dsa=True, but is already the view.
+    return getattr(pool, "full_kv_pool", pool)
+
+
 def get_dsa_tail_state_indices(pool, req_pool_idx: int, seq_len: int) -> List[int]:
-    if getattr(pool, "use_dsa", False):
-        pool = pool.full_kv_pool
+    pool = _dsa_view(pool)
     if not pool.kpool_use_compress:
         return []
 
@@ -2153,24 +2157,20 @@ def setup_state_kv_args(
         storage.reject_untransferred_kv_scales(
             draft_token_to_kv_pool=draft_token_to_kv_pool
         )
-    if (
-        StateType.DSA in kv_args.state_types
-        and isinstance(owner_view, MLAKVView)
-        and owner_view.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
+    dsa_view = _dsa_view(owner_view) if StateType.DSA in kv_args.state_types else None
+    if isinstance(dsa_view, MLAKVView) and dsa_view.dtype in (
+        torch.float8_e4m3fn,
+        torch.float8_e4m3fnuz,
     ):
-        encoding = FP8_DS_MLA if owner_view.dsa_kv_cache_store_fp8 else "raw_fp8"
+        encoding = FP8_DS_MLA if dsa_view.dsa_kv_cache_store_fp8 else "raw_fp8"
         kv_args.dsa_kv_format = (
-            f"{encoding}:{owner_view.kv_lora_rank}:{owner_view.qk_rope_head_dim}"
+            f"{encoding}:{dsa_view.kv_lora_rank}:{dsa_view.qk_rope_head_dim}"
         )
-    if (
-        StateType.DSA in kv_args.state_types
-        and isinstance(owner_view, DSATokenToKVPool)
-        and owner_view.index_kpool == 1
-    ):
-        key_bytes = owner_view.index_key_bytes_per_token
+    if isinstance(dsa_view, DSATokenToKVPool) and dsa_view.index_kpool == 1:
+        key_bytes = dsa_view.index_key_bytes_per_token
         kv_args.dsa_index_k_token_bytes = (
             key_bytes,
-            owner_view.index_bytes_per_token - key_bytes,
+            dsa_view.index_bytes_per_token - key_bytes,
         )
     if corrector_context is not None:
         append_state_component(
