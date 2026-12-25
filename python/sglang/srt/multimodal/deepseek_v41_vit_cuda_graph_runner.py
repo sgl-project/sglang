@@ -22,7 +22,10 @@ class DeepseekV41ViTCudaGraphRunner:
     The encoder is replicated on every TP rank and host-bound (hundreds of
     small launches per image), so host jitter on one rank becomes collective
     wait on the others. A grid is captured on its second sighting, so one-off
-    sizes stay eager; a failed capture stays eager for that grid.
+    sizes stay eager; a failed capture stays eager for that grid. Once
+    ``capacity`` grids are captured the others stay eager: evicting instead
+    would recapture on the scheduler thread for every mix of more than
+    ``capacity`` sizes.
     """
 
     def __init__(
@@ -41,8 +44,8 @@ class DeepseekV41ViTCudaGraphRunner:
         self.inputs = inputs
         self.capacity = capacity
         self.min_hits = min_hits
-        # (n_h, n_w) -> (graph, static_patches, static_span, inputs), LRU first.
-        self.graphs: OrderedDict[Tuple[int, int], tuple] = OrderedDict()
+        # (n_h, n_w) -> (graph, static_patches, static_span, inputs).
+        self.graphs: dict[Tuple[int, int], tuple] = {}
         self.seen: OrderedDict[Tuple[int, int], int] = OrderedDict()
         self.failed_keys: set[Tuple[int, int]] = set()
         self._pool: Any = None
@@ -60,14 +63,16 @@ class DeepseekV41ViTCudaGraphRunner:
             return self.encode(patches, n_h, n_w)
         entry = self.graphs.get(key)
         if entry is None:
-            if key in self.failed_keys or self._record_hit(key) < self.min_hits:
+            if (
+                len(self.graphs) >= self.capacity
+                or key in self.failed_keys
+                or self._record_hit(key) < self.min_hits
+            ):
                 return self.encode(patches, n_h, n_w)
             # No warm-up run: the earlier eager sightings warmed this grid.
             entry = self._capture(key, patches)
             if entry is None:
                 return self.encode(patches, n_h, n_w)
-        else:
-            self.graphs.move_to_end(key)
         graph, static_patches, static_span, _ = entry
         static_patches.copy_(patches)
         graph.replay()
@@ -104,8 +109,6 @@ class DeepseekV41ViTCudaGraphRunner:
         entry = (graph, static_patches, static_span, inputs)
         self.graphs[key] = entry
         self.seen.pop(key, None)
-        if len(self.graphs) > self.capacity:
-            self.graphs.popitem(last=False)
         logger.info(
             "Captured DeepSeek-V4.1 ViT CUDA graph for grid %s (%d/%d), "
             "reserved_delta_mib=%.1f",
@@ -114,4 +117,8 @@ class DeepseekV41ViTCudaGraphRunner:
             self.capacity,
             (torch.cuda.memory_reserved(device) - reserved_before) / 2**20,
         )
+        if len(self.graphs) == self.capacity:
+            logger.info(
+                "DeepSeek-V4.1 ViT CUDA graph cache is full; other grids stay eager"
+            )
         return entry

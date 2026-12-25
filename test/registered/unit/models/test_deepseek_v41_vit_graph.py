@@ -1,13 +1,21 @@
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from sglang.srt.models.deepseek_v41_vit import _rms_norm, assemble_image_span, rms_norm
+from sglang.srt.models.deepseek_v41_vit import (
+    ViT,
+    _rms_norm,
+    assemble_image_span,
+    get_vision_cos_sin,
+    rms_norm,
+)
 from sglang.srt.multimodal.deepseek_v41_image_processing import image_token_types
 from sglang.srt.multimodal.deepseek_v41_vit_cuda_graph_runner import (
     DeepseekV41ViTCudaGraphRunner,
 )
+from sglang.srt.multimodal.vision_geometry_cache import BoundedVisionGeometryCache
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -40,6 +48,25 @@ def test_rms_norm_matches_module():
 
     assert out.dtype == x.dtype
     assert torch.equal(out, norm.forward_native(x))
+
+
+def test_vision_inputs_are_cached_per_grid():
+    # A capture reads the tensors the runner built just before it, so the
+    # second lookup of a grid must hit the cache.
+    vit = SimpleNamespace(
+        rope_dim=8, rope_theta=100.0, _geometry_cache=BoundedVisionGeometryCache()
+    )
+    device = torch.device("cpu")
+
+    first = ViT.inputs(vit, 2, 3, device)
+    assert ViT.inputs(vit, 2, 3, device) is first
+    assert ViT.inputs(vit, 3, 2, device) is not first
+    cos, sin = get_vision_cos_sin(2, 3, 8, 100.0)
+    assert torch.equal(first[0], cos) and torch.equal(first[1], sin)
+    assert first[2].max_seqlen == 6
+
+    ViT.clear_geometry_cache(vit)
+    assert ViT.inputs(vit, 2, 3, device) is not first
 
 
 class _FakeGraph:
@@ -137,13 +164,16 @@ def test_graph_runner_failed_capture_stays_eager(fake_cuda_graph, monkeypatch):
     assert all(torch.equal(span, patches * 2) for span in spans)
 
 
-def test_graph_runner_evicts_least_recently_used_grid(fake_cuda_graph):
-    encode, _ = fake_cuda_graph
+def test_graph_runner_full_cache_keeps_other_grids_eager(fake_cuda_graph):
+    encode, calls = fake_cuda_graph
     runner = DeepseekV41ViTCudaGraphRunner(
         encode, lambda *_: None, capacity=2, min_hits=1
     )
 
-    for n_w in (1, 2, 1, 3):
-        runner.run(torch.randn(n_w, 4), 1, n_w)
+    # More sizes than the capacity, in rotation: no eviction, no recapture.
+    for n_w in (1, 2, 3, 1, 2, 3, 1, 2, 3):
+        patches = torch.randn(n_w, 4)
+        assert torch.equal(runner.run(patches, 1, n_w), patches * 2)
 
-    assert list(runner.graphs) == [(1, 1), (1, 3)]
+    assert list(runner.graphs) == [(1, 1), (1, 2)]
+    assert calls == {"eager": 3, "capture": 2}

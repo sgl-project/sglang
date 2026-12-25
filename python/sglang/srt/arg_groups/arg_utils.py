@@ -55,9 +55,9 @@ from typing import (
     get_type_hints,
 )
 
+import meteorjson
 import msgspec
 import msgspec.structs
-import orjson
 
 A = Annotated
 
@@ -428,7 +428,7 @@ def nullable_str(val: str):
 
 def json_list_type(value):
     try:
-        return orjson.loads(value)
+        return meteorjson.loads(value)
     except json.JSONDecodeError:
         raise argparse.ArgumentTypeError(
             f"Invalid JSON list: {value}. Please provide a valid JSON list."

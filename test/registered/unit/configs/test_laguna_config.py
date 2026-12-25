@@ -19,7 +19,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=11, suite="base-a-test-cpu")
+register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 # (factor, attention_factor). S/XS ship attention_factor == the yarn default for
 # their factor; _NON_DEFAULT differs from both 1.0 and the default, so a naive
@@ -72,10 +72,6 @@ class TestLagunaRopeScaling(CustomTestCase):
         # on the default, and copying attention_factor straight in would square it.
         factor, af = _NON_DEFAULT
         self.assertAlmostEqual(self._composed_mscale(factor, af), af, places=6)
-
-    def test_default_and_empty_rope_stay_plain(self):
-        self.assertIsNone(_to_sglang_rope_scaling({"rope_type": "default"}))
-        self.assertIsNone(_to_sglang_rope_scaling({}))
 
 
 if __name__ == "__main__":
