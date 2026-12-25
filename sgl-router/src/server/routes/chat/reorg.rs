@@ -7,7 +7,7 @@ use super::{
     nonempty_header, parse_optional_positive_f64_header, parse_optional_positive_u64_header,
     record_prefill_route, X_SGL_TPS_SLO, X_SGL_TTFT_SLO_MS,
 };
-use crate::buckets_reorg::{BucketRequest, BucketResolver, SloPreference};
+use crate::buckets_reorg::{BucketGroups, BucketRequest, BucketResolver, SloPreference};
 use crate::discovery::{ModelId, WorkerId};
 use crate::policies_reorg::{PickError, Stage};
 use crate::server::app_context::AppContext;
@@ -84,6 +84,29 @@ pub(super) async fn select_workers(
     let mut rejections: Option<Vec<_>> = None;
     let mut missing_stage = None;
     for bucket in buckets {
+        let kimi_media_key = if matches!(&bucket.groups, BucketGroups::Pd { prefill, .. }
+            if prefill.policy.needs_request_tokens())
+        {
+            *prefix.kimi_media_key.get_or_init(|| {
+                let config = &ctx.config.model;
+                if ctx.radix_tree_prefix_provider.is_some()
+                    && config
+                        .cache_aware
+                        .as_ref()
+                        .is_some_and(|cache| cache.media_affinity_ttl_ms > 0)
+                    && config
+                        .affinity
+                        .as_ref()
+                        .is_none_or(|config| config.allows_placement_only())
+                {
+                    request.kimi_image_key(ctx.preprocessor.tokenizers())
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         match bucket.pick_engines(&ctx.registry, &bucket_request).await {
             Ok(picks) => {
                 record_prefill_route(
@@ -96,6 +119,7 @@ pub(super) async fn select_workers(
                     prefill: picks.prefill.engine,
                     decode: picks.decode.map(|pick| pick.engine),
                     track_dispatch_timestamps: false,
+                    kimi_media_key,
                 });
             }
             Err((stage, error)) => {

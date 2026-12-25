@@ -390,6 +390,17 @@ impl TokenizerRegistry {
         self.encode_chat_for_worker(model_id, request, true, false)
     }
 
+    /// Router-local Kimi placement, not a token sequence or a KV hash.
+    pub fn kimi_image_key(
+        &self,
+        model: &str,
+        request: &serde_json::Value,
+        namespace: &crate::state::kv_events::CacheNamespace,
+    ) -> Option<i64> {
+        let entry = Arc::clone(&*self.formatters.get(model)?);
+        crate::off_worker::run(|| entry.formatter.kimi_image_key(model, request, namespace))
+    }
+
     pub(crate) fn encode_chat_for_worker(
         &self,
         model_id: &str,
