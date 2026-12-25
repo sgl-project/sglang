@@ -17,7 +17,6 @@ from sglang.srt.disaggregation.prefill import (  # noqa: E402
     PrefillBootstrapQueue,
     SchedulerDisaggregationPrefillMixin,
 )
-from sglang.srt.disaggregation.utils import pre_alloc_fill_len
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.lora.lora_manager import LoRAManager  # noqa: E402
 from sglang.srt.managers.req import Req, ReqKvInfo  # noqa: E402
@@ -30,6 +29,7 @@ from sglang.srt.managers.scheduler_components.request_list import (
     move,
 )
 from sglang.srt.mem_cache.base_prefix_cache import CacheRequestOutcome
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator, pre_alloc_fill_len
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache  # noqa: E402
 from sglang.srt.runtime_context import get_context, publish, reset_context  # noqa: E402
 from sglang.srt.server_args import ServerArgs
@@ -264,7 +264,6 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         queue.pp_size = 1
         queue.queue = decode_queue(ListKind.PD_PREALLOC, decode_reqs)
         queue.retracted_queue = []
-        queue.num_reserved_decode_tokens = 0
         queue.draft_kv_ring = None
         # `move_preallocated` credits this counter; `__new__` skips the __init__
         # that seeds it.
@@ -328,6 +327,13 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         scheduler.output_streamer = MagicMock()
         queue.scheduler = scheduler
         queue.request_retirer = leaving_retirer()
+        queue.preallocator = DecodePreallocator(
+            queue.req_to_token_pool,
+            queue.token_to_kv_pool_allocator,
+            0,
+            tree_cache=queue.tree_cache,
+            bind_window_tails=False,
+        )
         return queue
 
     def test_hisparse_prealloc_reserves_scratch_for_pending_transfers(self):
@@ -344,7 +350,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 queue.scheduler.enable_priority_scheduling = False
                 queue.scheduler.enable_hisparse = True
                 queue.scheduler.enable_decode_hicache = False
-                queue.scheduler.hisparse_coordinator = SimpleNamespace(
+                queue.preallocator.hisparse = SimpleNamespace(
                     padded_buffer_size=4160,
                     spec_swap=SimpleNamespace(scratch_capacity=1024),
                 )
@@ -364,8 +370,6 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                         for _ in range(pending)
                     ],
                 )
-                queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
-                queue._uses_swa_reservation = MagicMock(return_value=False)
                 queue._send_kv_metadata = MagicMock()
 
                 preallocated, failed = queue.move_preallocated(
@@ -471,7 +475,7 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
     def test_admission_without_radix_cache_charges_the_alloc_hook(self):
         """Bug regression: with the decode radix cache disabled, admission
         charged the raw fill length while ``_pre_alloc`` allocates the
-        page-rounded ``_required_alloc_tokens``. On a paged pool a request
+        page-rounded ``alloc_tokens``. On a paged pool a request
         could pass admission and then fail allocation; the radix-cache path
         already charged the rounded amount. Admission must charge what the
         pool will allocate, so the mocked charge decides whether the request
@@ -481,13 +485,13 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
                 decode_req = self._new_decode_req("req", 1)
                 queue = self._new_queue([decode_req])
                 queue.token_to_kv_pool_allocator.available_size.return_value = 100
-                queue._required_alloc_tokens = MagicMock(return_value=charge)
+                queue.preallocator.alloc_tokens = MagicMock(return_value=charge)
 
                 preallocated, failed = queue.move_preallocated(
                     queue.transfer_queue.queue
                 )
 
-                queue._required_alloc_tokens.assert_called_once_with(
+                queue.preallocator.alloc_tokens.assert_called_once_with(
                     fill_len=3, prefix_len=0
                 )
                 self.assertEqual(preallocated, [decode_req] if fits else [])
@@ -521,6 +525,7 @@ class TestDecodePreallocQueueRebootstrapPayload(unittest.TestCase):
             skip_special_tokens=True,
             spaces_between_special_tokens=True,
             no_stop_trim=False,
+            watermark=None,
         )
 
     def _new_req(self):
@@ -626,6 +631,49 @@ class TestCommonKVManagerPrefillRecompute(unittest.TestCase):
             "rid": "rid-0",
         }
 
+    def test_run_splits_connect_and_read_timeout(self):
+        from sglang.srt.disaggregation.common.conn import (
+            REBOOTSTRAP_CONNECT_TIMEOUT_S,
+        )
+
+        mgr = self._new_manager()
+        session = MagicMock()
+        session.post.return_value = SimpleNamespace(status_code=200, text="")
+        mgr._prefill_recompute_sessions.session = session
+        receiver = MagicMock(bootstrap_room=7)
+
+        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
+
+        kwargs = session.post.call_args.kwargs
+        self.assertEqual(
+            kwargs["timeout"],
+            (REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout),
+        )
+        self.assertLess(REBOOTSTRAP_CONNECT_TIMEOUT_S, mgr.waiting_timeout)
+        # The one-shot JSON body is deliberate; no streaming workaround.
+        self.assertEqual(kwargs["json"], self._payload())
+        self.assertNotIn("data", kwargs)
+
+    def test_run_connect_budget_never_exceeds_waiting_timeout(self):
+        from sglang.srt.disaggregation.common.conn import (
+            REBOOTSTRAP_CONNECT_TIMEOUT_S,
+        )
+
+        mgr = self._new_manager()
+        mgr.waiting_timeout = 3
+        self.assertLess(mgr.waiting_timeout, REBOOTSTRAP_CONNECT_TIMEOUT_S)
+        session = MagicMock()
+        session.post.return_value = SimpleNamespace(status_code=200, text="")
+        mgr._prefill_recompute_sessions.session = session
+        receiver = MagicMock(bootstrap_room=7)
+
+        mgr._run_prefill_recompute(receiver, "http://prefill", self._payload())
+
+        self.assertEqual(
+            session.post.call_args.kwargs["timeout"],
+            (mgr.waiting_timeout, mgr.waiting_timeout),
+        )
+
 
 class TestDecodePrebuilt(unittest.TestCase):
     def setUp(self):
@@ -639,6 +687,7 @@ class TestDecodePrebuilt(unittest.TestCase):
 
     def _new_scheduler(self) -> Scheduler:
         scheduler = Scheduler.__new__(Scheduler)
+        scheduler.device = "cpu"
         scheduler.grammar_manager = MagicMock()
         scheduler.grammar_manager.has_waiting_grammars.return_value = False
         scheduler.waiting_queue = IndexedReqList(ListKind.WAITING)

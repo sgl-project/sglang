@@ -39,14 +39,15 @@ The GPT-OSS series comes in two sizes. Recommended starting configurations vary 
 
 **Interactive Command Generator**: Use the configuration selector below to automatically generate the appropriate deployment command for your hardware platform, model size, quantization method, and thinking capabilities.
 
-import { GPTOSSDeployment } from "/src/snippets/autoregressive/gpt-oss-deployment.jsx";
+import { Deployment } from "/src/snippets/_deployment.jsx";
+import { config } from "/src/snippets/configs/openai/gpt-oss.jsx";
 
-<GPTOSSDeployment />
+<Deployment config={config} />
 
 ### 3.2 Configuration Tips
 
-- **Native web search:** Set `EXA_API_KEY` in the SGLang server environment to enable built-in web search (Exa). No `--tool-server` is required, and requests are tagged with `x-exa-integration: sglang`.
-- **Web search defaults:** `numResults=10`, search `type="auto"`, and `contents.highlights=true`. Override with `SGLANG_EXA_NUM_RESULTS`, `SGLANG_EXA_SEARCH_TYPE`, and `SGLANG_EXA_INCLUDE_HIGHLIGHTS`.
+- **Native web search:** Opt in with `SGLANG_WEB_SEARCH_PROVIDER=epochal` or `=exa`; setting only `EPOCHAL_API_KEY` or `EXA_API_KEY` also selects that provider. [Epochal](https://epochal.com) serves a keyless free tier that is shared and rate-limited per IP, so `EPOCHAL_API_KEY` ([console.epochal.com/keys](https://console.epochal.com/keys)) is optional and only raises those limits; Exa requires `EXA_API_KEY` ([dashboard.exa.ai/api-keys](https://dashboard.exa.ai/api-keys)). Neither needs `--tool-server`, and a server that sets none of these never calls an external search API.
+- **Web search defaults:** `num_results=10` (override with `SGLANG_WEB_SEARCH_NUM_RESULTS`). Exa additionally takes `SGLANG_EXA_NUM_RESULTS`, `SGLANG_EXA_SEARCH_TYPE` (`auto`), and `SGLANG_EXA_INCLUDE_HIGHLIGHTS` (`true`), and its requests are tagged with `x-exa-integration: sglang`.
 - **Python tool:** Add `--tool-server demo` to enable the Python interpreter. Runs in a Docker sandbox by default; set `PYTHON_EXECUTION_BACKEND=UV` to run on the host (model-generated code executes locally — use with care).
 - **MCP tool servers:** For production, point SGLang at external MCP SSE servers with `--tool-server ip-1:port-1,ip-2:port-2`.
 - **Responses API:** GPT-OSS supports OpenAI's Responses API (`client.responses.create`) in addition to the standard Chat Completions API (see section 4.2.4).
@@ -68,7 +69,7 @@ For basic API usage and request examples, please refer to:
 GPT-OSS supports reasoning mode. Enable the reasoning parser during deployment to separate the thinking and content sections:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model openai/gpt-oss-120b \
   --reasoning-parser gpt-oss \
   --tp 8
@@ -179,7 +180,7 @@ GPT-OSS supports tool calling capabilities. Enable the tool call parser:
 Start sglang server:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model openai/gpt-oss-120b \
   --tool-call-parser gpt-oss \
   --tp 8
@@ -277,7 +278,7 @@ print()
 Start sglang server:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model openai/gpt-oss-120b \
   --reasoning-parser gpt-oss \
   --tool-call-parser gpt-oss \
@@ -425,7 +426,7 @@ print(final_response.choices[0].message.content)
 SGLang supports speculative decoding for GPT-OSS models using the EAGLE3 algorithm. This can significantly improve decoding speed, especially for small batch sizes.
 
 ```shell Command
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path openai/gpt-oss-120b \
   --speculative-algorithm EAGLE3 \
   --speculative-draft-model-path lmsys/EAGLE3-gpt-oss-120b-bf16 \
@@ -438,18 +439,26 @@ The spec-v2 overlap scheduler is enabled by default. It improves performance by 
 
 #### 4.2.4 Responses API and Built-in Tools
 
-GPT-OSS supports the OpenAI Responses API with built-in tool use (web search and Python interpreter). Set `EXA_API_KEY` to enable native web search; add `--tool-server demo` only when you also want the Python tool:
+GPT-OSS supports the OpenAI Responses API with built-in tool use (web search and Python interpreter). Native web search is opt-in: select a provider on the server. Add `--tool-server demo` only when you also want the Python tool:
 
 ```shell Command
-export EXA_API_KEY=YOUR_EXA_KEY
-# Optional: server-side Exa tuning (defaults shown)
-export SGLANG_EXA_NUM_RESULTS=10
-export SGLANG_EXA_SEARCH_TYPE=auto
-export SGLANG_EXA_INCLUDE_HIGHLIGHTS=true
+# Native web search, Epochal: keyless, or EPOCHAL_API_KEY for higher rate limits
+export SGLANG_WEB_SEARCH_PROVIDER=epochal
+# export EPOCHAL_API_KEY=YOUR_EPOCHAL_KEY
+
+# Native web search, Exa: EXA_API_KEY alone also selects this provider
+# export SGLANG_WEB_SEARCH_PROVIDER=exa
+# export EXA_API_KEY=YOUR_EXA_KEY
+# export SGLANG_EXA_SEARCH_TYPE=auto
+# export SGLANG_EXA_INCLUDE_HIGHLIGHTS=true
+
+# Optional: result count for either provider (default shown)
+export SGLANG_WEB_SEARCH_NUM_RESULTS=10
+
 # Optional: run Python tool on host instead of Docker (model code executes locally)
 export PYTHON_EXECUTION_BACKEND=UV
 
-python3 -m sglang.launch_server \
+sglang serve \
   --model-path openai/gpt-oss-120b \
   --tp 2
 ```
@@ -459,7 +468,7 @@ For production, use external MCP SSE servers instead of `demo`:
 mcp run -t sse browser_server.py:mcp
 mcp run -t sse python_server.py:mcp
 
-python -m sglang.launch_server \
+sglang serve \
   --model-path openai/gpt-oss-120b \
   --tool-server ip-1:port-1,ip-2:port-2 \
   --tp 2
@@ -484,7 +493,7 @@ response = client.responses.create(
 )
 print(response.output_text)
 
-# Web search (requires EXA_API_KEY on the SGLang server)
+# Web search (requires a web search provider configured on the SGLang server)
 response = client.responses.create(
     model="openai/gpt-oss-120b",
     instructions="You are a helpful assistant, you can search the web when needed.",
@@ -520,7 +529,7 @@ We use SGLang's built-in benchmarking tool to conduct performance evaluation on 
 - Server Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model openai/gpt-oss-120b \
   --tp 8
 ```
@@ -580,7 +589,7 @@ Max ITL (ms):                            3.54
 - Server Command:
 
 ```shell Command
-python -m sglang.launch_server \
+sglang serve \
   --model openai/gpt-oss-120b \
   --tp 8
 ```

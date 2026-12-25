@@ -151,6 +151,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         cache_indices: torch.Tensor,
         extend_prefix_lens: torch.Tensor,
         track_rows: Optional[KDAPrefillTrackRows],
+        retained_recurrent_state: Optional[torch.Tensor] = None,
     ) -> None:
         """Rebuild the tables for this batch. ``cache_indices`` and
         ``extend_prefix_lens`` are the batch's device tensors."""
@@ -168,6 +169,8 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         self.cache_indices[:bs].copy_(cache_indices[:bs])
         self.cache_indices[bs:].fill_(PAD_SLOT_ID)
         torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
+        if retained_recurrent_state is not None:
+            self.has_initial_state[:bs].logical_or_(retained_recurrent_state[:bs])
         self.has_initial_state[bs:].fill_(False)
         if track_rows is not None:
             self.track_dst[:bs].copy_(track_rows.dst[:bs])
