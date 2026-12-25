@@ -1999,6 +1999,9 @@ class GroupCoordinator:
 
         group = self.device_group
         metadata_group = self.cpu_group
+        use_cpu_comm = envs.SGLANG_PP_CPU_COMM.get() and self.unique_name.startswith(
+            "pp:"
+        )
 
         if dst is None:
             dst = (self.rank_in_group + 1) % self.world_size
@@ -2032,6 +2035,10 @@ class GroupCoordinator:
 
             if tensor.is_cpu:
                 work = host_send_func(tensor, self.ranks[dst], group=metadata_group)
+            elif use_cpu_comm:
+                cpu_tensor = tensor.cpu().contiguous()
+                work = host_send_func(cpu_tensor, self.ranks[dst], group=metadata_group)
+                tensor = cpu_tensor
             else:
                 work = send_func(tensor, self.ranks[dst], group=group)
             if async_send:
@@ -2078,6 +2085,9 @@ class GroupCoordinator:
 
         group = self.device_group
         metadata_group = self.cpu_group
+        use_cpu_comm = envs.SGLANG_PP_CPU_COMM.get() and self.unique_name.startswith(
+            "pp:"
+        )
 
         if src is None:
             src = (self.rank_in_group - 1) % self.world_size
@@ -2093,6 +2103,21 @@ class GroupCoordinator:
                 use_all_gather = _is_send_allgather_slice(value, all_gather_group)
                 if host_part is not None and key in host_part.cpu_tensors:
                     tensor = host_part.cpu_tensors[key]
+                elif use_cpu_comm and value.device != "cpu":
+                    cpu_value = TensorMetadata(
+                        device="cpu", dtype=value.dtype, size=value.size
+                    )
+                    cpu_tensor = _recv_buffer(cpu_value, all_gather_group)
+                    if cpu_tensor.numel() == 0:
+                        tensor_dict[key] = torch.empty(
+                            cpu_tensor.size(), dtype=value.dtype, device=value.device
+                        )
+                        continue
+                    work = torch.distributed.irecv(
+                        cpu_tensor, src=self.ranks[src], group=metadata_group
+                    )
+                    work.wait()
+                    tensor = cpu_tensor.to(device=value.device)
                 else:
                     tensor = _recv_buffer(value, all_gather_group)
                     if tensor.numel() == 0:
