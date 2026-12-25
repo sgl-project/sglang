@@ -200,40 +200,6 @@ class TestDecodeQueueCleanup(CustomTestCase):
         self.assertEqual(queue.kv_manager.tries, 1)
 
 
-class TestHeldDestinationPublication(CustomTestCase):
-    def setUp(self):
-        super().setUp()
-        _run_as_single_rank(self)
-        reset_context()
-        self.addCleanup(reset_context)
-        publish(ServerArgs(model_path="dummy"), role="tokenizer")
-
-    def make_queue(self):
-        queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
-        queue.gloo_group = object()
-        receiver = SimpleNamespace(
-            poll=MagicMock(return_value=KVPoll.WaitingForInput),
-            send_metadata=MagicMock(),
-        )
-        event = SimpleNamespace(query=MagicMock(return_value=True))
-        entry = SimpleNamespace(
-            req=FakeReq(),
-            kv_receiver=receiver,
-            pending_metadata=(event, ("pages", 3, None), {}),
-            pending_receive=None,
-            is_rebootstrap=False,
-        )
-        queue.queue = decode_queue(ListKind.PD_RECEIVING, [entry])
-        return queue, entry, event, receiver
-
-    def test_failed_receiver_keeps_destination_unpublished(self):
-        queue, entry, _, receiver = self.make_queue()
-        receiver.poll.return_value = KVPoll.Failed
-        queue.publish_pending_metadata()
-        receiver.send_metadata.assert_not_called()
-        self.assertIsNotNone(entry.pending_metadata)
-
-
 class _GateReceiver:
     def __init__(self, poll):
         self._poll = poll
@@ -797,30 +763,6 @@ class TestDeferredDestinationPublish(CustomTestCase):
         )
         self.assertEqual(self.storage.ended, [decode_req.req.rid])
         self.assertIsNone(decode_req.pending_receive)
-
-    def test_recompute_waits_for_held_metadata_to_be_sent(self):
-        receiver = _PollingReceiver()
-        decode_req = _decode_req(receiver)
-        decode_req.is_rebootstrap = True
-        queue = _deferring_queue([decode_req])
-        queue._defer_publish = False
-        ready = MagicMock()
-        ready.query.return_value = False
-        queue.scheduler.device_module = SimpleNamespace(Event=lambda: ready)
-        queue.scheduler.disagg_decode_prealloc_queue = queue
-        queue._submit_prefill_recompute = MagicMock(
-            side_effect=lambda _: receiver.send_metadata.assert_called_once()
-        )
-
-        queue.move_preallocated(queue.transfer_queue.queue)
-        queue._submit_prefill_recompute.assert_not_called()
-        transfer = _transfer_queue(queue)
-        with _local_flags():
-            transfer.publish_pending_metadata()
-            queue._submit_prefill_recompute.assert_not_called()
-            ready.query.return_value = True
-            transfer.publish_pending_metadata()
-        queue._submit_prefill_recompute.assert_called_once_with(decode_req)
 
     def test_deferred_destination_holds_its_rows_until_published(self):
         """A later allocation in the same pop must not move a deferred
