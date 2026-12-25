@@ -477,7 +477,6 @@ class Inkling2Experts(nn.Module):
             min_tokens=envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_TOKENS.get(),
             min_batch_size=envs.SGLANG_OPT_INKLING2_MEGA_MOE_MIN_BATCH_SIZE.get(),
             max_tokens=max_tokens,
-            local_input=envs.SGLANG_OPT_INKLING2_MEGA_MOE_LOCAL_INPUT.get(),
             buffer=_mega_moe_buffer(
                 get_parallel().moe_ep_group.device_group,
                 self.num_global_experts,
@@ -518,7 +517,6 @@ class Inkling2Experts(nn.Module):
             self._marlin
             or self._lacks_routed_kernels
             or not self._should_use_mega_moe(tokens, forward_batch)
-            or not self.mega.local_input
             or tokens > self.mega.max_tokens * self.ep_size
         ):
             return None

@@ -151,6 +151,7 @@ from sglang.srt.model_loader.weight_utils import (
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
+    should_auto_prefetch_checkpoints,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
@@ -456,6 +457,70 @@ class BaseModelLoader(ABC):
         raise NotImplementedError
 
 
+_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS = frozenset(
+    {"enable_multithread_load", "num_threads"}
+)
+_DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS = {
+    "max_inflight_bytes": frozenset(
+        {
+            LoadFormat.AUTO,
+            LoadFormat.SAFETENSORS,
+            LoadFormat.MISTRAL,
+            LoadFormat.FLASH_RL,
+            LoadFormat.PRESHARDED,
+            LoadFormat.LAYERED,
+        }
+    ),
+    "enable_gds": frozenset({LoadFormat.FASTSAFETENSORS}),
+}
+
+
+def default_loader_allowed_extra_config_keys(load_format: LoadFormat) -> set[str]:
+    allowed = set(_DEFAULT_LOADER_COMMON_EXTRA_CONFIG_KEYS)
+    for key, formats in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS.items():
+        if load_format in formats:
+            allowed.add(key)
+    return allowed
+
+
+def filter_extra_config_for_load_format(
+    extra_config: dict | str | None, load_format: str | LoadFormat
+) -> dict | str | None:
+    """Drop known format-specific keys that belong only to another load format.
+
+    Used when a secondary runner (for example, a draft runner using
+    ``--speculative-draft-load-format auto``) overrides the target's
+    ``--load-format`` (for example, ``fastsafetensors`` with
+    ``{"enable_gds": false}``). Unknown keys stay intact so validation still
+    rejects typos.
+    """
+    if not extra_config:
+        return extra_config
+    try:
+        resolved = (
+            load_format
+            if isinstance(load_format, LoadFormat)
+            else LoadFormat(load_format)
+        )
+    except ValueError:
+        return extra_config
+    if resolved == LoadFormat.INSTANTTENSOR:
+        return extra_config
+    was_str = isinstance(extra_config, str)
+    parsed = json.loads(extra_config) if was_str else extra_config
+    if not isinstance(parsed, dict):
+        return extra_config
+    filtered = {
+        key: value
+        for key, value in parsed.items()
+        if key not in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS
+        or resolved in _DEFAULT_LOADER_FORMAT_SPECIFIC_EXTRA_CONFIG_KEYS[key]
+    }
+    if len(filtered) == len(parsed):
+        return extra_config
+    return json.dumps(filtered) if was_str else filtered
+
+
 def _validate_default_loader_extra_config(
     *, extra_config: dict, load_format: LoadFormat
 ) -> None:
@@ -464,17 +529,8 @@ def _validate_default_loader_extra_config(
         # options, so newer versions can add parameters without a SGLang update.
         return
 
-    allowed_keys = {"enable_multithread_load", "num_threads"}
-    if load_format in (
-        LoadFormat.AUTO,
-        LoadFormat.SAFETENSORS,
-        LoadFormat.MISTRAL,
-        LoadFormat.FLASH_RL,
-    ):
-        # Only the buffered multithreaded safetensors iterator honors it.
-        allowed_keys.add("max_inflight_bytes")
+    allowed_keys = default_loader_allowed_extra_config_keys(load_format)
     if load_format == LoadFormat.FASTSAFETENSORS:
-        allowed_keys.add("enable_gds")
         if "enable_gds" in extra_config and not isinstance(
             extra_config["enable_gds"], bool
         ):
@@ -842,6 +898,8 @@ class DefaultModelLoader(BaseModelLoader):
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
+            if configured_prefetch is None:
+                configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )
