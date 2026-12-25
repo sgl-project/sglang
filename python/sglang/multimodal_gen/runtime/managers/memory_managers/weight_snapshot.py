@@ -6,6 +6,7 @@ from torch import nn
 from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     HostPinBudget,
     host_copies_would_not_fit,
+    pinned_host_bytes,
 )
 
 
@@ -33,7 +34,7 @@ def capture_weight_snapshot(
             )
         for names in storage_names.values():
             storage = snapshot[names[0]].untyped_storage()
-            size = storage.nbytes()
+            size = pinned_host_bytes(storage.nbytes())
             if storage.is_pinned() or not size or size > pin_budget.spendable_bytes:
                 continue
             if host_copies_would_not_fit(size):

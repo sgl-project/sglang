@@ -87,7 +87,9 @@ def _move_original(original: torch.Tensor, device: torch.device) -> torch.Tensor
     # pinned and async, as finishing the use would have moved it; on a shared
     # pool that pins a second copy, so take the synchronous pageable path there
     return original.to(
-        device, non_blocking=not current_platform.device_shares_host_memory()
+        device,
+        non_blocking=not current_platform.device_shares_host_memory()
+        and not (current_platform.is_xpu() and torch.device(device).type == "cpu"),
     )
 
 

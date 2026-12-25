@@ -244,6 +244,12 @@ def host_copies_would_not_fit(weight_bytes: int) -> bool:
     return weight_bytes >= host_memory_available_bytes() - HOST_COPY_RESERVE_BYTES
 
 
+def pinned_host_bytes(nbytes: int) -> int:
+    if nbytes <= 0 or not current_platform.is_xpu():
+        return nbytes
+    return 1 << (nbytes - 1).bit_length()
+
+
 def host_pin_reserve_bytes(available_bytes: int) -> int:
     return max(
         int(available_bytes * HOST_RESERVE_FRACTION),
@@ -384,7 +390,7 @@ class HostPinBudget:
 
     def track_storage(self, storage: torch.UntypedStorage) -> None:
         """Tie an already booked allowance to the storage's last owner."""
-        weakref.finalize(storage, self.release, storage.nbytes())
+        weakref.finalize(storage, self.release, pinned_host_bytes(storage.nbytes()))
 
 
 def pin_benefit_bytes(*, weight_bytes: int, uses_per_request: int) -> int:

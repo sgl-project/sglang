@@ -278,7 +278,7 @@ def _pinned_empty(*size: int, dtype: torch.dtype, stride=None) -> torch.Tensor:
         storage_numel = 1 + sum((d - 1) * st for d, st in zip(shape, stride) if d > 0)
         storage_numel = storage_numel if math.prod(shape) else 0
     nbytes = storage_numel * dtype.itemsize
-    if nbytes >= _REGISTER_MIN_BYTES:
+    if nbytes >= _REGISTER_MIN_BYTES and torch.cuda.is_available():
         storage = _shared_storage(nbytes)
         tensor = torch.empty(0, dtype=dtype)
         if storage is not None:

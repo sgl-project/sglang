@@ -27,6 +27,7 @@ from sglang.multimodal_gen.runtime.managers.memory_managers.budget.host import (
     host_copies_would_not_fit,
     host_memory_available_bytes,
     page_cache_cannot_hold,
+    pinned_host_bytes,
 )
 from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise import (
     mapped as mapped_weights,
@@ -495,10 +496,16 @@ class LayerwiseOffloadManager:
         self, layer_groups: Dict
     ) -> Tuple[Dict[int, int], Dict[int, int]]:
         """Per layer: (host allocation bytes, checkpoint-view bytes)."""
-        totals: Dict[int, int] = {}
+        allocations, mapped = self._layer_host_allocations(layer_groups)
+        return {idx: sum(sizes) for idx, sizes in allocations.items()}, mapped
+
+    def _layer_host_allocations(
+        self, layer_groups: Dict
+    ) -> Tuple[Dict[int, List[int]], Dict[int, int]]:
+        allocations: Dict[int, List[int]] = {}
         mapped: Dict[int, int] = {}
         for layer_idx, dtype_to_params in layer_groups.items():
-            total = 0
+            sizes: List[int] = []
             from_mapping = 0
             for dtype, weights in dtype_to_params.items():
                 offset = 0
@@ -521,15 +528,16 @@ class LayerwiseOffloadManager:
                             .untyped_storage()
                             .nbytes()
                         )
-                        total += tensor_bytes
+                        sizes.append(tensor_bytes)
                     # Not the storage size: views split from one fused checkpoint
                     # tensor share its storage, which would be counted per view.
                     if self._mapped_regions.holds(tensor):
                         from_mapping += tensor_bytes
-                total += offset * dtype.itemsize
-            totals[layer_idx] = total
+                if offset:
+                    sizes.append(offset * dtype.itemsize)
+            allocations[layer_idx] = sizes
             mapped[layer_idx] = from_mapping
-        return totals, mapped
+        return allocations, mapped
 
     def _plan_layer_hosting(self, layer_groups: Dict) -> Tuple[Dict[int, str], int]:
         """Where each layer's weights live on the host: pinned, pageable or mapped.
@@ -559,7 +567,12 @@ class LayerwiseOffloadManager:
         Permanent resident layers are not in ``layer_groups``: they live on the
         device with no host copy, so there is nothing here to host.
         """
-        totals, mapped = self._layer_byte_totals(layer_groups)
+        allocations, mapped = self._layer_host_allocations(layer_groups)
+        totals = {idx: sum(sizes) for idx, sizes in allocations.items()}
+        pinned_cost = {
+            idx: sum(pinned_host_bytes(size) for size in sizes)
+            for idx, sizes in allocations.items()
+        }
         if host_copies_are_redundant():
             hosting = mapped_weights._shared_pool_hosting(totals, mapped)
             logger.info(
@@ -580,7 +593,7 @@ class LayerwiseOffloadManager:
         streamed = [idx for idx in self._streamed_order if idx in totals]
         resident = [idx for idx in sorted(totals) if idx not in set(streamed)]
         for layer_idx in streamed + resident:
-            layer_bytes = totals[layer_idx]
+            layer_bytes = pinned_cost[layer_idx]
             if (
                 self.pin_cpu_memory
                 and self._pin_during_initialization
@@ -600,7 +613,10 @@ class LayerwiseOffloadManager:
             # mapping is therefore only the checkpoint-view share it copies in,
             # and a layer left on the mapping adds nothing.
             return sum(
-                mapped[idx] for idx, where in hosting.items() if where != "mapped"
+                mapped[idx]
+                + (pinned_cost[idx] - totals[idx] if where == "pinned" else 0)
+                for idx, where in hosting.items()
+                if where != "mapped"
             )
 
         unpinned = [idx for idx, where in hosting.items() if where != "pinned"]
@@ -618,7 +634,7 @@ class LayerwiseOffloadManager:
             while pin_order and host_copies_would_not_fit(anonymous_new_bytes()):
                 layer_idx = pin_order.pop()
                 hosting[layer_idx] = "mapped" if mapped[layer_idx] else "pageable"
-                pinned_bytes -= totals[layer_idx]
+                pinned_bytes -= pinned_cost[layer_idx]
             if host_copies_would_not_fit(anonymous_new_bytes()):
                 logger.warning(
                     "Layerwise offload: %s adds %.2f GiB of anonymous host "
@@ -697,7 +713,7 @@ class LayerwiseOffloadManager:
         try:
             for storage in self._initialize_host_stores(layer_groups, layer_hosting):
                 self._pin_budget.track_storage(storage)
-                untracked_bytes -= storage.nbytes()
+                untracked_bytes -= pinned_host_bytes(storage.nbytes())
         finally:
             # failed allocations have no storage finalizer to return their allowance
             self._pin_budget.release(untracked_bytes)
@@ -895,6 +911,7 @@ class LayerwiseOffloadManager:
         nbytes = total_numel * dtype.itemsize
         if (
             pin
+            and torch.cuda.is_available()
             and nbytes >= mapped_weights._REGISTER_MIN_BYTES
             and all(local.device.type == "cpu" for _, _, local in weights)
         ):
@@ -1395,7 +1412,11 @@ class LayerwiseOffloadManager:
                 gpu_buffer = torch.empty(
                     cpu_buffer.shape, dtype=dtype, device=self.device
                 )
-                gpu_buffer.copy_(cpu_buffer, non_blocking=non_blocking)
+                gpu_buffer.copy_(
+                    cpu_buffer,
+                    non_blocking=non_blocking
+                    and (not current_platform.is_xpu() or cpu_buffer.is_pinned()),
+                )
                 # offsets count elements, so they still index the cast buffer
                 gpu_buffers[dtype] = self._in_use_dtype(gpu_buffer)
 
@@ -1440,7 +1461,11 @@ class LayerwiseOffloadManager:
                         dtype=meta["dtype"],
                         device=self.device,
                     )
-                    gpu_tensor.copy_(cpu_tensor, non_blocking=non_blocking)
+                    gpu_tensor.copy_(
+                        cpu_tensor,
+                        non_blocking=non_blocking
+                        and (not current_platform.is_xpu() or cpu_tensor.is_pinned()),
+                    )
                     target.data = self._wrap_for_target(
                         target, self._in_use_dtype(gpu_tensor)
                     )
@@ -1506,7 +1531,7 @@ class LayerwiseOffloadManager:
                 mapped_cpu_weights=self._mapped_cpu_weights,
                 weight_metadata=self._weight_metadata,
                 device=self.device,
-                pin_slots=current_platform.is_cuda(),
+                pin_slots=current_platform.is_cuda() or current_platform.is_xpu(),
                 # Measured on a GB10: a copy_ straight from file-backed pages ran
                 # at 0.67 GiB/s (the driver stages pageable sources page by
                 # page) and the process's anonymous memory grew past 100 GiB;
@@ -1982,8 +2007,18 @@ class LayerwiseOffloadManager:
             )
         return totals
 
+    def layer_pin_cost_bytes(self) -> dict[int, int]:
+        totals = {layer_idx: 0 for layer_idx in self._weight_metadata}
+        for stores in (self._consolidated_cpu_weights, self._strided_cpu_weights):
+            for layer_idx, tensors in stores.items():
+                totals[layer_idx] += sum(
+                    pinned_host_bytes(tensor.untyped_storage().nbytes())
+                    for tensor in tensors.values()
+                )
+        return totals
+
     def pinned_host_weight_bytes(self) -> int:
-        layer_bytes = self.layer_host_store_bytes()
+        layer_bytes = self.layer_pin_cost_bytes()
         return sum(
             layer_bytes.get(layer_idx, 0) for layer_idx in self.pinned_layer_indices()
         )
@@ -2045,7 +2080,7 @@ class LayerwiseOffloadManager:
         current = self._layer_hosting[layer_idx]
         if (current == "pinned") == pinned:
             return
-        layer_bytes = self.layer_host_store_bytes().get(layer_idx, 0)
+        layer_bytes = self.layer_pin_cost_bytes().get(layer_idx, 0)
         if pinned and not self._pin_budget.request(
             component_name=self._pin_component_name,
             weight_bytes=layer_bytes,
@@ -2067,7 +2102,7 @@ class LayerwiseOffloadManager:
                     for tensor in stores.values():
                         storage = tensor.untyped_storage()
                         self._pin_budget.track_storage(storage)
-                        untracked_bytes -= storage.nbytes()
+                        untracked_bytes -= pinned_host_bytes(storage.nbytes())
         finally:
             self._pin_budget.release(untracked_bytes)
         self._layer_hosting[layer_idx] = "pinned" if pinned else "pageable"
@@ -2484,6 +2519,12 @@ def release_unused_pinned_memory() -> None:
     this internal binding; keeping the call isolated makes the compatibility
     boundary explicit until a public API is available.
     """
+    if current_platform.is_xpu():
+        empty_host_cache = getattr(torch.accelerator, "empty_host_cache", None)
+        if empty_host_cache is not None:
+            gc.collect()
+            empty_host_cache()
+        return
     if not current_platform.is_cuda():
         return
     gc.collect()

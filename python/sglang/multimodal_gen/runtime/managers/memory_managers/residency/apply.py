@@ -311,7 +311,10 @@ def _apply_component_target(
     if target_mode == RESIDENT:
         server_args.set_auto_residency_mode(name, RESIDENT)
         if not is_fsdp_managed_module(module):
-            module.to(current_platform.get_local_torch_device(), non_blocking=True)
+            module.to(
+                current_platform.get_local_torch_device(),
+                non_blocking=not current_platform.is_xpu(),
+            )
     elif target_mode == COMPONENT_OFFLOAD:
         server_args.set_auto_residency_mode(name, COMPONENT_OFFLOAD)
         module.to("cpu")
