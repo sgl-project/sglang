@@ -2217,8 +2217,11 @@ def test_qwen21_rocm_paths_follow_request_quality(monkeypatch, quality):
 @torch.no_grad()
 def test_qwen21_rocm_paths_stay_eager_while_compiling(monkeypatch):
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    spies, _, _, _ = _run_qwen21_rocm_paths(monkeypatch, "lossless")
+    spies, out, inp, qk_norm = _run_qwen21_rocm_paths(monkeypatch, "lossless")
     assert all(spy.call_count == 0 for spy in spies.values())
+    assert torch.equal(out.modulation, inp.norm(inp.x) * (1 + inp.scale))
+    assert torch.equal(out.rope, qwen_image21._eager_rope(inp.q, inp.rope))
+    assert torch.equal(out.qk_rope, qwen_image21._eager_rope(qk_norm(inp.q), inp.rope))
 
 
 # -------------------------------------------------------------------------
