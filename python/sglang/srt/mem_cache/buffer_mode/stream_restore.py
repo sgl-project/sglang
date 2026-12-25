@@ -647,18 +647,6 @@ class BufferStreamRestore:
 
         return matched_full, rotation_base
 
-    def _has_free_stream_load_slot(self) -> bool:
-        """Reserve one LayerDoneCounter producer slot for normal prefill
-        admission when multiple counters exist so intermediate stream chunks
-        cannot fill the ring ahead of `get_next_batch_to_run`."""
-        cache = self._pipeline._cache
-        if not cache.has_free_load_back_slot():
-            return False
-        cc = cache.cache_controller
-        num_counters = cc.layer_done_counter.num_counters
-        reserve = 1 if num_counters > 1 else 0
-        return len(cc.ack_load_queue) + reserve < num_counters
-
     def _try_launch_load(self, pending: PendingStreamLoad) -> Optional[bool]:
         """Queue and start H2D for one intermediate chunk without publishing it
         to the device tree yet (publication happens in `finish_load_back` after
@@ -697,7 +685,10 @@ class BufferStreamRestore:
         chunk_end = pending.matched_len + pending.num_tokens
         trim_tokens = matched_full - pending.matched_len
         load_tokens = pending.num_tokens - trim_tokens
-        if not self._has_free_stream_load_slot():
+        # Reserve one producer slot for normal prefill admission when multiple
+        # counters exist so intermediate stream chunks cannot fill the ring
+        # ahead of `get_next_batch_to_run`.
+        if not cache.has_free_load_back_slot(reserve=1):
             return None
         if not pipeline._ensure_full_capacity(load_tokens):
             return False

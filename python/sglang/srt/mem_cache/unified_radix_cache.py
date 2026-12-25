@@ -5973,13 +5973,21 @@ class UnifiedRadixCache(BasePrefixCache):
         ].finish_event
         return finish_event.query()
 
-    def has_free_load_back_slot(self) -> bool:
+    def has_free_load_back_slot(self, reserve: int = 0) -> bool:
         """Acks are reaped in lockstep across TP/CP ranks (and across PP stages
-        in cache mode; buffer_only with PP > 1 reaps acks per PP stage)."""
+        in cache mode; buffer_only with PP > 1 reaps acks per PP stage).
+
+        ``reserve`` keeps up to that many producer slots available for
+        higher-priority callers when ``num_counters > 1``.
+        """
         cc = self.cache_controller
         if cc is None:
             return True
-        return len(cc.ack_load_queue) < cc.layer_done_counter.num_counters
+        num_counters = cc.layer_done_counter.num_counters
+        effective_reserve = (
+            min(reserve, num_counters - 1) if reserve > 0 and num_counters > 1 else 0
+        )
+        return len(cc.ack_load_queue) + effective_reserve < num_counters
 
     # ---- Query / Inspection APIs ----
     # These APIs exist for compatibility with other RadixTree implementations.

@@ -684,10 +684,10 @@ class TestBufferModeStreamedRestore(
         busy_ticks = [False, False]
         real_has_slot = cons.has_free_load_back_slot
 
-        def _throttled_slot():
+        def _throttled_slot(*args, **kwargs):
             if busy_ticks:
                 return busy_ticks.pop()
-            return real_has_slot()
+            return real_has_slot(*args, **kwargs)
 
         req_id = CacheRequestHandle("stream-defer-slot", 0)
         with mock.patch.object(
@@ -1348,8 +1348,10 @@ class TestBufferModeStreamedRestore(
             next_idx = (counter.producer_index + 1) % counter.num_counters
             orig_pp = cons.pp_size
             orig_ev = counter.events[next_idx].load_events[-1]
+            synced = [False]
             mock_ev = mock.Mock()
-            mock_ev.query.return_value = True
+            mock_ev.query.side_effect = lambda: synced[0]
+            mock_ev.synchronize.side_effect = lambda: synced.__setitem__(0, True)
             try:
                 cons.pp_size = 2
                 counter.events[next_idx].load_events[-1] = mock_ev
@@ -1364,10 +1366,21 @@ class TestBufferModeStreamedRestore(
                     )
                 )
                 mock_ev.synchronize.assert_called_once()
-                self.assertGreaterEqual(cons.ready_to_load_host_cache(), 0)
+                self.assertEqual(cons.ready_to_load_host_cache(), next_idx)
             finally:
                 counter.events[next_idx].load_events[-1] = orig_ev
                 cons.pp_size = orig_pp
+
+            # Single-counter ring clamps reserve=1 to 0 so it never deadlocks.
+            orig_num = counter.num_counters
+            orig_acks = list(cc.ack_load_queue)
+            try:
+                counter.num_counters = 1
+                cc.ack_load_queue.clear()
+                self.assertTrue(cons.has_free_load_back_slot(reserve=1))
+            finally:
+                counter.num_counters = orig_num
+                cc.ack_load_queue.extend(orig_acks)
 
         # Drain all remaining acks and streams and verify bit-exact KV.
         remaining = list(
