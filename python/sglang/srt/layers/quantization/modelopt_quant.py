@@ -31,7 +31,11 @@ from sglang.srt.layers.moe.utils import (
     should_use_flashinfer_cutlass_moe_fp4_allgather,
 )
 from sglang.srt.layers.offloader import NoopOffloader, get_offloader
-from sglang.srt.layers.parameter import ModelWeightParameter, PerTensorScaleParameter
+from sglang.srt.layers.parameter import (
+    ModelWeightParameter,
+    PerTensorScaleParameter,
+    RowvLLMParameter,
+)
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     LinearMethodBase,
@@ -351,7 +355,14 @@ class ModelOptQuantConfig(QuantizationConfig):
         packed_modules_mapping: Optional[Dict[str, List[str]]],
     ):
         super().__init__()
-        self.packed_modules_mapping = packed_modules_mapping
+        # Default only when absent: a model may pass an empty dict it fills with
+        # fused shard names during construction (e.g. Dots3's
+        # `packed_modules_mapping = {}` plus `fused_qkv_a_g_proj_with_mqa`), and
+        # `or {}` would swap that reference for a fresh dict the model never
+        # populates.
+        self.packed_modules_mapping = (
+            {} if packed_modules_mapping is None else packed_modules_mapping
+        )
         self.exclude_modules = exclude_modules or []
         self.kv_cache_quant_algo = kv_cache_quant_algo
         self.use_per_token_activation = False
@@ -2096,10 +2107,9 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         # offline. Length == input_size_per_partition; shards along the input dim
         # (input_dim=0) so it splits correctly on row-parallel linears.
         if self.quant_config.is_awq:
-            pre_quant_scale = ModelWeightParameter(
+            pre_quant_scale = RowvLLMParameter(
                 data=torch.ones(input_size_per_partition, dtype=params_dtype),
                 input_dim=0,
-                output_dim=0,
                 weight_loader=weight_loader,
             )
             layer.register_parameter("pre_quant_scale", pre_quant_scale)
@@ -2321,6 +2331,8 @@ class ModelOptFp4LinearMethod(LinearMethodBase):
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if get_fp4_gemm_runner_backend().is_marlin():
+            if self.quant_config.is_awq:
+                x = x * layer.pre_quant_scale
             return apply_fp4_marlin_linear(
                 input=x,
                 weight=layer.weight,

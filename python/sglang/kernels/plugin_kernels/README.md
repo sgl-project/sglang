@@ -26,7 +26,7 @@ srt/kernel_plugins/          # SGLang's integration
 
 | Hardware | Server flag | Library |
 | --- | --- | --- |
-| `nvidia/` | `--enable-nvidia-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
+| `nvidia/` | `--enable-megakernel` | [sgl-nvidia-mega](https://github.com/sgl-project/sgl-nvidia-mega) |
 | `amd/` | `--enable-amd-monokernel` | [sgl-amd-mono](https://github.com/sgl-project/sgl-amd-mono) |
 | `xpu/` | `--enable-xpu-monokernel` | [sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) |
 
@@ -59,6 +59,24 @@ checks.
 API v5 uses `Requirements.device_targets` for device targeting and replaces
 `MegakernelSpec.features` with these argument-level requirements. Use `Requirements.ragged_verify_modes` to declare supported
 speculative verify modes.
+
+### Out-of-tree platform selection
+
+An out-of-tree platform can opt in with `PlatformCapabilities.supports_megakernel`
+and return its device target from `get_megakernel_target()`. The method must
+return the same target in the launcher, tokenizer, and workers without
+initializing the device runtime. A general plugin registers an exact entry
+with `register(architecture=..., target=..., path=...)`. Platform defaults
+can use `find_target_registration()` to consult registration metadata before
+loading a provider.
+
+Pass `--enable-megakernel` to select an exact match and validate it against the
+resolved launch settings. Without the flag, SGLang uses the ordinary model
+path. An explicit request fails at startup if there is no exact match. The
+launcher records the selection so a model worker can verify it against the
+registrations loaded at startup.
+Installation in an out-of-tree model worker requires the platform execution
+lifecycle.
 
 ## Operators
 
