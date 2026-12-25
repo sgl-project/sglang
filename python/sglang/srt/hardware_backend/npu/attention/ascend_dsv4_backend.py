@@ -2819,9 +2819,10 @@ class LowRatioCompressAscendBackendMixin:
             return buf[:total_rows]
         cache.pop("kv_buf", None)
         cache.pop("kv_loaded_source", None)
-        buf = torch.empty((total_rows, 1, head_dim), dtype=torch.bfloat16, device=device)
+        alloc_rows = max(16384, 1 << (total_rows - 1).bit_length()) if total_rows > 0 else 1
+        buf = torch.empty((alloc_rows, 1, head_dim), dtype=torch.bfloat16, device=device)
         cache["kv_buf"] = buf
-        return buf
+        return buf[:total_rows]
 
     def _dsv41_flashmla_prefill(
         self,
@@ -2955,8 +2956,14 @@ class LowRatioCompressAscendBackendMixin:
                     else pos_raw.to(torch.int32)
                 )
                 fm._dsv41_pos_i32_entry = (pos_full, t, pos_i32)
-            live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
-            dead_rows = None if live_rows is None else ~live_rows.reshape(-1)
+            # fused_norm_rope_attn_rope_cast.prefill already zeroes rows with no
+            # valid KV indices; skip the expensive 40x full-tensor masked_fill_
+            # when all query rows in standard prefill are live.
+            dead_rows = None
+            if getattr(fm, "request_window_layout", None) is not None:
+                live_rows = self._dsv41_live_rows_for(fm, forward_batch, t)
+                if live_rows is not None:
+                    dead_rows = ~live_rows.reshape(-1)
             out_fp8, out_sf = fused_flash_mla_prefill(
                 attention_q,
                 kv,
