@@ -891,22 +891,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
   __shared__ uint32_t s_threshold;
   __shared__ uint32_t s_count;
 
-  // Cluster c claims item N-1-c, then N-1-c-C: for C < N < 2C, slots [N-C, C) have no second
-  // item, so on Blackwell the longest row (first in batch order among equals) moves to slot C-1.
-  constexpr bool kPlaceLongest = SGL_ARCH_BLACKWELL_OR_GREATER;
-  constexpr uint32_t kLongestRowSlot = kNumPersistentClusters - 1;
-  __shared__ uint2 s_warp_longest[device::kWarpThreads];  // {longest seq_len, lanes holding it}
-
   const auto tx = threadIdx.x;
-  const uint32_t lane = tx % device::kWarpThreads, warp = tx / device::kWarpThreads;
-  const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
-  assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
-  if constexpr (kPlaceLongest) {
-    // Any threshold pools the longest rows first, so this overlaps the threshold choice.
-    const uint32_t longest = device::warp::reduce_max(seq_len);
-    const uint32_t lanes = __ballot_sync(device::warp::kFullMask, seq_len == longest);
-    if (lane == 0) s_warp_longest[warp] = {longest, lanes};
-  }
 
   if (static_cluster_threshold >= 0) {
     if (tx == 0) s_threshold = static_cluster_threshold;
@@ -962,50 +947,27 @@ __global__ __launch_bounds__(kBlockSize, 1) void topk_plan_cluster(
 
   const auto cluster_threshold = max(s_threshold, kPoolMinSeqLen);
 
-  // Compact items with seq_len > threshold into metadata[1..N]: their batch ids are the work list
-  // the persistent cluster pool fetches. The order decides which cluster runs which row, and so
-  // which rows share SMs, so a ballot and a scan of the warp counts give each row its batch-order
-  // slot rather than whichever warp reaches a shared counter first; kPlaceLongest swaps one pair.
+  // Compact items with seq_len > threshold into metadata[1..N] in batch order: their batch ids
+  // are the work list the persistent cluster pool fetches. The order decides which cluster runs
+  // which row, and so which rows share SMs, so it comes from a ballot and a scan of the warp
+  // counts rather than from whichever warp reaches a shared counter first.
   static_assert(kClusterMaxBatch <= kBlockSize && kBlockSize == device::kWarpThreads * device::kWarpThreads);
   __shared__ uint32_t s_warp_offset[device::kWarpThreads];
-  __shared__ uint32_t s_warp_ballot[device::kWarpThreads];
-  __shared__ uint32_t s_longest_slot;
+  const uint32_t lane = tx % device::kWarpThreads, warp = tx / device::kWarpThreads;
+  const uint32_t seq_len = tx < batch_size ? seq_lens[tx] : 0;
+  assert(static_cast<int32_t>(seq_len) >= 0 && "negative seq_len detected");
   const bool pooled = seq_len > cluster_threshold;
   const uint32_t ballot = __ballot_sync(device::warp::kFullMask, pooled);
   if (lane == 0) s_warp_offset[warp] = __popc(ballot);
-  if (kPlaceLongest && lane == 0) s_warp_ballot[warp] = ballot;
   __syncthreads();
   if (warp == 0) {
     const uint32_t count = s_warp_offset[lane];
     const uint32_t inclusive = device::warp::inclusive_sum(count, lane);
     s_warp_offset[lane] = inclusive - count;
     if (lane == device::kWarpThreads - 1) s_count = inclusive;
-  } else if (kPlaceLongest && warp == 1) {  // beside warp 0's scan: the longest row's slot
-    const uint32_t warp_ballot = s_warp_ballot[lane];
-    const auto [warp_longest, lanes] = s_warp_longest[lane];
-    const uint32_t longest_lanes = warp_longest == device::warp::reduce_max(warp_longest) ? lanes : 0;
-    const uint32_t winning_warp = __ffs(__ballot_sync(device::warp::kFullMask, longest_lanes != 0)) - 1;
-    const uint32_t count = __popc(warp_ballot);
-    const uint32_t n = device::warp::reduce_sum(count);
-    const uint32_t ties = device::warp::reduce_sum(__popc(longest_lanes));
-    const uint32_t offset = device::warp::reduce_sum(lane < winning_warp ? count : 0u);
-    // With more longest rows than one-item clusters (2C - N), one shares a cluster whatever the order.
-    const bool swap =
-        kNumPersistentClusters < n && n < 2 * kNumPersistentClusters && ties <= 2 * kNumPersistentClusters - n;
-    if (lane == winning_warp) {
-      const uint32_t rank = __popc(warp_ballot & ((1u << (__ffs(longest_lanes) - 1)) - 1));
-      s_longest_slot = swap ? offset + rank : kLongestRowSlot;  // kLongestRowSlot swaps with itself
-    }
   }
   __syncthreads();
-  if (pooled) {
-    uint32_t slot = s_warp_offset[warp] + __popc(ballot & ((1u << lane) - 1));
-    if constexpr (kPlaceLongest) {
-      const uint32_t longest_slot = s_longest_slot;
-      slot = slot == longest_slot ? kLongestRowSlot : slot == kLongestRowSlot ? longest_slot : slot;
-    }
-    metadata[1 + slot] = {tx, seq_len};
-  }
+  if (pooled) metadata[1 + s_warp_offset[warp] + __popc(ballot & ((1u << lane) - 1))] = {tx, seq_len};
   if (tx == 0) {
     auto* g = reinterpret_cast<GlobalMetadata*>(metadata);
     *g = {.cluster_threshold = cluster_threshold, .num_cluster_items = s_count};

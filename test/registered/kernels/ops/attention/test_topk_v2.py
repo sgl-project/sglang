@@ -430,48 +430,13 @@ def test_topk_v2_cluster_refine_page_outputs(batch: int) -> None:
             assert set(range(seq - ones, seq)) <= set(selected)
 
 
-def _pool_single_slot() -> int | None:
-    """Slot C - 1 of C persistent C8 clusters, where the Blackwell plan puts the
-    longest pooled row; None where the plan keeps the pool list in batch order."""
-    from sglang.kernels.jit.utils.arch import _jit_cuda_version
-    from sglang.kernels.jit.utils.occupancy import (
-        NoSchedulableClustersError,
-        get_max_active_clusters,
-    )
-
-    # SGL_ARCH_BLACKWELL_OR_GREATER within SUPPORT_CLUSTER (sm_100 to sm_10x).
-    if is_hip() or torch.cuda.get_device_capability()[0] != 10:
-        return None
-    if _jit_cuda_version() < (12, 9):
-        return None
-    try:
-        return get_max_active_clusters(cluster_size=8, occupancy=2) - 1
-    except NoSchedulableClustersError:
-        return None
-
-
-def _expected_pool_list(lens: list[int], threshold: int) -> list[list[int]]:
-    """The rows above ``threshold`` in batch order; on Blackwell, when the pool
-    runs between one and two waves (C < N < 2C) and no more rows tie for the
-    longest than there are one-item clusters (2C - N), the first longest row
-    swaps slots with C - 1."""
-    items = [[i, n] for i, n in enumerate(lens) if n > threshold]
-    single = _pool_single_slot()
-    clusters, count = (single or 0) + 1, len(items)
-    if single is not None and clusters < count < 2 * clusters:
-        longest = max(range(count), key=lambda j: (items[j][1], -j))
-        ties = sum(n == items[longest][1] for _, n in items)
-        if ties <= 2 * clusters - count:
-            items[longest], items[single] = items[single], items[longest]
-    return items
-
-
 @pytest.mark.parametrize("batch", [64, 200, 512])
 @pytest.mark.parametrize("static_threshold", [-1, 40000])
 @torch.inference_mode()
-def test_topk_v2_plan_pool_list_order(batch: int, static_threshold: int) -> None:
-    """The plan lists the pooled rows in batch order on every replay, but for
-    the longest row's single-cluster slot (see _expected_pool_list).
+def test_topk_v2_plan_pool_list_is_in_batch_order(
+    batch: int, static_threshold: int
+) -> None:
+    """The plan lists the pooled rows in batch order on every replay.
 
     The list decides which persistent cluster runs which row, and so which rows
     share SMs: an order that changes between replays changes the pool's time.
@@ -497,79 +462,8 @@ def test_topk_v2_plan_pool_list_order(batch: int, static_threshold: int) -> None
         plan = metadata.cpu()
         threshold, count = int(plan[0, 0]), int(plan[0, 1])
         assert count > 0, "every long row fits the pool"
-        expected = _expected_pool_list(lens.tolist(), threshold)
+        expected = [[i, n] for i, n in enumerate(lens.tolist()) if n > threshold]
         assert plan[1 : 1 + count].tolist() == expected
-
-
-# Rows tied for the longest length: one, two in one warp (the first not at
-# lane 0), two in two warps (the first at a higher lane), three, or every
-# pooled row.
-_TIED_ROWS = {
-    "one": [70],
-    "in_warp": [40, 37],
-    "across_warps": [33, 30],
-    "three": [33, 30, 70],
-}
-
-
-# Pool size waves * C + extra, for C persistent clusters; 2C - N one-item clusters.
-@pytest.mark.parametrize(
-    "waves,extra", [(1, 0), (1, 1), (1, 15), (2, -2), (2, -1), (2, 0)]
-)
-@pytest.mark.parametrize("ties", [*_TIED_ROWS, "all"])
-@torch.inference_mode()
-def test_topk_v2_plan_longest_pool_row_runs_alone(
-    waves: int, extra: int, ties: str
-) -> None:
-    """When the pool runs between one and two waves, the first longest pooled
-    row moves to slot C - 1, a one-item cluster, unless more rows tie for the
-    longest than there are one-item clusters. Only that pair of slots moves, the
-    pooled set and header are unchanged, and every replay gives the same list."""
-    single = _pool_single_slot()
-    if single is None:
-        pytest.skip("the pool list stays in batch order on this device")
-    clusters = single + 1
-    num_long = waves * clusters + extra
-    # cover the hard-coded tied rows whatever C is
-    batch = max(2 * clusters + 64, 1 + max(max(r) for r in _TIED_ROWS.values()))
-    gen = torch.Generator().manual_seed(num_long)
-    lens = torch.randint(1, 16384, (batch,), generator=gen)
-    tied = list(range(batch)) if ties == "all" else _TIED_ROWS[ties]
-    others = [r for r in torch.randperm(batch, generator=gen).tolist() if r not in tied]
-    long_rows = (tied + others)[:num_long]
-    lens[long_rows] = torch.randint(65536, 131072, (num_long,), generator=gen)
-    lens[[r for r in tied if r in long_rows]] = 262144
-    seq_lens = lens.to(torch.int32).cuda()
-    if not topk_v2_plan_is_written(seq_lens):
-        pytest.skip("this device does not build a persistent-pool plan")
-
-    metadata = plan_topk_v2(seq_lens, 40000)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        plan_topk_v2(seq_lens, 40000, out=metadata)
-    plans = []
-    for _ in range(10):
-        metadata.fill_(-1)
-        graph.replay()
-        plans.append(metadata.cpu())
-    plan = plans[0]
-    assert all(torch.equal(p, plan) for p in plans), "the list differs between replays"
-    count = int(plan[0, 1])
-    assert (int(plan[0, 0]), count) == (40000, num_long)
-    items = plan[1 : 1 + count].tolist()
-    batch_order = [[i, n] for i, n in enumerate(lens.tolist()) if n > 40000]
-    assert sorted(items) == batch_order
-
-    longest = max(n for _, n in batch_order)
-    num_longest = sum(n == longest for _, n in batch_order)
-    if clusters < count < 2 * clusters and num_longest <= 2 * clusters - count:
-        first = next(i for i, (_, n) in enumerate(batch_order) if n == longest)
-        assert batch_order[first][0] == min(r for r in tied if r in long_rows)
-        expected = list(batch_order)
-        expected[first], expected[single] = batch_order[single], batch_order[first]
-    else:
-        expected = batch_order
-    assert items == expected
 
 
 # --- exactness when the coarse histogram cannot discriminate -----------------

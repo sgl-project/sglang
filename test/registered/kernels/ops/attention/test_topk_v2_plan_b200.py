@@ -12,7 +12,6 @@ import torch
 from test_topk_v2 import (
     _assert_smallest_index_ties,
     _assert_topk_values,
-    _expected_pool_list,
     _invert,
     _make_page_table,
 )
@@ -126,7 +125,7 @@ def _plan(lens, static_threshold=-1):
     seq_lens = torch.tensor(lens, dtype=torch.int32, device="cuda")
     plan = plan_topk_v2(seq_lens, static_threshold).cpu()
     threshold, count = int(plan[0, 0]) & NONE, int(plan[0, 1])
-    # The pool list decides which cluster runs which row.
+    # The pool list is in batch order: it decides which cluster runs which row.
     items = list(map(tuple, plan[1 : 1 + count].tolist()))
     return lens, (threshold, count), items
 
@@ -134,7 +133,7 @@ def _plan(lens, static_threshold=-1):
 def _assert_plan(lens, static_threshold, expected) -> None:
     lens, header, items = _plan(lens, static_threshold)
     assert header == expected
-    assert items == list(map(tuple, _expected_pool_list(lens, expected[0])))
+    assert items == [(i, n) for i, n in enumerate(lens) if n > expected[0]]
 
 
 @requires_b200
