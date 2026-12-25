@@ -716,3 +716,83 @@ def test_adapter_events_become_half_second_chunks():
     assert len(inputs.condition_inputs[VIDU_REALTIME_PCM_CONDITION]) == CHUNK
     with pytest.raises(ValueError, match="after end"):
         _event(session, "audio", {"pcm": b"\x00\x00"})
+
+
+@pytest.mark.parametrize(
+    (
+        "available_gb",
+        "reserved_gb",
+        "overrides",
+        "device",
+        "expected",
+    ),
+    [
+        # 96 GiB RTX PRO 6000 / 80 GiB H100 after loading 15.4 GiB transformer
+        (78.8, 15.6, {}, "cuda:0", True),
+        (63.0, 15.6, {}, "cuda:0", True),
+        # 48 GiB card with both DiTs resident (44 + 17.21 = 61.21 > 46.6) stays on CPU
+        (31.0, 15.6, {}, "cuda:0", False),
+        # 48 GiB card with --dit-cpu-offload true (28 + 17.21 = 45.21 <= 46.6) fits on GPU
+        (46.6, 0.0, {"dit_cpu_offload": True}, "cuda:0", True),
+        # 32 GiB card stays on CPU even with --dit-cpu-offload true
+        (31.0, 0.0, {"dit_cpu_offload": True}, "cuda:0", False),
+        # Explicit opt-outs and memory mode keep CPU / residency-manager placement
+        (78.8, 15.6, {"performance_mode": "memory"}, "cuda:0", False),
+        (78.8, 15.6, {"encoder_parallel": "none"}, "cuda:0", False),
+        (78.8, 15.6, {"text_encoder_cpu_offload": True}, "cuda:0", False),
+        (
+            78.8,
+            15.6,
+            {"component_residency": ["text_encoder=resident"]},
+            "cuda:0",
+            False,
+        ),
+        # Multi-GPU uses folded encoder sharding instead
+        (78.8, 15.6, {"num_gpus": 2}, "cuda:0", False),
+        # Editing with BCG reserves ~38 GiB for rolling-window graphs: stays on CPU on 96 GiB, fits on 141+ GiB
+        (78.8, 15.6, {"enable_breakable_cuda_graph": True}, "cuda:0", False),
+        (120.0, 15.6, {"enable_breakable_cuda_graph": True}, "cuda:0", True),
+        # Avatar with BCG keeps T5Gemma on GPU on 80-96 GiB cards
+        (
+            78.8,
+            15.6,
+            {"model_variant": "avatar-mini", "enable_breakable_cuda_graph": True},
+            "cuda:0",
+            True,
+        ),
+        # Non-CUDA device stays on CPU
+        (78.8, 15.6, {}, "cpu", False),
+    ],
+)
+def test_keep_unfolded_text_encoder_on_gpu_respects_vram_and_flags(
+    tmp_path, monkeypatch, available_gb, reserved_gb, overrides, device, expected
+):
+    from sglang.multimodal_gen.configs.pipeline_configs.vidu_s3 import (
+        keep_unfolded_text_encoder_on_gpu,
+    )
+    from sglang.multimodal_gen.runtime.server_args import ServerArgs
+    from sglang.multimodal_gen.test.unit.conftest import mock_cuda_platform
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps({"_library": "vidu-s3", "_class_name": "ViduS3Pipeline"})
+    )
+    total_free_gb = available_gb + reserved_gb
+    with mock_cuda_platform(memory_gb=96, available_memory_gb=total_free_gb):
+        args = ServerArgs.from_dict(
+            {
+                "model_path": str(tmp_path),
+                "model_variant": "editing-mini",
+                **overrides,
+            }
+        )
+    monkeypatch.setattr(
+        torch.cuda,
+        "mem_get_info",
+        lambda _dev=None: (int(available_gb * (1024**3)), 96 * (1024**3)),
+    )
+    monkeypatch.setattr(
+        torch.cuda,
+        "memory_reserved",
+        lambda _dev=None: int(reserved_gb * (1024**3)),
+    )
+    assert keep_unfolded_text_encoder_on_gpu(args, device) is expected

@@ -149,7 +149,7 @@ class ViduS3Pipeline(ComposedPipelineBase):
         avatar = self.snapshot.task == "avatar"
         fold_text = fold_text_encoder(server_args)
         # Keep these where their loaders place them: the audio encoders on the
-        # GPU, and T5Gemma on the CPU unless it is folded across the replica.
+        # GPU, and unfolded T5Gemma on GPU (when VRAM fits) or CPU.
         pinned_components = ("audio_encoder", "audio_vae") + (
             () if fold_text else ("text_encoder",)
         )
