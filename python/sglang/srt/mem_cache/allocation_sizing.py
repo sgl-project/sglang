@@ -70,7 +70,8 @@ def get_decode_ahead() -> int:
             (page_size - 1) + spec_steps + page_size - 1
         ) // page_size
         write_len = max(num_new_pages_per_topk * page_size * spec_topk, spec_tokens)
-    return 2 * write_len
+    # The STANDALONE draft writes one slot past the target (standalone_utils).
+    return 2 * write_len + int(spec_algo.is_standalone())
 
 
 def decode_alloc_targets(reqs, *, page_size: int):

@@ -1,6 +1,11 @@
-import logging
-from typing import Optional
+from __future__ import annotations
 
+import logging
+from typing import TYPE_CHECKING, Optional
+
+from sglang.kernels.ops.speculative.cache_locs import (
+    assign_extend_cache_locs_uniform_func,
+)
 from sglang.srt.configs.draft_parallel import DraftParallelSpec, DraftTPExecution
 from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -27,6 +32,17 @@ from sglang.srt.speculative.spec_utils import (
     draft_tp_context,
     get_plan_stream,
 )
+from sglang.srt.speculative.standalone_utils import (
+    decode_batch_past_bonus,
+    prefill_batch_with_bonus,
+)
+
+if TYPE_CHECKING:
+    import torch
+
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.kv.alloc.iteration_ids import IterationIds
+    from sglang.srt.speculative.eagle_info import EagleDraftInput
 
 logger = logging.getLogger(__name__)
 
@@ -121,6 +137,46 @@ class StandaloneDraftWorker(EagleDraftWorker):
         )
         self.init_token_map()
         self.init_lm_head()
+
+    def _draft_extend_for_prefill(
+        self,
+        batch: ScheduleBatch,
+        target_hidden_states: Optional[torch.Tensor],
+        next_token_ids: torch.Tensor,
+        mm_input_embeds: Optional[torch.Tensor] = None,
+        iteration_ids: Optional[IterationIds] = None,
+    ) -> EagleDraftInput:
+        self.draft_runtime.note_draft_extend()
+        if not batch.forward_mode.is_idle():
+            batch = prefill_batch_with_bonus(
+                batch,
+                bonus_tokens=next_token_ids,
+                req_to_token=self.req_to_token_pool.req_to_token,
+            )
+        # mm_input_embeds and iteration_ids describe the target's rows.
+        return self._run_draft_extend_for_prefill(
+            batch,
+            target_hidden_states=target_hidden_states,
+            next_token_ids=next_token_ids,
+            mm_input_embeds=None,
+        )
+
+    def _prepare_decode_draft_batch(
+        self, batch: ScheduleBatch, *, for_extend: bool
+    ) -> ScheduleBatch:
+        if batch.forward_mode.is_idle():
+            return batch
+        draft_batch = decode_batch_past_bonus(batch)
+        if for_extend:
+            draft_batch.out_cache_loc = assign_extend_cache_locs_uniform_func(
+                req_pool_indices=batch.req_pool_indices,
+                req_to_token=self.req_to_token_pool.req_to_token,
+                start_offset=draft_batch.seq_lens,
+                batch_size=len(batch.seq_lens),
+                draft_token_num=self.speculative_num_draft_tokens,
+                device=self.device,
+            )
+        return draft_batch
 
     def init_lm_head(self):
         """Override to prevent sharing embeddings and lm_head with target model."""

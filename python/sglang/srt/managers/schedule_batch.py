@@ -1066,6 +1066,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         self.req_pool_indices_cpu = req_pool_indices_cpu
         self.orig_seq_lens = orig_seq_lens_tensor
         self.out_cache_loc = out_cache_loc
+        if self.spec_algorithm is not None and self.spec_algorithm.is_standalone():
+            from sglang.srt.speculative.standalone_utils import (
+                reserve_prefill_bonus_slots,
+            )
+
+            reserve_prefill_bonus_slots(self)
         self.input_embeds = (
             torch.tensor(input_embeds, pin_memory=_pin).to(
                 self.device, non_blocking=True

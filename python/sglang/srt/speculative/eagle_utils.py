@@ -1360,12 +1360,17 @@ def _verify_outputs(
 def eagle_prepare_for_decode(batch: ScheduleBatch):
     batch.maybe_evict_swa()
 
-    allocated_lens, target_lens, num_new_tokens = decode_alloc_targets(
+    allocated_lens, target_lens, _ = decode_alloc_targets(
         batch.reqs, page_size=batch.token_to_kv_pool_allocator.page_size
     )
     for r in batch.reqs:
         r.decode_batch_idx += 1
+    alloc_spec_rows(batch, allocated_lens=allocated_lens, target_lens=target_lens)
 
+
+def alloc_spec_rows(
+    batch: ScheduleBatch, *, allocated_lens: List[int], target_lens: List[int]
+) -> None:
     cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
     nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
 
@@ -1395,6 +1400,6 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
         cur_kv_lens_cpu=cur_kv_lens_cpu,
         nxt_kv_lens=nxt_kv_lens,
         nxt_kv_lens_cpu=nxt_kv_lens_cpu,
-        num_needed_tokens=num_new_tokens,
+        num_needed_tokens=sum(target_lens) - sum(allocated_lens),
         batch=batch,
     )
