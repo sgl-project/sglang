@@ -867,23 +867,23 @@ def kda_decode_mtp_kernel(
     if cutlass.const_expr(APPLY_ONORM):
         cute.arch.barrier()
         for i_t in cutlass.range(warp_idx, T_LOOP, NUM_WARPS):
-            sumsq = cutlass.Float32(0.0)
-            for i in range(VEC_SIZE):
-                _o = sOall[i_t * HEAD_DIM + i * 32 + in_warp_tid]
-                sumsq += _o * _o
-            for offset in [16, 8, 4, 2, 1]:
-                sumsq += cute.arch.shuffle_sync_bfly(
-                    sumsq, offset=offset, mask=-1, mask_and_clamp=31
+            if i_t < n_tok:
+                sumsq = cutlass.Float32(0.0)
+                for i in range(VEC_SIZE):
+                    _o = sOall[i_t * HEAD_DIM + i * 32 + in_warp_tid]
+                    sumsq += _o * _o
+                for offset in [16, 8, 4, 2, 1]:
+                    sumsq += cute.arch.shuffle_sync_bfly(
+                        sumsq, offset=offset, mask=-1, mask_and_clamp=31
+                    )
+                rms = cute.math.rsqrt(
+                    sumsq / cutlass.Float32(HEAD_DIM) + onorm_eps, fastmath=True
                 )
-            rms = cute.math.rsqrt(
-                sumsq / cutlass.Float32(HEAD_DIM) + onorm_eps, fastmath=True
-            )
-            for i in range(VEC_SIZE):
-                v_idx = i * 32 + in_warp_tid
-                raw_o = sOall[i_t * HEAD_DIM + v_idx]
-                gate = sOnormGate[i_t * HEAD_DIM + v_idx]
-                weight = sOnormWeight[v_idx]
-                if i_t < n_tok:
+                for i in range(VEC_SIZE):
+                    v_idx = i * 32 + in_warp_tid
+                    raw_o = sOall[i_t * HEAD_DIM + v_idx]
+                    gate = sOnormGate[i_t * HEAD_DIM + v_idx]
+                    weight = sOnormWeight[v_idx]
                     o[0, bos + i_t, i_hv, v_idx] = cutlass.BFloat16(
                         raw_o * rms * weight * gate
                     )
@@ -1192,7 +1192,11 @@ def fused_kda_decode_mtp_dspark(
                 f"DSpARK KDA MTP ragged verify requires N>0, T>=1, 0<=num_spec<=7; "
                 f"got T={T}, N={N}, num_spec={num_spec}"
             )
-        is_ragged = T != N * (1 + num_spec)
+        # An explicit num_spec opts into ragged varlen semantics: even when the
+        # graph tier T happens to equal N * (1 + num_spec), individual requests
+        # may still verify fewer than (1 + num_spec) tokens leaving an uncovered
+        # tail [cu_seqlens[N], T) that must stay zeroed and off dense-only paths.
+        is_ragged = True
     if recurrent_state.shape[1:] != (H, TILE_K, TILE_K):
         raise ValueError("expected recurrent state layout [pool, H, V=128, K=128]")
     # 16-byte cp.async: slot pitch / offset must be a multiple of 4 fp32 or
