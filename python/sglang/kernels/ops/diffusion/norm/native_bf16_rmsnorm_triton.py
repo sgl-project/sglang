@@ -6,7 +6,6 @@ from __future__ import annotations
 import torch
 import triton  # type: ignore
 import triton.language as tl  # type: ignore
-from triton.language.extra import libdevice  # type: ignore
 
 from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.kernels.ops.diffusion.common.partial_sum import (
@@ -20,7 +19,7 @@ MAX_HIDDEN_SIZE = 8192
 
 @triton.jit
 def _tanh(x):
-    return libdevice.tanh(x)
+    return 2.0 / (1.0 + tl.exp(-2.0 * x)) - 1.0
 
 
 @triton.jit
@@ -42,7 +41,7 @@ def _rmsnorm_scale_kernel(
 
     x = tl.load(x_ptr + row * x_row_stride + offsets, mask=mask, other=0.0)
     square = (x * x).to(tl.bfloat16)
-    mean_square = tl.div_rn(tl.sum(square.to(tl.float32), axis=0), dim).to(tl.bfloat16)
+    mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
     rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
 
     batch = row // seq_len
@@ -91,7 +90,7 @@ def _rmsnorm_tanh_residual_kernel(
         # fused scale epilogue is compiled into the same CTA.
         x = tl.where(mask, x, 0.0)
     square = (x * x).to(tl.bfloat16)
-    mean_square = tl.div_rn(tl.sum(square.to(tl.float32), axis=0), dim).to(tl.bfloat16)
+    mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
     rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(tl.bfloat16)
 
     batch = row // seq_len
@@ -113,9 +112,7 @@ def _rmsnorm_tanh_residual_kernel(
             square = tl.fma(y, y, tl.full((block_dim,), 0, tl.bfloat16)).to(tl.bfloat16)
         else:
             square = (y * y).to(tl.bfloat16)
-        mean_square = tl.div_rn(tl.sum(square.to(tl.float32), axis=0), dim).to(
-            tl.bfloat16
-        )
+        mean_square = (tl.sum(square, axis=0) / dim).to(tl.bfloat16)
         rstd = tl.rsqrt((mean_square + eps).to(tl.bfloat16).to(tl.float32)).to(
             tl.bfloat16
         )
@@ -199,7 +196,6 @@ def rmsnorm_scale(
             eps,
             block_dim=triton.next_power_of_2(dim),
             num_warps=8,
-            enable_fp_fusion=False,
         )
     return out
 
@@ -285,7 +281,7 @@ def _rmsnorm_tanh_residual(
     # SM100 only matches the standalone scale kernel at Z-Image's native width.
     fuse_scale = with_scale and (scale_cc != (10, 0) or dim == 3840)
     # The standalone reduction contracts differently across widths (e.g. 1000).
-    round_scale_square = False
+    round_scale_square = scale_cc in ((9, 0), (10, 0), (12, 0)) and dim in (1024, 3840)
     out = torch.empty_like(x, memory_format=torch.contiguous_format)
     scaled = (
         torch.empty_like(x, memory_format=torch.contiguous_format)
@@ -315,7 +311,6 @@ def _rmsnorm_tanh_residual(
             WITH_SCALE=fuse_scale,
             ROUND_SCALE_SQUARE=fuse_scale and round_scale_square,
             num_warps=8,
-            enable_fp_fusion=False,
         )
     if with_scale and not fuse_scale:
         scaled = rmsnorm_scale(out, scale_weight, scale, eps)

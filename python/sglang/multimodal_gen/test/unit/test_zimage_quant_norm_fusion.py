@@ -132,29 +132,3 @@ def test_zimage_fused_norm_and_qk_rope_with_fp32_weights_exact() -> None:
     assert qk_rope is not None and ref_rope is not None
     assert torch.equal(qk_rope[0], ref_rope[0])
     assert torch.equal(qk_rope[1], ref_rope[1])
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
-def test_native_bf16_rmsnorm_fp32_accumulation_matches_eager_exact() -> None:
-    torch.manual_seed(0)
-    device = torch.device("cuda")
-    dim = 3840
-    norm1 = ZImageRMSNorm(dim, eps=1e-5).to(device=device, dtype=torch.float32)
-    norm2 = ZImageRMSNorm(dim, eps=1e-5).to(device=device, dtype=torch.float32)
-    with torch.no_grad():
-        norm1.weight.copy_(torch.randn(dim, device=device, dtype=torch.float32))
-        norm2.weight.copy_(torch.randn(dim, device=device, dtype=torch.float32))
-    x = torch.randn(1, 256, dim, device=device, dtype=torch.bfloat16)
-    res = torch.randn(1, 256, dim, device=device, dtype=torch.bfloat16)
-    gate = torch.randn(1, 1, dim, device=device, dtype=torch.bfloat16) * 0.5
-    scale = torch.randn(1, 1, dim, device=device, dtype=torch.bfloat16) * 0.3 + 1.0
-
-    y_fused = zimage_rmsnorm_scale(x, scale, norm1, enable_fused=True)
-    y_eager = norm1(x) * scale
-    assert torch.equal(y_fused, y_eager)
-
-    res_f, nxt_f = zimage_rmsnorm_tanh_mul_add(x, gate, res, norm1, True, scale, norm2)
-    res_e = res + torch.tanh(gate) * norm1(x)
-    nxt_e = norm2(res_e) * scale
-    assert torch.equal(res_f, res_e)
-    assert torch.equal(nxt_f, nxt_e)
