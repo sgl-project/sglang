@@ -190,10 +190,7 @@ def gather_dp_attention_lora_batch_info(
         if logprobs_chunk_size is not None
         else envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
     )
-    if (
-        envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
-        and global_weight_indices.shape[0] > chunk_size
-    ):
+    if 0 < chunk_size < global_weight_indices.shape[0]:
         lm_head_pass_batch_infos = [
             build_token_lora_batch_info(
                 template, global_weight_indices[start : start + chunk_size]

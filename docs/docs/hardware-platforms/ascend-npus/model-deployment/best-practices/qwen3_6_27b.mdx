@@ -78,7 +78,7 @@ export SGLANG_SET_CPU_AFFINITY=1
 export SGLANG_VIT_ENABLE_CUDA_GRAPH=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -178,7 +178,7 @@ export SGLANG_SET_CPU_AFFINITY=1
 export SGLANG_VIT_ENABLE_CUDA_GRAPH=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -279,7 +279,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -377,7 +377,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=0
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -471,7 +471,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 2 \
@@ -562,7 +562,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 4 \
@@ -654,7 +654,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --tp-size 4 \

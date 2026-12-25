@@ -14,6 +14,7 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.mem_cache.capacity import create_prefill_budget
+from sglang.srt.mem_cache.decode_prealloc import DecodePreallocator
 from sglang.srt.mem_cache.kv.alloc import band as band_module
 from sglang.srt.mem_cache.kv.alloc.band import allocator_operation
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
@@ -983,18 +984,15 @@ class TestDecodePreallocationTakesItsStateSlots(CustomTestCase):
     """A decode preallocation's state slot and tokens come from the same bytes:
     admission prices them together, refusing what separate checks admit."""
 
-    def _queue(self, allocator):
-        from sglang.srt.disaggregation.decode import DecodePreallocQueue
-
-        queue = object.__new__(DecodePreallocQueue)
-        queue.tree_cache = _empty_tree()
-        queue.token_to_kv_pool_allocator = allocator
-        queue.req_to_token_pool = SimpleNamespace(
+    def _preallocator(self, allocator):
+        requests = SimpleNamespace(
             holds_state_slots=True,
             enable_mamba_extra_buffer=False,
             mamba_initial_tracking_slots=0,
         )
-        return queue
+        return DecodePreallocator(
+            requests, allocator, 0, tree_cache=_empty_tree(), bind_window_tails=False
+        )
 
     def _check(self, device):
         req = SimpleNamespace(kv=SimpleNamespace(holds_mamba=False))
@@ -1011,16 +1009,13 @@ class TestDecodePreallocationTakesItsStateSlots(CustomTestCase):
                             )
                         if held_tokens:
                             self.assertIsNotNone(allocator.alloc(held_tokens))
-                        queue = self._queue(allocator)
-                        slots = queue._pending_state_slots(req)
+                        memory = self._preallocator(allocator)
+                        slots = memory.pending_state_slots(req)
                         self.assertEqual(slots, 1)
-                        budget = create_prefill_budget(allocator, queue.tree_cache)
-                        alone = queue._prealloc_reservation_fits(
-                            token_demand(allocator, tokens, tokens), budget=budget
-                        )
-                        if not queue._prealloc_reservation_fits(
+                        budget = create_prefill_budget(allocator, memory.tree_cache)
+                        alone = budget.admits(token_demand(allocator, tokens, tokens))
+                        if not budget.admits(
                             token_demand(allocator, tokens, tokens, state_slots=slots),
-                            budget=budget,
                         ):
                             split_admits += alone
                             continue

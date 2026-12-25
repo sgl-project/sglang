@@ -16,7 +16,6 @@
 import dataclasses
 import functools
 import logging
-import os
 from contextlib import contextmanager
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -167,9 +166,7 @@ def _gfx1250_lmhead_applies(x: torch.Tensor, w: torch.Tensor) -> bool:
     global _GFX1250_LMHEAD
     if _GFX1250_LMHEAD is None:
         try:
-            _GFX1250_LMHEAD = os.environ.get(
-                "SGLANG_ROCM_MUSE_GFX1250_LMHEAD", "1"
-            ) == "1" and (
+            _GFX1250_LMHEAD = (
                 "gfx1250" in torch.cuda.get_device_properties(x.device).gcnArchName
             )
         except Exception:
@@ -2311,11 +2308,9 @@ class LogitsProcessor(nn.Module):
                 offset += length
             pooled_indices = async_h2d_tensor(torch.cat(pooled), device)
             processor = self.input_logprob_processor
-            chunk_size = (
-                processor.logprobs_chunk_size
-                if processor.enable_logprobs_chunk
-                else total
-            )
+            chunk_size = processor.logprobs_chunk_size
+            if chunk_size <= 0:
+                chunk_size = total
             # LoRA prepares separate routing metadata for each LM head pass.
             use_lora_pass = total > chunk_size and hasattr(lm_head, "set_lm_head_pass")
             for pass_idx, start in enumerate(range(0, total, chunk_size)):
@@ -2548,11 +2543,12 @@ def configure_logprob_chunk_size(
     when free memory is tight. Explicit SGLANG_LOGPROB_CHUNK_SIZE overrides are
     always preserved.
     """
+    default_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
     if (
         is_draft_worker
         or model is None
         or envs.SGLANG_LOGPROB_CHUNK_SIZE.is_set()
-        or not envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
+        or default_chunk_size <= 0
     ):
         return None
     device_type = str(device).split(":", 1)[0]
@@ -2563,7 +2559,7 @@ def configure_logprob_chunk_size(
         module
         for module in model.modules()
         if isinstance(module, LogitsProcessor)
-        and module.input_logprob_processor.enable_logprobs_chunk
+        and module.input_logprob_processor.logprobs_chunk_size > 0
         and not module.do_tensor_parallel_all_gather_dp_attn
         and not module._lm_head_vp_spans_replicas
     ]
@@ -2587,7 +2583,6 @@ def configure_logprob_chunk_size(
             lm_head_dtype = torch.float32
             break
 
-    default_chunk_size = envs.SGLANG_LOGPROB_CHUNK_SIZE.get()
     resolved_sizes = []
     max_vocab_size = 0
     max_bytes_per_row = 0

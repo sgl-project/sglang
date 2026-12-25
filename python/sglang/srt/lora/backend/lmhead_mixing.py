@@ -6,6 +6,8 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
 class LoRABackendLmHeadMixing:
+    lm_head_logprobs_chunk_size: Optional[int] = None
+
     def init_lm_head_config(self):
         self.lm_head_batch_info = None
         # Precomputed per-pass lm_head batch_infos.  When the logits processor
@@ -41,16 +43,10 @@ class LoRABackendLmHeadMixing:
         Returns None if logprobs chunking is disabled or the pruned token
         count does not exceed the logprobs chunk size.
         """
-        logprobs_chunk_size = self._get_lm_head_logprobs_chunk_size()
-        enable_logprobs_chunk = envs.SGLANG_ENABLE_LOGPROB_CHUNK.get()
-        pruned_total = sum(pruned_lens)
-
-        if not enable_logprobs_chunk or pruned_total <= logprobs_chunk_size:
+        chunk_size = self._get_lm_head_logprobs_chunk_size()
+        if not 0 < chunk_size < sum(pruned_lens):
             return None
-
-        return build_lm_head_pass_segments(
-            weight_indices, pruned_lens, logprobs_chunk_size
-        )
+        return build_lm_head_pass_segments(weight_indices, pruned_lens, chunk_size)
 
     def _prepare_lm_head_batch_info(
         self,

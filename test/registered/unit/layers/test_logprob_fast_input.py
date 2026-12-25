@@ -1,6 +1,6 @@
 """Fast input-logprob path must match the log-softmax reference.
 
-The fast path (SGLANG_ENABLE_FAST_INPUT_LOGPROBS) computes token / top-k /
+The fast path computes token / top-k /
 token-ids logprobs directly from logits with a per-row logsumexp normalizer,
 never materializing the full-vocab log-softmax. Same math, so results must
 agree with the reference path to floating-point tolerance, with identical
@@ -32,11 +32,10 @@ from sglang.srt.layers.logprob_processor import (
 from sglang.srt.lora.backend.lmhead_mixing import LoRABackendLmHeadMixing
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.utils.device import is_pin_memory_available
-from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
+from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.logprob_test_utils import coverage_cases, finalized
 from sglang.test.test_utils import CustomTestCase, published_topology
 
-register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 
 VOCAB = 11
@@ -98,8 +97,7 @@ def _build_batch(seq_specs, dtype, vocab=VOCAB):
 
 def _run(proc, batch, fast, chunk_size):
     pruned_states, sample_indices, input_logprob_indices, t2s, metadata = batch
-    proc.enable_logprobs_chunk = chunk_size is not None
-    proc.logprobs_chunk_size = chunk_size if chunk_size is not None else 10**9
+    proc.logprobs_chunk_size = chunk_size or 0
     proc.enable_fast_input_logprobs = fast
 
     def get_logits_fn(states, lm_head, logits_metadata, **kwargs):
@@ -583,7 +581,6 @@ class TestFastInputLogprobs(CustomTestCase):
         view; non-contiguous gaps must fall back to indexed gather with exact values."""
         torch.manual_seed(0)
         proc = InputLogprobProcessor(vocab_size=VOCAB)
-        proc.enable_logprobs_chunk = True
         proc.enable_fast_input_logprobs = True
 
         # (a) Contiguous prompt: every chunk's logprob rows form a contiguous span.
@@ -651,7 +648,6 @@ class TestFastInputLogprobs(CustomTestCase):
                 batch = _build_batch([(4, 0), (2, 2), (5, 1)], dtype)
                 pruned, sample_idx, lp_idx, t2s, meta = batch
                 proc = InputLogprobProcessor(vocab_size=VOCAB)
-                proc.enable_logprobs_chunk = True
                 proc.logprobs_chunk_size = 3
                 proc.enable_fast_input_logprobs = True
 
@@ -777,7 +773,6 @@ class TestFastInputLogprobs(CustomTestCase):
             lp = LogitsProcessor(
                 SimpleNamespace(vocab_size=vocab, final_logit_softcapping=None)
             )
-            lp.input_logprob_processor.enable_logprobs_chunk = True
             lp.input_logprob_processor.logprobs_chunk_size = 4
 
             lp.input_logprob_processor.enable_fast_input_logprobs = False
@@ -833,7 +828,6 @@ class TestFastInputLogprobs(CustomTestCase):
                 SimpleNamespace(vocab_size=vocab_size, final_logit_softcapping=None)
             )
             lp.do_tensor_parallel_all_gather = True
-            lp.input_logprob_processor.enable_logprobs_chunk = True
             lp.input_logprob_processor.enable_fast_input_logprobs = True
             lp.input_logprob_processor.logprobs_chunk_size = 2048
             model = _DummyModel(lp)
