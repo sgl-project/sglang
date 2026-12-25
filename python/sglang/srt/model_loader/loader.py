@@ -151,6 +151,7 @@ from sglang.srt.model_loader.weight_utils import (
     pt_weights_iterator,
     safetensors_weights_iterator,
     set_runai_streamer_env,
+    should_auto_prefetch_checkpoints,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.utils import (
@@ -173,18 +174,33 @@ _is_npu = is_npu()
 logger = logging.getLogger(__name__)
 
 
+def _registered_data_ptrs(module: torch.nn.Module) -> set[int]:
+    return {
+        tensor.data_ptr()
+        for tensor in (*module.parameters(), *module.buffers())
+        if not tensor.is_meta
+        and tensor.layout == torch.strided
+        and not isinstance(tensor, torch.nn.parameter.UninitializedTensorMixin)
+    }
+
+
 @contextmanager
 def device_loading_context(module: torch.nn.Module, target_device: torch.device):
     if target_device.type == "cpu":
         yield module
         return
 
+    data_ptrs_before = _registered_data_ptrs(module)
     with stage_module_for_post_load(
         module,
         target_device,
         pin_memory=target_device.type != "cpu" and is_pin_memory_available(),
     ):
         yield module
+    # The staging context held every tensor the hook dropped until this point;
+    # return their memory before the next module's tensors land in it and pin it.
+    if data_ptrs_before - _registered_data_ptrs(module):
+        current_platform.empty_cache()
 
 
 # The checkpoint files the default loader read, as (folder, files), by the weight source's
@@ -901,6 +917,8 @@ class DefaultModelLoader(BaseModelLoader):
         elif use_safetensors:
             weight_loader_disable_mmap = get_model().weight_loader_disable_mmap
             configured_prefetch = get_model().weight_loader_prefetch_checkpoints
+            if configured_prefetch is None:
+                configured_prefetch = should_auto_prefetch_checkpoints(hf_weights_files)
             start_iterator_prefetch = (
                 configured_prefetch and not startup_prefetch_started
             )

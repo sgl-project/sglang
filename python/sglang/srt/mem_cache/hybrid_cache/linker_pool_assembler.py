@@ -478,14 +478,41 @@ def _build_kv_device_pool_group(
     page_size: int,
     mtp_draft_device_pools: tuple[Any, ...] = (),
 ) -> DevicePoolGroup:
-    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
 
+    if type(kvcache) is MHATokenToKVPool:
+        return _build_mha_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
     if not isinstance(kvcache, DSATokenToKVPool):
         raise ValueError(
-            "The direct external linker supports only DSA among single KV "
-            f"pools, got {type(kvcache).__name__}."
+            "The direct external linker supports only DSA and plain MHA among "
+            f"single KV pools, got {type(kvcache).__name__}."
         )
     return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
+
+
+def _build_mha_device_pool_group(
+    kvcache: Any,
+    page_size: int,
+    mtp_draft_device_pools: tuple[Any, ...] = (),
+) -> DevicePoolGroup:
+    if (
+        kvcache.page_size != page_size
+        or get_parallel().attn_dcp_size > 1
+        or mtp_draft_device_pools
+    ):
+        raise ValueError(
+            "The direct external linker supports a plain MHA pool only at the "
+            "tree page size, without DCP or packed draft KV."
+        )
+    if kvcache.use_hnd or kvcache.kv_cache_layout != "nhd":
+        raise ValueError(
+            "The direct external linker supports a plain MHA pool only with "
+            f"NHD layout, got {kvcache.kv_cache_layout!r} (use_hnd={kvcache.use_hnd})."
+        )
+    layer_mapping = {layer: layer for layer in range(len(kvcache.k_buffer))}
+    entry = _mha_device_pool_entry(PoolName.KV, kvcache, layer_mapping, page_size)
+    # Not rank_replicated: MHA heads are TP-sharded.
+    return DevicePoolGroup([entry], len(layer_mapping), page_size)
 
 
 def _build_dsa_device_pool_group(
@@ -516,6 +543,28 @@ def _build_dsa_device_pool_group(
         target_device_layer_num=num_layers,
         draft_layer_num=len(draft_kv_buffers),
     )
+    # Layers that reuse the previous layer's top-k hold a 0-row index-K placeholder
+    # (compact indexer layout), so the indexer entry maps only layers that store keys.
+    indexer_layers = [
+        layer
+        for layer in range(num_layers)
+        if kvcache.index_k_with_scale_buffer[layer].shape[0]
+    ]
+    target_indexer_mapping = {
+        layer: index for index, layer in enumerate(indexer_layers)
+    }
+    if any(
+        depth not in target_indexer_mapping
+        for depth in range(len(draft_indexer_buffers))
+    ):
+        raise ValueError(
+            "DSA MTP index-K packs onto target layers 0..n-1, which must store index-K."
+        )
+    indexer_mapping = _with_packed_draft_mapping(
+        target_indexer_mapping,
+        target_device_layer_num=len(indexer_layers),
+        draft_layer_num=len(draft_indexer_buffers),
+    )
     entries = [
         DevicePoolEntry(
             name=PoolName.KV,
@@ -533,13 +582,21 @@ def _build_dsa_device_pool_group(
             name=PoolName.INDEXER,
             indices_from_pool=PoolName.KV,
             device_pool=kvcache,
-            components=[[*kvcache.index_k_with_scale_buffer, *draft_indexer_buffers]],
+            components=[
+                [
+                    *(
+                        kvcache.index_k_with_scale_buffer[layer]
+                        for layer in indexer_layers
+                    ),
+                    *draft_indexer_buffers,
+                ]
+            ],
             draft_buffer_owners=[
                 pool
                 for pool in mtp_draft_device_pools
                 for _ in pool.index_k_with_scale_buffer
             ],
-            layer_mapping=layer_mapping,
+            layer_mapping=indexer_mapping,
             page_size=page_size,
             rows_are_pages=True,
         ),
@@ -838,9 +895,12 @@ def _build_mamba_device_pool_group(
         HybridLinearKVPool,
         MLATokenToKVPool,
     )
+    from sglang.srt.mem_cache.sparse_mqa_kv_pool import SparseMqaTokenToKVPool
 
     full_kv_pool = kvcache.full_kv_pool
-    if type(kvcache) is not HybridLinearKVPool or type(full_kv_pool) not in (
+    if type(kvcache) not in (HybridLinearKVPool, SparseMqaTokenToKVPool) or type(
+        full_kv_pool
+    ) not in (
         MLATokenToKVPool,
         DSATokenToKVPool,
     ):

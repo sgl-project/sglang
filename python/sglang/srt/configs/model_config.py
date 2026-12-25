@@ -1730,6 +1730,16 @@ class ModelConfig:
 
         if (
             is_draft_model
+            and self.hf_config.architectures[0]
+            == "MistralLarge5ForConditionalGeneration"
+        ):
+            # Deep-copy: the target's ModelConfig may share this hf_config object.
+            self.hf_config = copy.deepcopy(self.hf_config)
+            self.hf_text_config = get_hf_text_config(self.hf_config)
+            self.hf_config.architectures[0] = "MistralLarge5MTP"
+
+        if (
+            is_draft_model
             and self.hf_config.architectures[0] == "NemotronH_Omni_Reasoning_V3"
         ):
             self.hf_config = self.hf_text_config
@@ -2696,6 +2706,7 @@ class ModelConfig:
         optimized_quantization_methods = [
             "fp8",
             "marlin",
+            "mistral5_mx",
             "modelopt_fp8",
             "modelopt_fp4",
             "modelopt_mixed",
@@ -3188,6 +3199,7 @@ multimodal_model_archs = [
     "NemotronH_Nano_Omni_Reasoning_V3",
     "NemotronH_Omni_Reasoning_V3",
     "Nemotron4ForConditionalGeneration",
+    "MistralLarge5ForConditionalGeneration",
     "MuseGlimmerForConditionalGeneration",
     "MuseSparkForConditionalGeneration",
     "PixtralForConditionalGeneration",
