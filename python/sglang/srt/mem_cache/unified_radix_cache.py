@@ -1409,22 +1409,22 @@ class UnifiedRadixCache(BasePrefixCache):
         self._accumulate_tracker(tracker, result.tracker)
         return result.node_id, result.made_progress
 
-    def _linker_evicted_keys(self, node_id: NodeId) -> Optional[list[str]]:
-        if self.linker is not None and self.linker.cache_linker.publishes_inserted_kv:
-            return self.tree_core.get_hash_values(node_id)
-        return None
+    def _linker_eviction_scope(self, node_id: NodeId):
+        # Capture hashes while the node exists. Enter only after the tree step succeeds.
+        return (
+            self.linker.eviction_scope(node_id)
+            if self.linker is not None
+            else nullcontext()
+        )
 
     def _evict_device_leaf(
         self, node_id: NodeId, tracker: dict[ComponentType, int]
     ) -> Optional[BackupKV]:
         """Evict one device leaf, consuming its step result; returns the
         deferred write-back BackupKV when one must run before the demote."""
-        evicted_keys = self._linker_evicted_keys(node_id)
+        scope = self._linker_eviction_scope(node_id)
         result = self.tree_core.evict_device_leaf(node_id, self.is_write_back)
-        if evicted_keys is not None:
-            with self.linker.unpublishing_evicted_keys(evicted_keys):
-                self._apply_eviction_result(result)
-        else:
+        with scope:
             self._apply_eviction_result(result)
         if self._tracks_write_through_unbacked_evictions():
             self._record_dropped_tokens(
@@ -1436,12 +1436,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def _demote(self, node_id: NodeId, tracker: dict[ComponentType, int]) -> None:
         """Demote a backed-up node, consuming its step result."""
-        evicted_keys = self._linker_evicted_keys(node_id)
+        scope = self._linker_eviction_scope(node_id)
         result = self.tree_core.demote(node_id)
-        if evicted_keys is not None:
-            with self.linker.unpublishing_evicted_keys(evicted_keys):
-                self._apply_eviction_result(result)
-        else:
+        with scope:
             self._apply_eviction_result(result)
         self._accumulate_tracker(tracker, result.tracker)
 

@@ -31,7 +31,7 @@ from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import islice
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -261,17 +261,9 @@ class UnifiedCacheLinker(ABC):
             self.layer_done_counter, min(self.pools[PoolName.DRAFT].layer_mapping)
         )
 
-    def publish_generation(self) -> int | None:
-        return None
-
-    @contextmanager
-    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
-        """Hook wrapping the device free of evicted keys.
-
-        Linkers that publish inserted KV may use it to drop their catalog
-        entries before the free runs, keeping the free off the host-copy path.
-        """
-        yield
+    def eviction_scope(self, keys: list[str]):
+        """Wrap the allocator frees for evicted page hashes."""
+        return nullcontext()
 
     def prefetch(self, transfers: list[PoolTransfer]) -> Future[bool] | None:
         """Read all layers; the future completes after all device writes stop."""
@@ -558,14 +550,12 @@ class UnifiedCacheLinkerWrapper:
         if self.metrics is not None:
             self.metrics.init_linker_metrics()
 
-    @contextmanager
-    def unpublishing_evicted_keys(self, keys: list[str], max_gen: int | None = None):
-        if max_gen is None:
-            with self.cache_linker.unpublishing_evicted_keys(keys):
-                yield
-        else:
-            with self.cache_linker.unpublishing_evicted_keys(keys, max_gen=max_gen):
-                yield
+    def eviction_scope(self, node_id: NodeId):
+        if not self.cache_linker.publishes_inserted_kv:
+            return nullcontext()
+        return self.cache_linker.eviction_scope(
+            self.cache.tree_core.get_hash_values(node_id)
+        )
 
     @property
     def layer_done_counter(self) -> object:
