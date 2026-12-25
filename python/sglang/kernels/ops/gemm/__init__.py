@@ -662,7 +662,7 @@ for _op, _target in (
         target=f"sglang.kernels.ops.gemm.{_target}",
     )
 del _op, _target
-# gfx942: the small-M FP8 block-scale linear with fused activation quant
+# gfx942: the small-M FP8 block-scale linear, for a bf16 or an already quantized input,
 # that fp8_utils tries before the aiter quant + CK GEMM pair; registered for inventory.
 register_op(
     "gemm.smallm_fp8_bs_linear_gfx942",

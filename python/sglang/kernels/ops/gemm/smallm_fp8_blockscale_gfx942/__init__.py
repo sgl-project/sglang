@@ -72,7 +72,8 @@ def try_smallm_fp8_bs_linear(x, WQ, w_scale, x_scale=None):
     ``x`` included; a signaling NaN is skipped in the amax as AITER d02f9d058 and
     later do (older AITER restarts the amax there). Rejects every other dtype
     and scale layout, a strided or unaligned operand, and torch.compile tracing.
-    Other shapes, and an ``x`` quantized with its ``x_scale``, go to ``try_prebuilt``.
+    Other shapes, and an ``x`` quantized with its ``x_scale``, go to ``try_prebuilt``,
+    which promises these bits for finite ``x`` only.
     """
     global _mod
     (M, K), N = x.shape, WQ.shape[0]

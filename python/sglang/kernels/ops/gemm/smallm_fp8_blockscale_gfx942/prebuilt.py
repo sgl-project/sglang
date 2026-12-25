@@ -655,7 +655,9 @@ def _tiled(x, WQ, w_scale, x_scale, out, M, N, K, tile, stream):
 
 
 def try_prebuilt(x, WQ, w_scale, x_scale=None):
-    """Return None for fallback; ``x_scale`` marks an ``x`` quantized per 1x128."""
+    """Return None for fallback; ``x_scale`` marks an ``x`` quantized per 1x128. gfx942
+    only, weight and scale as in ``try_smallm_fp8_bs_linear``. Bit-identical for finite
+    ``x``; a row that holds a NaN or an Inf may come out all NaN."""
     if not (x.dim() == 2 and WQ.dim() == 2 and x.is_cuda):
         return None
     (M, K), N = x.shape, WQ.shape[0]
