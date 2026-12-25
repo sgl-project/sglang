@@ -15,10 +15,10 @@ from sglang.srt.hardware_backend.xpu.graph_runner.arc_allreduce_guard import (
     compute_arc_allreduce_pad_sizes,
     record_arc_allreduce,
 )
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import register_xpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_xpu_ci(est_time=10, suite="extra-test-1-gpu-xpu")
 
 
 def _is_replay_safe(sizes):
