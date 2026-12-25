@@ -22,9 +22,9 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.vla import (
 )
 from sglang.multimodal_gen.runtime.realtime.session import BaseRealtimeState
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
-from sglang.multimodal_gen.runtime.vla import praxis_bimanual
-from sglang.multimodal_gen.runtime.vla.praxis_policy import PraxisEpisode, PraxisPolicy
-from sglang.multimodal_gen.runtime.vla.praxis_sampler import SamplerSettings
+from sglang.multimodal_gen.runtime.vla.praxis import bimanual as praxis_bimanual
+from sglang.multimodal_gen.runtime.vla.praxis.policy import PraxisEpisode, PraxisPolicy
+from sglang.multimodal_gen.runtime.vla.praxis.sampler import SamplerSettings
 
 # Request and response conversion of each embodiment.
 _POSE8_DIM = 8

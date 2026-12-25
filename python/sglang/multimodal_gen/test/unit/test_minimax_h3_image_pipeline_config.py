@@ -41,7 +41,9 @@ def cpu_config_policy(monkeypatch):
     # These admission tests must not inherit the test runner's GB10 memory policy.
     monkeypatch.setattr(
         "sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image.current_platform",
-        SimpleNamespace(is_cuda=lambda: False, is_rocm=lambda: False),
+        SimpleNamespace(
+            is_cuda=lambda: False, is_rocm=lambda: False, is_npu=lambda: False
+        ),
     )
 
 

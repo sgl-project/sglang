@@ -342,15 +342,39 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_thread.start()
 
     def register_buffers(self) -> None:
+        from sglang.srt.mem_cache.memory_pool import KVCache
+
         seen = set()
+        total_bytes = 0
+        backed_spans: dict[KVCache, dict[int, int]] = {}
         for pool in self.pools.values():
-            for buffer in pool.get_hybrid_pool_buffer():
-                storage = buffer.untyped_storage()
-                allocation = (int(storage.data_ptr()), int(storage.nbytes()))
+            for buffer, owner in zip(
+                pool.get_hybrid_pool_buffer(), pool.buffer_owners, strict=True
+            ):
+                if isinstance(owner, KVCache) and owner.post_capture_active:
+                    if owner not in backed_spans:
+                        backed_spans[owner] = owner.get_post_capture_buffer_spans()
+                    ptr = buffer.data_ptr()
+                    span = backed_spans[owner].get(ptr)
+                    if span is None:
+                        raise RuntimeError(
+                            f"Missing post-capture buffer span for {pool.name} "
+                            f"owned by {type(owner).__name__}."
+                        )
+                    allocation = (ptr, span)
+                else:
+                    storage = buffer.untyped_storage()
+                    allocation = (int(storage.data_ptr()), int(storage.nbytes()))
                 if allocation in seen:
                     continue
                 seen.add(allocation)
+                total_bytes += allocation[1]
                 self._register_buffer(*allocation)
+        logger.info(
+            "Mooncake direct linker registered %d GPU KV buffers (%.2f GB).",
+            len(seen),
+            total_bytes / (1024**3),
+        )
         if self.staging is not None:
             self._register_buffer(self.staging.data_ptr(), self.staging.numel())
 

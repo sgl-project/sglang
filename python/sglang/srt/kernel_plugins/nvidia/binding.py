@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-nvidia-megakernel.
+"""SGLang's binding to the NVIDIA megakernel plugins behind --enable-megakernel.
 
 It checks a plugin's spec against the resolved configuration at startup, builds it
 once the model is prepared, and installs the whole-step dispatch on the model. It is
@@ -56,14 +56,20 @@ from sglang.srt.arg_groups.model_override_base import model_config_of, resolving
 from sglang.srt.environ import envs
 from sglang.srt.kernel_plugins.amd.binding import msa_serves
 from sglang.srt.kernel_plugins.nvidia.eagle_binding import EagleBinding
-from sglang.srt.kernel_plugins.nvidia.settings import ENTRY_POINT, FLAG, FLAG_SETS_ENV
+from sglang.srt.kernel_plugins.nvidia.settings import (
+    ENTRY_POINT,
+    FLAG,
+    FLAG_SETS_ENV,
+)
 from sglang.srt.layers.attention.linear.utils import (
     pp_spec_stable_rows_enabled,
     select_verify_intermediate_state_indices,
 )
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.forward_context import get_attn_backend
+from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import GENERAL_PLUGINS_GROUP
+from sglang.srt.plugins.hook_registry import HookRegistry, HookSource
 from sglang.srt.runtime_context import (
     get_context,
     get_device,
@@ -552,6 +558,9 @@ class MegakernelBinding:
         # (pool, req_pool) and their tensor identities
         self._hybrid_sources: Optional[tuple] = None
         self._hybrid_identity: Optional[tuple] = None
+        # The pools as the megakernel last saw them: at preparation, then again
+        # once post-capture sizing has set their serving size.
+        self.prepared_view: Optional[PreparationView] = None
         # a sealed source assert_live does not re-read itself -> its re-read
         self._sources: dict[str, Callable[[], Any]] = {}
         self._dsa_backends: list[AttentionBackend] = []
@@ -779,7 +788,9 @@ class MegakernelBinding:
                         "megakernel captured auxiliary buffer differs from runner"
                     )
 
-    def pool_view(self, pool: Any, req_pool: Any) -> PreparationView:
+    def pool_view(
+        self, pool: Any, req_pool: Any, *, reserved_capacity: Optional[int] = None
+    ) -> PreparationView:
         from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 
         if not (isinstance(pool, HybridLinearKVPool) and pool.use_mla):
@@ -805,7 +816,9 @@ class MegakernelBinding:
             )
         hybrid = HybridPoolView(
             mla=MlaPoolView(
-                reserved_capacity=full.size,
+                reserved_capacity=(
+                    full.size if reserved_capacity is None else reserved_capacity
+                ),
                 serving_capacity=full.size,
                 post_capture_active=full.post_capture_active,
                 page_size=pool.page_size,
@@ -829,7 +842,28 @@ class MegakernelBinding:
         )
         self._hybrid_sources = pool, req_pool
         self._hybrid_identity = self._pool_identity(pool, req_pool)
-        return PreparationView(hybrid=hybrid)
+        self.prepared_view = PreparationView(hybrid=hybrid)
+        return self.prepared_view
+
+    def refresh_pool_view(self) -> Optional[PreparationView]:
+        """Re-read the prepared hybrid pools after post-capture sizing. Sizing
+        backs the pools in place and narrows the state tensors to the serving
+        slots, so the view takes the serving capacities and shapes; a buffer
+        that moved or changed its layout is still refused."""
+        if self._hybrid_sources is None:
+            return None
+        before = self._hybrid_identity
+        after = self._pool_identity(*self._hybrid_sources)
+        # (data_ptr, shape, dtype, stride): only the shape may change.
+        if len(before) != len(after) or any(
+            (old[0], old[2], old[3]) != (new[0], new[2], new[3])
+            for old, new in zip(before, after)
+        ):
+            raise RuntimeError("megakernel hybrid buffers moved during sizing")
+        return self.pool_view(
+            *self._hybrid_sources,
+            reserved_capacity=self.prepared_view.hybrid.mla.reserved_capacity,
+        )
 
     @staticmethod
     def _pool_identity(pool: Any, req_pool: Any) -> tuple:
@@ -1071,6 +1105,15 @@ def get_device_target(gpu_id: Optional[int] = None) -> Optional[str]:
     return f"sm_{props.major}{props.minor}"
 
 
+def _device_target_before_cuda(gpu_id: int) -> Optional[str]:
+    """GPU ``gpu_id``'s target as get_device_sm() reads it, which tries NVML first
+    while CUDA has not started."""
+    from sglang.srt.utils.device import get_device_sm
+
+    sm = get_device_sm(gpu_id)
+    return f"sm_{sm}" if sm else None
+
+
 def deadline_s(watchdog_timeout: Optional[float]) -> float:
     """The deadline of every cross-GPU wait: half the watchdog, at most MAX_DEADLINE_S."""
     if not watchdog_timeout or watchdog_timeout <= 0:
@@ -1167,6 +1210,15 @@ def megakernel_disable_reasons(
         )
     if spec is None:
         return None, [why]
+    return spec, megakernel_config_disable_reasons(
+        spec=spec, cfg=cfg, hf_config=hf_config
+    )
+
+
+def megakernel_config_disable_reasons(
+    *, spec: MegakernelSpec, cfg: Any, hf_config: Any, model_config: Any = None
+) -> list[str]:
+    """Validate a resolved provider configuration without querying the device."""
     req = spec.requires
     reasons = megakernel_launch_disable_reasons(cfg, spec)
     one_of = [
@@ -1200,7 +1252,9 @@ def megakernel_disable_reasons(
         )
     if spec.config_disable_reasons is not None:
         reasons += spec.config_disable_reasons(cfg, hf_config)
-    return spec, reasons
+    if model_config is not None:
+        reasons += _dtype_reasons(spec, model_config)
+    return reasons
 
 
 def _dtype_reasons(spec: Optional[MegakernelSpec], model_config: Any) -> list[str]:
@@ -1231,7 +1285,7 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     listing every reason. The model processes, started after it, inherit what it sets
     for the spec (FLAG_SETS_ENV)."""
     cfg = resolving_view(server_args)
-    if not cfg.enable_nvidia_megakernel:
+    if not (cfg.enable_megakernel and current_platform.is_cuda()):
         return
     archs = model_config_of(server_args).hf_config.architectures
     if msa_serves(archs) and not cfg.enable_amd_monokernel:
@@ -1253,6 +1307,8 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
     if cfg.enable_amd_monokernel:
         # both replace the model's forward, which would fail only after weights load
         reasons.append("--enable-amd-monokernel is also set; use one of the two")
+    if getattr(cfg, "enable_xpu_monokernel", False):
+        reasons.append("--enable-xpu-monokernel is also set; use one of the two")
     if reasons:
         # a refused setup leaves the environment as it was
         for name in env_set:
@@ -1269,6 +1325,62 @@ def handle_nvidia_megakernel(server_args: Any) -> None:
         )
 
 
+def install_megakernel_hooks(server_args: Any, *, gpu_id: int) -> None:
+    """Register the served spec's hooks on SGLang's code and apply them; runs in each
+    model process before its workers and model are built, and only with the flag."""
+    if not megakernel_enabled():
+        return
+    archs = model_config_of(server_args).hf_config.architectures
+    if msa_serves(archs):
+        return
+    spec, _ = find_spec(architectures=archs, isa=_device_target_before_cuda(gpu_id))
+    if spec is None or spec.register_hooks is None:
+        return
+    before = HookRegistry.hook_counts()
+    with HookRegistry.registering_as(_plugin_source()):
+        spec.register_hooks()
+    targets = sorted(
+        target
+        for target, count in HookRegistry.hook_counts().items()
+        if count > before.get(target, 0)
+    )
+    # apply_hooks() skips a patched target and only logs one it fails to patch
+    _refuse(
+        [
+            f"{target} was patched at plugin load, before {spec.name} hooked it"
+            for target in targets
+            if target in HookRegistry.applied_targets()
+        ]
+    )
+    HookRegistry.apply_hooks()
+    applied = HookRegistry.applied_targets()
+    _refuse(
+        [
+            f"{spec.name}'s hooks on {target} did not apply; see 'Failed to apply "
+            "hooks' above"
+            for target in targets
+            if target not in applied
+        ]
+    )
+    logger.info(
+        "NVIDIA megakernel: %s hooks %d targets before the model is built",
+        spec.name,
+        len(targets),
+    )
+
+
+def _plugin_source() -> HookSource:
+    dist = next(
+        (
+            ep.dist.name
+            for ep in entry_points(group=GENERAL_PLUGINS_GROUP)
+            if ep.name == ENTRY_POINT and ep.dist
+        ),
+        None,
+    )
+    return HookSource(plugin_name=ENTRY_POINT, dist_name=dist)
+
+
 class _InstalledMegakernel(msgspec.Struct, frozen=True):
     built: BuiltMegakernel
     binding: Any
@@ -1278,11 +1390,11 @@ class _InstalledMegakernel(msgspec.Struct, frozen=True):
 
 
 def megakernel_enabled() -> bool:
-    """Whether this server runs with --enable-nvidia-megakernel."""
+    """Whether this server uses the in-tree megakernel path."""
     # the model loader also runs without a server's config (tools, unit tests)
     if not get_context().is_config_namespace_published("exec"):
         return False
-    return get_exec().kernel.enable_nvidia_megakernel
+    return get_exec().kernel.enable_megakernel and current_platform.is_cuda()
 
 
 def _kimi_build_widths(
@@ -1365,10 +1477,35 @@ def install_megakernel(
     if not tensor_verify:
         reasons += _model_disable_reasons(spec=spec, model=model, hf_config=hf_config)
     _refuse(_gather_reasons(reasons))
+    _install_spec(
+        model=model,
+        spec=spec,
+        hf_config=hf_config,
+        capture_tail_hooks=capture_tail_hooks,
+        is_draft=is_draft,
+        tokens=tokens,
+        tensor_verify=tensor_verify,
+    )
 
+
+def _install_spec(
+    *,
+    model: torch.nn.Module,
+    spec: MegakernelSpec,
+    hf_config: PretrainedConfig,
+    capture_tail_hooks: list[Callable[..., None]],
+    is_draft: bool,
+    tokens: int,
+    tensor_verify: bool,
+) -> None:
     binding = _binding_class(hf_config.architectures, kind=spec.binding)(
         model=model, role="draft" if is_draft else "target"
     )
+    tensor_entry = None
+    if tensor_verify:
+        tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
+        if not _tensor_verify_serves_aux_stream(tensor_entry, spec_name=spec.name):
+            return
     context = BuildContext(
         widths=_kimi_build_widths(
             spec.max_rows, tokens, hf_config.architectures, is_draft=is_draft
@@ -1378,9 +1515,7 @@ def install_megakernel(
         binding=None if tokens > 1 and spec.tensor_verify_binding_kind else binding,
     )
     start, free_before = time.perf_counter(), torch.cuda.mem_get_info()[0]
-    tensor_entry = None
     if tensor_verify:
-        tensor_entry = _tensor_entry(spec.tensor_verify_binding_kind, binding)
         weights = tensor_entry.weights_view(
             int(get_model().context_length), query_width=tokens
         )
@@ -1479,6 +1614,17 @@ def prepare_megakernel(model_runner: ModelRunner) -> None:
     own_state = megakernel_state(model_runner.model)
     if own_state is not None:
         model_runner.token_to_kv_pool_allocator.state.own_state = own_state
+
+
+def refresh_megakernel_pool_view(
+    model: Optional[torch.nn.Module],
+) -> Optional[PreparationView]:
+    """After post-capture sizing: refresh the binding's view of the pools the
+    megakernel was prepared on (serving capacities, narrowed state tensors)."""
+    installed = _installed(model)
+    if installed is None or not isinstance(installed.binding, MegakernelBinding):
+        return None
+    return installed.binding.refresh_pool_view()
 
 
 def megakernel_state(model: torch.nn.Module) -> Optional[SupportsStateSlotReset]:
@@ -1602,6 +1748,7 @@ BINDING_KINDS: Mapping[str, type] = MappingProxyType(
 
 # Tensor-entry kind (a spec's tensor_verify_binding_kind or a build's
 # tensor_binding_kind) -> "module:class" of its host adapter, imported lazily.
+# A tensor-verify adapter exposes aux_hidden_stream and aux_stream_supported.
 TENSOR_ENTRY_KINDS: Mapping[int, str] = MappingProxyType(
     {
         31: "sglang.srt.kernel_plugins.nvidia.kimi_k31_verify_dsa_binding"
@@ -1616,6 +1763,19 @@ def _decode_entry_kind(built: BuiltMegakernel) -> int:
     return (
         built.tensor_binding_kind if isinstance(built, SupportsDecodeTensorEntry) else 0
     )
+
+
+def _tensor_verify_serves_aux_stream(tensor_entry: Any, *, spec_name: str) -> bool:
+    stream = tensor_entry.aux_hidden_stream
+    megakernel_agree(stream, what=f"DSPARK aux hidden stream for {spec_name}")
+    if not tensor_entry.aux_stream_supported:
+        logger.info(
+            "NVIDIA megakernel: %s does not support the %r aux stream; "
+            "keeping standard forward and CUDA graphs",
+            spec_name,
+            stream,
+        )
+    return tensor_entry.aux_stream_supported
 
 
 def _tensor_entry(kind: int, binding: MegakernelBinding) -> Any:

@@ -86,6 +86,8 @@ def _create_llguidance_tokenizer(
 
 
 class GuidanceGrammar(BaseGrammarObject):
+    copy_is_independent = True
+
     def __init__(
         self,
         llguidance_tokenizer: LLTokenizer,

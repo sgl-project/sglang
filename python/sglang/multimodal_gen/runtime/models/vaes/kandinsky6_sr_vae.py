@@ -30,7 +30,7 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     gather_and_trim_height,
     split_height_for_parallel_decode,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
 )
 from sglang.multimodal_gen.runtime.models.vaes.common import (

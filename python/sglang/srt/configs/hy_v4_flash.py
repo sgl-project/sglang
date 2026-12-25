@@ -13,6 +13,7 @@ import msgspec
 from transformers.configuration_utils import PretrainedConfig
 
 from sglang.srt.configs.hy_v4 import HYV4VLVisionConfig
+from sglang.srt.configs.hy_v4_dfly import flatten_dfly_config_groups
 from sglang.srt.configs.hy_v4_vl_processing import HYV4VLProcessor
 from sglang.srt.multimodal.customized_mm_processor_utils import (
     register_customized_processor,
@@ -20,6 +21,8 @@ from sglang.srt.multimodal.customized_mm_processor_utils import (
 
 SPARSE_ATTENTION = "deepseek_sparse_attention"
 SLIDING_ATTENTION = "sliding_attention"
+# Per-request ring slots (>= compress_ratio + max verify width) for open IndexPool tails.
+INDEXPOOL_RING_SIZE = 32
 _SPARSE_ALIASES = {
     "sparse",
     "sparse_attention",
@@ -100,6 +103,9 @@ def _normalize_quantization_config(quant: Optional[dict]) -> Optional[dict]:
     if not quant:
         return quant
     quant = dict(quant)
+    groups = quant.get("config_groups")
+    if isinstance(groups, dict):
+        quant["config_groups"] = flatten_dfly_config_groups(groups)
     ignored = quant.get("modules_to_not_convert")
     if ignored:
         normalized = []
@@ -381,55 +387,22 @@ class HYV4FlashDFlyConfig(msgspec.Struct, frozen=True, kw_only=True):
 def parse_dfly_config(
     text_config: HYV4FlashTextConfig, block_size: int
 ) -> HYV4FlashDFlyConfig:
-    def get(name, default=None):
-        return getattr(text_config, f"dfly_{name}", default)
+    from sglang.srt.configs.hy_v4_dfly import DFlyLayout, parse_dfly_spec
 
-    num_layers = get("num_hidden_layers")
-    if type(num_layers) is not int or num_layers < 1:
-        raise ValueError("DFly requires a positive dfly_num_hidden_layers")
-    if get("mtp_fusion", "slot0") != "slot0":
-        raise ValueError("DFly requires slot0 fusion")
-    if get("enable_hidden_correction", True) is not True:
-        raise ValueError("DFly requires the hidden correction")
-    if get("enable_ihc", False) or get("mlp_type", "dense") != "dense":
-        raise ValueError("DFly requires dense FFNs without iHC")
-    if get("attn_causal", True) is not True:
-        raise ValueError("DFly requires causal attention")
-    if get("context_local_window") not in (None, 0):
-        raise ValueError("DFly context_local_window is not supported")
-    mask_token_id = get("mask_token_id")
-    if (
-        type(mask_token_id) is not int
-        or not 0 <= mask_token_id < text_config.vocab_size
-    ):
-        raise ValueError("DFly dfly_mask_token_id is outside the vocabulary")
-    topk = get("target_index_topk", text_config.index_topk)
-    if topk != text_config.index_topk:
-        raise ValueError("DFly target_index_topk disagrees with the target")
-    kv_layers = tuple(get("target_kv_layers") or ())
-    index_layers = get("target_index_layer")
-    if type(index_layers) is int:
-        index_layers = [index_layers] * num_layers
-    index_layers = tuple(index_layers or ())
-    n = text_config.num_hidden_layers
-    for name, layers in (("kv", kv_layers), ("index", index_layers)):
-        if len(layers) != num_layers or any(
-            type(i) is not int or not 0 <= i < n for i in layers
-        ):
-            raise ValueError(f"DFly needs one target {name} layer per draft layer")
-        if any(text_config.layer_types[i] != SPARSE_ATTENTION for i in layers):
-            raise ValueError("DFly target layers must be sparse attention layers")
-    if len(set(kv_layers)) != num_layers or len(set(index_layers)) != num_layers:
-        raise ValueError("DFly requires distinct target KV and index layers")
-    if not 2 <= block_size <= 17:
-        raise ValueError("DFly requires a draft block of 2..17 tokens")
+    spec = parse_dfly_spec(
+        text_config,
+        block_size,
+        layout=DFlyLayout(
+            allow_window=False, allow_repeated_producers=False, allow_layer0_sparse=True
+        ),
+    )
     return HYV4FlashDFlyConfig(
-        num_layers=num_layers,
-        mask_token_id=mask_token_id,
-        target_kv_layers=kv_layers,
-        target_index_layers=index_layers,
-        target_index_topk=topk,
-        draft_index_topk=-(-(topk + block_size) // 128) * 128,
+        num_layers=spec.num_hidden_layers,
+        mask_token_id=spec.mask_token_id,
+        target_kv_layers=spec.target_kv_layers,
+        target_index_layers=spec.target_index_layers,
+        target_index_topk=spec.target_index_topk,
+        draft_index_topk=spec.draft_index_topk,
         block_size=block_size,
     )
 
@@ -481,6 +454,11 @@ class HYV4FlashConfig(PretrainedConfig):
         quant = getattr(self.text_config, "quantization_config", None)
         if quant is not None:
             kwargs["quantization_config"] = quant
+        elif kwargs.get("quantization_config") is not None:
+            kwargs["quantization_config"] = _normalize_quantization_config(
+                kwargs["quantization_config"]
+            )
+            self.text_config.quantization_config = kwargs["quantization_config"]
         super().__init__(**kwargs)
         for key in _TOP_LEVEL_TEXT_KEYS:
             if hasattr(self.text_config, key):
@@ -510,4 +488,9 @@ class HYV4FlashConfig(PretrainedConfig):
         return self.text_config
 
 
-__all__ = ["HYV4FlashConfig", "HYV4FlashDFlyConfig", "HYV4FlashTextConfig"]
+__all__ = [
+    "HYV4FlashConfig",
+    "HYV4FlashDFlyConfig",
+    "HYV4FlashTextConfig",
+    "INDEXPOOL_RING_SIZE",
+]
