@@ -22,6 +22,7 @@ from typing import Awaitable, Callable, List, NamedTuple, Optional
 import requests
 
 from sglang.benchmark.server_traffic import run_benchmark
+from sglang.benchmark.traffic_args import TrafficArgs
 from sglang.srt.environ import envs
 from sglang.srt.utils import kill_process_tree
 from sglang.test.sgl_eval_utils import run_sgl_eval
@@ -52,6 +53,9 @@ C4AI_COMMAND_R_V01_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "CohereForAI/c4ai-command-r-v01"
 )
 CHATGLM2_6B_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "ZhipuAI/chatglm2-6b")
+COSMOS3_NANO_REASONER_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "nvidia/Cosmos3-Nano"
+)
 DBRX_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "AI-ModelScope/dbrx-instruct"
 )
@@ -104,6 +108,9 @@ GRANITE_3_0_3B_A800M_INSTRUCT_WEIGHTS_PATH = os.path.join(
 )
 GRANITE_3_1_8B_INSTRUCT_WEIGHTS_PATH = os.path.join(
     MODEL_WEIGHTS_DIR, "ibm-granite/granite-3.1-8b-instruct"
+)
+GRANITE_4_2_3B_WEIGHTS_PATH = os.path.join(
+    MODEL_WEIGHTS_DIR, "ibm-granite/granite-4.2-3b"
 )
 GROK_2_WEIGHTS_PATH = os.path.join(MODEL_WEIGHTS_DIR, "huihui-ai/grok-2")
 GROK_2_WEIGHTS_TOKENIZER_PATH = os.path.join(
@@ -529,38 +536,24 @@ def get_benchmark_args(
     header=None,
     max_concurrency=None,
 ):
-    return SimpleNamespace(
+    return TrafficArgs(
         backend=backend,
         base_url=base_url,
-        host=None,
-        port=None,
         dataset_name=dataset_name,
         dataset_path=dataset_path,
-        model=None,
         tokenizer=tokenizer,
         num_prompts=num_prompts,
         sharegpt_output_len=sharegpt_output_len,
         sharegpt_context_len=sharegpt_context_len,
         random_input_len=random_input_len,
         random_output_len=random_output_len,
-        random_range_ratio=0.0,
         request_rate=request_rate,
-        multi=None,
-        output_file=None,
-        disable_tqdm=False,
         disable_stream=disable_stream,
-        return_logprob=False,
-        return_routed_experts=False,
         seed=seed,
         disable_ignore_eos=disable_ignore_eos,
-        extra_request_body=None,
-        apply_chat_template=False,
-        profile=None,
         lora_name=lora_name,
         lora_request_distribution=lora_request_distribution,
         lora_zipf_alpha=lora_zipf_alpha,
-        prompt_suffix="",
-        device=device,
         pd_separated=pd_separated,
         gsp_num_groups=gsp_num_groups,
         gsp_prompts_per_group=gsp_prompts_per_group,

@@ -125,6 +125,13 @@ def test_w4a16_gateup_and_down_match_reference(slices):
             experts, pair_tokens = flat_ids[live].long(), (live // _TOPK).long()
             padding = torch.ones(state.rows, dtype=torch.bool, device="cuda")
             padding[rows] = False
+            # FlashInfer may write the padding rows of a live tile (whole-tile TMA
+            # store since 0.7.8, flashinfer#10108); nothing reads them, as every
+            # consumer indexes rows through pair_to_row. Rows past the live tiles
+            # stay untouched.
+            unused = torch.arange(state.rows, device="cuda") >= (
+                int(state.num_tiles.item()) * state.tactic[0][1]
+            )
 
             gateup = torch.full(
                 provider.gateup_out_shape(state), float("nan"), dtype=torch.bfloat16
@@ -134,8 +141,7 @@ def test_w4a16_gateup_and_down_match_reference(slices):
                 "ph,pnh->pn", hidden[pair_tokens].float(), w13_eff[experts]
             )
             assert rel_l2(gateup[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            # Padding rows are not written, so stale storage cannot leak into them.
-            assert torch.isnan(gateup[padding].float()).all()
+            assert torch.isnan(gateup[unused].float()).all()
 
             act = _rand(gen, *provider.act_out_shape(state), scale=0.3)
             act[padding] = float("nan")
@@ -145,7 +151,7 @@ def test_w4a16_gateup_and_down_match_reference(slices):
             provider.down(state, act, down)
             ref = torch.einsum("pi,phi->ph", act[rows].float(), w2_eff[experts])
             assert rel_l2(down[rows].float(), ref) < _STAGE_TOL, (tokens, holes)
-            assert torch.isnan(down[padding].float()).all()
+            assert torch.isnan(down[unused].float()).all()
             # A NaN in a padding row of the input stays out of every live row.
             assert torch.isfinite(down[rows].float()).all()
 
@@ -217,6 +223,85 @@ def test_w4a16_base_only_stages_follow_new_routing_under_graph_replay():
         graph.replay()
         torch.cuda.synchronize()
         assert rel_l2(output.float(), reference()) < 1e-2, step
+
+
+def test_w4a16_multi_wave_stages_run_warmed_dynamic_scheduler():
+    """A prefill-sized batch makes both stages multi-wave, where FlashInfer switches to
+    its dynamic tile scheduler: the provider compiled those kernels at construction,
+    and their rows match the reference eagerly and under graph replay."""
+    _skip_unless_sm100()
+    from flashinfer.cute_dsl.utils import get_max_active_clusters
+    from flashinfer.fused_moe.cute_dsl.blackwell import moe_w4a16
+
+    # Down needs K >= 512 (two K tiles) for the dynamic scheduler.
+    experts, hidden_size, inter, top_k, tokens = 8, 1024, 512, 2, 4096
+    gen = torch.Generator(device="cpu").manual_seed(41)
+    fields, (w13_eff, w2_eff) = _quantize(
+        _rand(gen, experts, 2 * inter, hidden_size),
+        _rand(gen, experts, hidden_size, inter),
+    )
+    provider = _provider(fields, top_k=top_k)
+    compiled = len(moe_w4a16._kernel_cache)
+    hidden = _rand(gen, tokens, hidden_size, scale=0.5)
+    topk_ids = _topk_ids(gen, tokens, experts=experts, top_k=top_k)
+    state = provider.prepare(hidden, topk_ids, top_k)
+    cluster = state.tactic[1]
+    for weight, gather in ((provider._w13, True), (provider._w2, False)):
+        assert moe_w4a16._uses_dynamic_scheduler(
+            m=weight.shape[1],
+            n=state.rows,
+            k=weight.shape[2] * 2,
+            num_tokens=tokens if gather else None,
+            tactic=state.tactic,
+            max_active_clusters=get_max_active_clusters(cluster[0] * cluster[1]),
+        ), "the batch must be multi-wave for this test to reach the dynamic scheduler"
+
+    flat_ids = topk_ids.flatten()
+    live = torch.nonzero(flat_ids >= 0, as_tuple=True)[0]
+    rows = state.pair_to_row[live].long()
+    pair_experts, pair_tokens = flat_ids[live].long(), (live // top_k).long()
+    act = _rand(gen, *provider.act_out_shape(state), scale=0.3)
+    gateup_ref = torch.empty((live.numel(), 2 * inter), device="cuda")
+    down_ref = torch.empty((live.numel(), hidden_size), device="cuda")
+    for e in range(experts):
+        sel = pair_experts == e
+        gateup_ref[sel] = hidden[pair_tokens[sel]].float() @ w13_eff[e].T
+        down_ref[sel] = act[rows[sel]].float() @ w2_eff[e].T
+
+    gateup = torch.empty(
+        provider.gateup_out_shape(state), dtype=torch.bfloat16, device="cuda"
+    )
+    down = torch.empty(
+        provider.down_out_shape(state), dtype=torch.bfloat16, device="cuda"
+    )
+
+    def run():
+        provider.gateup(state, gateup)
+        provider.down(state, act, down)
+
+    # Twice eagerly: the second launch of each stage reuses its stream's scheduler
+    # counter, which the first must have reset.
+    for _ in range(2):
+        gateup.fill_(float("nan"))
+        down.fill_(float("nan"))
+        run()
+        assert rel_l2(gateup[rows].float(), gateup_ref) < _STAGE_TOL
+        assert rel_l2(down[rows].float(), down_ref) < _STAGE_TOL
+    assert len(moe_w4a16._kernel_cache) == compiled, "a multi-wave launch compiled"
+    eager = gateup[rows].clone(), down[rows].clone()
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        run()
+    for _ in range(3):
+        gateup.fill_(float("nan"))
+        down.fill_(float("nan"))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(gateup[rows], eager[0])
+        assert torch.equal(down[rows], eager[1])
 
 
 @pytest.mark.parametrize(

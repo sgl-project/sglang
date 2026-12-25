@@ -209,7 +209,7 @@ def test_joy_image_mlp_quality_restore_and_dynamic_lora():
 @torch.no_grad()
 def test_vsa_h3_dispatches_sm120_with_physical_prefix_blocks():
     from sglang.kernels.ops import diffusion
-    from sglang.multimodal_gen.test.unit import test_vsa_h3_attention as h3
+    from sglang.multimodal_gen.test.unit.attention import test_vsa_h3_attention as h3
 
     device = torch.device("cuda")
     meta = h3._build_metadata(0.5, device, tile_size=128)

@@ -5,7 +5,7 @@ import torch
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.benchmark import marker
-from sglang.multimodal_gen.runtime.layers.attention.backends.vsa_h3_kernels import (
+from sglang.multimodal_gen.runtime.layers.attention.backends.h3.vsa_kernels import (
     vsa_h3_block_sparse_attn_forward,
 )
 from sglang.test.ci.ci_register import register_cuda_ci

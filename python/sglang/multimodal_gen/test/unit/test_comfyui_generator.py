@@ -470,7 +470,7 @@ def test_multi_gpu_single_file_starts_without_cfg_parallel(
 
 def _status_runtime(**widgets):
     """A runtime whose worker was started from SGLDOptions(**widgets)."""
-    from sglang.multimodal_gen.runtime.utils.perf_logger import (
+    from sglang.multimodal_gen.runtime.observability.perf_logger import (
         MemorySnapshot,
         RequestMetrics,
     )

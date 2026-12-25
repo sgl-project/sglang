@@ -1,8 +1,12 @@
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
 
+from sglang.kernels.ops.attention.dsa.litetopk_prefill.fp8_indexer import (
+    FP8_INDEXER_CAP,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.dsa import dsa_indexer
 from sglang.srt.layers.attention.dsa.dsa_fp4_indexer import Fp4Indexer
@@ -11,6 +15,7 @@ from sglang.srt.layers.attention.dsa.dsa_indexer import (
     Indexer,
     SampledPrefillTopk,
 )
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import TopkTransformMethod
 from sglang.srt.layers.attention.dsa.halops_prefill_topk import _estimate_ragged_work
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -68,6 +73,39 @@ class TestChooseSampledPrefillTopk(CustomTestCase):
                     halops.assert_not_called()
                 else:
                     self.assertEqual(halops.call_args.kwargs, asked)
+
+
+class TestLiteTopkRowChunks(CustomTestCase):
+    def test_candidate_slabs_fit_the_logits_budget(self):
+        # Each candidate needs an fp32 score and an int32 index.
+        row_bytes = FP8_INDEXER_CAP * 8
+        budget_rows, num_rows, num_kv = 300, 1000, 64
+        indexer = _indexer()
+        indexer.sampled_prefill_topk = LITE_TOPK
+        indexer._mqa_logits_budget_bytes = {None: budget_rows * row_bytes}
+        rows = torch.arange(num_rows, dtype=torch.int32)
+        q = rows.view(-1, 1, 1).expand(num_rows, 64, 128)
+        weights = rows.view(-1, 1).expand(num_rows, 64)
+        kv = (torch.zeros(num_kv, 128), torch.zeros(num_kv))
+        metadata = SimpleNamespace(
+            attn_metadata=SimpleNamespace(topk_indices_offset=rows + 5),
+            topk_transform_method=TopkTransformMethod.RAGGED,
+        )
+        out = torch.full((num_rows, 2048), -1, dtype=torch.int32)
+
+        def fake_topk(q, weights, kv_fp8, kv_scale, ks, ke, topk, *, out_offsets, out):
+            self.assertLessEqual(q.shape[0], budget_rows)
+            torch.testing.assert_close(q[:, 0, 0], ks)
+            torch.testing.assert_close(weights[:, 0], ks)
+            torch.testing.assert_close(ke, ks + num_kv)
+            torch.testing.assert_close(out_offsets, ks + 5)
+            out[:, 0] = ks
+
+        with mock.patch.object(dsa_indexer, "fp8_indexer_topk", fake_topk):
+            indexer._run_sampled_prefill_topk(
+                q, weights, kv, rows, rows + num_kv, metadata, out, row_lo=0
+            )
+        self.assertTrue(torch.equal(out[:, 0], rows))
 
 
 def _rank_rows(seq_lens, extend_lens, *, cp_size, cp_rank):

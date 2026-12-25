@@ -6,8 +6,10 @@ from sglang.srt.arg_groups.model_override_base import (
 )
 from sglang.srt.configs.nemotron_decision import (
     PACKED_ATTENTION_LAYOUT,
+    PACKED_DECISION_CUDA_ERROR,
     is_nemotron_decision,
     nemotron_decision_attention_layout,
+    supports_packed_decision_device,
 )
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils.device import get_device_memory_capacity
@@ -67,13 +69,14 @@ def nemotron_decision_activation_reserve_mb(
 @register_model_override("NemotronForDecision")
 def _nemotron_decision_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
-    if nemotron_decision_attention_layout(hf_config) == PACKED_ATTENTION_LAYOUT:
-        raise ValueError(
-            "Nemotron Decision state_sees_no_questions requires shared-state packing support"
-        )
+    layout = nemotron_decision_attention_layout(hf_config)
     if get_platform().is_hip:
         # The default ROCm backend ignores encoder-only attention.
         raise ValueError("Nemotron Decision is not supported on ROCm.")
+    if layout == PACKED_ATTENTION_LAYOUT and not supports_packed_decision_device(
+        cfg.device
+    ):
+        raise ValueError(PACKED_DECISION_CUDA_ERROR)
     if hf_config.is_causal or hf_config.sliding_window is not None:
         raise ValueError("Nemotron Decision requires full bidirectional attention")
     if cfg.dllm_algorithm is not None or cfg.speculative_algorithm is not None:
