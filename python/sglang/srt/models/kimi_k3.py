@@ -514,6 +514,51 @@ def _add3(
     return add3.add3(a, b, c, prefetch_bc=prefetch_bc)
 
 
+# The sharded tail adds one collective launch, so it only pays off at prefill
+# sizes.
+_ROCM_SHARDED_UP_PROJ_MIN_TOKENS = 1024
+
+
+def _sharded_up_proj_eligible(
+    up_proj: Optional[nn.Module], tp_size: int, *, on_hip: bool
+) -> bool:
+    """ROCm TP8 and a bf16 up_proj whose rows split evenly over TP. Quantized
+    weights (FP8, packed MXFP4) have another dtype and keep the stock tail.
+    TP4 and TP2 measured slower than the replicated tail at 4096 tokens."""
+    weight = getattr(up_proj, "weight", None)
+    return (
+        on_hip
+        and tp_size == 8
+        and isinstance(weight, torch.Tensor)
+        and weight.dtype == torch.bfloat16
+        and weight.shape[0] % tp_size == 0
+    )
+
+
+def _tp_row_slice(num_rows: int, *, tp_size: int, tp_rank: int) -> slice:
+    rows = num_rows // tp_size
+    return slice(tp_rank * rows, (tp_rank + 1) * rows)
+
+
+def _sharded_up_proj_tail(
+    latent: torch.Tensor,
+    shared_output: torch.Tensor,
+    up_weight: torch.Tensor,
+    rows: slice,
+    *,
+    reduce_latent: Callable[[torch.Tensor], torch.Tensor],
+    reduce_shared: Callable[[torch.Tensor], torch.Tensor],
+    prefix_sum: Optional[torch.Tensor],
+) -> torch.Tensor:
+    """reduce(shared) + up_proj(reduce_latent(latent)) [+ prefix_sum], where
+    this rank computes only `rows` of up_proj and folds them into its shared
+    partial sum before that sum is reduced. Updates shared_output in place."""
+    latent = reduce_latent(latent)
+    shared_output[:, rows] += _k3_bf16_gemm(latent, up_weight[rows])
+    out = reduce_shared(shared_output)
+    return out if prefix_sum is None else out + prefix_sum
+
+
 # One-shot log guard: proves the merged front is live (see _ep_front).
 _EP_FRONT_LOGGED = False
 
@@ -919,6 +964,15 @@ class KimiK3MoE(nn.Module):
             and self.routed_expert_up_proj.weight.dtype == torch.bfloat16
             and self.routed_expert_up_proj.weight.is_contiguous()
         )
+        self._shard_up_proj = _sharded_up_proj_eligible(
+            self.routed_expert_up_proj, self.tp_size, on_hip=_is_hip
+        )
+        if self._shard_up_proj:
+            self._up_proj_rows = _tp_row_slice(
+                self.routed_expert_up_proj.weight.shape[0],
+                tp_size=self.tp_size,
+                tp_rank=get_parallel().tp_rank,
+            )
         # gfx950's paths, switched on post-load by prepare_hip_paths
         self._hip = KimiK3MoEHip(self) if _is_gfx95 else None
 
@@ -951,13 +1005,11 @@ class KimiK3MoE(nn.Module):
                 self.gate,
                 self.routed_expert_down_proj,
             ]
-        elif envs.SGLANG_K3_FUSED_FRONT.get():
+        else:
             # Merge the router gate into the latent down-proj so one GEMM reads
             # hidden_states once: the 896-row gate alone is too few to use the
             # machine well; folded into the 3584-row down-proj it is near-free.
             mods = [self.gate, self.routed_expert_down_proj]
-        else:
-            return
         if any(getattr(module, "weight", None) is None for module in mods):
             return
         dtypes = {m.weight.dtype for m in mods}
@@ -1270,8 +1322,7 @@ class KimiK3MoE(nn.Module):
         one GEMM). Requires the two-module merge from _merge_front_weights and the
         same routing contract the single-kernel router needs."""
         return (
-            envs.SGLANG_K3_FUSED_FRONT.get()
-            and self._front_w is not None
+            self._front_w is not None
             and self._front_is_ep_pair
             and self.use_latent_moe
             and self.routed_expert_down_proj is not None
@@ -1994,6 +2045,21 @@ class KimiK3MoE(nn.Module):
         else:  # single collective over the flat [latent | shared] pair
             self._forward_shared(gate_up, shared_output)
             self._forward_routed(hidden_states, router_logits, routed_input, latent)
+            if (
+                self._shard_up_proj
+                and not scatters
+                and num_tokens >= _ROCM_SHARDED_UP_PROJ_MIN_TOKENS
+                and not k3_ar_fusion.enabled()
+            ):
+                return _sharded_up_proj_tail(
+                    latent=latent,
+                    shared_output=shared_output,
+                    up_weight=self.routed_expert_up_proj.weight,
+                    rows=self._up_proj_rows,
+                    reduce_latent=self._reduce_latent,
+                    reduce_shared=self._reduce_shared,
+                    prefix_sum=prefix_sum,
+                )
             if scatters:
                 latent = k3_sp_collective.sp_reduce_scatter(latent)
                 shared_output = k3_sp_collective.sp_reduce_scatter(shared_output)
@@ -2582,9 +2648,7 @@ class KimiK3DeltaAttention(nn.Module):
         plain unquantized 2-D tensors of one dtype and width -- the checkpoint
         keeps attention in bf16, but a quantized variant would carry scales
         that a raw row-cat would silently drop."""
-        if not (_is_hip and envs.SGLANG_ROCM_K3_FUSE_KDA_INPROJ.get()):
-            return False
-        if not self.use_full_rank_gate:
+        if not (_is_hip and self.use_full_rank_gate and self._qkvgbfa_bs_limit > 0):
             return False
         if self._qkvg_gate_float_shard:
             # The BF16 g shard cannot join the int8/quantized merged-GEMM fusion.
@@ -2797,7 +2861,7 @@ class KimiK3DeltaAttention(nn.Module):
                 ):
                     # ROCm only. One GEMM for the whole in-proj: the [f_a|b]
                     # tail rides the wide projection's bandwidth (~30% of the
-                    # in-proj at decode on gfx950, SGLANG_ROCM_K3_FUSE_KDA_INPROJ).
+                    # in-proj at decode on gfx950).
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )
@@ -4062,6 +4126,7 @@ class KimiK3LinearForCausalLM(nn.Module):
     packed_modules_mapping = {
         "fused_qkvg_proj": ["q_proj", "k_proj", "v_proj", "g_proj"],
         "fused_qkv_proj": ["q_proj", "k_proj", "v_proj"],
+        "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],
     }
 
     def __init__(
