@@ -71,20 +71,26 @@ import { Qwen38MambaRatioCalculator } from "/src/snippets/_qwen38_mamba_ratio_ca
 
 <Note>
   **AMD MI355X** serves the AMD Quark MXFP4 checkpoint
-  (`amd/Qwen3.8-27B-Quark-AWQ-MXFP4`) with the ROCm image, the AITER kernels
+  (`amd/Qwen3.8-27B-Quark-AWQ-MXFP4`) with the ROCm image (the Docker output of
+  the panel; the generic image is CUDA-only), the AITER kernels
   (`SGLANG_USE_AITER=1`, `--attention-backend aiter`) and an FP8 KV cache.
-  The recipe also sets `--cuda-graph-backend-prefill breakable`: on ROCm the
-  prefill CUDA graph is off unless a backend is chosen, and turning it on
-  raised image-request throughput by 9.5% at TP1 (TTFT -16%) and by 2.5% at
-  TP2. It passed the GSM8K and MMMU accuracy checks but is not bit-exact
-  against eager prefill; drop the flag if you need that.
 
-  To split one server across two GPUs (`--tp-size 2`) for lower latency, also
-  pass `--mm-enable-dp-encoder`: each GPU then encodes whole images with the
-  full vision encoder instead of splitting every vision layer across both GPUs.
+  The recipe also sets `--cuda-graph-backend-prefill breakable`, because on
+  ROCm the prefill CUDA graph is off unless a backend is chosen. On one MI355X
+  it raised image-request throughput by 7.5% and cut TTFT by 10% (geometric
+  mean of eight image workloads): +9% to +19% with 512x512 or 768x1024 images,
+  prompts up to 1k tokens and up to 16 concurrent requests, within 2% with
+  2048x1600 images, 8k prompts or 64 to 256 concurrent requests. Text-only
+  throughput (8k in, 1k out) and greedy answers did not change.
+
+  Run one server per GPU by default. Splitting a server across two GPUs
+  (`--tp-size 2`, with `--mm-enable-dp-encoder` so that each GPU encodes whole
+  images) doubles the KV cache, but without the setting below it was slower than
+  one GPU on all eight image workloads (geometric mean: throughput -16%, TTFT
+  +32%).
 </Note>
 
-<Accordion title="Optional on MI355X TP2: INT4 QuickReduce for large prefill all-reduces">
+<Accordion title="MI355X with --tp-size 2: INT4 QuickReduce for large prefill all-reduces">
 
 At `--tp-size 2`, large prefill all-reduces can run through ROCm QuickReduce
 with INT4 quantization. `AITER_CUSTOM_AR_MAX_SIZE` lowers the AITER custom
@@ -96,9 +102,13 @@ export ROCM_QUICK_REDUCE_QUANTIZATION=INT4
 export AITER_CUSTOM_AR_MAX_SIZE=8388608
 ```
 
-Measured on MI355X at TP2: image-request throughput +14% (TTFT -18.7%).
-QuickReduce INT4 is lossy, so check accuracy on your own workload before you
-enable it. With it on, the scores were GSM8K 0.957, GPQA 0.813 and MMMU 0.359.
+Measured on two MI355X, with against without these two variables:
+image-request throughput +35%, TTFT -29% and TPOT -25% (same eight image
+workloads), text-only throughput (8k in, 1k out) +20%. That puts the two-GPU
+server 13% above one single-GPU server on the image workloads, well short of
+two single-GPU servers. QuickReduce INT4 is lossy: the full GSM8K score did not
+change (0.973 with, 0.972 without), but 6 of 25 greedy answers did (5 of 8
+image prompts), so check accuracy on your own workload before you enable it.
 
 </Accordion>
 

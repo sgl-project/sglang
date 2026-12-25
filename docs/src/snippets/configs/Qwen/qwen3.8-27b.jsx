@@ -1133,17 +1133,15 @@ export const config = {
       // MI355X 288GB, AMD Quark MXFP4 (W4A4 language model, bf16 vision
       // encoder). SGLANG_USE_AITER selects the AITER MXFP4 GEMM, attention,
       // norm and rope kernels; the ROCm image sets it, a bare-pip host does
-      // not. The flags follow the AMD nightly performance config for this
-      // checkpoint at TP1, plus the breakable prefill CUDA graph: on HIP the
-      // prefill graph is off unless a backend is set
-      // (cuda_graph_config.default_prefill_backend), and turning it on was
-      // measured at +9.5% image throughput (-16% TTFT) at TP1 and +2.5% at
-      // TP2. It was accuracy-checked (GSM8K, MMMU) but is not bit-exact
-      // against eager prefill. The full GSM8K run for this exact cell is
-      // still outstanding, so the envelope reports in-progress.
+      // not. The breakable prefill CUDA graph is set explicitly because HIP
+      // leaves it off (cuda_graph_config.default_prefill_backend): +7.5% image
+      // request throughput, text unchanged, identical greedy answers. The
+      // defaults score 0.972 on the full GSM8K; EAGLE and the lazy-radix +
+      // bfloat16-state overlay boot and serve. DFLASH2 is not exercised here.
       match: { hw: "mi355x", variant: "default", quant: "mxfp4", nodes: "single" },
-      verified: false,
-      verificationStatus: "in-progress",
+      verified: true,
+      verificationStatus: (sel) =>
+        sel.spec === "dflash" ? "in-progress" : "verified",
       env: [
         "SGLANG_USE_AITER=1",
       ],
