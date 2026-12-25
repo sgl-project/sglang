@@ -58,8 +58,12 @@ def test_fragmented_pages_bit_exact(page_size, groups, head_group):
         decode_kv_args_table={
             "peer": SimpleNamespace(dst_kv_item_len=page_size * width)
         },
-        _slice_src=SimpleNamespace(num_groups=groups, num_ptr_pairs=regions),
-        _slice_dst={"peer": SimpleNamespace(head_group_idx=head_group)},
+        _slice_src={
+            "kv_slice": SimpleNamespace(num_groups=groups, num_ptr_pairs=regions)
+        },
+        _slice_dst={
+            "peer": SimpleNamespace(head_group_idx=head_group, src_layout="kv_slice")
+        },
         _peers={"peer": SimpleNamespace(keys=SimpleNamespace(kv=list(range(regions))))},
         _staging_keys={buf.get_ptr(): "pack"},
         get_mha_kv_ptrs_with_pp=lambda s, d: (s[:2], s[2:], d[:2], d[2:], 2),
@@ -112,8 +116,8 @@ def test_failed_write_quarantines_scratch(outcome):
             page_size=1, kv_item_lens=[16, 16], kv_data_ptrs=[src.data_ptr()] * 2
         ),
         decode_kv_args_table={"p": info},
-        _slice_src=SimpleNamespace(num_groups=2, num_ptr_pairs=2),
-        _slice_dst={"p": SimpleNamespace(head_group_idx=1)},
+        _slice_src={"kv_slice": SimpleNamespace(num_groups=2, num_ptr_pairs=2)},
+        _slice_dst={"p": SimpleNamespace(head_group_idx=1, src_layout="kv_slice")},
         _peers={"p": SimpleNamespace(keys=SimpleNamespace(kv=[0, 1]))},
         _dcp_pack_sources=lambda pb, ptrs: [("pack", p - pb.get_ptr()) for p in ptrs],
         get_mha_kv_ptrs_with_pp=lambda s, d: (s[:1], s[1:], d[:1], d[1:], 1),
