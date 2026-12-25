@@ -1907,6 +1907,8 @@ class Qwen3_5ForCausalLM(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self.quant_config = quant_config
+        self.prefix = prefix
         self._ora_precision = get_row_fp8_precision(config)
         self._apply_row_fp8_w8a8 = should_apply_row_fp8_w8a8_corrections(
             self._ora_precision,
@@ -1995,11 +1997,22 @@ class Qwen3_5ForCausalLM(nn.Module):
         """Embedding sharding hook for models reusing this backbone."""
         if not self.pp_group.is_first_rank:
             return PPMissingLayer()
+        quant_config = (
+            self.quant_config
+            if config.tie_word_embeddings
+            and self.quant_config is not None
+            and self.quant_config.supports_tied_lm_head
+            else None
+        )
         return VocabParallelEmbedding(
             config.vocab_size,
             config.hidden_size,
             org_num_embeddings=config.vocab_size,
             enable_tp=not is_dp_attention_enabled(),
+            quant_config=quant_config,
+            prefix=add_prefix(
+                "lm_head" if quant_config is not None else "embed_tokens", self.prefix
+            ),
         )
 
     def get_input_embeddings(self):

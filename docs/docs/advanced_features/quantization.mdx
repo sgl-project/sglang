@@ -934,6 +934,32 @@ sglang serve \
     --port 30000 --host 0.0.0.0
 ```
 
+### `w4a16_marlin_online` online quantization method
+
+Use `--quantization w4a16_marlin_online` to quantize eligible linear weights of a BF16 or FP16 checkpoint to symmetric int4 (group size 64) in the GPTQ-Marlin layout at load time. The original weight stays on the layer and serves large batches, so prefill keeps the checkpoint numerics; small-M decode and speculative-verify calls (M <= 16) run the int4 Marlin GEMM instead of BF16.
+
+- **Eligibility:** CUDA compute capability 8.0+, N divisible by 64, K divisible by 128, and packed int4 weight size of at least 6 MB. Small layers (e.g. Qwen3.5 `in_proj_ba`) and layers below the size threshold stay in the checkpoint dtype because Marlin launch overhead outweighs the bandwidth saving.
+- **Tied embeddings:** For models with `tie_word_embeddings=True` (e.g. Qwen3.5-4B), the embedding module is also the LM head; with this method it gets the int4 copy for the LM head while token lookup still reads the BF16 embedding table.
+- **Memory:** each quantized layer keeps the BF16 weight plus the packed int4 copy (~25% extra weight memory).
+
+Measured on one A100-80GB with Qwen3.5-4B (BF16 baseline -> `w4a16_marlin_online` + MTP speculative decoding 3 steps / 4 draft tokens):
+
+| Metric | BF16 | `w4a16_marlin_online` + MTP |
+| --- | ---: | ---: |
+| Coding decode (1K / 4K / 8K / 16K / 32K prompt), tok/s | 150 / 148 / 146 / 143 / 136 | 403 / 447 / 437 / 464 / 354 |
+| GPQA Diamond, 198 questions x 4 runs | 45.71% | 44.82% (-0.89 pp) |
+| AIME 2026, 30 questions x 10 runs | 41.0% | 43.67% |
+
+```bash Command
+python3 -m sglang.launch_server \
+    --model-path Qwen/Qwen3.5-4B \
+    --quantization w4a16_marlin_online \
+    --speculative-algorithm NEXTN \
+    --speculative-draft-model-path Qwen/Qwen3.5-4B \
+    --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
+    --port 30000 --host 0.0.0.0
+```
+
 ### `quark_int4fp8_moe` online quantization method
 
 SGLang running on AMD GPUs (CDNA3 or CDNA4 architecture) supports the quantization method `--quantization quark_int4fp8_moe`, that will replace [MoE layers](https://github.com/sgl-project/sglang/blob/v0.4.8/python/sglang/srt/layers/moe/fused_moe_triton/layer.py#L271) originally in high precision (bfloat16, float16 or float32) to use weights dynamically quantized to int4, that are upcasted to float8 during inference to run compute in float8 precision with activations dynamically quantized on the fly to float8.
