@@ -72,8 +72,12 @@ def migrate_expert_weights(
         return {}
 
     group = get_eplb_group()
-    world_size = dist.get_world_size(group)
-    _validate_migration_topology(world_size)
+    group_size = dist.get_world_size(group)
+    _validate_migration_topology(group_size)
+    global_world_size = dist.get_world_size()
+    gpus_per_node = max(1, global_world_size // max(1, nnodes))
+    num_gpu_per_node = min(group_size, gpus_per_node)
+    world_size = group_size
     adapter = _ExpertWeightAdapter(weights_by_layer, changed_layer_ids, rank)
     # Even an idle rank validates the changed chunk, but needs no scratch buffers.
     if not local_update_plan:
@@ -91,7 +95,7 @@ def migrate_expert_weights(
             old_physical_to_logical_map=old_placement,
             new_physical_to_logical_map=new_placement,
             num_local_physical_experts=old_metadata.num_local_physical_experts,
-            num_gpu_per_node=world_size // nnodes,
+            num_gpu_per_node=num_gpu_per_node,
             rank=rank,
             world_size=world_size,
             missing_logical_experts_info=missing_experts,
@@ -110,13 +114,13 @@ def _validate_migration_topology(group_size: int) -> None:
 
     parallel = get_parallel()
     world_size = dist.get_world_size()
-    # TP and WORLD must have the same members and rank numbering.
-    if parallel.pp_size != 1 or not (
-        parallel.tp_size == parallel.moe_ep_size == group_size == world_size
+    # Require TP = EP = EPLB group within each PP stage (and equal to WORLD when PP=1).
+    if not (parallel.tp_size == parallel.moe_ep_size == group_size) or (
+        parallel.pp_size == 1 and group_size != world_size
     ):
         raise ValueError(
-            "NPU EPLB requires PP=1 and TP size = EP size = EPLB group size = "
-            f"WORLD size; got PP={parallel.pp_size}, TP={parallel.tp_size}, "
+            "NPU EPLB requires TP size = EP size = EPLB group size per PP stage "
+            f"(and = WORLD when PP=1); got PP={parallel.pp_size}, TP={parallel.tp_size}, "
             f"EP={parallel.moe_ep_size}, EPLB group={group_size}, WORLD={world_size}."
         )
 

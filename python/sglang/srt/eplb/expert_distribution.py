@@ -825,7 +825,11 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
             self.window_sizes = EPLB_BALANCEDNESS_WINDOW_SIZES
             self._history = _DequeCollection(maxlens=self.window_sizes)
             self._reset_server_log_history = True
-            self._rank = torch.distributed.get_rank()
+            self._rank = (
+                torch.distributed.get_rank(self._communication_group)
+                if self._communication_group is not None
+                else torch.distributed.get_rank()
+            )
             expert_dispatch_cls = resolve_collector_class(
                 STAT_LOGGER_ROLE_EXPERT_DISPATCH,
                 ExpertDispatchCollector,
@@ -865,9 +869,14 @@ class _UtilizationRateAccumulatorMixin(_Accumulator):
             num_gpu=self._expert_location_metadata.ep_size,
         )
         gpu_physical_count = gpu_physical_count.to(get_device_namespace().device)
+        root_rank = (
+            torch.distributed.get_global_rank(self._communication_group, 0)
+            if self._communication_group is not None
+            else 0
+        )
         torch.distributed.reduce(
             gpu_physical_count,
-            dst=0,
+            dst=root_rank,
             op=torch.distributed.ReduceOp.SUM,
             group=self._communication_group,
         )
@@ -1076,8 +1085,13 @@ class _StatAccumulator(_UtilizationRateAccumulatorMixin):
                 dtype=torch.float32,
                 device=get_device_namespace().device,
             )
+        root_rank = (
+            torch.distributed.get_global_rank(self._communication_group, 0)
+            if self._communication_group is not None
+            else 0
+        )
         torch.distributed.broadcast(
-            avg_rate_tensor, src=0, group=self._communication_group
+            avg_rate_tensor, src=root_rank, group=self._communication_group
         )
         return avg_rate_tensor.item()
 
