@@ -211,10 +211,15 @@ class PoolsideV1Detector(BaseFormatDetector):
         value.
         """
         search = start
+        first_pos = None
         while True:
             pos = text.find(self.arg_value_end, search)
             if pos == -1:
-                return None
+                # A complete non-streaming body may have trailing junk after
+                # the real close tag. Preserve the old regex behavior there.
+                return first_pos if allow_end else None
+            if first_pos is None:
+                first_pos = pos
             after = pos + len(self.arg_value_end)
             while after < len(text) and text[after].isspace():
                 after += 1
