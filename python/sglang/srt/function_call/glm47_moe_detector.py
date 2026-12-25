@@ -42,6 +42,27 @@ def _glm47_native_structural_tag_available() -> bool:
         return False
 
 
+_ARG_VALUE_OPEN_OR_CALL_END = re.compile(r"<arg_value>|(</tool_call>)")
+
+
+def _find_call_end(
+    text: str, pos: int, in_value: bool = False
+) -> Tuple[int, int, bool]:
+    """Return (start or -1, next scan position, in value) for the call's end tag."""
+    while True:
+        if in_value:
+            close = text.find(ARG_VALUE_END_TAG, pos)
+            if close == -1:
+                return -1, max(pos, len(text) - len(ARG_VALUE_END_TAG) + 1), True
+            pos = close + len(ARG_VALUE_END_TAG)
+        match = _ARG_VALUE_OPEN_OR_CALL_END.search(text, pos)
+        if match is None:
+            return -1, max(pos, len(text) - len("</tool_call>") + 1), False
+        if match.group(1):
+            return match.start(), match.end(), False
+        pos, in_value = match.end(), True
+
+
 _UNSET = object()
 
 
@@ -289,20 +310,15 @@ class Glm47MoeDetector(BaseFormatDetector):
     _STREAMING_PARTIAL_PATTERN = re.compile(
         r"<tool_call>(.*?)(?:(<arg_key.*?))?(?:(</tool_call>)|$)", re.DOTALL
     )
-    _TOOL_CALL_END_PATTERN = re.compile(r"</tool_call>|$")
 
     def __init__(self):
         super().__init__()
         self.use_full_assistant_constraint = False
         self.bot_token = "<tool_call>"
         self.eot_token = "</tool_call>"
-        # An unclosed trailing call matches the second branch, with group 1 unset,
-        # so the scan does not restart from every opener in the unclosed tail.
-        self.func_call_regex = r"(<tool_call>.*?</tool_call>)|<tool_call>.*"
-        # Each split call starts at its opener, and a later opener sees a subset of
-        # the text, so anchoring keeps a failed search from rescanning per opener.
+        # Applied to one split call, so the last </tool_call> is the one that ends it.
         self.func_detail_regex = re.compile(
-            r"\A<tool_call>(.*?)(<arg_key>.*?)?</tool_call>", re.DOTALL
+            r"\A<tool_call>(.*?)(<arg_key>.*)?</tool_call>\Z", re.DOTALL
         )
         self.func_arg_regex = ARG_PAIR_RE
         self.current_tool_id = -1
@@ -313,6 +329,7 @@ class Glm47MoeDetector(BaseFormatDetector):
         )
         self._open_call: Optional[tuple[str, int]] = None
         self._end_scan_pos = 0
+        self._end_scan_in_value = False
         self._reset_streaming_state()
 
     def _reset_streaming_state(self) -> None:
@@ -346,29 +363,26 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         # Extract all normal text (before, between, and after tool calls)
         normal_text_parts = []
+        tool_call_blocks = []
         last_end = 0
-
-        # Find all tool call matches
-        for match in re.finditer(self.func_call_regex, text, re.DOTALL):
-            if match.group(1) is None:
-                continue
-            # Add text before this tool call
-            if match.start() > last_end:
-                normal_text_parts.append(text[last_end : match.start()])
-            last_end = match.end()
-
-        # Add any remaining text after the last tool call
-        if last_end < len(text):
-            normal_text_parts.append(text[last_end:])
+        while (start := text.find(self.bot_token, last_end)) != -1:
+            call_end, block_end, _ = _find_call_end(
+                text=text, pos=start + len(self.bot_token)
+            )
+            if call_end == -1:
+                break
+            normal_text_parts.append(text[last_end:start])
+            tool_call_blocks.append(text[start:block_end])
+            last_end = block_end
+        normal_text_parts.append(text[last_end:])
 
         # Combine all normal text parts
         normal_text = "".join(normal_text_parts).strip()
 
         # Parse tool calls
-        match_result_list = re.findall(self.func_call_regex, text, re.DOTALL)
         calls = []
         try:
-            for match_result in match_result_list:
+            for match_result in tool_call_blocks:
                 # Get function name
                 func_detail = self.func_detail_regex.search(match_result)
                 if func_detail is None:
@@ -530,22 +544,8 @@ class Glm47MoeDetector(BaseFormatDetector):
 
         return json_output
 
-    def _extract_match_groups(self, match: re.Match) -> tuple[str, str, str]:
-        """Extract function name, arguments and end marker from regex match.
-
-        Args:
-            match: Regex match object
-
-        Returns:
-            (func_name, func_args_raw, is_tool_end)
-        """
-        func_name = match.group(1).strip()
-        func_args_raw = match.group(2).strip() if match.group(2) else ""
-        is_tool_end = match.group(3) or ""
-        return func_name, func_args_raw, is_tool_end
-
     def _match_tool_call(self, text: str) -> Optional[tuple[str, str, str, int]]:
-        """Same as `_extract_match_groups` plus end() on the streaming pattern.
+        """Return (name, raw arguments, end tag, end position) of the open call.
 
         Once an open call reaches its args, text only grows at the end, so the
         name and args start stay put and only the new tail needs scanning for
@@ -556,17 +556,19 @@ class Glm47MoeDetector(BaseFormatDetector):
             match = self._STREAMING_PARTIAL_PATTERN.search(text)
             if match is None:
                 return None
-            if match.group(2) is None or match.group(3):
-                return *self._extract_match_groups(match), match.end()
+            if match.group(2) is None:
+                return match.group(1).strip(), "", match.group(3) or "", match.end()
             self._open_call = match.group(1).strip(), match.start(2)
             self._end_scan_pos = match.start(2)
         func_name, args_start = self._open_call
-        end = self._TOOL_CALL_END_PATTERN.search(text, self._end_scan_pos)
-        if end.group():
-            self._open_call = None
-        else:
-            self._end_scan_pos = max(args_start, len(text) - len(self.eot_token) + 1)
-        return func_name, text[args_start : end.start()].strip(), end.group(), end.end()
+        call_end, self._end_scan_pos, self._end_scan_in_value = _find_call_end(
+            text=text, pos=self._end_scan_pos, in_value=self._end_scan_in_value
+        )
+        if call_end == -1:
+            return func_name, text[args_start:].strip(), "", len(text)
+        self._open_call = None
+        args = text[args_start:call_end].strip()
+        return func_name, args, self.eot_token, self._end_scan_pos
 
     def _send_tool_name_if_needed(
         self, func_name: str, has_arg_key: bool, is_tool_end: str
