@@ -18,6 +18,7 @@ from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.transport.cuda_ipc import (
     BORROW_CUDA_IPC_FEATURE_KEY,
     DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY,
+    CudaIpcTensorTransportProxy,
 )
 from sglang.srt.runtime_context import get_mm, get_parallel, get_schedule
 from sglang.srt.utils import is_hip, is_npu, is_xpu
@@ -924,14 +925,19 @@ def _video_grid(item: MultimodalDataItem) -> Optional[Tuple[int, int, int]]:
     return t, h, w
 
 
+def _is_deferred(item: MultimodalDataItem) -> bool:
+    return item.model_specific_data.get(
+        DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
+    )
+
+
 def _groupable_video_grid(item: MultimodalDataItem) -> Optional[Tuple[int, int, int]]:
     if (
         not item.is_video()
         or item.precomputed_embeddings is not None
-        # Only the encoding rank reconstructs a deferred feature.
-        or item.model_specific_data.get(
-            DEFER_CUDA_IPC_FEATURE_RECONSTRUCTION_KEY, False
-        )
+        # Only the encoding rank reconstructs a deferred feature; on a single
+        # GPU that is this rank.
+        or (_is_deferred(item) and get_parallel().tp_size != 1)
     ):
         return None
     grid = _video_grid(item)
@@ -968,8 +974,9 @@ def _plan_frame_groups(
     owner_rid: Optional[str],
 ) -> Optional[_FrameGroupRequest]:
     """Decide from metadata alone, which every rank holds alike: the encoder
-    class's declaration, offsets, video_grid_thw, the deferral marker, the cache
-    size and the chunk size. A feature differs by rank and is never read."""
+    class's declaration, offsets, video_grid_thw, the deferral marker, the TP
+    size, the cache size and the chunk size. A feature differs by rank and is
+    never read."""
     temporal_patches = _video_frame_group_temporal_patches(data_embedding_func)
     if temporal_patches is None:
         return None
@@ -1243,7 +1250,22 @@ def _encode_frame_group_request(
     """The request's chunk slices in item order: a split video by frame group,
     its other videos per item through the cache."""
     chunk_len = request.chunk_end - request.chunk_start
-    whole = [item for item, split in zip(request.items, request.split) if not split]
+    single_gpu = get_parallel().tp_size == 1
+    whole = []
+    for item, split in zip(request.items, request.split):
+        # Release all deferred leases on the first chunk, even for cached videos.
+        if (
+            single_gpu
+            and isinstance(item.feature, CudaIpcTensorTransportProxy)
+            and _is_deferred(item)
+        ):
+            item.reconstruct(
+                device.index
+                if device.index is not None
+                else torch.cuda.current_device()
+            )
+        if not split:
+            whole.append(item)
     whole_slices = iter(
         _get_chunked_embedding_by_item(
             data_embedding_func,

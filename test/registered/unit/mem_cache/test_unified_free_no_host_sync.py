@@ -211,47 +211,50 @@ class TestEveryUnifiedAllocatorOverridesFreeSegment(unittest.TestCase):
                 self.assertEqual(alloc.free_page_reps_group, [])
 
 
+def _build_window_cache():
+    from kv.test_declared_parts import _build
+
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.layout.fused_draft import (
+        FusedDraftPlacement,
+    )
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    placement = FusedDraftPlacement.from_counts(
+        counts={"draft_swa": [1]},
+        geometries={
+            "draft_swa": MHAGeometry(
+                head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
+            )
+        },
+        lifetimes={"draft_swa": WindowLifetime(window=8)},
+    )
+    storage, _, _ = _build(fused_draft=placement, lazy_compaction=True)
+    a = storage.allocator
+    cache = UnifiedRadixCache(
+        CacheInitParams(
+            disable=False,
+            req_to_token_pool=storage.requests,
+            token_to_kv_pool_allocator=a,
+            page_size=4,
+            sliding_window_size=16,
+            tree_slots=storage.tree_slots(),
+            tree_core_backend="python",
+        )
+    )
+    return storage, a, cache
+
+
 class TestIndependentWindowFree(unittest.TestCase):
     def test_request_cleanup_and_grouped_free_keep_fixed_shapes(self):
         """Unequal window cursors must not force a device count read during cleanup."""
-        from kv.test_declared_parts import _build
-
         from sglang.srt.managers.req import ReqKvInfo
-        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-        from sglang.srt.mem_cache.layout.fused_draft import (
-            FusedDraftPlacement,
-        )
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         self.addCleanup(reset_context)
         for cursors in ((0, 0), (16, 24), (24, 16)):
             for grouped in (False, True):
                 with self.subTest(cursors=cursors, grouped=grouped):
-                    placement = FusedDraftPlacement.from_counts(
-                        counts={"draft_swa": [1]},
-                        geometries={
-                            "draft_swa": MHAGeometry(
-                                head_num=1,
-                                head_dim=8,
-                                v_head_dim=8,
-                                kv_cache_dtype=torch.bfloat16,
-                            )
-                        },
-                        lifetimes={"draft_swa": WindowLifetime(window=8)},
-                    )
-                    storage, _, _ = _build(fused_draft=placement, lazy_compaction=True)
-                    a = storage.allocator
-                    cache = UnifiedRadixCache(
-                        CacheInitParams(
-                            disable=False,
-                            req_to_token_pool=storage.requests,
-                            token_to_kv_pool_allocator=a,
-                            page_size=4,
-                            sliding_window_size=16,
-                            tree_slots=storage.tree_slots(),
-                            tree_core_backend="python",
-                        )
-                    )
+                    storage, a, cache = _build_window_cache()
                     ids = a.alloc(32)
                     kv = ReqKvInfo(req_pool_idx=0, window_evict_floor=8)
                     storage.requests.req_to_token[0, :32] = ids
@@ -283,13 +286,7 @@ class TestIndependentWindowFree(unittest.TestCase):
         """Recovering one window must preserve its payload without filtering GPU IDs."""
         from array import array
 
-        from kv.test_declared_parts import _build
-
         from sglang.srt.mem_cache.base_prefix_cache import EvictParams, InsertParams
-        from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-        from sglang.srt.mem_cache.layout.fused_draft import (
-            FusedDraftPlacement,
-        )
         from sglang.srt.mem_cache.radix_cache import RadixKey
         from sglang.srt.mem_cache.unified_cache.cache_action import (
             FreeComponentDeviceSlot,
@@ -297,31 +294,9 @@ class TestIndependentWindowFree(unittest.TestCase):
             FreeDeviceKVFullOnly,
         )
         from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
         self.addCleanup(reset_context)
-        placement = FusedDraftPlacement.from_counts(
-            counts={"draft_swa": [1]},
-            geometries={
-                "draft_swa": MHAGeometry(
-                    head_num=1, head_dim=8, v_head_dim=8, kv_cache_dtype=torch.bfloat16
-                )
-            },
-            lifetimes={"draft_swa": WindowLifetime(window=8)},
-        )
-        storage, _, _ = _build(fused_draft=placement, lazy_compaction=True)
-        a = storage.allocator
-        cache = UnifiedRadixCache(
-            CacheInitParams(
-                disable=False,
-                req_to_token_pool=storage.requests,
-                token_to_kv_pool_allocator=a,
-                page_size=4,
-                sliding_window_size=16,
-                tree_slots=storage.tree_slots(),
-                tree_core_backend="python",
-            )
-        )
+        storage, a, cache = _build_window_cache()
         recorder = _ShapeSyncRecorder()
         apply = cache._apply_cache_action
 

@@ -81,7 +81,7 @@ configs/
 |----------|--------|---------|
 | `build_pipeline()` | `runtime/pipelines_core/__init__.py` | Instantiate pipeline from model_path |
 | `get_model_info()` | `registry.py` | Resolve pipeline + config classes |
-| `launch_server()` | `runtime/launch_server.py` | Start multi-process server |
+| `launch_server()` | `runtime/entrypoints/launch_server.py` | Start multi-process server |
 
 ## Adding a New Model
 
