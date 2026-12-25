@@ -54,55 +54,57 @@ class TestPackedMxfp4InProjGpu(CustomTestCase):
     def test_packed_gemm_matches_separate_projections(self):
         from sglang.srt.layers.quantization.quark.schemes import quark_w4a4_mxfp4
 
-        # Qwen3.8-27B TP1 GDN in_proj: K=5120, in_proj_ba N=96.
-        k, n_qkvz, n_ba = 5120, 12288, 96
+        # Qwen3.8-27B GDN in_proj per rank: K=5120, in_proj_qkvz N=16384 and
+        # in_proj_ba N=96 at TP1, half of each at TP2.
+        k = 5120
         gen = torch.Generator().manual_seed(0)
         scheme = quark_w4a4_mxfp4.QuarkW4A4MXFP4({}, {})
         scheme.out_dtype = torch.bfloat16
-        with mock.patch.object(quark_w4a4_mxfp4, "_use_aiter_asm_fp4_gemm", True):
-            qkvz, _ = _make_layer(scheme, n_qkvz, k, gen)
-            ba, (ba_w, ba_s) = _make_layer(scheme, n_ba, k, gen)
-        self.assertTrue(qkvz.use_aiter_asm_fp4_gemm)
-        self.assertFalse(ba.use_aiter_asm_fp4_gemm)
-
-        weight, scale = quark_w4a4_mxfp4.pack_asm_fp4_weight_tail(
-            qkvz.weight.data,
-            qkvz.weight_scale.data,
-            ba.weight.data,
-            ba.weight_scale.data,
-        )
-        ba_ref_w = _dequant(ba_w, ba_s, quark_w4a4_mxfp4._MXFP4_VALUES)
         out_ref = torch.empty(0, dtype=torch.bfloat16, device="cuda")
-        for m in (1, 2, 7, 16, 33, 64):
-            with self.subTest(m=m):
-                x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
-                x_q, x_scales = quark_w4a4_mxfp4.per_1x32_f4_quant(x)
-                packed = quark_w4a4_mxfp4.gemm_a4w4(
-                    x_q, weight, x_scales, scale, out_ref
-                )
-                # The separate ASM GEMM quantizes x the same way; only the
-                # kernel config (tuned per N) may change the summation order.
-                qkvz_out = scheme.apply_weights(qkvz, x)
-                torch.testing.assert_close(
-                    packed[:, :n_qkvz].float(),
-                    qkvz_out.float(),
-                    rtol=1e-2,
-                    atol=1e-3 * qkvz_out.float().abs().max().item(),
-                )
-                # in_proj_ba rows: exact dequantized operands, fp32 matmul.
-                x_ref = _dequant(
-                    x_q.view(torch.uint8),
-                    _unswizzle_scale(x_scales)[:m, : k // 32],
-                    quark_w4a4_mxfp4._MXFP4_VALUES,
-                )
-                ba_ref = x_ref @ ba_ref_w.t()
-                torch.testing.assert_close(
-                    packed[:, n_qkvz : n_qkvz + n_ba].float(),
-                    ba_ref,
-                    rtol=1e-2,
-                    atol=1e-3 * ba_ref.abs().max().item(),
-                )
-                self.assertTrue(bool((packed[:, n_qkvz + n_ba :] == 0).all()))
+        for n_qkvz, n_ba in ((16384, 96), (8192, 48)):
+            with mock.patch.object(quark_w4a4_mxfp4, "_use_aiter_asm_fp4_gemm", True):
+                qkvz, _ = _make_layer(scheme, n_qkvz, k, gen)
+                ba, (ba_w, ba_s) = _make_layer(scheme, n_ba, k, gen)
+            self.assertTrue(qkvz.use_aiter_asm_fp4_gemm)
+            self.assertFalse(ba.use_aiter_asm_fp4_gemm)
+
+            weight, scale = quark_w4a4_mxfp4.pack_asm_fp4_weight_tail(
+                qkvz.weight.data,
+                qkvz.weight_scale.data,
+                ba.weight.data,
+                ba.weight_scale.data,
+            )
+            ba_ref_w = _dequant(ba_w, ba_s, quark_w4a4_mxfp4._MXFP4_VALUES)
+            for m in (1, 2, 7, 16, 33, 64):
+                with self.subTest(n_qkvz=n_qkvz, m=m):
+                    x = torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
+                    x_q, x_scales = quark_w4a4_mxfp4.per_1x32_f4_quant(x)
+                    packed = quark_w4a4_mxfp4.gemm_a4w4(
+                        x_q, weight, x_scales, scale, out_ref
+                    )
+                    # The separate ASM GEMM quantizes x the same way; only the
+                    # kernel config (tuned per N) may change the summation order.
+                    qkvz_out = scheme.apply_weights(qkvz, x)
+                    torch.testing.assert_close(
+                        packed[:, :n_qkvz].float(),
+                        qkvz_out.float(),
+                        rtol=1e-2,
+                        atol=1e-3 * qkvz_out.float().abs().max().item(),
+                    )
+                    # in_proj_ba rows: exact dequantized operands, fp32 matmul.
+                    x_ref = _dequant(
+                        x_q.view(torch.uint8),
+                        _unswizzle_scale(x_scales)[:m, : k // 32],
+                        quark_w4a4_mxfp4._MXFP4_VALUES,
+                    )
+                    ba_ref = x_ref @ ba_ref_w.t()
+                    torch.testing.assert_close(
+                        packed[:, n_qkvz : n_qkvz + n_ba].float(),
+                        ba_ref,
+                        rtol=1e-2,
+                        atol=1e-3 * ba_ref.abs().max().item(),
+                    )
+                    self.assertTrue(bool((packed[:, n_qkvz + n_ba :] == 0).all()))
 
 
 if __name__ == "__main__":
