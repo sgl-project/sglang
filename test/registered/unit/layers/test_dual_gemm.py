@@ -51,7 +51,12 @@ def _initialize_mlp_weights(mlp, dtype):
     return mlp, generator
 
 
-def _make_llama_mlp(quant_config=None, dtype=torch.bfloat16, execution=_EXECUTION):
+def _make_llama_mlp(
+    quant_config=None,
+    dtype=torch.bfloat16,
+    execution=_EXECUTION,
+    intermediate_size=_INTERMEDIATE_SIZE,
+):
     from sglang.srt.models.llama import LlamaMLP
 
     original_dtype = torch.get_default_dtype()
@@ -63,7 +68,7 @@ def _make_llama_mlp(quant_config=None, dtype=torch.bfloat16, execution=_EXECUTIO
         ):
             mlp = LlamaMLP(
                 _HIDDEN_SIZE,
-                _INTERMEDIATE_SIZE,
+                intermediate_size,
                 "silu",
                 quant_config=quant_config,
                 reduce_results=False,
@@ -180,6 +185,15 @@ def _make_gemma3_mlp(dtype=torch.bfloat16, execution=_EXECUTION):
     finally:
         torch.set_default_dtype(original_dtype)
     return _initialize_mlp_weights(mlp, dtype)
+
+
+def _quack_prefill_gate(min_tokens):
+    """Lower the QuACK prefill gate to ``min_tokens`` for these small test layers."""
+    return patch.multiple(
+        "sglang.srt.layers.dual_gemm",
+        QUACK_PREFILL_MIN_TOKENS=min_tokens,
+        QUACK_PREFILL_MIN_OUTPUTS=0,
+    )
 
 
 def _forward_mode(mode):
@@ -310,7 +324,7 @@ class TestDualGemm(CustomTestCase):
     def test_quack_swiglu_prefill_token_gate(self):
         """SM100 / SM90 QuACK SwiGLU takes batches at/above the token gate only."""
 
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         self.assertEqual(mlp.dual_gemm.mode, DualGemmQuantMode.UNQUANT)
         x = torch.randn(
@@ -339,10 +353,38 @@ class TestDualGemm(CustomTestCase):
 
         torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2.5e-1)
 
+    def test_quack_prefill_gate_scales_with_narrow_gate_up(self):
+        """A narrow gate_up (e.g. a TP-sharded shared expert) needs QUACK_PREFILL_MIN_OUTPUTS
+        gate_up outputs before it takes QuACK; a wide one keeps the token gate."""
+        from sglang.srt.layers.dual_gemm import (
+            QUACK_PREFILL_MIN_OUTPUTS,
+            QUACK_PREFILL_MIN_TOKENS,
+        )
+
+        wide, _ = _make_llama_mlp()
+        self.assertEqual(
+            wide.dual_gemm.quack_prefill_min_tokens, QUACK_PREFILL_MIN_TOKENS
+        )
+        narrow, generator = _make_llama_mlp(intermediate_size=256)
+        min_tokens = QUACK_PREFILL_MIN_OUTPUTS // 512
+        self.assertEqual(narrow.dual_gemm.quack_prefill_min_tokens, min_tokens)
+        x = torch.randn(
+            (min_tokens, _HIDDEN_SIZE),
+            device="cuda",
+            dtype=torch.bfloat16,
+            generator=generator,
+        )
+        with torch.inference_mode(), _forward_mode(ForwardMode.EXTEND):
+            self.assertNotEqual(
+                narrow.dual_gemm.select(x[: min_tokens - 1], narrow.gate_up_proj),
+                "prefill",
+            )
+            self.assertEqual(narrow.dual_gemm.select(x, narrow.gate_up_proj), "prefill")
+
     def test_quack_swiglu_prefill_skips_non_extend_modes(self):
         """A batch above the token gate takes QuACK only in an EXTEND or MIXED forward."""
 
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         x = torch.randn(
             (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
@@ -379,7 +421,7 @@ class TestDualGemm(CustomTestCase):
     def test_quack_prefill_skips_dp_padded_decode(self):
         """DP attention may relabel a decode batch as an extend padded to a peer's
         token count; its logical mode is still decode, so it keeps the decode path."""
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         x = torch.randn(
             (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
@@ -397,7 +439,7 @@ class TestDualGemm(CustomTestCase):
     def test_cpu_input_keeps_unfused_path(self):
         """A CPU tensor (the CPU engine on a host with a CUDA GPU) never takes a
         CUDA kernel, above or below the token gate."""
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, _ = _make_llama_mlp()
         with (
             torch.inference_mode(),
@@ -411,7 +453,7 @@ class TestDualGemm(CustomTestCase):
     def test_forward_hooks_keep_unfused_path(self):
         """The fused kernels skip gate_up_proj and act_fn, so a forward hook on either
         keeps the unfused path and still fires, below and above the token gate."""
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         calls = []
         for module in (mlp.act_fn, mlp.gate_up_proj):
@@ -445,7 +487,7 @@ class TestDualGemm(CustomTestCase):
     def test_mlp_forward_selects_once(self):
         """Each MLP forward runs the DualGemm selection exactly once, at decode and
         at prefill sizes."""
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         x = torch.randn(
             (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
@@ -465,7 +507,7 @@ class TestDualGemm(CustomTestCase):
     def test_selection_is_passed_to_call(self):
         """select() returns the kernel and __call__ takes it as given: a decode-sized
         call is not selected twice, and the DualGemm keeps no per-call state."""
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         x = torch.randn(
             (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
@@ -493,7 +535,7 @@ class TestDualGemm(CustomTestCase):
 
     def test_disable_turns_off_quack_prefill(self):
         """disable() (Inkling's interleaved gate/up) also keeps prefill off QuACK."""
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_llama_mlp()
         mlp.dual_gemm.disable()
         x = torch.randn(
@@ -679,7 +721,7 @@ class TestDualGemm(CustomTestCase):
 class TestDualGemmSplitGateUp(CustomTestCase):
     def test_split_gate_up_keeps_dual_gemm_off(self):
         """A Qwen2MoeMLP with gate_up_proj None builds on CUDA and forwards the split layers."""
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             mlp, generator = _make_qwen2_moe_split_mlp()
         self.assertIsNone(mlp.gate_up_proj)
         self.assertFalse(mlp.dual_gemm.enabled)
@@ -719,7 +761,7 @@ class TestQuackSwigluSm90(CustomTestCase):
             raise unittest.SkipTest("NVIDIA SM90 required")
 
     def _make(self, mlp_fn):
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             return mlp_fn()
 
     def test_token_gate_and_parity(self):
@@ -772,7 +814,7 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
             raise unittest.SkipTest("NVIDIA SM10x or SM90 required")
 
     def _make(self, mlp_fn):
-        with patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64):
+        with _quack_prefill_gate(64):
             return mlp_fn()
 
     def test_geglu_kernel_matches_fp32_reference(self):
@@ -915,7 +957,7 @@ class TestQuackGatedPrefillMoreMlps(CustomTestCase):
             with (
                 get_parallel().override(tp_rank=0, tp_size=1),
                 patch("sglang.srt.layers.dual_gemm.get_exec", return_value=_EXECUTION),
-                patch("sglang.srt.layers.dual_gemm.QUACK_PREFILL_MIN_TOKENS", 64),
+                _quack_prefill_gate(64),
             ):
                 shared_expert = InternS2MobiusLayerMlp(config, None, "").shared_expert
         finally:
