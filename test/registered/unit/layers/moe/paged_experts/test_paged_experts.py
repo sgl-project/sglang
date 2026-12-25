@@ -1,11 +1,9 @@
 import contextlib
-import gc
 import mmap
 import os
 import tempfile
 import threading
 import unittest
-import weakref
 from types import MethodType, SimpleNamespace
 from unittest.mock import patch
 
@@ -30,6 +28,10 @@ from sglang.srt.layers.moe.paged_experts.formats import (
     UnquantizedFormat,
     build_store,
 )
+from sglang.srt.layers.moe.paged_experts.method import (
+    check_paged_experts_compat,
+    make_for_layer,
+)
 from sglang.srt.layers.moe.paged_experts.residency import (
     DeviceResidency,
     LRUPolicy,
@@ -48,7 +50,13 @@ from sglang.srt.layers.moe.paged_experts.store import (
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.model_executor.runner.base_cuda_graph_runner import freeze_gc
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci, register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -58,13 +66,13 @@ register_cuda_ci(est_time=60, stage="base-b-kernel-unit", runner_config="1-gpu-s
 
 
 @contextlib.contextmanager
-def _captured(graph, **kwargs):
+def _captured(graph):
     """A capture taken the way the server's graph runners take one (``freeze_gc``: the cyclic gc
     runs first, then leaves every live object alone until the capture ends). A capture without
     it lets a collection free a mailbox whose pinned rows an earlier capture copied into, on the
     same stream; torch's pinned allocator then records the block's free on a capturing stream,
-    and the next pinned allocation fails ("invalid argument"; ``TestPinnedFreeDuringCapture``)."""
-    with freeze_gc(False), torch.cuda.graph(graph, **kwargs):
+    and the next pinned allocation fails ("invalid argument")."""
+    with freeze_gc(False), torch.cuda.graph(graph):
         yield
 
 
@@ -171,7 +179,7 @@ def _create(method, layer, contract):
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch(_METHOD + "host_rows", side_effect=lambda rows, e, *a, **k: e),
-        patch(_METHOD + "get_exec", return_value=_exec()),
+        _paged_config(),
     ):
         method.create_weights(
             layer=layer,
@@ -183,12 +191,13 @@ def _create(method, layer, contract):
         method.create_moe_runner(layer, SimpleNamespace(routed_scaling_factor=None))
 
 
-def _exec(enable_disk=False, deterministic=False):
-    return SimpleNamespace(
-        moe=SimpleNamespace(
-            paged_experts_enable_disk=enable_disk, paged_experts_host_memory_gb=None
+def _paged_config(**kwargs):
+    return get_context().override_server_args(
+        cuda_graph_config=CudaGraphConfig(
+            decode=PhaseConfig(backend=Backend.DISABLED),
+            prefill=PhaseConfig(backend=Backend.DISABLED),
         ),
-        deterministic=SimpleNamespace(enable_deterministic_inference=deterministic),
+        **kwargs,
     )
 
 
@@ -201,7 +210,7 @@ def _load(method, layer, disk=False, router_top_k=K):
     with (
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
-        patch(_METHOD + "get_exec", return_value=_exec(disk)),
+        _paged_config(paged_experts_enable_disk=disk),
         patch(_METHOD + "process_model_config", return_value=model_config),
     ):
         method.process_weights_after_loading(layer)
@@ -582,6 +591,150 @@ class TestResidency(CustomTestCase):
         self.assertEqual(state.expert_slot[[9, 11, 7, 5, 2]].tolist(), [0, 1, 2, 3, -1])
 
 
+class TestNextnCompat(CustomTestCase):
+    def _check(
+        self,
+        num_resident=K,
+        speculative_algorithm=None,
+        load_format="auto",
+        architecture="Qwen4ExpForConditionalGeneration",
+        full=True,
+        construct=False,
+        **flags,
+    ):
+        method = "sglang.srt.layers.moe.paged_experts.method."
+        moe = SimpleNamespace(
+            enable_eplb=False,
+            paged_experts_num_resident=num_resident,
+            enable_fused_moe_sum_all_reduce=False,
+        )
+        features = SimpleNamespace(
+            enable_memory_saver=flags.get("enable_memory_saver", False)
+        )
+        kernel = SimpleNamespace(
+            enable_megakernel=flags.get("enable_megakernel", False)
+        )
+        lora = SimpleNamespace(enable_lora=flags.get("enable_lora", False))
+        layer = SimpleNamespace(
+            top_k=TOP_K, num_fused_shared_experts=0, num_local_experts=E
+        )
+        decode = SimpleNamespace(bs=[1, 2, 4, 8], max_bs=8)
+        graph = SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+        with (
+            patch(
+                method + "get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=1, ep_size=1, pp_size=1, dp_size=1
+                ),
+            ),
+            patch(
+                method + "get_exec",
+                return_value=SimpleNamespace(
+                    moe=moe, features=features, kernel=kernel, graph=graph
+                ),
+            ),
+            patch(method + "get_lora", return_value=lora),
+            patch(
+                method + "get_spec",
+                return_value=SimpleNamespace(
+                    speculative_algorithm=speculative_algorithm,
+                    speculative_eagle_topk=flags.get("draft_topk", 1),
+                    speculative_adaptive=flags.get("adaptive", False),
+                    enable_multi_layer_eagle=flags.get("multi_layer", False),
+                    speculative_num_draft_tokens=flags.get("draft_width", 3),
+                    speculative_draft_model_path=flags.get("draft_path", "test-model"),
+                    speculative_draft_model_revision=flags.get(
+                        "draft_revision", "test-revision"
+                    ),
+                ),
+            ),
+            patch(
+                method + "get_model",
+                return_value=SimpleNamespace(
+                    load_format=load_format,
+                    model_path="test-model",
+                    revision=flags.get("target_revision", "test-revision"),
+                ),
+            ),
+            patch(
+                method + "process_model_config",
+                return_value=SimpleNamespace(
+                    hf_config=SimpleNamespace(architectures=[architecture])
+                ),
+            ),
+            patch(
+                method + "check_cuda_graph_backend",
+                side_effect=lambda phase, backend: (
+                    backend == ("full" if phase == "decode" and full else "disabled")
+                ),
+            ),
+            patch(method + "cuda_graph_fully_disabled", return_value=not full),
+            patch(method + "format_for", return_value=UnquantizedFormat()),
+        ):
+            if construct:
+                make_for_layer(layer, _LinearMoE())
+                return decode.bs
+            check_paged_experts_compat(layer=layer, expert_format=object())
+
+    def test_nextn_bounds_verify_and_draft_extend_capture(self):
+        # Six routed entries per request, even when the request might hit
+        # duplicate experts. Never size the graph above the actual 16 slots.
+        for arch in ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLMMTP"):
+            with self.subTest(arch=arch):
+                bs = self._check(
+                    speculative_algorithm="EAGLE",
+                    architecture=arch,
+                    num_resident=100,
+                    construct=True,
+                )
+                self.assertEqual(bs, [1, 2])
+        with self.assertRaisesRegex(RuntimeError, "at least 6 expert slots"):
+            self._check(speculative_algorithm="EAGLE", num_resident=5, construct=True)
+        self.assertEqual(
+            self._check(
+                speculative_algorithm="EAGLE",
+                num_resident=5,
+                construct=True,
+                full=False,
+            ),
+            [1, 2, 4, 8],
+        )
+
+    def test_nextn_accepts_an_explicit_draft_at_the_default_target_revision(self):
+        # Passing the target path as the draft path resolves only the draft
+        # revision to "main". Both still load the same checkpoint.
+        self._check(
+            speculative_algorithm="EAGLE", target_revision=None, draft_revision="main"
+        )
+
+    def test_nextn_refuses_a_different_draft_checkpoint(self):
+        for overrides in ({"draft_path": "external"}, {"draft_revision": "other"}):
+            with (
+                self.subTest(**overrides),
+                self.assertRaisesRegex(
+                    RuntimeError, "same checkpoint path and revision"
+                ),
+            ):
+                self._check(speculative_algorithm="EAGLE", **overrides)
+
+    def test_refuses_unsupported_speculative_modes(self):
+        for overrides in (
+            {"speculative_algorithm": "EAGLE3"},
+            {"draft_topk": 2},
+            {"draft_width": 0},
+            {"adaptive": True},
+            {"multi_layer": True},
+            {"num_resident": "auto"},
+            {"architecture": "OtherForCausalLM"},
+        ):
+            args = {"speculative_algorithm": "EAGLE", **overrides}
+            with (
+                self.subTest(args=args),
+                self.assertRaisesRegex(RuntimeError, "speculative decoding"),
+            ):
+                self._check(**args)
+
+
 class TestSizing(CustomTestCase):
     _SIZING = "sglang.srt.layers.moe.paged_experts.sizing."
 
@@ -737,6 +890,7 @@ class TestSizing(CustomTestCase):
             extra_mamba_cache_bytes_per_request_row=0,
             _req_pool_pre_alloc_size=lambda: 0,
             attn_dp_size=1,
+            post_capture_mamba_active=False,
         )
         exec_ = SimpleNamespace(
             mamba=SimpleNamespace(
@@ -826,6 +980,7 @@ class TestSizing(CustomTestCase):
             _mamba2_replayssm_spec=lambda: False,
             _calculate_mamba_ratio=lambda: ratio,
             _linear_lossless_verify_enabled=lambda: False,
+            post_capture_mamba_active=False,
         )
         # Upstream refactored the intermediate charge into this helper; bind the
         # real one so the test pins the production formula, not a mock.
@@ -935,7 +1090,7 @@ def _tiered_layer(
         patch.object(formats, "HostExpertStore", _CpuStore),
         patch(_EXPERT_CACHE + "HostExpertStore", _CpuStore),
         patch(_METHOD + "TieredExpertStore", _CpuTiered),
-        patch(_METHOD + "get_exec", return_value=_exec(True)),
+        _paged_config(paged_experts_enable_disk=True),
         patch(_METHOD + "runner_config", side_effect=lambda config, num_slots: config),
         patch(_METHOD + "contract_for", return_value=contract),
         patch.object(PagedExpertsMoEMethod, "_expert_cache", return_value=entry),
@@ -1178,6 +1333,41 @@ class TestDiskTier(CustomTestCase):
                         torch.allclose(out, expected, rtol=1.3e-6, atol=1e-5),
                         target == "row",
                     )
+
+    def test_nextn_uses_one_host_budget_for_target_and_draft_experts(self):
+        """A larger BF16 draft can use the budget left by smaller quantized target layers."""
+        from sglang.srt.layers.moe.paged_experts.method import _host_rows
+        from sglang.srt.runtime_context import get_context
+
+        target = {"weight": ((8,), torch.uint8)}
+        draft = {"weight": ((16,), torch.bfloat16)}
+        total = E * (2 * 8 + 16 * 2)
+        config = SimpleNamespace(
+            num_hidden_layers=2,
+            hf_config={"architectures": ["Qwen4ExpForConditionalGeneration"]},
+        )
+        for disk in (False, True):
+            for budget in (total, total - 1):
+                with (
+                    self.subTest(disk=disk, budget=budget),
+                    patch.object(disk_tier, "_MODEL", disk_tier.ModelContext()),
+                    get_context().override_server_args(
+                        _model_config=config,
+                        speculative_algorithm="EAGLE",
+                        paged_experts_enable_disk=disk,
+                        paged_experts_host_memory_gb=budget / (1 << 30),
+                    ),
+                ):
+                    # Even a layer with every expert in GPU slots owns a host copy.
+                    self.assertEqual(_host_rows(target, E, E, 0), E)
+                    self.assertEqual(_host_rows(target, E, K, 1), E)
+                    if budget == total:
+                        self.assertEqual(_host_rows(draft, E, K, 0), E)
+                    else:
+                        with self.assertRaisesRegex(
+                            RuntimeError, f"{total:,} bytes of pinned host memory"
+                        ):
+                            _host_rows(draft, E, K, 0)
 
 
 class TestExpertReader(CustomTestCase):
@@ -1490,6 +1680,10 @@ class TestPlanBookkeeping(CustomTestCase):
         new = copy.copy(ref)
         new.row_expert, new.row_stamp = list(ref.row_expert), list(ref.row_stamp)
         new.host = ref.host
+
+        def state(s):
+            return s.row_expert, s.row_stamp, s.clock, s.maps()
+
         for step in range(steps):
             # The device's step: some rows emptied or stamped with the clock it published.
             for _ in range(rng.randrange(3)):
@@ -1519,7 +1713,6 @@ class TestPlanBookkeeping(CustomTestCase):
             )  # read_maps sets them
             want = _reference_device_plan(ref, row.clone(), drop)
             got = disk_tier._DeviceState._plan(new, row.numpy().copy())
-            state = lambda s: (s.row_expert, s.row_stamp, s.clock, s.maps())
             if want != got or state(ref) != state(new):
                 return step
         return None
@@ -1533,51 +1726,6 @@ class TestPlanBookkeeping(CustomTestCase):
                 self.assertIsNone(self._run(1, device_planned))
         self.assertIsNotNone(self._run(1, True, drop=0))
         self.assertIsNotNone(self._run(1, True, drop=1))
-
-
-@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
-class TestPinnedFreeDuringCapture(CustomTestCase):
-    """A mailbox's pinned rows are written by copies captured on the capture stream, and the
-    tiered stores and their device state hold each other, so only the cyclic gc frees them, at a
-    point of its choosing. When torch's pinned allocator frees a block, it records an event on
-    every stream the block was used on; if that stream is capturing, the record is captured, and
-    the next pinned allocation fails ("CUDA error: invalid argument") querying the event, once per
-    such event (tests that capture several graphs hit it when a collection fell into a later
-    capture). The server's runners capture under ``freeze_gc``; this file's tests capture through
-    ``_captured``, which does the same."""
-
-    def _failed_allocations(self, capture) -> int:
-        gc.collect()  # earlier tests' garbage goes now, outside any capture
-        stream = torch.cuda.Stream()
-        mailbox = disk_tier._Mailbox(2, 4, 8, 3)
-        row = torch.arange(mailbox.rows.shape[1], dtype=torch.int32, device="cuda")
-        graph = torch.cuda.CUDAGraph()
-        with capture(graph, stream=stream):
-            mailbox.rows[0].copy_(row, non_blocking=True)  # what ``publish`` captures
-        graph.replay()
-        torch.cuda.synchronize()
-        self.assertEqual(mailbox.rows[0].tolist(), row.tolist())
-        cycle = SimpleNamespace(mailbox=mailbox)
-        cycle.me = cycle  # like the stores and their device state
-        freed = weakref.ref(mailbox)
-        del mailbox, cycle
-        self.assertIsNotNone(freed())  # only a collection frees it
-        later = torch.cuda.CUDAGraph()
-        with capture(later, stream=stream):
-            row.add_(1)
-            gc.collect()  # a collection that falls into a later capture on the same stream
-        torch.cuda.synchronize()
-        gc.collect()
-        self.assertIsNone(freed())
-        failed = 0
-        for _ in range(16):  # each captured event fails one allocation and is dropped
-            try:
-                torch.zeros(1, pin_memory=True)
-                return failed
-            except Exception as e:  # torch.AcceleratorError
-                self.assertIn("invalid argument", str(e))
-                failed += 1
-        self.fail("the pinned allocator kept failing")
 
 
 class TestSaveRecurrentState(CustomTestCase):

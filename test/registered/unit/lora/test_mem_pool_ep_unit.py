@@ -146,7 +146,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
     @staticmethod
     def _prepare(iteration_order):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {}
         pool.buffer_id_to_uid = [EMPTY_SLOT] * 4
         pool.eviction_policy = get_eviction_policy("lru")
@@ -187,7 +187,7 @@ class TestDeterministicPoolSlots(unittest.TestCase):
     @staticmethod
     def _evict_after_touch(iteration_order):
         pool = LoRAMemoryPool.__new__(LoRAMemoryPool)
-        pool.max_loras_per_batch = 4
+        pool.max_device_loras = 4
         pool.uid_to_buffer_id = {
             None: 0,
             "adapter-a": 1,
@@ -322,7 +322,7 @@ class TestIterLocalExpertWeightsDict(unittest.TestCase):
 
 
 class TestSharedMoeProductionLoad(unittest.TestCase):
-    def test_missing_inner_factors_clear_reused_shared_and_routed_slots(self):
+    def test_shared_outer_with_missing_or_sparse_inner_factors(self):
         for suffix, expert_path in (
             ("_shared_moe", "shared_experts"),
             ("_moe", "experts"),
@@ -381,22 +381,39 @@ class TestSharedMoeProductionLoad(unittest.TestCase):
                     else _FakeRoutedMoeLayer()
                 )
 
-                _load_lora_weight_to_buffer(
-                    pool,
-                    uid="adapter",
-                    buffer_id=0,
-                    lora_adapter=adapter,
-                    lora_modules=[{"experts": module}],
-                    lora_embed_tokens_module=None,
-                    lora_lm_head_module=None,
-                )
+                def load(weights):
+                    adapter.layers[0].weights = weights
+                    _load_lora_weight_to_buffer(
+                        pool,
+                        uid="adapter",
+                        buffer_id=0,
+                        lora_adapter=adapter,
+                        lora_modules=[{"experts": module}],
+                        lora_embed_tokens_module=None,
+                        lora_lm_head_module=None,
+                    )
 
-                self.assertEqual(
-                    torch.count_nonzero(pool.A_buffer[f"down_proj{suffix}"][0]), 0
-                )
-                self.assertEqual(
-                    torch.count_nonzero(pool.B_buffer[f"gate_up_proj{suffix}"][0]), 0
-                )
+                outer = adapter.layers[0].weights
+                gate, down = f"gate_up_proj{suffix}", f"down_proj{suffix}"
+                gate_b = pool.B_buffer[gate][0][0]
+                down_a = pool.A_buffer[down][0][0]
+                load(outer)
+                self.assertEqual(torch.count_nonzero(down_a), 0)
+                self.assertEqual(torch.count_nonzero(gate_b), 0)
+
+                prefix = f"model.layers.0.mlp.{expert_path}.1"
+                inner = {
+                    f"{prefix}.gate_up_proj.lora_B.weight": torch.ones(6, 2),
+                    f"{prefix}.down_proj.lora_A.weight": torch.ones(2, 3),
+                }
+                for weights in (outer | inner, inner | outer):
+                    load(weights)
+                    self.assertTrue((pool.A_buffer[gate][0] == 1).all())
+                    self.assertTrue((pool.B_buffer[down][0] == adapter.scaling).all())
+                    self.assertEqual(torch.count_nonzero(gate_b[0]), 0)
+                    self.assertEqual(torch.count_nonzero(down_a[0]), 0)
+                    self.assertTrue((gate_b[1] == adapter.scaling).all())
+                    self.assertTrue((down_a[1] == 1).all())
 
 
 class TestMoeSlotRankReuse(unittest.TestCase):

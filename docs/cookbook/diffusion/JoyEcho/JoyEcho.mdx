@@ -4,11 +4,12 @@ description: Run JoyAI-Echo multi-shot audio–video generation with SGLang Diff
 metatags:
     description: "Deploy and use JoyAI-Echo long-form audio–video generation with SGLang Diffusion, including single-shot and multi-shot memory-bank workflows."
 modalities: [video, audio]
+use_cases: [video-generation]
+capabilities: [t2v]
+highlights: ["multi-shot", "minute-scale", "memory bank", "8-step"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video + audio", "multi-shot", "minute-scale", "memory bank", "8-step"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality#audio">Audio</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><span>multi-shot</span><span>minute-scale</span><span>memory bank</span><span>8-step</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/JoyAI/joyecho.jsx';
@@ -108,6 +109,8 @@ JoyEcho SP currently targets **Ulysses-only** parallelism (`ulysses_degree=2`, `
 | Steps | 8 |
 | Guidance scale | 1.0 |
 | Seed | 12345 |
+
+Choose `8k + 1` frames to get the requested duration. For example, `--num-frames 128` rounds down to 121 frames. Both video and audio use the adjusted count.
 
 ### 4.2 Single-shot text-to-video
 
@@ -234,7 +237,7 @@ Two fresh-process saved requests per configuration, after request warmup:
 
 Loading, warmup and profiling are excluded from these timings. The paired eager profiles remove 71 pinned host-to-device copies (13.07 GB, 278.86 ms on the profiled rank), with the same 77,045 kernel launches. All eight exact-quality outputs have pixel-identical video frames; audio differences are comparable to baseline repeat variability. These results cover this compact single-shot workload, rather than the default 121-frame or multi-shot memory-bank workload.
 
-Use `quality=exact` for this recipe. High-mode output did not pass the separate quality comparison; under BCG, warmup captures at the server's default level (`lossless`) unless `--warmup-sampling-params` sets `quality`, and a request at any other level runs eager. If a larger request exceeds available memory, return to auto residency or keep only selected components resident.
+Use `quality=exact` for this recipe. High-mode output did not pass the separate quality comparison. The BCG configuration above warms only `exact`; requests at other quality levels run eagerly with this configuration. If a larger request exceeds available memory, return to auto residency or keep only selected components resident.
 
 ## 5. Practical Tips
 
