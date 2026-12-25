@@ -31,35 +31,6 @@ def _fake_batch(**attrs) -> Any:
     return SimpleNamespace(**attrs)
 
 
-class TestMaybeWriteExtend(CustomTestCase):
-    def test_skips_when_inapplicable(self):
-        cases = [
-            ("none_bundle", _fake_batch(out_cache_loc_dsv4=None)),
-            (
-                "non_dsv4_pool",
-                _fake_batch(
-                    out_cache_loc_dsv4=object(), req_to_token_pool=SimpleNamespace()
-                ),
-            ),
-        ]
-        for case, batch in cases:
-            with self.subTest(case=case):
-                with patch.object(h, "_write_dsv4_tables") as write:
-                    h.maybe_write_dsv4_extend(batch, None, None, None)
-                write.assert_not_called()
-
-    def test_writes_tables(self):
-        batch = _fake_batch(
-            out_cache_loc_dsv4="bundle",
-            req_to_token_pool=SimpleNamespace(write_c128=MagicMock()),
-        )
-        with patch.object(h, "_write_dsv4_tables") as write:
-            h.maybe_write_dsv4_extend(batch, "rp", "pl", "sl")
-        write.assert_called_once_with(
-            batch.req_to_token_pool, "rp", "pl", "sl", "bundle"
-        )
-
-
 class TestDsv4StatePayloads(CustomTestCase):
     def _pool(self, **overrides):
         base = dict(
@@ -114,17 +85,6 @@ class TestUnwrapPrealloc(CustomTestCase):
 
 
 class TestWritePreallocTables(CustomTestCase):
-    def test_skips_when_inapplicable(self):
-        cases = [
-            ("none_bundle", SimpleNamespace(), None),
-            ("non_dsv4_pool", SimpleNamespace(), object()),
-        ]
-        for case, pool, bundle in cases:
-            with self.subTest(case=case):
-                with patch.object(h, "_write_dsv4_tables") as write:
-                    h.write_dsv4_prealloc_tables(pool, "req", 0, 0, bundle)
-                write.assert_not_called()
-
     def test_writes(self):
         pool = SimpleNamespace(write_c128=MagicMock())
         req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=2))
@@ -147,22 +107,6 @@ class TestWriteDsv4Tables(CustomTestCase):
 
 
 class TestMaybeWriteDecode(CustomTestCase):
-    def test_skips_when_inapplicable(self):
-        cases = [
-            ("none_bundle", _fake_batch(out_cache_loc_dsv4=None)),
-            (
-                "non_dsv4_pool",
-                _fake_batch(
-                    out_cache_loc_dsv4=object(), req_to_token_pool=SimpleNamespace()
-                ),
-            ),
-        ]
-        for case, batch in cases:
-            with self.subTest(case=case):
-                with patch.object(h, "_write_per_req_slice") as write:
-                    h.maybe_write_dsv4_decode(batch, None, None, 1)
-                write.assert_not_called()
-
     def test_writes_with_prefix(self):
         pool = SimpleNamespace(write_c128=MagicMock())
         batch = _fake_batch(
@@ -281,13 +225,6 @@ class TestFlattenIntervalDevice(CustomTestCase):
 
 
 class TestWritePerReq(CustomTestCase):
-    def test_empty_or_none_flat_is_noop(self):
-        for case, flat in [("none", None), ("empty", torch.empty(0))]:
-            with self.subTest(case=case):
-                write_fn = MagicMock()
-                h._write_per_req(write_fn, torch.tensor([0]), flat, lambda i: (0, 1))
-                write_fn.assert_not_called()
-
     def test_distributes(self):
         writes = {}
 

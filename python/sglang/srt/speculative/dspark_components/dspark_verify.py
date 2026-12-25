@@ -57,6 +57,7 @@ from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 from sglang.srt.speculative.spec_tp_sync import SpecTpSync, SpecTpSyncSite
 from sglang.srt.speculative.spec_utils import (
     SIMULATE_ACC_METHOD,
+    SimulatedAccLenDraw,
     sample_simulated_acc_len,
     simulated_acc_len_generator,
 )
@@ -130,6 +131,7 @@ def candidate_request_length_bound(
 
 class TargetVerifyExecutor:
     _rejection_noise = None
+    _split_accept_group = None
 
     def __init__(
         self,
@@ -145,6 +147,8 @@ class TargetVerifyExecutor:
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         block_verification: bool = False,
         rejection_noise: Optional[RejectionNoise] = None,
+        sim_step_raw: Optional[torch.Tensor] = None,
+        split_accept_group=None,
     ) -> None:
         self.target_worker = target_worker
         # candidate_max_seq_len_upper_bound only feeds the V4.1 candidate graphs.
@@ -160,6 +164,8 @@ class TargetVerifyExecutor:
         self._block_verification = block_verification
         # Block-wise rejection draws (blockwise_rejection.py); None keeps the classic kernel.
         self._rejection_noise = rejection_noise
+        # DP-TP group the dense top-p accept splits its rows over; None never splits.
+        self._split_accept_group = split_accept_group
         self._simulated_num_correct_drafts = simulated_num_correct_drafts
         # SGLANG_SIMULATE_ACC_LEN: every TP rank draws the same correct length and
         # bonus seed from the server seed, whatever else reads the process RNG.
@@ -169,6 +175,110 @@ class TargetVerifyExecutor:
             else None
         )
         self._simulated_bonus_seed: Optional[int] = None
+        self._sim_seed_cpu_buf = torch.empty((1,), dtype=torch.int64)
+        self._sim_seed_cpu_np = self._sim_seed_cpu_buf.numpy()
+        self._sim_step_raw = sim_step_raw
+        self._sim_step_host_ring: Optional[torch.Tensor] = None
+        self._sim_step_host_slots = None
+        self._sim_step_np_correct = None
+        self._sim_step_np_seed = None
+        self._sim_step_ring_idx = 0
+        if (
+            sim_step_raw is not None
+            and verify_epilogue is not None
+            and simulated_num_correct_drafts is not None
+            and simulated_num_correct_drafts.data_ptr() == sim_step_raw[:2].data_ptr()
+            and verify_epilogue.sim_seed_buf.data_ptr() == sim_step_raw[2:3].data_ptr()
+            and torch.device(sim_step_raw.device).type == "cuda"
+        ):
+            from sglang.srt.utils.device import is_pin_memory_available
+
+            if is_pin_memory_available(sim_step_raw.device):
+                ring = torch.zeros((8, 4), dtype=torch.int32, pin_memory=True)
+                self._sim_step_host_ring = ring
+                self._sim_step_host_slots = tuple(ring[i] for i in range(8))
+                self._sim_step_np_correct = tuple(
+                    ring[i, :2].view(torch.int64).numpy() for i in range(8)
+                )
+                self._sim_step_np_seed = tuple(ring[i, 2:3].numpy() for i in range(8))
+        self._simulated_acc_len_draw: Optional[SimulatedAccLenDraw] = (
+            SimulatedAccLenDraw(
+                self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1
+            )
+            if simulated_num_correct_drafts is not None
+            and envs.SGLANG_OPT_DSV41_DSPARK_SIM_DRAW_LEAN.get()
+            else None
+        )
+        self._commit_proj_stream: Optional[torch.cuda.Stream] = None
+        self._commit_proj_done: Optional[torch.cuda.Event] = None
+        self._pending_commit_kv: Optional[tuple] = None
+        self._num_commit_proj_overlapped = 0
+
+    def begin_commit_projection(
+        self,
+        *,
+        logits_output,
+        verify_window: VerifyWindow,
+        bs: int,
+        run_compact: bool,
+    ) -> None:
+        self._pending_commit_kv = None
+        if (
+            run_compact
+            or self.kv_injector is None
+            or self.verify_epilogue is not None
+            or torch.version.hip
+        ):
+            return
+        injector = self.kv_injector
+        model = injector.draft_model
+        hidden = logits_output.hidden_states
+        pool = injector.draft_model_runner.token_to_kv_pool
+        if (
+            not hasattr(model, "precompute_ctx_kv")
+            or hidden is None
+            or not hidden.is_cuda
+            or torch.cuda.is_current_stream_capturing()
+            or hasattr(pool, "set_swa_key_buffer_radix_fused_norm_rope")
+            or getattr(model, "fc_tp_columns", None) is not None
+            or getattr(model, "quantizable", False)
+            or not getattr(
+                type(model).write_target_hidden_kv, "__qualname__", ""
+            ).startswith("DSparkDraftMixin.")
+        ):
+            return
+        if model._fused_kv_write_bundle(pool) is not None:
+            return
+        stacked = model._stacked_ctx_kv_params()
+        if stacked is None:
+            return
+        stride = self.verify_num_draft_tokens
+        hidden = hidden.view(bs, stride, -1).reshape(-1, hidden.shape[-1])
+        positions = verify_window.positions_2d.reshape(-1).to(torch.int64)
+        if hidden.shape[0] > positions.shape[0]:
+            hidden = hidden[: positions.shape[0]]
+        main = torch.cuda.current_stream()
+        if self._commit_proj_stream is None:
+            self._commit_proj_stream = torch.cuda.Stream(device=hidden.device)
+            self._commit_proj_done = torch.cuda.Event()
+        side = self._commit_proj_stream
+        side.wait_stream(main)
+        with torch.cuda.stream(side), torch.inference_mode():
+            kv = model.precompute_ctx_kv(
+                target_hidden=hidden, positions=positions, stacked=stacked
+            )
+            self._commit_proj_done.record(side)
+        if kv is None:
+            return
+        hidden.record_stream(side)
+        positions.record_stream(side)
+        self._pending_commit_kv = kv
+        self._num_commit_proj_overlapped += 1
+        if self._num_commit_proj_overlapped == 1:
+            logger.info(
+                "DSpark commit projection runs on a side stream, overlapping the "
+                "accept (first step)."
+            )
 
     def accept_and_finalize(
         self,
@@ -206,6 +316,7 @@ class TargetVerifyExecutor:
             cutoff_layout=layout,
             block_verification=self._block_verification,
             rejection_noise=self._rejection_noise,
+            split_group=self._split_accept_group,
         )
         greedy_bonus = (
             simulate_bonus_sampling_info is None and sampling_info.facts.all_greedy
@@ -237,11 +348,33 @@ class TargetVerifyExecutor:
         if self._simulated_num_correct_drafts is None:
             return
         rng = self._simulated_acc_len_rng
-        simulated_acc_len = sample_simulated_acc_len(
-            self._simulate_acc_len, SIMULATE_ACC_METHOD, self.gamma + 1, generator=rng
-        )
-        self._simulated_num_correct_drafts.fill_(simulated_acc_len - 1)
-        self._simulated_bonus_seed = int(torch.randint(0, 2**31, (1,), generator=rng))
+        if self._simulated_acc_len_draw is not None:
+            simulated_acc_len = self._simulated_acc_len_draw.acc_len(rng)
+        else:
+            simulated_acc_len = sample_simulated_acc_len(
+                self._simulate_acc_len,
+                SIMULATE_ACC_METHOD,
+                self.gamma + 1,
+                generator=rng,
+            )
+        seed_buf = self._sim_seed_cpu_buf
+        if seed_buf is not None:
+            torch.randint(0, 2**31, (1,), generator=rng, out=seed_buf)
+            self._simulated_bonus_seed = int(self._sim_seed_cpu_np[0])
+        else:
+            self._simulated_bonus_seed = int(
+                torch.randint(0, 2**31, (1,), generator=rng)
+            )
+        correct_len = simulated_acc_len - 1
+        host_slots = self._sim_step_host_slots
+        if host_slots is not None:
+            idx = self._sim_step_ring_idx
+            self._sim_step_ring_idx = (idx + 1) & 7
+            self._sim_step_np_correct[idx][0] = correct_len
+            self._sim_step_np_seed[idx][0] = self._simulated_bonus_seed
+            self._sim_step_raw.copy_(host_slots[idx], non_blocking=True)
+            return
+        self._simulated_num_correct_drafts.fill_(correct_len)
         if self.verify_epilogue is not None:
             self.verify_epilogue.sim_seed_buf.fill_(self._simulated_bonus_seed)
 
@@ -356,13 +489,11 @@ class TargetVerifyExecutor:
                 candidate_request_length_bound(batch.reqs, self.verify_num_draft_tokens)
             )
         verify_forward_batch, _ = verify_input.prepare_for_verify(
-            batch, self.target_worker
+            batch, self.target_worker, defer_metadata_init=not _is_npu
         )
         batch.seq_lens_cpu = seq_lens_cpu_backup
         batch.seq_lens_sum = seq_lens_sum_backup
 
-        if not _is_npu:
-            verify_forward_batch.mark_forward_metadata_ready()
         target_out = self.target_worker.forward_batch_generation(
             batch=None,
             forward_batch=verify_forward_batch,
@@ -394,6 +525,7 @@ class TargetVerifyExecutor:
                 commit_lens=commit_lens,
                 bs=bs,
                 iteration_ids=verify_window.iteration_ids,
+                draft_ring_locs=getattr(verify_window, "draft_ring_locs", None),
             )
             return
         hidden = logits_output.hidden_states
@@ -410,7 +542,20 @@ class TargetVerifyExecutor:
             state_slot = (
                 batch.req_pool_indices[:bs].view(-1, 1).expand(bs, vlen).reshape(-1)
             )
-        cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+        cache_loc = getattr(verify_window, "draft_ring_locs", None)
+        # Ring rows are addressed by position; the plan's window ids are pool slots.
+        inject_iteration_ids = None
+        if cache_loc is None:
+            cache_loc = self.kv_injector.ids_for(verify_window.iteration_ids)
+            inject_iteration_ids = verify_window.iteration_ids
+        extra = {}
+        pending, self._pending_commit_kv = self._pending_commit_kv, None
+        if pending is not None:
+            main = torch.cuda.current_stream()
+            main.wait_event(self._commit_proj_done)
+            for t in pending:
+                t.record_stream(main)
+            extra["precomputed_ctx_kv"] = pending
         self.kv_injector.inject_target_hidden(
             target_hidden=hidden.reshape(-1, hidden.shape[-1]),
             cache_loc=cache_loc,
@@ -418,8 +563,9 @@ class TargetVerifyExecutor:
             positions=verify_window.positions_2d.reshape(-1),
             commit_lens=commit_lens,
             state_slot=state_slot,
-            iteration_ids=verify_window.iteration_ids,
+            iteration_ids=inject_iteration_ids,
             batch=batch,
+            **extra,
         )
 
     def _run_ragged(
@@ -564,6 +710,10 @@ class CommitInjectCtx(msgspec.Struct):
 
 
 class DsparkVerifyEpilogue:
+    _sim_greedy_bs: Optional[int] = None
+    _sim_temp_ref: Optional[torch.Tensor] = None
+    _sim_temp_sig: Optional[tuple] = None
+
     def __init__(
         self,
         *,
@@ -575,6 +725,7 @@ class DsparkVerifyEpilogue:
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
         post_fold: bool = False,
+        sim_seed_buf: Optional[torch.Tensor] = None,
     ) -> None:
         self.max_bs = int(max_bs)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
@@ -590,8 +741,14 @@ class DsparkVerifyEpilogue:
         self.sim_temperatures_buf = torch.zeros(
             (self.max_bs,), dtype=torch.float32, device=device
         )
-        self.sim_seed_buf = torch.zeros((1,), dtype=torch.int32, device=device)
+        self.sim_seed_buf = (
+            sim_seed_buf
+            if sim_seed_buf is not None
+            else torch.zeros((1,), dtype=torch.int32, device=device)
+        )
         self._sim_greedy_bs: Optional[int] = None
+        self._sim_temp_ref: Optional[torch.Tensor] = None
+        self._sim_temp_sig: Optional[tuple] = None
         self.stride = int(verify_num_draft_tokens)
         self.gamma = self.stride - 1
         self.commit_ctx = commit_ctx
@@ -678,16 +835,36 @@ class DsparkVerifyEpilogue:
         self.inject_gate_buf.fill_(int(armed))
         self._static_step_state = state
 
-    def begin_sim_bonus(self, bs: int, temperatures: Optional[torch.Tensor]) -> None:
+    def begin_sim_bonus(self, bs: int, temperatures: Optional[torch.Tensor]) -> bool:
         """The step's bonus temperatures (None: greedy), before replay; the seed is
-        TargetVerifyExecutor.begin_simulated_step's."""
+        TargetVerifyExecutor.begin_simulated_step's. Returns True if device work ran."""
         if temperatures is None:
+            self._sim_temp_ref = None
+            self._sim_temp_sig = None
             if self._sim_greedy_bs != bs:
                 self.sim_temperatures_buf.zero_()
                 self._sim_greedy_bs = bs
-            return
+                return True
+            return False
         self._sim_greedy_bs = None
+        if not temperatures.is_inference():
+            sig = (
+                temperatures.data_ptr(),
+                temperatures._version,
+                bs,
+                temperatures.shape,
+                temperatures.stride(),
+                temperatures.dtype,
+            )
+            if self._sim_temp_ref is not None and self._sim_temp_sig == sig:
+                return False
+            self._sim_temp_ref = temperatures
+            self._sim_temp_sig = sig
+        else:
+            self._sim_temp_ref = None
+            self._sim_temp_sig = None
         self.sim_temperatures_buf[:bs].copy_(temperatures.view(-1))
+        return True
 
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size
@@ -726,9 +903,15 @@ class DsparkVerifyEpilogue:
                     stride=self.stride,
                     valid=gated_commit_lens > 0,
                 )
-        cache_loc = forward_batch.out_cache_loc
+        draft_kv_ring = getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
+        if draft_kv_ring is not None:
+            cache_loc = draft_kv_ring.block_locs(
+                forward_batch.req_pool_indices, forward_batch.positions, self.stride
+            )
+        else:
+            cache_loc = forward_batch.out_cache_loc
         state_slot = None
-        if self.commit_ctx.kv_injector.swa_ring_size is not None:
+        if getattr(self.commit_ctx.kv_injector, "swa_ring_size", None) is not None:
             state_slot = (
                 forward_batch.req_pool_indices.view(-1, 1)
                 .expand(bs, self.stride)
@@ -843,7 +1026,13 @@ class DsparkVerifyEpilogue:
     def folds_static_commit(self) -> bool:
         if self._folds_static_commit_cache is None:
             self._folds_static_commit_cache = (
-                self.folds_commit or self._draft_folds_static_commit
+                self.folds_commit
+                or self._draft_folds_static_commit
+                or (
+                    self.commit_ctx is not None
+                    and getattr(self.commit_ctx.kv_injector, "draft_kv_ring", None)
+                    is not None
+                )
             )
         return self._folds_static_commit_cache
 
@@ -1194,6 +1383,7 @@ def accept_draft_tokens(
     cutoff_layout: Optional[RaggedVerifyLayout] = None,
     block_verification: bool = False,
     rejection_noise: Optional[RejectionNoise] = None,
+    split_group=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     greedy_mask = draft_block.greedy_mask
     cutoff_verify_lens = None if cutoff_layout is None else cutoff_layout.verify_lens
@@ -1250,6 +1440,7 @@ def accept_draft_tokens(
             verify_num_draft_tokens=verify_num_draft_tokens,
             cutoff_verify_lens=cutoff_verify_lens,
             block_verification=block_verification,
+            split_group=split_group,
         )
     if not sampling_info.facts.any_greedy:
         return sampled

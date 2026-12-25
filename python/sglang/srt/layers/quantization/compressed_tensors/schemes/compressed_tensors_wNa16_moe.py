@@ -388,9 +388,12 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
         )
         replace_tensor("w2_weight_packed", marlin_w2_qweight)
         # Repack scales
+        # w13 K is hidden_size (same formula as w2 below); the packed weight's
+        # shape[2] is the *output* dim and must never be used as size_k here.
         marlin_w13_scales = marlin_moe_permute_scales(
             layer.w13_weight_scale,
-            layer.w13_weight_packed.shape[2],
+            layer.w13_weight_scale.shape[1]
+            * (self.group_size if self.group_size != -1 else self.packed_factor),
             layer.w13_weight_scale.shape[2],
             self.group_size,
         )

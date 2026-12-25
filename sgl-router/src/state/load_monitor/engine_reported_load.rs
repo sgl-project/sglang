@@ -350,11 +350,32 @@ const DEFAULT_FRESHNESS: Duration = Duration::from_secs(5);
 #[derive(Debug, Clone)]
 struct LoadEntry {
     load: LoadStat,
-    previous_native_cache: Option<NativeCacheRankLoad>,
+    /// Uncached prefill tokens per busy second, from the last two samples that
+    /// showed prefill progress; an idle rank keeps the rate it last measured.
+    prefill_tokens_per_s: Option<f64>,
     at: Instant,
 }
 
-type NativeRankObservation = (LoadStat, Option<NativeCacheRankLoad>, bool, Instant);
+/// `None` until the rank has shown prefill progress, and again after its
+/// cumulative counters go backwards (an engine restart).
+fn prefill_tokens_per_s(previous: Option<&LoadEntry>, load: &LoadStat) -> Option<f64> {
+    let native = load.native_cache.as_ref()?;
+    let previous = previous?;
+    let before = previous.load.native_cache.as_ref()?;
+    if native.total_prefill_uncached_tokens < before.total_prefill_uncached_tokens
+        || native.total_prefill_busy_us < before.total_prefill_busy_us
+    {
+        return None;
+    }
+    let tokens = native.total_prefill_uncached_tokens - before.total_prefill_uncached_tokens;
+    let busy_us = native.total_prefill_busy_us - before.total_prefill_busy_us;
+    if tokens == 0 || busy_us == 0 {
+        return previous.prefill_tokens_per_s;
+    }
+    Some(1_000_000.0 * tokens as f64 / busy_us as f64)
+}
+
+type NativeRankObservation = (LoadStat, Option<f64>, bool, Instant);
 type NativeWorkerObservations = HashMap<u32, NativeRankObservation>;
 
 /// Per-`(worker_url, dp_rank)` engine-reported load, written by the load
@@ -393,15 +414,12 @@ impl EngineReportedLoadTable {
     /// Record the latest load for one `(worker_url, dp_rank)`.
     pub fn set(&self, url: &str, dp_rank: u32, load: LoadStat, at: Instant) {
         let key = (url.to_string(), dp_rank);
-        let previous_native_cache = self
-            .by_rank
-            .get(&key)
-            .and_then(|entry| entry.load.native_cache.clone());
+        let prefill_tokens_per_s = prefill_tokens_per_s(self.by_rank.get(&key).as_deref(), &load);
         self.by_rank.insert(
             key,
             LoadEntry {
                 load,
-                previous_native_cache,
+                prefill_tokens_per_s,
                 at,
             },
         );
@@ -519,7 +537,7 @@ impl EngineReportedLoadTable {
                 entry.key().1,
                 (
                     entry.value().load.clone(),
-                    entry.value().previous_native_cache.clone(),
+                    entry.value().prefill_tokens_per_s,
                     fresh,
                     at,
                 ),
@@ -553,7 +571,7 @@ impl EngineReportedLoadTable {
                 let mut complete_prefill_sample = !required.is_empty();
 
                 for rank in required {
-                    let (load, previous, fresh, at) = ranks.get(&rank)?;
+                    let (load, rank_tokens_per_s, fresh, at) = ranks.get(&rank)?;
                     let native = load.native_cache.as_ref()?;
                     if !fresh || load.max_total_num_tokens == 0 || native.max_running_requests == 0
                     {
@@ -571,25 +589,9 @@ impl EngineReportedLoadTable {
                         max_running_requests.saturating_add(native.max_running_requests);
                     oldest_at = Some(oldest_at.map_or(*at, |oldest: Instant| oldest.min(*at)));
 
-                    match previous {
-                        Some(previous)
-                            if native.total_prefill_uncached_tokens
-                                > previous.total_prefill_uncached_tokens
-                                && native.total_prefill_busy_us
-                                    > previous.total_prefill_busy_us =>
-                        {
-                            let tokens = native.total_prefill_uncached_tokens
-                                - previous.total_prefill_uncached_tokens;
-                            let busy_us =
-                                native.total_prefill_busy_us - previous.total_prefill_busy_us;
-                            let rate = 1_000_000.0 * tokens as f64 / busy_us as f64;
-                            if rate.is_finite() && rate > 0.0 {
-                                prefill_throughput_tokens_per_s += rate;
-                            } else {
-                                complete_prefill_sample = false;
-                            }
-                        }
-                        _ => complete_prefill_sample = false,
+                    match rank_tokens_per_s {
+                        Some(rate) => prefill_throughput_tokens_per_s += rate,
+                        None => complete_prefill_sample = false,
                     }
                 }
                 let prefill_throughput_tokens_per_s =
@@ -1080,5 +1082,42 @@ mod tests {
             worker.estimated_prefill_queue_ms,
             Some(666.666_666_666_666_6)
         );
+    }
+
+    #[test]
+    fn an_idle_rank_keeps_its_last_prefill_rate_until_its_counters_reset() {
+        let t = EngineReportedLoadTable::new();
+        let now = Instant::now();
+        let worker = "http://w:30000";
+        let sample = |waiting: u64, tokens: u64, busy_us: u64| {
+            let mut load = load(1, 0);
+            load.max_total_num_tokens = 32_000;
+            load.native_cache = Some(NativeCacheRankLoad {
+                num_waiting_uncached_tokens: waiting,
+                num_total_tokens: 12_000,
+                max_running_requests: 64,
+                total_prefill_uncached_tokens: tokens,
+                total_prefill_busy_us: busy_us,
+            });
+            load.telemetry = None;
+            load
+        };
+        let estimate = |t: &EngineReportedLoadTable| {
+            t.capture_snapshot(now)
+                .fresh_native_cache_load_for_url(worker)
+                .expect("complete fresh rank must be usable")
+                .estimated_prefill_queue_ms
+        };
+        t.mark_expected_rank(worker, 0);
+
+        t.set(worker, 0, sample(0, 10_000, 2_000_000), now);
+        assert_eq!(estimate(&t), None);
+        t.set(worker, 0, sample(0, 22_000, 4_000_000), now);
+        assert_eq!(estimate(&t), Some(0.0));
+        // No prefill between these two samples, work waiting in the second.
+        t.set(worker, 0, sample(3_000, 22_000, 4_000_000), now);
+        assert_eq!(estimate(&t), Some(500.0));
+        t.set(worker, 0, sample(3_000, 100, 50_000), now);
+        assert_eq!(estimate(&t), None);
     }
 }

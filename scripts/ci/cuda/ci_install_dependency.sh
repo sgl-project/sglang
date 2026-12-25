@@ -843,6 +843,24 @@ stabilize_flashinfer_jit_paths() {
         return
     fi
 
+    FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
+    TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
+
+    # Jobs on one host can run different FlashInfer or tvm-ffi versions at once
+    # (e.g. a bump PR next to main), so each pair of versions gets its own
+    # directory. It is built in a staging directory and published with an
+    # atomic rename; once published, files are only ever added to it, since
+    # other jobs may be compiling against it.
+    FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
+    TVM_FFI_VERSION=$(python3 -c "from importlib.metadata import version; print(version('apache-tvm-ffi'))")
+    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}-tvm-ffi-${TVM_FFI_VERSION}"
+
+    # Runner containers share CI_CACHE_DIR: one job at a time cleans, checks,
+    # repairs, publishes and prunes the shared FlashInfer directories.
+    mkdir -p "${CI_CACHE_DIR}/sglang-ci" "${CI_CACHE_DIR}/flashinfer"
+    exec 7>"${CI_CACHE_DIR}/sglang-ci/flashinfer-stable-src.lock"
+    flock --exclusive 7
+
     # Clear stale cached_ops (keep valid compiled kernels)
     if [ -d "${CI_CACHE_DIR}/flashinfer" ]; then
         STALE_COUNT=0
@@ -859,17 +877,6 @@ stabilize_flashinfer_jit_paths() {
     fi
 
     # Copy source files to stable path and symlink venv copies there
-    FI_DATA=$(python3 -c "import flashinfer, os; print(os.path.join(os.path.dirname(flashinfer.__file__), 'data'))")
-    TVM_INC=$(python3 -c "import tvm_ffi, os; print(os.path.join(os.path.dirname(tvm_ffi.__file__), 'include'))")
-
-    # Jobs on one host can run different FlashInfer or tvm-ffi versions at once
-    # (e.g. a bump PR next to main), so each pair of versions gets its own
-    # directory. It is built in a staging directory and published with an
-    # atomic rename, and is never rewritten in place while other jobs may be
-    # compiling against it.
-    FI_VERSION="${FLASHINFER_PYTHON_REQUIRED}"
-    TVM_FFI_VERSION=$(python3 -c "from importlib.metadata import version; print(version('apache-tvm-ffi'))")
-    STABLE_FI_DIR="${CI_CACHE_DIR}/flashinfer/_stable_src-${FI_VERSION}-tvm-ffi-${TVM_FFI_VERSION}"
     STABLE_CACHE_STATE=ok
     if [ ! -e "$STABLE_FI_DIR" ]; then
         STABLE_CACHE_STATE=missing
@@ -880,7 +887,7 @@ stabilize_flashinfer_jit_paths() {
         # packaged file); accepting it would delete the freshly installed
         # tree below and replace it with the broken cache. Require every
         # file of the fresh install to exist in the cache, otherwise fall
-        # through and rebuild the cache from the fresh install.
+        # through and copy the missing files in from the fresh install.
         while IFS= read -r rel_file; do
             if [ ! -e "$STABLE_FI_DIR/flashinfer-data/$rel_file" ]; then
                 echo "Stable flashinfer source cache is missing packaged file: $rel_file"
@@ -889,25 +896,39 @@ stabilize_flashinfer_jit_paths() {
             fi
         done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
     fi
-    if [ "$STABLE_CACHE_STATE" != "ok" ]; then
-        mkdir -p "${CI_CACHE_DIR}/flashinfer"
+    if [ "$STABLE_CACHE_STATE" = "missing" ]; then
         STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
         cp -a "$FI_DATA" "$STAGING_DIR/flashinfer-data"
         cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
-        if [ "$STABLE_CACHE_STATE" = "incomplete" ]; then
-            # Move the broken copy aside so the rename below can replace it.
-            mv -T "$STABLE_FI_DIR" "${STAGING_DIR}.old" || true
-        fi
         if mv -T "$STAGING_DIR" "$STABLE_FI_DIR"; then
             echo "Published flashinfer source files to stable path: $STABLE_FI_DIR"
         elif [ -d "$STABLE_FI_DIR/flashinfer-data" ]; then
+            # Reached only when a job on an older copy of this script (no lock)
+            # published at the same time.
             echo "Another job published $STABLE_FI_DIR first; using its copy"
             rm -rf "$STAGING_DIR"
         else
             echo "Failed to publish $STABLE_FI_DIR" >&2
             exit 1
         fi
-        rm -rf "${STAGING_DIR}.old"
+    elif [ "$STABLE_CACHE_STATE" = "incomplete" ]; then
+        # Copy in each missing file under a temporary name and rename it into
+        # place, so no job ever reads a partial file.
+        while IFS= read -r rel_file; do
+            dst="$STABLE_FI_DIR/flashinfer-data/$rel_file"
+            if [ ! -e "$dst" ]; then
+                mkdir -p "$(dirname "$dst")"
+                cp -a "$FI_DATA/$rel_file" "$dst.tmp.$$"
+                mv -f "$dst.tmp.$$" "$dst"
+            fi
+        done < <(cd "$FI_DATA" && find . \( -type f -o -type l \) | sed 's|^\./||')
+        if [ ! -d "$STABLE_FI_DIR/tvm-ffi-include" ]; then
+            STAGING_DIR=$(mktemp -d "${STABLE_FI_DIR}.tmp.XXXXXX")
+            cp -a "$TVM_INC" "$STAGING_DIR/tvm-ffi-include"
+            mv -T "$STAGING_DIR/tvm-ffi-include" "$STABLE_FI_DIR/tvm-ffi-include"
+            rmdir "$STAGING_DIR"
+        fi
+        echo "Restored missing flashinfer source files in stable path: $STABLE_FI_DIR"
     else
         echo "Stable flashinfer source path up to date: $STABLE_FI_DIR"
     fi
@@ -916,6 +937,8 @@ stabilize_flashinfer_jit_paths() {
     # (and staging leftovers of killed jobs) that no job has used in 3 days.
     touch "$STABLE_FI_DIR"
     find "${CI_CACHE_DIR}/flashinfer" -maxdepth 1 -name '_stable_src-*' -mmin +4320 -exec rm -rf {} + || true
+    flock --unlock 7
+    exec 7>&-
 
     rm -rf "$FI_DATA"
     ln -s "$STABLE_FI_DIR/flashinfer-data" "$FI_DATA"
