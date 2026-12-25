@@ -7,7 +7,7 @@ description: "Enable SGLang's experimental Rust HTTP frontend and understand its
 
 The Rust frontend is an optional HTTP server and request-processing pipeline for online SGLang serving. It handles HTTP requests, tokenization, detokenization, and response streaming in Rust, while keeping the existing Python scheduler and inference engine.
 
-The Rust frontend is **disabled by default** and remains **experimental in SGLang 1.0**. It does not yet have complete feature or configuration parity with the default Python frontend. Check the restrictions below before using it for a workload.
+The Rust frontend is **disabled by default** and remains **experimental**. It does not yet have complete feature or configuration parity with the default Python frontend. Check the restrictions below before using it for a workload.
 
 ## Quick start
 
@@ -44,11 +44,13 @@ The Rust frontend serves the following online-serving APIs, among others. **A se
 | --- | --- |
 | Native generation API | `/generate`, including streaming. |
 | OpenAI-compatible APIs | `/v1/chat/completions` and `/v1/completions`, including streaming, with request-level limitations. `/v1/responses` is served without a response store. |
-| Other APIs | `/v1/messages` (Anthropic-compatible), `/v1/score`, `/v1/tokenize`, and `/v1/detokenize`. |
+| Other APIs | `/v1/messages` (Anthropic-compatible), `/api/chat` and `/api/generate` (Ollama-compatible), `/v1/score`, `/v1/tokenize`, and `/v1/detokenize`. |
 | Model and server information | `/v1/models`, `/model_info`, `/server_info`, `/health`, and `/metrics`. |
-| Not served | `/v1/embeddings`, `/v1/realtime`, and `/v1/decisions` return 404. |
+| Not served | `/v1/embeddings`, `/v1/rerank`, `/v1/classify`, `/v1/audio/transcriptions`, `/v1/realtime`, and `/v1/decisions`. |
 | Model types | Generation models only. Embedding and reward models are refused at startup. |
-| Multimodal models | Image inputs only, for the Qwen2-VL, Qwen2.5-VL, Qwen3-VL, and Qwen3.5 families (including their MoE variants). Other multimodal models are refused at startup; pass `--disable-multimodal` to serve them text-only. |
+| Multimodal models | Qwen2-VL, Qwen2.5-VL, Qwen3-VL, and Qwen3.5 (including their MoE variants) use a built-in Rust pipeline for images, and Qwen3-VL also for video. Other multimodal models run SGLang's Python multimodal processor on the Rust workers. `/v1/chat/completions` refuses audio and file content for every model. |
+
+A model on the built-in Rust pipeline refuses media that the pipeline does not cover, such as video for Qwen2.5-VL. Set `SGLANG_FORCE_PYTHON_MM_PROCESSOR=1` to serve such a model with the Python multimodal processor instead.
 
 Rust-server mode applies to **online serving with `sglang serve`**. The offline `sgl.Engine` API refuses `SGLANG_RUST_SERVER=1`.
 
@@ -61,18 +63,22 @@ In Rust-server mode, the server refuses to start if any of the following argumen
 | Area | Rejected CLI flags | Why |
 | --- | --- | --- |
 | TLS | `--ssl-keyfile`, `--ssl-certfile`, `--ssl-ca-certs`, `--ssl-keyfile-password`, `--enable-ssl-refresh` | Python HTTP server TLS configuration is not supported by the Rust frontend. |
-| Media fetching | `--allowed-media-domains`, `--media-url-max-file-size-mb` | The Rust media fetcher has no domain allowlist and always caps a download at the default 64 MiB. |
+| Local media | `--allowed-local-media-paths` | The Rust media loader has no path allowlist. Any value is refused, including an empty list. |
 | Tracing | `--enable-trace` | Python frontend request tracing is not available in this mode. |
 | Templates | `--completion-template`, `--hf-chat-template-name` | These Python frontend template overrides are not honored. |
-| Tokenization | `--tokenizer-mode`, `--tokenizer-backend`, `--tokenizer-metrics-allowed-custom-labels` | These Python tokenizer settings are not supported. |
-| Model features | `--enable-custom-logit-processor`, `--enable-return-routed-experts`, `--enable-lora`, `--lora-paths` | The corresponding frontend features are not supported. |
-| Multimodal / encoder | `--mm-preprocess-cache-size-mb`, `--language-only` | The Rust multimodal pipelines keep no preprocessing cache, and the Rust server has no encoder dispatch. |
-| Checkpoints | `--checkpoint-engine-wait-weights-before-ready`, `--delete-ckpt-after-loading` | The Rust listener reports ready without waiting for weight updates. |
+| Tokenization | `--tokenizer-mode`, `--tokenizer-metrics-allowed-custom-labels` | These Python tokenizer settings are not supported. |
+| Model features | `--enable-custom-logit-processor`, `--enable-return-routed-experts`, `--enable-return-indexer-topk`, `--enable-mis`, `--enable-lora`, `--lora-paths` | The corresponding frontend features are not supported. |
+| Multimodal / encoder | `--mm-preprocess-cache-size-mb`, `--language-only` | The Rust multimodal pipelines keep no preprocessing cache, and the Rust server has no encoder dispatch. `--language-only` is accepted when an [external router selects the encoder](/docs/advanced_features/epd_disaggregation#external-encoder-selection). |
+| Checkpoints | `--checkpoint-engine-wait-weights-before-ready`, `--delete-ckpt-after-loading`, `--checkpoint-prepare-on-startup` | The Rust listener reports ready without waiting for weight updates, and the `/checkpoint` routes are not served. |
+| Speculative decoding | `--speculative-token-map-record` | Rust-server generation bypasses the Python component that records the tokens. |
 | Response extensions | `--return-input-ids`, `--return-output-ids` | These server-level response defaults are not supported. |
 
 This table follows [`RUST_SERVER_UNSUPPORTED_ARGS`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/arg_groups/validation_hook.py). Rust-server mode also refuses at startup:
 
 - `--enable-watermark`.
+- `--enable-prefill-weight-versions`.
+- `--disaggregation-bootstrap-port` changed from its default to a port other than `--port` on a prefill server, when the Rust server hosts the bootstrap registry. The registry is served on the API port.
+- `--disaggregation-decode-allocation-policy` set to a value other than `early`.
 - `--dp-size` greater than 1 on a prefill server (`--disaggregation-mode prefill`) without attention DP. Launch one prefill server per replica instead.
 - A `--warmups` name that is not registered or not marked as Rust-capable. Python mode only warns about an unregistered name.
 
@@ -98,7 +104,7 @@ Rust-server mode also accepts some Python frontend settings without honoring the
 
 The Rust frontend is not a drop-in replacement for the Python frontend:
 
-- It serves generation models only, and multimodal input only for the model families listed above.
+- It serves generation models only, and the media types it accepts depend on the model and the API (see [Supported features and scope](#supported-features-and-scope)).
 - Request-field support and behavior can differ across the native and OpenAI-compatible APIs, particularly for advanced features and multimodal inputs.
 - Some Python frontend settings are accepted but not honored (see [Other settings](#other-settings)).
 - The offline `sgl.Engine` API does not use this frontend.
