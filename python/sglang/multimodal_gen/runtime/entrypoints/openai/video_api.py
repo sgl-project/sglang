@@ -65,12 +65,10 @@ from sglang.multimodal_gen.runtime.entrypoints.openai.video_progress import (
     VIDEO_PROGRESS,
 )
 from sglang.multimodal_gen.runtime.entrypoints.utils import prepare_request
+from sglang.multimodal_gen.runtime.observability.logging import log_generation_failure
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.server_args import get_global_server_args
-from sglang.multimodal_gen.runtime.utils.logging_utils import (
-    init_logger,
-    log_generation_failure,
-)
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.observability.trace import extract_trace_headers
 
 logger = init_logger(__name__)
@@ -157,9 +155,13 @@ def _merge_multipart_extra_form_fields(
     extra_from_form: Dict[str, Any],
     sampling_params_cls: type[SamplingParams],
 ) -> None:
+    model_fields = get_declared_request_extra_fields(sampling_params_cls, "video")
     for key in _multipart_extra_form_keys(sampling_params_cls):
         if key in raw_form:
             extra_from_form[key] = parse_form_extra_value(raw_form[key])
+        elif key in model_fields and f"{key}[]" in raw_form:
+            # The OpenAI SDK encodes list extras as repeated name[] form fields.
+            extra_from_form[key] = raw_form.getlist(f"{key}[]")
 
 
 def _multipart_video_extras(
@@ -370,7 +372,9 @@ async def _dispatch_job_async(
     scheduler_batches: list[Req] | None = None,
     output_persistent: bool = True,
 ) -> None:
-    from sglang.multimodal_gen.runtime.scheduler_client import async_scheduler_client
+    from sglang.multimodal_gen.runtime.entrypoints.scheduler_client import (
+        async_scheduler_client,
+    )
 
     try:
         save_file_path_list, result = await process_generation_batch(
@@ -501,6 +505,9 @@ async def create_video(
     x264_preset: Optional[str] = Form(None),
     output_path: Optional[str] = Form(None),
     perf_dump_path: Optional[str] = Form(None),
+    profile: Optional[bool] = Form(None),
+    num_profiled_timesteps: Optional[int] = Form(None),
+    profile_all_stages: Optional[bool] = Form(None),
     extra_params: Optional[str] = Form(None),
     extra_body: Optional[str] = Form(None),
 ):
@@ -697,6 +704,13 @@ async def create_video(
                     output_quality=form_value("output_quality", output_quality),
                     output_path=form_value("output_path", output_path),
                     perf_dump_path=form_value("perf_dump_path", perf_dump_path),
+                    profile=form_value("profile", profile),
+                    num_profiled_timesteps=form_value(
+                        "num_profiled_timesteps", num_profiled_timesteps
+                    ),
+                    profile_all_stages=form_value(
+                        "profile_all_stages", profile_all_stages
+                    ),
                     diffusers_kwargs=form_value("diffusers_kwargs", None),
                     lora=form_value("lora", None),
                     **extra_request_fields,

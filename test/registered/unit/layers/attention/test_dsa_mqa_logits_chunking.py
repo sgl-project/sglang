@@ -93,21 +93,22 @@ def _budget(*, deterministic, free_bytes):
     free memory was queried."""
     total = 192 * 2**30
     props = types.SimpleNamespace(total_memory=total)
-    device_module = types.SimpleNamespace(get_device_properties=lambda index: props)
+    mem_get_info = mock.Mock(return_value=(free_bytes, total))
+    device_module = types.SimpleNamespace(
+        get_device_properties=lambda index: props, mem_get_info=mem_get_info
+    )
     schedule = types.SimpleNamespace(mem_fraction_static=0.9)
     exec_config = types.SimpleNamespace(
         deterministic=types.SimpleNamespace(
             enable_deterministic_inference=deterministic
         )
     )
-    mem_get_info = mock.Mock(return_value=(free_bytes, total))
     with (
         mock.patch.object(mqa_logits_utils, "get_device_module", lambda: device_module),
         mock.patch.object(mqa_logits_utils, "get_schedule", lambda: schedule),
         mock.patch.object(mqa_logits_utils, "get_exec", lambda: exec_config),
         mock.patch.object(mqa_logits_utils, "is_xpu", lambda: False),
         mock.patch.object(mqa_logits_utils, "is_hip", lambda: False),
-        mock.patch.object(torch.cuda, "mem_get_info", mem_get_info),
     ):
         budget = mqa_logits_utils.mqa_logits_budget_bytes(
             device_index=0, allow_sync=True
