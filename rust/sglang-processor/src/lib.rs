@@ -39,8 +39,8 @@ pub use deepseek_output::{
 pub use error::ProcessorError;
 #[cfg(feature = "mm")]
 pub use mm::{
-    MmDecoded, MmOutput, MmOutputItem, MmProcessor, MmVideo, VideoConfig, VideoHints,
-    VideoSampling, frame_indices,
+    MmDecoded, MmDirFamily, MmOutput, MmOutputItem, MmProcessor, MmVideo, NoText, SourceFrames,
+    VideoConfig, VideoHints, VideoPolicy, VideoSampling, frame_indices, spec_from_model_dir,
 };
 pub use model_files::{resolve_model_file, resolve_tokenizer_file};
 #[cfg(feature = "parser")]
@@ -56,6 +56,7 @@ pub use render::{
     MediaPlaceholders, MediaPrompt, MediaRef, OneOrMany, TemplateArgs, TemplateError,
     ThinkingTemplates, continues_final_message, extract_images, extract_videos,
     load_chat_formatter, requested_effort, requested_thinking, select_chat_formatter,
+    video_url_objects,
 };
 #[cfg(any(feature = "parser", feature = "openai"))]
 pub use think::{ReasoningOptions, continuation_in_reasoning};

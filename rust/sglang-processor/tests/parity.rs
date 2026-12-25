@@ -149,8 +149,7 @@ fn check_case(
     let Some(tokenizers) = tokenizers else {
         return Ok(());
     };
-    let ids = match encoder
-        .and_then(|encoder| encoder.encode_request(case["request"].clone(), &defaults))
+    let ids = match encoder.and_then(|encoder| encoder.encode_request(&case["request"], &defaults))
     {
         Some(ids) => ids.map_err(|error| error.to_string())?,
         None => encode(tokenizers, &prompt, &prefix, bos),
@@ -165,7 +164,7 @@ fn check_case(
     }
     if let Some(fast_encoder) = fast_encoder {
         let fast_ids = fast_encoder
-            .encode_request(request.clone(), &defaults)
+            .encode_request(request, &defaults)
             .ok_or("fastokens did not provide a DeepSeek encoder")?
             .map_err(|error| error.to_string())?;
         if fast_ids != ids {

@@ -641,6 +641,7 @@ pub fn into_requests(
                 ext: None,
                 // Native `/generate` sets it from its header.
                 prefill_received_ts: None,
+                mm_feature_spans: Vec::new(),
                 dispatch_finish_time: DispatchFinishTime::default(),
                 unpushed: None,
             }
@@ -778,6 +779,9 @@ pub struct RenderedChat {
     /// The ids a formatter that encodes its own prompts returned: DeepSeek-V4
     /// and V4.1 through deepseek-recipe (`ChatFormatter::encode_request`).
     pub ids: Option<Vec<u32>>,
+    /// An id no text spells, which the encode writes between `prompt`'s segments:
+    /// Inkling's image placeholder after each image's `<|content_image|>`.
+    pub image_placeholder: Option<i32>,
 }
 
 impl RenderedChat {
@@ -795,7 +799,17 @@ impl RenderedChat {
                 true,
             )]
         });
-        tokenizer.encode_chat(&segments, &self.continuation)
+        let Some(placeholder) = self.image_placeholder else {
+            return tokenizer.encode_chat(&segments, &self.continuation);
+        };
+        let (last, init) = segments.split_last().expect("a prompt has a segment");
+        let mut ids = Vec::new();
+        for segment in init {
+            ids.extend(tokenizer.encode_chat(std::slice::from_ref(segment), "")?);
+            ids.push(placeholder);
+        }
+        ids.extend(tokenizer.encode_chat(std::slice::from_ref(last), &self.continuation)?);
+        Ok(ids)
     }
 
     #[cfg(test)]
@@ -922,6 +936,9 @@ pub struct GenerateRequest {
     /// `x-override-pd-prefill-received-ts`, and the time to first token
     /// counts from it. Never sent to the scheduler.
     pub prefill_received_ts: Option<f64>,
+    /// Each feature run's inclusive span in `input_ids`, set with `mm_buffers`. The final
+    /// id check skips them: a family may keep an id outside the vocabulary there (Inkling's -101).
+    pub mm_feature_spans: Vec<(u32, u32)>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,

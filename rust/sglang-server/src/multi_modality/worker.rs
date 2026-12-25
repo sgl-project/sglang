@@ -306,9 +306,25 @@ pub type OffloadFuture = BoxFuture<'static, Result<Box<dyn Any + Send>, MediaErr
 struct BuiltinMmProcessor {
     pipeline: sglang_processor::MmProcessor,
     audio: Option<AudioInput>,
-    /// Encodes a video's timestamp text; `None` (no video spec, or no tokenizer as under
-    /// `skip_tokenizer_init`) refuses video.
-    text: Option<TimestampText>,
+    /// Encodes the text an expansion inserts, such as a video's timestamps; `None`
+    /// without a tokenizer, as under `skip_tokenizer_init`.
+    text: Option<ExpansionText>,
+    /// A video spec and a tokenizer; without both, video is refused.
+    takes_video: bool,
+    /// The family reads a chat video's `preprocess_kwargs` hints.
+    preprocess_hints: bool,
+    /// The family refuses a `/generate` video object.
+    refuses_video_objects: bool,
+    /// The video hints the family takes and ignores.
+    dropped_hints: &'static [&'static str],
+}
+
+impl BuiltinMmProcessor {
+    /// A video's hints as the family reads them; Python's processor ignores a chat
+    /// video's `preprocess_kwargs` unless it is GLM's.
+    fn read_hints<'a>(&self, hints: &'a MediaHints) -> Option<&'a MediaHints> {
+        (!hints.preprocess || self.preprocess_hints).then_some(hints)
+    }
 }
 
 /// Admission data for a single audio item with a start/pad/end placeholder.
@@ -331,14 +347,23 @@ impl AudioInput {
     }
 }
 
-/// The server's tokenizer as `Qwen3VLProcessor` uses it for timestamps:
-/// `tokenizer.encode(text, add_special_tokens=False)`.
-struct TimestampText(Arc<sglang_processor::DynamoTokenizer>);
+/// The server's tokenizer as the Python processors encode the text an expansion
+/// inserts: `tokenizer.encode(text, add_special_tokens=False)`.
+struct ExpansionText(Arc<sglang_processor::DynamoTokenizer>);
 
-impl dynamo::TextEncoder for TimestampText {
+impl dynamo::TextEncoder for ExpansionText {
     fn encode(&self, text: &str) -> sglang_processor::dynamo_multimodal::Result<Vec<i32>> {
         use sglang_processor::TextTokenizer;
         (self.0.encode(text, false))
+            .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
+    }
+
+    /// `tokenizer.decode(ids, skip_special_tokens=False)`, as `nano_nemotron_vl.py`
+    /// reads a prompt of ids before its text path.
+    fn decode(&self, ids: &[i32]) -> sglang_processor::dynamo_multimodal::Result<String> {
+        let ids: Vec<u32> = ids.iter().map(|&id| id as u32).collect();
+        (self.0.tokenizer().decode(&ids, false))
+            .map(String::from)
             .map_err(|e| sglang_processor::dynamo_multimodal::MmError::internal(e.to_string()))
     }
 }
@@ -364,24 +389,49 @@ impl MmProcessor for BuiltinMmProcessor {
             }
             return Ok(());
         }
-        if !mm.audio_data.is_empty() {
+        if !mm.audio_data.is_empty() && !self.pipeline.takes_audio() {
             return Err("unsupported modality: audio input".into());
         }
+        // Python's `load_audio` refuses an audio object.
+        if (mm.audio_data.iter()).any(|item| matches!(item, MmItem::Ref { .. })) {
+            return Err("unsupported audio input type: an audio object".into());
+        }
         for item in &mm.video_data {
-            let MmItem::Ref { hints, .. } = item else {
+            let Some(hints) = (match item {
+                MmItem::Ref { hints, .. } => self.read_hints(hints),
+                MmItem::Source(_) => None,
+            }) else {
                 continue;
             };
-            let ignored = (hints.detail.is_some().then_some("detail"))
-                .or(hints
-                    .max_tokens_per_frame
-                    .is_some()
-                    .then_some("max_tokens_per_frame"))
-                .or(hints.unread.first().copied());
+            if self.refuses_video_objects {
+                return Err("unsupported video input type: a video object".into());
+            }
+            let budgets = [
+                ("max_tokens_per_frame", hints.max_tokens_per_frame),
+                ("max_image_tokens", hints.max_image_tokens),
+            ];
+            let ignored = (hints.detail.is_some().then_some("detail").into_iter())
+                .chain(
+                    budgets
+                        .iter()
+                        .filter_map(|(field, budget)| budget.map(|_| *field)),
+                )
+                .chain(hints.unread.iter().copied())
+                .find(|hint| !self.dropped_hints.contains(hint));
             if let Some(field) = ignored {
                 return Err(format!("video input does not take the `{field}` hint"));
             }
+            // `glm4v.py` refuses a budget below 1.
+            if let Some((field, _)) = budgets
+                .iter()
+                .find(|(_, budget)| budget.is_some_and(|b| b < 1))
+            {
+                return Err(format!(
+                    "GLM video {field} must be a positive finite number"
+                ));
+            }
         }
-        if !mm.video_data.is_empty() && self.text.is_none() {
+        if !mm.video_data.is_empty() && !self.takes_video {
             return Err("unsupported modality: this server takes no video input".into());
         }
         Ok(())
@@ -415,41 +465,55 @@ impl MmProcessor for BuiltinMmProcessor {
             let output = self
                 .pipeline
                 .process_audio(&input_ids, &media.audios[0], &audio.limits)
-                .map_err(|error| match error {
-                    sglang_processor::ProcessorError::Internal(message) => {
-                        MediaError::Server(message)
-                    }
-                    other => MediaError::Client(other.to_string()),
-                })?;
+                .map_err(media_error)?;
             return encode_output(output).map_err(MediaError::Server);
         }
+        let input_ids = match &self.text {
+            Some(text) if !media.videos.is_empty() => (self.pipeline)
+                .rewrite_prompt(&input_ids, (media.images.len(), media.videos.len()), text)
+                .map_err(media_error)?
+                .unwrap_or(input_ids),
+            _ => input_ids,
+        };
         let images: Vec<&[u8]> = media.images.iter().map(|image| image.as_ref()).collect();
         let videos: Vec<sglang_processor::MmVideo> = (media.videos.iter())
             .zip(&media.video_hints)
             .map(|(bytes, hints)| sglang_processor::MmVideo {
                 bytes,
-                hints: sglang_processor::VideoHints {
-                    fps: hints.fps,
-                    num_frames: hints.num_frames,
-                    min_frames: hints.min_frames,
-                    max_frames: hints.max_frames,
-                },
+                hints: (self.read_hints(hints)).map_or_else(Default::default, |hints| {
+                    sglang_processor::VideoHints {
+                        fps: hints.fps,
+                        num_frames: hints.num_frames,
+                        min_frames: hints.min_frames,
+                        max_frames: hints.max_frames,
+                    }
+                }),
             })
             .collect();
-        // The pipeline fails on the request's media and prompt layout.
-        let output = match &self.text {
-            Some(text) => (self.pipeline).process_media(&input_ids, &images, &videos, text),
-            None => (self.pipeline).process(&input_ids, &images),
-        }
-        .map_err(|error| MediaError::Client(error.to_string()))?;
+        let audios: Vec<&[u8]> = media.audios.iter().map(|audio| audio.as_ref()).collect();
+        let text: &dyn dynamo::TextEncoder = match &self.text {
+            Some(text) => text,
+            None => &sglang_processor::NoText,
+        };
+        let output = (self.pipeline)
+            .process_media(&input_ids, &images, &videos, &audios, text)
+            .map_err(media_error)?;
         encode_output(output).map_err(MediaError::Server)
+    }
+}
+
+/// A pipeline error as the request's fault, or the server's when internal.
+fn media_error(error: sglang_processor::ProcessorError) -> MediaError {
+    match error {
+        sglang_processor::ProcessorError::Internal(message) => MediaError::Server(message),
+        other => MediaError::Client(other.to_string()),
     }
 }
 
 /// Map the pipeline's output straight onto the common encoded result: each
 /// feature tensor is moved with its own shape and dtype, the per-item span
-/// and hash ride along. Audio aux tensors keep their shape. The image path
-/// still packs grid metadata in its existing form.
+/// and hash ride along. A scalar integer kwarg rides in the item's metadata;
+/// every other aux tensor keeps its shape.
 fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
     let MmOutput {
         input_ids,
@@ -462,12 +526,16 @@ fn encode_output(output: MmOutput) -> Result<MmProcessOutput, String> {
             let mut model_specific_data = BTreeMap::new();
             let mut auxiliary_tensors = BTreeMap::new();
             for (name, aux) in item.aux {
-                let aux = tensor(aux)?;
-                if item.modality == dynamo::Modality::Audio {
-                    auxiliary_tensors.insert(name, aux);
-                } else {
-                    let meta = aux_meta(&name, aux)?;
-                    model_specific_data.insert(name, meta);
+                match tensor(aux)? {
+                    Tensor {
+                        shape,
+                        data: TensorData::I64(values),
+                    } if shape.is_empty() => {
+                        model_specific_data.insert(name, MmMetaValue::Int(values[0]));
+                    }
+                    aux => {
+                        auxiliary_tensors.insert(name, aux);
+                    }
                 }
             }
             Ok(MmEncodedItem {
@@ -507,25 +575,13 @@ fn tensor(tensor: dynamo::Tensor) -> Result<Tensor, String> {
     let data = match tensor.data {
         dynamo::TensorData::F32(values) => TensorData::F32(values),
         dynamo::TensorData::I64(values) => TensorData::I64(values),
+        dynamo::TensorData::Bf16(values) => TensorData::Bf16(values),
         _ => return Err("mm: unsupported tensor dtype from dynamo-multimodal".into()),
     };
     Ok(Tensor {
         shape: tensor.shape,
         data,
     })
-}
-
-/// An auxiliary tensor as sidecar metadata. Only integer tensors have a
-/// metadata form (a grid, a count); anything else is a processor bug, not
-/// something to approximate.
-fn aux_meta(name: &str, tensor: Tensor) -> Result<MmMetaValue, String> {
-    match tensor.data {
-        TensorData::I64(values) if values.len() == 1 && tensor.shape.is_empty() => {
-            Ok(MmMetaValue::Int(values[0]))
-        }
-        TensorData::I64(values) => Ok(MmMetaValue::Ints(values)),
-        _ => Err(format!("mm: aux tensor {name:?} has no metadata form")),
-    }
 }
 
 /// Shared state of the multimodal path, built once at worker startup.
@@ -563,14 +619,24 @@ impl MmContext {
             }),
             (Some(_), _) => return Err("audio limits require an audio processor".into()),
         };
-        let takes_video = spec.video.is_some();
+        let takes_video = spec.video.is_some() && tokenizer.is_some();
+        let preprocess_hints = (spec.video.as_ref())
+            .is_some_and(sglang_processor::VideoPolicy::reads_preprocess_kwargs);
+        let refuses_video_objects =
+            (spec.video.as_ref()).is_some_and(sglang_processor::VideoPolicy::refuses_video_objects);
+        let dropped_hints =
+            (spec.video.as_ref()).map_or(&[][..], sglang_processor::VideoPolicy::dropped_hints);
         let pipeline = sglang_processor::MmProcessor::from_spec(spec.pipeline, spec.video)
             .map_err(|e| e.to_string())?;
         Ok(Self {
             processor: Arc::new(BuiltinMmProcessor {
                 pipeline,
                 audio,
-                text: tokenizer.filter(|_| takes_video).map(TimestampText),
+                text: tokenizer.map(ExpansionText),
+                takes_video,
+                preprocess_hints,
+                refuses_video_objects,
+                dropped_hints,
             }),
             feature_shm: spec.feature_shm,
             limits: None,
@@ -747,6 +813,12 @@ impl Processed {
             .map_err(Error::Internal)?;
         Ok((self.input_ids, buffers))
     }
+
+    fn feature_spans(&self) -> Vec<(u32, u32)> {
+        (self.result.items.iter())
+            .flat_map(|item| item.offsets.iter().copied())
+            .collect()
+    }
 }
 
 /// Run the processor for one request, up to its buffers
@@ -857,6 +929,9 @@ fn complete(
     req: &mut Request,
     processed: Result<Processed, Error>,
 ) {
+    let spans = processed
+        .as_ref()
+        .map_or_else(|_| Vec::new(), Processed::feature_spans);
     let outcome =
         processed.and_then(|processed| guarded(panics, pool, || processed.into_buffers(ctx)));
     let event = match (outcome, req.kind.generate_mut()) {
@@ -864,6 +939,7 @@ fn complete(
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
             g.input_ids = Some(input_ids);
             g.mm_buffers = buffers;
+            g.mm_feature_spans = spans;
             Event::EncodeDone
         }
         // Only a generate request gets processed.
@@ -887,7 +963,7 @@ pub struct MmWiring {
     pub tm_tx: flume::Sender<TmEvent>,
     /// Intake's limits, for the pool's [`MmContext::with_limits`].
     pub limits: Limits,
-    /// The server's tokenizer, for the built-in pipeline's video timestamps.
+    /// The server's tokenizer, for the text the built-in pipeline's expansions insert.
     pub tokenizer: Option<Arc<sglang_processor::DynamoTokenizer>>,
     /// The API runtime, which runs a processor's offload futures.
     pub runtime: tokio::runtime::Handle,
@@ -1321,6 +1397,7 @@ mod tests {
 
     use sglang_processor::MmOutputItem;
     use sglang_processor::dynamo_multimodal::processor as dynamo;
+    use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
 
     use super::*;
     use crate::message::buffers::find;
@@ -1369,8 +1446,8 @@ mod tests {
 
     /// The pipeline's output maps onto the encoded result without any
     /// reconstruction: feature tensors keep their shape and dtype, spans and
-    /// hashes ride per item, integer aux tensors become metadata, and M-RoPE
-    /// carries over; 1-D positions leave `mrope` empty.
+    /// hashes ride per item, scalar integer aux becomes metadata while other aux
+    /// tensors keep their shape, and M-RoPE carries over; 1-D positions leave `mrope` empty.
     #[test]
     fn pipeline_output_maps_directly() {
         let item = |shape: Vec<usize>, hash, offsets| MmOutputItem {
@@ -1379,7 +1456,7 @@ mod tests {
             aux: vec![
                 (
                     "image_grid_thw".into(),
-                    dynamo_tensor(vec![3], dynamo::TensorData::I64(vec![1, 2, 3])),
+                    dynamo_tensor(vec![1, 3], dynamo::TensorData::I64(vec![1, 2, 3])),
                 ),
                 (
                     "clip_index".into(),
@@ -1408,10 +1485,9 @@ mod tests {
         assert_eq!((items[0].hash, items[1].hash), (11, 22));
         assert_eq!(items[0].offsets, [(1, 2)]);
         assert_eq!(items[1].offsets, [(3, 3)]);
-        assert_eq!(
-            items[0].model_specific_data["image_grid_thw"],
-            MmMetaValue::Ints(vec![1, 2, 3])
-        );
+        let grid = &items[0].auxiliary_tensors["image_grid_thw"];
+        assert_eq!(grid.shape, [1, 3]);
+        assert!(matches!(&grid.data, TensorData::I64(v) if v == &[1, 2, 3]));
         assert_eq!(
             items[0].model_specific_data["clip_index"],
             MmMetaValue::Int(7)
@@ -1425,25 +1501,6 @@ mod tests {
             positions: PositionOutput::Rope1D,
         };
         assert!(encode_output(plain).unwrap().result.mrope.is_none());
-
-        let bad = MmOutput {
-            input_ids: vec![1],
-            items: vec![MmOutputItem {
-                modality: dynamo::Modality::Image,
-                feature: dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
-                aux: vec![(
-                    "scale".into(),
-                    dynamo_tensor(vec![1], dynamo::TensorData::F32(vec![1.0])),
-                )],
-                offsets: vec![(0, 0)],
-                hash: 1,
-            }],
-            positions: PositionOutput::Rope1D,
-        };
-        let Err(err) = encode_output(bad) else {
-            panic!("an f32 aux tensor must be rejected");
-        };
-        assert!(err.contains("no metadata form"), "{err}");
     }
 
     /// A video item keeps its modality and one span per temporal patch.
@@ -1468,30 +1525,62 @@ mod tests {
         assert_eq!(item.offsets, [(2, 2), (5, 5)]);
     }
 
+    /// The family's prompt rewrite splits the decoded prompt at `<video>`, so decode
+    /// keeps special tokens, as `nano_nemotron_vl.py` does.
+    #[test]
+    fn decode_keeps_special_tokens() {
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/special_token_tokenizer.json"
+        );
+        let tokenizer = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(file).unwrap();
+        let text = ExpansionText(Arc::new(sglang_processor::DynamoTokenizer::new(
+            tokenizer.clone(),
+            tokenizer,
+        )));
+        assert_eq!(
+            dynamo::TextEncoder::decode(&text, &[0, 3, 1]).unwrap(),
+            "a<eot>b"
+        );
+    }
+
+    /// A bfloat16 feature rides as its bits (numpy uint16), with no aux and no M-RoPE.
+    #[test]
+    fn bf16_feature_carries_over() {
+        let bits = vec![0x3F80, 0xBF80, 0x0000, 0x7F80, 0x3F81, 0x0001];
+        let output = MmOutput {
+            input_ids: vec![9; 12],
+            items: vec![MmOutputItem {
+                modality: dynamo::Modality::Video,
+                feature: dynamo_tensor(vec![3, 1, 1, 2], dynamo::TensorData::Bf16(bits.clone())),
+                aux: vec![],
+                offsets: vec![(2, 4), (8, 9)],
+                hash: 4,
+            }],
+            positions: PositionOutput::Rope1D,
+        };
+        let mut encoded = encode_output(output).unwrap();
+        assert!(encoded.result.mrope.is_none());
+        let item = encoded.result.items.remove(0);
+        assert_eq!(item.feature.shape, [3, 1, 1, 2]);
+        let TensorData::Bf16(carried) = &item.feature.data else {
+            panic!("bf16 stays bf16");
+        };
+        assert_eq!(carried, &bits);
+        assert!(item.model_specific_data.is_empty());
+        let buffers = place_features(vec![item.feature], false, |_| unreachable!());
+        assert_eq!(buffers[0].shape, [3, 1, 1, 2]);
+        let BufferStore::Inline(BufferData::U16(values)) = &buffers[0].store else {
+            panic!("a bf16 feature is a u16 buffer");
+        };
+        assert_eq!(values, &bits);
+    }
+
     /// Video is refused before any fetch when the pipeline cannot honor it: a
     /// `MediaRef` hint it does not read, or no video on this spec or server.
     #[test]
     fn builtin_check_media_refuses_unhonored_video() {
-        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
-        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
-        let spec = MmSpec {
-            feature_shm: false,
-            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
-                image_token_id: 1,
-                patch_size: 2,
-                merge_size: 2,
-                temporal_patch_size: 2,
-                min_pixels: 4,
-                max_pixels: 1 << 20,
-                image_mean: [0.5; 3],
-                image_std: [0.5; 3],
-                resample: Resampler::AtenU8,
-                video: None,
-            }),
-            video: None,
-            audio: None,
-        };
-        let ctx = MmContext::new(spec, None).unwrap();
+        let ctx = MmContext::new(qwen_spec(), None).unwrap();
         let video = |hints| MmData {
             video_data: vec![MmItem::Ref {
                 url: "v".into(),
@@ -1526,7 +1615,238 @@ mod tests {
         assert!(ctx.processor.check_media(&images).is_ok());
     }
 
-    /// The built-in Qwen shape: two items with grids, spans and M-RoPE.
+    /// Python's chat path hands a video's hints to every processor as `preprocess_kwargs`
+    /// and only GLM's reads them; GLM refuses a token budget below 1 and ignores the others.
+    #[test]
+    fn chat_video_hints_reach_only_glm() {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::Resampler;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sglang-processor/tests/fixtures/mm_parity/qwen3.5-0.8b.video.json"
+        )))
+        .unwrap();
+        let qwen_video = &fixture["cases"][0]["spec"];
+        let qwen_spec = MmSpec {
+            feature_shm: false,
+            pipeline: serde_json::from_value(qwen_video.clone()).unwrap(),
+            video: Some(sglang_processor::VideoPolicy::Qwen(
+                serde_json::from_value(qwen_video["video_sampling"].clone()).unwrap(),
+            )),
+            audio: None,
+        };
+        let tokenizer = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/special_token_tokenizer.json"
+        ))
+        .unwrap();
+        let tokenizer = Arc::new(sglang_processor::DynamoTokenizer::new(
+            tokenizer.clone(),
+            tokenizer,
+        ));
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sglang-processor/tests/fixtures/mm_parity/glm-5.3-flash"
+        );
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(
+            sglang_processor::MmDirFamily::Glm5Next,
+            std::path::Path::new(dir),
+            Resampler::AtenU8,
+        )
+        .unwrap();
+        let spec = MmSpec {
+            feature_shm: false,
+            pipeline,
+            video,
+            audio: None,
+        };
+        let glm = MmContext::new(spec, Some(tokenizer.clone())).unwrap();
+        let qwen = MmContext::new(qwen_spec, Some(tokenizer)).unwrap();
+        let video = |hints| MmData {
+            video_data: vec![MmItem::Ref {
+                url: "v".into(),
+                hints,
+            }],
+            ..Default::default()
+        };
+        let chat = video(MediaHints {
+            unread: vec!["max_pixels"],
+            preprocess: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            glm.processor.check_media(&chat),
+            Err("video input does not take the `max_pixels` hint".into())
+        );
+        assert_eq!(qwen.processor.check_media(&chat), Ok(()));
+        for preprocess in [true, false] {
+            let budgets = video(MediaHints {
+                max_tokens_per_frame: Some(64),
+                max_image_tokens: Some(64),
+                preprocess,
+                ..Default::default()
+            });
+            assert_eq!(glm.processor.check_media(&budgets), Ok(()));
+        }
+        let zero_per_frame = video(MediaHints {
+            max_tokens_per_frame: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            glm.processor.check_media(&zero_per_frame),
+            Err("GLM video max_tokens_per_frame must be a positive finite number".into())
+        );
+        let zero_total = video(MediaHints {
+            max_image_tokens: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(
+            glm.processor.check_media(&zero_total),
+            Err("GLM video max_image_tokens must be a positive finite number".into())
+        );
+    }
+
+    /// A Qwen image spec whose placeholder is 1.
+    fn qwen_spec() -> MmSpec {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::{QwenVlSpec, Resampler};
+        MmSpec {
+            feature_shm: false,
+            pipeline: ProcessorSpec::QwenVl(QwenVlSpec {
+                image_token_id: 1,
+                patch_size: 2,
+                merge_size: 2,
+                temporal_patch_size: 2,
+                min_pixels: 4,
+                max_pixels: 1 << 20,
+                image_mean: [0.5; 3],
+                image_std: [0.5; 3],
+                resample: Resampler::AtenU8,
+                vision_start_token_id: None,
+                vision_end_token_id: None,
+                video: None,
+            }),
+            video: None,
+            audio: None,
+        }
+    }
+
+    /// The Muse Spark Omni fixture checkpoint with a timestamp tokenizer.
+    fn muse_spark() -> MmContext {
+        use sglang_processor::dynamo_multimodal::models::qwen_vl::Resampler;
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sglang-processor/tests/fixtures/mm_parity/muse-spark-open-816b-a42b-quark-mxfp4"
+        );
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(
+            sglang_processor::MmDirFamily::MuseSpark,
+            std::path::Path::new(dir),
+            Resampler::Pil,
+        )
+        .unwrap();
+        let spec = MmSpec {
+            feature_shm: false,
+            pipeline,
+            video,
+            audio: None,
+        };
+        let words = sglang_processor::dynamo_tokenizers::Tokenizer::from_file(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/testdata/special_token_tokenizer.json"
+        ))
+        .unwrap();
+        let tokenizer = Arc::new(sglang_processor::DynamoTokenizer::new(words.clone(), words));
+        MmContext::new(spec, Some(tokenizer)).unwrap()
+    }
+
+    /// Python's `load_video` refuses a `/generate` video object, hinted or not, while a
+    /// chat video reaches it as `VideoData` and Muse ignores its hints.
+    #[test]
+    fn muse_spark_refuses_native_video_objects() {
+        let muse = muse_spark();
+        let video = |hints| MmData {
+            video_data: vec![MmItem::Ref {
+                url: "v".into(),
+                hints,
+            }],
+            ..Default::default()
+        };
+        for fps in [None, Some(1.0)] {
+            let native = MediaHints {
+                fps,
+                ..Default::default()
+            };
+            assert_eq!(
+                muse.processor.check_media(&video(native)),
+                Err("unsupported video input type: a video object".into())
+            );
+        }
+        let chat = MediaHints {
+            fps: Some(1.0),
+            preprocess: true,
+            ..Default::default()
+        };
+        assert_eq!(muse.processor.check_media(&video(chat)), Ok(()));
+        let source = MmData {
+            video_data: vec![MmItem::Source("v".into())],
+            ..Default::default()
+        };
+        assert_eq!(muse.processor.check_media(&source), Ok(()));
+    }
+
+    /// A Muse Spark Omni checkpoint takes audio beside images, one `<|audio|>` run
+    /// per WAV, and refuses an audio object as `load_audio` does; a spec without audio
+    /// refuses audio.
+    #[test]
+    fn muse_spark_omni_takes_audio_beside_images() {
+        let muse = muse_spark();
+        let with_image = |audio| MmData {
+            image_data: vec![MmItem::Source("i".into())],
+            audio_data: vec![audio],
+            ..Default::default()
+        };
+        assert_eq!(
+            muse.processor
+                .check_media(&with_image(MmItem::Source("a".into()))),
+            Ok(())
+        );
+        let hinted = MediaHints {
+            fps: Some(1.0),
+            ..Default::default()
+        };
+        for hints in [MediaHints::default(), hinted] {
+            let object = MmItem::Ref {
+                url: "a".into(),
+                hints,
+            };
+            assert_eq!(
+                muse.processor.check_media(&with_image(object)),
+                Err("unsupported audio input type: an audio object".into())
+            );
+        }
+        let qwen = MmContext::new(qwen_spec(), None).unwrap();
+        assert_eq!(
+            qwen.processor
+                .check_media(&with_image(MmItem::Source("a".into()))),
+            Err("unsupported modality: audio input".into())
+        );
+        let audio = MmData {
+            audio_data: vec![MmItem::Source("/mono_24k_4801.wav".into())],
+            prefetched: vec![bytes::Bytes::from_static(include_bytes!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../sglang-processor/tests/fixtures/mm_parity/audios/mono_24k_4801.wav"
+            )))],
+            ..Default::default()
+        };
+        let output = muse.processor.process(vec![9, 200038, 13], audio).unwrap();
+        assert_eq!(
+            output.input_ids,
+            [9, 201463, 200038, 200038, 200038, 201464, 13]
+        );
+        let item = &output.result.items[0];
+        assert_eq!(item.modality, MmModality::Audio);
+        assert_eq!(item.offsets, [(2, 4)]);
+    }
+
+    /// Two Qwen-shaped items with grid tensors, spans and M-RoPE.
     fn qwen_entry() -> MmEncodedEntry {
         let item = |rows: usize, feature: Vec<f32>, grid: [i64; 3], hash, span| MmEncodedItem {
             modality: MmModality::Image,
@@ -1538,11 +1858,14 @@ mod tests {
             identity: None,
             descriptor_identity: None,
             offsets: vec![span],
-            model_specific_data: BTreeMap::from([(
+            model_specific_data: BTreeMap::new(),
+            auxiliary_tensors: BTreeMap::from([(
                 "image_grid_thw".to_owned(),
-                MmMetaValue::Ints(grid.to_vec()),
+                Tensor {
+                    shape: vec![1, 3],
+                    data: TensorData::I64(grid.to_vec()),
+                },
             )]),
-            auxiliary_tensors: BTreeMap::new(),
         };
         MmEncodedEntry {
             items: vec![
@@ -1632,7 +1955,14 @@ mod tests {
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
-            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
+            [
+                "mm.feature.0",
+                "mm.feature.1",
+                "mm.aux.0.0",
+                "mm.aux.1.0",
+                "mm.mrope",
+                "mm.meta"
+            ]
         );
         let shapes: Vec<&[usize]> = buffers[..2].iter().map(|b| b.shape.as_slice()).collect();
         assert_eq!(shapes, [&[2, 2][..], &[1, 2][..]]);
@@ -1662,7 +1992,14 @@ mod tests {
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
-            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
+            [
+                "mm.feature.0",
+                "mm.feature.1",
+                "mm.aux.0.0",
+                "mm.aux.1.0",
+                "mm.mrope",
+                "mm.meta"
+            ]
         );
         let BufferStore::Shm { segment, .. } = &buffers[0].store else {
             panic!("under feature_shm the unpublished feature parks in shm");
@@ -1711,7 +2048,14 @@ mod tests {
         let names: Vec<&str> = buffers.iter().map(|b| b.name.as_str()).collect();
         assert_eq!(
             names,
-            ["mm.feature.0", "mm.feature.1", "mm.mrope", "mm.meta"]
+            [
+                "mm.feature.0",
+                "mm.feature.1",
+                "mm.aux.0.0",
+                "mm.aux.1.0",
+                "mm.mrope",
+                "mm.meta"
+            ]
         );
         let feature1 = find(&buffers, "mm.feature.1").unwrap();
         assert_eq!(feature1.shape, [1, 2]);
@@ -1739,9 +2083,12 @@ mod tests {
             rmpv::Value::Array(vec![rmpv::Value::Array(vec![3.into(), 3.into()])])
         );
         assert_eq!(
-            get(&get(&items[0], "model_specific_data"), "image_grid_thw"),
-            rmpv::Value::Array(vec![1.into(), 2.into(), 1.into()])
+            get(&items[0], "auxiliary_tensor_names"),
+            rmpv::Value::Array(vec!["image_grid_thw".into()])
         );
+        let grid = find(&buffers, "mm.aux.0.0").unwrap();
+        assert_eq!(grid.shape, [1, 3]);
+        assert!(matches!(&grid.store, BufferStore::Inline(BufferData::I64(v)) if v == &[1, 2, 1]));
         assert_eq!(get(&meta, "mrope_delta").as_i64(), Some(-1));
         assert!(get(&meta, "token_ids").is_nil());
     }
@@ -1752,7 +2099,7 @@ mod tests {
         entry.items.truncate(1);
         let item = &mut entry.items[0];
         item.modality = MmModality::Audio;
-        item.model_specific_data.clear();
+        item.auxiliary_tensors.clear();
         let without_mask = item.hash_identity().unwrap();
         item.auxiliary_tensors.insert(
             "feature_attention_mask".into(),
@@ -2274,6 +2621,7 @@ mod tests {
         assert_eq!(g.input_ids.as_deref(), Some(&[1, 2][..]));
         assert!(find(&g.mm_buffers, "mm.feature.0").is_some());
         assert!(find(&g.mm_buffers, "mm.meta").is_some());
+        assert_eq!(g.mm_feature_spans, [(1, 1)]);
 
         // The processor's own failure and a malformed result (span past the
         // prompt) fail the request in place as the server's fault; a refusal,

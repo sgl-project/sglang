@@ -34,9 +34,14 @@ pub struct MediaHints {
     pub max_frames: Option<i64>,
     /// Video: the most tokens per sampled frame.
     pub max_tokens_per_frame: Option<i64>,
+    /// Video: the most tokens the request's videos share.
+    pub max_image_tokens: Option<i64>,
     /// `MediaRef` fields the request set that no field above carries. The
     /// video pipeline refuses them rather than sample differently than asked.
     pub unread: Vec<&'static str>,
+    /// The hints came from a chat `video_url`: Python hands them to the processor as
+    /// `preprocess_kwargs`, which only GLM's processor reads.
+    pub preprocess: bool,
 }
 
 impl MmItem {

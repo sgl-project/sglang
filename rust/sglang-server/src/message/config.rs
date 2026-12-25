@@ -1244,7 +1244,7 @@ pub struct MmSpec {
     /// The family pipeline and its resolved processor parameters.
     pub pipeline: sglang_processor::dynamo_multimodal::registry::ProcessorSpec,
     /// SGLang's video sampling; `None` refuses video.
-    pub video: Option<sglang_processor::VideoSampling>,
+    pub video: Option<sglang_processor::VideoPolicy>,
     /// Resolved WAV decode budget; `None` refuses audio.
     pub audio: Option<sglang_processor::dynamo_multimodal::audio::decode::DecodeLimits>,
 }
@@ -1325,6 +1325,7 @@ impl MmVideoSpec {
                 vision_end_token_id,
                 processor,
                 pre_resized: false,
+                pre_sampled: true,
                 image_mean,
                 image_std,
             },
@@ -1390,13 +1391,15 @@ impl MmSpec {
                 image_mean,
                 image_std,
                 resample: resample.into(),
+                vision_start_token_id: None,
+                vision_end_token_id: None,
                 video: video.as_ref().map(|v| v.family.clone()),
             }),
         };
         Self {
             feature_shm,
             pipeline,
-            video: video.map(|v| v.sampling),
+            video: video.map(|v| sglang_processor::VideoPolicy::Qwen(v.sampling)),
             audio: None,
         }
     }
@@ -1426,6 +1429,143 @@ impl MmSpec {
                 audio_end_id,
             }),
         }
+    }
+
+    /// The spec of `family` (`RustMmFamily.name`) from the checkpoint at `model_path`;
+    /// `nemotron_vl` also takes the server and `hf_config` values of `RustMmNemotronSpec`.
+    #[staticmethod]
+    #[pyo3(signature = (*,
+        family,
+        model_path,
+        revision,
+        resample,
+        feature_shm,
+        max_model_len=None,
+        video_target_num_patches=None,
+        video_maintain_aspect_ratio=None,
+        video_pruning_rate=None,
+        desired_fps=None,
+        max_frames=None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn from_model_dir(
+        family: &str,
+        model_path: &str,
+        revision: Option<&str>,
+        resample: MmResample,
+        feature_shm: bool,
+        max_model_len: Option<u32>,
+        video_target_num_patches: Option<u32>,
+        video_maintain_aspect_ratio: Option<bool>,
+        video_pruning_rate: Option<f64>,
+        desired_fps: Option<f64>,
+        max_frames: Option<i64>,
+    ) -> pyo3::PyResult<Self> {
+        let invalid = |e: String| pyo3::exceptions::PyValueError::new_err(e);
+        let missing = |name: &str| invalid(format!("nemotron_vl takes {name}"));
+        let nemotron_args = max_model_len.is_some()
+            || video_target_num_patches.is_some()
+            || video_maintain_aspect_ratio.is_some()
+            || video_pruning_rate.is_some()
+            || desired_fps.is_some()
+            || max_frames.is_some();
+        if nemotron_args && family != "nemotron_vl" {
+            return Err(invalid(format!(
+                "{family} takes no max_model_len, video_target_num_patches, \
+                 video_maintain_aspect_ratio, video_pruning_rate, desired_fps or max_frames"
+            )));
+        }
+        let family = match family {
+            "glm5_next" => sglang_processor::MmDirFamily::Glm5Next,
+            "inkling" => sglang_processor::MmDirFamily::Inkling,
+            "muse_spark" => sglang_processor::MmDirFamily::MuseSpark,
+            "kimi_k25" => sglang_processor::MmDirFamily::KimiK25,
+            "llama4" => sglang_processor::MmDirFamily::Llama4,
+            "nemotron_vl" => sglang_processor::MmDirFamily::NemotronVl {
+                max_model_len: max_model_len.ok_or_else(|| missing("max_model_len"))?,
+                video_target_num_patches: video_target_num_patches
+                    .ok_or_else(|| missing("video_target_num_patches"))?,
+                video_maintain_aspect_ratio: video_maintain_aspect_ratio
+                    .ok_or_else(|| missing("video_maintain_aspect_ratio"))?,
+                video_pruning_rate: video_pruning_rate
+                    .ok_or_else(|| missing("video_pruning_rate"))?,
+                desired_fps: desired_fps.ok_or_else(|| missing("desired_fps"))?,
+                max_frames: max_frames.ok_or_else(|| missing("max_frames"))?,
+            },
+            other => return Err(invalid(format!("no model-dir spec for family {other:?}"))),
+        };
+        let config = sglang_processor::resolve_model_file(model_path, revision, "config.json")
+            .ok_or_else(|| invalid(format!("no config.json for {model_path}")))?;
+        let dir = std::path::Path::new(&config)
+            .parent()
+            .expect("a file has a parent");
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(family, dir, resample.into())
+            .map_err(|e| invalid(e.to_string()))?;
+        Ok(Self {
+            feature_shm,
+            pipeline,
+            video,
+            audio: None,
+        })
+    }
+
+    /// DeepSeek-V4.1, from the `hf_config` values `DeepseekV41ImageProcessor`
+    /// reads (`RustMmDeepseekV41Spec`): the checkpoint ships no processor file.
+    #[staticmethod]
+    #[pyo3(signature = (*,
+        feature_shm,
+        image_token_id,
+        vision_patch_size,
+        vision_downsample_ratio,
+        vision_min_pixels,
+        vision_max_n_token,
+        vision_max_wh_ratio,
+    ))]
+    fn deepseek_v41(
+        feature_shm: bool,
+        image_token_id: i32,
+        vision_patch_size: u32,
+        vision_downsample_ratio: u32,
+        vision_min_pixels: u32,
+        vision_max_n_token: u32,
+        vision_max_wh_ratio: Option<f64>,
+    ) -> Self {
+        use sglang_processor::dynamo_multimodal::models::deepseek_v41::{
+            DeepseekV41GeometrySpec, DeepseekV41Spec,
+        };
+        use sglang_processor::dynamo_multimodal::registry::ProcessorSpec;
+        Self {
+            feature_shm,
+            pipeline: ProcessorSpec::DeepseekV41(DeepseekV41Spec {
+                image_token_id,
+                geometry: DeepseekV41GeometrySpec {
+                    vision_patch_size,
+                    vision_downsample_ratio,
+                    vision_min_pixels,
+                    vision_max_n_token,
+                    vision_max_wh_ratio,
+                },
+            }),
+            video: None,
+            audio: None,
+        }
+    }
+
+    /// The input kinds the built-in worker serves.
+    #[getter]
+    fn modalities(&self) -> Vec<&'static str> {
+        if self.audio.is_some() {
+            return vec!["audio"];
+        }
+        let mut kinds = vec!["image"];
+        if self.video.is_some() {
+            kinds.push("video");
+        }
+        let pipeline = sglang_processor::MmProcessor::from_spec(self.pipeline.clone(), None);
+        if pipeline.is_ok_and(|pipeline| pipeline.takes_audio()) {
+            kinds.push("audio");
+        }
+        kinds
     }
 }
 
@@ -1615,6 +1755,31 @@ mod tests {
         };
         assert_eq!(sa.bind(), "[::]:30001");
         assert_eq!(ServerArgs::default().bind(), "127.0.0.1:30000");
+    }
+
+    /// Python serves a declared modality the spec lacks on its own path, so the spec
+    /// reports every modality its family takes: Muse Spark Omni's audio among them.
+    #[test]
+    fn mm_spec_reports_each_modality_its_family_takes() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../sglang-processor/tests/fixtures/mm_parity/muse-spark-open-816b-a42b-quark-mxfp4"
+        );
+        let (pipeline, video) = sglang_processor::spec_from_model_dir(
+            sglang_processor::MmDirFamily::MuseSpark,
+            std::path::Path::new(dir),
+            MmResample::Pil.into(),
+        )
+        .unwrap();
+        let muse = MmSpec {
+            feature_shm: false,
+            pipeline,
+            video,
+            audio: None,
+        };
+        assert_eq!(muse.modalities(), ["image", "video", "audio"]);
+        let deepseek = MmSpec::deepseek_v41(false, 129264, 14, 3, 295936, 1024, None);
+        assert_eq!(deepseek.modalities(), ["image"]);
     }
 
     #[test]

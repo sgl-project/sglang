@@ -81,7 +81,7 @@ def encode(image, fmt, **options):
 
 def exif_rotated_jpeg():
     exif = Image.Exif()
-    exif[0x0112] = 6  # Orientation: rotate 90 CW. Python's Qwen path ignores it.
+    exif[0x0112] = 6  # Orientation: rotate 90 CW. SGLang's image loader applies it.
     return encode(Image.fromarray(gradient(64, 48, 7)), "JPEG", quality=90, exif=exif)
 
 

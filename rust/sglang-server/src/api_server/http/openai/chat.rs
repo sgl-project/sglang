@@ -36,7 +36,7 @@ use super::super::auth::DeclaredRoute;
 use super::completions::completion_usage;
 use super::lowered;
 use super::pd_routing::{HintRoute, PDRoutingFields};
-use super::template::{RenderedChat, render_chat};
+use super::template::{RenderedChat, render_chat, render_multimodal_chat};
 use super::tools::{apply_tool_constraint, chat_delta, chat_finish_reason, parse_chat_tool_calls};
 use super::{
     AppState, ChatFormatter, ChatTemplateKwargs, batch_n_error, collect_output,
@@ -48,7 +48,7 @@ use crate::api_server::handlers::CoreCall;
 use crate::message::config::{DefaultSamplingParams, ServerArgs};
 use crate::message::finish_reason::{FinishKind, FinishReason, Matched};
 use crate::message::ids::Rid;
-use crate::message::multimodal::MmItem;
+use crate::message::multimodal::{MediaHints, MmItem};
 use crate::message::request::{GenerateRequest, MmData, max_batch_reqs_per_http_req};
 use crate::message::response::ChunkExtras;
 use crate::message::sampling::SamplingParams;
@@ -145,8 +145,10 @@ async fn chat_completions(
     if request.messages.is_empty() {
         return openai_error(StatusCode::BAD_REQUEST, "messages cannot be empty", false);
     }
-    let (images, videos) = match chat_media(
+    // Dynamo's typed `video_url` keeps only `url` and `detail`; Python reads its hints too.
+    let (mut images, videos) = match chat_media(
         &request.messages,
+        &raw["messages"],
         state.server_args.model_config.is_multimodal,
     ) {
         Ok(media) => media,
@@ -243,7 +245,7 @@ async fn chat_completions(
             return openai_error(StatusCode::INTERNAL_SERVER_ERROR, error.to_string(), false);
         }
     };
-    let (request, rendered) = match prepare_chat_request(&state, raw, request).await {
+    let (request, rendered) = match prepare_chat_request(&state, raw, request, &mut images).await {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -422,9 +424,10 @@ async fn chat_completions(
 /// The chat's images and videos for the multimodal pipeline, each in the
 /// order Python's `process_content_for_template_format` collects them, or why
 /// the request is refused: only a multimodal model takes media, and no audio
-/// or file parts.
+/// or file parts. `raw` is the request's own `messages`, which keep the video hints.
 fn chat_media<T: serde::Serialize>(
     messages: &T,
+    raw: &Value,
     is_multimodal: bool,
 ) -> Result<(Vec<MmItem>, Vec<MmItem>), String> {
     let messages = serde_json::to_value(messages).unwrap_or_default();
@@ -437,18 +440,126 @@ fn chat_media<T: serde::Serialize>(
     if contains_audio_or_file(&messages) {
         return Err("audio and file message content is not supported".into());
     }
-    let source = |urls: Vec<String>| urls.into_iter().map(MmItem::Source).collect();
     let images = sglang_processor::extract_images(&messages)?;
     let videos = sglang_processor::extract_videos(&messages)?;
-    Ok((source(images), source(videos)))
+    let videos = (videos.into_iter())
+        .zip(sglang_processor::video_url_objects(raw))
+        .map(|(url, video_url)| chat_video(url, video_url))
+        .collect::<Result<_, _>>()?;
+    Ok((images.into_iter().map(MmItem::Source).collect(), videos))
 }
 
-/// Render the chat template for an OpenAI request, mapping a missing
-/// formatter or a render failure to the standard 400.
+/// A chat video with the `GLM_MEDIA_CONFIG_KEYS` its `video_url` sets, which Python's
+/// `process_content_for_template_format` copies into the item's `preprocess_kwargs`,
+/// or why `ChatCompletionMessageContentVideoURL` refuses one of them.
+fn chat_video(url: String, video_url: &Value) -> Result<MmItem, String> {
+    let fps = video_hint(video_url, "fps", lax_float)?;
+    let max_frames = video_hint(video_url, "max_frames", lax_int)?;
+    let max_tokens_per_frame = video_hint(video_url, "max_tokens_per_frame", lax_int)?;
+    let max_image_tokens = video_hint(video_url, "max_image_tokens", lax_int)?;
+    if fps.is_none()
+        && max_frames.is_none()
+        && max_tokens_per_frame.is_none()
+        && max_image_tokens.is_none()
+    {
+        return Ok(MmItem::Source(url));
+    }
+    let hints = MediaHints {
+        fps,
+        max_frames,
+        max_tokens_per_frame,
+        max_image_tokens,
+        preprocess: true,
+        ..Default::default()
+    };
+    Ok(MmItem::Ref { url, hints })
+}
+
+/// `video_url[key]` as Python's request model takes it: unset, or a number above 0.
+fn video_hint<T: Default + PartialOrd>(
+    video_url: &Value,
+    key: &str,
+    parse: fn(&Value) -> Option<T>,
+) -> Result<Option<T>, String> {
+    match &video_url[key] {
+        Value::Null => Ok(None),
+        value => (parse(value).filter(|number| *number > T::default()))
+            .map(Some)
+            .ok_or_else(|| format!("video_url `{key}` must be a number greater than 0")),
+    }
+}
+
+/// pydantic's lax finite `float`: a number, a bool, or a string Rust parses, alone
+/// or without the single underscores between its characters.
+fn lax_float(value: &Value) -> Option<f64> {
+    let float = match value {
+        Value::Bool(flag) => f64::from(u8::from(*flag)),
+        Value::Number(number) => number.as_f64()?,
+        Value::String(text) => {
+            // pydantic trims a string only when it has no underscores.
+            (text.trim().parse().ok()).or_else(|| without_underscores(text)?.parse().ok())?
+        }
+        _ => return None,
+    };
+    float.is_finite().then_some(float)
+}
+
+/// pydantic's lax `int`: an integer, a bool, a float without a fraction inside i64,
+/// or a decimal string that may end in `.0`; Python's unbounded ints saturate.
+fn lax_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Bool(flag) => Some(i64::from(*flag)),
+        Value::Number(number) => (number.as_i64())
+            .or_else(|| number.as_u64().map(|_| i64::MAX))
+            .or_else(|| {
+                let float = number.as_f64()?;
+                let whole =
+                    float.fract() == 0.0 && (i64::MIN as f64..i64::MAX as f64).contains(&float);
+                whole.then_some(float as i64)
+            }),
+        Value::String(text) => {
+            let text = text.trim();
+            let text = (text.rsplit_once('.'))
+                .filter(|(_, zeros)| !zeros.is_empty() && zeros.bytes().all(|b| b == b'0'))
+                .map_or(text, |(whole, _)| whole);
+            decimal(text)
+        }
+        _ => None,
+    }
+}
+
+/// pydantic skips leading zeros with any underscores among them, and refuses
+/// more than Python's 4300 int digits.
+fn decimal(text: &str) -> Option<i64> {
+    let (sign, digits) = text.split_at(usize::from(text.starts_with(['+', '-'])));
+    let digits = match digits.strip_prefix('0') {
+        Some(zeros) => match zeros.trim_start_matches(['0', '_']) {
+            "" if zeros.ends_with('_') => return None,
+            "" => "0",
+            rest => rest,
+        },
+        None => digits,
+    };
+    let digits = without_underscores(digits)?;
+    if digits.is_empty() || digits.len() > 4300 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let saturated = if sign == "-" { i64::MIN } else { i64::MAX };
+    Some(format!("{sign}{digits}").parse().unwrap_or(saturated))
+}
+
+fn without_underscores(text: &str) -> Option<String> {
+    let valid = !text.starts_with('_') && !text.ends_with('_') && !text.contains("__");
+    valid.then(|| text.replace('_', ""))
+}
+
+/// Render the chat template for an OpenAI request (on a multimodal server, DeepSeek reorders
+/// `images`), mapping a missing formatter or a render failure to the standard 400.
 pub(super) async fn prepare_chat_request(
     state: &AppState,
     body: Value,
     mut request: CreateChatCompletionRequest,
+    images: &mut Vec<MmItem>,
 ) -> Result<(CreateChatCompletionRequest, RenderedChat), Response> {
     let Some(formatter) = state.chat_formatter.as_ref() else {
         return Err(openai_error(
@@ -457,12 +568,24 @@ pub(super) async fn prepare_chat_request(
             false,
         ));
     };
-    let rendered = prepare_chat_prompt(
-        formatter,
-        body,
-        &mut request,
-        &state.server_args.default_chat_template_kwargs,
-    )
+    let rendered = if state.server_args.model_is_multimodal() {
+        merge_template_stops(&mut request, formatter);
+        render_multimodal_chat(formatter, body, &request, &state.server_args)
+            .map(|(rendered, sources)| {
+                if let Some(sources) = sources {
+                    *images = sources.into_iter().map(MmItem::Source).collect();
+                }
+                rendered
+            })
+            .map_err(|error| format!("chat template render failed: {error}"))
+    } else {
+        prepare_chat_prompt(
+            formatter,
+            body,
+            &mut request,
+            &state.server_args.default_chat_template_kwargs,
+        )
+    }
     .map_err(|message| openai_error(StatusCode::BAD_REQUEST, message, false))?;
     Ok((request, rendered))
 }
@@ -1304,13 +1427,15 @@ mod tests {
 
     use super::super::ChatFormatter;
     use super::super::test_utils::{
-        GEMMA4_MARKED, GEMMA4_STRIPPED, answering_app_state_with, answering_app_state_with_item,
-        answering_app_state_with_request, body_json, chat_submitted, chunk, gemma4_marker_state,
-        gemma4_tool_reply_state, post_json, sse_frames, with_cached_tokens,
+        DEEPSEEK_V41_IMAGE_TOKEN_ID, GEMMA4_MARKED, GEMMA4_STRIPPED, INKLING_VOCAB, VocabTokenizer,
+        answering_app_state_with, answering_app_state_with_item, answering_app_state_with_request,
+        body_json, chat_submitted, chunk, deepseek_v41, gemma4_marker_state,
+        gemma4_tool_reply_state, inkling, muse_spark, post_json, sse_frames, with_cached_tokens,
     };
     use super::{
-        OutputParsing, SamplingDefaults, chat_event_stream, chat_logprobs, chat_media,
-        chat_sampling_params, merge_template_stops, unary_chat,
+        OutputParsing, RenderedChat, SamplingDefaults, chat_event_stream, chat_logprobs,
+        chat_media, chat_sampling_params, chat_video, lax_float, lax_int, merge_template_stops,
+        unary_chat, video_hint,
     };
     use crate::message::config::{DefaultSamplingParams, ServerArgs};
     use crate::message::request::{Request, RequestKind};
@@ -1347,7 +1472,7 @@ mod tests {
                 .map(|item| item.source().unwrap().to_owned())
                 .collect()
         };
-        let (images, videos) = chat_media(&messages, true).unwrap();
+        let (images, videos) = chat_media(&messages, &messages, true).unwrap();
         assert_eq!(
             (urls(images), urls(videos)),
             (
@@ -1355,21 +1480,97 @@ mod tests {
                 vec!["v1".to_owned(), "v2".into()]
             )
         );
-        assert!(chat_media(&messages, false).is_err());
+        assert!(chat_media(&messages, &messages, false).is_err());
         let audio = serde_json::json!([{"role": "user", "content": [
             {"type": "audio_url", "audio_url": {"url": "s"}}
         ]}]);
-        assert!(chat_media(&audio, true).is_err());
+        assert!(chat_media(&audio, &audio, true).is_err());
         let text = serde_json::json!([{"role": "user", "content": "plain"}]);
-        let (images, videos) = chat_media(&text, false).unwrap();
+        let (images, videos) = chat_media(&text, &text, false).unwrap();
         assert!(images.is_empty() && videos.is_empty());
         for part in [
             serde_json::json!({"type": "image_url", "image_url": null, "uuid": "cached"}),
             serde_json::json!({"type": "video_url", "video_url": {}}),
         ] {
             let no_url = serde_json::json!([{"role": "user", "content": [part]}]);
-            assert!(chat_media(&no_url, true).is_err(), "{no_url}");
+            assert!(chat_media(&no_url, &no_url, true).is_err(), "{no_url}");
         }
+    }
+
+    /// What `ChatCompletionMessageContentVideoURL` validates each `fps` and `max_frames`
+    /// form to under pydantic 2.14.4's lax rules; `None` where Python refuses it.
+    #[test]
+    fn video_url_numbers_follow_pydantic() {
+        use serde_json::json;
+        let fps = |value: serde_json::Value| {
+            video_hint(&json!({"fps": value}), "fps", lax_float)
+                .ok()
+                .flatten()
+        };
+        for (json, want) in [
+            (r#"1"#, Some(1.0)),
+            (r#"0"#, None),
+            (r#"-1"#, None),
+            (r#"true"#, Some(1.0)),
+            (r#"false"#, None),
+            (r#"0.5"#, Some(0.5)),
+            (r#""1.5""#, Some(1.5)),
+            (r#"" 2.5 ""#, Some(2.5)),
+            (r#""-1""#, None),
+            (r#""1_000""#, Some(1000.0)),
+            (r#""_1""#, None),
+            (r#""1__0""#, None),
+            (r#""inf""#, None),
+            (r#""nan""#, None),
+            (r#""1e400""#, None),
+            (r#""""#, None),
+            (r#""٣""#, None),
+            (r#"[]"#, None),
+        ] {
+            assert_eq!(fps(serde_json::from_str(json).unwrap()), want, "{json}");
+        }
+        // serde_json reads an integer above u64::MAX as a float, so Rust refuses it as
+        // Python refuses `1e20`; Python takes the integer, and the table leaves it out.
+        let max_frames = |value: serde_json::Value| {
+            video_hint(&json!({"max_frames": value}), "max_frames", lax_int)
+                .ok()
+                .flatten()
+        };
+        for (json, want) in [
+            (r#"1"#, Some(1)),
+            (r#"0"#, None),
+            (r#"-1"#, None),
+            (r#"true"#, Some(1)),
+            (r#"4.0"#, Some(4)),
+            (r#"4.5"#, None),
+            (r#"1e20"#, None),
+            (r#"9223372036854775808"#, Some(i64::MAX)),
+            (r#""1""#, Some(1)),
+            (r#"" 2 ""#, Some(2)),
+            (r#""4.0""#, Some(4)),
+            (r#""4.""#, None),
+            (r#""1e3""#, None),
+            (r#""1_000""#, Some(1000)),
+            (r#""_1""#, None),
+            (r#""0x10""#, None),
+            (r#""99999999999999999999999""#, Some(i64::MAX)),
+            (r#""٣""#, None),
+            (r#"[1]"#, None),
+        ] {
+            assert_eq!(
+                max_frames(serde_json::from_str(json).unwrap()),
+                want,
+                "{json}"
+            );
+        }
+        let digits = |zeros: &str, n: usize| json!(format!("{zeros}1{}", "0".repeat(n - 1)));
+        assert_eq!(max_frames(digits("", 4300)), Some(i64::MAX));
+        assert_eq!(max_frames(digits("", 4301)), None);
+        assert_eq!(max_frames(digits(&"0".repeat(5000), 1)), Some(1));
+        assert_eq!(
+            chat_video("v".into(), &json!({"fps": 0})),
+            Err("video_url `fps` must be a number greater than 0".into())
+        );
     }
 
     /// Python `to_sampling_params` priority: user value > model generation
@@ -1856,31 +2057,6 @@ mod tests {
                 "thinking={thinking}"
             );
         }
-    }
-
-    /// The DeepSeek-V4.1 checkpoint the processor's `openai_parity` fixture
-    /// pins, from the HF cache CI fills; `None` skips the test elsewhere.
-    fn deepseek_v41() -> Option<(ChatFormatter, Tokenizer)> {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../sglang-processor/tests/fixtures/openai_parity/deepseek-v4.1-flash.json"
-        )))
-        .unwrap();
-        let path = sglang_processor::resolve_model_file(
-            fixture["model"].as_str().unwrap(),
-            fixture["revision"].as_str(),
-            "tokenizer.json",
-        );
-        let Some(path) = path else {
-            assert!(
-                std::env::var_os("CI").is_none(),
-                "CI caches the tokenizer: tests/scripts/cache_deepseek_files.sh"
-            );
-            return None;
-        };
-        let json = std::fs::read_to_string(&path).unwrap();
-        let formatter = ChatFormatter::deepseek_v4(true, Some(&json)).unwrap();
-        Some((formatter, Tokenizer::from_file(&path).unwrap()))
     }
 
     /// The engine's last chunk for `rid`: `text`'s ids, ended by `finish`.
@@ -2427,5 +2603,157 @@ mod tests {
             "<think>a</think>b<think>c",
             false
         ));
+    }
+
+    const A: &str = "data:image/png;base64,QQ==";
+    const B: &str = "data:image/png;base64,Qg==";
+
+    fn image(url: &str) -> serde_json::Value {
+        serde_json::json!({"type": "image_url", "image_url": {"url": url}})
+    }
+
+    /// "look", image A, "and", image B.
+    fn look_and() -> serde_json::Value {
+        serde_json::json!([
+            {"type": "text", "text": "look"},
+            image(A),
+            {"type": "text", "text": "and"},
+            image(B),
+        ])
+    }
+
+    /// Post `content` as a user message to a multimodal server of `model_type`:
+    /// the images, videos and prompt the MM worker gets.
+    async fn media_chat(
+        formatter: ChatFormatter,
+        model_type: Option<&str>,
+        content: serde_json::Value,
+    ) -> (
+        Vec<crate::message::multimodal::MmItem>,
+        Vec<crate::message::multimodal::MmItem>,
+        RenderedChat,
+    ) {
+        let mut args = ServerArgs {
+            served_model_name: "model".into(),
+            ..Default::default()
+        };
+        args.model_config.is_multimodal = true;
+        args.model_config.model_type = model_type.map(Into::into);
+        let got = Arc::new(std::sync::Mutex::new(None));
+        let answer = {
+            let got = got.clone();
+            move |request: &Request| {
+                let RequestKind::Generate(generate) = &request.kind else {
+                    panic!("expected generation");
+                };
+                let mm = generate.mm.as_ref().expect("the chat's media");
+                let chat = generate.chat_prompt.as_deref().unwrap().clone();
+                *got.lock().unwrap() = Some((mm.image_data.clone(), mm.video_data.clone(), chat));
+                chunk(request.rid.as_str(), "ok", true)
+            }
+        };
+        let state = answering_app_state_with_request(Arc::new(args), formatter, None, answer);
+        let body = serde_json::json!({
+            "model": "model",
+            "messages": [{"role": "user", "content": content}],
+        });
+        let app = super::super::routes().with_state(state);
+        let response = post_json(app, "/v1/chat/completions", body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        got.lock()
+            .unwrap()
+            .take()
+            .expect("the request reached the MM worker")
+    }
+
+    fn sources(urls: &[&str]) -> Vec<crate::message::multimodal::MmItem> {
+        (urls.iter())
+            .map(|url| crate::message::multimodal::MmItem::Source(url.to_string()))
+            .collect()
+    }
+
+    /// A DeepSeek-V4.1 image chat on a multimodal server renders through recipe, as Python's
+    /// does: one image token per image for the MM worker to expand, in recipe's image order.
+    #[tokio::test]
+    async fn deepseek_image_chat_reaches_the_mm_worker_on_a_multimodal_server() {
+        let Some((formatter, tokenizer)) = deepseek_v41() else {
+            return;
+        };
+        let (images, _, chat) = media_chat(formatter, None, look_and()).await;
+        assert_eq!(images, sources(&[A, B]));
+        let prompt = "<｜begin▁of▁sentence｜><｜User｜>look\n\n<｜deepseek_image｜>\n\nand\n\n\
+            <｜deepseek_image｜><｜Assistant｜></think>";
+        assert_eq!(chat.prompt.as_str(), prompt);
+        let ids = chat.ids.as_ref().unwrap();
+        assert_eq!(*ids, tokenizer.encode(prompt).unwrap().token_ids());
+        let placeholders = ids.iter().filter(|&&id| id == DEEPSEEK_V41_IMAGE_TOKEN_ID);
+        assert_eq!(placeholders.count(), 2);
+    }
+
+    /// An Inkling image chat encodes to Python's `render_inkling_messages` ids,
+    /// with the -101 after each image's `<|content_image|>`; a user's literal
+    /// `<|content_image|>` encodes to its own id.
+    #[tokio::test]
+    async fn inkling_image_chat_places_a_placeholder_after_each_image() {
+        let mut content = look_and();
+        content[0]["text"] = "look<|content_image|>".into();
+        let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
+        assert_eq!(images, sources(&[A, B]));
+        let ids = [
+            200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200004, 9001,
+            200005, 200010, 200000, 200005, -101, 200010, 200000, 200004, 427, 200010, 200000,
+            200005, -101, 200010,
+        ];
+        assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
+    }
+
+    /// Python's `process_content_for_template_format` copies a `video_url`'s set
+    /// `GLM_MEDIA_CONFIG_KEYS` into `preprocess_kwargs`, as its request model coerced
+    /// them, and drops its other keys, a `file` key among them.
+    #[tokio::test]
+    async fn chat_video_carries_glm_keys_as_preprocess_hints() {
+        const V: &str = "data:video/mp4;base64,QQ==";
+        let content = serde_json::json!([{"type": "video_url", "video_url": {
+            "url": V, "fps": "1", "max_frames": 4.0, "max_image_tokens": 64, "num_frames": 3,
+            "file": {},
+        }}]);
+        let (_, videos, _) = media_chat(muse_spark(), None, content).await;
+        let hints = crate::MediaHints {
+            fps: Some(1.0),
+            max_frames: Some(4),
+            max_image_tokens: Some(64),
+            preprocess: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            videos,
+            [crate::MmItem::Ref {
+                url: V.into(),
+                hints
+            }]
+        );
+    }
+
+    /// Text that spells a fixed marker stays text beside an Inkling image.
+    #[tokio::test]
+    async fn inkling_marker_text_stays_text() {
+        let content = serde_json::json!([
+            {"type": "text", "text": "\u{0}image\u{0}"},
+            image(A),
+        ]);
+        let (images, _, chat) = media_chat(inkling(), Some("inkling_mm_model"), content).await;
+        assert_eq!(images, sources(&[A]));
+        let segments: Vec<&str> = (chat.prompt.segments().unwrap().iter())
+            .map(|segment| segment.text.as_str())
+            .collect();
+        assert_eq!(
+            segments,
+            [
+                "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>\
+                 <|message_user|><|content_text|>\u{0}image\u{0}<|end_message|>\
+                 <|message_user|><|content_image|>",
+                "<|end_message|>",
+            ]
+        );
     }
 }

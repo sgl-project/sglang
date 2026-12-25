@@ -128,11 +128,7 @@ fn vlm_warmup(
                     }],
                 }))
                 .map_err(|e| e.to_string())?;
-                openai::render_chat_prompt(
-                    formatter,
-                    &request,
-                    &server_args.default_chat_template_kwargs,
-                )
+                openai::render_warmup_chat(formatter, &request, server_args)
             })
             .map(|rendered| VlmWarmupPrompt::Rendered(Box::new(rendered))),
     };
@@ -656,5 +652,28 @@ mod tests {
             warmup.await.unwrap();
             assert!(core.is_ready(), "{case}");
         }
+    }
+
+    /// An Inkling VLM warms up with Python's ids, the -101 after its image's `<|content_image|>`.
+    #[test]
+    fn inkling_vlm_warmup_renders_its_image() {
+        use super::openai::test_utils::{INKLING_VOCAB, VocabTokenizer, inkling};
+        let mut server_args = ServerArgs {
+            vlm_warmup_image_base64: Some("UE5H".into()),
+            ..Default::default()
+        };
+        server_args.model_config.model_type = Some("inkling_mm_model".into());
+        let Some(Ok(VlmWarmup {
+            prompt: VlmWarmupPrompt::Rendered(chat),
+            ..
+        })) = vlm_warmup(&server_args, Some(&inkling()))
+        else {
+            panic!("the warmup message must render");
+        };
+        let ids = [
+            200002, 200004, 133850, 6942, 3211, 25, 220, 15, 13, 24, 200010, 200000, 200005, -101,
+            200010, 200000, 200004, 61443, 290, 3621, 13, 200010,
+        ];
+        assert_eq!(chat.encode(&VocabTokenizer(INKLING_VOCAB)).unwrap(), ids);
     }
 }

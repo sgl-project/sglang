@@ -1,0 +1,12 @@
+{
+  "model_type": "inkling_mm_model",
+  "vision_config": {
+    "vision_encoder_type": "hmlp",
+    "decoder_dmodel": 4096,
+    "patch_size": 40,
+    "temporal_patch_size": 2,
+    "n_channels": 3,
+    "n_layers": 4,
+    "use_vision_norm": true
+  }
+}
