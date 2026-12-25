@@ -51,6 +51,11 @@ from sglang.srt.utils import is_gfx95_supported
 
 _IS_GFX95 = is_gfx95_supported()
 
+# gfx950, Qwen3.5/3.8 MTP shape: from this many (request, value head) pairs one
+# program covers all of V, below it two 64-wide programs do. Set from MI355X
+# (256 CUs) timings.
+_GFX95_MTP_FULL_V_MIN_PROGRAMS = 768
+
 
 # The bit-identical tiled compact commit, for the shapes it supports.
 _TILED_COMMIT_BV = 32
@@ -1517,8 +1522,8 @@ def gdn_replayssm_spec_decode(
         and v.shape[-1] == 128
     ):
         num_stages = 1
-        if batch_size * v.shape[-2] >= 768:
-            block_v = 128
+        if batch_size * v.shape[-2] >= _GFX95_MTP_FULL_V_MIN_PROGRAMS:
+            block_v = v.shape[-1]
 
     if launch_mode in ("both", "flush"):
         # Must precede the flush-output launch: it reads the folded checkpoint.
