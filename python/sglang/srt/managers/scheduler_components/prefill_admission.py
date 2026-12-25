@@ -788,13 +788,14 @@ class PrefillAdder:
             # take it unaligned to make progress.
 
         # A mid-chunk rank prefills this pass regardless of the delayer
-        # verdict, so report prefillable=True and ignore the result.
+        # verdict. Allow peers to piggyback on this mandatory EXTEND step.
         if self.prefill_delayer_single_pass is not None:
             self.prefill_delayer_single_pass.negotiate_should_allow_prefill(
                 local_prefillable=True,
                 running_batch=self.running_batch.batch_size(),
                 max_prefill_bs=self.max_prefill_bs,
                 max_running_requests=self.max_running_requests,
+                local_force_extend=True,
                 waiting_queue_len=self.waiting_queue_len,
             )
 
