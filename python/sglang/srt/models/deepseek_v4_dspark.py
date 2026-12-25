@@ -245,7 +245,8 @@ class DSparkAttention(MqaAttentionBase):
             and hidden_states.shape[0] <= self._multi_stream_bs_limit
         )
 
-        local_q_heads = getattr(attn_backend, "supports_unpadded_dsv41_q", False) or (
+        kernel_num_heads = self._kernel_num_heads(hidden_states.shape[0], attn_backend)
+        local_q_heads = kernel_num_heads == self.n_local_heads or (
             _is_hip and not hip_attention_needs_head_pad()
         )
         q_padded: Optional[torch.Tensor] = None
@@ -260,9 +261,9 @@ class DSparkAttention(MqaAttentionBase):
                 dtype=torch.float8_e4m3fn,
                 device=hidden_states.device,
             )
-        elif self.n_local_heads < _PAD_NUM_HEADS and not local_q_heads:
-            q_padded = hidden_states.new_empty(
-                hidden_states.shape[0], _PAD_NUM_HEADS, self.head_dim
+        elif not local_q_heads:
+            q_padded = hidden_states.new_zeros(
+                hidden_states.shape[0], kernel_num_heads, self.head_dim
             )
             q_out = q_padded[:, : self.n_local_heads, :]
 
