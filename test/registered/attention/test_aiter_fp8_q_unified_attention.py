@@ -135,47 +135,23 @@ class TestAiterFP8QUnifiedAttention(CustomTestCase):
         return backend, layer, forward_batch, q
 
     def _make_prefill_case(self):
-        kv_cache_dtype = fp8_dtype
+        # Reuse the decode fixture's FP8-KV backend and layer; prefill needs a
+        # longer paged KV and its own extend batch.
+        backend, layer, _, _ = self._make_backend_case("unified")
         batch, num_q_heads, num_kv_heads, head_dim = 2, 2, 1, 8
         query_lens = torch.tensor([2, 3], dtype=torch.int32, device="cuda")
         seq_lens = torch.tensor([4, 6], dtype=torch.int32, device="cuda")
-        scale = torch.tensor([0.02], dtype=torch.float32, device="cuda")
         k_cache = torch.zeros(
             12,
             1,
             num_kv_heads,
             head_dim,
-            dtype=kv_cache_dtype,
+            dtype=fp8_dtype,
             device="cuda",
         )
-        v_cache = torch.zeros_like(k_cache)
-
-        backend = object.__new__(AiterAttnBackend)
-        backend.kv_cache_dtype = kv_cache_dtype
-        backend.input_dtype = torch.bfloat16
-        backend.page_size = 1
-        backend.q_scale = torch.ones(1, dtype=torch.float32, device="cuda")
-        backend.k_scale = scale
-        backend.use_sliding_window_kv_pool = False
-        backend.muse_reuse_extend_metadata = False
-        backend.muse_extend_fp8_q = False
-        backend.muse_extend_gluon = False
-        backend.muse_unified_attention_kwargs = {}
-        backend.token_to_kv_pool = _FakeKVPool(k_cache, v_cache)
+        backend.token_to_kv_pool = _FakeKVPool(k_cache, torch.zeros_like(k_cache))
         backend.forward_metadata = SimpleNamespace(max_q_len=3)
 
-        layer = SimpleNamespace(
-            layer_id=0,
-            tp_q_head_num=num_q_heads,
-            tp_k_head_num=num_kv_heads,
-            tp_v_head_num=num_kv_heads,
-            qk_head_dim=head_dim,
-            v_head_dim=head_dim,
-            k_scale=scale,
-            sliding_window_size=-1,
-            scaling=head_dim**-0.5,
-            logit_cap=0.0,
-        )
         forward_batch = SimpleNamespace(
             batch_size=batch,
             seq_lens=seq_lens,
