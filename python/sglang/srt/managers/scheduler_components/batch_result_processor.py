@@ -17,6 +17,10 @@ from typing import (
 import numpy as np
 import torch
 
+from sglang.srt.constrained.base_grammar_backend import (
+    BaseGrammarObject,
+    sync_matcher_failures,
+)
 from sglang.srt.disaggregation.mode import (
     DisaggregationMode,
     current_disaggregation_mode,
@@ -565,6 +569,18 @@ class SchedulerBatchResultProcessor:
             materialize_typed_customized_info(logits_output)
 
             self._validate_pp_skip_output_comm(batch, result, still_in_batch_rows)
+            # Without an overlap barrier prefill normally accepts after commit.
+            if (
+                batch.has_grammar
+                and result.output_ids is None
+                and not batch.is_prefill_only
+                and any(
+                    isinstance(req.grammar, BaseGrammarObject)
+                    and req.grammar.work_groups is not None
+                    for req in batch.reqs
+                )
+            ):
+                self.resolve_output_ids(result, batch)
 
             hidden_state_offset = 0
             prefill_hidden_capture_mode = self._get_prefill_hidden_capture_mode(
@@ -1230,6 +1246,14 @@ class SchedulerBatchResultProcessor:
 
         output_ids = []
         grammar_rejected_rows = [False] * len(batch.reqs)
+        limited = {}
+        if batch.has_grammar:
+            limited = {
+                i: req.to_finish
+                for i, req in enumerate(batch.reqs)
+                if isinstance(req.grammar, BaseGrammarObject)
+                and req.grammar.work_groups is not None
+            }
         if batch.forward_mode.is_decode():
             if batch.spec_algorithm.is_none():
                 accept_lens = [1] * len(batch.reqs)
@@ -1262,6 +1286,29 @@ class SchedulerBatchResultProcessor:
                     output_ids.append([])
                 else:
                     output_ids.append([next_token_ids[i]])
+        if limited:
+            # Vote before publishing or caching any provisional output. A peer
+            # may have rejected our padding token, or accepted it as valid.
+            sync_matcher_failures([req.grammar for req in batch.reqs])
+            for i, pending in limited.items():
+                req = batch.reqs[i]
+                if not still_in_batch_rows[i] or not req.grammar.work_exhausted:
+                    continue
+                output_ids[i] = []
+                grammar_rejected_rows[i] = True
+                reason = (
+                    pending
+                    if isinstance(pending, FINISH_ABORT)
+                    else FINISH_ABORT(
+                        "Grammar matcher work limit exceeded.", HTTPStatus.BAD_REQUEST
+                    )
+                )
+                req.request_finish(reason)
+                if (
+                    not batch.forward_mode.is_decode()
+                    and req.discard_output_reason is None
+                ):
+                    req.request_discard(reason)
         result.output_ids = output_ids
         result.grammar_rejected_rows = grammar_rejected_rows
         return output_ids
