@@ -783,7 +783,6 @@ class TboForwardBatchPreparer:
             "orig_seq_lens",  # only used by qwen-1m, thus not care
             "return_pooled_hidden_states",
             "reuse_dsa_topk_indices",  # forward-level flag, inherited by both child batches
-            "verify_route",  # forward-level, inherited by both child batches
         ]:
             output_dict[key] = getattr(batch, key)
 
@@ -858,6 +857,11 @@ class TboForwardBatchPreparer:
                 token_ids_logprobs=None,
                 extend_input_logprob_token_ids_gpu=None,
                 next_token_logits_buffer=None,
+                # The parent initializes recurrent state once before the children run.
+                mamba_cow_rows=(),
+                mamba_cow_src_indices=None,
+                mamba_cow_dst_indices=None,
+                mamba_clear_indices=None,
                 # The aux packer runs in the parent model forward, not per child.
                 aux_hidden_states_buffer=None,
                 # A one-request batch's bound; a split batch has none to give.

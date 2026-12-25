@@ -1,4 +1,5 @@
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
 
 #include <algorithm>
 #include <cmath>
@@ -249,6 +250,9 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
   const int64_t num_tokens = input_sizes[0];
   const int64_t hidden_dim = input_sizes[1];
   TORCH_CHECK(hidden_dim % 4 == 0, "Hidden dimension must be divisible by 4, but got ", hidden_dim);
+  if (num_tokens == 0 || hidden_dim == 0) {
+    return;
+  }
 
   cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   const int sm_count = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
@@ -326,4 +330,5 @@ void sgl_per_token_quant_fp8(torch::Tensor input, torch::Tensor output_q, torch:
     }
     return true;
   });
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

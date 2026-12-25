@@ -11,6 +11,7 @@ import shutil
 import uuid
 from typing import TYPE_CHECKING, List, Tuple
 
+import msgspec
 import torch
 
 from sglang.kernels.jit.utils.arch import (
@@ -24,6 +25,9 @@ from sglang.kernels.jit.utils.compile.paths import (
     DEFAULT_CFLAGS,
     DEFAULT_INCLUDE,
     DEFAULT_LDFLAGS,
+)
+from sglang.kernels.jit.utils.compile.sail_flags import (
+    filter_hgcc_flags as _filter_hgcc_flags,
 )
 from sglang.kernels.jit.utils.compile.sailify import convert_cuda_sources
 from sglang.kernels.jit.utils.compile.spec import BuildSpec, resolve_sources
@@ -148,7 +152,7 @@ def load_jit(
         resolved_cuda = list(resolve_sources(cuda_files))
         converted, sailify_flags = convert_cuda_sources(resolved_cuda, includes)
         cuda_files = converted  # absolute paths pass through resolve_sources below
-        extra_cuda_cflags = _filter_hgcc_cuda_flags(extra_cuda_cflags) + sailify_flags
+        extra_cuda_cflags = _filter_hgcc_flags(extra_cuda_cflags) + sailify_flags
 
     module_args = tuple(str(arg) for arg in args)
     compile_arch = resolve_compile_arch(cuda_arch_policy, module_args[0])
@@ -159,12 +163,20 @@ def load_jit(
         cpp_wrappers=tuple(cpp_wrappers or ()),
         cuda_wrappers=tuple(cuda_wrappers or ()),
         cflags=tuple(DEFAULT_CFLAGS + (extra_cflags or [])),
-        cuda_cflags=tuple(get_default_target_flags(compile_arch) + extra_cuda_cflags),
+        cuda_cflags=tuple(extra_cuda_cflags),
         ldflags=tuple(DEFAULT_LDFLAGS + (extra_ldflags or [])),
         include_paths=tuple(includes),
         header_only=header_only,
         cuda_units=tuple(tuple(unit) for unit in cuda_units or ()),
         compile_arch=compile_arch,
+    )
+    # On HIP the default flags probe the GPU, which only a module hipcc compiles needs.
+    with_device = spec.has_device_code
+    default_cuda_cflags = get_default_target_flags(
+        compile_arch, with_device=with_device
+    )
+    spec = msgspec.structs.replace(
+        spec, cuda_cflags=tuple(default_cuda_cflags) + spec.cuda_cflags
     )
 
     # Generated once and threaded through: the cache key is taken over this
@@ -173,7 +185,10 @@ def load_jit(
 
     build_key = cache.compute_build_key(spec, build_file=build_file)
     scope = cache.build_key_dir(
-        module_name=spec.module_name, build_key=build_key, arch=spec.compile_arch
+        module_name=spec.module_name,
+        build_key=build_key,
+        arch=spec.compile_arch,
+        with_device=with_device,
     )
 
     prebuilt = _find_prebuilt(spec=spec, scope=scope)
@@ -255,37 +270,6 @@ def _find_prebuilt(*, spec: BuildSpec, scope: pathlib.Path) -> pathlib.Path | No
     if envs.SGLANG_JIT_FORCE_RECOMPILE.get():
         return None
     return cache.find_prebuilt(scope=scope, module_name=spec.module_name)
-
-
-# Verified against hgcc 2.2: it is an nvcc-style driver and accepts
-# -Xcompiler, --use_fast_math, --expt-relaxed-constexpr and
-# --expt-extended-lambda; the genuinely unsupported options are the
-# nvcc-specific code-generation and ptxas ones below.
-_HGCC_DROP_WITH_ARG = frozenset({"-Xptxas"})
-_HGCC_DROP_PREFIX = ("-gencode", "--generate-code")
-
-
-def _filter_hgcc_cuda_flags(flags: List[str]) -> List[str]:
-    """Drop nvcc-only flags hgcc would not understand; keep everything else."""
-    kept: List[str] = []
-    dropped: List[str] = []
-    skip_next = False
-    for flag in flags:
-        if skip_next:
-            skip_next = False
-            dropped.append(flag)
-            continue
-        if flag in _HGCC_DROP_WITH_ARG:
-            skip_next = True
-            dropped.append(flag)
-            continue
-        if flag.startswith(_HGCC_DROP_PREFIX):
-            dropped.append(flag)
-            continue
-        kept.append(flag)
-    if dropped:
-        logger.warning("Dropping nvcc-only flags hgcc does not accept: %s", dropped)
-    return kept
 
 
 @contextlib.contextmanager

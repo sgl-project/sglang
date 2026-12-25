@@ -8,8 +8,11 @@ import http.server
 import io
 import ipaddress
 import os
+import select
+import socket
 import ssl
 import subprocess
+import tempfile
 import threading
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -282,6 +285,8 @@ def test_input_storage_modes_admit_identical_bytes(
 ):
     from PIL import Image
 
+    from sglang.srt.multimodal.media_budget import media_budget
+
     buffer = io.BytesIO()
     Image.new("RGB", (4, 4), "navy").save(buffer, format="PNG")
     data = buffer.getvalue()
@@ -310,6 +315,14 @@ def test_input_storage_modes_admit_identical_bytes(
         assert path.read_bytes() == data
         with Image.open(path) as decoded:
             assert decoded.getpixel((0, 0)) == (0, 0, 128)
+        with media_budget(2 * len(data) - 1):
+            upload = UploadFile(io.BytesIO(data), filename="first.png")
+            asyncio.run(utils.save_image_to_path(upload, str(Path(root) / "first.png")))
+            with pytest.raises(Exception, match="budget|download"):
+                asyncio.run(
+                    utils.save_image_to_path(source, str(Path(root) / "second"))
+                )
+            assert not list(Path(root).glob("second*"))
     assert path.exists() is persistent
 
 
@@ -577,6 +590,99 @@ def test_invalid_output_quality_is_a_400_not_a_500(monkeypatch):
         utils.build_sampling_params("request", output_quality="bogus")
     assert exc_info.value.status_code == 400
     assert "output_quality" in exc_info.value.detail
+
+
+def _build_sampling_params_with_captured_kwargs(monkeypatch, server_args):
+    """Patch build_sampling_params to capture (not construct) its kwargs."""
+    captured = {}
+    monkeypatch.setattr(utils, "get_global_server_args", lambda: server_args)
+    monkeypatch.setattr(
+        SamplingParams,
+        "from_user_sampling_params_args",
+        lambda **kw: captured.update(kw) or SimpleNamespace(),
+    )
+    return captured
+
+
+def test_build_sampling_params_rejects_perf_dump_path_outside_output_root(
+    monkeypatch, tmp_path
+):
+    """Regression test for sglang#51555: perf_dump_path reaches code that
+    creates directories and atomically overwrites files, so a client must
+    not point it outside the operator-configured output root."""
+    captured = _build_sampling_params_with_captured_kwargs(
+        monkeypatch,
+        SimpleNamespace(model_path="m", output_path=str(tmp_path)),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        utils.build_sampling_params(
+            "request", prompt="p", perf_dump_path=str(tmp_path.parent / "evil.json")
+        )
+    assert exc_info.value.status_code == 400
+    assert "perf_dump_path" in exc_info.value.detail
+
+    utils.build_sampling_params(
+        "request", prompt="p", perf_dump_path=str(tmp_path / "report.json")
+    )
+    assert captured["perf_dump_path"] == str(tmp_path / "report.json")
+
+
+def test_build_sampling_params_rejects_output_path_traversal(monkeypatch, tmp_path):
+    captured = _build_sampling_params_with_captured_kwargs(
+        monkeypatch,
+        SimpleNamespace(model_path="m", output_path=str(tmp_path)),
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        utils.build_sampling_params(
+            "request", prompt="p", output_path=str(tmp_path / ".." / "evil")
+        )
+    assert exc_info.value.status_code == 400
+    assert "output_path" in exc_info.value.detail
+
+    utils.build_sampling_params(
+        "request", prompt="p", output_path=str(tmp_path / "sub")
+    )
+    assert captured["output_path"] == str(tmp_path / "sub")
+
+
+def test_build_sampling_params_rejects_traversal_output_file_name(
+    monkeypatch, tmp_path
+):
+    captured = _build_sampling_params_with_captured_kwargs(
+        monkeypatch,
+        SimpleNamespace(model_path="m", output_path=str(tmp_path)),
+    )
+    # output_file_name is joined onto output_path, so a ".." in it would
+    # escape even a contained output_path.
+    for bad_name in ("../evil.mp4", "..\\evil.mp4", "..", "sub/evil.mp4"):
+        with pytest.raises(HTTPException) as exc_info:
+            utils.build_sampling_params(
+                "request", prompt="p", output_file_name=bad_name
+            )
+        assert exc_info.value.status_code == 400
+        assert "output_file_name" in exc_info.value.detail
+
+    utils.build_sampling_params("request", prompt="p", output_file_name="clip.mp4")
+    assert captured["output_file_name"] == "clip.mp4"
+
+
+def test_build_sampling_params_falls_back_to_tempdir_when_output_disabled(
+    monkeypatch,
+):
+    """With no operator-configured output root, only the system temp dir
+    (where the server itself generates temporary output dirs) is allowed."""
+    captured = _build_sampling_params_with_captured_kwargs(
+        monkeypatch, SimpleNamespace(model_path="m")
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        utils.build_sampling_params(
+            "request", prompt="p", perf_dump_path="/var/lib/sglang/evil.json"
+        )
+    assert exc_info.value.status_code == 400
+
+    in_tmp = os.path.join(tempfile.gettempdir(), "report.json")
+    utils.build_sampling_params("request", prompt="p", perf_dump_path=in_tmp)
+    assert captured["perf_dump_path"] == in_tmp
 
 
 @pytest.mark.parametrize(
@@ -904,7 +1010,7 @@ def test_upscaler_uses_bounded_cache(monkeypatch):
 
 
 def test_rife_uses_bounded_cache(monkeypatch):
-    import sglang.multimodal_gen.runtime.utils.hf_diffusers_utils as hf
+    import sglang.multimodal_gen.runtime.loader.weights.hub as hf
 
     class FakeModel:
         def __init__(self):
@@ -1001,6 +1107,22 @@ def test_pinned_https_preserves_original_sni_host_and_redirect_policy(
     )
     port = server.server_port
     url = f"https://one.media.test:{port}/first"
+    targets = []
+
+    class Proxy(Handler):
+        def do_CONNECT(self):
+            targets.append(self.path)
+            with socket.create_connection(server.server_address, timeout=5) as origin:
+                self.send_response_only(200)
+                self.end_headers()
+                peers = {self.connection: origin, origin: self.connection}
+                while readable := select.select(list(peers), [], [], 5)[0]:
+                    for source in readable:
+                        data = source.recv(65536)
+                        if not data:
+                            return
+                        peers[source].sendall(data)
+
     try:
         assert media_io.get_image_bytes(url) == body
         saved = asyncio.run(utils._save_url_image_to_path(url, str(tmp_path / "saved")))
@@ -1013,10 +1135,24 @@ def test_pinned_https_preserves_original_sni_host_and_redirect_policy(
             media_io.get_image_bytes(f"https://other.media.test:{port}/image.png")
         monkeypatch.setenv("no_proxy", "")
         monkeypatch.setenv("NO_PROXY", "")
-        monkeypatch.setenv("https_proxy", "http://proxy.media.test:3000")
+        with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy) as proxy:
+            proxy_thread = threading.Thread(target=proxy.serve_forever, daemon=True)
+            proxy_thread.start()
+            try:
+                monkeypatch.setenv(
+                    "https_proxy", f"http://127.0.0.1:{proxy.server_port}"
+                )
+                assert media_io.get_image_bytes(url) == body
+            finally:
+                proxy.shutdown()
+                proxy_thread.join()
+        assert targets == [f"127.0.0.1:{port}"] * 2
+        assert seen[-2:] == [f"one.media.test:{port}", f"two.media.test:{port}"]
+        assert names[-2:] == ["one.media.test", "two.media.test"]
+        monkeypatch.setenv("https_proxy", "socks5://proxy.media.test:3000")
         with pytest.raises(ValueError, match="direct route"):
             media_io.get_image_bytes(url)
-        assert len(seen) == 4
+        assert len(seen) == 6
     finally:
         media_io.configure_media_url_security(*previous)
         server.shutdown()

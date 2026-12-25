@@ -10,7 +10,7 @@ import inspect
 import math
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
 from enum import Enum
@@ -24,6 +24,7 @@ from sglang.kernels.ops.diffusion import (
     FLUX2_NVFP4_SWIGLU_QUANT,
     FUSED_GATE_RMSNORM,
     FUSED_LINEAR_GELU,
+    FUSED_LINEAR_SWIGLU,
     FUSED_LN_MODULATE,
     HELIOS_GATED_RESIDUAL,
     HUNYUAN_QKNORM,
@@ -36,10 +37,17 @@ from sglang.kernels.ops.diffusion import (
     QWEN_IMAGE_ADDED_QKV,
     SANA_VIDEO2_SOFTMAX_ATTENTION,
     SANA_VIDEO_LINEAR_ATTENTION,
+    VIDU_S3_FUSED_OPS,
+    VIDU_S3_REFINER_SAGE_ATTENTION,
     WAN_ROCM_FLYDSL_NORM_SCALE_SHIFT,
     QualityGatedFusion,
 )
 from sglang.multimodal_gen import envs
+from sglang.multimodal_gen.configs.cfg_policy import (
+    CFGPolicy,
+    _unwrap,
+    _wrap,
+)
 from sglang.multimodal_gen.configs.pipeline_configs.base import STA_Mode
 from sglang.multimodal_gen.configs.pipeline_configs.flux import (
     Flux2PipelineConfig,
@@ -49,10 +57,14 @@ from sglang.multimodal_gen.configs.pipeline_configs.zimage import ZImagePipeline
 from sglang.multimodal_gen.configs.sample.sampling_params import (
     quality_allows,
     resolve_skip_softmax_params,
+    resolve_step_precision,
 )
 from sglang.multimodal_gen.configs.task_type import ModelTaskType, get_request_task_type
 from sglang.multimodal_gen.runtime.breakable_cuda_graph import (
     prompt_padding as bcg_utils,
+)
+from sglang.multimodal_gen.runtime.breakable_cuda_graph.runner import (
+    in_warmup_forward,
 )
 from sglang.multimodal_gen.runtime.cache.cache_dit_integration import (
     CacheDitConfig,
@@ -75,21 +87,19 @@ from sglang.multimodal_gen.runtime.distributed import (
     get_world_size,
     model_parallel_is_initialized,
 )
-from sglang.multimodal_gen.runtime.distributed.cfg_parallel_utils import (
-    run_cfg_parallel,
-    run_two_branch_cfg_parallel,
-)
-from sglang.multimodal_gen.runtime.distributed.cfg_policy import (
-    CFGPolicy,
-    _unwrap,
-    _wrap,
-)
 from sglang.multimodal_gen.runtime.distributed.communication_op import (
     sequence_model_parallel_all_gather,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
     world_group_is_initialized,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.cfg import (
+    run_cfg_parallel,
+    run_two_branch_cfg_parallel,
+)
+from sglang.multimodal_gen.runtime.distributed.parallelism.pipeline import (
+    overlap_stage_outputs,
 )
 from sglang.multimodal_gen.runtime.layers.attention import layer as attention_layer
 from sglang.multimodal_gen.runtime.layers.attention.backends.skip_softmax import (
@@ -108,6 +118,10 @@ from sglang.multimodal_gen.runtime.layers.attention.STA_configuration import (
     configure_sta,
     save_mask_search_results,
 )
+from sglang.multimodal_gen.runtime.layers.quantization.step_precision import (
+    install_step_precision_linears,
+    set_high_precision_linear,
+)
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     DENOISING_LOOP_STATE,
     set_forward_context,
@@ -115,17 +129,26 @@ from sglang.multimodal_gen.runtime.managers.forward_context import (
 from sglang.multimodal_gen.runtime.managers.memory_managers.component_manager import (
     ComponentUse,
 )
-from sglang.multimodal_gen.runtime.managers.memory_managers.component_residency_strategies import (
-    is_fsdp_managed_module,
-)
-from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise.mixin import (
     LayerwiseOffloadableModuleMixin,
     is_layerwise_offloaded_module,
     streams_layers_every_forward,
 )
+from sglang.multimodal_gen.runtime.managers.memory_managers.residency.strategies import (
+    is_fsdp_managed_module,
+)
+from sglang.multimodal_gen.runtime.observability.nvtx_pytorch_hooks import (
+    maybe_nvtx_range,
+)
+from sglang.multimodal_gen.runtime.observability.perf_logger import StageProfiler
+from sglang.multimodal_gen.runtime.observability.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.pipelines_core.component_loading import (
     load_transformer_if_needed,
     register_loaded_transformer,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.preview import (
+    LatentPreviewer,
+    flow_denoised_estimate,
 )
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
 from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
@@ -156,8 +179,6 @@ from sglang.multimodal_gen.runtime.post_training.rollout_hooks import (
 )
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang.multimodal_gen.runtime.utils.nvtx_pytorch_hooks import maybe_nvtx_range
-from sglang.multimodal_gen.runtime.utils.perf_logger import StageProfiler
 from sglang.multimodal_gen.runtime.utils.precision import (
     autocast_context as precision_autocast_context,
 )
@@ -167,7 +188,6 @@ from sglang.multimodal_gen.runtime.utils.precision import (
 from sglang.multimodal_gen.runtime.utils.precision import (
     resolve_precision,
 )
-from sglang.multimodal_gen.runtime.utils.profiler import SGLDiffusionProfiler
 from sglang.multimodal_gen.runtime.utils.torch_compile import (
     CompiledModuleRegistry,
     apply_inductor_config,
@@ -189,6 +209,7 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     # quantizes FC2's input before the reference BF16 intermediate exists
     ("high", FLUX2_NVFP4_SWIGLU_QUANT),
     ("lossless", FUSED_LINEAR_GELU),
+    ("lossless", FUSED_LINEAR_SWIGLU),
     ("lossless", NVFP4_BIAS_GELU),
     ("lossless", QWEN_IMAGE_ADDED_QKV),
     ("lossless", FUSED_LN_MODULATE),
@@ -204,20 +225,59 @@ _QUALITY_FUSION_HANDLERS: tuple[tuple[str, QualityGatedFusion], ...] = (
     ("lossless", LINGBOT_VIDEO_GATED_RESIDUAL),
     ("lossless", HELIOS_GATED_RESIDUAL),
     ("lossless", MINIMAX_H3_NORM_MODULATE),
+    ("lossless", VIDU_S3_FUSED_OPS),
     # the first attention GEMM takes BF16 inputs where the reference
     # promotes them to FP32
     ("high", SANA_VIDEO_LINEAR_ATTENTION),
     # the anchor layers' SDPA takes BF16 inputs where the reference promotes
     # them to FP32, so the probabilities round to BF16 before the PV GEMM
     ("high", SANA_VIDEO2_SOFTMAX_ATTENTION),
+    # INT8 Q/K and FP8 P/V in the refiner's self-attention
+    ("high", VIDU_S3_REFINER_SAGE_ATTENTION),
 )
+
+
+def _model_quality_fusions(
+    transformer: nn.Module,
+) -> Sequence[tuple[str, QualityGatedFusion]]:
+    """Skip ordinary families only when none of the model's modules has a marker."""
+    markers = {fusion.marker_attr for _, fusion in _QUALITY_FUSION_HANDLERS}
+    classes = set()
+    for module in transformer.modules():
+        cls = type(module)
+        if cls not in classes:
+            # A custom lookup can synthesize a marker outside these namespaces.
+            if (
+                cls.__getattribute__ is not object.__getattribute__
+                or cls.__getattr__ is not nn.Module.__getattr__
+                or any(not markers.isdisjoint(vars(base)) for base in cls.__mro__)
+            ):
+                return _QUALITY_FUSION_HANDLERS
+            classes.add(cls)
+        if any(
+            not markers.isdisjoint(namespace)
+            for namespace in (
+                vars(module),
+                module._parameters,
+                module._buffers,
+                module._modules,
+            )
+        ):
+            return _QUALITY_FUSION_HANDLERS
+
+    # Specialized handlers may invalidate cached state even without a local site.
+    return [
+        (tier, fusion)
+        for tier, fusion in _QUALITY_FUSION_HANDLERS
+        if type(fusion) is not QualityGatedFusion
+    ]
 
 
 def toggle_quality_fusions(transformers: list[nn.Module | None], quality: str) -> None:
     """Mount the fusions ``quality`` allows on each transformer, unmount the rest."""
     mounted_fusions: set[str] = set()
     for transformer in filter(None, transformers):
-        for tier, fusion in _QUALITY_FUSION_HANDLERS:
+        for tier, fusion in _model_quality_fusions(transformer):
             if quality_allows(quality, tier):
                 if fusion.mount(transformer):
                     mounted_fusions.add(fusion.name)
@@ -292,6 +352,7 @@ REQUEST_SWITCHABLE_ATTENTION_BACKENDS = frozenset(
         AttentionBackendEnum.TORCH_SDPA,
         AttentionBackendEnum.SAGE_ATTN,
         AttentionBackendEnum.SAGE_ATTN_3,
+        AttentionBackendEnum.FP8_FA_SM120,
     }
 )
 
@@ -314,6 +375,10 @@ class DenoisingStage(PipelineStage):
     This stage handles the iterative denoising process that transforms
     the initial noise into the final output.
     """
+
+    # (StepPrecision, {high/low: (backend, stage backend)}, layers) of the
+    # running request, or None
+    _step_precision: tuple | None = None
 
     @property
     def role_affinity(self):
@@ -587,6 +652,7 @@ class DenoisingStage(PipelineStage):
         self._maybe_override_attention_backend(
             batch, force_fa_for_self_attention=skip_softmax_params is not None
         )
+        self._prepare_step_precision(batch)
         self._maybe_toggle_quality_fusions(batch)
         self._maybe_enable_cache_dit(num_inference_steps, batch)
         self._reset_dit_cache_states(batch)
@@ -671,6 +737,108 @@ class DenoisingStage(PipelineStage):
             "; FA for self-attention" if force_fa_for_self_attention else "",
             len(layers),
         )
+
+    def _prepare_step_precision(self, batch: Req) -> None:
+        """Resolve the request's step_precision and build what its steps use.
+
+        Raises before denoising when the schedule cannot run; every backend a
+        step switches to is built here, so the per-step flips cannot fail.
+        """
+        self._step_precision = None
+        sampling_params = batch.sampling_params
+        params = sampling_params.step_precision
+        if params is None:
+            if sampling_params.quality != "high":
+                return
+            params = self.server_args.pipeline_config.high_quality_step_precision
+            if params is None:
+                return
+            # The model's default must not fail requests on a server that
+            # cannot switch per step; the request runs without it.
+            try:
+                self._build_step_precision(batch, resolve_step_precision(params))
+            except ValueError as error:
+                logger.warning_once(
+                    "Not using the model's high_quality_step_precision: %s", error
+                )
+            return
+        self._build_step_precision(batch, resolve_step_precision(params))
+
+    def _build_step_precision(self, batch: Req, spec) -> None:
+        stage = type(self)
+        if not all(
+            getattr(stage, name) is getattr(DenoisingStage, name)
+            for name in ("forward", "_denoise", "_run_denoising_loop")
+        ):
+            raise ValueError(
+                f"{stage.__name__} runs its own denoising loop, which does not "
+                "switch precision per step"
+            )
+        if batch.sampling_params.skip_softmax_params is not None:
+            raise ValueError("step_precision cannot run with skip_softmax_params")
+        if spec.high_precision_linear and (
+            self.server_args.enable_breakable_cuda_graph
+            or self.server_args.enable_torch_compile
+        ):
+            raise ValueError(
+                "step_precision.high_precision_linear switches GEMMs per step, "
+                "which CUDA graphs and torch.compile bake in"
+            )
+        layers = self._request_switchable_attention_layers()
+        targets = {}
+        for role, name in (
+            ("high", spec.high_precision_attention),
+            ("low", spec.low_precision_attention),
+        ):
+            if name is not None:
+                target = self._parse_attention_backend_override(name)
+                targets[role] = (
+                    target,
+                    self._validate_attention_backend_override(target, layers),
+                )
+        for target, _ in targets.values():
+            for layer in layers:
+                prepare_attention_backend_override(layer, target)
+        if spec.high_precision_linear and not install_step_precision_linears(
+            filter(None, [self.transformer, self.transformer_2])
+        ):
+            raise ValueError(
+                "step_precision.high_precision_linear needs FP8 linears, e.g. "
+                "--component-quantizations transformer=fp8 or an FP8 checkpoint"
+            )
+        self._step_precision = (spec, targets, layers)
+
+    def _apply_step_precision(self, step_index: int, num_steps: int) -> None:
+        """Switch attention and FP8 linears to this step's precision."""
+        if self._step_precision is None:
+            return
+        spec, targets, layers = self._step_precision
+        high = spec.is_high_precision(step_index, num_steps)
+        target, stage_backend = targets.get(
+            "high" if high else "low",
+            (self._attention_backend_active_override, None),
+        )
+        for layer in layers:
+            apply_attention_backend_override(layer, target)
+        self.attn_backend = stage_backend or self._request_attn_backend
+        set_high_precision_linear(high and spec.high_precision_linear)
+
+    @contextmanager
+    def _step_precision_scope(self):
+        """Hand the request's own backend back after the loop, raised or not."""
+        if self._step_precision is None:
+            yield
+            return
+        self._request_attn_backend = self.attn_backend
+        try:
+            yield
+        finally:
+            for layer in self._step_precision[2]:
+                apply_attention_backend_override(
+                    layer, self._attention_backend_active_override
+                )
+            self.attn_backend = self._request_attn_backend
+            set_high_precision_linear(False)
 
     def _parse_attention_backend_override(
         self, name: str | None
@@ -1561,7 +1729,6 @@ class DenoisingStage(PipelineStage):
         current_model, current_guidance_scale = self._select_and_manage_model(
             t_int=t_int,
             boundary_timestep=ctx.boundary_timestep,
-            server_args=server_args,
             batch=batch,
         )
         attn_metadata = self._prepare_step_attn_metadata(
@@ -1688,6 +1855,10 @@ class DenoisingStage(PipelineStage):
             )[0]
             if latents.dtype != latents_dtype and latents.device.type == "mps":
                 latents = latents.to(latents_dtype)
+            if ctx.extra.get("preview_due"):
+                ctx.extra["preview_x0"] = flow_denoised_estimate(
+                    ctx.scheduler, ctx.latents, noise_pred
+                )
             ctx.latents = latents
 
         # 6. Re-apply any model-specific latent constraints after the update.
@@ -1698,6 +1869,23 @@ class DenoisingStage(PipelineStage):
             ctx.latents,
             ctx.z,
         )
+
+    def _send_preview(
+        self,
+        ctx: DenoisingContext,
+        batch: Req,
+        previewer: LatentPreviewer,
+        step_index: int,
+    ) -> None:
+        """Hand the denoised estimate, in decode layout, to the previewer."""
+        latents = ctx.extra.pop("preview_x0", None)
+        if latents is None:
+            # a model-specific step or scheduler: the current latents instead,
+            # copied since a step may update them in place
+            latents = ctx.latents.clone()
+        latents, _ = self._postprocess_sp_latents(batch, latents, None)
+        latents = self.server_args.pipeline_config.post_denoising_loop(latents, batch)
+        previewer.submit(step_index, latents)
 
     def _record_trajectory(
         self,
@@ -1939,7 +2127,6 @@ class DenoisingStage(PipelineStage):
         self,
         t_int: int,
         boundary_timestep: float | None,
-        server_args: ServerArgs,
         batch: Req,
     ):
         if boundary_timestep is None or t_int >= boundary_timestep:
@@ -2050,7 +2237,7 @@ class DenoisingStage(PipelineStage):
         Run the denoising loop.
         """
         ctx = self._prepare_denoising_loop(batch, server_args)
-        init_rollout_env_if_enabled(
+        rollout_env = init_rollout_env_if_enabled(
             batch=batch,
             image_kwargs=ctx.image_kwargs,
             pos_cond_kwargs=ctx.pos_cond_kwargs,
@@ -2062,6 +2249,12 @@ class DenoisingStage(PipelineStage):
         # collect rollout outputs before finalization gathers or replaces latents
         finalize_rollout_if_enabled(
             batch=batch,
+            env=rollout_env,
+            rotary_emb=(
+                self._get_transformer_attr("rotary_emb")
+                if rollout_env is not None
+                else None
+            ),
             latents=ctx.latents,
             num_inference_steps=len(timesteps_cpu),
             final_timestep=ctx.timesteps.new_zeros(()),
@@ -2094,6 +2287,7 @@ class DenoisingStage(PipelineStage):
         # below honor this request's is_warmup state. Layer hooks are
         # registered by the residency manager at the use-site.
         use_nvtx = self._apply_nvtx_gate(ctx.is_warmup)
+        previewer = LatentPreviewer.for_request(batch, num_steps=num_timesteps)
 
         with (
             precision_autocast_context(
@@ -2102,11 +2296,13 @@ class DenoisingStage(PipelineStage):
                 enabled=ctx.autocast_enabled,
             ),
             maybe_nvtx_range("denoising_loop", use_nvtx),
+            self._step_precision_scope(),
         ):
             with self.progress_bar(
                 total=ctx.num_inference_steps, batch=batch
             ) as progress_bar:
                 for step_index, t_host in enumerate(timesteps_cpu):
+                    self._apply_step_precision(step_index, num_timesteps)
                     # Use ``:.4g`` so flow-matching schedulers (e.g. FLUX) that
                     # use non-integer timesteps keep their precision in markers.
                     step_marker = f"denoising_step_{step_index}_t{t_host.item():.4g}"
@@ -2128,9 +2324,15 @@ class DenoisingStage(PipelineStage):
                             t_host,
                             timesteps_cpu,
                         )
+                        preview_due = previewer is not None and previewer.due(
+                            step_index
+                        )
+                        ctx.extra["preview_due"] = preview_due
                         self._run_denoising_step(ctx, step, batch, server_args)
                         if collect_trajectory:
                             self._record_trajectory(ctx, step, batch, server_args)
+                        if preview_due:
+                            self._send_preview(ctx, batch, previewer, step_index)
 
                         self.check_cancelled(batch)
                         if step_index == num_timesteps - 1 or (
@@ -2246,6 +2448,8 @@ class DenoisingStage(PipelineStage):
             and dtype in (torch.float16, torch.bfloat16)
         ):
             kept.add(AttentionBackendEnum.FA)
+            if torch.version.hip is None:
+                kept.update(attention_layer._VARLEN_ATTN_IMPL_BACKENDS)
         return all(
             module.backend in kept
             for module in current_model.modules()
@@ -2450,7 +2654,8 @@ class DenoisingStage(PipelineStage):
                 predictions = predict_batched_fn(*cfg_policy.branches)
             if predictions is None:
                 # perform cfg branches one-by-one locally
-                predictions = [predict_fn(branch) for branch in cfg_policy.branches]
+                with overlap_stage_outputs():
+                    predictions = [predict_fn(branch) for branch in cfg_policy.branches]
 
         return cfg_policy.combine(
             predictions,
@@ -2670,19 +2875,6 @@ class DenoisingStage(PipelineStage):
             model_output = current_model(**call_kwargs)
         return _ensure_tensor_model_output(model_output)
 
-    @staticmethod
-    def _bcg_is_warmup() -> bool:
-        """True when the current forward is a warmup request."""
-        from sglang.multimodal_gen.runtime.managers.forward_context import (
-            get_forward_context,
-        )
-
-        try:
-            forward_batch = get_forward_context().forward_batch
-        except Exception:
-            return False
-        return bool(getattr(forward_batch, "is_warmup", False))
-
     def _bcg_run(self, runner, call_kwargs: dict, current_model):
         """Run the DiT through the BCG runner.
 
@@ -2692,13 +2884,20 @@ class DenoisingStage(PipelineStage):
         captured. Serving just replays (or runs eager for an uncaptured
         signature, never capturing).
         """
-        if self._bcg_is_warmup():
+        if in_warmup_forward():
             for bucket in self._bcg_text_buckets():
                 runner.capture(
                     **self._bcg_pad_prompt_kwargs(
                         call_kwargs, current_model=current_model, force_bucket=bucket
                     )
                 )
+            warmup_kwargs_provider = bcg_utils.select_warmup_kwargs_provider(
+                current_model, call_kwargs
+            )
+            if warmup_kwargs_provider is not None:
+                additional_kwargs = warmup_kwargs_provider(call_kwargs, current_model)
+                if additional_kwargs is not None:
+                    runner.capture(**additional_kwargs)
         return runner(
             **self._bcg_pad_prompt_kwargs(call_kwargs, current_model=current_model)
         )
@@ -2760,11 +2959,8 @@ class DenoisingStage(PipelineStage):
             return None
         # A captured graph bakes in whichever fusions were mounted when it was
         # recorded, and the capture signature only covers the tensors -- so a
-        # runner is per (module, quality level). Warmup runs at the default
-        # level and captures its graphs there; a request at another level
-        # finds an empty runner and the eager fallback runs the fusion set it
-        # actually asked for. Sharing one runner would replay the warmup
-        # level's kernels under a different level's name.
+        # runner is per (module, quality level). An unwarmed level runs eagerly
+        # with its own fusions; a warmed one replays only its own graphs.
         key = (id(current_model), self._mounted_quality)
         runner = self._bcg_runners.get(key)
         if runner is None:
@@ -2772,8 +2968,6 @@ class DenoisingStage(PipelineStage):
                 DiffusionBreakableCudaGraphRunner,
             )
 
-            # Another level already has a runner, so this one arrived after
-            # warmup and will never hold a captured graph.
             served_another_level = any(
                 model_id == id(current_model) for model_id, _ in self._bcg_runners
             )
@@ -2785,9 +2979,8 @@ class DenoisingStage(PipelineStage):
             self._bcg_runners[key] = runner
             if served_another_level:
                 logger.info_once(
-                    "quality=%s has no captured breakable CUDA graphs (warmup "
-                    "captures the server's default level), so its requests run "
-                    "eager.",
+                    "Creating a separate breakable CUDA graph runner for quality=%s; "
+                    "requests without a matching warmup graph run eagerly.",
                     self._mounted_quality,
                 )
         return runner
