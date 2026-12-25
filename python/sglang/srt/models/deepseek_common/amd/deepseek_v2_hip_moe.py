@@ -204,6 +204,20 @@ def smallm_router_topk_output(moe, hidden_states: torch.Tensor):
     return glm_moe_topk_output(moe, hidden_states)
 
 
+def _topk_only_picks(moe) -> bool:
+    from sglang.srt.layers.moe.topk import is_expert_remapping_enabled
+    from sglang.srt.runtime_context import get_exec
+
+    run = get_exec()
+    return not (
+        is_expert_remapping_enabled()
+        or run.moe.ep_dispatch_algorithm is not None
+        or run.moe.expert_distribution_recorder_mode is not None
+        or run.features.enable_return_routed_experts
+        or moe.topk.enable_waterfill
+    )
+
+
 # SGLANG_ROCM_DSR1_ROUTE_SORT=0 keeps the default routing, sorting and quantization chain.
 _DSR1_ROUTE_SORT = os.environ.get("SGLANG_ROCM_DSR1_ROUTE_SORT", "1") != "0"
 
@@ -238,6 +252,7 @@ def dsr1_route_sort_output(moe, hidden_states: torch.Tensor) -> Optional[torch.T
         or not rs.supported(
             hidden_states, gate.weight, bias, w1, w2, w1_scale, w2_scale
         )
+        or not _topk_only_picks(moe)
     ):
         return None
     logits = gate(hidden_states)
