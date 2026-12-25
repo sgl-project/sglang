@@ -2457,8 +2457,9 @@ class AscendAttnBackend(AttentionBackend):
                 kv_quant_sparse_flash_attention,
             )
 
-            # RoPE0 indices are already masked. For A5 RoPE64, mode 3 also
-            # stops at the -1 tail when draft steps reuse a shorter index row.
+            # RoPE0 uses Q512 and packed KV528. The operator fills the
+            # missing RoPE lanes without widening the physical KV cache.
+            # DSA supplies indices that already encode causal visibility.
             if self.qk_rope_head_dim == 0 and packed_kv.dtype != torch.int8:
                 packed_kv = packed_kv.view(torch.uint8)
             output, _, _ = kv_quant_sparse_flash_attention(
