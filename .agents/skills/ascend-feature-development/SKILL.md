@@ -1,64 +1,45 @@
 ---
 name: ascend-feature-development
-description: Implement or debug SGLang backend features on Ascend NPU. Use for graph replay, attention and KV cache, quantization, MoE and HCCL, disaggregation, speculation, context parallelism, LoRA or interactions between these features.
+description: Implement or debug SGLang runtime features on Ascend NPUs. Use for graph replay, prefix reuse, attention, quantization, MoE and HCCL, prefill/decode disaggregation, speculative decoding, context parallelism or LoRA, especially failures triggered by a feature switch.
 ---
 
-# Develop Ascend inference features
+# Develop an Ascend runtime feature
 
-Trace the integration path and document the behavioral contract, execution
-coverage and fallback for the affected feature.
+Start at the first behavior that changes. Pick one path.
 
-## Establish the feature contract
+| Observation or task | First action |
+| --- | --- |
+| Eager works but replay fails, or a graph flag seems ineffective | [Compare resolved settings and trace one served forward](references/graph-workflow.md). |
+| Repeated prompts miss the cache, or outputs drift after a hit | [Check page alignment, routing and namespace isolation](references/prefix-reuse.md). |
+| Implement a feature or diagnose another interaction | [Find the owning code and the check that separates likely causes](references/feature-map.md). |
+| A model fails even with the feature off | [Localize the baseline failure](../ascend-model-develop/references/model-debug.md) before attributing it to the feature. |
 
-1. Read [ascend-develop-guides](../ascend-develop-guides/SKILL.md) and the component
-   rules it links. Identify the current checkout and existing implementation.
-2. State the requested behavior, observable failure, or optimization target.
-   Record the model, SoC/architecture, software versions, parallel layout,
-   dtype, backend, graph mode, and interacting features.
-3. Find the relevant row in [the feature map](references/feature-map.md).
-   Follow its source entry points into current callers and tests; paths can move.
-   For graph failures, use the [graph walkthrough](references/graph-workflow.md).
-4. Check the current [feature reference](../../../docs/docs/hardware-platforms/ascend-npus/reference/support_features.mdx)
-   against code and [support evidence](../ascend-model-develop/references/environment-and-support.md).
-   Record a missing test as a validation gap. Cite an explicit restriction
-   before ruling out a configuration.
+## Trace and change the owning path
 
-## Follow the implementation end to end
+- For a running service, the optional [probe](../ascend-develop-guides/scripts/probe.py)
+  reads selected configuration fields. Run from the repository root with the
+  service origin, e.g. `python3 .agents/skills/ascend-develop-guides/scripts/probe.py --server "${BASE:?set BASE}"`.
+  Compare the resolved values with the actual decision on the affected rank.
+- Without a device, trace the launch option through resolution, its eligibility
+  guard, the selected implementation and fallback. Find an existing test for
+  each changed branch. Compare [documented support](../../../docs/docs/hardware-platforms/ascend-npus/reference/support_features.mdx)
+  with [available evidence](../ascend-model-develop/references/environment-and-support.md).
+  Missing coverage leaves the configuration unknown.
+- Before editing, follow [development boundaries](../ascend-develop-guides/SKILL.md).
+  Keep shared tensor and scheduling contracts intact. Check who owns the
+  metadata, writes and reads the buffers and releases them on cancellation.
+  If synchronization masks a failure, trace the producer and consumer streams
+  and events. For a failing isolated operator use [kernel development](../ascend-kernel-develop/SKILL.md).
 
-Trace configuration resolution -> capability/dispatch -> metadata and memory
-ownership -> operator/communication -> result consumption -> cleanup. Record
-where the feature is enabled, disabled, or rejected and why.
+## Prove the change
 
-- Reuse shared contracts and place Ascend-specific mechanisms at their existing
-  backend boundary. Check compatibility of required external operators.
-- Define shapes, layouts, dtypes, padding, empty-batch behavior, and state
-  transitions before changing an implementation or adding a fused operation.
-- For asynchronous execution, identify the producer/consumer streams, events,
-  buffer lifetimes, and rank ordering. If synchronization hides a race,
-  isolate the missing dependency before proposing a fix.
-- For configuration or graph changes, inspect eager, capture, and replay paths.
-  Existing CUDA-named abstractions may be shared. Inspect dispatch before edits.
+Reproduce with a fixed input and one feature toggle. For two interacting
+features, compare each alone and both together against the same control where
+supported. Check the eligible path and a boundary that forces fallback or
+rejection. Add a [regression test](../write-sglang-test/SKILL.md) for the observed failure.
 
-## Develop and isolate interactions
-
-Start with the smallest supported configuration that exposes the contract.
-Change one feature or interaction at a time. Use the feature map's discriminating
-checks, then add the combinations the implementation actually affects.
-
-If the baseline fails, start with [model debugging](../ascend-model-develop/references/model-debug.md).
-Use [operator development](../ascend-kernel-develop/SKILL.md) for an isolated NPU
-operator and [model performance](../ascend-model-develop/references/model-performance.md)
-to check whether a change reduces serving latency or increases throughput.
-
-## Validate and document
-
-Apply [write-sglang-test](../write-sglang-test/SKILL.md) to meaningful regressions
-and confirm that the target path executed. Validate numerical behavior before
-performance. Include affected shared-path checks and relevant eager/graph,
-single/multi-rank, and feature-on/off comparisons. Justify omitted dimensions.
-
-Write the feature guide using [this template](assets/feature-guide-template.md).
-Include a reproducible tuple, source/test links, failure discrimination,
-limitations, and rollback/fallback behavior. Mark unrun checks explicitly.
-Refresh evidence when a component version, hardware target, or contract changes.
-Limit conclusions to the tested device and configuration.
+Return the first differing branch, observed versus expected behavior, test
+commands and results, and any unrun device check. For a performance claim,
+[measure serving impact](../ascend-model-develop/references/model-performance.md)
+after checking correctness. Use the [feature template](assets/feature-guide-template.md)
+when writing a reusable guide.

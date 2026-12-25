@@ -1,59 +1,75 @@
 ---
 name: ascend-kernel-develop
-description: Develop, integrate, test or optimize sgl-kernel-npu operators used by SGLang on Ascend. Use for operator dispatch, native or Triton changes, wheel compatibility, numerical mismatches and device microbenchmarks.
+description: Develop, integrate or tune an Ascend operator in SGLang or sgl-kernel-npu. Use for a missing wheel symbol, unexpected dispatch, a numerical mismatch in a specific op, or Ascend C and NPU Triton microbenchmarks.
 ---
 
-# Develop an Ascend operator across repositories
+# Develop an Ascend operator
 
-## Trace the dispatch before choosing a fix
+| Symptom | First check |
+| --- | --- |
+| Import failure, unknown implementation or wrong wheel | Compare the image pin, installed package and [live registration](references/split-qk-norm.md#verify-the-wheel-and-dispatch). |
+| Fusion skipped or output differs | Inspect the caller's eligibility guards and fallback. Reproduce the public API with the exact **local** input after sharding and padding. |
+| Slow operator in a trace | Match shape, dtype and frequency to the measured service phase. Use the [accuracy and timing example](references/split-qk-norm.md#test-the-public-api) for the implicated shapes. |
+| New operator or backend | Find a neighboring API with the same contract and follow [implementation ownership](#implementation-ownership). |
 
-1. Apply [SGLang development guidance](../ascend-develop-guides/SKILL.md).
-   Record both revisions, the installed wheel and import path, SoC, CANN,
-   PyTorch and torch_npu. Compare the deployment with the kernel tag and
-   archive selection in [npu.Dockerfile](../../../docker/npu.Dockerfile).
-2. Trace the SGLang call through eligibility checks, the public
-   `sgl_kernel_npu.operators` API and the implementation selected on this
-   architecture. Check which path actually ran. An `auto` registration
-   can alias a single implementation without providing fallback.
-3. Capture local shapes **after** sharding and padding, strides, dtypes,
-   scales, mutations, stream dependencies and graph mode. Reproduce with
-   these inputs outside the model. If the public API matches its reference,
-   inspect the caller's layout, eligibility and result consumption before
-   attributing a model regression to the kernel.
+For a slow service with no operator evidence, begin with
+[model profiling](../ascend-model-develop/references/model-performance.md).
 
-## Change the owning layer
+## Locate the call and implementation without an NPU
 
-- In SGLang, keep model policy, buffer ownership, capability guards and
-  fallback at the integration point. Preserve imports on non-NPU hosts.
-  Apply [kernel organization](../kernel-organization/SKILL.md) to in-tree APIs.
-- In sgl-kernel-npu, follow the [operator contribution guide](https://github.com/sgl-project/sgl-kernel-npu/blob/a1810790d3cf0db7332eb1c836b3bcb1f5f0d578/docs/developer_guide/contribution_guide.md)
-  at the target revision. Extend an equivalent API where possible. Register
-  the concrete implementation and its supported generations, keep `auto`
-  consistent, export the public function and update both API indexes and
-  language versions. Reject invalid metadata before launch.
-- For native operators, trace build registration, host tiling, device code
-  and the Torch adapter in the [Ascend C example](https://github.com/sgl-project/sgl-kernel-npu/blob/a1810790d3cf0db7332eb1c836b3bcb1f5f0d578/docs/developer_guide/ascendc_operator_tutorial.md).
-  For Triton, keep kernel and launch logic under `implementation/triton`
-  and expose them through the operator registry.
+From the SGLang root, use the actual Python symbol. For an unfamiliar trace
+name, start at the enclosing framework call and follow imports and aliases.
 
-## Measure and tune
+```bash
+op=fused_split_qk_norm
+git grep -nF -e "$op" -- python/sglang/srt test/registered/unit/npu test/registered/npu
+git grep -nE 'SGLANG_KERNEL_NPU_TAG|sgl-kernel-npu-.*zip' -- docker/npu.Dockerfile
+python3 .agents/skills/ascend-develop-guides/scripts/probe.py
+```
 
-Use the [split Q/K normalization example](references/split-qk-norm.md)
-for a wheel build, public API accuracy checks, profiling and caller tests.
-Cover legal tails, rejected inputs, and the guarded fallback. Compare against
-an independent implementation. For stateful ops isolate inputs, check writes
-and reset state between iterations.
+When a matching sgl-kernel-npu checkout is available, run the following
+from **its root**. Follow the public export into the registry, implementation
+and tests. Check which generation the registration covers.
 
-Separate host launch gaps from on-device work. For bandwidth pressure,
-count redundant reads, writes and layout conversions. For poor utilization
-on short batches, inspect the number of independent tiles and tail work.
-Change one factor, rerun accuracy, then compare the affected shapes and
-neighboring sizes against the original implementation on the same device.
+```bash
+op=fused_split_qk_norm
+git rev-parse HEAD
+git grep -nF -e "$op" -- python/sgl_kernel_npu/sgl_kernel_npu/operators
+git ls-files -- "*$op*"
+```
 
-## Integrate the tested build
+Without a device, return the candidate call sites, guard outcomes, expected
+implementation and the first unrun check. Distinguish an import-time hardware
+probe failure from a missing operator. The [split Q/K example](references/split-qk-norm.md)
+includes a branch table and links to the sources for the image pin.
 
-For a new dependency, follow the [multi-PR workflow](../../../docs/docs/hardware-platforms/ascend-npus/development/contribution_guide.mdx).
-Verify a compatible release contains the symbol and implementation before
-relying on it in SGLang. Report development wheels and release coverage
-separately. Confirm model correctness and [measure serving performance](../ascend-model-develop/references/model-performance.md)
-on the selected path before reporting an end-to-end gain.
+## Implementation ownership
+
+- **SGLang** owns model policy, buffer lifetimes, input layout, guards and
+  fallback. If the isolated operator agrees with its reference, inspect
+  strides, scales, aliasing, stream dependencies and output consumption.
+  Preserve imports on non-NPU hosts. Check [shared boundaries](../ascend-develop-guides/references/change-boundaries.md)
+  for shared edits and [kernel organization](../kernel-organization/SKILL.md)
+  for in-tree APIs.
+- **sgl-kernel-npu** owns the public API and implementation. For a new op,
+  [register the function and its implementations](https://github.com/sgl-project/sgl-kernel-npu/blob/7bd5a99c00be178d9bd9f1a4ccc12f6503c1046c/docs/developer_guide/contribution_guide.md),
+  align generation guards for aliases, export the function, and update both
+  API indexes and language versions. Reject invalid metadata before launch.
+  For [Ascend C](https://github.com/sgl-project/sgl-kernel-npu/blob/7bd5a99c00be178d9bd9f1a4ccc12f6503c1046c/docs/developer_guide/ascendc_operator_tutorial.md),
+  trace build registration, host tiling, device code and the Torch adapter.
+  Keep Triton kernels and launch logic under `implementation/triton`.
+
+## Verify the change
+
+Check legal tails, rejected inputs, fallback and mutations against an
+independent reference. Reset state between trials. For tuning, change one
+factor at a time. Investigate redundant reads and layout copies for bandwidth
+pressure, or tile count and tail work for low utilization on short batches.
+Recheck accuracy and compare the affected and neighboring shapes on the
+same device.
+
+Report both revisions, wheel, hardware, selected path, skips and measured
+scope. Separate API accuracy, device timing and [serving performance](../ascend-model-develop/references/model-performance.md).
+For a dependency update, check the [multi-PR workflow](../../../docs/docs/hardware-platforms/ascend-npus/development/contribution_guide.mdx)
+and verify the released artifact contains the tested symbol before relying
+on it in SGLang.

@@ -6,11 +6,15 @@ specific regression. Separate prefill, decode and mixed serving. Hold the
 model, topology, input distribution, arrival process, sampling, warmup and
 cache policy fixed across baseline and candidate.
 
+For an AgentX trace, use [the replay client](agentx.md) directly. For a supplied
+profile, skip load generation and go to "Find the critical path" below.
+
 ## Controlled comparison
 
-For a small serving check against the local [Day 0 example](model-bringup.md),
+For a small check on the dedicated local [Day 0 server](model-bringup.md),
 set `MODEL` to the same checkpoint, `SHAREGPT` to a valid local ShareGPT JSON
-file and `RESULT` to a fresh JSONL path per run. The
+file containing at least 32 usable prompts and `RESULT` to a fresh JSONL path
+per run. The
 [random sampler](../../../../python/sglang/benchmark/datasets/random.py)
 can download data if the file is missing or invalid.
 
@@ -23,15 +27,14 @@ python -m sglang.benchmark.server_traffic \
   --warmup-requests 4 --output-file "${RESULT:?set RESULT}"
 ```
 
-Check completed requests, actual token counts, retries and cache hits. Replaying
-the same prompts can warm the prefix cache. Restore the same initial state on
-a dedicated server for each run. Use the [performance guide](../../../../docs/docs/hardware-platforms/ascend-npus/evaluation/performance_testing.mdx)
+Expect 32 successful requests. Check actual token counts, retries and cache
+hits. For a workload with latency targets, add e.g. `--goodput ttft:500 tpot:50`
+with the actual limits in milliseconds. [Request goodput](../../../../python/sglang/benchmark/goodput.py)
+counts successful requests meeting both limits per second. Replaying
+the same prompts can warm the prefix cache. Match the initial cache state across runs.
+[server_traffic](../../../../python/sglang/benchmark/server_traffic.py)
+flushes the SGLang cache after warmup in CI or with `--flush-cache`. Use the [performance guide](../../../../docs/docs/hardware-platforms/ascend-npus/evaluation/performance_testing.mdx)
 to scale to a representative workload and sample count before reporting tails.
-For AgentX, use the requested client and trace. Pin the dataset variant,
-context filtering, session routing and cache policy. Compare retained sessions,
-completed turns and token counts before comparing throughput. The in-tree
-[MI35x harness](../../../../python/sglang/test/agentx_common.py) binds AMD
-launch settings. Verify the Ascend launch and routing independently.
 
 ## Find the critical path
 
@@ -39,8 +42,10 @@ Collect a separate bounded [NPU profile](../../../../docs/docs/hardware-platform
 For example, on a dedicated server configured for admin access, supply the
 admin key securely to the client via `SGLANG_ADMIN_API_KEY` and add
 `--profile --profile-steps 8` to a diagnostic run. Verify the capture includes
-the relevant ranks, phase and device events. Preserve logs and clean up only
-processes started for the task.
+the relevant ranks, phase and device events. The default CPU/GPU activities
+map to CPU/NPU via the torch_npu patch. Check the trace on the server,
+including the output directory when client and worker use different hosts.
+Preserve logs and clean up only processes started for the task.
 
 | Observation | Next experiment |
 | --- | --- |

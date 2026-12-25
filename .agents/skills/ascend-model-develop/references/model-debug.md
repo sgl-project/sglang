@@ -2,7 +2,17 @@
 
 Keep the exact failing command, first failing rank's log, model and tokenizer
 revisions, seed, input token IDs and resolved backends. Reduce one variable at
-a time while preserving the failure. Keep a known-good control.
+a time while preserving the failure. Keep a known-good control. If a launch
+fails before serving, set `LOG` to the first failing worker's log and scan it.
+
+```bash
+grep -nEi 'traceback|importerror|undefined symbol|out of memory|hccl.*(error|timeout)|exception' \
+  "${LOG:?set LOG to the worker log}" | head -30
+```
+
+Read the surrounding stack and correlate rank timestamps. A wrapper timeout
+can follow the original exception by minutes. For a live service, verify its
+[resolved settings](environment-and-support.md) before changing launch flags.
 
 | First symptom | Discriminating check |
 | --- | --- |
@@ -15,6 +25,17 @@ a time while preserving the failure. Keep a known-good control.
 For a graph-only failure use the [graph walkthrough](../../ascend-feature-development/references/graph-workflow.md).
 An eager-only probe can miss the failing replay. For a suspected operator,
 preserve its real inputs and use the [kernel workflow](../../ascend-kernel-develop/SKILL.md).
+
+## Narrow an output mismatch
+
+Replay the failing request on the control and candidate. If chat differs,
+compare rendered token IDs, template arguments and tokenizer revisions.
+Send identical `input_ids` via `/generate` to isolate the model from rendering.
+For a deterministic reproducer, start with `temperature=0` and one output
+token, then generate several. A mismatch on the first token points to prompt
+processing or sampling. For a later mismatch, freeze the shared prefix
+through the previous token before comparing the next distribution. Earlier
+divergence invalidates downstream free-running token comparisons.
 
 ## Prefill and decode KL on Ascend
 

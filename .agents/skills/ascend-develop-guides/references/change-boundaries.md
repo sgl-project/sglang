@@ -1,7 +1,7 @@
 # Ascend change boundaries
 
 Use these categories to find owners and tests. Paths were checked at
-`e3af697c241e34fcadde2e6bd162f7ce21809b03` on 2026-12-22. Re-discover moved
+`8369b0eca4a24e4a9b08708831a3ca2fd784a94f` on 2026-12-25. Re-discover moved
 files, consumers, and applicable instructions in the checkout being changed.
 
 ## Rules already established by the repository
@@ -63,3 +63,28 @@ Use the current [test guide](../../../../test/README.md),
 [CI workflow guide](../../ci-workflow-guide/SKILL.md). Older examples may still
 show retired test paths or cleanup APIs; document conflicts and verify against
 the current test helpers and workflow before copying a command.
+
+## Worked review: a change to MLA prefix gathering
+
+A stale token in the middle of a reused page can come from page compaction or
+from stale lengths passed by a caller. Search the implementation and consumers
+together, then find tests by symbol rather than relying on suite names.
+
+```bash
+git grep -n -w gather_mla_cache_tokens -- python/sglang/srt test/registered
+git grep -n -E 'register_.*_ci|def test_' -- test/registered/unit/npu/attention/test_npu_mla_prefix_cache.py
+```
+
+In a prepared test environment, the [prefix test](../../../../test/registered/unit/npu/attention/test_npu_mla_prefix_cache.py)
+has a CPU path. It also exercises the NPU when explicitly enabled on a device.
+
+```bash
+SGLANG_TEST_NPU=0 python -m pytest -q test/registered/unit/npu/attention/test_npu_mla_prefix_cache.py
+```
+
+If the compacted indices include a tail token from a partial page, inspect
+[the gather helper](../../../../python/sglang/srt/hardware_backend/npu/attention/mla_cache.py).
+If the helper passes on the failing inputs, trace the lengths and block IDs
+supplied to both KV and RoPE gathers in the [Ascend caller](../../../../python/sglang/srt/hardware_backend/npu/attention/ascend_backend.py).
+Repeat with `SGLANG_TEST_NPU=1` on the target host and verify the affected
+serving path. A CPU-only result covers neither device execution nor cache hits.

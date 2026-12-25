@@ -1,6 +1,6 @@
 # Source registry
 
-SGLang paths were checked on **2026-12-22**. External design references retain their original **2026-12-08** inspection date unless noted. Verify each recipe against the target checkout and device.
+SGLang paths were checked on **2026-12-25**. External design references retain their original **2026-12-08** inspection date unless noted. Verify each recipe against the target checkout and device.
 
 ## How to use sources
 
@@ -12,17 +12,17 @@ SGLang paths were checked on **2026-12-22**. External design references retain t
 
 ## SGLang: repository contract and reusable workflows
 
-SGLang mainline snapshot [`e3af697c241e34fcadde2e6bd162f7ce21809b03`](https://github.com/sgl-project/sglang/tree/e3af697c241e34fcadde2e6bd162f7ce21809b03).
+SGLang mainline snapshot [`8369b0eca4a24e4a9b08708831a3ca2fd784a94f`](https://github.com/sgl-project/sglang/tree/8369b0eca4a24e4a9b08708831a3ca2fd784a94f).
 
 Relevant existing skills:
 
-- [write-sglang-test](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/.agents/skills/write-sglang-test/SKILL.md): test conventions and placement.
-- [kernel-organization](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/.agents/skills/kernel-organization/SKILL.md): implementation ownership and dispatch.
-- [generate-profile](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/.agents/skills/generate-profile/SKILL.md): existing collection workflow; check device applicability.
-- [env-var-conventions](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/.agents/skills/env-var-conventions/SKILL.md): avoid a second NPU configuration convention.
-- [Ascend feature reference](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/docs/docs/hardware-platforms/ascend-npus/reference/support_features.mdx): support claims must match the target revision and tested combinations.
+- [write-sglang-test](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/.agents/skills/write-sglang-test/SKILL.md): test conventions and placement.
+- [kernel-organization](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/.agents/skills/kernel-organization/SKILL.md): implementation ownership and dispatch.
+- [generate-profile](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/.agents/skills/generate-profile/SKILL.md): existing collection workflow; check device applicability.
+- [env-var-conventions](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/.agents/skills/env-var-conventions/SKILL.md): avoid a second NPU configuration convention.
+- [Ascend feature reference](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/docs/docs/hardware-platforms/ascend-npus/reference/support_features.mdx): support claims must match the target revision and tested combinations.
 
-Repository license: [Apache-2.0](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/LICENSE). Reuse repository conventions; do not assume CUDA-oriented skills apply unchanged to NPU.
+Repository license: [Apache-2.0](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/LICENSE). Reuse repository conventions; do not assume CUDA-oriented skills apply unchanged to NPU.
 
 ## CANNBot: architecture, operators, model diagnosis
 
@@ -78,7 +78,11 @@ Borrow buffer ownership, synchronization invariants, generated-code inspection, 
 
 ## Cross-repository workflows
 
-Checked on 2026-12-22. Use the [operator example](../../ascend-kernel-develop/references/split-qk-norm.md) for the kernel API and harness at a pinned revision. Check the installed release separately. Check the installed wheel against the target checkout before using the example.
+The [NPU image](../../../../docker/npu.Dockerfile) at the checked revision defaults to
+[sgl-kernel-npu 2026.12.0.post7](https://github.com/sgl-project/sgl-kernel-npu/tree/7bd5a99c00be178d9bd9f1a4ccc12f6503c1046c).
+The [operator example](../../ascend-kernel-develop/references/split-qk-norm.md)
+follows that release. Verify the actual wheel, build arguments and callable
+on the target before using its test harness.
 
 ## Refresh policy for maintainers
 
@@ -90,8 +94,8 @@ The SGLang documents below are pinned to the SGLang snapshot; use the matching
 version when working on a different checkout. Tool repository default branches
 are discovery links checked on 2026-12-08, not version locks for runnable recipes.
 
-- [NPU installation and component pairing](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/docs/docs/hardware-platforms/ascend-npus/getting-started/installation.mdx).
-- [Model adaptation](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/docs/docs/hardware-platforms/ascend-npus/development/support_new_models.mdx), [operator development](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/docs/docs/hardware-platforms/ascend-npus/development/operator_development.mdx), and [sgl-kernel-npu](https://github.com/sgl-project/sgl-kernel-npu).
-- [SGLang NPU profiling](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/docs/docs/hardware-platforms/ascend-npus/optimization/profiling.mdx) and [quantization matrix](https://github.com/sgl-project/sglang/blob/e3af697c241e34fcadde2e6bd162f7ce21809b03/docs/docs/hardware-platforms/ascend-npus/optimization/quantization.mdx).
+- [NPU installation and component pairing](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/docs/docs/hardware-platforms/ascend-npus/getting-started/installation.mdx).
+- [Model adaptation](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/docs/docs/hardware-platforms/ascend-npus/development/support_new_models.mdx), [operator development](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/docs/docs/hardware-platforms/ascend-npus/development/operator_development.mdx), and [sgl-kernel-npu](https://github.com/sgl-project/sgl-kernel-npu).
+- [SGLang NPU profiling](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/docs/docs/hardware-platforms/ascend-npus/optimization/profiling.mdx) and [quantization matrix](https://github.com/sgl-project/sglang/blob/8369b0eca4a24e4a9b08708831a3ca2fd784a94f/docs/docs/hardware-platforms/ascend-npus/optimization/quantization.mdx).
 - [Ascend PyTorch Profiler](https://github.com/Ascend/pytorch/blob/master/docs/en/developer_notes/ascend_pytorch_profiler_user_guide.md), [msProbe](https://github.com/Ascend/msprobe), and [msprof-analyze](https://github.com/Ascend/msprof-analyze/blob/master/README_EN.md): use the installed version's interface. The [msIT migration notices](https://github.com/Ascend/msit/blob/master/README.md) direct former modules to standalone tools; do not freeze legacy commands into new workflows.
 - [CANN versioned documentation](https://www.hiascend.com/cann/document): resolve hardware resources, API constraints, and compiler targets for the exact installed release; beta documentation does not establish stable-image support.
