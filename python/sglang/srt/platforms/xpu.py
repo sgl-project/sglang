@@ -118,4 +118,15 @@ class XpuSRTPlatform(XpuDeviceMixin, SRTPlatform):
         graph_capture=True,
         supports_decode_context_parallel=True,
         piecewise_graph=True,
+        supported_speculative_algorithms=frozenset(
+            {
+                "EAGLE",
+                "EAGLE3",
+                "STANDALONE",
+                "FROZEN_KV_MTP",
+                "NGRAM",
+                "DFLASH",
+                "DSPARK",
+            }
+        ),
     )
