@@ -105,7 +105,7 @@ do
     if [[ "$LOCAL_HOST1" == "${NODE_IPS[$i]}" || "$LOCAL_HOST2" == "${NODE_IPS[$i]}" ]];
     then
         echo "${NODE_IPS[$i]}"
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path $MODEL_PATH \
         --host ${NODE_IPS[$i]} --port 6688 \
         --nnodes 2 \
@@ -240,7 +240,7 @@ do
         export ZBAL_ENABLE_GRAPH=1
         export ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -284,7 +284,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -437,7 +437,7 @@ do
         export ZBAL_ENABLE_GRAPH=1
         export ZBAL_NPU_ALLOC_CONF=use_vmm_for_static_memory:True
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -482,7 +482,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -632,7 +632,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -679,7 +679,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -827,7 +827,7 @@ do
         export GLOO_SOCKET_IFNAME=<network-interface>
         export HCCL_SOCKET_IFNAME=<network-interface>
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode prefill \
         --host ${P_IP[$i]} \
@@ -872,7 +872,7 @@ do
         export SGLANG_NPU_USE_MLAPO=1
         export SGLANG_NPU_USE_MULTI_STREAM=1
 
-        python3 -m sglang.launch_server \
+        sglang serve \
         --model-path ${MODEL_PATH} \
         --disaggregation-mode decode \
         --host ${D_IP[$i]} \
@@ -1004,7 +1004,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --quantization modelslim \
@@ -1113,7 +1113,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --quantization modelslim \
@@ -1228,7 +1228,7 @@ export SGLANG_NPU_USE_MULTI_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \
@@ -1339,7 +1339,7 @@ export SGLANG_ENABLE_OVERLAP_PLAN_STREAM=1
 export SGLANG_SET_CPU_AFFINITY=1
 export STREAMS_PER_DEVICE=32
 
-python3 -m sglang.launch_server \
+sglang serve \
     --model-path $MODEL_PATH \
     --host 127.0.0.1 --port 6688 \
     --trust-remote-code \

@@ -624,12 +624,15 @@ POSITIONAL_FIELD_ORDER = (
     "speculative_token_map_record_path",
     "mscclpp_mode",
     "mscclpp_ep_layout",
-    "enable_gdn_fp32_snapshots",
     "disable_flash_rebalance",
     "mm_preprocess_cache_admission",
     "mm_feature_shm_budget_mb",
     "speculative_clover_accept_rule",
     "speculative_clover_accept_ratio",
     "speculative_clover_accept_delta",
+    "hybrid_cache_checkpoint_policy",
+    "max_mm_patch_tokens_per_request",
+    "max_prefill_mm_patch_tokens",
+    "enable_gdn_fp32_snapshots",
 )
 # fmt: on
