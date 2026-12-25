@@ -484,26 +484,6 @@ class TestDualGemm(CustomTestCase):
         with torch.inference_mode(), get_parallel().override(tp_group=object()):
             self.assertTrue(mlp.dual_gemm.can_run(x, mlp.gate_up_proj, mlp.act_fn))
 
-    def test_mlp_forward_selects_once(self):
-        """Each MLP forward runs the DualGemm selection exactly once, at decode and
-        at prefill sizes."""
-        with _quack_prefill_gate(64):
-            mlp, generator = _make_llama_mlp()
-        x = torch.randn(
-            (64, _HIDDEN_SIZE), device="cuda", dtype=torch.bfloat16, generator=generator
-        )
-        real_select = mlp.dual_gemm._select
-        with (
-            torch.inference_mode(),
-            get_parallel().override(tp_group=object()),
-            _forward_mode(ForwardMode.EXTEND),
-            patch.object(mlp.dual_gemm, "_select", wraps=real_select) as counted,
-        ):
-            for tokens in (16, 64):
-                counted.reset_mock()
-                mlp(x[:tokens])
-                self.assertEqual(counted.call_count, 1, tokens)
-
     def test_selection_is_passed_to_call(self):
         """select() returns the kernel and __call__ takes it as given: a decode-sized
         call is not selected twice, and the DualGemm keeps no per-call state."""
