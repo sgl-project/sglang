@@ -12,7 +12,8 @@ from torch.nn.parameter import Parameter
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.utils import is_gfx1250_supported, is_hip
+from sglang.srt.utils import is_gfx1250_supported
+from sglang.srt.utils.aiter import use_aiter
 
 FP8 = torch.float8_e4m3fn
 FP8_MAX = 448.0  # e4m3fn (OCP), the FP8 type of gfx1250
@@ -23,8 +24,7 @@ AMAX_FLOOR = 1e-10
 def dense_fp8_enabled() -> bool:
     return (
         envs.SGLANG_GFX1250_GPT_OSS_DENSE_FP8.get()
-        and envs.SGLANG_USE_AITER.get()
-        and is_hip()
+        and use_aiter()
         and is_gfx1250_supported()
     )
 
