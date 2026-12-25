@@ -541,9 +541,14 @@ class AWQMarlinConfig(QuantizationConfig):
                     "Layer '%s' is not supported by AWQMarlin. Falling back to unoptimized AWQ kernels.",  # noqa: E501
                     prefix,
                 )
-                return AWQConfig.from_config(self.full_config).get_quant_method(
-                    layer, prefix
-                )
+                fallback = AWQConfig.from_config(self.full_config)
+                if isinstance(layer, ParallelLMHead):
+                    # Plain AWQ dispatch only recognizes LinearBase.
+                    if fallback.group_size == -1:
+                        fallback.group_size = layer.input_size
+                    layer.scheme = AWQLinearScheme(fallback)
+                    return AWQLinearMethod(fallback)
+                return fallback.get_quant_method(layer, prefix)
             layer.scheme = self.get_linear_scheme(layer)
             return AWQLinearMethod(self)
         elif isinstance(layer, FusedMoE):
