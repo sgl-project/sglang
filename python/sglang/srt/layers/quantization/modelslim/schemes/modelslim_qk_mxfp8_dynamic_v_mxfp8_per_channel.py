@@ -7,8 +7,12 @@ import torch
 
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+from sglang.srt.utils.device import is_npu
 
 from .modelslim_kv_cache import ModelSlimKVCacheLayout, ModelSlimKVCacheScheme
+
+if is_npu():
+    from sgl_kernel_npu.operators import quant as npu_quant_ops
 
 logger = logging.getLogger(__name__)
 
@@ -114,14 +118,13 @@ class ModelSlimQKMXFP8DynamicVMXFP8PerChannelScheme(ModelSlimKVCacheScheme):
         return self.cache_layout
 
     def quantize_query(self, q):
-        import torch_npu
 
         if q.numel() == 0:
             return (
                 q.new_empty(q.shape, dtype=torch.float8_e4m3fn),
                 q.new_empty((*q.shape[:-1], q.shape[-1] // 32), dtype=torch.uint8),
             )
-        quantized, scale = torch_npu.npu_dynamic_mx_quant(
+        quantized, scale = npu_quant_ops.dynamic_mx_quant(
             q, dst_type=torch.float8_e4m3fn
         )
         return quantized, scale.view(torch.uint8).reshape(

@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING, Dict, Iterator, List, Optional
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.schedule_batch import Req
+    from sglang.srt.managers.req import Req
     from sglang.test.scripted_runtime.context.api import ScriptedContext
 
 

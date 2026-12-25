@@ -15,23 +15,27 @@ from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.step_span_utils import (
     build_detailed_annotation_suffix,
     detailed_annotations_enabled,
+    emit_staged_seq_lens,
     set_detailed_annotations_enabled,
+    stage_generation_seq_lens,
+)
+from sglang.srt.observability.profile_analysis_npu import NPUTraceHandler
+from sglang.srt.observability.roctx_profiler import (
+    roctx_profiler_pause,
+    roctx_profiler_resume,
+    start_native_profiler,
+    stop_native_profiler,
+    validate_native_profiler_activities,
 )
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
-from sglang.srt.utils import is_npu
-from sglang.srt.utils.torch_npu_patch_utils import apply_torch_npu_patches
+from sglang.srt.utils import is_hip, is_npu
+from sglang.srt.utils.common import is_mlu
 
+_is_mlu = is_mlu()
 _is_npu = is_npu()
 if _is_npu:
-    import torch_npu
-
-    patches = [
-        ["profiler.profile", torch_npu.profiler.profile],
-        ["profiler.ProfilerActivity.CUDA", torch_npu.profiler.ProfilerActivity.NPU],
-        ["profiler.ProfilerActivity.CPU", torch_npu.profiler.ProfilerActivity.CPU],
-    ]
-    apply_torch_npu_patches(torch_npu, patches)
+    NPUTraceHandler.apply_patches("srt")
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +110,6 @@ class ProfileManager:
         profile_stages: Optional[List[str]] = None,
         detailed_annotations: bool = False,
     ):
-        self.detailed_annotations = detailed_annotations
         # not supported yet
         assert start_step is None
         assert profile_by_stage, (
@@ -115,10 +118,14 @@ class ProfileManager:
         assert not merge_profiles
 
         if output_dir is None:
-            output_dir = os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")
+            output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
 
+        if err := validate_native_profiler_activities(activities, self.cpu_group):
+            return ProfileReqOutput(success=False, message=err)
+
+        self.detailed_annotations = detailed_annotations
         self.profiler_kwargs = dict(
             activities=activities,
             with_stack=with_stack,
@@ -152,25 +159,33 @@ class ProfileManager:
         # Fold the per-phase c_/g_ aggregates into the step span while this
         # stage's profile is active (v2 auto-start path; reset in _do_stop).
         set_detailed_annotations_enabled(self.detailed_annotations)
-        self.profiler = _ProfilerBase.create(
+        profiler = _ProfilerBase.create(
             **self.profiler_kwargs,
             cpu_group=self.cpu_group,
             first_rank_in_node=self.first_rank_in_node,
             output_suffix=f"-{stage}" if stage else "",
         )
-        self.profiler.start()
+        try:
+            profiler.start()
+        except Exception:
+            set_detailed_annotations_enabled(False)
+            raise
+        self.profiler = profiler
 
     def _do_stop(self):
         logger.info("Stop profiling...")
-        self.profiler.stop()
+        emit_staged_seq_lens(wait=True)
+        try:
+            self.profiler.stop()
+        finally:
+            self.profiler = None
+            # Clear the detailed step-span toggle here too: the v2 trigger auto-stop
+            # goes through _do_stop (not SchedulerProfilerManager._stop_profile), so
+            # this guarantees the flag resets on every stop path.
+            set_detailed_annotations_enabled(False)
         logger.info(
             f"Profiling done. Traces are saved to: {self.profiler_kwargs['output_dir']}"
         )
-        self.profiler = None
-        # Clear the detailed step-span toggle here too: the v2 trigger auto-stop
-        # goes through _do_stop (not SchedulerProfilerManager._stop_profile), so
-        # this guarantees the flag resets on every stop path.
-        set_detailed_annotations_enabled(False)
 
 
 def _get_stage_from_forward_mode(forward_mode: ForwardMode):
@@ -247,6 +262,13 @@ class _ProfilerBase(ABC):
     @staticmethod
     def create(activities, with_stack, record_shapes, **kwargs):
         inners = []
+        # Start native hardware profilers first so a startup failure does not leave
+        # torch.profiler or memory history recording enabled, and pause them before
+        # exporting chrome traces / memory snapshots on stop.
+        if "ROCPROF" in activities:
+            inners.append(_ProfilerRocprof(**kwargs))
+        if "CUDA_PROFILER" in activities and not ("ROCPROF" in activities and is_hip()):
+            inners.append(_ProfilerCudart(**kwargs))
         if current_platform.is_out_of_tree():
             if current_platform.get_torch_profiler_activity_str() in activities:
                 inners.append(
@@ -257,7 +279,11 @@ class _ProfilerBase(ABC):
                         record_shapes=record_shapes,
                     )
                 )
-        if ("CPU" in activities) or ("GPU" in activities):
+        if (
+            "CPU" in activities
+            or "GPU" in activities
+            or (current_platform.is_mlu() and "MLU" in activities)
+        ):
             inners.append(
                 _ProfilerTorch(
                     **kwargs,
@@ -268,8 +294,6 @@ class _ProfilerBase(ABC):
             )
         if "MEM" in activities:
             inners.append(_ProfilerMemory(**kwargs))
-        if "CUDA_PROFILER" in activities:
-            inners.append(_ProfilerCudart(**kwargs))
         if "RPD" in activities:  # for ROCM
             inners.append(_ProfilerRPD(**kwargs))
 
@@ -291,8 +315,19 @@ class _ProfilerList(_ProfilerBase):
             inner.start()
 
     def stop(self):
+        first_error: Optional[Exception] = None
         for inner in self.inners:
-            inner.stop()
+            try:
+                inner.stop()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+                else:
+                    logger.warning(
+                        "Failed to stop %s", type(inner).__name__, exc_info=True
+                    )
+        if first_error is not None:
+            raise first_error
 
 
 class _ProfilerConcreteBase(_ProfilerBase):
@@ -331,6 +366,9 @@ class _ProfilerTorch(_ProfilerConcreteBase):
                 current_platform.get_torch_profiler_activity()
             )
 
+        if hasattr(torch.profiler.ProfilerActivity, "MLU"):
+            activity_map["MLU"] = torch.profiler.ProfilerActivity.MLU
+
         torchprof_activities = [
             activity_map[a] for a in self.activities if a in activity_map
         ]
@@ -342,9 +380,7 @@ class _ProfilerTorch(_ProfilerConcreteBase):
                 self.record_shapes if self.record_shapes is not None else False
             ),
             on_trace_ready=(
-                None
-                if not _is_npu
-                else torch_npu.profiler.tensorboard_trace_handler(self.output_dir)
+                NPUTraceHandler.get_on_trace_ready(self.output_dir) if _is_npu else None
             ),
         )
         self.torch_profiler.start()
@@ -352,8 +388,10 @@ class _ProfilerTorch(_ProfilerConcreteBase):
     def stop(self):
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
 
-        self.torch_profiler.stop()
-        if not _is_npu:
+        if _is_npu:
+            NPUTraceHandler.stop_capture(self.torch_profiler)
+        else:
+            self.torch_profiler.stop()
             # Build filename with only non-zero ranks to maintain backward compatibility
             filename_parts = [self.profile_id, f"TP-{get_parallel().tp_rank}"]
 
@@ -382,9 +420,14 @@ class _ProfilerTorch(_ProfilerConcreteBase):
 
 class _ProfilerMemory(_ProfilerConcreteBase):
     def start(self):
-        torch.cuda.memory._record_memory_history(
-            max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
-        )
+        if _is_mlu:
+            torch.mlu.memory._record_memory_history(
+                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+            )
+        else:
+            torch.cuda.memory._record_memory_history(
+                max_entries=envs.SGLANG_MEM_PROFILE_MAX_ENTRIES.get()
+            )
 
     def stop(self):
         Path(self.output_dir).mkdir(parents=True, exist_ok=True)
@@ -397,20 +440,30 @@ class _ProfilerMemory(_ProfilerConcreteBase):
             + self.output_suffix
             + ".pickle",
         )
-        torch.cuda.memory._dump_snapshot(memory_profile_path)
-        torch.cuda.memory._record_memory_history(enabled=None)
+        if _is_mlu:
+            torch.mlu.memory._dump_snapshot(memory_profile_path)
+            torch.mlu.memory._record_memory_history(enabled=None)
+        else:
+            torch.cuda.memory._dump_snapshot(memory_profile_path)
+            torch.cuda.memory._record_memory_history(enabled=None)
 
 
 class _ProfilerCudart(_ProfilerConcreteBase):
     def start(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStart")
-            torch.cuda.cudart().cudaProfilerStart()
+        start_native_profiler(first_rank_in_node=self.first_rank_in_node)
 
     def stop(self):
-        if self.first_rank_in_node:
-            logger.info("Call cudaProfilerStop")
-            torch.cuda.cudart().cudaProfilerStop()
+        stop_native_profiler(first_rank_in_node=self.first_rank_in_node)
+
+
+class _ProfilerRocprof(_ProfilerConcreteBase):
+    def start(self):
+        logger.info("Call roctxProfilerResume(0)")
+        roctx_profiler_resume(0)
+
+    def stop(self):
+        logger.info("Call roctxProfilerPause(0)")
+        roctx_profiler_pause(0)
 
 
 class _ProfilerRPD(_ProfilerConcreteBase):
@@ -498,9 +551,13 @@ def build_step_span_name(
         base = f"step[{stage} bs={bs}"
 
     if detailed_annotations:
+        emit_staged_seq_lens()
         suffix = build_detailed_annotation_suffix(forward_batch)
         if suffix:
             base = f"{base} {suffix}"
+        elif forward_id is not None:
+            # No host length mirror: a later step_lens span carries the sums.
+            stage_generation_seq_lens(forward_batch, stage, forward_id)
         if forward_id is not None:
             base = f"{base} forward_id={forward_id}"
     return f"{base}]"
