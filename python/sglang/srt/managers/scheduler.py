@@ -653,6 +653,7 @@ class Scheduler(
         self.is_initializing = True
         # init_soft_watchdog starts a daemon thread that reads these on its first tick.
         self.forward_ct: int = 0
+        self._last_unblocked_grammar_forward_ct: int = -1
         # Beats while the scheduler waits inside a step (`feed_watchdog`).
         self.watchdog_heartbeats: int = 0
         # Prefill tokens processed so far; used as the aging axis for the HRRN scheduling policy. Reqs snapshot this at waiting_queue entry.
@@ -1691,6 +1692,7 @@ class Scheduler(
         self.enable_continuous_input_polling = False
         self.enable_skip_finishing_decode = False
         self.forward_ct = 0
+        self._last_unblocked_grammar_forward_ct = -1
         self.return_health_check_ipcs: Deque[Optional[str]] = deque()
         self.flush_wrapper = SchedulerFlushWrapper(
             flush_cache=self.flush_cache,
@@ -5656,7 +5658,9 @@ class Scheduler(
         self.prefill_admission_no_token = False
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
-            ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
+            ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests(
+                block=not self._has_active_work_beyond_grammar(running_batch)
+            )
             for req in ready_grammar_requests:
                 self._add_request_to_queue(req)
 
@@ -7471,6 +7475,29 @@ class Scheduler(
         # Paused loops skip on_idle; publish here so a pause-time flush_cache
         # (weight update) reaches KV-event routers before resume.
         self.kv_events_publisher.publish_kv_events()
+
+    def _has_active_work_beyond_grammar(
+        self, running_batch: Optional[ScheduleBatch]
+    ) -> bool:
+        """Return whether work other than pending grammars can advance right now."""
+        if running_batch is not None and not running_batch.is_empty():
+            return True
+        if getattr(self, "chunked_req", None) is not None:
+            return True
+        if (
+            getattr(self, "inflight_steps", None) is not None
+            and self._pending_results(ignore_idle_batches=True) > 0
+        ):
+            return True
+        if not self._pp_microbatches_drained():
+            return True
+        waiting_queue = getattr(self, "waiting_queue", None)
+        if waiting_queue is not None and len(waiting_queue) > 0:
+            forward_ct = getattr(self, "forward_ct", 0)
+            if forward_ct != getattr(self, "_last_unblocked_grammar_forward_ct", -1):
+                self._last_unblocked_grammar_forward_ct = forward_ct
+                return True
+        return False
 
     def _pending_results(self, ignore_idle_batches: bool) -> int:
         """Results still to process, optionally excluding request-free batches."""

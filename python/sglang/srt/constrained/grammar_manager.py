@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Callable
 from concurrent import futures
 from typing import TYPE_CHECKING, List
 
@@ -87,12 +88,21 @@ class GrammarManager:
         self._resolved_futures: dict[
             futures.Future, tuple[object, str | None, bool]
         ] = {}
+        # Per-request monotonic wait tracking on PP0: id(req) -> (start_ts, accounted_ticks).
+        # Tracks elapsed monotonic time per request so non-blocking polls and early
+        # FIRST_COMPLETED wakeups never exhaust another pending request's timeout budget.
+        self._clock: Callable[[], float] | None = None
+        self._req_wait_state: dict[int, tuple[float, int]] = {}
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     def __len__(self):
         return len(self.grammar_queue)
 
     def clear(self):
         self._resolved_futures.clear()
+        self._req_wait_state.clear()
         if self.grammar_backend:
             self.grammar_backend.reset()
 
@@ -200,6 +210,7 @@ class GrammarManager:
                 if isinstance(req.grammar, futures.Future) and req.grammar:
                     self._resolved_futures.pop(req.grammar, None)
                     req.grammar.cancel()
+                self._req_wait_state.pop(id(req), None)
                 req.set_finish_with_abort("Aborted by AbortReq.")
 
     def _get_request_thinking_budget(self, req: Req) -> int | None:
@@ -293,13 +304,20 @@ class GrammarManager:
 
         if add_to_grammar_queue:
             move([req], self.grammar_queue)
+            if self.pp_rank == 0:
+                self._req_wait_state[id(req)] = (self._now(), 0)
 
         return add_to_grammar_queue
 
-    def get_ready_grammar_requests(self) -> List[Req]:
+    def get_ready_grammar_requests(self, *, block: bool = True) -> List[Req]:
         """
         Return the requests whose grammar is ready, then those that timed out.
         They stay in grammar_queue for the caller to move into their queue.
+
+        When `block` is False (e.g. active GPU work exists beyond grammar
+        compilation), performs a non-blocking scan without waiting. Timeout
+        progress is accounted per request using elapsed monotonic time against
+        `SGLANG_GRAMMAR_POLL_INTERVAL` and `SGLANG_GRAMMAR_MAX_POLL_ITERATIONS`.
 
         For PP0, DP/TP group rank i returns two sets ready_reqs_i,
         failed_reqs_i. ready_reqs_all = all_gather(ready_reqs_i) within
@@ -324,9 +342,17 @@ class GrammarManager:
         cacheable_invalid_idxs: set[int] = set()
 
         if self.pp_rank == 0:
-            # Poll for ready requests
-            start_time = time.perf_counter()
-            while time.perf_counter() - start_time < self.SGLANG_GRAMMAR_POLL_INTERVAL:
+            active_req_ids = {id(req) for req in grammar_queue}
+            if self._req_wait_state and not (
+                self._req_wait_state.keys() <= active_req_ids
+            ):
+                for stale_id in list(self._req_wait_state):
+                    if stale_id not in active_req_ids:
+                        self._req_wait_state.pop(stale_id, None)
+
+            def _scan_once() -> tuple[list[futures.Future], bool]:
+                pending_futures: list[futures.Future] = []
+                newly_ready = False
                 for i, req in enumerate(grammar_queue):
                     if i in ready_req_idxs:
                         continue
@@ -335,11 +361,14 @@ class GrammarManager:
                         req.finished() or req.grammar is None
                     ):  # It is aborted by AbortReq
                         ready_req_idxs.add(i)
+                        newly_ready = True
                         continue
 
                     assert isinstance(req.grammar, futures.Future), f"{req=}"
                     if req.grammar.done():
                         ready_req_idxs.add(i)
+                        if req.grammar not in self._resolved_futures:
+                            newly_ready = True
                         if need_pre_resolve:
                             _, err_msg, is_cacheable = self._resolve_future(req)
                             if err_msg is not None:
@@ -348,26 +377,60 @@ class GrammarManager:
                                     cacheable_invalid_idxs.add(i)
                                 else:
                                     failed_req_idxs.add(i)
+                    else:
+                        pending_futures.append(req.grammar)
+                return pending_futures, newly_ready
 
-                if len(ready_req_idxs) == len(grammar_queue):
-                    break
-
-                # Sleep a bit to avoid busy waiting
-                time.sleep(self.SGLANG_GRAMMAR_POLL_INTERVAL / 10)
-
-            # Check failed requests
-            for i, req in enumerate(grammar_queue):
-                if i not in ready_req_idxs:
-                    # grammar_wait_ct is only updated on PP0; later PP ranks
-                    # receive PP0's ready/failed decision through PP sync.
-                    grammar_queue[i].grammar_wait_ct += 1
-                    if (
-                        grammar_queue[i].grammar_wait_ct
-                        >= self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS
-                    ):
-                        # Timeout after max poll iterations
-                        # The actual waiting time is SGLANG_GRAMMAR_MAX_POLL_ITERATIONS * max(SGLANG_GRAMMAR_POLL_INTERVAL, GPU_forward_batch_latency)
+            def _update_wait_timeouts(now: float) -> None:
+                interval = self.SGLANG_GRAMMAR_POLL_INTERVAL
+                max_iters = self.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS
+                for i, req in enumerate(grammar_queue):
+                    if i in ready_req_idxs:
+                        continue
+                    if interval <= 0:
+                        # grammar_wait_ct is only updated on PP0; later PP ranks
+                        # receive PP0's ready/failed decision through PP sync.
+                        req.grammar_wait_ct += 1
+                    else:
+                        req_id = id(req)
+                        state = self._req_wait_state.get(req_id)
+                        if state is None:
+                            start_ts, accounted_ticks = now, 0
+                            self._req_wait_state[req_id] = (start_ts, accounted_ticks)
+                        else:
+                            start_ts, accounted_ticks = state
+                        elapsed = max(0.0, now - start_ts)
+                        total_ticks = int((elapsed + interval * 1e-9) // interval)
+                        delta_ticks = total_ticks - accounted_ticks
+                        if delta_ticks > 0:
+                            req.grammar_wait_ct += delta_ticks
+                            self._req_wait_state[req_id] = (start_ts, total_ticks)
+                    if req.grammar_wait_ct >= max_iters:
+                        # Timeout after SGLANG_GRAMMAR_MAX_POLL_ITERATIONS * SGLANG_GRAMMAR_POLL_INTERVAL
                         failed_req_idxs.add(i)
+
+            pending_futures, newly_ready = _scan_once()
+            _update_wait_timeouts(self._now())
+
+            # Wait only when blocking is allowed, nothing failed locally, and we
+            # do not already have locally-admittable or newly-ready work to sync.
+            # Under TP/CP sync, already-resolved ready entries from earlier rounds
+            # (`newly_ready=False`) still wait to avoid tight all_gather spins.
+            should_wait = (
+                block
+                and self.SGLANG_GRAMMAR_POLL_INTERVAL > 0
+                and bool(pending_futures)
+                and not failed_req_idxs
+                and not (bool(ready_req_idxs) and (not sync_groups or newly_ready))
+            )
+            if should_wait:
+                futures.wait(
+                    pending_futures,
+                    timeout=self.SGLANG_GRAMMAR_POLL_INTERVAL,
+                    return_when=futures.FIRST_COMPLETED,
+                )
+                _scan_once()
+                _update_wait_timeouts(self._now())
 
             # Sync along TP, then CP: their Cartesian product is one DP batch.
             synced_ready_req_idxs = ready_req_idxs
@@ -465,6 +528,7 @@ class GrammarManager:
         return_reqs: List[Req] = []
         for i in sorted(synced_ready_req_idxs):
             req = grammar_queue[i]
+            self._req_wait_state.pop(id(req), None)
             return_reqs.append(req)
             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
                 if isinstance(req.grammar, futures.Future):
@@ -501,6 +565,7 @@ class GrammarManager:
         # Return failed requests
         for i in sorted(synced_failed_req_idxs):
             req = grammar_queue[i]
+            self._req_wait_state.pop(id(req), None)
             return_reqs.append(req)
             if req.finished() or req.grammar is None:  # It is aborted by AbortReq
                 if isinstance(req.grammar, futures.Future):

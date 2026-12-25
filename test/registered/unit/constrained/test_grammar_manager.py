@@ -16,8 +16,11 @@ Usage:
 """
 
 import os
+import threading
+import time
 import unittest
-from concurrent.futures import Future
+from concurrent import futures
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -64,7 +67,20 @@ from sglang.srt.sampling.sampling_params import (
 )
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import enter_override, enter_scope
+from sglang.test.test_utils import (
+    enter_override,
+    enter_scope,
+    maybe_stub_sgl_kernel,
+)
+
+maybe_stub_sgl_kernel()
+
+from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.inflight_steps import (
+    InflightStep,
+    InflightSteps,
+)
 
 register_cpu_ci(9, "base-a-test-cpu")
 
@@ -735,6 +751,188 @@ class TestGetReadyGrammarRequests(unittest.TestCase):
         req.set_finish_with_abort.assert_called_once()
         self.assertIn("timed out", req.set_finish_with_abort.call_args[0][0])
 
+    def test_nonblocking_and_early_wakeups_preserve_timeout_budget(self):
+        """Non-blocking polls and fast early wakeups preserve per-request timeout budgets."""
+        mgr = self._make_mgr()
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.005
+        mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 2  # 10 ms total budget
+        now = [10.0]
+        mgr._clock = lambda: now[0]
+
+        g_obj = MagicMock(spec=BaseGrammarObject)
+        g_obj.copy.return_value = g_obj
+        ready_req = _pending_json_req("ready", Future(), rid="ready")
+        ready_req.grammar.set_result(g_obj)
+        slow_req = _pending_json_req("slow", Future(), rid="slow")
+        slow_req.grammar_wait_ct = 0
+        move([ready_req, slow_req], mgr.grammar_queue)
+        waiting = IndexedReqList(ListKind.WAITING)
+
+        # Already-ready future returns immediately without waiting or charging slow_req.
+        with patch("sglang.srt.constrained.grammar_manager.futures.wait") as mock_wait:
+            ready = mgr.get_ready_grammar_requests(block=True)
+            self.assertEqual(ready, [ready_req])
+            move(ready, waiting)
+            # Active non-blocking polls advance wait_ct strictly by elapsed monotonic time.
+            now[0] = 10.003
+            self.assertEqual(mgr.get_ready_grammar_requests(block=False), [])
+            self.assertEqual(slow_req.grammar_wait_ct, 0)
+            now[0] = 10.005
+            self.assertEqual(mgr.get_ready_grammar_requests(block=False), [])
+            self.assertEqual(slow_req.grammar_wait_ct, 1)
+            mock_wait.assert_not_called()
+
+        # Enqueue staggered req_b at t=10.006, then trigger 3 fast early wakeups.
+        now[0] = 10.006
+        mgr.grammar_backend.get_cached_or_future_value.side_effect = lambda *_: (
+            Future(),
+            False,
+        )
+        req_b = _make_req(json_schema="b", rid="b")
+        self.assertTrue(mgr.process_req_with_grammar(req_b))
+        for step in range(3):
+            fast_f = Future()
+            fast_req = _pending_json_req(f"fast-{step}", fast_f, rid=f"fast-{step}")
+            move([fast_req], mgr.grammar_queue)
+            with patch(
+                "sglang.srt.constrained.grammar_manager.futures.wait",
+                side_effect=lambda fs, _f=fast_f, **_: (
+                    now.__setitem__(0, now[0] + 0.00004),
+                    _f.set_result(g_obj),
+                    ({_f}, set(fs) - {_f}),
+                )[2],
+            ) as mock_wait:
+                res = mgr.get_ready_grammar_requests(block=True)
+            mock_wait.assert_called_once()
+            self.assertEqual(res, [fast_req])
+            move(res, waiting)
+            self.assertEqual((slow_req.grammar_wait_ct, req_b.grammar_wait_ct), (1, 0))
+
+        # At t=10.010 slow_req hits 10 ms and aborts; req_b (4 ms elapsed) stays queued.
+        now[0] = 10.010
+        with patch("sglang.srt.constrained.grammar_manager.futures.wait") as mock_wait:
+            res = mgr.get_ready_grammar_requests(block=True)
+        mock_wait.assert_not_called()
+        self.assertEqual(res, [slow_req])
+        slow_req.set_finish_with_abort.assert_called_once()
+        move(res, waiting)
+
+        # At t=10.011 req_b hits 5 ms; clear() resets tracking state, then idle wait times it out.
+        now[0] = 10.011
+        self.assertEqual(mgr.get_ready_grammar_requests(block=False), [])
+        self.assertEqual(req_b.grammar_wait_ct, 1)
+        mgr.clear()
+        self.assertEqual(mgr._req_wait_state, {})
+        with patch(
+            "sglang.srt.constrained.grammar_manager.futures.wait",
+            side_effect=lambda fs, **kw: (
+                now.__setitem__(0, now[0] + kw["timeout"]),
+                (set(), set(fs)),
+            )[1],
+        ) as mock_wait:
+            res = mgr.get_ready_grammar_requests(block=True)
+        mock_wait.assert_called_once()
+        self.assertEqual(
+            mock_wait.call_args.kwargs["return_when"], futures.FIRST_COMPLETED
+        )
+        self.assertEqual(res, [req_b])
+        self.assertEqual(req_b.grammar_wait_ct, 2)
+        self.assertEqual(mgr._req_wait_state, {})
+
+    def test_first_completed_wakes_early_with_mixed_futures(self):
+        """Blocking wait wakes on FIRST_COMPLETED when a fast future beats a slow one."""
+        mgr = self._make_mgr()
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.2
+        mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 10
+        g_obj = MagicMock(spec=BaseGrammarObject)
+        g_obj.copy.return_value = g_obj
+
+        fast_started, slow_gate = threading.Event(), threading.Event()
+        self.addCleanup(fast_started.set)
+        self.addCleanup(slow_gate.set)
+        real_wait = futures.wait
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            fast_req = _pending_json_req(
+                "fast",
+                pool.submit(
+                    lambda: (fast_started.wait(0.2), time.sleep(0.005), g_obj)[2]
+                ),
+                rid="fast",
+            )
+            slow_req = _pending_json_req(
+                "slow",
+                pool.submit(lambda: (slow_gate.wait(0.5), g_obj)[1]),
+                rid="slow",
+            )
+            slow_req.grammar_wait_ct = 0
+            move([fast_req, slow_req], mgr.grammar_queue)
+            try:
+                with patch(
+                    "sglang.srt.constrained.grammar_manager.futures.wait",
+                    side_effect=lambda *a, **kw: (
+                        fast_started.set(),
+                        real_wait(*a, **kw),
+                    )[1],
+                ) as mock_wait:
+                    t0 = time.monotonic()
+                    result = mgr.get_ready_grammar_requests(block=True)
+                    elapsed = time.monotonic() - t0
+            finally:
+                slow_gate.set()
+
+        mock_wait.assert_called_once()
+        self.assertEqual(
+            mock_wait.call_args.kwargs["return_when"], futures.FIRST_COMPLETED
+        )
+        self.assertEqual(result, [fast_req])
+        self.assertLess(elapsed, 0.1)
+        self.assertEqual(slow_req.grammar_wait_ct, 0)
+
+    @patch("sglang.srt.constrained.grammar_manager.torch.distributed.all_gather_object")
+    def test_tp2_disjoint_ready_probes_then_paces(self, mock_all_gather):
+        """TP=2 disjoint-ready probes immediately on newly ready work, then paces via wait."""
+        mgr = self._make_mgr()
+        mgr.grammar_sync_size = 2
+        mgr.SGLANG_GRAMMAR_POLL_INTERVAL = 0.2
+        mgr.SGLANG_GRAMMAR_MAX_POLL_ITERATIONS = 10
+
+        g_obj = MagicMock(spec=BaseGrammarObject)
+        g_obj.copy.return_value = g_obj
+        req0 = _pending_json_req("s0", Future(), rid="r0")
+        req0.grammar.set_result(g_obj)
+        req1 = _pending_json_req("s1", Future(), rid="r1")
+        req1.grammar_wait_ct = 0
+        move([req0, req1], mgr.grammar_queue)
+
+        def fake_all_gather(output_list, local_obj, group=None):  # noqa: ARG001
+            output_list[0] = local_obj
+            output_list[1] = ({1}, set(), {}, set())
+
+        mock_all_gather.side_effect = fake_all_gather
+
+        with patch(
+            "sglang.srt.constrained.grammar_manager.futures.wait",
+            side_effect=lambda fs, **kw: (set(), set(fs)),
+        ) as mock_wait:
+            # Round 1: newly ready req0 probes peers without waiting.
+            self.assertEqual(mgr.get_ready_grammar_requests(block=True), [])
+            mock_wait.assert_not_called()
+
+            # Round 2: no newly ready work -> paces pending req1 via FIRST_COMPLETED wait.
+            self.assertEqual(mgr.get_ready_grammar_requests(block=True), [])
+            mock_wait.assert_called_once()
+            self.assertEqual(set(mock_wait.call_args.args[0]), {req1.grammar})
+            self.assertEqual(
+                mock_wait.call_args.kwargs["return_when"], futures.FIRST_COMPLETED
+            )
+
+            # Round 3: req1 becomes newly ready -> probes immediately and admits.
+            mock_wait.reset_mock()
+            req1.grammar.set_result(g_obj)
+            self.assertEqual(mgr.get_ready_grammar_requests(block=True), [req1])
+            mock_wait.assert_not_called()
+
 
 class _FakePPSendWork:
     def __init__(self):
@@ -1041,6 +1239,86 @@ class TestContinuedReasoningGrammar(unittest.TestCase):
                 grammar.rollback(2)
                 self.assertTrue(self._allowed(grammar, "x"))
                 self.assertTrue(self._allowed(grammar, _MISTRAL_END_THINK))
+
+
+class TestSchedulerActiveWorkBeyondGrammar(unittest.TestCase):
+    """Test Scheduler._has_active_work_beyond_grammar and non-blocking call-site wiring."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+        publish(
+            ServerArgs(model_path="dummy"),
+            role="scheduler",
+            ranks=SpawnRanks(world_rank=0),
+        )
+
+    def _bare_scheduler(self) -> Scheduler:
+        class _StubScheduler(Scheduler):
+            def __init__(self):
+                pass
+
+        return _StubScheduler()
+
+    def test_has_active_work_beyond_grammar(self):
+        s = self._bare_scheduler()
+        self.assertFalse(s._has_active_work_beyond_grammar(None))
+        self.assertFalse(s._has_active_work_beyond_grammar(ScheduleBatch(reqs=[])))
+        self.assertTrue(
+            s._has_active_work_beyond_grammar(ScheduleBatch(reqs=[_make_req()]))
+        )
+
+        # Chunked prefill and non-idle overlap inflight steps count as active work.
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        move([_make_req()], s.chunked_reqs)
+        self.assertTrue(s._has_active_work_beyond_grammar(ScheduleBatch(reqs=[])))
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+
+        s.inflight_steps = InflightSteps()
+        s.inflight_steps.push(InflightStep(batch=ScheduleBatch(reqs=[]), result=None))
+        self.assertFalse(s._has_active_work_beyond_grammar(None))
+        s.inflight_steps.push(
+            InflightStep(batch=ScheduleBatch(reqs=[_make_req()]), result=None)
+        )
+        self.assertTrue(s._has_active_work_beyond_grammar(None))
+        s.inflight_steps = InflightSteps()
+
+        # Undrained PP microbatches count as active work.
+        with get_parallel().override(pp_size=2):
+            s.running_mbs, s.mbs = [ScheduleBatch(reqs=[_make_req()])], [None]
+            self.assertTrue(s._has_active_work_beyond_grammar(None))
+            s.running_mbs = [ScheduleBatch(reqs=[])]
+            s.mbs = [ScheduleBatch(reqs=[])]
+            self.assertFalse(s._has_active_work_beyond_grammar(None))
+
+        # Waiting queue unblocks at most once per forward_ct step.
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move([_make_req()], s.waiting_queue)
+        s.forward_ct = 5
+        self.assertTrue(s._has_active_work_beyond_grammar(None))
+        self.assertFalse(s._has_active_work_beyond_grammar(None))
+        s.forward_ct = 6
+        self.assertTrue(s._has_active_work_beyond_grammar(None))
+        self.assertFalse(s._has_active_work_beyond_grammar(None))
+
+    def test_prefill_and_decode_pass_block_flag(self):
+        s = self._bare_scheduler()
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        s.enable_priority_preemption = False
+        s.is_hybrid_swa = False
+        s.grammar_manager = MagicMock()
+        s.grammar_manager.has_waiting_grammars.return_value = True
+        s.grammar_manager.get_ready_grammar_requests.return_value = []
+
+        for fn in (
+            lambda b: s._get_new_batch_prefill_raw(None, b),
+            s._get_new_prebuilt_batch,
+        ):
+            fn(ScheduleBatch(reqs=[_make_req()]))
+            s.grammar_manager.get_ready_grammar_requests.assert_called_with(block=False)
+            fn(ScheduleBatch(reqs=[]))
+            s.grammar_manager.get_ready_grammar_requests.assert_called_with(block=True)
 
 
 if __name__ == "__main__":
