@@ -2146,6 +2146,9 @@ class Envs:
     # whole groups. Unset is one call per request and chunk, or four groups per call
     # with the ViT CUDA graph on; with the graph on, every call takes that many groups.
     SGLANG_MM_VIT_MAX_PATCHES_PER_CALL = EnvInt(None)
+    # XPU: cap tiles per InternVL ViT forward for stable tp>1 execution.
+    # 12 = InternVL per-image tile cap (IMAGE_MAX_NUM); 0 = off.
+    SGLANG_VIT_MAX_TILES = EnvInt(12)
     SGLANG_IMAGE_MAX_PIXELS = EnvInt(16384 * 28 * 28)
     SGLANG_RESIZE_RESAMPLE = EnvStr("")
     SGLANG_MM_BUFFER_SIZE_MB = EnvInt(0)

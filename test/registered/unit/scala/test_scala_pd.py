@@ -3,6 +3,7 @@
 
 """Canonical PD export and source-read retirement contracts (CPU only)."""
 
+import itertools
 import sys
 import threading
 import unittest
@@ -23,6 +24,8 @@ from sglang.srt.disaggregation.common.dcp.plan import (
     DCPTokenTransferPlan,
     build_dcp_token_transfer_plan,
 )
+from sglang.srt.disaggregation.common.messages import Inbound
+from sglang.srt.disaggregation.common.negotiation import WireVersion
 from sglang.srt.disaggregation.common.utils import TransferKVChunk
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.nixl.buffers import BufferKeys
@@ -31,7 +34,6 @@ from sglang.srt.disaggregation.nixl.conn import (
     NixlKVManager,
     NixlKVReceiver,
     NixlKVSender,
-    PeerBuffers,
     _NixlPostError,
     _require_posted,
 )
@@ -41,6 +43,8 @@ from sglang.srt.disaggregation.nixl.transport import (
     Registration,
     _expand_runs,
 )
+from sglang.srt.disaggregation.nixl.wire import legacy as nixl_legacy
+from sglang.srt.disaggregation.nixl.wire import v1 as nixl_v1
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import (
     KVClassType,
@@ -90,6 +94,7 @@ from sglang.srt.scala.nixl import ScalaNixlKVManager, ScalaNixlTransport
 from sglang.srt.scala.paged_layout import PagedStateLayout
 from sglang.srt.scala.tree_cache import ScalaUnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.nixl_utils import nixl_peer, nixl_peer_layout, nixl_registration
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tree_slots import tree_slots_of
 
@@ -101,13 +106,13 @@ def _attach_agent(manager, agent):
     manager.agent = agent
     manager.transport = ScalaNixlTransport(agent=agent)
     manager.transport.on_post = manager._track_source_read
+    manager._staging_key_indices = itertools.count()
     manager._staging_keys = {}
     manager._peers = {}
 
 
-def _register_kv(manager, peers):
-    """Register the manager's canonical KV regions and import `peers`
-    ({agent name: registration info}) as the bootstrap handshake does."""
+def _register_kv(manager):
+    """Register the manager's canonical KV regions as pinned host memory."""
     args = manager.kv_args
     manager._local_keys = BufferKeys.for_buffers(args.kv_data_ptrs, [], [])
     manager.transport.register_all(
@@ -118,16 +123,39 @@ def _register_kv(manager, peers):
             )
         ]
     )
-    for name, info in peers.items():
-        keys = BufferKeys.for_buffers(info.dst_kv_ptrs, [], [])
-        remote = manager.transport.import_registration(
-            agent_name=name,
-            metadata=b"",
-            bases=dict(keys.pair(info.dst_kv_ptrs, [], [])),
-            devices=dict.fromkeys(keys.kv, info.gpu_id),
-        )
-        manager._peers[name] = PeerBuffers(remote=remote, keys=keys)
     manager.agent.register_memory.reset_mock()
+
+
+def _dcp_peer(manager, *, size, rank, width, name="peer", gpu_id=5):
+    return nixl_peer(
+        manager.transport,
+        name,
+        gpu_id=gpu_id,
+        kv=[2000],
+        layout=nixl_peer_layout(
+            attn_tp_size=size, tp_rank=rank, dcp_size=size, dcp_rank=rank
+        ),
+        dst_homogeneous_mem_kind="VRAM",
+        dcp_token_item_lens=[width],
+        dcp_dst_region_indices=[0],
+    )
+
+
+def _page_peer(manager, rank):
+    return nixl_peer(
+        manager.transport,
+        "peer",
+        gpu_id=5,
+        kv=[3000, 4000],
+        layout=nixl_peer_layout(
+            attn_tp_size=2,
+            dcp_size=2,
+            dcp_rank=rank,
+            kv_item_lens=[32, 32],
+            kv_layer_ids=[1, 3],
+            num_slots=8,
+        ),
+    )
 
 
 def _post_read(manager, xfer, post_msg):
@@ -257,16 +285,7 @@ class TestScalaPD(CustomTestCase):
         manager.agent.transfer.return_value = "PROC"
         manager.agent.check_xfer_state.return_value = "DONE"
 
-        def peer(rank):
-            return SimpleNamespace(
-                dst_dcp_size=2,
-                dst_dcp_rank=rank,
-                dst_homogeneous_mem_kind="VRAM",
-                dcp_token_item_lens=[64],
-                dcp_dst_region_indices=[0],
-                dst_kv_ptrs=[2000],
-                gpu_id=5,
-            )
+        peers = [_dcp_peer(manager, size=2, rank=rank, width=64) for rank in range(2)]
 
         def send(rows, rank, packed_source_by_dcp_rank):
             rows = np.array(rows, dtype=np.int64)
@@ -274,12 +293,12 @@ class TestScalaPD(CustomTestCase):
             plan = DCPTokenTransferPlan(
                 rows, np.arange(len(rows), dtype=np.int64), empty, empty
             )
-            dst_info = peer(rank)
+            dst_info = peers[rank]
             with self._cpu_pack_allocations():
                 packed = manager._pack_dcp_rank_once(
                     None, dst_info, rows, packed_source_by_dcp_rank
                 )
-            handles = manager.send_kvcache_dcp("peer", dst_info, plan, packed)
+            handles = manager.send_kvcache_dcp(dst_info, plan, packed)
             self.assertEqual([handle.xfer for handle in handles], ["read"])
             descriptors = manager.agent.get_xfer_descs.call_args_list[-2].args[0]
             # Four alternating canonical rows must become ONE bulk descriptor.
@@ -291,7 +310,7 @@ class TestScalaPD(CustomTestCase):
             return ptr, size, packed
 
         with get_context().override_server_args(chunked_prefill_size=8):
-            _register_kv(manager, {"peer": peer(0)})
+            _register_kv(manager)
             manager._init_dcp_pack_buffers_once(2)
             # No HBM pack buffer: the worker passes pack_buffer=None.
             self.assertEqual(manager._dcp_pack_buffers, [])
@@ -314,14 +333,13 @@ class TestScalaPD(CustomTestCase):
             self.assertEqual(manager.agent.register_memory.call_count, 2)
             # An empty rank packs nothing and posts nothing.
             empty_sources = {}
-            empty_peer = peer(0)
+            empty_peer = peers[0]
             none = np.empty((0,), dtype=np.int64)
             self.assertIsNone(
                 manager._pack_dcp_rank_once(None, empty_peer, none, empty_sources)
             )
             self.assertEqual(
                 manager.send_kvcache_dcp(
-                    "peer",
                     empty_peer,
                     DCPTokenTransferPlan(none, none, none, none),
                     None,
@@ -340,7 +358,7 @@ class TestScalaPD(CustomTestCase):
     def test_dcp_packing_cannot_resize_a_registered_buffer(self):
         manager = self._manager()
         manager.kv_args = SimpleNamespace(page_size=4)
-        peer = SimpleNamespace(dst_dcp_size=2, dst_dcp_rank=0)
+        peer = nixl_peer(None, "peer", layout=nixl_peer_layout(dcp_size=2))
         _attach_agent(manager, Mock())
         with get_context().override_server_args(
             chunked_prefill_size=-1, max_prefill_tokens=4
@@ -351,7 +369,7 @@ class TestScalaPD(CustomTestCase):
         manager.agent.register_memory.assert_not_called()
 
     def _assert_packing_blocked(self, manager):
-        peer = SimpleNamespace(dst_dcp_size=2, dst_dcp_rank=0)
+        peer = nixl_peer(None, "peer", layout=nixl_peer_layout(dcp_size=2))
         with self.assertRaisesRegex(RuntimeError, "unproven retirement"):
             manager._pack_dcp_rows(peer, np.array([0]))
 
@@ -385,42 +403,25 @@ class TestScalaPD(CustomTestCase):
         manager.src_mem_kind = "DRAM"
         manager.aux_writer_tp = None
         manager.send_kv_status_message = Mock()
-        manager.decode_kv_args_table = {
-            f"peer{rank}": SimpleNamespace(
-                decode_tp_size=2,
-                decode_tp_rank=rank,
-                dst_dcp_size=2,
-                dst_dcp_rank=rank,
-                dst_draft_rows_dcp_collapsed=False,
-                dcp_token_item_lens=[8],
-                dcp_dst_region_indices=[0],
-                dst_homogeneous_mem_kind="VRAM",
-                dst_kv_ptrs=[2000],
-                dst_aux_ptrs=[],
-                dst_aux_item_lens=None,
-                gpu_id=rank,
-                requires_dcp_relayout=True,
-                layout_error=None,
-            )
-            for rank in range(2)
-        }
+        agent = Mock()
+        _attach_agent(manager, agent)
+        _register_kv(manager)
         manager.transfer_infos[1] = {
-            name: TransferInfo(
+            _dcp_peer(
+                manager, size=2, rank=rank, width=8, name=f"peer{rank}", gpu_id=rank
+            ): TransferInfo(
                 room=1,
                 endpoint="decode",
-                dst_port=1000 + peer.gpu_id,
-                agent_name=name,
+                dst_port=1000 + rank,
+                agent_name=f"peer{rank}",
                 dst_kv_indices=np.arange(3, dtype=np.int32),
                 dst_aux_index=0,
                 required_dst_info_num=2,
                 dst_state_indices=[],
                 decode_prefix_len=8,
             )
-            for name, peer in manager.decode_kv_args_table.items()
+            for rank in range(2)
         }
-        agent = Mock()
-        _attach_agent(manager, agent)
-        _register_kv(manager, manager.decode_kv_args_table)
         agent.get_xfer_descs.side_effect = lambda descs, kind: descs
         agent.initialize_xfer.side_effect = lambda op, src, dst, peer: SimpleNamespace(
             peer=peer, src=src, dst=dst, pending=True
@@ -1016,40 +1017,67 @@ class TestScalaPD(CustomTestCase):
         """One recurrent-state send through real registration and peer import."""
         manager = self._manager()
         manager.pp_size = 1
+        manager.attn_tp_size = manager.dcp_size = 1
+        manager.dcp_rank = 0
+        manager.is_mla_backend = manager.is_hybrid_mla_backend = False
+        manager._peer_wire_versions = None
+        manager._peer_agents = {}
+        manager._prepared_state_plans = {}
+        manager._prepared_state_components = manager._prepared_state_component_indices(
+            "UCX"
+        )
+        manager._num_slots_src = 8
         manager.kv_args = SimpleNamespace(
             gpu_id=3,
-            kv_data_ptrs=[],
-            kv_data_lens=[],
-            kv_data_mem_kinds=[],
+            kv_data_ptrs=[100],
+            kv_data_lens=[256],
+            kv_data_mem_kinds=["DRAM"],
+            kv_item_lens=[32],
+            kv_layer_ids=[1],
+            dsa_kv_format=None,
             aux_data_ptrs=[],
             aux_data_lens=[],
             state_data_ptrs=[[1000]],
             state_data_lens=[[4096]],
         )
-        manager._local_keys = BufferKeys.for_buffers([], [], [[1000]])
+        manager._local_keys = BufferKeys.for_buffers([100], [], [[1000]])
         _attach_agent(manager, Mock())
         manager.agent.initialize_xfer.return_value = "state"
         manager.agent.transfer.return_value = "PROC"
         manager.register_buffer_to_engine()
-        peer = manager._import_peer(
-            SimpleNamespace(
-                agent_name="peer",
-                agent_metadata=b"",
-                gpu_id=4,
-                dst_kv_ptrs=[500],
-                dst_kv_mem_kinds=dst_kv_mem_kinds,
-                dst_aux_ptrs=[],
-                dst_state_data_ptrs=[[2000]],
-                staging_base_ptr=0,
-            )
-        )
-        manager._peers = {"peer": peer}
-        manager._send_mamba_state(
+        registration = nixl_registration(
             "peer",
+            gpu_id=4,
+            kv=[500],
+            state=[[2000]],
+            layout=nixl_peer_layout(
+                kv_mem_kinds=dst_kv_mem_kinds,
+                kv_item_len=32,
+                kv_item_lens=[32],
+                kv_layer_ids=[1],
+                num_slots=8,
+                state_item_lens=[[length]],
+                state_layer_ids=[[7]],
+                state_dim_per_tensor=[[]],
+            ),
+        )
+        frames = nixl_legacy.encode_register(registration)
+        manager._on_register(nixl_legacy.parse_register(frames[1:]))
+        peer = manager._peers["peer"]
+        self.assertIsNone(peer.layout_rejection)
+        # A repeated REGISTER must reuse the peer already bound to live rooms,
+        # including when the same registration arrives on the newer wire.
+        for version in (1, 2):
+            body, blobs = nixl_v1.encode_register(registration, transport_ver=version)
+            inbound = Inbound(WireVersion(1, version), body, blobs)
+            manager._on_register(nixl_v1.parse_register(inbound))
+            self.assertIs(manager._peers["peer"], peer)
+        manager._send_mamba_state(
+            peer,
             [2],
             [1000],
             [length],
-            [2000],
+            peer.state_registered[0],
             [5],
             src_layer_ids=[7],
             dst_layer_ids=[7],
@@ -1146,37 +1174,6 @@ class TestScalaPD(CustomTestCase):
         manager.check_status = Mock(return_value=KVPoll.Transferring)
         manager.update_status = Mock()
         manager.send_kv_status_message = Mock()
-        manager.transfer_infos = {
-            1: {
-                "peer": SimpleNamespace(
-                    room=1,
-                    is_dummy=False,
-                    agent_name="peer",
-                    endpoint="decode",
-                    dst_port=1,
-                    dst_kv_indices=np.array([3]),
-                    dst_state_indices=[[4]],
-                )
-            }
-        }
-        manager.decode_kv_args_table = {
-            "peer": SimpleNamespace(
-                decode_tp_size=1,
-                requires_dcp_relayout=False,
-                layout_error=None,
-                kv_xfer_segments=None,
-                dst_homogeneous_mem_kind="VRAM",
-                dst_kv_ptrs=[2000],
-                gpu_id=0,
-                dst_aux_ptrs=[4000],
-                dst_aux_item_lens=None,
-                dst_state_data_ptrs=[[3000]],
-                decode_tp_rank=0,
-                dst_state_item_lens=[[64]],
-                dst_state_dim_per_tensor=[[]],
-                dst_state_layer_ids=[[7]],
-            )
-        }
         completion = Future()
         calls = []
         resolved_at_poll = []
@@ -1195,8 +1192,33 @@ class TestScalaPD(CustomTestCase):
                 transfer=lambda handle: "PROC",
                 check_xfer_state=check,
                 check_remote_metadata=lambda agent_name: True,
+                add_remote_agent=lambda metadata: None,
             ),
         )
+
+        peer = nixl_peer(
+            manager.transport,
+            "peer",
+            kv=[2000],
+            aux=[4000],
+            state=[[3000]],
+            dst_homogeneous_mem_kind="VRAM",
+            layout=nixl_peer_layout(
+                state_item_lens=[[64]], state_dim_per_tensor=[[]], state_layer_ids=[[7]]
+            ),
+        )
+        manager.transfer_infos[1] = {
+            peer: TransferInfo(
+                room=1,
+                agent_name="peer",
+                endpoint="decode",
+                dst_port=1,
+                dst_kv_indices=np.array([3]),
+                dst_aux_index=0,
+                required_dst_info_num=1,
+                dst_state_indices=[[4]],
+            )
+        }
 
         def send_kv(*args, **kwargs):
             return _post_read(manager, "kv", "post kv")
@@ -1232,19 +1254,29 @@ class TestScalaPD(CustomTestCase):
     def test_canonical_peer_requires_matching_tp_and_homogeneous_decoder(self):
         manager = self._manager()
         manager.attn_tp_size = 2
-        peer = SimpleNamespace(
-            decode_tp_size=1, dst_dcp_size=1, dst_kv_mem_kinds=["VRAM"]
-        )
+
+        def peer(tp_size, kinds):
+            return nixl_peer(
+                None,
+                "peer",
+                kv=[1000, 2000],
+                layout=nixl_peer_layout(attn_tp_size=tp_size, kv_mem_kinds=kinds),
+            )
+
         with self.assertRaisesRegex(ValueError, "matching"):
-            manager._prepare_payload_xfer(peer)
-        peer.decode_tp_size = 2
-        peer.dst_kv_mem_kinds = ["DRAM"]
-        with patch.object(NixlKVManager, "_prepare_payload_xfer") as prepare:
-            manager._prepare_payload_xfer(peer)
-        prepare.assert_called_once_with(peer)
-        peer.dst_kv_mem_kinds = ["DRAM", "VRAM"]
+            manager._prepare_payload_xfer(peer(1, ["VRAM", "VRAM"]))
+        valid = peer(2, ["DRAM", "DRAM"])
+        manager.kv_args = SimpleNamespace(kv_item_lens=[])
+        with patch.object(
+            NixlKVManager,
+            "_prepare_payload_xfer",
+            autospec=True,
+            side_effect=NixlKVManager._prepare_payload_xfer,
+        ) as prepare:
+            self.assertIs(manager._prepare_payload_xfer(valid), valid)
+        prepare.assert_called_once_with(manager, valid)
         with self.assertRaisesRegex(ValueError, "one memory kind"):
-            manager._prepare_payload_xfer(peer)
+            manager._prepare_payload_xfer(peer(2, ["DRAM", "VRAM"]))
 
     def test_recurrent_state_uses_the_decoder_canonical_memory_kind(self):
         manager, src, dst = self._send_recurrent_state(
@@ -1713,22 +1745,10 @@ class TestScalaPD(CustomTestCase):
         _attach_agent(manager, Mock())
         for relayout in (True, False):
             with self.subTest(relayout=relayout):
-                peer = SimpleNamespace(
-                    decode_tp_size=2,
-                    dst_dcp_size=2,
-                    dst_kv_mem_kinds=["VRAM", "VRAM"],
-                    dst_kv_item_lens=[32, 32],
-                    dst_kv_layer_ids=[1, 3],
-                    dst_kv_ptrs=[3000, 4000],
-                    requires_dcp_relayout=relayout,
-                    layout_error=None,
-                    dst_draft_rows_dcp_collapsed=False,
-                    dst_num_slots=8,
-                    agent_name="peer",
-                    gpu_id=5,
-                )
-                _register_kv(manager, {"peer": peer})
-                manager._prepare_payload_xfer(peer)
+                manager.dcp_size, manager.dcp_rank = (1 if relayout else 2), 0
+                _register_kv(manager)
+                peer = manager._prepare_payload_xfer(_page_peer(manager, rank=0))
+                self.assertEqual(peer.requires_dcp_relayout, relayout)
                 if relayout:
                     self.assertEqual(peer.dcp_token_item_lens, [8, 8])
                     self.assertEqual(peer.dcp_dst_region_indices, [0, 1])
@@ -1742,7 +1762,7 @@ class TestScalaPD(CustomTestCase):
                     self.assertEqual(
                         [registrations[key][2] for key in source.args[1]], [-1, -1]
                     )
-                    devices = manager._peers["peer"].remote.devices
+                    devices = peer.remote.devices
                     self.assertEqual(
                         [devices[key] for key in destination.args[1]], [5, 5]
                     )
@@ -1768,24 +1788,9 @@ class TestScalaPD(CustomTestCase):
         manager.agent.prep_xfer_dlist.side_effect = lambda name, *_: name or "source"
         manager.agent.make_prepped_xfer.return_value = "read"
         manager.agent.transfer.return_value = "PROC"
-        peer = SimpleNamespace(
-            decode_tp_size=2,
-            dst_dcp_size=2,
-            dst_dcp_rank=1,
-            dst_kv_mem_kinds=["VRAM", "VRAM"],
-            dst_kv_item_lens=[32, 32],
-            dst_kv_layer_ids=[1, 3],
-            dst_kv_ptrs=[3000, 4000],
-            layout_error=None,
-            dst_draft_rows_dcp_collapsed=False,
-            dst_num_slots=8,
-            agent_name="peer",
-            gpu_id=5,
-        )
-        peer.requires_dcp_relayout = manager.requires_dcp_relayout(2, 1)
-        manager.decode_kv_args_table = {"peer": peer}
-        _register_kv(manager, {"peer": peer})
-        manager._prepare_payload_xfer(peer)
+        _register_kv(manager)
+        peer = manager._prepare_payload_xfer(_page_peer(manager, rank=1))
+        self.assertFalse(peer.requires_dcp_relayout)
         src_dlist, dst_dlist = manager.agent.prep_xfer_dlist.call_args_list
         self.assertEqual(src_dlist.args[2], "DRAM")
         self.assertEqual(dst_dlist.args[2], "VRAM")
@@ -1793,7 +1798,7 @@ class TestScalaPD(CustomTestCase):
         # but each rank transfers a physical four-row page (32 bytes).
         source_pages = np.array([2, 5], dtype=np.int32)
         destination_pages = np.array([3, 1], dtype=np.int32)
-        manager.send_kvcache("peer", source_pages, destination_pages)
+        manager.send_kvcache(peer, source_pages, destination_pages)
         transfer = manager.agent.make_prepped_xfer.call_args.args
         # The prepared dlists are strided runs: one descriptor per slot once expanded.
         expand = _expand_runs
@@ -1838,17 +1843,8 @@ class TestScalaPD(CustomTestCase):
                         _attach_agent(manager, Mock())
                         manager.agent.initialize_xfer.return_value = "read"
                         manager.agent.transfer.return_value = "PROC"
-                        peer = SimpleNamespace(
-                            dst_dcp_size=size,
-                            dst_dcp_rank=rank,
-                            dst_homogeneous_mem_kind="VRAM",
-                            dst_draft_rows_dcp_collapsed=False,
-                            dcp_token_item_lens=[8],
-                            dcp_dst_region_indices=[0],
-                            dst_kv_ptrs=[2000],
-                            gpu_id=5,
-                        )
-                        _register_kv(manager, {"peer": peer})
+                        _register_kv(manager)
+                        peer = _dcp_peer(manager, size=size, rank=rank, width=8)
                         # The native worker's sequence for one relayout peer.
                         plan = build_dcp_token_transfer_plan(
                             source_pages,
@@ -1859,7 +1855,7 @@ class TestScalaPD(CustomTestCase):
                             src_page_offset=offset,
                             decode_prefix_len=page_size * size,
                             num_kv_tokens=count,
-                            draft_rows_collapsed=peer.dst_draft_rows_dcp_collapsed,
+                            draft_rows_collapsed=peer.layout.draft_rows_dcp_collapsed,
                         )
                         with (
                             self._cpu_pack_allocations(),
@@ -1869,9 +1865,7 @@ class TestScalaPD(CustomTestCase):
                             packed = manager._pack_dcp_rank_once(
                                 None, peer, plan.target_src_token_indices, {}
                             )
-                            handles = manager.send_kvcache_dcp(
-                                "peer", peer, plan, packed
-                            )
+                            handles = manager.send_kvcache_dcp(peer, plan, packed)
                         expected = destination.copy()
                         for token in range(count):
                             position = offset * page_size + token

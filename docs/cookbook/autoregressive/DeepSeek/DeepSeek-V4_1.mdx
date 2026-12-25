@@ -62,7 +62,7 @@ docker run \
 
 **Ascend NPUs** — Run the following commands in Bash on a full node with the [Ascend driver](/docs/hardware-platforms/ascend-npus/getting-started/installation) installed. These containers use privileged mode and host networking.
 
-Select your hardware and model in the panel below. Save the generated Python command's environment variables in `ascend.env`, one `KEY=VALUE` per line without trailing backslashes. Replace `<use args below>` with the flags after `python3 -m sglang.launch_server`.
+Select your hardware and model in the panel below. Save the generated Python command's environment variables in `ascend.env`, one `KEY=VALUE` per line without trailing backslashes. Replace `<use args below>` with the flags after `sglang serve`.
 
 Replace `/path/to/model` with the absolute path to the checkpoint directory on the host. Set the model path under **Env** to `/model` inside the container.
 

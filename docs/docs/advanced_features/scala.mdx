@@ -20,7 +20,7 @@ doesn't support speculative decoding, LoRA or external KV cache backends.
 For a single GPU, set `MODEL_PATH` to a local dense Qwen3 checkpoint and run:
 
 ```bash
-python3 -m sglang.launch_server --model-path "$MODEL_PATH" \
+sglang serve --model-path "$MODEL_PATH" \
   --enable-scala --page-size 64 --chunked-prefill-size 4096 \
   --max-running-requests 4
 ```

@@ -10,15 +10,21 @@ import time
 from concurrent.futures import Future
 from typing import TYPE_CHECKING
 
+import msgspec
 import numpy as np
 import torch
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.nixl.buffers import BufferKind, NixlBufferKey
+from sglang.srt.disaggregation.nixl.buffers import (
+    BufferKind,
+    NixlBufferKey,
+    buffer_devices,
+)
 from sglang.srt.disaggregation.nixl.conn import (
     NIXL_ERR_SETTLE_TIMEOUT_S,
     NixlKVManager,
 )
+from sglang.srt.disaggregation.nixl.peer import NixlPeer
 from sglang.srt.disaggregation.nixl.peer_info import KVArgsRegisterInfo
 from sglang.srt.disaggregation.nixl.transport import NixlHandle, NixlTransport
 from sglang.srt.disaggregation.transport.base import Status
@@ -97,24 +103,35 @@ class ScalaNixlKVManager(NixlKVManager):
         # state is DRAM and goes through _send_mamba_state.
         return frozenset()
 
-    def _prepare_payload_xfer(self, peer_info: KVArgsRegisterInfo):
-        if peer_info.decode_tp_size != self.attn_tp_size:
+    def _on_register(self, registration: KVArgsRegisterInfo) -> None:
+        # Both wire formats carry KV memory kinds but assume GPU state. A
+        # SCALA decode keeps recurrent state on the host with its KV. Restore
+        # that mapping before native duplicate detection and peer import.
+        layout = registration.layout
+        if registration.keys.state and set(layout.kv_mem_kinds) == {"DRAM"}:
+            devices = buffer_devices(
+                keys=registration.keys,
+                kv_mem_kinds=layout.kv_mem_kinds,
+                gpu_id=registration.gpu_id,
+                has_staging=registration.has_staging,
+                state_mem_kind="DRAM",
+            )
+            registration = msgspec.structs.replace(
+                registration,
+                desc=msgspec.structs.replace(registration.desc, devices=devices),
+            )
+        super()._on_register(registration)
+
+    def _prepare_payload_xfer(self, peer: NixlPeer) -> NixlPeer:
+        if peer.layout.attn_tp_size != self.attn_tp_size:
             raise ValueError("SCALA PD requires matching prefill/decode TP")
-        if len(set(peer_info.dst_kv_mem_kinds)) != 1:
+        if len(set(peer.layout.kv_mem_kinds)) != 1:
             raise ValueError("SCALA PD requires one memory kind for decode state")
-        return super()._prepare_payload_xfer(peer_info)
+        return super()._prepare_payload_xfer(peer)
 
     def init_engine(self):
         super().init_engine()
         self.transport.on_post = self._track_source_read
-
-    def _peer_buffer_devices(self, decode_kv_args: KVArgsRegisterInfo, keys):
-        devices = super()._peer_buffer_devices(decode_kv_args, keys)
-        # A SCALA decode keeps recurrent state in host memory with its KV.
-        if set(decode_kv_args.dst_kv_mem_kinds) == {"DRAM"}:
-            for state_keys in keys.state:
-                devices.update(dict.fromkeys(state_keys, -1))
-        return devices
 
     def _enqueue_transfer_chunk(self, kv_chunk: TransferKVChunk, shard_idx: int):
         self._raise_if_retirement_unproven()
@@ -188,7 +205,7 @@ class ScalaNixlKVManager(NixlKVManager):
     def _pack_dcp_rank_once(
         self,
         pack_buffer,
-        dst_info: KVArgsRegisterInfo,
+        peer: NixlPeer,
         src_token_indices,
         packed_source_by_dcp_rank,
     ):
@@ -199,24 +216,24 @@ class ScalaNixlKVManager(NixlKVManager):
         # lets NIXL send contiguous runs while preserving native destination
         # indices and avoiding HBM staging. Matching-DCP/page transfers keep
         # the direct canonical path.
-        rank = dst_info.dst_dcp_rank
+        rank = peer.layout.dcp_rank
         if rank in packed_source_by_dcp_rank:
             return packed_source_by_dcp_rank[rank]
         if src_token_indices.size == 0:
             packed_source_by_dcp_rank[rank] = None
             return None
-        packed = self._pack_dcp_rows(dst_info, src_token_indices)
+        packed = self._pack_dcp_rows(peer, src_token_indices)
         packed_source_by_dcp_rank[rank] = packed
         return packed
 
-    def _pack_dcp_rows(self, dst_info: KVArgsRegisterInfo, indices):
+    def _pack_dcp_rows(self, peer: NixlPeer, indices):
         if self._source_reads.retirement_failed:
             raise RuntimeError("Cannot pack after unproven retirement of source reads")
         # A rank owns at most ceil(window / DCP size) rows. Keep distinct
         # registrations for different decode widths so no buffer ever grows.
         assert self._dcp_pack_max_tokens is not None
-        slot = (dst_info.dst_dcp_size, dst_info.dst_dcp_rank)
-        capacity = ceil_div(self._dcp_pack_max_tokens, dst_info.dst_dcp_size)
+        slot = (peer.layout.dcp_size, peer.layout.dcp_rank)
+        capacity = ceil_div(self._dcp_pack_max_tokens, peer.layout.dcp_size)
         rows = len(indices)
         if rows > capacity:
             raise RuntimeError(
@@ -227,7 +244,7 @@ class ScalaNixlKVManager(NixlKVManager):
         # _finish_transfer must retire all posted reads before the next chunk.
         num_target = len(self.kv_args.kv_data_ptrs) - self.kv_args.num_draft_entries
         src_ptrs = self.kv_args.kv_data_ptrs[:num_target]
-        item_lens = dst_info.dcp_token_item_lens[:num_target]
+        item_lens = peer.dcp_token_item_lens[:num_target]
         buffers = self._source_reads.packed_buffers.get(slot)
         if buffers is None:
             buffers = [
@@ -238,7 +255,9 @@ class ScalaNixlKVManager(NixlKVManager):
             ]
             with self._pending_lock:
                 for tensor in buffers:
-                    key = NixlBufferKey(BufferKind.STAGING, len(self._staging_keys))
+                    key = NixlBufferKey(
+                        BufferKind.STAGING, next(self._staging_key_indices)
+                    )
                     self.transport.register(key, tensor.data_ptr(), tensor.nbytes, -1)
                     self._staging_keys[tensor.data_ptr()] = key
             self._source_reads.packed_buffers[slot] = buffers
