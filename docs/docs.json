@@ -924,19 +924,18 @@
     "dark": "#9e3908"
   },
   "background": {
-    "decoration": "grid",
     "color": {
       "dark": "#1d1d1d",
-      "light": "#fffcfb"
+      "light": "#ffffff"
     }
   },
   "fonts": {
     "heading": {
-      "family": "Inter",
+      "family": "Plus Jakarta Sans",
       "weight": 600
     },
     "body": {
-      "family": "Inter",
+      "family": "Hanken Grotesk",
       "weight": 400
     }
   },
@@ -1040,6 +1039,7 @@
               "docs/advanced_features/hybrid_model_memory",
               "docs/advanced_features/sglang_simulator",
               "docs/advanced_features/vlm_query",
+              "docs/advanced_features/vlm_performance_tuning",
               "docs/advanced_features/dp_for_multi_modal_encoder",
               "docs/advanced_features/cuda_graph_for_multi_modal_encoder",
               "docs/advanced_features/breakable_cuda_graph",
@@ -1266,6 +1266,7 @@
                     "group": "Optimization",
                     "pages": [
                       "docs/hardware-platforms/ascend-npus/optimization/parameter_tuning",
+                      "docs/hardware-platforms/ascend-npus/optimization/paged_experts",
                       "docs/hardware-platforms/ascend-npus/optimization/profiling",
                       "docs/hardware-platforms/ascend-npus/optimization/quantization",
                       "docs/hardware-platforms/ascend-npus/optimization/ring_sp_performance"
@@ -1345,6 +1346,7 @@
                   {
                     "group": "Cloudflare",
                     "pages": [
+                      "cookbook/autoregressive/Cloudflare/clef-2",
                       "cookbook/autoregressive/Cloudflare/clef"
                     ]
                   },
@@ -1367,6 +1369,12 @@
                       "cookbook/autoregressive/DeepSeek/DeepSeek-Math-V2",
                       "cookbook/autoregressive/DeepSeek/DeepSeek-OCR",
                       "cookbook/autoregressive/DeepSeek/DeepSeek-OCR-2"
+                    ]
+                  },
+                  {
+                    "group": "DiffuSpace",
+                    "pages": [
+                      "cookbook/autoregressive/DiffuSpace/Clover-35B-A3B-Preview"
                     ]
                   },
                   {
@@ -1427,6 +1435,7 @@
                   {
                     "group": "InclusionAI",
                     "pages": [
+                      "cookbook/autoregressive/InclusionAI/Ling-3.3-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-flash",
                       "cookbook/autoregressive/InclusionAI/Ling-3.2-air",
                       "cookbook/autoregressive/InclusionAI/Ling-3.1-flash",
@@ -1626,6 +1635,7 @@
                   {
                     "group": "Tencent",
                     "pages": [
+                      "cookbook/autoregressive/Tencent/Hy4.1-flash",
                       "cookbook/autoregressive/Tencent/Hy4",
                       "cookbook/autoregressive/Tencent/Hy4-flash",
                       "cookbook/autoregressive/Tencent/Hy4-Preview",
