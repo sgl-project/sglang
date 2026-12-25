@@ -27,6 +27,8 @@ from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
+    dcp_a2a_lse_reduce,
+    dcp_ll_push_combine_covers,
     dcp_push_combine_reduce,
 )
 from sglang.srt.layers.dcp.layout import (
@@ -723,6 +725,13 @@ class DeepseekMLARocmForwardMixin:
 
     save_kv_cache: bool = True
 
+    def take_output_gate_for_dcp_combine(
+        self, rows: int, width: int
+    ) -> Optional[torch.Tensor]:
+        """A [rows, width] output gate for dcp_ll_push_combine to apply in its
+        epilogue, or None (the default: this attention has no such gate)."""
+        return None
+
     def _dcp_asm_mla_eligible(self: DeepseekV2AttentionMLA, q_nope) -> bool:
         from sglang.kernels.ops.attention.dsa.asm_sparse_mla_dcp import (
             ASM_KV_LORA_RANK,
@@ -1363,25 +1372,42 @@ class DeepseekMLARocmForwardMixin:
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
                     projected = self._dcp_project_partials(attn_output)
-                    lse = lse.contiguous()
-                    # The push-combine kernel assumes wave32 and BF16.
-                    # Keep the existing A2A path on other architectures and dtypes.
-                    attn_bmm_output = None
-                    if _is_gfx1250_supported and projected.dtype == torch.bfloat16:
-                        attn_bmm_output = dcp_push_combine_reduce(
-                            projected,
-                            lse,
-                            get_parallel().dcp_group,
-                            is_lse_base_on_e=is_lse_base_on_e,
+                    if dcp_comm_backend == "a2a" and dcp_ll_push_combine_covers(
+                        projected, lse
+                    ):
+                        # the LL launch reads strided LSE and can apply the gate
+                        output_gate = self.take_output_gate_for_dcp_combine(
+                            projected.shape[0],
+                            self.num_local_heads * self.v_head_dim,
                         )
-                    if attn_bmm_output is None:
-                        attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
+                        attn_bmm_output = dcp_a2a_lse_reduce(
                             projected,
                             lse,
                             get_parallel().dcp_group,
                             is_lse_base_on_e=is_lse_base_on_e,
                             comm_backend=dcp_comm_backend,
+                            gate=output_gate,
                         ).flatten(1, 2)
+                    else:
+                        lse = lse.contiguous()
+                        # The push-combine kernel assumes wave32 and BF16.
+                        # Keep the existing A2A path on other architectures and dtypes.
+                        attn_bmm_output = None
+                        if _is_gfx1250_supported and projected.dtype == torch.bfloat16:
+                            attn_bmm_output = dcp_push_combine_reduce(
+                                projected,
+                                lse,
+                                get_parallel().dcp_group,
+                                is_lse_base_on_e=is_lse_base_on_e,
+                            )
+                        if attn_bmm_output is None:
+                            attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
+                                projected,
+                                lse,
+                                get_parallel().dcp_group,
+                                is_lse_base_on_e=is_lse_base_on_e,
+                                comm_backend=dcp_comm_backend,
+                            ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:
                         return output
