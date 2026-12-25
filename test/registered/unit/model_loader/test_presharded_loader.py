@@ -14,6 +14,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.configs.load_config import LoadConfig
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_loader.loader import PreshardedModelLoader
 from sglang.srt.runtime_context import get_context, get_flags, get_parallel
@@ -630,7 +631,7 @@ class TestShardConfig(unittest.TestCase):
     ):
         from sglang.srt.layers.quantization import fp4_utils
 
-        loader = object.__new__(PreshardedModelLoader)
+        loader = PreshardedModelLoader(LoadConfig())
         model_config = SimpleNamespace(quantization=quantization, dtype=torch.bfloat16)
         saved = fp4_utils.FP4_GEMM_RUNNER_BACKEND
         self.addCleanup(setattr, fp4_utils, "FP4_GEMM_RUNNER_BACKEND", saved)

@@ -346,9 +346,7 @@ class TestQuarkMxfp4AsmFusedEpilogueInputs(CustomTestCase):
         layer = _make_mxfp4_layer(n, self.K)
         layer.use_aiter_asm_fp4_gemm = True
         self.gemm_out = torch.randn(self.M, n, dtype=torch.bfloat16)
-        scheme = quark_w4a4_mxfp4.QuarkW4A4MXFP4.__new__(
-            quark_w4a4_mxfp4.QuarkW4A4MXFP4
-        )
+        scheme = quark_w4a4_mxfp4.QuarkW4A4MXFP4({}, {})
         scheme.out_dtype = torch.bfloat16
         quantized = (torch.empty(self.M, self.K // 2), torch.empty(self.M, 1))
         quant = mock.Mock(return_value=quantized)
