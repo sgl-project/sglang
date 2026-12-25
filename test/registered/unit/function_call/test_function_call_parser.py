@@ -4516,6 +4516,142 @@ class TestLfm2Detector(unittest.TestCase):
         )
         self.assertEqual(json.loads(result.calls[1].parameters), {"city": "Paris"})
 
+    def test_streaming_unescaped_quotes_and_trailing_text(self):
+        """An odd unescaped inner quote (e.g. apostrophe or inch mark) must
+        still terminate at <|tool_call_end|> while streaming and preserve
+        trailing assistant text."""
+        cases = [
+            (
+                "<|tool_call_start|>[search(query='don't stop')]<|tool_call_end|>Saved the file.",
+                {"query": "don't stop"},
+                "Saved the file.",
+            ),
+            (
+                '<|tool_call_start|>[search(query="a 5" pipe")]<|tool_call_end|>Saved the file.',
+                {"query": 'a 5" pipe'},
+                "Saved the file.",
+            ),
+            (
+                "<|tool_call_start|>[search(query='don't use <|tool_call_end|> here')]<|tool_call_end|>Done.",
+                {"query": "don't use <|tool_call_end|> here"},
+                "Done.",
+            ),
+            (
+                '<|tool_call_start|>[search(query="""Example: [f(x="a")]<|tool_call_end|> end""")]<|tool_call_end|>Done.',
+                {"query": 'Example: [f(x="a")]<|tool_call_end|> end'},
+                "Done.",
+            ),
+        ]
+        for text, expected_params, expected_normal in cases:
+            with self.subTest(expected=expected_params):
+                # Non-streaming
+                ns = self.detector.detect_and_parse(text, self.tools)
+                self.assertEqual(len(ns.calls), 1)
+                self.assertEqual(json.loads(ns.calls[0].parameters), expected_params)
+
+                # Streaming in 4-character chunks
+                detector = Lfm2Detector()
+                calls, normal = [], ""
+                for i in range(0, len(text), 4):
+                    res = detector.parse_streaming_increment(
+                        text[i : i + 4], self.tools
+                    )
+                    calls.extend(res.calls)
+                    normal += res.normal_text
+                # Flush any remaining trailing text buffered after the final block
+                res = detector.parse_streaming_increment("", self.tools)
+                calls.extend(res.calls)
+                normal += res.normal_text
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].name, "search")
+                self.assertEqual(json.loads(calls[0].parameters), expected_params)
+                self.assertEqual(normal, expected_normal)
+
+    def test_two_blocks_with_unescaped_quotes_not_merged(self):
+        """Two consecutive blocks that each contain an odd unescaped quote
+        must remain two distinct calls in both non-streaming and streaming."""
+        text = (
+            "<|tool_call_start|>[search(query='don't stop')]<|tool_call_end|>"
+            "<|tool_call_start|>[search(query='can't go')]<|tool_call_end|>"
+        )
+        expected = [{"query": "don't stop"}, {"query": "can't go"}]
+
+        ns = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual([json.loads(c.parameters) for c in ns.calls], expected)
+
+        detector = Lfm2Detector()
+        calls = []
+        for i in range(0, len(text), 4):
+            res = detector.parse_streaming_increment(text[i : i + 4], self.tools)
+            calls.extend(res.calls)
+        res = detector.parse_streaming_increment("", self.tools)
+        calls.extend(res.calls)
+        self.assertEqual([json.loads(c.parameters) for c in calls], expected)
+
+    def test_multi_call_block_with_embedded_eot_in_second_call(self):
+        """When the second call in a multi-call block contains <|tool_call_end|>
+        inside a string, partial salvage must not stop early and drop it."""
+        text = (
+            "<|tool_call_start|>[search(query='ok'), "
+            'get_weather(city="see <|tool_call_end|> here")]<|tool_call_end|>'
+        )
+        ns = self.detector.detect_and_parse(text, self.tools)
+        self.assertEqual([c.name for c in ns.calls], ["search", "get_weather"])
+        self.assertEqual(
+            json.loads(ns.calls[1].parameters),
+            {"city": "see <|tool_call_end|> here"},
+        )
+
+        detector = Lfm2Detector()
+        calls = []
+        for i in range(0, len(text), 4):
+            calls.extend(
+                detector.parse_streaming_increment(text[i : i + 4], self.tools).calls
+            )
+        self.assertEqual([c.name for c in calls], ["search", "get_weather"])
+        self.assertEqual(
+            json.loads(calls[1].parameters),
+            {"city": "see <|tool_call_end|> here"},
+        )
+
+    def test_streaming_unknown_tool_preserves_trailing_text(self):
+        """An unknown tool call must still close at <|tool_call_end|> so
+        trailing assistant text is not buffered forever."""
+        text = '<|tool_call_start|>[unknown_fn(text="hi")]<|tool_call_end|>Done.'
+        detector = Lfm2Detector()
+        calls, normal = [], ""
+        for i in range(0, len(text), 4):
+            res = detector.parse_streaming_increment(text[i : i + 4], self.tools)
+            calls.extend(res.calls)
+            normal += res.normal_text
+        res = detector.parse_streaming_increment("", self.tools)
+        calls.extend(res.calls)
+        normal += res.normal_text
+        self.assertEqual(calls, [])
+        self.assertEqual(normal, "Done.")
+
+    def test_streaming_long_argument_is_linear_time(self):
+        """Streaming a 32,000-char argument in 4-char chunks (with or without
+        an embedded <|tool_call_end|>) must stay O(N) instead of rescanning the
+        full buffer on every chunk."""
+        import time
+
+        for payload in ("a" * 32000, f"see <|tool_call_end|> {'a' * 32000}"):
+            text = f'<|tool_call_start|>[search(query="{payload}")]<|tool_call_end|>'
+            detector = Lfm2Detector()
+            calls = []
+            t0 = time.perf_counter()
+            for i in range(0, len(text), 4):
+                calls.extend(
+                    detector.parse_streaming_increment(
+                        text[i : i + 4], self.tools
+                    ).calls
+                )
+            elapsed = time.perf_counter() - t0
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(json.loads(calls[0].parameters), {"query": payload})
+            self.assertLess(elapsed, 1.0)
+
     # ==================== structure_info tests ====================
 
     def test_supports_structural_tag(self):

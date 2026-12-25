@@ -428,6 +428,87 @@ def _salvage_calls_from_unparsable_block(text: str) -> List[Tuple[ast.Call, bool
     return best
 
 
+def _scan_quote_state(text: str, start: int, end: int) -> Optional[str]:
+    """Return the active opening quote delimiter at ``end`` (one of ``'``,
+    ``"``, ``'''``, ``\"\"\"``), or ``None`` if ``end`` is outside strings."""
+    quote: Optional[str] = None
+    i = start
+    while i < end:
+        ch = text[i]
+        if quote is not None:
+            if ch == "\\" and i + 1 < end:
+                i += 2
+                continue
+            if len(quote) == 3:
+                if i + 3 <= end and text.startswith(quote, i):
+                    i += 3
+                    quote = None
+                    continue
+            elif ch == quote:
+                i += 1
+                quote = None
+                continue
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            if i + 3 <= end and text[i : i + 3] == ch * 3:
+                quote = ch * 3
+                i += 3
+            else:
+                quote = ch
+                i += 1
+            continue
+        i += 1
+    return quote
+
+
+def _contains_broken_string_literal(text: str) -> bool:
+    """Whether some string literal's first unescaped closing quote cannot
+    syntactically close it (what follows is none of ``,)]}:``)."""
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "\\":
+            index += 2
+            continue
+        if char not in {"'", '"'}:
+            index += 1
+            continue
+        j = index + 1
+        close = -1
+        while j < length:
+            if text[j] == "\\":
+                j += 2
+                continue
+            if text[j] == char:
+                close = j
+                break
+            j += 1
+        if close == -1:
+            return False
+        k = close + 1
+        while k < length and text[k].isspace():
+            k += 1
+        if k >= length or text[k] not in _QUOTE_FOLLOWERS:
+            return True
+        index = close + 1
+    return False
+
+
+def _has_balanced_brackets(text: str) -> bool:
+    """Whether ``([{`` and ``)]}`` balance to depth 0 ignoring quotes."""
+    depth = 0
+    for ch in text:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 class Lfm2Detector(BaseFormatDetector):
     """
     Detector for LFM2 (Liquid Foundation Model 2) function call format.
@@ -453,6 +534,9 @@ class Lfm2Detector(BaseFormatDetector):
         self.bot_token = "<|tool_call_start|>"
         self.eot_token = "<|tool_call_end|>"
         self.tool_call_separator = ""
+        # Streaming cursor into self._buffer so repeated chunks never rescan
+        # earlier text or re-validate already-rejected embedded end markers.
+        self._eot_search_pos = 0
 
     def has_tool_call(self, text: str) -> bool:
         """Check if the text contains an LFM2 format tool call."""
@@ -756,34 +840,85 @@ class Lfm2Detector(BaseFormatDetector):
 
         return []
 
-    def _find_eot_token(self, text: str, start: int) -> int:
-        """Find the first eot_token at or after start outside any quoted string."""
-        quote: Optional[str] = None
-        i = start
-        length = len(text)
-        while i < length:
-            ch = text[i]
-            if quote is not None:
-                if ch == "\\" and i + 1 < length:
-                    i += 2
-                    continue
-                if text.startswith(quote, i):
-                    i += len(quote)
-                    quote = None
-                    continue
-                i += 1
+    @staticmethod
+    def _is_valid_pythonic_ast(module: ast.Module) -> bool:
+        """Whether ``module`` is a single Call or List of Calls (empty allowed)."""
+        parsed = getattr(module.body[0], "value", None) if module.body else None
+        if isinstance(parsed, ast.Call):
+            return True
+        return isinstance(parsed, ast.List) and all(
+            isinstance(e, ast.Call) for e in parsed.elts
+        )
+
+    def _is_complete_tool_block(self, content: str) -> bool:
+        """Whether ``content`` parses as a complete JSON or Pythonic tool block
+        (including recoverable nested-quote / control-char / reserved-kwarg
+        blocks), independent of tool-name filtering."""
+        stripped = content.strip()
+        if not stripped:
+            return False
+
+        if stripped.startswith(("[{", "{")):
+            try:
+                parsed = json.loads(stripped)
+            except json.JSONDecodeError:
+                pass
+            else:
+                if isinstance(parsed, (dict, list)):
+                    return True
+
+        try:
+            module = safe_ast_parse(stripped)
+            if self._is_valid_pythonic_ast(module):
+                return True
+        except (SyntaxError, ValueError):
+            pass
+
+        # Skip single-quote nested-quote recovery while a triple-quoted string
+        # is still open so an embedded `")]<|tool_call_end|>` inside
+        # `"""..."""` is never misread as a broken single-quote string.
+        if _scan_quote_state(stripped, 0, len(stripped)) in ("'''", '"""'):
+            return False
+
+        for candidate, _ in _recovery_candidates(stripped):
+            try:
+                module = safe_ast_parse(candidate)
+            except (SyntaxError, ValueError):
                 continue
-            if text.startswith(self.eot_token, i):
-                return i
-            if ch in ("'", '"'):
-                if text.startswith(ch * 3, i):
-                    quote = ch * 3
-                    i += 3
-                else:
-                    quote = ch
-                    i += 1
-                continue
-            i += 1
+            if self._is_valid_pythonic_ast(module):
+                return True
+
+        if (
+            stripped.endswith(("]", ")"))
+            and _has_balanced_brackets(stripped)
+            and _salvage_calls_from_unparsable_block(stripped)
+        ):
+            return True
+
+        return False
+
+    def _find_eot_token(
+        self,
+        text: str,
+        start: int,
+        *,
+        end: Optional[int] = None,
+        search_from: Optional[int] = None,
+    ) -> int:
+        """Find the first ``eot_token`` at or after ``start`` that closes a
+        tool-call block (including blocks needing quote recovery) or sits
+        outside any valid or broken string literal, or ``-1`` if none."""
+        limit = len(text) if end is None else end
+        scan_pos = start if search_from is None else max(start, search_from)
+        pos = text.find(self.eot_token, scan_pos, limit)
+        while pos != -1:
+            candidate = text[start:pos]
+            if self._is_complete_tool_block(candidate) or (
+                _scan_quote_state(text, start, pos) is None
+                and not _contains_broken_string_literal(candidate)
+            ):
+                return pos
+            pos = text.find(self.eot_token, pos + len(self.eot_token), limit)
         return -1
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
@@ -845,6 +980,7 @@ class Lfm2Detector(BaseFormatDetector):
         bot_pos = self._buffer.find(self.bot_token)
 
         if bot_pos == -1:
+            self._eot_search_pos = 0
             # No tool call start found
             if partial_bot:
                 # Might be partial bot_token, hold back that part
@@ -859,21 +995,33 @@ class Lfm2Detector(BaseFormatDetector):
 
         # We have bot_token - extract any normal text before it
         normal_text_before = self._buffer[:bot_pos] if bot_pos > 0 else ""
+        if bot_pos > 0:
+            self._buffer = self._buffer[bot_pos:]
+            self._eot_search_pos = max(0, self._eot_search_pos - bot_pos)
 
-        # Look for the end token outside quoted string literals
-        eot_pos = self._find_eot_token(self._buffer, bot_pos + len(self.bot_token))
+        body_start = len(self.bot_token)
+
+        # Look for the end token using an incremental search cursor so long
+        # arguments stay O(N) across chunks instead of rescanning from start.
+        eot_pos = self._find_eot_token(
+            self._buffer, body_start, search_from=self._eot_search_pos
+        )
 
         if eot_pos == -1:
+            self._eot_search_pos = max(
+                body_start,
+                self._eot_search_pos,
+                len(self._buffer) - len(self.eot_token) + 1,
+            )
             # No end token yet - keep buffering but emit normal text
             if normal_text_before:
-                self._buffer = self._buffer[bot_pos:]
                 return StreamingParseResult(normal_text=normal_text_before)
 
             # Just keep buffering
             return StreamingParseResult(normal_text="")
 
         # We have a complete tool call block
-        tool_call_block = self._buffer[bot_pos : eot_pos + len(self.eot_token)]
+        tool_call_block = self._buffer[: eot_pos + len(self.eot_token)]
         remaining = self._buffer[eot_pos + len(self.eot_token) :]
 
         # Parse the complete block
@@ -883,8 +1031,9 @@ class Lfm2Detector(BaseFormatDetector):
             self.current_tool_id += 1
             call.tool_index = self.current_tool_id
 
-        # Update buffer with remaining text
+        # Update buffer with remaining text and reset cursor for the next block
         self._buffer = remaining
+        self._eot_search_pos = 0
 
         # Add any normal text before the tool call
         if normal_text_before:
