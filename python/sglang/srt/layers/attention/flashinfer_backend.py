@@ -699,8 +699,10 @@ class FlashInferAttnBackend(AttentionBackend):
         # The spec input is shared with the worker: plan from a copy.
         spec_info = copy.copy(spec_info)
         spec_info.ragged_verify_layout = layout.padded_to_bucket(padded_bs=bs)
-        spec_info.ragged_read_lens = torch.nn.functional.pad(
-            layout.verify_lens, (0, bs - layout.bs)
+        spec_info.ragged_read_lens = (
+            layout.verify_lens
+            if layout.bs == bs
+            else torch.nn.functional.pad(layout.verify_lens, (0, bs - layout.bs))
         )
         return spec_info
 

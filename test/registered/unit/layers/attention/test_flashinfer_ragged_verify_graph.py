@@ -8,7 +8,7 @@ ragged wrappers.
 import unittest
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -133,9 +133,10 @@ class TestFlashInferRaggedVerifyGraph(unittest.TestCase):
     def test_added_tokens_read_the_sink_not_past_the_request_row(self):
         """The tier's leftover tokens widen the last row's keys. Near the context
         limit those keys lie past its req_to_token row, i.e. in the next
-        request's row or outside the table, so they must read the sink (id 0)."""
+        request's row or outside the table, so they must read the sink (id 0).
+        With fewer live rows than slots, the padding rows hold those tokens."""
         row_width = 12
-        req_to_token = torch.arange(1, 2 * row_width + 1).view(2, row_width)
+        req_to_token = torch.arange(1, 4 * row_width + 1).view(4, row_width)
 
         def pack_read_stream(plan, *, req_pool_indices, seq_lens, indptr, out, **_):
             for row, n, start in zip(
@@ -144,27 +145,53 @@ class TestFlashInferRaggedVerifyGraph(unittest.TestCase):
                 self.assertLessEqual(n, row_width)
                 out[start : start + n] = req_to_token[row, :n]
 
-        backend = _backend()
-        # Two live rows of 10 cached + 2 verify tokens fill their table rows;
-        # the 8-token tier adds 4 tokens to the last one.
-        backend.init_forward_metadata_out_graph(
-            _verify_batch(2, _layout([4, 4]), num_tokens=8), in_capture=True
+        def stale(size, **kwargs):
+            return torch.full((size,), -1, **kwargs)
+
+        # Two live rows of 10 cached + 2 verify tokens fill their table rows; the
+        # 8-token tier adds 4 tokens. A padding slot has one cached token.
+        live_ids = req_to_token[:2].flatten().tolist()
+        pad_ids = req_to_token[2:, 0].tolist()
+        cases = (
+            # (slots, cached tokens, qo_indptr, kv_indptr, kv_indices)
+            (2, [10, 10], [0, 2, 8], [0, 12, 28], live_ids + [0] * 4),
+            (
+                4,
+                [10, 10, 1, 1],
+                [0, 2, 4, 6, 8],
+                [0, 12, 24, 27, 30],
+                live_ids + [pad_ids[0], 0, 0, pad_ids[1], 0, 0],
+            ),
         )
-        live = RaggedVerifyLayout.from_verify_lens_device(
-            verify_lens=torch.tensor([2, 2]), graph_num_tokens=8
-        )
-        backend.init_forward_metadata_out_graph(_verify_batch(2, live, num_tokens=8))
-        _, spec_info = _planned(backend)
-        kv_indices, kv_indptr, qo_indptr, _ = spec_info.generate_attn_arg_prefill(
-            req_pool_indices=torch.arange(2),
-            paged_kernel_lens=torch.tensor([10, 10]),
-            paged_kernel_lens_sum=20,
-            runner_ids=SimpleNamespace(pack_read_stream=pack_read_stream),
-            plan=None,
-        )
-        self.assertEqual(qo_indptr.tolist(), [0, 2, 8])
-        self.assertEqual(kv_indptr.tolist(), [0, 12, 28])
-        self.assertEqual(kv_indices.tolist(), req_to_token.flatten().tolist() + [0] * 4)
+        for slots, cached, want_qo, want_kv, want_ids in cases:
+            with self.subTest(slots=slots):
+                backend = _backend()
+                backend.init_forward_metadata_out_graph(
+                    _verify_batch(slots, _layout([8 // slots] * slots), num_tokens=8),
+                    in_capture=True,
+                )
+                live = RaggedVerifyLayout.from_verify_lens_device(
+                    verify_lens=torch.tensor([2, 2]), graph_num_tokens=8
+                )
+                backend.init_forward_metadata_out_graph(
+                    _verify_batch(slots, live, num_tokens=8)
+                )
+                _, spec_info = _planned(backend)
+                with patch("sglang.srt.speculative.dflash_info.torch.empty", stale):
+                    kv_indices, kv_indptr, qo_indptr, _ = (
+                        spec_info.generate_attn_arg_prefill(
+                            req_pool_indices=torch.arange(slots),
+                            paged_kernel_lens=torch.tensor(cached),
+                            paged_kernel_lens_sum=sum(cached),
+                            runner_ids=SimpleNamespace(
+                                pack_read_stream=pack_read_stream
+                            ),
+                            plan=None,
+                        )
+                    )
+                self.assertEqual(qo_indptr.tolist(), want_qo)
+                self.assertEqual(kv_indptr.tolist(), want_kv)
+                self.assertEqual(kv_indices.tolist(), want_ids)
 
     def test_ragged_wrappers_keep_the_device_plan(self):
         backend = _backend()

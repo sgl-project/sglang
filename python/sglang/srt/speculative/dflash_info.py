@@ -185,10 +185,13 @@ class DFlashVerifyInput(SpecInput):
             kv_indices_extra = layout.total_verify_tokens
 
         cum_kv_seq_len = torch.zeros((bs + 1,), dtype=torch.int32, device=device)
-        read_lens = paged_kernel_lens + (
-            verify_lens if self.ragged_read_lens is None else self.ragged_read_lens
+        prefix_lens = paged_kernel_lens
+        paged_kernel_lens = prefix_lens + verify_lens
+        read_lens = (
+            paged_kernel_lens
+            if self.ragged_read_lens is None
+            else prefix_lens + self.ragged_read_lens
         )
-        paged_kernel_lens = paged_kernel_lens + verify_lens
         cum_kv_seq_len[1:] = torch.cumsum(paged_kernel_lens, dim=0)
 
         if kv_indices_buf is not None:
@@ -198,15 +201,16 @@ class DFlashVerifyInput(SpecInput):
             # device-to-device refresh copy.
             kv_indices = kv_indices_buf
         else:
-            # Id 0 is the padding sink, for the entries the gather leaves.
-            new_kv_indices = (
-                torch.empty if self.ragged_read_lens is None else torch.zeros
-            )
-            kv_indices = new_kv_indices(
+            kv_indices = torch.empty(
                 paged_kernel_lens_sum + kv_indices_extra,
                 dtype=torch.int32,
                 device=device,
             )
+            if self.ragged_read_lens is not None:
+                # The gather leaves the tier's added tokens, which end the last
+                # row or fill the padding rows (one cached token each). Point
+                # that tail at the padding sink, id 0.
+                kv_indices[-(kv_indices_extra + bs) :] = 0
         runner_ids.pack_read_stream(
             plan,
             req_pool_indices=req_pool_indices,
