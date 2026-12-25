@@ -11,11 +11,13 @@ from array import array
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from copy import copy
+from datetime import timedelta
 from types import MethodType, SimpleNamespace
 from unittest.mock import MagicMock, Mock, call, patch
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.pd_disaggregation_hook import (
@@ -60,6 +62,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
 from sglang.srt.managers.req import Req
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
@@ -94,7 +97,12 @@ from sglang.test.scheduler_test_utils import (
     leaving_retirer,
     release_only_retirer,
 )
-from sglang.test.test_utils import CustomTestCase, enter_scope, published_topology
+from sglang.test.test_utils import (
+    CustomTestCase,
+    enter_scope,
+    fork_ranks,
+    published_topology,
+)
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -517,6 +525,44 @@ class TestAllocationIntegration(CustomTestCase):
         )
         setup.assert_not_called()
 
+    def _decode_scheduler(self, rank=0):
+        scheduler = SimpleNamespace(
+            scheduler_stage_metrics=None,
+            enable_decode_hicache=False,
+            enable_hisparse=False,
+            enable_lora=False,
+            enable_priority_scheduling=False,
+            running_batch=SimpleNamespace(reqs=[]),
+            tree_cache=Mock(linker=None),
+            waiting_queue=IndexedReqList(ListKind.WAITING),
+            disagg_decode_transfer_queue=Mock(
+                queue=decode_queue(ListKind.PD_RECEIVING)
+            ),
+            output_streamer=Mock(),
+            metrics_reporter=SimpleNamespace(enable_metrics=False),
+            polling_count=0,
+            polling_interval=2,
+        )
+        scheduler._preallocate_new_requests = MethodType(
+            Scheduler._preallocate_new_requests, scheduler
+        )
+        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        scheduler.disagg_decode_prealloc_queue = queue
+        queue.scheduler, queue.kv_manager = scheduler, self.decode
+        queue.transfer_queue = scheduler.disagg_decode_transfer_queue
+        queue.pp_size, queue.tp_rank, queue.gloo_group = 1, rank, dist.group.WORLD
+        queue._pending_publish = []
+        queue._prefill_dp_rank_queries = {}
+        queue._num_published_destinations = 0
+        queue.retracted_queue = []
+        queue.req_to_token_pool = ReqToTokenPool(0, 8, "cpu", False)
+        queue.request_retirer = release_only_retirer(scheduler.tree_cache)
+        self.decode.enable_deferred_decode_kv_release = True
+        self.decode._deferred_abort_ack_tracker = {}
+        self.decode._deferred_abort_generation = 0
+        self.decode.connection_lock = threading.Lock()
+        return scheduler, queue
+
     def test_scheduler_does_not_reserve_request_rows_for_unready_prefill(self):
         sender, receiver = self.sender(), self.receiver()
         req = FakeReq(
@@ -527,31 +573,15 @@ class TestAllocationIntegration(CustomTestCase):
             time_stats=MagicMock(),
         )
         entry = DecodeRequest(req=req, kv_receiver=receiver)
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
+        _, queue = self._decode_scheduler()
         queue.queue = decode_queue(ListKind.PD_PREALLOC, [entry])
-        queue.transfer_queue = SimpleNamespace(
-            queue=decode_queue(ListKind.PD_RECEIVING)
-        )
-        queue._num_published_destinations = 0
-        queue.pp_size, queue.tp_rank = 1, 0
-        queue.gloo_group = object()
-        queue._resolve_pending_reqs = Mock()
         queue.token_to_kv_pool_allocator = SimpleNamespace(
             pools_share_memory=False, window_pool_names=lambda: ()
-        )
-        queue._admission_budget = Mock()
-        queue._hicache_pending_restore_tokens = Mock(return_value=0)
-        queue.scheduler = SimpleNamespace(
-            running_batch=SimpleNamespace(reqs=[]),
-            enable_priority_scheduling=False,
-            enable_hisparse=False,
-            enable_lora=False,
-            metrics_reporter=SimpleNamespace(enable_metrics=False),
         )
         queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
             available_size=Mock(return_value=1)
         )
-        queue.req_to_token_pool = SimpleNamespace(available_size=Mock(return_value=0))
+        queue.req_to_token_pool.available_size = Mock(return_value=0)
         queue.preallocator = DecodePreallocator(
             queue.req_to_token_pool,
             queue.token_to_kv_pool_allocator,
@@ -581,32 +611,71 @@ class TestAllocationIntegration(CustomTestCase):
             req.time_stats.set_bootstrap_done_time.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
 
+    def test_single_rank_abort_on_admission_tick_then_blocked_tick(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fork_ranks(self._check_single_rank_abort, args=(directory,), nprocs=2)
+
+    def _check_single_rank_abort(self, rank, directory):
+        dist.init_process_group(
+            "gloo",
+            init_method=f"file://{directory}/store",
+            rank=rank,
+            world_size=2,
+            timeout=timedelta(seconds=30),
+        )
+        try:
+            scheduler, queue = self._decode_scheduler(rank)
+            scheduler.polling_interval, scheduler.polling_count = 4, 3
+            req = Req("abort", "", [1], SamplingParams(), bootstrap_room=1)
+            receiver = self.receiver()
+            self.assertEqual(self.decode.check_status(1), KVPoll.Bootstrapping)
+            self.wire.clear()
+            queue.queue = decode_queue(
+                ListKind.PD_PREALLOC, [DecodeRequest(req, receiver)]
+            )
+            if rank == 0:
+                req.finish_outside_step(FINISH_ABORT("local abort"))
+            with (
+                patch.object(receiver, "clear", wraps=receiver.clear) as clear,
+                patch.object(
+                    queue.request_retirer,
+                    "release",
+                    wraps=queue.request_retirer.release,
+                ) as release,
+                patch.object(
+                    self.decode,
+                    "clear_deferred_abort_state",
+                    wraps=self.decode.clear_deferred_abort_state,
+                ) as clear_tracker,
+            ):
+                self.assertFalse(Scheduler.process_decode_queue(scheduler))
+                self.assertEqual(scheduler.polling_count, 0)
+                self.assertFalse(queue.queue)
+                self.assertIsNone(req.owner_list)
+                with patch.object(dist, "all_reduce", wraps=dist.all_reduce) as reduce:
+                    self.assertFalse(Scheduler.process_decode_queue(scheduler))
+                    self.assertEqual(scheduler.polling_count, 1)
+                    reduce.assert_not_called()
+                clear.assert_called_once()
+                release.assert_called_once_with(req, checkpoint=False)
+                clear_tracker.assert_called_once_with(1)
+            scheduler.output_streamer.stream_output.assert_called_once_with(
+                [req], False
+            )
+            self.assertEqual([msg[:2] for _, msg in self.wire], [[b"ABORT", b"1"]])
+            self.assertFalse(queue.transfer_queue.queue)
+            self.assertFalse(self.decode.request_status)
+            self.assertFalse(self.decode.failure_records)
+            self.assertFalse(self.decode.prefill_response_tracker)
+            self.assertFalse(self.decode.required_prefill_response_num_table)
+            self.assertFalse(self.decode.addr_to_rooms_tracker[receiver.bootstrap_addr])
+            self.assertFalse(self.decode._deferred_abort_ack_tracker)
+        finally:
+            dist.destroy_process_group()
+
     @patch("torch.distributed.get_world_size", return_value=1)
     def test_blocked_decode_drains_only_bound_failures(self, _world_size):
-        scheduler = SimpleNamespace(
-            scheduler_stage_metrics=None,
-            enable_decode_hicache=False,
-            enable_hisparse=False,
-            tree_cache=Mock(linker=None),
-            waiting_queue=IndexedReqList(ListKind.WAITING),
-            disagg_decode_transfer_queue=Mock(),
-            output_streamer=Mock(),
-            metrics_reporter=SimpleNamespace(enable_metrics=False),
-            polling_count=0,
-            polling_interval=2,
-        )
-        queue = DecodePreallocQueue.__new__(DecodePreallocQueue)
-        scheduler.disagg_decode_prealloc_queue = queue
-        queue.scheduler, queue.kv_manager = scheduler, self.decode
-        queue.pp_size, queue.tp_rank, queue.gloo_group = 1, 0, None
-        queue._pending_publish = []
-        queue.retracted_queue = []
-        queue.req_to_token_pool = ReqToTokenPool(0, 8, "cpu", False)
-        queue.request_retirer = release_only_retirer(scheduler.tree_cache)
-        self.decode.enable_deferred_decode_kv_release = True
-        self.decode._deferred_abort_ack_tracker = {}
-        self.decode._deferred_abort_generation = 0
-        self.decode.connection_lock = threading.Lock()
+        scheduler, queue = self._decode_scheduler()
 
         def entry(room):
             req = Req(str(room), "", [1], SamplingParams(), bootstrap_room=room)

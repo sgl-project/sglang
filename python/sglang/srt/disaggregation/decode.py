@@ -36,6 +36,7 @@ from typing import (
     Any,
     Callable,
     Dict,
+    Iterator,
     List,
     Optional,
     Protocol,
@@ -584,6 +585,12 @@ class DecodeRequest:
     hicache_restore_lock: Optional[TreeLock] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+
+    def poll(self) -> KVPoll:
+        """Include a local abort in the preallocation handshake MIN on every tick."""
+        if isinstance(self.req.finished_reason, FINISH_ABORT):
+            return KVPoll.Failed
+        return self.kv_receiver.poll()
 
 
 class _PendingPublish(msgspec.Struct, frozen=True):
@@ -1412,28 +1419,21 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         waiters: List[DecodeRequest],
         *,
         failures_only: bool = False,
-        rids_to_check: Optional[set[str]] = None,
         pp_good_rids: Optional[List[str]] = None,
         pp_bad_rids: Optional[List[str]] = None,
     ) -> List[DecodeRequest]:
         if not waiters:
             return []
-        self._update_handshake_waiters(
-            waiters, failures_only, pp_good_rids, pp_bad_rids
-        )
         failed = []
-        for d in waiters:
-            if rids_to_check is not None and d.req.rid not in rids_to_check:
-                continue
-            if isinstance(d.req.finished_reason, FINISH_ABORT):
-                self.scheduler.output_streamer.stream_output(
-                    [d.req], d.req.return_logprob
-                )
-                if d.kv_receiver is not None:
-                    d.kv_receiver.clear()
-                    d.kv_receiver = None
-                self._release_failed_prealloc(d)
-                failed.append(d)
+        for d in self._update_handshake_waiters(
+            waiters, failures_only, pp_good_rids, pp_bad_rids
+        ):
+            self.scheduler.output_streamer.stream_output([d.req], d.req.return_logprob)
+            if d.kv_receiver is not None:
+                d.kv_receiver.clear()
+                d.kv_receiver = None
+            self._release_failed_prealloc(d)
+            failed.append(d)
         return failed
 
     def _release_failed_prealloc(self, decode_req: DecodeRequest) -> None:
@@ -1447,31 +1447,22 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         failures_only: bool,
         pp_good_rids: Optional[List[str]],
         pp_bad_rids: Optional[List[str]],
-    ) -> None:
+    ) -> Iterator[DecodeRequest]:
+        """Yield only agreed failures, in the same order as the poll vector."""
         if self.pp_size > 1:
             polls = poll_and_all_reduce_pp(
-                (req.rid for req in self.queue),
+                (d.req.rid for d in waiters),
                 KVPoll.WaitingForInput,
                 pp_good_rids,
                 pp_bad_rids,
             )
         elif failures_only:
-            # A local abort must retire the same entry on every rank.
+            # Test failure injection remains on the normal polling cadence.
             polls = all_reduce_flags(
-                [
-                    KVPoll.Failed
-                    if isinstance(d.req.finished_reason, FINISH_ABORT)
-                    else d.kv_receiver.poll()
-                    for d in waiters
-                ],
-                self.gloo_group,
-                dist.ReduceOp.MIN,
+                [d.poll() for d in waiters], self.gloo_group, dist.ReduceOp.MIN
             )
         else:
-            polls = poll_and_all_reduce(
-                [decode_req.kv_receiver for decode_req in waiters],
-                self.gloo_group,
-            )
+            polls = poll_and_all_reduce(waiters, self.gloo_group)
 
         for decode_req, poll in zip(waiters, polls):
             if poll is None or (failures_only and poll != KVPoll.Failed):
@@ -1499,13 +1490,15 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     logger.debug(error_message)
                 else:
                     logger.error(error_message)
-                prepare_abort(
-                    decode_req.req,
-                    error_message,
-                    status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
-                )
+                if not isinstance(decode_req.req.finished_reason, FINISH_ABORT):
+                    prepare_abort(
+                        decode_req.req,
+                        error_message,
+                        status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                    )
                 if self.scheduler.metrics_reporter.enable_metrics:
                     self.scheduler.metrics_collector.increment_bootstrap_failed_reqs()
+                yield decode_req
             else:
                 raise ValueError(f"Unexpected poll case: {poll}")
 
@@ -1708,7 +1701,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         queue = list(self.queue.items())
         failed_reqs = self._drain_handshake_failures(
             queue,
-            rids_to_check=rids_to_check,
             pp_good_rids=pp_good_rids,
             pp_bad_rids=pp_bad_rids,
         )
