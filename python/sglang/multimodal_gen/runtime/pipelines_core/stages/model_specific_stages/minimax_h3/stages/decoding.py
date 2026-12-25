@@ -370,7 +370,13 @@ class MiniMaxH3DecodingStage(DecodingStage):
         if self.audio_vae is None:
             result.add_check("output", batch.output, [V.is_tensor, V.with_dims(4)])
             return result
-        if not batch.output_file_paths:
+        spatial_peer = (
+            server_args.pipeline_config.light_decoder_spatial_parallel
+            and model_parallel_is_initialized()
+            and get_decode_parallel_group_coordinator().rank_in_group != 0
+            and batch.output is None
+        )
+        if not batch.output_file_paths and not spatial_peer:
             result.add_check("output", batch.output, [V.is_tensor, V.with_dims(5)])
         result.add_check("audio", batch.audio, [V.is_tensor, V.with_dims(3)])
         result.add_check("audio_sample_rate", batch.audio_sample_rate, V.positive_int)
@@ -611,6 +617,10 @@ class MiniMaxH3DecodingStage(DecodingStage):
             raise ValueError("MiniMax H3 image decode requires a resolved request plan")
         light = self._requested_light_decoder(batch, server_args)
         if light is not None:
+            if light.spatial_parallel:
+                raise ValueError(
+                    "Spatial taeh3 light decode supports H3 video requests only"
+                )
             pixels = light.decode(batch.latents).squeeze(2)
             return self._finish_image(batch, plan, pixels)
         with self.use_declared_component(
@@ -720,11 +730,18 @@ class MiniMaxH3DecodingStage(DecodingStage):
         output_file_paths = None
         light = self._requested_light_decoder(batch, server_args)
         if light is not None and MINIMAX_H3_DWD_PIXELS_EXTRA_KEY not in batch.extra:
-            # The light decoder is cheap enough to run on every decode rank;
-            # the frames go through the regular save path.
-            visual_frames = self._finish_visual_frames(
-                batch, None, light.decode(visual_latent), batch_size=batch_size
-            )
+            decoded = light.decode(visual_latent)
+            if decoded is not None:
+                visual_frames = self._finish_visual_frames(
+                    batch, None, decoded, batch_size=batch_size
+                )
+            elif not (
+                light.spatial_parallel
+                and model_parallel_is_initialized()
+                and get_decode_parallel_group_coordinator().rank_in_group != 0
+            ):
+                raise ValueError("Light decode returned no frames on the output rank")
+            del decoded
             if overlap_audio:
                 owner_audio, output_audio_waveform, owner_exception = (
                     self._join_owner_audio(audio_job)
