@@ -408,6 +408,108 @@ def test_moe_fused_gate_sigmoid_matches_aot(
     )
 
 
+# Regression cases for sglang#54752: with a very negative correction_bias,
+# sigmoid(logit) + correction_bias can fall below -1, where the old
+# {0, -1.f} sentinel in moeTopK beat every remaining expert, routing the
+# slot to a duplicate expert 0 and fabricating weights above 1 (e.g. 2.0)
+# after subtracting correction_bias[0]. The 10- and 300-expert cases take the
+# moeTopK fallback path (non-power-of-2 / > 256 experts); the 8-expert case
+# takes the topkGatingSigmoid path, whose old -10000.f mask could likewise
+# be re-selected when all remaining scores fall below -10000.
+_NEGATIVE_BIAS_CASES = [
+    # (num_experts, logits, bias, topk, renormalize, rtol, atol)
+    (
+        10,
+        [-10.0, -2.0, -1.0, 0.0, 1.0, 2.0, -1.0, -2.0, -3.0, -4.0],
+        [-3.0, -2.5, -2.5, -2.5, -2.0, -2.0, -2.5, -2.5, -2.5, -2.5],
+        2,
+        False,
+        1e-4,
+        1e-4,
+    ),
+    (
+        10,
+        [-10.0, -2.0, -1.0, 0.0, 1.0, 2.0, -1.0, -2.0, -3.0, -4.0],
+        [-3.0, -2.5, -2.5, -2.5, -2.0, -0.5, -2.5, -2.5, -2.5, -2.5],
+        2,
+        False,
+        1e-4,
+        1e-4,
+    ),
+    (
+        10,
+        [-10.0, -2.0, -1.0, 0.0, 1.0, 2.0, -1.0, -2.0, -3.0, -4.0],
+        [-3.0, -2.5, -2.5, -2.5, -2.0, -0.5, -2.5, -2.5, -2.5, -2.5],
+        2,
+        True,
+        1e-4,
+        1e-4,
+    ),
+    (
+        300,
+        [-5.0] * 150 + [1.0] + [-5.0] * 49 + [2.0] + [-5.0] * 99,
+        [-3.0] + [-2.5] * 149 + [-2.0] + [-2.5] * 49 + [-2.0] + [-2.5] * 99,
+        2,
+        False,
+        1e-4,
+        1e-4,
+    ),
+    # Extreme bias for the topkGatingSigmoid mask: recovering the weight by
+    # subtracting the bias loses float32 precision at magnitude 20000, so the
+    # comparison tolerance is loose here; the strict checks are distinct
+    # experts and weights inside (0, 1).
+    (
+        8,
+        [-5.0, -5.0, -5.0, 2.0, -5.0, -5.0, -5.0, -5.0],
+        [-20000.0] * 8,
+        2,
+        False,
+        1e-2,
+        1e-3,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "num_experts,logits,bias,topk,renormalize,rtol,atol", _NEGATIVE_BIAS_CASES
+)
+def test_topk_sigmoid_negative_correction_bias(
+    num_experts: int,
+    logits: list,
+    bias: list,
+    topk: int,
+    renormalize: bool,
+    rtol: float,
+    atol: float,
+) -> None:
+    """AOT topk_sigmoid must match torch.topk even when biased scores go below -1."""
+    sgl_kernel = pytest.importorskip("sgl_kernel")
+    gating = torch.tensor([logits], dtype=torch.float32, device=DEVICE)
+    bias_t = torch.tensor(bias, dtype=torch.float32, device=DEVICE)
+
+    aot_w = torch.empty((1, topk), dtype=torch.float32, device=DEVICE)
+    aot_i = torch.empty((1, topk), dtype=torch.int32, device=DEVICE)
+    sgl_kernel.topk_sigmoid(aot_w, aot_i, gating, renormalize, bias_t)
+    torch.cuda.synchronize()
+
+    # The fabricated-weight failure mode: duplicate expert 0 and weights > 1.
+    assert len(torch.unique(aot_i)) == topk
+    if not renormalize:
+        assert bool(torch.all((aot_w > 0) & (aot_w < 1)))
+
+    sig = torch.sigmoid(gating)
+    _, ref_ids = torch.topk(sig + bias_t, k=topk, dim=-1)
+    ref_w = sig.gather(-1, ref_ids)
+    if renormalize:
+        ref_w = ref_w / ref_w.sum(dim=-1, keepdim=True)
+    torch.testing.assert_close(
+        _scatter_by_expert(aot_w, aot_i, num_experts),
+        _scatter_by_expert(ref_w, ref_ids.int(), num_experts),
+        rtol=rtol,
+        atol=atol,
+    )
+
+
 @pytest.mark.parametrize(
     "num_experts,num_expert_group,topk_group,topk",
     [
