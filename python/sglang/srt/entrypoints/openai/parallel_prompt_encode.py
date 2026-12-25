@@ -113,7 +113,8 @@ _encode_pool = None
 _encode_pool_pid = None
 _segment_encoders = weakref.WeakKeyDictionary()
 # None: not yet checked; False: encoding the pieces consumed only one CPU (no
-# spare CPU). The PID prevents inheriting the parent's result.
+# spare CPU, or a fork disabled tokenizers' pool). The PID prevents inheriting
+# the parent's result.
 _parallel_pid = os.getpid()
 _parallel_ok = None
 
@@ -291,8 +292,9 @@ def split_prompt(text, pattern, npattern, intra=None, max_chunks=_MAX_CHUNKS):
 
 
 def _rayon_disabled():
-    # tokenizers' own reading of the variable: unset means on. It also sets
-    # the variable to false in a child forked after the pool was used.
+    # tokenizers' own reading of the variable: unset means on. A child forked
+    # after the pool was used runs serially without the variable changing; the
+    # CPU probe catches that.
     value = os.environ.get("TOKENIZERS_PARALLELISM")
     return value is not None and value.lower() in _TOKENIZERS_PARALLELISM_OFF
 
