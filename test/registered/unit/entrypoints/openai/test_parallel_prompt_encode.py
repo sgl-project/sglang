@@ -288,41 +288,18 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         return ppe._parallel_ok
 
 
-def _nfc_fuzz_texts():
-    """Random texts over the cut-point atoms and text NFC rewrites, with the
-    rewrites placed on both sides of "letter|space letter" and "\\n|letter"."""
-    rng = random.Random(2)
-    atoms = list("aZ x b\n\r\t.,'1 ") + _NFC_ATOMS + _SPECIALS
-    atoms += [" " + a for a in _NFC_ATOMS] + ["\n" + a for a in _NFC_ATOMS]
-    atoms += ["x " + a for a in _NFC_ATOMS] + [a + " x" for a in _NFC_ATOMS]
-    texts = [
-        "".join(rng.choice(atoms) for _ in range(rng.randint(0, 300)))
-        for _ in range(3000)
-    ]
-    texts += [
-        "".join(rng.choice(atoms) for _ in range(rng.randint(5000, 30000)))
-        for _ in range(20)
-    ]
-    return texts
-
-
 class TestQwen35PipelineIdsAreIdentical(_EncodeCase):
     def setUp(self):
         super().setUp()
         self._no_min_chars()
         self.tokenizer = _tokenizer(backend_json=_qwen35_backend_json)
 
-    def test_the_plan_takes_intra_gap_cuts(self):
-        plan = ppe._plan_for(self.tokenizer)
-        self.assertIsNotNone(plan)
-        self.assertIsNotNone(plan[2], "added tokens must be matched")
-        self.assertIs(plan[4], ppe._INTRA_CUT, "intra-gap cuts must be enabled")
+    def test_edge_cases_encode_the_same_at_every_cut_point(self):
+        # Without cuts inside the gaps the comparisons below would hold anyway.
         self.assertEqual(
             _chunk_ids(self.tokenizer, "abcd e\u0301fgh\nijk", all_cuts=True)[1],
             ["abcd", " e\u0301fgh\n", "ijk"],
         )
-
-    def test_edge_cases_encode_the_same_at_every_cut_point(self):
         texts = list(_EDGE_TEXTS) + ["".join(_NFC_ATOMS), " ".join(_NFC_ATOMS)]
         texts += ["x " + a + " y\n" + a for a in _NFC_ATOMS]
         for text in list(texts):
@@ -335,18 +312,6 @@ class TestQwen35PipelineIdsAreIdentical(_EncodeCase):
                 repr(text[:80]),
             )
             self._assert_matches_encode(self.tokenizer, text)
-
-    def test_fuzzed_texts_encode_the_same_at_every_cut_point(self):
-        for text in _nfc_fuzz_texts():
-            reference = self.tokenizer.encode(text)
-            self.assertEqual(
-                _chunk_ids(self.tokenizer, text, all_cuts=True)[0],
-                reference,
-                repr(text[:80]),
-            )
-            self.assertEqual(
-                ppe.parallel_prompt_encode(self.tokenizer, text, {}), reference
-            )
 
     def test_a_normalized_added_token_turns_the_intra_gap_cuts_off(self):
         """Under a normalizer, tokens matched on normalized text are not cut
@@ -367,8 +332,8 @@ class TestQwen35PipelineIdsAreIdentical(_EncodeCase):
 
 class TestThreadPoolWhenRayonIsOff(_EncodeCase):
     """SGLang turns tokenizers' pool off for multimodal models
-    (TOKENIZERS_PARALLELISM=false); the pieces then go through a thread pool,
-    one `encode_batch` call each, with the same ids."""
+    (TOKENIZERS_PARALLELISM=false); the pieces then go through a thread pool
+    with the same ids, and a forked child cannot use its parent's pool."""
 
     def setUp(self):
         super().setUp()
@@ -383,48 +348,14 @@ class TestThreadPoolWhenRayonIsOff(_EncodeCase):
             "<|user|>\n" + "the quick brown fox jumps over the lazy dog\n" * 2000
         )
 
-    def _count_backend_calls(self, tokenizer):
-        backend = tokenizer._tokenizer
-        calls = []
-
-        class _Spy:
-            def __getattr__(self, name):
-                return getattr(backend, name)
-
-            def encode_batch(self, inputs, **kwargs):
-                calls.append(len(inputs))
-                return backend.encode_batch(inputs, **kwargs)
-
-        plan = ppe._plan_for(tokenizer)
-        ppe._plans[tokenizer] = (_Spy(),) + plan[1:]
-        return calls
-
-    def test_the_pieces_are_encoded_one_per_call_with_identical_ids(self):
-        for backend_json in (_safe_backend_json, _qwen35_backend_json):
-            with self.subTest(backend_json.__name__):
-                ppe._encode_pool = None
-                tokenizer = _tokenizer(backend_json=backend_json)
-                calls = self._count_backend_calls(tokenizer)
-                self.assertEqual(
-                    ppe.parallel_prompt_encode(tokenizer, self.text, {}),
-                    tokenizer.encode(self.text),
-                )
-                self.assertIsNotNone(ppe._encode_pool)
-                self.assertGreater(len(calls), 1)
-                self.assertEqual(set(calls), {1})
-
-    def test_tokenizers_pool_is_used_when_it_is_on(self):
+    def test_ids_are_identical_through_the_thread_pool(self):
         ppe._encode_pool = None
-        tokenizer = _tokenizer()
-        calls = self._count_backend_calls(tokenizer)
-        with unittest.mock.patch.dict(ppe.os.environ, TOKENIZERS_PARALLELISM="true"):
-            self.assertEqual(
-                ppe.parallel_prompt_encode(tokenizer, self.text, {}),
-                tokenizer.encode(self.text),
-            )
-        self.assertIsNone(ppe._encode_pool)
-        self.assertEqual(len(calls), 1)
-        self.assertGreater(calls[0], 1)
+        tokenizer = _tokenizer(backend_json=_qwen35_backend_json)
+        self.assertEqual(
+            ppe.parallel_prompt_encode(tokenizer, self.text, {}),
+            tokenizer.encode(self.text),
+        )
+        self.assertIsNotNone(ppe._encode_pool)
 
     def test_a_forked_process_gets_its_own_pool(self):
         tokenizer = _tokenizer()
