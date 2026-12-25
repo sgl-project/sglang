@@ -235,6 +235,7 @@ class UnifiedCacheLinker(ABC):
     total_prefetch_reqs = 0
     prefetch_policy = "timeout"
     prefetch_async_lookup = False
+    prefetch_lookahead = 0
     publishes_inserted_kv = False
     supports_peer_hint = False
     supernode_domain: Optional[str] = None
@@ -504,6 +505,7 @@ class UnifiedCacheLinkerWrapper:
                 f"supported: {cache_linker.supported_load_modes}."
             )
         self.prefetch_async_lookup = cache_linker.prefetch_async_lookup
+        self.prefetch_lookahead = cache_linker.prefetch_lookahead
         self.kv_sharded = (
             page_interleave_shard_size(cache.token_to_kv_pool_allocator) > 1
         )
@@ -893,14 +895,68 @@ class UnifiedCacheLinkerWrapper:
                 if state.wait_started is None:
                     state.wait_started = now
                 return False
-        # Consume any fully completed read before stopping. Running reads keep
-        # their private slots until every rank has stopped writing to them.
-        self.check_prefetch_events()
+        # Consume any fully completed read before stopping without launching
+        # new LOAD allocations for unrelated requests mid-admission.
+        self.check_prefetch_events(promote_lookups=False)
         state = self.prefetches.get(request)
         if state is not None and not state.stop_reason:
             state.stop_reason = "stopped"
         self._cancel_prefetch(request)
         return True
+
+    def advance_active_prefetch_timeouts(self) -> None:
+        if self.cache.prefetch_stop_policy != "timeout":
+            return
+        active = [
+            (req, state) for req, state in self.prefetches.items() if not state.discard
+        ]
+        if not active:
+            return
+        now = time.perf_counter()
+        expired = torch.tensor(
+            [
+                int(
+                    state.wait_started is not None
+                    and now - state.wait_started > state.timeout_s
+                )
+                for _, state in active
+            ],
+            dtype=torch.int,
+        )
+        self.cache._all_reduce_attn_groups(expired, torch.distributed.ReduceOp.MAX)
+        expired_reqs: list[CacheRequestHandle] = []
+        for (req, state), exp in zip(active, expired.tolist(), strict=True):
+            if exp:
+                expired_reqs.append(req)
+            elif state.wait_started is None:
+                state.wait_started = now
+        if expired_reqs:
+            self.check_prefetch_events(promote_lookups=False)
+            for req in expired_reqs:
+                state = self.prefetches.get(req)
+                if state is not None and not state.stop_reason:
+                    state.stop_reason = "stopped"
+                self._cancel_prefetch(req)
+
+    def stop_displaced_active_prefetches(
+        self, keep_handles: set[CacheRequestHandle]
+    ) -> None:
+        if self.cache.prefetch_stop_policy != "best_effort":
+            return
+        displaced = [
+            req
+            for req, state in self.prefetches.items()
+            if not state.discard and req not in keep_handles
+        ]
+        if not displaced:
+            return
+        self.check_prefetch_events(promote_lookups=False)
+        for req in displaced:
+            state = self.prefetches.get(req)
+            if state is not None and not state.discard:
+                if not state.stop_reason:
+                    state.stop_reason = "stopped"
+                self._cancel_prefetch(req)
 
     def _cancel_prefetch(self, request: CacheRequestHandle, reason: str = "") -> None:
         state = self.prefetches.get(request)
@@ -953,6 +1009,14 @@ class UnifiedCacheLinkerWrapper:
             if transfer.name == pool and transfer.device_indices is not None
         )
 
+    def active_prefetch_count(self) -> int:
+        """Prefetches still eligible to publish (excludes discarded writes)."""
+        return sum(1 for state in self.prefetches.values() if not state.discard)
+
+    def prefetch_kv_tokens(self) -> int:
+        """KV tokens in flight across all live prefetches."""
+        return self.prefetch_size(PoolName.KV)
+
     @staticmethod
     def _load_progress(state: _ExternalCachePrefetch) -> tuple[int, int]:
         future = state.load_future
@@ -973,13 +1037,14 @@ class UnifiedCacheLinkerWrapper:
             completed += 1
         return completed
 
-    def check_prefetch_events(self) -> None:
+    def check_prefetch_events(self, *, promote_lookups: bool = True) -> None:
         has_publications = bool(self.pending_publications)
         lookup_pending = []
         load_pending = []
         for request, state in self.prefetches.items():
             if self.prefetch_async_lookup and state.lookup_future is not None:
-                lookup_pending.append((request, state))
+                if promote_lookups:
+                    lookup_pending.append((request, state))
             else:
                 load_pending.append((request, state))
         if not has_publications and not lookup_pending and not load_pending:
