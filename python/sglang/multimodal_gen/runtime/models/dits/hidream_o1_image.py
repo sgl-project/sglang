@@ -50,6 +50,9 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 _HIDREAM_ROPE = BitExactFusionGate("HiDream fused RoPE")
+_HIDREAM_QKNORM_ROPE = BitExactFusionGate(
+    "HiDream fused QK norm+RoPE", per_signature=True
+)
 _HIDREAM_MASKED_GQA = BitExactFusionGate(
     "HiDream dense grouped attention", per_signature=True
 )
@@ -60,6 +63,81 @@ UNUSED_CHECKPOINT_PREFIXES = ("model.visual.", "lm_head.")
 
 def is_hidream_o1_image_weight(name: str) -> bool:
     return not name.startswith(UNUSED_CHECKPOINT_PREFIXES)
+
+
+def _hidream_apply_rope(q, k, cos, sin):
+    # cos/sin are [B, S, D]; broadcast over the head axis of [B, S, H, D].
+    cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
+    if (
+        q.is_cuda
+        and q.dtype is torch.bfloat16
+        and q.is_contiguous()
+        and k.is_contiguous()
+    ):
+        # Keep the BF16 rounding after each product in the eager RoPE.
+        return _HIDREAM_ROPE.run(
+            lambda: (
+                fused_rope_rotate_half_bitexact(q, cos, sin),
+                fused_rope_rotate_half_bitexact(k, cos, sin),
+            ),
+            lambda: qwen3_apply_rotary_pos_emb(q, k, cos, sin),
+            equal=tensors_equal,
+            logger=logger,
+        )
+    return qwen3_apply_rotary_pos_emb(q, k, cos, sin)
+
+
+def _hidream_qknorm_rope(q, k, q_norm, k_norm, cos, sin):
+    """One-launch Q/K RMSNorm + RoPE over the packed qkv slices, or None."""
+    if _HIDREAM_QKNORM_ROPE.disabled:
+        return None
+    from sglang.kernels.ops.diffusion import (
+        can_use_hidream_qknorm_rope,
+        hidream_qknorm_rope,
+    )
+
+    if (
+        type(q_norm) is not RMSNorm
+        or type(k_norm) is not RMSNorm
+        or q_norm.hidden_size != q.shape[-1]
+        or k_norm.hidden_size != k.shape[-1]
+        or q_norm.variance_epsilon != k_norm.variance_epsilon
+        or any(
+            norm.variance_size_override is not None
+            or norm.cast_x_before_out_mul
+            or getattr(norm._forward_method, "__func__", None)
+            is not RMSNorm.forward_cuda
+            for norm in (q_norm, k_norm)
+        )
+        or not can_use_hidream_qknorm_rope(q, k, q_norm.weight, k_norm.weight, cos, sin)
+    ):
+        return None
+
+    def reference():
+        normed_q = q_norm(q)
+        normed_k = k_norm(k)
+        return _hidream_apply_rope(normed_q, normed_k, cos, sin)
+
+    return _HIDREAM_QKNORM_ROPE.run(
+        lambda: hidream_qknorm_rope(
+            q, k, q_norm.weight, k_norm.weight, cos, sin, q_norm.variance_epsilon
+        ),
+        reference,
+        sig=(
+            q.device,
+            q.shape,
+            q.stride(),
+            k.shape,
+            k.stride(),
+            cos.shape,
+            cos.stride(),
+            q_norm.variance_epsilon,
+        ),
+        equal=lambda a, b: all(
+            torch.equal(x.view(torch.int16), y.view(torch.int16)) for x, y in zip(a, b)
+        ),
+        logger=logger,
+    )
 
 
 def timestep_embedding(
@@ -306,33 +384,17 @@ class HiDreamO1Attention(nn.Module):
         batch_size, seq_len = hidden_states.shape[0], hidden_states.shape[1]
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-
-        q = self.q_norm(q.reshape(batch_size, seq_len, self.num_heads, self.head_dim))
-        k = self.k_norm(
-            k.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
-        )
+        q = q.reshape(batch_size, seq_len, self.num_heads, self.head_dim)
+        k = k.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
         v = v.reshape(batch_size, seq_len, self.num_kv_heads, self.head_dim)
 
-        # cos/sin are [B, S, D]; broadcast over the head axis of [B, S, H, D].
-        cos, sin = cos.unsqueeze(2), sin.unsqueeze(2)
-        if (
-            q.is_cuda
-            and q.dtype is torch.bfloat16
-            and q.is_contiguous()
-            and k.is_contiguous()
-        ):
-            # Keep the BF16 rounding after each product in the eager RoPE.
-            q, k = _HIDREAM_ROPE.run(
-                lambda: (
-                    fused_rope_rotate_half_bitexact(q, cos, sin),
-                    fused_rope_rotate_half_bitexact(k, cos, sin),
-                ),
-                lambda: qwen3_apply_rotary_pos_emb(q, k, cos, sin),
-                equal=tensors_equal,
-                logger=logger,
-            )
+        qk = _hidream_qknorm_rope(q, k, self.q_norm, self.k_norm, cos, sin)
+        if qk is None:
+            q = self.q_norm(q)
+            k = self.k_norm(k)
+            q, k = _hidream_apply_rope(q, k, cos, sin)
         else:
-            q, k = qwen3_apply_rotary_pos_emb(q, k, cos, sin)
+            q, k = qk
 
         if attention_mask is None:
             attn_output = _mixed_attention(q, k, v, num_causal_tokens, self.scaling)
