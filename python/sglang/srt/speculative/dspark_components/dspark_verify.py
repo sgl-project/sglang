@@ -724,9 +724,11 @@ class DsparkVerifyEpilogue:
         commit_ctx: Optional[CommitInjectCtx] = None,
         simulated_num_correct_drafts: Optional[torch.Tensor] = None,
         simulate_fold: bool = False,
+        logprob_top_k: int = -1,
         post_fold: bool = False,
         sim_seed_buf: Optional[torch.Tensor] = None,
     ) -> None:
+        self.logprob_top_k = logprob_top_k
         self.max_bs = int(max_bs)
         # SGLANG_OPT_DSV41_DSPARK_POST_FOLD: static graphs also scatter new seq lens
         # and the bonus into the FutureMap's slots; built at the first warmup.
@@ -866,6 +868,22 @@ class DsparkVerifyEpilogue:
         self.sim_temperatures_buf[:bs].copy_(temperatures.view(-1))
         return True
 
+    def _capture_logprobs(self, out, bs: int) -> None:
+        logits = out.next_token_logits
+        k = self.logprob_top_k
+        if (
+            out.next_token_logits_layout is not None
+            or logits.shape[0] != bs * self.stride
+            or not 0 <= k <= logits.shape[-1]
+        ):
+            return
+        logprobs = torch.nn.functional.log_softmax(logits, dim=-1)
+        logprobs.clamp_(min=torch.finfo(logprobs.dtype).min)
+        tokens = self.out_tokens_buf[:bs].reshape(-1, 1)
+        selected = logprobs.gather(1, tokens).view(bs, self.stride)
+        top = logprobs.topk(k, dim=-1) if k else None
+        out.verify_graph_logprobs = (selected, top)
+
     def _static_epilogue(self, out, forward_batch) -> None:
         bs = forward_batch.batch_size
         candidates = forward_batch.input_ids.view(bs, self.stride)
@@ -875,6 +893,8 @@ class DsparkVerifyEpilogue:
             draft_tokens=candidates[:, 1:].contiguous(),
             seq_lens=forward_batch.seq_lens,
         )
+        if self.logprob_top_k >= 0:
+            self._capture_logprobs(out, bs)
         committed_engram = self._commit_engram_history(
             candidates,
             forward_batch.req_pool_indices,

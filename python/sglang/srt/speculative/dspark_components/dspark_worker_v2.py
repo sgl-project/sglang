@@ -564,6 +564,11 @@ class DSparkWorkerV2(BaseSpecWorker):
                 simulated_num_correct_drafts=self._simulated_num_correct_drafts,
                 sim_seed_buf=self._sim_seed_buf,
                 simulate_fold=envs.SGLANG_DSPARK_SIMULATE_FOLD.get(),
+                logprob_top_k=(
+                    envs.SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH.get()
+                    if _is_npu and dsv41_static
+                    else -1
+                ),
                 post_fold=(
                     static_epilogue_supported
                     and (
@@ -1417,7 +1422,15 @@ class DSparkWorkerV2(BaseSpecWorker):
             draft_tokens=draft_tokens,
             simulate_bonus_sampling_info=simulate_bonus_sampling_info,
         )
-        accept = verify.commit(accept, logits_output=logits_output)
+        logprobs_folded = (
+            folded_accept
+            and not run_compact
+            and self._simulate_acc_len <= 0
+            and self._publish_verify_graph_logprobs(verify, logits_output, bs)
+        )
+        accept = verify.commit(
+            accept, logits_output=logits_output, logprobs_folded=logprobs_folded
+        )
         if batch.hisparse_coordinator is not None:
             batch.hisparse_coordinator.commit_spec_accept_lens(
                 batch, accept.accept_lens
@@ -1534,6 +1547,33 @@ class DSparkWorkerV2(BaseSpecWorker):
             speculative_num_draft_tokens=int(self.verify_num_draft_tokens),
             new_seq_lens=accept.new_seq_lens,
         )
+
+    @staticmethod
+    def _publish_verify_graph_logprobs(verify, logits_output, bs: int) -> bool:
+        batch = verify.batch
+        if (
+            logits_output.verify_graph_logprobs is None
+            or not batch.return_logprob
+            or not batch.sampling_info.facts.all_greedy
+            or verify.watermark is not None
+        ):
+            return False
+        selected, top = logits_output.verify_graph_logprobs
+        top_k = top[0].shape[1] if top is not None else 0
+        requested = batch.top_logprobs_nums or (0,)
+        if any(k != top_k for k in requested) or any(
+            ids is not None for ids in (batch.token_ids_logprobs or ())
+        ):
+            return False
+
+        # The scheduler may read back on a separate stream while the next replay
+        # overwrites the graph outputs. Own only the live rows for this step.
+        logits_output.next_token_logprobs = selected[:bs].clone()
+        if top is not None:
+            rows = bs * selected.shape[1]
+            logits_output.next_token_top_logprobs_val = top[0][:rows].clone()
+            logits_output.next_token_top_logprobs_idx = top[1][:rows].clone()
+        return True
 
     def _future_relay_in_graph(self, *, run_compact: bool, folded_accept: bool):
         """The FutureMap relay this step's static graph already scattered into

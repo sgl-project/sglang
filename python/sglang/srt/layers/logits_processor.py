@@ -338,6 +338,11 @@ class LogitsProcessorOutput:
     # Scheduler-local output copied alongside the ordinary generation result.
     auxiliary_device_output: Optional[DeviceAuxiliaryOutput] = None
 
+    # Borrowed until the next verify replay.
+    verify_graph_logprobs: Optional[
+        tuple[torch.Tensor, Optional[tuple[torch.Tensor, torch.Tensor]]]
+    ] = None
+
     def replace_next_token_logits(
         self,
         logits: Optional[torch.Tensor],
