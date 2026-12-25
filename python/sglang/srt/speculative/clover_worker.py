@@ -116,6 +116,9 @@ class CloverWorker(BaseSpecWorker):
                     "CLOVER draft CUDA graphs ready: %s", self.draft_graph.capture_bs
                 )
 
+    def cuda_graph_runners(self) -> list:
+        return [self.draft_graph] if self.draft_graph is not None else []
+
     def _sync(self, tensor):
         parallel = get_parallel()
         if parallel.tp_size > 1:
