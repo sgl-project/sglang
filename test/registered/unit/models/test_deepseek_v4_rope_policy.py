@@ -51,9 +51,7 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
         self.addCleanup(reset_context)
         # page_size is resolved by the model overrides before the model is
         # built; DeepSeek-V4 serves with 64-token pages.
-        publish(
-            ServerArgs(model_path="dummy", device="cpu", page_size=64), role="test"
-        )
+        publish(ServerArgs(model_path="dummy", device="cpu", page_size=64), role="test")
 
     @staticmethod
     def _config(compress_ratio):
@@ -145,9 +143,7 @@ class TestDeepseekV4RoPEPolicy(CustomTestCase):
                     beta_slow=1,
                 )
 
-                torch.testing.assert_close(
-                    layer.freqs_cis[:128], expected_compressed
-                )
+                torch.testing.assert_close(layer.freqs_cis[:128], expected_compressed)
                 self.assertIs(layer.compressor.freqs_cis, layer.freqs_cis)
                 self.assertIs(layer.compressor.rotary_emb, layer.rotary_emb)
                 self.assertEqual(
