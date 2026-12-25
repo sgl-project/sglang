@@ -1467,6 +1467,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         for decode_req, poll in zip(waiters, polls):
             if poll is None or (failures_only and poll != KVPoll.Failed):
                 continue
+            # PP consensus may have voted ready before _abort_prealloc ran.
+            # Only entries named in this round can leave the queue.
+            if self.pp_size > 1 and isinstance(
+                decode_req.req.finished_reason, FINISH_ABORT
+            ):
+                poll = KVPoll.Failed
 
             if poll == KVPoll.Bootstrapping:
                 pass

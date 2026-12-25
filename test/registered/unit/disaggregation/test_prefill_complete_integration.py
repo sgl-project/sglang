@@ -61,6 +61,7 @@ from sglang.srt.disaggregation.utils import (
 from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
+from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import NextBatchPlan
@@ -610,6 +611,43 @@ class TestAllocationIntegration(CustomTestCase):
             queue.move_preallocated(queue.transfer_queue.queue)
             req.time_stats.set_bootstrap_done_time.assert_called_once()
         self.assertEqual(list(queue.queue.items()), [entry])
+
+    def test_pp_abort_after_ready_vote_prevents_destination_publish(self):
+        scheduler, queue = self._decode_scheduler()
+        queue.pp_size = 2
+        queue.preallocator = Mock()
+        queue.preallocator.device_limit.return_value = None
+        queue.req_to_metadata_buffer_idx_allocator = Mock()
+        queue.req_to_metadata_buffer_idx_allocator.available_size.return_value = 1
+        queue._pre_alloc = Mock()
+        released = []
+        queue.request_retirer.release_observer = released.append
+        req = Req("late", "", [1], SamplingParams(), bootstrap_room=1)
+        entry = DecodeRequest(req, self.receiver())
+        queue.queue = decode_queue(ListKind.PD_PREALLOC, [entry])
+        dst = queue.transfer_queue.queue
+        self.decode.update_status(1, KVPoll.WaitingForInput)
+        good = [req.rid]
+        self.wire.clear()
+        with get_parallel().override(pp_size=2):
+            queue._abort_prealloc(AbortReq(rid=req.rid))
+        self.assertIsInstance(req.finished_reason, FINISH_ABORT)
+
+        # An earlier round that omitted this RID cannot retire it.
+        self.assertEqual(queue.move_preallocated(dst, [], []), ([], []))
+        self.assertIs(req.owner_list, queue.queue)
+        self.assertEqual(queue.move_preallocated(dst, good, []), ([], [entry]))
+        self.assertEqual(queue.move_preallocated(dst, [], good), ([], []))
+        self.assertEqual([msg[:2] for _, msg in self.wire], [[b"ABORT", b"1"]])
+        queue.req_to_metadata_buffer_idx_allocator.available_size.assert_not_called()
+        queue._pre_alloc.assert_not_called()
+        self.assertFalse(entry.waiting_for_input)
+        self.assertFalse(dst)
+        self.assertIsNone(req.owner_list)
+        self.assertEqual(released, [req])
+        scheduler.output_streamer.stream_output.assert_called_once_with([req], False)
+        self.assertFalse(self.decode.request_status)
+        self.assertFalse(self.decode.failure_records)
 
     def test_single_rank_abort_on_admission_tick_then_blocked_tick(self):
         with tempfile.TemporaryDirectory() as directory:
