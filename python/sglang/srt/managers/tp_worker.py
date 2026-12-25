@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Tuple
 
 import torch
 
@@ -25,6 +25,8 @@ from sglang.srt.beam_search.batch_tail import is_beam_only_batch
 from sglang.srt.beam_search.logits_capture import capture_pre_sample_logits
 from sglang.srt.configs.draft_parallel import DraftParallelLayout
 from sglang.srt.configs.load_config import _DEFAULT_LOAD_GROUP, LoadGroup
+from sglang.srt.configs.nemotron_decision import is_nemotron_decision
+from sglang.srt.dllm.overlap import run_overlap as run_dllm_overlap
 from sglang.srt.environ import envs
 from sglang.srt.hf_transformers import (
     get_processor,
@@ -51,6 +53,7 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
+from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
@@ -79,8 +82,10 @@ from sglang.srt.weight_sync.tensor_bucket import FlattenedTensorBucket
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
+    from sglang.srt.managers.req import Req
     from sglang.srt.model_executor.model_runner import ModelRunner
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
+    from sglang.srt.sampling.sampling_params_pool import SamplingParamsPool
 
 logger = logging.getLogger(__name__)
 
@@ -144,13 +149,27 @@ class BaseTpWorker(ABC):
         runners = self.model_runner_list or [self.model_runner]
         return sum(runner.preloaded_weights_bytes for runner in runners)
 
+    def cuda_graph_runners(self) -> list:
+        """The graph runners init_cuda_graphs() captured, for release at shutdown."""
+        return [
+            graph_runner
+            for runner in self.model_runner_list or [self.model_runner]
+            for graph_runner in (
+                runner.prefill_cuda_graph_runner,
+                runner.decode_cuda_graph_runner,
+            )
+        ]
+
     def get_pad_input_ids_func(self):
         return getattr(self.model_runner.model, "pad_input_ids", None)
 
-    def get_memory_pool(self) -> Tuple[ReqToTokenPool, BaseTokenToKVPoolAllocator]:
+    def get_memory_pool(
+        self,
+    ) -> Tuple[ReqToTokenPool, BaseTokenToKVPoolAllocator, SamplingParamsPool]:
         return (
             self.model_runner.req_to_token_pool,
             self.model_runner.token_to_kv_pool_allocator,
+            self.model_runner.sampling_params_pool,
         )
 
     def init_weights_update_group(self, recv_req: InitWeightsUpdateGroupReqInput):
@@ -305,6 +324,7 @@ class TpModelWorker(BaseTpWorker):
         draft_attention_backend: Optional[str] = None,
         random_seed: Optional[int] = None,
         load_group: LoadGroup = _DEFAULT_LOAD_GROUP,
+        sampling_barrier: Optional[Callable[[], Dict[Req, List[int]]]] = None,
     ):
         # Parse args
         self.server_args = server_args
@@ -322,11 +342,19 @@ class TpModelWorker(BaseTpWorker):
         self.context_length = context_length
         # Draft worker: the attention backend the algorithm resolved for it.
         self.draft_attention_backend = draft_attention_backend
+        # The scheduler's, on an overlap target worker whose sample or verify calls it.
+        self.sampling_barrier = sampling_barrier
 
         # MTP model runners
         self.model_runner_list: List[ModelRunner] = []
 
         self._init_model_config()
+        if get_exec().dllm.dllm_algorithm == "NemotronFastDiffuser":
+            from sglang.srt.dllm.algorithm.nemotron_fast_diffuser import (
+                NemotronFastDiffuser,
+            )
+
+            NemotronFastDiffuser.validate_worker_device(self.server_args, self.gpu_id)
         self._init_model_runner()
 
         if is_multi_layer_eagle:
@@ -398,7 +426,6 @@ class TpModelWorker(BaseTpWorker):
             )[0]
         set_random_seed(self.random_seed)
 
-        self.enable_overlap = not get_schedule().disable_overlap_schedule
         self.enable_spec = get_spec().speculative_algorithm is not None
         self.hicache_layer_transfer_counter = None
 
@@ -407,6 +434,7 @@ class TpModelWorker(BaseTpWorker):
         memory_pool_config: Optional[MemoryPoolConfig] = None,
         req_to_token_pool: Optional[ReqToTokenPool] = None,
         token_to_kv_pool_allocator: Optional[BaseTokenToKVPoolAllocator] = None,
+        sampling_params_pool: Optional[SamplingParamsPool] = None,
         *,
         draft_parallel_layout: DraftParallelLayout | None = None,
     ):
@@ -414,6 +442,8 @@ class TpModelWorker(BaseTpWorker):
         if req_to_token_pool is not None:
             self.req_to_token_pool = req_to_token_pool
             self.model_runner.req_to_token_pool = req_to_token_pool
+        if sampling_params_pool is not None:
+            self.model_runner.sampling_params_pool = sampling_params_pool
         if token_to_kv_pool_allocator is not None:
             self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
             self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -422,6 +452,7 @@ class TpModelWorker(BaseTpWorker):
         )
         for mr in self.model_runner_list[1:]:
             mr.req_to_token_pool = self.req_to_token_pool
+            mr.sampling_params_pool = self.model_runner.sampling_params_pool
             mr.token_to_kv_pool_allocator = self.token_to_kv_pool_allocator
             mr.alloc_memory_pool(
                 memory_pool_config, draft_parallel_layout=draft_parallel_layout
@@ -559,9 +590,10 @@ class TpModelWorker(BaseTpWorker):
 
     def get_worker_info(self):
         # The runner already reports logical DCP capacity.
+        allocator = self.model_runner.token_to_kv_pool_allocator
+        kv_shard_size = page_interleave_shard_size(allocator)
         kv_capacity = (
-            self.model_runner.effective_logical_max_total_num_tokens
-            * page_interleave_shard_size(self.model_runner.token_to_kv_pool_allocator)
+            self.model_runner.effective_logical_max_total_num_tokens * kv_shard_size
         )
         if is_cp_sharded_padded():
             kv_capacity = from_cp_sharded(kv_capacity)
@@ -577,6 +609,17 @@ class TpModelWorker(BaseTpWorker):
                 kv_capacity,
                 self.model_config.context_len,
             )
+        is_beam_classifier = set(self.model_config.hf_config.architectures or ()) == {
+            "BeamForTokenClassification"
+        }
+        single_token_read = (
+            is_nemotron_decision(self.model_config.hf_config) or is_beam_classifier
+        )
+        kv_page_overhead = 1
+        if single_token_read and isinstance(allocator, BaseTokenToKVPoolAllocator):
+            kv_page_overhead = allocator.page_size * kv_shard_size
+            if is_cp_sharded_padded():
+                kv_page_overhead = from_cp_sharded(kv_page_overhead)
         max_req_len, max_req_input_len = get_request_length_limits(
             self.model_config.context_len,
             kv_capacity,
@@ -584,7 +627,23 @@ class TpModelWorker(BaseTpWorker):
                 self.dllm_algorithm.block_size if self.dllm_algorithm is not None else 0
             ),
             num_reserved_tokens=compute_num_reserved_tokens(),
+            single_token_read=single_token_read,
+            kv_page_overhead=kv_page_overhead,
         )
+        if (
+            is_beam_classifier
+            and isinstance(allocator, SWATokenToKVPoolAllocator)
+            and not allocator.swa_req_ring
+        ):
+            swa_capacity = allocator.size_swa * kv_shard_size
+            swa_page_size = allocator.page_size * kv_shard_size
+            if is_cp_sharded_padded():
+                swa_capacity = from_cp_sharded(swa_capacity)
+                swa_page_size = from_cp_sharded(swa_page_size)
+            swa_input_limit = (
+                (swa_capacity - 1) // swa_page_size
+            ) * swa_page_size - swa_page_size
+            max_req_input_len = min(max_req_input_len, swa_input_limit)
         assert max_req_input_len >= 1, (
             f"No prompt fits: max_req_input_len={max_req_input_len} from "
             f"context_len={self.model_config.context_len} and "
@@ -613,6 +672,11 @@ class TpModelWorker(BaseTpWorker):
         forward_batch: ForwardBatch,
         batch: Optional[ScheduleBatch] = None,
     ) -> GenerationBatchResult:
+        if batch is not None and get_schedule().launches_before_result:
+            return run_dllm_overlap(
+                self.dllm_algorithm, self.model_runner, forward_batch, batch
+            )
+
         algo_states = None
         if self.dllm_algorithm.fdfo and batch is not None:
             algo_states = [req.dllm_algo_state for req in batch.reqs]
@@ -636,6 +700,22 @@ class TpModelWorker(BaseTpWorker):
     def _maybe_finalize_elastic_cuda_graph_scale(self) -> None:
         if self.model_runner._elastic_cuda_graph_enabled():
             self.model_runner.maybe_join_ep_ranks()
+
+    def _samples_behind_barrier(
+        self, batch: Optional[ScheduleBatch], forward_batch: ForwardBatch
+    ) -> bool:
+        """Whether the sample first calls the sampling barrier: a decode row's
+        queued result appends tokens its grammar or custom logit processor reads."""
+        if self.sampling_barrier is None or batch is None:
+            return False
+        facts = forward_batch.sampling_info.facts
+        if self.enable_spec:
+            # A speculative mixed step's processors sync instead of reading
+            # uncommitted output ids.
+            return batch.forward_mode.is_mixed() and facts.grammar
+        return batch.num_prefill_rows() < len(batch.reqs) and (
+            facts.grammar or facts.custom_logit_processor
+        )
 
     def forward_batch_generation(
         self,
@@ -768,34 +848,19 @@ class TpModelWorker(BaseTpWorker):
                 self._maybe_finalize_elastic_cuda_graph_scale()
                 return batch_result
 
-            # Delay sampling only for normal generation requests.
-            # Keep the existing grammar behavior unchanged.
-            if (
-                self.enable_overlap
-                and not self.enable_spec
-                and (
-                    forward_batch.sampling_info.grammars is not None
-                    or (
-                        envs.SGLANG_ENABLE_DELAY_SAMPLE.get()
-                        and not forward_batch.is_prefill_only
-                    )
-                )
-            ):
-
-                def sample_batch_func():
-                    batch_result.next_token_ids = self.model_runner.sample(
-                        logits_output, forward_batch
-                    )
-                    self._maybe_finalize_elastic_cuda_graph_scale()
-                    return batch_result
-
-                batch_result.delay_sample_func = sample_batch_func
-                return batch_result
-
             if not forward_batch.is_prefill_only:
+                uncommitted_output_ids = None
+                if self._samples_behind_barrier(batch, forward_batch):
+                    pending_output_ids = self.sampling_barrier()
+                    if forward_batch.sampling_info.facts.custom_logit_processor:
+                        uncommitted_output_ids = [
+                            pending_output_ids.get(req, []) for req in batch.reqs
+                        ]
                 # For normal requests, sample the next token ids.
                 batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch
+                    logits_output,
+                    forward_batch,
+                    uncommitted_output_ids=uncommitted_output_ids,
                 )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU

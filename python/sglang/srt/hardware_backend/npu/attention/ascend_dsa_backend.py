@@ -420,6 +420,13 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
     backend_cls = AscendDSAAttnBackend
 
 
+def _index_k_scale_cache(pool, layer_id: int):
+    """Return per-row scales for FP8/INT8 caches."""
+    if pool.indexer_quant:
+        return pool.get_index_k_scale_buffer(layer_id)
+    return None
+
+
 def _get_topk_npu(
     layer_id: int,
     query: torch.Tensor,
@@ -469,10 +476,60 @@ def _get_topk_npu(
     pool = get_token_to_kv_pool()
     kv = pool.layer_router.read(layer_id)
     pool, layer_id = kv.view, kv.view_layer_id
+    from sglang.srt.mem_cache.kv_cache_dtype import (
+        QUANT_MODE_MXFP4,
+        QUANT_MODE_MXFP8,
+        QUANT_MODE_TOKEN_FP8,
+        QUANT_MODE_TOKEN_INT8,
+    )
+
+    # Drive the recipe off the pool's resolved quant mode. Relying on the
+    # _quantize_npu_indexer_activation default (added for the v2 path) would
+    # silently re-quantize this legacy pool_key_indexer path with MXFP8.
+    pool_quant_mode = getattr(pool, "indexer_quant_mode", None)
+    if pool_quant_mode in (QUANT_MODE_MXFP8, QUANT_MODE_MXFP4):
+        raise NotImplementedError(
+            "The kpool-compressed DSA indexer (pool_key_indexer) does not "
+            "support the v2 MX quantized-indexer recipes (mxfp8 / fp4_e2m1). "
+            "Use a token-wise recipe (--indexer-kv-cache-dtype=fp8_e4m3 or "
+            "int8) or disable the quantized indexer."
+        )
+
+    quant_mode = -1  # unquant BF16
+    weights_dtype = torch.bfloat16
+    if pool_quant_mode == QUANT_MODE_TOKEN_INT8:
+        quant_mode = 2  # INT8 quant
+        weights_dtype = torch.float16
+    elif pool_quant_mode == QUANT_MODE_TOKEN_FP8:
+        quant_mode = 0  # FP8 per-token-head quant
+
+    indexer_kwargs = {}
+    if quant_mode != -1:
+        from sglang.srt.layers.attention.dsa.dsa_npu_indexer import (
+            _quantize_npu_indexer_activation,
+        )
+
+        query_safe, query_descale = _quantize_npu_indexer_activation(
+            query_safe,
+            pool.indexer_hadamard_128,
+            pool.index_k_store_dtype,
+            pool.index_k_scale_dtype,
+            kpool_query=True,
+            quant_mode=pool_quant_mode,
+        )
+        if quant_mode == 2:
+            # PI requires positive descales, including padding rows.
+            query_descale = torch.where(
+                query_descale > 0, query_descale, torch.ones_like(query_descale)
+            )
+        indexer_kwargs = dict(
+            q_descale=query_descale,
+            k_descale=pool.get_index_k_scale_buffer(layer_id),
+        )
     indices, _ = pool_key_indexer(
         query=query_safe,
         pool_key=pool.get_index_k_buffer(layer_id),
-        weights=weights_safe,
+        weights=weights_safe.to(weights_dtype),
         pool_tail_k=tail_lens_safe,
         actual_seq_q=query_ends_safe,
         actual_seq_k=pool_lens_safe,
@@ -482,8 +539,9 @@ def _get_topk_npu(
         topk=index_topk,
         pool_size=index_kpool,
         mask_mode=3,
-        quant_mode=-1,
+        quant_mode=quant_mode,
         return_value=False,
+        **indexer_kwargs,
     )
     result = pack_pool_key_indexer_indices(
         indices=indices[: query.shape[0]],
@@ -580,6 +638,7 @@ def _compress_write_mtp_npu(
         out_cache_loc=forward_batch.out_cache_loc,
         num_draft_tokens=plan.num_draft_tokens,
         effective_n_per_batch=plan.effective_n_per_batch,
+        scale_cache=_index_k_scale_cache(pool, layer_id),
     )
 
 
@@ -615,6 +674,7 @@ def _compress_write_decode_npu(
         out_cache_loc=forward_batch.out_cache_loc,
         pool_size=index_kpool,
         slots_per_page=pool.index_page_size,
+        scale_cache=_index_k_scale_cache(pool, layer_id),
     )
 
 
@@ -637,7 +697,7 @@ def _compress_write_extend_npu(
     plan = metadata.attn_metadata.kpool_extend_plan
     assert plan is not None, "NPU DSA extend requires kpool_extend_plan"
 
-    # NPU index cache uses BF16, so tail updates cannot reuse the GPU FP8 path.
+    # Tail rings stay BF16 in quantized mode
     writes, tails = plan.writes, plan.tails
     if not writes.is_empty:
         kpool_assemble_softmax_rotate_write_cache(
@@ -652,6 +712,7 @@ def _compress_write_extend_npu(
             tail_logical_base=writes.tail_logical_base,
             ape=compress_ape,
             loc=writes.write_loc,
+            scale_cache=_index_k_scale_cache(pool, layer_id),
         )
     if not tails.is_empty:
         scatter_kpool_tail_updates(

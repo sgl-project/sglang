@@ -51,10 +51,17 @@ def _sum_splits(partials, dtype):
 
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp8"])
 @pytest.mark.parametrize(
-    "tokens,nexp,num_experts",
-    [(1, 16, 64), (13, 16, 64), (300, 16, 64), (512, 48, 384)],
+    "tokens,nexp,num_experts,n,k",
+    [
+        (1, 16, 64, 512, 1024),
+        (13, 16, 64, 512, 1024),
+        (300, 16, 64, 512, 1024),
+        (512, 48, 384, 512, 1024),
+        # Inkling-2-Mini's w2: K is 9 x 128, which the default 256-wide K tile misses
+        (13, 16, 64, 2304, 1152),
+    ],
 )
-def test_expert_gemm(fmt, tokens, nexp, num_experts):
+def test_expert_gemm(fmt, tokens, nexp, num_experts, n, k):
     """NVFP4: products of e2m1, e4m3 scales and NVFP4-fake-quantized activations are
     exact in FP16, so the FP32 accumulator equals float64 up to summation order, from
     one token to the large-batch tile (4,096 rows over 384 experts, MTP verify above
@@ -63,7 +70,7 @@ def test_expert_gemm(fmt, tokens, nexp, num_experts):
     from sglang.kernels.ops.moe import inkling2_experts_sm90 as experts_sm90
 
     torch.manual_seed(tokens)
-    n, k, top_k, start = 512, 1024, 8, nexp
+    top_k, start = 8, nexp
     if fmt == "nvfp4":
         w = torch.randint(0, 256, (nexp, n, k // 2), device="cuda", dtype=torch.uint8)
         s = (torch.rand(nexp, n, k // 16, device="cuda") * 2 + 0.25).to(
@@ -279,6 +286,29 @@ def test_router_matches_exact_sigmoid_selection():
         assert torch.equal(ids.sort(-1).values, ids_ref.sort(-1).values)
         w_ref, _ = renorm_topk_logits_scaled(logits, ids, 0, 8.0, one)
         assert (w - w_ref).abs().max().item() < 1e-6
+
+
+@pytest.mark.parametrize("bad", ["neg_nan_row", "inf_minus_inf"])
+def test_route_topk_metadata_ids_stay_in_range_on_non_finite_rows(bad):
+    """route_topk_metadata (the ROCm decode router's multi-row top-k) keeps expert ids in [0, 384) on a
+    negative-NaN row (inf - inf across the split-K partials), and the batch's finite rows keep their
+    experts; route_topk's own case is in test_inkling_router_nonfinite.py."""
+    from sglang.kernels.ops.moe.inkling2_route_hip import route_topk_metadata
+
+    torch.manual_seed(0)
+    one = torch.ones((), device="cuda")
+    bias = torch.randn(384, device="cuda") * 0.1
+    partials = torch.randn(2, 4, 384, device="cuda")
+    if bad == "neg_nan_row":
+        neg_nan = torch.tensor(0xFFC00000 - (1 << 32), dtype=torch.int32)
+        partials[0, 2] = neg_nan.view(torch.float32).item()
+    else:
+        partials[0, 2], partials[1, 2] = float("inf"), -float("inf")
+    ids = route_topk_metadata(partials, bias, 8.0, one, 48, 48, 16)[1]
+    assert ((ids >= 0) & (ids < 384)).all(), ids[2].tolist()
+    finite = [0, 1, 3]
+    ref = (torch.sigmoid(partials.sum(0)[finite]) + bias).topk(8, dim=-1).indices
+    assert torch.equal(ids[finite].long().sort(-1).values, ref.sort(-1).values)
 
 
 def test_dynamic_conv_projection_partials():

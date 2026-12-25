@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::message::config::DisaggregationMode;
 use crate::message::ids::Rid;
 use crate::message::multimodal::MmItem;
 use crate::message::request::{GenerateRequest, MmData, RenderedChat};
@@ -29,6 +30,26 @@ pub(crate) enum VlmWarmupPrompt {
     Rendered(Box<RenderedChat>),
 }
 
+/// The probe as Python's `health_generate` builds it. A client cannot submit
+/// one: `into_requests` refuses its rid prefix, so only this path mints it.
+pub(crate) fn health_probe_request(rid: Rid, is_disaggregation: bool) -> GenerateRequest {
+    GenerateRequest {
+        rid,
+        input_ids: Some(vec![0]),
+        sampling_params: SamplingParams {
+            max_new_tokens: Some(1),
+            temperature: 0.0,
+            ..Default::default()
+        },
+        stream: false,
+        // Python's `GenerateReqInput` default; a body without the field gets it too.
+        logprob_start_len: -1,
+        bootstrap_host: is_disaggregation.then(|| FAKE_BOOTSTRAP_HOST.into()),
+        bootstrap_room: is_disaggregation.then_some(0),
+        ..Default::default()
+    }
+}
+
 impl CoreHandle {
     /// Confirm that scheduler output is moving. The response heartbeat is the
     /// signal rather than this probe's own result, matching Python's
@@ -38,6 +59,9 @@ impl CoreHandle {
         // server sends no probe.
         if self.is_draining() {
             return Ok(HealthStatus::Draining);
+        }
+        if self.thread_panicked() {
+            return Ok(HealthStatus::ThreadPanicked);
         }
         if !self.is_serving() {
             return Ok(HealthStatus::NotReady);
@@ -54,6 +78,10 @@ impl CoreHandle {
     async fn run_health_probe(&self, timeout: Duration) -> Result<HealthStatus, CoreError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let baseline = self.response_activity();
+        let is_disaggregation = match tokio::time::timeout_at(deadline, self.model_facts()).await {
+            Ok(facts) => facts.disaggregation_mode != DisaggregationMode::Null,
+            Err(_) => self.inner.frontend.cached().disaggregation_mode != DisaggregationMode::Null,
+        };
         let rid = Rid::new_health_check();
         // Python's probe (`health_generate`), as its request log shows it.
         let mut body = serde_json::json!({
@@ -62,7 +90,7 @@ impl CoreHandle {
             "sampling_params": {"max_new_tokens": 1, "temperature": 0.0},
             "log_metrics": false,
         });
-        if self.inner.is_disaggregation {
+        if is_disaggregation {
             body["bootstrap_host"] = FAKE_BOOTSTRAP_HOST.into();
             body["bootstrap_room"] = 0.into();
         }
@@ -70,22 +98,7 @@ impl CoreHandle {
             snapshot: self.snapshot_body(&body, None, &http::HeaderMap::new()),
             started_at: None,
         };
-        let probe = GenerateRequest {
-            rid,
-            input_ids: Some(vec![0]),
-            sampling_params: SamplingParams {
-                max_new_tokens: Some(1),
-                temperature: 0.0,
-                ..Default::default()
-            },
-            stream: false,
-            bootstrap_host: self
-                .inner
-                .is_disaggregation
-                .then(|| FAKE_BOOTSTRAP_HOST.into()),
-            bootstrap_room: self.inner.is_disaggregation.then_some(0),
-            ..Default::default()
-        };
+        let probe = health_probe_request(rid, is_disaggregation);
         // The probe's own result is not awaited. Its call stays alive while
         // the heartbeat is observed, then aborts on drop to clean up a probe
         // that a busy scheduler skipped without producing a terminal frame.
@@ -105,6 +118,11 @@ impl CoreHandle {
             // logged as Python logs one; the events themselves are not needed.
             if let Some(probe) = &mut probe {
                 probe.drain_ready(&mut Vec::new());
+            }
+            // A thread dying during the probe fails it too: the heartbeat may
+            // still move.
+            if self.thread_panicked() {
+                return Ok(HealthStatus::ThreadPanicked);
             }
             if self.response_activity() != baseline {
                 self.inner.drain.set_unhealthy(false);
@@ -195,6 +213,40 @@ mod tests {
     use crate::runtime::Runnable;
     use crate::tokenizer_manager::from_scheduler::{ActivityCounter, Dispatcher};
     use crate::tokenizer_manager::wiring::{AbortSource, Senders, TmEvent};
+
+    /// A runtime thread that dies of a panic while a probe waits fails that
+    /// probe, though scheduler output moves.
+    #[tokio::test]
+    async fn panic_during_a_probe_fails_it() {
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let (abort_tx, _abort_rx) = flume::unbounded();
+        let activity: ActivityCounter = Default::default();
+        let handle = configured_handle(
+            intake_tx,
+            abort_tx,
+            8,
+            activity.clone(),
+            true,
+            false,
+            Vec::new(),
+        );
+        let probe = tokio::spawn({
+            let handle = handle.clone();
+            async move { handle.probe_health(Duration::from_secs(5)).await.unwrap() }
+        });
+        let verdict = tokio::time::timeout(Duration::from_secs(10), async {
+            let _probe = accept_intake(intake_rx.recv_async().await.unwrap());
+            handle
+                .inner
+                .thread_panics
+                .record_thread_death("test-pool", &"injected panic");
+            activity.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            probe.await.unwrap()
+        })
+        .await
+        .expect("the probe was submitted and answered");
+        assert_eq!(verdict, HealthStatus::ThreadPanicked);
+    }
 
     /// A busy scheduler skips the probe and acknowledges it after its next step.
     /// The dispatcher counts the acknowledgement as scheduler output, so the

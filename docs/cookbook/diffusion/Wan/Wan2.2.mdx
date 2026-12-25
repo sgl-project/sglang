@@ -3,11 +3,13 @@ title: Wan2.2
 description: "Deploy Wan2.2 video generation models with SGLang - MoE architecture, cinematic aesthetics, and efficient 720P@24fps generation."
 metatags:
     description: "Deploy Wan2.2 video generation models with SGLang - MoE architecture, cinematic aesthetics, and efficient 720P@24fps generation."
+modalities: [video]
+use_cases: [video-generation]
+capabilities: [t2v, i2v, avatar, moe]
+highlights: ["TI2V / S2V", "720p @ 24 fps", "cinematic motion"]
 ---
 
-import { DiffusionModelTags } from '/src/snippets/diffusion/model-tags.jsx';
-
-<DiffusionModelTags tags={["video", "T2V / I2V / TI2V / S2V", "MoE", "720p @ 24 fps", "cinematic motion"]} />
+<div className="not-prose sgc-recipe-tags"><a href="/cookbook/browse/by-modality#video">Video</a><a href="/cookbook/browse/by-modality?tag=moe">MoE</a><a href="/cookbook/browse/by-modality?tag=t2v">T2V</a><a href="/cookbook/browse/by-modality?tag=i2v">I2V</a><a href="/cookbook/browse/by-modality?tag=avatar">Avatar</a><span>TI2V / S2V</span><span>720p @ 24 fps</span><span>cinematic motion</span></div>
 
 import { Deployment } from '/src/snippets/_deployment.jsx';
 import { config } from '/src/snippets/configs/Wan/wan22.jsx';
@@ -34,6 +36,15 @@ for image-to-video generation. Use `Wan-AI/Wan2.2-I2V-A14B-Diffusers` when I2V
 quality is the priority.
 </Warning>
 
+The registry also recognizes these variants. Check their requirements before
+reusing a deployment command for the standard checkpoints.
+
+| Variant | Checkpoint IDs |
+| --- | --- |
+| FastWan | `FastVideo/FastWan2.2-TI2V-5B-Diffusers`<br/>`FastVideo/FastWan2.2-TI2V-5B-FullAttn-Diffusers` |
+| TurboWan | `IPostYellow/TurboWan2.2-I2V-A14B-Diffusers` |
+| NVFP4 | `nvidia/Wan2.2-T2V-A14B-Diffusers-NVFP4` |
+
 ## 3. Model Deployment
 
 This section provides deployment configurations optimized for different hardware platforms and use cases.
@@ -59,6 +70,34 @@ Wan2.2 also supports the optional [UMT5 padding trim](/cookbook/diffusion/Wan/Wa
 `SGLANG_DIFFUSION_WAN_TEXT_PADDING=max` remains the default; `longest` and
 `bucket` change encoder shapes and can change the generated video for the
 same seed. They do not shorten the DiT's input or denoising work.
+
+### 3.3 Single-node NVIDIA BF16 scaling recipes (`v1.0.1`)
+
+For resident BF16 serving of `Wan-AI/Wan2.2-T2V-A14B-Diffusers` at 720p (`1280x720`) on NVIDIA datacenter GPUs with `lmsysorg/sglang:v1.0.1`, use `--performance-mode speed` (keeps both 14B BF16 experts resident without CPU/layerwise offload, equivalent to `--dit-cpu-offload false`) and scale across GPUs with CFG parallelism (`--cfg-parallel-size`, which supersedes `--enable-cfg-parallel`) plus Ulysses sequence parallelism (`--ulysses-degree`, with `--tp-size 1`):
+
+```bash
+sglang serve \
+  --model-path Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --num-gpus <NUM_GPUS> \
+  --cfg-parallel-size <CFG_PARALLEL_SIZE> \
+  --ulysses-degree <ULYSSES_DEGREE> \
+  --warmup-resolutions 1280x720 \
+  --performance-mode speed \
+  --host 0.0.0.0 \
+  --port 30000
+```
+
+| Hardware | GPUs | `--cfg-parallel-size` | `--ulysses-degree` | `--tp-size` | Extra server flags |
+| --- | --- | --- | --- | --- | --- |
+| B200 / B300 | 1 | `1` | `1` | `1` | — |
+| B200 / B300 / H200 | 2 | `2` | `1` | `1` | — |
+| B200 / B300 / H200 | 4 | `2` | `2` | `1` | — |
+| B200 / B300 / H200 | 8 | `2` | `4` | `1` | — |
+| H100 (80 GB) | 4 | `1` | `4` | `1` | Disable CFG parallel; `CFG=2 × Ulysses=2` OOMs at 720p on 80 GB |
+| H100 (80 GB) | 8 | `2` | `4` | `1` | `--warmup-num-frames 21` (triggers 8-rank sharded VAE decode during warmup so NCCL buffers allocate before live 80 GB requests) |
+
+- **Runtime defaults in `v1.0.1` (omitted from the picker and command above):** `Wan2_2_T2V_A14B_Config` defaults `--flow-shift` to `12.0` (`I2V-A14B` and `TI2V-5B` default to `5.0`); `--tp-size 1`, `--encoder-parallel auto`, `--enable-torch-compile false`, and resident DiT (`--dit-cpu-offload false` under `--performance-mode speed`) are also runtime defaults.
+- `--warmup-resolutions 1280x720`: pre-warms the 720p serving shape at startup instead of the default 480p warmup. On 8×H100 (80 GB), add `--warmup-num-frames 21` so warmup crosses Wan's sharded-decode frame threshold instead of staying at the default 17-frame warmup.
 
 ## 4. Model Invocation
 
@@ -288,6 +327,22 @@ curl -X POST http://localhost:3000/v1/set_lora -H "Content-Type: application/jso
 ```
 
 For `lightx2v/Wan2.2-Distill-Loras` with Wan2.2-I2V-A14B, use `wan2.2_i2v_A14b_high_noise_lora_rank64_lightx2v_4step_1022.safetensors` and `wan2.2_i2v_A14b_low_noise_lora_rank64_lightx2v_4step_1022.safetensors` the same way.
+
+#### 4.2.4 Community GGUF weights
+
+Community GGUF files load with `--transformer-weights-path`; the base repository
+still supplies the text encoder, VAE and configs. See the [GGUF guide](/docs/sglang-diffusion/quantization#community-gguf-files).
+
+```bash
+sglang generate \
+  --model-path Wan-AI/Wan2.2-TI2V-5B-Diffusers \
+  --transformer-weights-path QuantStack/Wan2.2-TI2V-5B-GGUF/Wan2.2-TI2V-5B-Q4_K_M.gguf \
+  --height 480 --width 832 \
+  --prompt "<your prompt>" \
+  --save-output
+```
+
+Measured on one RTX PRO 6000 Blackwell (the RTX 5090 architecture) at 480x832, 33 frames: `Q4_K_M` (3.2 GiB) peaks at 14.0 GB, 20.1 dB PSNR against BF16 with the same seed. The two-expert A14B models take one file per expert: `--component-weights-paths.transformer <HighNoise.gguf>` and `--component-weights-paths.transformer_2 <LowNoise.gguf>`.
 
 ## 5. Benchmark
 

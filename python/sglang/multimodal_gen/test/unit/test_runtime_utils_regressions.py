@@ -1,6 +1,9 @@
 import base64
 import io
+import os
+import threading
 import traceback
+from concurrent.futures import Future
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -160,3 +163,96 @@ def test_bool_env_var_warning_is_deduplicated_per_variable(monkeypatch):
         common.get_bool_env_var("SGLANG_TEST_FLAG_B")
 
     assert warning.call_count == 2
+
+
+def test_seekable_video_sources_reserve_the_encoded_input(tmp_path):
+    from sglang.multimodal_gen.runtime.utils.vision import open_video_source
+    from sglang.srt.multimodal.media_budget import media_budget
+
+    content = b"hello"
+    path = tmp_path / "fixture.mp4"
+    path.write_bytes(content)
+    for source in (str(path), "data:video/mp4;base64,aGVsbG8=", "data:video/mp4,hello"):
+        with media_budget(len(content)) as budget, open_video_source(source) as stream:
+            assert stream.read() == content
+            assert budget.remaining == 0
+
+
+def test_video_frame_prefix_respects_decoded_byte_limit(tmp_path, monkeypatch):
+    from sglang.srt.multimodal.media_budget import MediaBudgetExceeded
+
+    path = tmp_path / "ordinary.gif"
+    path.write_bytes(_gif_bytes())
+    monkeypatch.setattr(vision, "MAX_DECODED_BYTES", 16)
+    assert len(vision._read_video_frames(str(path), max_frames=1)) == 1
+    with pytest.raises(MediaBudgetExceeded):
+        vision._read_video_frames(str(path))
+
+
+def test_ffmpeg_budget_applies_to_materialized_frames(tmp_path, monkeypatch):
+    import imageio.v2 as imageio
+    import numpy as np
+
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.cosmos3_simulation.control_clip import (
+        ControlClipDecode,
+    )
+    from sglang.srt.multimodal import media_budget
+
+    path = str(tmp_path / "three_frames.mp4")
+    frames = np.zeros((3, 16, 16, 3), dtype=np.uint8)
+    imageio.mimwrite(path, frames, fps=5)
+    limit = frames[0].nbytes
+    monkeypatch.setattr(vision, "MAX_DECODED_BYTES", limit)
+    monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", limit)
+    assert len(vision.load_video(path, max_frames=1)) == 1
+    with pytest.raises(media_budget.MediaBudgetExceeded):
+        vision.load_video(path)
+    assert sum(1 for _ in vision.iter_video_frames(path)) == 3
+    clip = ControlClipDecode(path, max_frames=3)
+    try:
+        with pytest.raises(media_budget.MediaBudgetExceeded):
+            clip.wait()
+    finally:
+        clip.close()
+    monkeypatch.setattr(media_budget, "MAX_DECODED_BYTES", limit - 1)
+    with pytest.raises(media_budget.MediaBudgetExceeded):
+        next(vision.iter_video_frames(path))
+
+
+def test_ffmpeg_starts_without_running_python_in_the_forked_child(tmp_path):
+    """Starting ffmpeg from a thread must not hang on a lock another thread held at fork.
+
+    A forked child keeps such a lock held forever, so no Python may run in it before exec.
+    """
+    import imageio.v2 as imageio
+    import numpy as np
+
+    path = str(tmp_path / "two_frames.mp4")
+    release_read, release_write = os.pipe()
+    released = threading.Event()
+
+    def wait_like_a_held_lock():
+        if not released.is_set():
+            os.close(release_write)
+            os.read(release_read, 1)
+
+    os.register_at_fork(after_in_child=wait_like_a_held_lock)
+    decoded = Future()
+
+    def write_and_decode():
+        try:
+            imageio.mimwrite(path, np.zeros((2, 16, 16, 3), dtype=np.uint8), fps=5)
+            decoded.set_result(list(vision.iter_video_frames(path)))
+        except BaseException as error:
+            decoded.set_exception(error)
+
+    try:
+        threading.Thread(target=write_and_decode, daemon=True).start()
+        frames = decoded.result(timeout=30)
+    except TimeoutError:
+        pytest.fail("ffmpeg's forked child ran Python before exec")
+    finally:
+        released.set()
+        os.close(release_write)
+        os.close(release_read)
+    assert len(frames) == 2
