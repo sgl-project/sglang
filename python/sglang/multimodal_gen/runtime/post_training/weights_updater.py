@@ -40,7 +40,8 @@ Key design decisions:
 from __future__ import annotations
 
 import gc
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -83,7 +84,11 @@ from sglang.multimodal_gen.runtime.pipelines_core.lora.pipeline import (
     LoRAPipeline,
     stack_or_compose_fused_lora,
 )
-from sglang.multimodal_gen.runtime.post_training.weight_wire import SharedCudaWeight
+from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+    SharedBroadcastSession,
+    SharedCudaWeight,
+    agree_shared_plan,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang.srt.weight_sync.tensor_bucket import (
     FlattenedTensorBucket,
@@ -237,13 +242,272 @@ def _weight_only_fp8_param_map(
     return param_map
 
 
-def _apply_generic_fp8_updates(
-    entries: list[tuple[str, torch.Tensor, Any]],
+def _probe_tensor(weight: Any) -> torch.Tensor:
+    if isinstance(weight, SharedCudaWeight):
+        return weight.meta_tensor()
+    return weight
+
+
+def _materialize_weight(
+    weight: Any, session: SharedBroadcastSession | None = None
+) -> torch.Tensor:
+    if session is not None:
+        return session.materialize(weight)
+    if isinstance(weight, SharedCudaWeight):
+        return weight.materialize()
+    return weight
+
+
+def _find_shared_group(value: Any):
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, SharedCudaWeight):
+            return item.group
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            stack.extend(item)
+    return None
+
+
+def _shared_handle_ids(handles: Sequence[SharedCudaWeight]) -> tuple[int, ...]:
+    return tuple(handle.handle_id for handle in handles)
+
+
+def _agree_or_fail_shared_plan(
+    shared_group,
+    plan_error: str | None,
+    handles: Sequence[SharedCudaWeight],
+) -> tuple[SharedBroadcastSession | None, str | None]:
+    if shared_group is None:
+        return None, plan_error
+    try:
+        session = agree_shared_plan(
+            shared_group,
+            failed=plan_error is not None,
+            handle_ids=_shared_handle_ids(handles) if plan_error is None else (),
+        )
+    except Exception as e:
+        error_msg = plan_error or str(e)
+        logger.error(error_msg)
+        return None, error_msg
+    return session, plan_error
+
+
+def _validate_plain_param_shape(
+    name: str, param: torch.nn.Parameter, loaded_shape: torch.Size
+) -> None:
+    if (
+        not callable(getattr(param, "weight_loader", None))
+        and not isinstance(param, DTensor)
+        and not isinstance(getattr(param, "data", None), DTensor)
+        and param.shape != loaded_shape
+    ):
+        raise ValueError(
+            f"Shape mismatch for {name}: model={param.shape}, loaded={loaded_shape}"
+        )
+
+
+def _write_offloaded_entry(
+    name: str,
+    loaded_weight: torch.Tensor,
+    offload_managers: list,
+    model_params: dict[str, torch.nn.Parameter],
+) -> None:
+    single = {name: loaded_weight}
+    handled = False
+    for manager in offload_managers:
+        updated = manager.update_cpu_weights(single)
+        if updated and name in updated:
+            handled = True
+    if not handled:
+        load_weights_into_model(((name, loaded_weight),), model_params)
+
+
+def _partition_lora_pairs(
+    pairs: dict[str, tuple[Any, Any]],
+    layer_dict: dict[str, object],
+    dit_module: torch.nn.Module,
+    target_module: str,
+    *,
+    lora_rank: int | None = None,
+    log_warnings: bool = True,
+) -> tuple[
+    list[tuple[Any, Any, Any]], dict[Any, dict[int, tuple[Any, Any]]], int, list[str]
+]:
+    skipped = 0
+    unknown_layers: list[str] = []
+    plain_pairs: list[tuple[Any, Any, Any]] = []
+    fused_sections: dict[Any, dict[int, tuple[Any, Any]]] = {}
+    for layer_name, (lora_a, lora_b) in pairs.items():
+        layer, _resolved_key, merge_index = _resolve_lora_ipc_layer_dict_key(
+            layer_name, layer_dict, dit_module
+        )
+        if layer is None:
+            if log_warnings:
+                logger.warning(
+                    "Unknown LoRA layer name %s for target %s; skipping",
+                    layer_name,
+                    target_module,
+                )
+            unknown_layers.append(layer_name)
+            skipped += 1
+            continue
+        if log_warnings and lora_rank is not None:
+            inferred_rank = int(lora_a.shape[-2])
+            if lora_rank != inferred_rank:
+                logger.warning(
+                    "LoRA rank mismatch for %s: payload=%d request=%d; using payload rank",
+                    layer_name,
+                    inferred_rank,
+                    lora_rank,
+                )
+        if merge_index is None:
+            plain_pairs.append((lora_a, lora_b, layer))
+        else:
+            fused_sections.setdefault(layer, {})[merge_index] = (lora_a, lora_b)
+    return plain_pairs, fused_sections, skipped, unknown_layers
+
+
+def _apply_lora_pairs(
+    plain_pairs: list[tuple[Any, Any, Any]],
+    fused_sections: dict[Any, dict[int, tuple[Any, Any]]],
+    layer_dict: dict[str, object],
+    *,
+    lora_alpha: int | None,
+    merge_weights: bool,
+    session: SharedBroadcastSession | None,
+) -> int:
+    updated = 0
+    for raw_a, raw_b, layer in plain_pairs:
+        lora_a = _materialize_weight(raw_a, session)
+        lora_b = _materialize_weight(raw_b, session)
+        inferred_rank = int(lora_a.shape[-2])
+        layer.lora_rank = inferred_rank
+        layer.lora_alpha = lora_alpha if lora_alpha is not None else inferred_rank
+        layer.set_lora_weights(
+            lora_a, lora_b, merge_weights=merge_weights, clear_existing=True
+        )
+        del lora_a, lora_b
+        updated += 1
+    for layer, layer_sections in fused_sections.items():
+        indices = sorted(layer_sections)
+        a_list = [_materialize_weight(layer_sections[i][0], session) for i in indices]
+        b_list = [_materialize_weight(layer_sections[i][1], session) for i in indices]
+        lora_a, lora_b, fused_alpha = stack_or_compose_fused_lora(
+            a_list, b_list, lora_alpha
+        )
+        del a_list, b_list
+        if fused_alpha is not None:
+            # Composed pairs fold the scale; alpha == rank keeps it neutral.
+            layer.lora_rank = fused_alpha
+            layer.lora_alpha = fused_alpha
+        else:
+            inferred_rank = int(lora_a.shape[-2])
+            layer.lora_rank = inferred_rank
+            layer.lora_alpha = lora_alpha if lora_alpha is not None else inferred_rank
+        layer.set_lora_weights(
+            lora_a, lora_b, merge_weights=merge_weights, clear_existing=True
+        )
+        del lora_a, lora_b
+        updated += len(layer_sections)
+
+    # The synced adapter replaces whatever set_lora applied, so layers
+    # omitted from the payload must not keep a stale merged delta.
+    if updated:
+        synced = {id(layer) for _, _, layer in plain_pairs} | {
+            id(layer) for layer in fused_sections
+        }
+        for layer in {id(v): v for v in layer_dict.values()}.values():
+            if id(layer) in synced:
+                continue
+            if getattr(layer, "merged", False):
+                layer.unmerge_lora_weights()
+            if hasattr(layer, "disable_lora"):
+                layer.disable_lora = True
+    return updated
+
+
+def _normalize_torch_dtype(dtype: Any) -> torch.dtype:
+    if isinstance(dtype, torch.dtype):
+        return dtype
+    if isinstance(dtype, str):
+        name = dtype.split(".")[-1]
+        normalized = getattr(torch, name, None)
+        if isinstance(normalized, torch.dtype):
+            return normalized
+    raise ValueError(f"Unsupported dtype in flattened_bucket metadata: {dtype!r}")
+
+
+@dataclass
+class _GenericFp8Plan:
+    regular_entries: list[tuple[str, Any, Any]]
+    promoted_weight_updates: list[tuple[str, Any]]
+    model_params: dict[str, torch.nn.Parameter]
+    offload_managers: list
+    fp8_param_map: dict[str, tuple[torch.nn.Module, str]]
+    offloaded_meta: dict[str, tuple[torch.Size, torch.dtype]]
+    promoted_fp8: dict[str, torch.nn.Module]
+    handles: list[SharedCudaWeight]
+
+
+@dataclass
+class _GenericStreamPlan:
+    entries: list[tuple[str, Any, Any]]
+    model_params: dict[str, torch.nn.Parameter]
+    offload_managers: list
+    handles: list[SharedCudaWeight]
+
+
+@dataclass
+class _ModuleLoaderPlan:
+    module: torch.nn.Module
+    entries: list[tuple[str, Any]]
+    local: set[int]
+    groups: list[list[int]]
+    promoted_weight_entries: dict[str, int]
+    resident_promoted_fp8: dict[str, torch.nn.Module]
+    handles: list[SharedCudaWeight]
+
+
+@dataclass
+class _FlattenedBucketPlan:
+    module: torch.nn.Module
+    flattened_tensor: Any
+    metadata: list[FlattenedTensorMetadata]
+    handles: list[SharedCudaWeight]
+
+
+def _write_offloaded_fp8_or_regular(
+    name: str,
+    tensor: torch.Tensor,
+    offload_managers: list,
+    fp8_param_map: dict[str, tuple[torch.nn.Module, str]],
+    offloaded_meta: dict[str, tuple[torch.Size, torch.dtype]],
+) -> bool:
+    local_shape, host_dtype = offloaded_meta[name]
+    local_tensor = tensor
+    if name in fp8_param_map:
+        sub, kind = fp8_param_map[name]
+        local_tensor = slice_loaded_fp8_tensor(sub, kind, tensor, local_shape).to(
+            host_dtype
+        )
+    updated = False
+    for manager in offload_managers:
+        if name in (manager.update_cpu_weights({name: local_tensor}) or ()):
+            updated = True
+    del local_tensor
+    return updated
+
+
+def _plan_generic_fp8_updates(
+    entries: list[tuple[str, Any, Any]],
     model_params: dict[str, torch.nn.Parameter],
     offload_managers: list,
     fp8_linears: dict[str, torch.nn.Module],
-) -> None:
-    """Validate and apply updates for modules containing weight-only FP8 linears."""
+) -> _GenericFp8Plan:
+    """Validate and plan updates for modules containing weight-only FP8 linears."""
     if offload_managers and any(shard_id is not None for _, _, shard_id in entries):
         raise NotImplementedError(
             "Fused-parameter weight updates are not supported for "
@@ -272,7 +536,8 @@ def _apply_generic_fp8_updates(
 
     # validate the full batch before mutating any live parameter or host buffer
     _validate_fp8_scale_pairing(fp8_linears, {n for n, _, _ in entries})
-    for name, tensor, shard_id in entries:
+    for name, raw_weight, shard_id in entries:
+        tensor = _probe_tensor(raw_weight)
         if name in fp8_param_map:
             if shard_id is not None:
                 raise ValueError(
@@ -296,67 +561,199 @@ def _apply_generic_fp8_updates(
                     f"expected={tuple(host_shape)}, loaded={tuple(tensor.shape)}"
                 )
         elif not offload_managers and name in model_params:
-            param = model_params[name]
-            if (
-                not callable(getattr(param, "weight_loader", None))
-                and not isinstance(param, DTensor)
-                and not isinstance(getattr(param, "data", None), DTensor)
-                and param.shape != tensor.shape
-            ):
-                raise ValueError(
-                    f"Shape mismatch for {name}: "
-                    f"model={param.shape}, loaded={tensor.shape}"
-                )
+            _validate_plain_param_shape(name, model_params[name], tensor.shape)
 
-    promoted_weight_updates: dict[str, torch.Tensor] = {}
-    regular_entries: list[tuple[str, torch.Tensor, Any]] = []
-    for name, tensor, shard_id in entries:
+    promoted_by_name: dict[str, Any] = {}
+    regular_entries: list[tuple[str, Any, Any]] = []
+    for name, raw_weight, shard_id in entries:
         if name in promoted_fp8:
-            promoted_weight_updates[name] = tensor
-            # if a promoted weight also has a host buffer, update the host buffer too
-            if name in offloaded_meta:
-                regular_entries.append((name, tensor, shard_id))
+            promoted_by_name[name] = raw_weight
         else:
-            regular_entries.append((name, tensor, shard_id))
+            regular_entries.append((name, raw_weight, shard_id))
+    promoted_weight_updates = list(promoted_by_name.items())
+    handles = [
+        raw for _, raw, _ in regular_entries if isinstance(raw, SharedCudaWeight)
+    ] + [raw for _, raw in promoted_weight_updates if isinstance(raw, SharedCudaWeight)]
+    return _GenericFp8Plan(
+        regular_entries=regular_entries,
+        promoted_weight_updates=promoted_weight_updates,
+        model_params=model_params,
+        offload_managers=offload_managers,
+        fp8_param_map=fp8_param_map,
+        offloaded_meta=offloaded_meta,
+        promoted_fp8=promoted_fp8,
+        handles=handles,
+    )
 
-    # write scales, biases, and host/non-promoted weights first, streaming one
-    # offloaded shard at a time so temporary TP slices are freed immediately
-    if offload_managers:
-        remaining_entries: list[tuple[str, torch.Tensor, Any]] = []
-        for name, tensor, shard_id in regular_entries:
-            if name in offloaded_meta:
-                local_shape, host_dtype = offloaded_meta[name]
-                local_tensor = tensor
-                if name in fp8_param_map:
-                    sub, kind = fp8_param_map[name]
-                    local_tensor = slice_loaded_fp8_tensor(
-                        sub, kind, tensor, local_shape
-                    ).to(host_dtype)
-                updated = False
-                for manager in offload_managers:
-                    if name in (manager.update_cpu_weights({name: local_tensor}) or ()):
-                        updated = True
-                del local_tensor
-                if not updated:
-                    remaining_entries.append((name, tensor, shard_id))
-            else:
-                remaining_entries.append((name, tensor, shard_id))
-        if remaining_entries:
-            load_weights_into_model(remaining_entries, model_params)
+
+def _execute_generic_fp8_plan(
+    plan: _GenericFp8Plan,
+    *,
+    session: SharedBroadcastSession | None = None,
+) -> None:
+    # write scales, biases, and non-promoted weights first, streaming one tensor
+    # at a time so peer ranks only hold one materialized tensor at once
+    if plan.offload_managers:
+        for name, raw_weight, shard_id in plan.regular_entries:
+            tensor = _materialize_weight(raw_weight, session)
+            handled = False
+            if name in plan.offloaded_meta:
+                handled = _write_offloaded_fp8_or_regular(
+                    name,
+                    tensor,
+                    plan.offload_managers,
+                    plan.fp8_param_map,
+                    plan.offloaded_meta,
+                )
+            if not handled:
+                load_weights_into_model(((name, tensor, shard_id),), plan.model_params)
+            del tensor
     else:
-        load_weights_into_model(regular_entries, model_params)
+        load_weights_into_model(
+            (
+                (name, _materialize_weight(raw_weight, session), shard_id)
+                for name, raw_weight, shard_id in plan.regular_entries
+            ),
+            plan.model_params,
+        )
 
-    for weight_name, loaded_weight in promoted_weight_updates.items():
-        sub = promoted_fp8[weight_name]
+    for weight_name, raw_weight in plan.promoted_weight_updates:
+        loaded_weight = _materialize_weight(raw_weight, session)
+        sub = plan.promoted_fp8[weight_name]
         scale_override = None
-        if weight_name in offloaded_meta:
+        if weight_name in plan.offloaded_meta:
+            _write_offloaded_fp8_or_regular(
+                weight_name,
+                loaded_weight,
+                plan.offload_managers,
+                plan.fp8_param_map,
+                plan.offloaded_meta,
+            )
             scale_name = f"{weight_name[: -len('weight')]}weight_scale"
-            for manager in offload_managers:
+            for manager in plan.offload_managers:
                 host_scale = manager.get_cpu_weight(scale_name)
                 if host_scale is not None:
                     scale_override = host_scale
                     break
         update_promoted_fp8_weight_in_place(sub, loaded_weight, scale=scale_override)
+        del loaded_weight
+
+
+def _apply_generic_fp8_updates(
+    entries: list[tuple[str, Any, Any]],
+    model_params: dict[str, torch.nn.Parameter],
+    offload_managers: list,
+    fp8_linears: dict[str, torch.nn.Module],
+) -> None:
+    """Validate and apply updates for modules containing weight-only FP8 linears."""
+    plan = _plan_generic_fp8_updates(
+        entries, model_params, offload_managers, fp8_linears
+    )
+    _execute_generic_fp8_plan(plan)
+
+
+def _plan_generic_module_update(
+    module: torch.nn.Module,
+    entries: Sequence[tuple[str, Any]],
+) -> _GenericFp8Plan | _GenericStreamPlan:
+    model_params = dict(module.named_parameters())
+    mapped = list(_iter_module_weight_updates(module, entries, model_params))
+    offload_managers: list = []
+    if is_layerwise_offloaded_module(module):
+        offload_managers = [m for m in module.layerwise_offload_managers if m.enabled]
+
+    fp8_linears = _weight_only_fp8_linears(module)
+    if fp8_linears:
+        return _plan_generic_fp8_updates(
+            mapped, model_params, offload_managers, fp8_linears
+        )
+
+    if offload_managers:
+        # Check every mapped shard before copying any parameter so a rejected
+        # fused shard never leaves earlier offloaded parameters mutated.
+        if any(shard_id is not None for _, _, shard_id in mapped):
+            raise NotImplementedError(
+                "Fused-parameter weight updates are not supported for "
+                "layerwise-offloaded modules."
+            )
+    else:
+        for name, raw_weight, shard_id in mapped:
+            if shard_id is None:
+                _validate_plain_param_shape(name, model_params[name], raw_weight.shape)
+
+    handles = [raw for _, raw, _ in mapped if isinstance(raw, SharedCudaWeight)]
+    return _GenericStreamPlan(
+        entries=mapped,
+        model_params=model_params,
+        offload_managers=offload_managers,
+        handles=handles,
+    )
+
+
+def _execute_generic_stream_plan(
+    plan: _GenericStreamPlan,
+    *,
+    session: SharedBroadcastSession | None = None,
+) -> None:
+    if plan.offload_managers:
+        for name, raw_weight, shard_id in plan.entries:
+            if shard_id is not None:
+                raise NotImplementedError(
+                    "Fused-parameter weight updates are not supported for "
+                    "layerwise-offloaded modules."
+                )
+            loaded_weight = _materialize_weight(raw_weight, session)
+            _write_offloaded_entry(
+                name, loaded_weight, plan.offload_managers, plan.model_params
+            )
+            del loaded_weight
+    else:
+        load_weights_into_model(
+            (
+                (name, _materialize_weight(raw_weight, session), shard_id)
+                for name, raw_weight, shard_id in plan.entries
+            ),
+            plan.model_params,
+        )
+
+
+def _plan_module_weight_update_from_entries(
+    module: torch.nn.Module,
+    entries: Sequence[tuple[str, Any]],
+    *,
+    weights_path: str | None = None,
+) -> _ModuleLoaderPlan | _GenericFp8Plan | _GenericStreamPlan:
+    if getattr(module, "weight_updates_use_load_weights", False):
+        return _plan_module_loader_update(module, entries, weights_path=weights_path)
+    return _plan_generic_module_update(module, entries)
+
+
+def _execute_module_plan(
+    plan: _ModuleLoaderPlan
+    | _GenericFp8Plan
+    | _GenericStreamPlan
+    | _FlattenedBucketPlan,
+    *,
+    session: SharedBroadcastSession | None = None,
+) -> None:
+    if isinstance(plan, _FlattenedBucketPlan):
+        flattened_tensor = _materialize_weight(plan.flattened_tensor, session)
+        bucket = FlattenedTensorBucket(
+            flattened_tensor=flattened_tensor,
+            metadata=plan.metadata,
+        )
+        entries = bucket.reconstruct_tensors()
+        del flattened_tensor
+        sub_plan = _plan_module_weight_update_from_entries(plan.module, entries)
+        _execute_module_plan(sub_plan)
+        return
+    if isinstance(plan, _ModuleLoaderPlan):
+        _execute_module_loader_plan(plan, session=session)
+        return
+    if isinstance(plan, _GenericFp8Plan):
+        _execute_generic_fp8_plan(plan, session=session)
+        return
+    _execute_generic_stream_plan(plan, session=session)
 
 
 def _load_weights_into_module(
@@ -388,6 +785,11 @@ def _load_weights_into_module(
         if getattr(module, "weight_updates_use_load_weights", False):
             _update_with_module_loader(module, weights_iter, weights_path=weights_path)
             return
+        if isinstance(weights_iter, Sequence):
+            plan = _plan_generic_module_update(module, weights_iter)
+            _execute_module_plan(plan)
+            return
+
         model_params = dict(module.named_parameters())
         weights_iter = _iter_module_weight_updates(module, weights_iter, model_params)
 
@@ -410,44 +812,34 @@ def _load_weights_into_module(
         if offload_managers:
             # Stream one parameter at a time so layerwise-offloaded models do
             # not hold all incoming weights on GPU simultaneously.
-            for name, loaded_weight, shard_id in weights_iter:
+            for name, raw_weight, shard_id in weights_iter:
                 if shard_id is not None:
                     raise NotImplementedError(
                         "Fused-parameter weight updates are not supported for "
                         "layerwise-offloaded modules."
                     )
-                single = {name: loaded_weight}
-                handled = False
-                for manager in offload_managers:
-                    updated = manager.update_cpu_weights(single)
-                    if updated and name in updated:
-                        handled = True
-                if not handled:
-                    load_weights_into_model(((name, loaded_weight),), model_params)
-                del single, loaded_weight
+                loaded_weight = _materialize_weight(raw_weight)
+                _write_offloaded_entry(
+                    name, loaded_weight, offload_managers, model_params
+                )
+                del loaded_weight
         else:
-            load_weights_into_model(weights_iter, model_params)
+            load_weights_into_model(
+                (
+                    (name, _materialize_weight(raw_weight), shard_id)
+                    for name, raw_weight, shard_id in weights_iter
+                ),
+                model_params,
+            )
 
 
-def _update_with_module_loader(
+def _plan_module_loader_update(
     module: torch.nn.Module,
     weights_iter,
     *,
     weights_path: str | None = None,
-) -> None:
-    """Update through the module's own ``load_weights``, so name mapping, fused
-    shards, TP partitioning and derived weights such as a copied tied head match
-    a fresh load.
-
-    A tensor with a parameter's own name, or a checkpoint name the module's
-    ``checkpoint_parameter_name`` resolves to a parameter it fills whole, and
-    that parameter's local shape is this rank's value of it, and is copied as
-    other modules copy it, converted to the parameter's dtype if both are
-    floating point. Every tensor is checked against shape-only parameters
-    before anything is written; the parameters are then written a group at a
-    time, a group being the parameters some tensors fill together, so at most
-    one group's read-only host values are copied.
-    """
+) -> _ModuleLoaderPlan:
+    """Validate and group module-loader updates while keeping shared handles lazy."""
     _validate_weight_update_source(module, weights_path=weights_path)
     entries = list(weights_iter)
     fp8_linears = _weight_only_fp8_linears(module)
@@ -464,7 +856,8 @@ def _update_with_module_loader(
     local: set[int] = set()
     writes: list[tuple[int, set[int]]] = []
     promoted_weight_entries: dict[str, int] = {}
-    for index, (name, tensor) in enumerate(entries):
+    for index, (name, raw_weight) in enumerate(entries):
+        tensor = _probe_tensor(raw_weight)
         target = (
             name if name in check or param_name is None else param_name(name, check)
         )
@@ -474,7 +867,7 @@ def _update_with_module_loader(
                 sub, kind, tensor, local_shape=check.local_shape(target)
             )
             if kind == "weight" and target in check.promoted_fp8:
-                entries[index] = (target, tensor)
+                entries[index] = (target, raw_weight)
                 promoted_weight_entries[target] = index
                 continue
         dtype = (
@@ -490,7 +883,7 @@ def _update_with_module_loader(
                     f"Cannot update {name} ({dtype}) from a {tensor.dtype} tensor"
                 )
             local.add(index)
-            entries[index] = (target, tensor)
+            entries[index] = (target, raw_weight)
             writes.append((index, {check.param_id(target)}))
             continue
         check.read.clear()
@@ -514,25 +907,83 @@ def _update_with_module_loader(
     resident_promoted_fp8 = check.promoted_fp8
     del check
 
-    targets = _UpdateTargets(module, shape_only=False)
-    for indices in _group_by_parameter(writes):
-        if len(indices) == 1 and indices[0] in local:
-            targets.write_local(*entries[indices[0]])
+    groups = _group_by_parameter(writes)
+    handles = [
+        entries[idx][1]
+        for indices in groups
+        for idx in indices
+        if isinstance(entries[idx][1], SharedCudaWeight)
+    ] + [
+        entries[idx][1]
+        for idx in promoted_weight_entries.values()
+        if isinstance(entries[idx][1], SharedCudaWeight)
+    ]
+    return _ModuleLoaderPlan(
+        module=module,
+        entries=entries,
+        local=local,
+        groups=groups,
+        promoted_weight_entries=promoted_weight_entries,
+        resident_promoted_fp8=resident_promoted_fp8,
+        handles=handles,
+    )
+
+
+def _execute_module_loader_plan(
+    plan: _ModuleLoaderPlan,
+    *,
+    session: SharedBroadcastSession | None = None,
+) -> None:
+    targets = _UpdateTargets(plan.module, shape_only=False)
+    for indices in plan.groups:
+        if len(indices) == 1 and indices[0] in plan.local:
+            name, raw_weight = plan.entries[indices[0]]
+            tensor = _materialize_weight(raw_weight, session)
+            targets.write_local(name, tensor)
+            del tensor
             continue
         for index in indices:
-            if index in local:
-                name, tensor = entries[index]
+            name, raw_weight = plan.entries[index]
+            tensor = _materialize_weight(raw_weight, session)
+            if index in plan.local:
                 targets[name].data.copy_(tensor)
             else:
-                module.load_weights([entries[index]], params=targets)
+                plan.module.load_weights([(name, tensor)], params=targets)
+            del tensor
         targets.commit()
     del targets
 
     # rebuild promoted FP8 weights in place one layer at a time against updated scales
-    for weight_name, entry_index in promoted_weight_entries.items():
+    for weight_name, entry_index in plan.promoted_weight_entries.items():
+        _, raw_weight = plan.entries[entry_index]
+        tensor = _materialize_weight(raw_weight, session)
         update_promoted_fp8_weight_in_place(
-            resident_promoted_fp8[weight_name], entries[entry_index][1]
+            plan.resident_promoted_fp8[weight_name], tensor
         )
+        del tensor
+
+
+def _update_with_module_loader(
+    module: torch.nn.Module,
+    weights_iter,
+    *,
+    weights_path: str | None = None,
+) -> None:
+    """Update through the module's own ``load_weights``, so name mapping, fused
+    shards, TP partitioning and derived weights such as a copied tied head match
+    a fresh load.
+
+    A tensor with a parameter's own name, or a checkpoint name the module's
+    ``checkpoint_parameter_name`` resolves to a parameter it fills whole, and
+    that parameter's local shape is this rank's value of it, and is copied as
+    other modules copy it, converted to the parameter's dtype if both are
+    floating point. Every tensor is checked against shape-only parameters
+    before anything is written; the parameters are then written a group at a
+    time, a group being the parameters some tensors fill together, so at most
+    one group's read-only host values are copied.
+    """
+    plan = _plan_module_loader_update(module, weights_iter, weights_path=weights_path)
+    _execute_module_loader_plan(plan)
 
 
 def _group_by_parameter(writes: list[tuple[int, set[int]]]) -> list[list[int]]:
@@ -1020,8 +1471,11 @@ class WeightsUpdater:
         weight_update_mode: str | None = None,
         lora_alpha: int | None = None,
         lora_rank: int | None = None,
+        shared_group=None,
     ) -> tuple[bool, str]:
         invalidate_conditioning_caches()
+        if shared_group is None:
+            shared_group = _find_shared_group(named_tensors)
         if weight_update_mode == LORA_MERGE_WEIGHT_UPDATE_MODE:
             return self._update_lora_from_tensor(
                 named_tensors=named_tensors,
@@ -1029,58 +1483,71 @@ class WeightsUpdater:
                 target_modules=target_modules,
                 lora_alpha=lora_alpha,
                 lora_rank=lora_rank,
+                shared_group=shared_group,
             )
 
         if target_modules is None:
             target_modules = [_DEFAULT_TENSOR_TARGET_MODULE]
+
+        module_plans: list[tuple[str, torch.nn.Module, Any]] = []
+        plan_error: str | None = None
         try:
             modules_to_update = self._collect_modules(target_modules)
-        except ValueError as e:
-            logger.error(str(e))
-            return False, str(e)
-
-        if not modules_to_update:
-            error_msg = (
-                f"No matching modules found for update. "
-                f"Requested: {target_modules}. "
-                f"Available nn.Module(s): {list(get_updatable_modules(self.pipeline).keys())}"
-            )
-            logger.error(error_msg)
-            return False, error_msg
-
-        try:
+            if not modules_to_update:
+                raise ValueError(
+                    f"No matching modules found for update. "
+                    f"Requested: {target_modules}. "
+                    f"Available nn.Module(s): {list(get_updatable_modules(self.pipeline).keys())}"
+                )
             module_payloads = self._resolve_module_payloads(
                 named_tensors=named_tensors,
                 modules_to_update=modules_to_update,
             )
-        except ValueError as e:
-            logger.error(str(e))
-            return False, str(e)
-
-        try:
             for _module_name, module in modules_to_update:
                 _validate_weight_update_source(module, weights_path=None)
-        except (ValueError, NotImplementedError) as e:
-            logger.error(str(e))
-            return False, str(e)
+
+            # Plan and validate every module lazily before any rank broadcasts.
+            with torch.inference_mode():
+                for module_name, module in modules_to_update:
+                    leave_use_dtype(module)
+                    restore_weight_snapshot(module)
+                    plan = self._plan_module_payload(
+                        module, module_payloads[module_name], load_format
+                    )
+                    module_plans.append((module_name, module, plan))
+        except Exception as e:
+            plan_error = str(e)
+            logger.error(plan_error)
+
+        all_handles = (
+            [h for _, _, plan in module_plans for h in plan.handles]
+            if plan_error is None
+            else []
+        )
+        session, error_msg = _agree_or_fail_shared_plan(
+            shared_group, plan_error, all_handles
+        )
+        if error_msg is not None:
+            return False, error_msg
 
         updated_modules: list[str] = []
-        for module_name, module in modules_to_update:
-            try:
-                payload = module_payloads[module_name]
-                weights_iter = self._materialize_weights_iter(payload, load_format)
-                _load_weights_into_module(module, weights_iter)
-                updated_modules.append(module_name)
-            except Exception as e:
-                error_msg = (
-                    f"Failed to update module '{module_name}' from tensor: {e}. "
-                    f"The pipeline may be partially updated. "
-                    f"Please discard the whole weights and reload from a known-good checkpoint."
-                )
-                logger.error(error_msg, exc_info=True)
-                return False, error_msg
+        with torch.inference_mode():
+            for module_name, _module, plan in module_plans:
+                try:
+                    _execute_module_plan(plan, session=session)
+                    updated_modules.append(module_name)
+                except Exception as e:
+                    if session is not None:
+                        session.abort_if_pending()
+                    error_msg = (
+                        f"Failed to update module '{module_name}' from tensor: {e}. "
+                        f"The pipeline may be partially updated. "
+                        f"Please discard the whole weights and reload from a known-good checkpoint."
+                    )
+                    logger.error(error_msg, exc_info=True)
+                    return False, error_msg
 
-        for module_name, module in modules_to_update:
+        for _module_name, module, _plan in module_plans:
             if isinstance(module, BaseDiT):
                 # Same invariant as the disk path. Any model whose derived
                 # state needs an on-disk source rejected this update above, so
@@ -1096,72 +1563,68 @@ class WeightsUpdater:
         logger.info(message)
         return True, message
 
-    def _update_lora_from_tensor(
+    def _plan_lora_update(
         self,
+        *,
         named_tensors: Any,
         load_format: str | None,
         target_modules: list[str] | None,
-        lora_alpha: int | None,
         lora_rank: int | None,
-    ) -> tuple[bool, str]:
+    ):
         if not isinstance(self.pipeline, LoRAPipeline):
-            return (
-                False,
-                "LoRA merge weight update requires a LoRAPipeline-backed model",
+            raise ValueError(
+                "LoRA merge weight update requires a LoRAPipeline-backed model"
             )
 
         if target_modules is None:
             target_modules = [_DEFAULT_TENSOR_TARGET_MODULE]
         if len(target_modules) != 1:
-            return (
-                False,
-                "LoRA IPC weight update requires exactly one target module per request",
+            raise ValueError(
+                "LoRA IPC weight update requires exactly one target module per request"
             )
         target_module = target_modules[0]
         if target_module not in _LORA_IPC_TARGET_MODULES:
-            return (
-                False,
+            raise ValueError(
                 f"LoRA IPC weight update supports target_modules in "
-                f"{sorted(_LORA_IPC_TARGET_MODULES)}, got {target_module!r}",
+                f"{sorted(_LORA_IPC_TARGET_MODULES)}, got {target_module!r}"
             )
 
-        try:
-            modules_to_update = self._collect_modules([target_module])
-        except ValueError as e:
-            logger.error(str(e))
-            return False, str(e)
-
-        try:
-            module_payloads = self._resolve_module_payloads(
-                named_tensors=named_tensors,
-                modules_to_update=modules_to_update,
+        modules_to_update = self._collect_modules([target_module])
+        module_payloads = self._resolve_module_payloads(
+            named_tensors=named_tensors,
+            modules_to_update=modules_to_update,
+        )
+        payload = module_payloads[target_module]
+        bucket_plan = None
+        if load_format == "flattened_bucket":
+            flattened_tensor, converted_metadata = self._parse_flattened_bucket(payload)
+            raw_entries = [
+                (meta.name, torch.empty(meta.shape, device="meta", dtype=meta.dtype))
+                for meta in converted_metadata
+            ]
+            bucket_plan = (flattened_tensor, converted_metadata)
+        elif isinstance(payload, (list, tuple)):
+            raw_entries = list(payload)
+        else:
+            raise ValueError(
+                f"Unsupported module payload type for load_format={load_format}: "
+                f"{type(payload).__name__}"
             )
-        except ValueError as e:
-            logger.error(str(e))
-            return False, str(e)
 
-        materialized: list[tuple[str, torch.Tensor]] = []
-        for module_name, _module in modules_to_update:
-            payload = module_payloads[module_name]
-            weights_iter = self._materialize_weights_iter(payload, load_format)
-            materialized.extend(list(weights_iter))
-
-        pairs = _group_lora_ab_tensors(materialized)
+        pairs = _group_lora_ab_tensors(raw_entries)
         if not pairs:
-            return False, "No LoRA A/B tensor pairs found in payload"
+            raise ValueError("No LoRA A/B tensor pairs found in payload")
 
         dit_module = dict(modules_to_update).get(target_module)
         if dit_module is None:
-            return False, f"No DiT module found for LoRA IPC target {target_module!r}"
+            raise ValueError(
+                f"No DiT module found for LoRA IPC target {target_module!r}"
+            )
         if isinstance(dit_module, BaseDiT):
             # Before convert_to_lora_layers() wraps anything: a layer the model
             # cannot host is skipped as "unknown" further down, which would
             # publish success for a partially applied adapter.
-            try:
-                dit_module.validate_lora_layers(list(pairs))
-            except ValueError as e:
-                logger.error(str(e))
-                return False, str(e)
+            dit_module.validate_lora_layers(list(pairs))
 
         lora_pipeline: LoRAPipeline = self.pipeline
         if not lora_pipeline.lora_initialized:
@@ -1182,95 +1645,136 @@ class WeightsUpdater:
             finally:
                 lora_pipeline.lora_target_modules = saved_lora_target_modules
 
-        try:
-            layer_dict = _get_lora_layer_dict(lora_pipeline, target_module)
-        except ValueError as e:
-            logger.error(str(e))
-            return False, str(e)
-
-        updated = 0
-        skipped = 0
-        unknown_layers: list[str] = []
-        # Honor lora_merge_mode: merged and unmerged evaluation differ bitwise.
-        merge_mode = lora_pipeline._resolve_lora_merge_mode(None, None)
-        merge_weights = lora_pipeline._should_merge_lora_for_layers(
-            target_module, layer_dict, merge_mode
+        layer_dict = _get_lora_layer_dict(lora_pipeline, target_module)
+        plain_pairs, fused_sections, skipped, unknown_layers = _partition_lora_pairs(
+            pairs,
+            layer_dict,
+            dit_module,
+            target_module,
+            lora_rank=lora_rank,
+            log_warnings=True,
         )
-        plain_pairs: list[tuple[torch.Tensor, torch.Tensor, Any]] = []
-        fused_sections: dict[Any, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {}
-        for layer_name, (lora_a, lora_b) in pairs.items():
-            layer, _resolved_key, merge_index = _resolve_lora_ipc_layer_dict_key(
-                layer_name, layer_dict, dit_module
+
+        if not plain_pairs and not fused_sections:
+            sample = unknown_layers[:5]
+            raise ValueError(
+                f"No LoRA layers updated for {target_module} ({skipped} unknown layer names"
+                f"{f', e.g. {sample}' if sample else ''}); "
+                "check training-side layer name mapping"
             )
-            if layer is None:
-                logger.warning(
-                    "Unknown LoRA layer name %s for target %s; skipping",
-                    layer_name,
+
+        if bucket_plan is not None:
+            handles = (
+                [bucket_plan[0]] if isinstance(bucket_plan[0], SharedCudaWeight) else []
+            )
+        else:
+            handles = []
+            for lora_a, lora_b, _ in plain_pairs:
+                if isinstance(lora_a, SharedCudaWeight):
+                    handles.append(lora_a)
+                if isinstance(lora_b, SharedCudaWeight):
+                    handles.append(lora_b)
+            for layer_sections in fused_sections.values():
+                for i in sorted(layer_sections):
+                    lora_a, lora_b = layer_sections[i]
+                    if isinstance(lora_a, SharedCudaWeight):
+                        handles.append(lora_a)
+                    if isinstance(lora_b, SharedCudaWeight):
+                        handles.append(lora_b)
+
+        return (
+            lora_pipeline,
+            dit_module,
+            target_module,
+            layer_dict,
+            bucket_plan,
+            plain_pairs,
+            fused_sections,
+            skipped,
+            handles,
+        )
+
+    def _update_lora_from_tensor(
+        self,
+        named_tensors: Any,
+        load_format: str | None,
+        target_modules: list[str] | None,
+        lora_alpha: int | None,
+        lora_rank: int | None,
+        shared_group=None,
+    ) -> tuple[bool, str]:
+        plan = None
+        plan_error: str | None = None
+        try:
+            plan = self._plan_lora_update(
+                named_tensors=named_tensors,
+                load_format=load_format,
+                target_modules=target_modules,
+                lora_rank=lora_rank,
+            )
+        except Exception as e:
+            plan_error = str(e)
+            logger.error(plan_error)
+
+        handles = plan[-1] if plan is not None else []
+        session, error_msg = _agree_or_fail_shared_plan(
+            shared_group, plan_error, handles
+        )
+        if error_msg is not None:
+            return False, error_msg
+
+        (
+            lora_pipeline,
+            dit_module,
+            target_module,
+            layer_dict,
+            bucket_plan,
+            plain_pairs,
+            fused_sections,
+            skipped,
+            _handles,
+        ) = plan
+
+        try:
+            if bucket_plan is not None:
+                flattened_tensor = _materialize_weight(bucket_plan[0], session)
+                bucket = FlattenedTensorBucket(
+                    flattened_tensor=flattened_tensor,
+                    metadata=bucket_plan[1],
+                )
+                reconstructed_pairs = _group_lora_ab_tensors(
+                    list(bucket.reconstruct_tensors())
+                )
+                del flattened_tensor
+                plain_pairs, fused_sections, _, _ = _partition_lora_pairs(
+                    reconstructed_pairs,
+                    layer_dict,
+                    dit_module,
                     target_module,
+                    log_warnings=False,
                 )
-                unknown_layers.append(layer_name)
-                skipped += 1
-                continue
-            inferred_rank = int(lora_a.shape[-2])
-            if lora_rank is not None and lora_rank != inferred_rank:
-                logger.warning(
-                    "LoRA rank mismatch for %s: payload=%d request=%d; using payload rank",
-                    layer_name,
-                    inferred_rank,
-                    lora_rank,
-                )
-            if merge_index is None:
-                plain_pairs.append((lora_a, lora_b, layer))
-            else:
-                # Per-section pairs of one fused layer compose into one adapter.
-                fused_sections.setdefault(layer, {})[merge_index] = (lora_a, lora_b)
 
-        with lora_pipeline._temporarily_disable_offload(target=target_module):
-            for lora_a, lora_b, layer in plain_pairs:
-                inferred_rank = int(lora_a.shape[-2])
-                layer.lora_rank = inferred_rank
-                layer.lora_alpha = (
-                    lora_alpha if lora_alpha is not None else inferred_rank
+            # Honor lora_merge_mode: merged and unmerged evaluation differ bitwise.
+            merge_mode = lora_pipeline._resolve_lora_merge_mode(None, None)
+            merge_weights = lora_pipeline._should_merge_lora_for_layers(
+                target_module, layer_dict, merge_mode
+            )
+            with lora_pipeline._temporarily_disable_offload(target=target_module):
+                updated = _apply_lora_pairs(
+                    plain_pairs,
+                    fused_sections,
+                    layer_dict,
+                    lora_alpha=lora_alpha,
+                    merge_weights=merge_weights,
+                    session=session,
                 )
-                layer.set_lora_weights(
-                    lora_a, lora_b, merge_weights=merge_weights, clear_existing=True
-                )
-                updated += 1
-            for layer, layer_sections in fused_sections.items():
-                indices = sorted(layer_sections)
-                lora_a, lora_b, fused_alpha = stack_or_compose_fused_lora(
-                    [layer_sections[i][0] for i in indices],
-                    [layer_sections[i][1] for i in indices],
-                    lora_alpha,
-                )
-                if fused_alpha is not None:
-                    # Composed pairs fold the scale; alpha == rank keeps it neutral.
-                    layer.lora_rank = fused_alpha
-                    layer.lora_alpha = fused_alpha
-                else:
-                    inferred_rank = int(lora_a.shape[-2])
-                    layer.lora_rank = inferred_rank
-                    layer.lora_alpha = (
-                        lora_alpha if lora_alpha is not None else inferred_rank
-                    )
-                layer.set_lora_weights(
-                    lora_a, lora_b, merge_weights=merge_weights, clear_existing=True
-                )
-                updated += len(layer_sections)
-
-            # The synced adapter replaces whatever set_lora applied, so layers
-            # omitted from the payload must not keep a stale merged delta.
-            if updated:
-                synced = {id(layer) for _, _, layer in plain_pairs} | {
-                    id(layer) for layer in fused_sections
-                }
-                for layer in {id(v): v for v in layer_dict.values()}.values():
-                    if id(layer) in synced:
-                        continue
-                    if getattr(layer, "merged", False):
-                        layer.unmerge_lora_weights()
-                    if hasattr(layer, "disable_lora"):
-                        layer.disable_lora = True
+        except Exception as e:
+            if session is not None:
+                session.abort_if_pending()
+            logger.error(
+                "Failed to update LoRA layers from tensor: %s", e, exc_info=True
+            )
+            return False, str(e)
 
         if updated:
             lora_pipeline.is_lora_merged[target_module] = any(
@@ -1286,15 +1790,6 @@ class WeightsUpdater:
 
         gc.collect()
         torch.cuda.empty_cache()
-
-        if updated == 0:
-            sample = unknown_layers[:5]
-            return (
-                False,
-                f"No LoRA layers updated for {target_module} ({skipped} unknown layer names"
-                f"{f', e.g. {sample}' if sample else ''}); "
-                "check training-side layer name mapping",
-            )
 
         message = (
             f"Updated {updated} LoRA layers in {target_module} from IPC tensors "
@@ -1327,72 +1822,72 @@ class WeightsUpdater:
             f"requested modules: {module_names}."
         )
 
-    def _materialize_weights_iter(self, module_payload: Any, load_format: str | None):
-        if load_format == "flattened_bucket":
-            if not isinstance(module_payload, dict):
-                raise ValueError(
-                    "flattened_bucket payload must be a dict with "
-                    "'flattened_tensor' and 'metadata'."
-                )
-            flattened_tensor = module_payload.get("flattened_tensor")
-            metadata = module_payload.get("metadata")
-            if flattened_tensor is None or metadata is None:
-                raise ValueError(
-                    "flattened_bucket payload missing 'flattened_tensor' or 'metadata'."
-                )
-            return self._reconstruct_from_flattened_bucket(flattened_tensor, metadata)
-
-        if isinstance(module_payload, (list, tuple)):
-            return (
-                (
-                    name,
-                    weight.materialize()
-                    if isinstance(weight, SharedCudaWeight)
-                    else weight,
-                )
-                for name, weight in module_payload
+    def _parse_flattened_bucket(
+        self, module_payload: Any
+    ) -> tuple[Any, list[FlattenedTensorMetadata]]:
+        if not isinstance(module_payload, dict):
+            raise ValueError(
+                "flattened_bucket payload must be a dict with "
+                "'flattened_tensor' and 'metadata'."
             )
-
-        raise ValueError(
-            f"Unsupported module payload type for load_format={load_format}: "
-            f"{type(module_payload).__name__}"
-        )
-
-    def _reconstruct_from_flattened_bucket(self, flattened_tensor: Any, metadata: Any):
-        if isinstance(flattened_tensor, SharedCudaWeight):
-            flattened_tensor = flattened_tensor.materialize()
-        if not isinstance(flattened_tensor, torch.Tensor):
+        flattened_tensor = module_payload.get("flattened_tensor")
+        metadata = module_payload.get("metadata")
+        if flattened_tensor is None or metadata is None:
+            raise ValueError(
+                "flattened_bucket payload missing 'flattened_tensor' or 'metadata'."
+            )
+        if not isinstance(flattened_tensor, (torch.Tensor, SharedCudaWeight)):
             raise ValueError(
                 "flattened_bucket 'flattened_tensor' must be a torch.Tensor."
             )
         if not isinstance(metadata, list):
             raise ValueError("flattened_bucket 'metadata' must be a list.")
 
-        converted_metadata: list[FlattenedTensorMetadata] = []
-        for meta in metadata:
-            converted_metadata.append(
-                FlattenedTensorMetadata(
-                    name=meta.name,
-                    shape=torch.Size(meta.shape),
-                    dtype=self._normalize_torch_dtype(meta.dtype),
-                    start_idx=int(meta.start_idx),
-                    end_idx=int(meta.end_idx),
-                    numel=int(meta.numel),
-                )
+        converted_metadata = [
+            FlattenedTensorMetadata(
+                name=meta.name,
+                shape=torch.Size(meta.shape),
+                dtype=_normalize_torch_dtype(meta.dtype),
+                start_idx=int(meta.start_idx),
+                end_idx=int(meta.end_idx),
+                numel=int(meta.numel),
+            )
+            for meta in metadata
+        ]
+        return flattened_tensor, converted_metadata
+
+    def _plan_module_payload(
+        self,
+        module: torch.nn.Module,
+        module_payload: Any,
+        load_format: str | None,
+    ):
+        if load_format == "flattened_bucket":
+            flattened_tensor, converted_metadata = self._parse_flattened_bucket(
+                module_payload
+            )
+            meta_entries = [
+                (meta.name, torch.empty(meta.shape, device="meta", dtype=meta.dtype))
+                for meta in converted_metadata
+            ]
+            # Validate shard rules, shapes, and FP8 pairing before broadcasting.
+            _plan_module_weight_update_from_entries(module, meta_entries)
+            handles = (
+                [flattened_tensor]
+                if isinstance(flattened_tensor, SharedCudaWeight)
+                else []
+            )
+            return _FlattenedBucketPlan(
+                module=module,
+                flattened_tensor=flattened_tensor,
+                metadata=converted_metadata,
+                handles=handles,
             )
 
-        bucket = FlattenedTensorBucket(
-            flattened_tensor=flattened_tensor,
-            metadata=converted_metadata,
-        )
-        return bucket.reconstruct_tensors()
+        if isinstance(module_payload, (list, tuple)):
+            return _plan_module_weight_update_from_entries(module, module_payload)
 
-    def _normalize_torch_dtype(self, dtype: Any) -> torch.dtype:
-        if isinstance(dtype, torch.dtype):
-            return dtype
-        if isinstance(dtype, str):
-            name = dtype.split(".")[-1]
-            normalized = getattr(torch, name, None)
-            if isinstance(normalized, torch.dtype):
-                return normalized
-        raise ValueError(f"Unsupported dtype in flattened_bucket metadata: {dtype!r}")
+        raise ValueError(
+            f"Unsupported module payload type for load_format={load_format}: "
+            f"{type(module_payload).__name__}"
+        )

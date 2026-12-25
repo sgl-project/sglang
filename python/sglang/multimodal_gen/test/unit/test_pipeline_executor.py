@@ -263,3 +263,143 @@ def test_parallel_executor_rank0_error_preserves_error_kinds():
         _raise_rank0_error(rt(DiffusionRuntimeError("device fault")))
     with pytest.raises(RuntimeError, match=r"Error on rank 0 \(ValueError\): bad dim"):
         _raise_rank0_error(rt(ValueError("bad dim")))
+
+
+def _make_two_rank_sync():
+    import threading
+
+    barrier = threading.Barrier(2)
+    shared = {}
+
+    def fake_broadcast(tensor, src=0, group=None):
+        is_src = threading.current_thread().name == "rank0"
+        if is_src:
+            shared["val"] = tensor.clone()
+        barrier.wait(timeout=5)
+        if not is_src:
+            tensor.copy_(shared["val"])
+        barrier.wait(timeout=5)
+
+    def run_two_ranks(fn):
+        t0 = threading.Thread(target=fn, args=(0,), name="rank0")
+        t1 = threading.Thread(target=fn, args=(1,), name="rank1")
+        t0.start()
+        t1.start()
+        t0.join(timeout=5)
+        t1.join(timeout=5)
+        assert not t0.is_alive() and not t1.is_alive()
+
+    return barrier, fake_broadcast, run_two_ranks
+
+
+def test_broadcast_pyobj_encode_error_wakes_peers(monkeypatch):
+    from sglang.multimodal_gen.runtime.distributed import utils as dist_utils
+
+    _, fake_broadcast, run_two_ranks = _make_two_rank_sync()
+    monkeypatch.setattr(dist_utils.dist, "broadcast", fake_broadcast)
+
+    errors = {}
+
+    def run_rank(rank):
+        try:
+            dist_utils.broadcast_pyobj(
+                [object()] if rank == 0 else [], rank=rank, dist_group=object(), src=0
+            )
+        except Exception as exc:
+            errors[rank] = exc
+
+    run_two_ranks(run_rank)
+    assert isinstance(errors[0], TypeError)
+    assert isinstance(errors[1], RuntimeError)
+    assert "failed to serialize broadcast payload" in str(errors[1])
+
+
+def test_parallel_executor_keeps_realtime_session_local_on_source_stage_broadcast(
+    monkeypatch,
+):
+    import threading
+
+    from sglang.multimodal_gen.runtime.distributed import utils as dist_utils
+    from sglang.multimodal_gen.runtime.pipelines_core.executors import (
+        parallel_executor as pe_mod,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.base import (
+        PipelineStage,
+        StageParallelismType,
+    )
+    from sglang.multimodal_gen.runtime.realtime.session import (
+        BaseRealtimeState,
+        RealtimeSession,
+    )
+
+    class _DummyRealtimeState(BaseRealtimeState):
+        def __init__(self):
+            self.tag = None
+
+    class _TextSourceStage(PipelineStage):
+        @property
+        def parallelism_type(self):
+            return StageParallelismType.MAIN_RANK_ONLY_AND_SEND_TO_OTHERS
+
+        def forward(self, batch, server_args):
+            state = batch.session.get_or_create_state(_DummyRealtimeState)
+            state.tag = "rank0-updated"
+            batch.prompt_embeds = [torch.tensor([[1.0, 2.0]])]
+            batch.extra["vidu_prompt_changed"] = True
+            batch.extra["caption_intervals"] = [(0.0, float("inf"))]
+            return batch
+
+    barrier, fake_broadcast, run_two_ranks = _make_two_rank_sync()
+    monkeypatch.setattr(dist_utils.dist, "broadcast", fake_broadcast)
+    monkeypatch.setattr(
+        pe_mod.torch.distributed, "barrier", lambda: barrier.wait(timeout=5)
+    )
+    monkeypatch.setattr(pe_mod, "raise_if_cancelled", lambda _reqs: None)
+    monkeypatch.setattr(pe_mod, "get_local_torch_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(
+        pe_mod, "get_cfg_group", lambda: SimpleNamespace(cpu_group=object(), ranks=[0])
+    )
+    monkeypatch.setattr(
+        pe_mod, "get_world_group", lambda: SimpleNamespace(cpu_group=object())
+    )
+    monkeypatch.setattr(
+        pe_mod,
+        "get_world_rank",
+        lambda: 0 if threading.current_thread().name == "rank0" else 1,
+    )
+
+    sessions = {0: RealtimeSession(), 1: RealtimeSession()}
+    sessions[1].get_or_create_state(_DummyRealtimeState).tag = "rank1-local"
+    results = {}
+    errors = {}
+
+    def run_rank(rank):
+        try:
+            executor = pe_mod.ParallelExecutor(server_args=_server_args())
+            executor.component_residency_manager = Mock()
+            executor._component_residency_request = lambda *a, **kw: (
+                contextlib.nullcontext()
+            )
+            executor._check_peer_waits = lambda _stage: None
+            executor.stage_runner = lambda _sa, fn: fn
+            req = Req(prompt="hello", realtime_session_id="sess-1", block_idx=0)
+            req.session = sessions[rank]
+            args = _server_args(
+                enable_cfg_parallel=False,
+                profile=False,
+                enable_layerwise_nvtx_marker=False,
+            )
+            results[rank] = executor.execute([_TextSourceStage()], req, args)
+        except Exception as exc:
+            errors[rank] = exc
+
+    run_two_ranks(run_rank)
+    assert not errors, f"Unexpected errors: {errors}"
+    assert results[0].session is sessions[0]
+    assert results[1].session is sessions[1]
+    assert results[0].session.get_state(_DummyRealtimeState).tag == "rank0-updated"
+    assert results[1].session.get_state(_DummyRealtimeState).tag == "rank1-local"
+    torch.testing.assert_close(results[1].prompt_embeds[0], torch.tensor([[1.0, 2.0]]))
+    assert results[1].extra["vidu_prompt_changed"] is True
+    assert results[1].extra["caption_intervals"] == [(0.0, float("inf"))]

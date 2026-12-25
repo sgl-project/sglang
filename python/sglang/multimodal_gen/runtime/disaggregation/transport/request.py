@@ -8,6 +8,7 @@ from hashlib import blake2s
 from typing import get_args, get_type_hints
 
 import msgspec
+import torch
 from PIL import Image
 
 from sglang.multimodal_gen.configs.sample.action import ActionSamplingParams
@@ -45,7 +46,11 @@ from sglang.multimodal_gen.runtime.ipc.array import (
     NumpyArrayFileRef,
     TorchTensorFileRef,
 )
-from sglang.multimodal_gen.runtime.ipc.cuda import CudaIpcRef
+from sglang.multimodal_gen.runtime.ipc.cuda import (
+    CudaIpcRef,
+    DeviceGeneratorRef,
+    validate_device_generator_state,
+)
 from sglang.multimodal_gen.runtime.observability.perf_logger import (
     MemorySnapshot,
     RequestMetrics,
@@ -54,6 +59,12 @@ from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     BatchMetricsWindow,
     OutputBatch,
     Req,
+)
+from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
+    RolloutDebugTensors,
+    RolloutDenoisingEnv,
+    RolloutDitTrajectory,
+    RolloutTrajectoryData,
 )
 from sglang.srt.observability.trace import TraceNullContext, TraceReqContext
 from sglang.srt.utils.media_wire import MediaDecoder, MediaEncoder, _name
@@ -75,7 +86,16 @@ _CONTROL = (
     UpdateWeightFromTensorCheckerReqInput,
     UpdateWeightFromTensorReqInput,
 )
-REPLIES = (OutputBatch, RequestMetrics, MemorySnapshot, BatchMetricsWindow)
+REPLIES = (
+    OutputBatch,
+    RequestMetrics,
+    MemorySnapshot,
+    BatchMetricsWindow,
+    RolloutTrajectoryData,
+    RolloutDebugTensors,
+    RolloutDenoisingEnv,
+    RolloutDitTrajectory,
+)
 _LOCAL_REPLIES = (*REPLIES, CudaIpcRef, NumpyArrayFileRef, TorchTensorFileRef)
 _WAN_DEFAULTS = (_wan_1_3b_coefficients, _wan_14b_coefficients)
 
@@ -127,7 +147,12 @@ def request_types(sampling_params_cls=SamplingParams):
 
 
 def local_types(sampling_params_cls=SamplingParams):
-    return (*request_types(sampling_params_cls), CudaIpcRef, *_CONTROL)
+    return (
+        *request_types(sampling_params_cls),
+        CudaIpcRef,
+        DeviceGeneratorRef,
+        *_CONTROL,
+    )
 
 
 @lru_cache(maxsize=128)
@@ -150,6 +175,20 @@ def _input_defaults(cls):
 
 
 class RequestEncoder(MediaEncoder):
+    def pack(self, obj):
+        if type(obj) is DeviceGeneratorRef:
+            if id(obj) in self._memo:
+                return ["ref", self._memo[id(obj)][0]]
+            idx = len(self._memo)
+            self._memo[id(obj)] = idx, obj
+            return ["store", idx, ["device_rng", obj.device_type, self.pack(obj.state)]]
+        return super().pack(obj)
+
+    def pack_buffer(self, obj):
+        if isinstance(obj, torch.Generator) and obj.device.type != "cpu":
+            return ["device_rng", obj.device.type, self.pack(obj.get_state())]
+        return super().pack_buffer(obj)
+
     def pack_dataclass_fields(self, obj):
         cls = type(obj)
         if cls is RequestMetrics or _is_input_record(cls):
@@ -236,6 +275,11 @@ class RequestDecoder(MediaDecoder):
                         vars(obj)[key] = factory()
                 vars(obj).update(values)
                 return obj
+            if tag == "device_rng" and DeviceGeneratorRef in self.types.values():
+                kind, state = args
+                state_tensor = self.unpack(state)
+                validate_device_generator_state(kind, state_tensor)
+                return DeviceGeneratorRef(kind, state_tensor)
             if tag == "wan_default":
                 (i,) = args
                 if type(i) is int and 0 <= i < len(_WAN_DEFAULTS):

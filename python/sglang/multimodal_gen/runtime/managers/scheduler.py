@@ -12,6 +12,7 @@ from enum import Enum
 from typing import Any, Callable, Iterator, List
 
 import msgspec
+import torch
 import zmq
 
 from sglang.multimodal_gen.runtime.disaggregation.roles import RoleType
@@ -1513,6 +1514,17 @@ class Scheduler(
 
     _local_types = local_types()
 
+    def _local_generator_device(self) -> torch.device | None:
+        worker = getattr(self, "worker", None)
+        local_rank = getattr(worker, "local_rank", None)
+        if local_rank is None:
+            return None
+        from sglang.multimodal_gen.runtime.platforms import current_platform
+
+        if current_platform.is_cpu():
+            return None
+        return torch.device(f"{current_platform.device_type}:{local_rank}")
+
     def recv_reqs(self) -> List[tuple[bytes, Any]]:
         """
         For non-main schedulers, reqs are broadcasted from main using
@@ -1541,7 +1553,9 @@ class Scheduler(
                     if not items:
                         raise ValueError("request list cannot be empty")
                     # isolate decoding/IPC failures before broadcasting to other ranks
-                    items = materialize_cuda_refs(items)
+                    items = materialize_cuda_refs(
+                        items, device=self._local_generator_device()
+                    )
                 except Exception as exc:
                     error = f"Invalid scheduler request: {type(exc).__name__}: {exc}"
                     logger.warning(error)

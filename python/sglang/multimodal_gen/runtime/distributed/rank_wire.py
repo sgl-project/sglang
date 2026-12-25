@@ -46,17 +46,25 @@ def open_peer_tensor(data, device=None):
 def broadcast_values(values, src, group):
     device = _device(group)
     sender = dist.get_rank() == src
-    data = encode_media(values) if sender else b""
-    size = torch.tensor([len(data)], dtype=torch.int64, device=device)
+    if sender:
+        try:
+            data = encode_media(values)
+            buf = torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device)
+        except Exception:
+            size = torch.tensor([-1], dtype=torch.int64, device=device)
+            dist.broadcast(size, src=src, group=group)
+            raise
+        size = torch.tensor([len(data)], dtype=torch.int64, device=device)
+        dist.broadcast(size, src=src, group=group)
+        dist.broadcast(buf, src=src, group=group)
+        return
+    size = torch.tensor([0], dtype=torch.int64, device=device)
     dist.broadcast(size, src=src, group=group)
-    buf = (
-        torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device)
-        if sender
-        else torch.empty(size.item(), dtype=torch.uint8, device=device)
-    )
+    if size.item() < 0:
+        raise RuntimeError(f"Rank {src} failed to serialize broadcast values")
+    buf = torch.empty(size.item(), dtype=torch.uint8, device=device)
     dist.broadcast(buf, src=src, group=group)
-    if not sender:
-        values[:] = MediaDecoder((TensorMetadata,)).decode(buf.cpu().numpy())
+    values[:] = MediaDecoder((TensorMetadata,)).decode(buf.cpu().numpy())
 
 
 def gather_to_rank(value, output, dst, group):

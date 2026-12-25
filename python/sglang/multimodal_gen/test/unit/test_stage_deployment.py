@@ -72,6 +72,7 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.postprocess import (
 from sglang.multimodal_gen.runtime.server_args import ServerArgs
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
 from sglang.multimodal_gen.runtime.utils.image_io import inline_local_image_paths
+from sglang.srt.utils.network import get_free_port
 
 
 def specs():
@@ -897,12 +898,13 @@ def test_stage_router_never_binds_wildcard(host):
 def test_coordinator_continues_after_rejecting_message():
     async def run():
         context = zmq.asyncio.Context()
-        holder = context.socket(zmq.REP)
-        port = holder.bind_to_random_port("tcp://127.0.0.1")
-        holder.close()
-        endpoint = f"tcp://127.0.0.1:{port}"
+        endpoint = f"tcp://127.0.0.1:{get_free_port()}"
         coordinator = DeploymentServer(SimpleNamespace(roles={}))
         task = asyncio.create_task(coordinator.serve(endpoint))
+        while not coordinator.ready.is_set():
+            if task.done():
+                task.result()
+            await asyncio.sleep(0.01)
         try:
             with pytest.raises(RuntimeError, match="Invalid stage request"):
                 await rpc(

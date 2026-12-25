@@ -285,3 +285,74 @@ def test_pa_palette_image_and_validation():
             decode_message(
                 msgspec.msgpack.encode({"version": 1, "value": bad}), request_types()
             )
+
+
+def test_rollout_generate_reply_round_trip():
+    from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+        decode_local_reply,
+    )
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import OutputBatch
+    from sglang.multimodal_gen.runtime.post_training.rl_dataclasses import (
+        RolloutDebugTensors,
+        RolloutDenoisingEnv,
+        RolloutDitTrajectory,
+        RolloutTrajectoryData,
+    )
+
+    trajectory = RolloutTrajectoryData(
+        rollout_log_probs=torch.tensor([[-0.25, -0.5]], dtype=torch.float32),
+        rollout_debug_tensors=RolloutDebugTensors(
+            rollout_variance_noises=torch.randn(1, 2, 4),
+            rollout_prev_sample_means=torch.randn(1, 2, 4),
+            rollout_noise_std_devs=torch.tensor([[0.1, 0.2]]),
+            rollout_model_outputs=torch.randn(1, 2, 4),
+        ),
+        denoising_env=RolloutDenoisingEnv(
+            image_kwargs={"img_shapes": [(1, 2, 2)]},
+            pos_cond_kwargs={
+                "encoder_hidden_states": torch.randn(1, 4, 8),
+                "freqs_cis": (torch.ones(4, 2), torch.zeros(4, 2)),
+                "txt_seq_lens": [4],
+            },
+            neg_cond_kwargs={"encoder_hidden_states": torch.zeros(1, 4, 8)},
+            guidance=torch.tensor([3.5]),
+        ),
+        dit_trajectory=RolloutDitTrajectory(
+            latents=torch.randn(1, 3, 4),
+            timesteps=torch.tensor([1000.0, 500.0]),
+            sigmas=torch.tensor([1.0, 0.5, 0.0]),
+        ),
+    )
+    reply = OutputBatch(
+        output=torch.ones(1, 3, 4, 4),
+        rollout_trajectory_data=trajectory,
+        metrics=RequestMetrics(request_id="rollout-1"),
+        peak_memory_mb=512.0,
+    )
+
+    restored = decode_local_reply(encode_message(reply))
+    assert isinstance(restored, OutputBatch)
+    rtd = restored.rollout_trajectory_data
+    assert isinstance(rtd, RolloutTrajectoryData)
+    assert isinstance(rtd.rollout_debug_tensors, RolloutDebugTensors)
+    assert isinstance(rtd.denoising_env, RolloutDenoisingEnv)
+    assert isinstance(rtd.dit_trajectory, RolloutDitTrajectory)
+    torch.testing.assert_close(rtd.rollout_log_probs, trajectory.rollout_log_probs)
+    torch.testing.assert_close(
+        rtd.rollout_debug_tensors.rollout_model_outputs,
+        trajectory.rollout_debug_tensors.rollout_model_outputs,
+    )
+    torch.testing.assert_close(
+        rtd.denoising_env.pos_cond_kwargs["encoder_hidden_states"],
+        trajectory.denoising_env.pos_cond_kwargs["encoder_hidden_states"],
+    )
+    torch.testing.assert_close(
+        rtd.denoising_env.guidance, trajectory.denoising_env.guidance
+    )
+    torch.testing.assert_close(
+        rtd.dit_trajectory.latents, trajectory.dit_trajectory.latents
+    )
+    torch.testing.assert_close(
+        rtd.dit_trajectory.sigmas, trajectory.dit_trajectory.sigmas
+    )
+    assert rtd.denoising_env.pos_cond_kwargs["txt_seq_lens"] == [4]

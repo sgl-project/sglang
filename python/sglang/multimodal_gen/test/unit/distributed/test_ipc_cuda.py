@@ -270,3 +270,55 @@ def test_weight_update_resolves_producer_gpu_uuid():
         _resolve_cuda_device("00000000-0000-0000-0000-000000000000")
         == torch.cuda.current_device()
     )
+
+
+def test_comfyui_cuda_generator_roundtrips_to_worker_gpu():
+    _require_cuda()
+    from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import Req
+
+    gen = torch.Generator("cuda").manual_seed(2026)
+    _ = torch.randn(4, device="cuda", generator=gen)
+    ref_gen = torch.Generator("cuda")
+    ref_gen.set_state(gen.get_state())
+    expected_next = torch.randn(8, device="cuda", generator=ref_gen)
+
+    req = Req(
+        latents=torch.ones(1, 4, 4, device="cuda"),
+        generator=[gen],
+        extra={"comfyui_session_id": "cuda-sampler-step"},
+    )
+    payload = encode_message(spill_cuda_tensors([req]))
+    decoded = decode_message(payload, local_types())
+    restored = materialize_cuda_refs(
+        decoded, device=torch.device(f"cuda:{torch.cuda.current_device()}")
+    )
+    restored_gen = restored[0].generator[0]
+    assert isinstance(restored_gen, torch.Generator)
+    assert restored_gen.device.type == "cuda"
+    actual_next = torch.randn(8, device="cuda", generator=restored_gen)
+    torch.testing.assert_close(actual_next, expected_next)
+    release_retained_producer_tensors()
+
+
+def test_release_unopened_cuda_weights_reclaims_producer_allocation():
+    _require_cuda()
+    if torch.version.cuda is None:
+        pytest.skip("CUDA IPC weight sharing is CUDA-only")
+    import gc
+
+    from sglang.multimodal_gen.runtime.post_training.weight_wire import (
+        encode_named_tensors,
+        release_unopened_cuda_weights,
+    )
+
+    gc.collect()
+    torch.cuda.ipc_collect()
+    baseline = torch.cuda.memory_allocated()
+
+    big = torch.ones(4 * 1024 * 1024, device="cuda", dtype=torch.float32)
+    payload = encode_named_tensors([("w", big), ("alias", big)], output_str=True)
+    assert release_unopened_cuda_weights(payload) == 1
+    del big
+    gc.collect()
+    torch.cuda.ipc_collect()
+    assert torch.cuda.memory_allocated() <= baseline

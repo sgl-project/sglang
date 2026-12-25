@@ -22,6 +22,8 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
 
+_DEVICE_GENERATOR_TYPES = frozenset({"cuda", "xpu", "npu", "mps"})
+
 # Producer-side retain: CUDA IPC cannot open a handle in the same process,
 # and the allocation must stay alive until the consumer maps it.
 # Do not LRU-evict: a live handle that is dropped before the peer maps it
@@ -131,6 +133,39 @@ class CudaIpcRef:
         return mapped.clone()
 
 
+def validate_device_generator_state(device_type: str, state: Any) -> None:
+    if device_type not in _DEVICE_GENERATOR_TYPES:
+        raise ValueError(f"Unsupported generator device type: {device_type!r}")
+    if (
+        not isinstance(state, torch.Tensor)
+        or state.dtype != torch.uint8
+        or state.device.type != "cpu"
+        or state.ndim != 1
+    ):
+        raise ValueError("Invalid generator state tensor")
+
+
+@dataclass
+class DeviceGeneratorRef:
+    """Serializable non-CPU generator state restored on the worker's device."""
+
+    device_type: str
+    state: torch.Tensor
+
+    @staticmethod
+    def _create_generator(device: torch.device | str) -> torch.Generator:
+        return torch.Generator(device=device)
+
+    def materialize(self, device: torch.device | None = None) -> torch.Generator:
+        validate_device_generator_state(self.device_type, self.state)
+        target: torch.device | str = (
+            device
+            if device is not None and device.type == self.device_type
+            else self.device_type
+        )
+        return self._create_generator(target).set_state(self.state)
+
+
 def spill_cuda_tensors(value: Any, *, in_place: bool = False) -> Any:
     """Replace CUDA tensors with ``CudaIpcRef`` handles.
 
@@ -141,9 +176,21 @@ def spill_cuda_tensors(value: Any, *, in_place: bool = False) -> Any:
     return _map_tree(value, _spill_one, copy_dataclasses=not in_place)
 
 
-def materialize_cuda_refs(value: Any) -> Any:
-    """Rebuild CUDA tensors from ``CudaIpcRef`` handles, in place on dataclasses."""
-    return _map_tree(value, _materialize_one, copy_dataclasses=False)
+def materialize_cuda_refs(value: Any, *, device: torch.device | None = None) -> Any:
+    """Rebuild CUDA tensors and device generators from local IPC refs in place."""
+    memo: dict[int, torch.Generator] = {}
+
+    def _materialize(item: Any) -> Any:
+        if isinstance(item, CudaIpcRef):
+            return item.materialize()
+        if isinstance(item, DeviceGeneratorRef):
+            ref_id = id(item)
+            if ref_id not in memo:
+                memo[ref_id] = item.materialize(device=device)
+            return memo[ref_id]
+        return item
+
+    return _map_tree(value, _materialize, copy_dataclasses=False)
 
 
 def _spill_one(value: Any) -> Any:
@@ -165,12 +212,6 @@ def _spill_one(value: Any) -> Any:
                     "IPC handles.",
                     exc,
                 )
-    return value
-
-
-def _materialize_one(value: Any) -> Any:
-    if isinstance(value, CudaIpcRef):
-        return value.materialize()
     return value
 
 

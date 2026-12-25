@@ -493,7 +493,11 @@ error.
   with no dedicated CLI flags. Set them by passing a JSON file to
   `--pipeline-config-path`, for example `{"ep_size": 4}` for the 8-card launch.
   Turning off `use_turbo_vae` falls back to the video VAE decode path and is a
-  configuration-only change.
+  configuration-only change. The shipped `turbo_vae/checkpoint.ckpt` loads with
+  `weights_only=True`; if you substitute a custom training checkpoint that
+  pickles non-tensor optimizer objects, export its decoder weights with
+  `strip_turbo_vae_state_dict_prefix` and `safetensors.torch.save_file` to
+  `turbo_vae/model.safetensors`, which the loader prefers automatically.
 - Audio is delivered as stereo at 44100 Hz. The audio VAE decodes at 51200 Hz
   and is resampled for the container.
 - The text encoder is a Qwen3.5 hybrid backbone, run as SGLang's native Qwen3.5

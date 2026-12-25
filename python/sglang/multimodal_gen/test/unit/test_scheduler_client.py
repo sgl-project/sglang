@@ -731,3 +731,176 @@ def test_stage_scheduler_rejects_non_result_replies(sync):
         else:
             asyncio.run(client._forward_one("tcp://scheduler", "request", None))
     socket.recv.assert_called_once()
+
+
+def test_comfyui_device_generator_restored_on_worker_gpu_and_runs_sampler_step(
+    monkeypatch,
+):
+    import torch
+
+    from sglang.multimodal_gen.runtime.disaggregation.transport.request import (
+        request_types,
+    )
+    from sglang.multimodal_gen.runtime.ipc.cuda import DeviceGeneratorRef
+    from sglang.multimodal_gen.runtime.pipelines_core.stages.comfyui_latent_preparation import (
+        ComfyUILatentPreparationStage,
+    )
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    state = torch.Generator().manual_seed(77).get_state()
+
+    class _FakeCudaGenerator(torch.Generator):
+        def __new__(cls):
+            return super().__new__(cls, device="cpu")
+
+        @property
+        def device(self):
+            return torch.device("cuda:0")
+
+        def get_state(self):
+            return state
+
+    fake_cuda_gen = _FakeCudaGenerator()
+    req = Req(
+        sampling_params=SamplingParams(prompt="", width=64, height=64, num_frames=1),
+        latents=torch.ones(1, 4, 8, 8),
+        generator=[fake_cuda_gen, fake_cuda_gen],
+        extra={"comfyui_session_id": "sampler-step-1"},
+    )
+    wire = encode_message([req])
+
+    # Remote disaggregated requests must still reject device_rng.
+    with pytest.raises(ValueError):
+        decode_message(wire, request_types())
+
+    # Local broker decodes to DeviceGeneratorRef without touching CUDA, and can re-encode.
+    broker_decoded = decode_message(wire, local_types())
+    assert isinstance(broker_decoded[0].generator[0], DeviceGeneratorRef)
+    assert broker_decoded[0].generator[0] is broker_decoded[0].generator[1]
+    reencoded = encode_message(broker_decoded)
+
+    restored_devices = []
+
+    def _recording_generator(device):
+        restored_devices.append(str(device))
+        return torch.Generator(device="cpu")
+
+    monkeypatch.setattr(
+        DeviceGeneratorRef, "_create_generator", staticmethod(_recording_generator)
+    )
+    monkeypatch.setattr(current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(current_platform, "device_type", "cuda")
+
+    # Exercise the real SchedulerClient -> Scheduler.recv_reqs() -> ComfyUI sampler step hop.
+    class _PassthroughScheduler:
+        pass
+
+    step_args = SimpleNamespace(
+        pipeline_config=SimpleNamespace(
+            is_image_gen=True,
+            get_decode_scale_and_shift=lambda *a, **kw: (None, None),
+            normalize_latents=lambda latents, *a, **kw: latents,
+            preprocess_decoding=lambda latents, *a, **kw: latents,
+            vae_config=SimpleNamespace(
+                arch_config=SimpleNamespace(
+                    spatial_compression_ratio=8, temporal_compression_ratio=1
+                )
+            ),
+            dit_config=SimpleNamespace(
+                arch_config=SimpleNamespace(num_channels_latents=4)
+            ),
+            patch_size=1,
+            patch_size_t=1,
+        ),
+        comfyui_mode=True,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.comfyui_latent_preparation.bind_comfyui_session",
+        lambda _b: None,
+    )
+    monkeypatch.setattr(
+        "sglang.multimodal_gen.runtime.pipelines_core.stages.latent_preparation.LatentPreparationStage.forward",
+        lambda _self, b, _args: b,
+    )
+
+    context = zmq.Context()
+    receiver = context.socket(zmq.ROUTER)
+    endpoint = f"inproc://comfyui-rng-{uuid.uuid4().hex}"
+    receiver.bind(endpoint)
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.receiver = receiver
+    scheduler._socket_lock = threading.Lock()
+    scheduler.worker = SimpleNamespace(local_rank=2)
+    scheduler.server_args = SimpleNamespace(
+        comfyui_mode=True,
+        sp_degree=1,
+        enable_cfg_parallel=False,
+        tp_size=1,
+        pp_size=1,
+    )
+    client = SchedulerClient()
+    client.context = context
+    client.server_args = SimpleNamespace(
+        scheduler_endpoints=[endpoint], scheduler_rpc_timeout=5
+    )
+    client.request_logger = MagicMock()
+
+    stage = ComfyUILatentPreparationStage(
+        scheduler=_PassthroughScheduler(), transformer=None
+    )
+    seen = {}
+    stop_server = threading.Event()
+
+    def serve_once():
+        while not stop_server.is_set():
+            if receiver.poll(50):
+                items = scheduler.recv_reqs()
+                if items:
+                    identity, received = items[0]
+                    stage.verify_input(received, step_args)
+                    out = stage.forward(received, step_args)
+                    seen["received"] = out
+                    receiver.send_multipart(
+                        [
+                            identity,
+                            b"",
+                            encode_message(OutputBatch(noise_pred=out.latents * 2)),
+                        ]
+                    )
+                    return
+
+    server_thread = threading.Thread(target=serve_once)
+    server_thread.start()
+    try:
+        # Send both a direct SchedulerClient hop (with fake CUDA generator) and verify broker re-encode.
+        reply = client.forward([req])
+        server_thread.join(timeout=5)
+        assert not server_thread.is_alive()
+        received = seen["received"]
+        assert restored_devices == ["cuda:2"]
+        assert isinstance(received.generator[0], torch.Generator)
+        assert received.generator[0] is received.generator[1]
+        assert torch.equal(received.generator[0].get_state(), state)
+        assert received.raw_latent_shape == (1, 4, 8, 8)
+        assert isinstance(received.scheduler, _PassthroughScheduler)
+        torch.testing.assert_close(reply.noise_pred, torch.full((1, 4, 8, 8), 2.0))
+
+        # Also verify the broker-forwarded re-encoded message restores identically.
+        restored_devices.clear()
+        client_dealer = context.socket(zmq.DEALER)
+        client_dealer.connect(endpoint)
+        try:
+            client_dealer.send_multipart([b"", reencoded])
+            items = scheduler.recv_reqs()
+            assert len(items) == 1
+            broker_received = items[0][1]
+            assert restored_devices == ["cuda:2"]
+            assert broker_received.generator[0] is broker_received.generator[1]
+            assert torch.equal(broker_received.generator[0].get_state(), state)
+        finally:
+            client_dealer.close(linger=0)
+    finally:
+        stop_server.set()
+        server_thread.join(timeout=2)
+        receiver.close(linger=0)
+        context.term()

@@ -91,7 +91,6 @@ class GPUWorkerPostTrainingMixin:
             named_tensors = decode_named_tensors(
                 payload,
                 shared_group=shared_group,
-                lazy_shared=shared_group is not None,
                 allow_cuda_ipc=allow_cuda_ipc,
             )
         except Exception as e:
@@ -107,6 +106,7 @@ class GPUWorkerPostTrainingMixin:
                 weight_update_mode=req.weight_update_mode,
                 lora_alpha=req.lora_alpha,
                 lora_rank=req.lora_rank,
+                shared_group=shared_group,
             )
         finally:
             # Keep the IPC mapping alive through the last device copy.

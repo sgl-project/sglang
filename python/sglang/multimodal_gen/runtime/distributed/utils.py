@@ -236,12 +236,18 @@ def broadcast_pyobj(
                 encode_rank_data,
             )
 
-            serialized_data = encode_rank_data(data)
-            size = len(serialized_data)
-
-            tensor_data = torch.ByteTensor(
-                np.frombuffer(serialized_data, dtype=np.uint8).copy()
-            ).to(device)
+            try:
+                serialized_data = encode_rank_data(data)
+                size = len(serialized_data)
+                tensor_data = torch.ByteTensor(
+                    np.frombuffer(serialized_data, dtype=np.uint8).copy()
+                ).to(device)
+            except Exception:
+                # Wake peers blocked on the size broadcast so serialization errors
+                # fail across the group instead of hanging the other ranks.
+                tensor_size = torch.tensor([-1], dtype=torch.long, device=device)
+                dist.broadcast(tensor_size, src=src, group=dist_group)
+                raise
             tensor_size = torch.tensor([size], dtype=torch.long, device=device)
 
             dist.broadcast(tensor_size, src=src, group=dist_group)
@@ -252,6 +258,8 @@ def broadcast_pyobj(
         dist.broadcast(tensor_size, src=src, group=dist_group)
         size = tensor_size.item()
 
+        if size < 0:
+            raise RuntimeError(f"Rank {src} failed to serialize broadcast payload")
         if size == 0:
             return []
 
