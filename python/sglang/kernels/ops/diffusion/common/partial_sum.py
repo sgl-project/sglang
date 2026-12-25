@@ -9,6 +9,7 @@ writes the bytes it would have written after the all-reduce, and the separate
 reduce pass and its transfer are gone.
 """
 
+from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
@@ -29,11 +30,55 @@ class PartialSum(NamedTuple):
         return self.mine + self.theirs
 
 
+class PipelinedPartialSum(PartialSum):
+    """Two-stage ``PartialSum`` whose first ``split_row`` rows arrive before the tail.
+
+    Allows row-independent epilogue kernels to process ``[:split_row]`` on the
+    compute stream while the copy engine finishes pushing ``[split_row:]``.
+    Unpacking still yields ``(mine, theirs)`` and ``isinstance(..., PartialSum)``
+    stays ``True``; non-pipelined consumers call ``wait_all()`` before reading.
+    """
+
+    split_row: int
+    wait_first: Callable[[], None]
+    wait_rest: Callable[[], None]
+
+    def __new__(
+        cls,
+        mine: torch.Tensor,
+        theirs: torch.Tensor,
+        *,
+        split_row: int,
+        wait_first: Callable[[], None],
+        wait_rest: Callable[[], None],
+    ):
+        self = super().__new__(cls, mine, theirs)
+        self.split_row = split_row
+        self.wait_first = wait_first
+        self.wait_rest = wait_rest
+        return self
+
+    def wait_all(self) -> None:
+        self.wait_rest()
+
+    def reduce(self) -> torch.Tensor:
+        self.wait_all()
+        return self.mine + self.theirs
+
+
 def split_partials(x: "torch.Tensor | PartialSum"):
-    """``(mine, theirs)`` for a ``PartialSum``, ``(x, None)`` for a tensor."""
+    """``(mine, theirs)`` for a ``PartialSum``, ``(x, None)`` for a tensor.
+
+    Pure inspection helper (does not wait on ``PipelinedPartialSum``)."""
     if isinstance(x, PartialSum):
         return x.mine, x.theirs
     return x, None
+
+
+def wait_partials(x: "torch.Tensor | PartialSum") -> None:
+    """Ensure all rows of a ``PipelinedPartialSum`` have arrived before reading."""
+    if isinstance(x, PipelinedPartialSum):
+        x.wait_all()
 
 
 @triton.jit

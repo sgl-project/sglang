@@ -12,6 +12,7 @@ from sglang.kernels.ops.diffusion.common.partial_sum import (
     PartialSum,
     load_partial_sum,
     split_partials,
+    wait_partials,
 )
 
 MAX_HIDDEN_SIZE = 8192
@@ -215,6 +216,7 @@ def rmsnorm_tanh_residual(
     kernel adds as it reads. With ``scale``, also returns ``rmsnorm_scale`` of
     the result under ``scale_weight``.
     """
+    wait_partials(x)
     x, peer = split_partials(x)
     return _rmsnorm_tanh_residual(
         x, peer, gate, residual, weight, eps, scale_weight, scale
