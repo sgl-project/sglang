@@ -866,3 +866,51 @@ async fn pd_decode_failure_aborts_grpc_prefill() {
     .await
     .unwrap();
 }
+
+/// `--worker-grpc-connections` is how many connections the router keeps to an
+/// engine's gRPC port, used in turn; the default is the single one.
+#[tokio::test]
+async fn a_worker_is_reached_over_the_configured_grpc_connections() {
+    for connections in [1usize, 4] {
+        let reply = vec![frame("hi", true)];
+        let peers = Arc::new(Mutex::new(HashMap::new()));
+        let (seen, items) = (Arc::clone(&peers), reply.clone());
+        let port = MockEngine::default()
+            .stream(
+                "Generate",
+                move |request: tonic::Request<proto::GenerateRequest>| {
+                    let peer = request.remote_addr().expect("a TCP peer");
+                    *seen.lock().unwrap().entry(peer).or_insert(0) += 1;
+                    stream::iter(items.clone().into_iter().map(Ok)).boxed()
+                },
+            )
+            .start()
+            .await;
+        let configured = std::num::NonZeroU32::new(connections as u32).unwrap();
+        let registry = WorkerRegistry::with_grpc_connections(configured);
+        let id = WorkerId("http://127.0.0.1:1".into());
+        let spec = WorkerSpec {
+            id: id.clone(),
+            url: id.0.clone(),
+            mode: WorkerMode::Plain,
+            model_ids: vec![ModelId("tiny".into())],
+            ..Default::default()
+        };
+        let profile = EngineProfile {
+            grpc_port: Some(port),
+            ..WireProtocol::default().into()
+        };
+        registry.add_with_cb(spec, None, profile).unwrap();
+        let worker = registry.get(&id).unwrap();
+
+        for _ in 0..16 {
+            let mut client = worker.grpc().unwrap();
+            let replied = collect(client.generate(generate(true)).await).await;
+            assert_eq!(replied.unwrap(), reply);
+        }
+
+        // Each connection is its own peer address, and took its share.
+        let per_connection: Vec<usize> = peers.lock().unwrap().values().copied().collect();
+        assert_eq!(per_connection, vec![16 / connections; connections]);
+    }
+}
