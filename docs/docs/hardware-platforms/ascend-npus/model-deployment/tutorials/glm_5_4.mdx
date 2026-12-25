@@ -10,7 +10,7 @@ metatags:
 series developed by Zhipu AI. It uses a Loop Transformer architecture with dual-bank sparse attention and supports
 long-context generation.
 
-This document demonstrates the deployment of GLM-5.4 on Ascend 950PR NPUs using SGLang, including single-node
+This document demonstrates the deployment of GLM-5.4 on Ascend 950PR and 950DT NPUs using SGLang, including single-node
 co-located deployment, two-node prefill-decode (PD) disaggregation, feature configuration, and performance optimization.
 The examples use a GLM-5.4 MXFP8 checkpoint and a CANN 9.2.0 runtime.
 
@@ -44,7 +44,7 @@ Before following this tutorial, complete the environment setup described in the 
 - [SGLang Installation with NPU Support](/docs/hardware-platforms/ascend-npus/getting-started/installation) covers
   component versions, installation from source or a Dockerfile, and recommended system settings.
 
-The examples assume eight 950PR NPUs per node, CANN **9.2.0**, and compatible `sgl-kernel-npu` custom operators.
+The examples assume eight 950PR/DT NPUs per node, CANN **9.2.0**, and compatible `sgl-kernel-npu` custom operators.
 PD disaggregation also requires inter-node HCCL/Gloo connectivity, MemFabric-Hybrid with device URMA support,
 and `sgl-router`.
 
@@ -115,7 +115,7 @@ export LD_LIBRARY_PATH="$SITE/op_api/lib:${LD_LIBRARY_PATH:-}"
 
 ### Single-node deployment
 
-The following example deploys GLM-5.4 on a single 950PR node with **TP=8** for text generation.
+The following example deploys GLM-5.4 on a single 950PR/DT node with **TP=8** for text generation.
 
 ```shell
 # ============================================================
