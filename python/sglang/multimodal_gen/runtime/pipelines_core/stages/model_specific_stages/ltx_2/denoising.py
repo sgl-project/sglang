@@ -326,7 +326,7 @@ class LTX2DenoisingStage(DenoisingStage):
         return super()._cache_dit_requested_for_batch(batch)
 
     def _get_ltx2_stage1_guider_params(
-        self, batch: Req, server_args: ServerArgs, stage: str
+        self, batch: Req, stage: str
     ) -> dict[str, object] | None:
         if stage != "stage1":
             return None
@@ -1865,9 +1865,7 @@ class LTX2DenoisingStage(DenoisingStage):
         sigma_val = float(ctx.sigmas_host[step.step_index])
         sigma_next_val = float(ctx.sigmas_host[step.step_index + 1])
 
-        stage1_guider_params = self._get_ltx2_stage1_guider_params(
-            batch, server_args, ctx.stage
-        )
+        stage1_guider_params = self._get_ltx2_stage1_guider_params(batch, ctx.stage)
         model_inputs = self._prepare_ltx2_model_inputs(
             ctx, step, batch, server_args, sigma
         )
