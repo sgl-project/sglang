@@ -38,6 +38,7 @@ from sglang.srt.layers.dcp.layout import (
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -405,12 +406,12 @@ class DeepseekMLAForwardMixin:
         if uses_raw_fp8_dsa_kv_layout(get_exec().kernel.dsa_decode_backend):
             # The raw-FP8 DSA route concats and casts q itself;
             # a bf16 [nope | rope] buffer adds a q_pe copy.
-            q_nope_out = torch.bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
+            q_nope_out = a16w16_bmm(q_nope.transpose(0, 1), w_kc).transpose(0, 1)
         else:
             q_all = q_nope.new_empty(
                 q_nope.shape[:2] + (self.kv_lora_rank + self.qk_rope_head_dim,)
             )
-            torch.bmm(
+            a16w16_bmm(
                 q_nope.transpose(0, 1),
                 w_kc,
                 out=q_all.transpose(0, 1)[..., : self.kv_lora_rank],
@@ -865,7 +866,7 @@ class DeepseekMLAForwardMixin:
             q_nope_out = q_nope_out_alt
         elif q_replicate_active:
             # full-head absorb with the pre-gathered w_kc (q_nope already full-head)
-            q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep).transpose(
+            q_nope_out = a16w16_bmm(q_nope.transpose(0, 1), self.w_kc_qrep).transpose(
                 0, 1
             )
         elif getattr(self, "_kimi_split_gguf_kv_b", False):
