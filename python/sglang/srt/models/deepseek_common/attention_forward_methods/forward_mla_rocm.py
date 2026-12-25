@@ -20,11 +20,14 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa.dcp_a2a_comm_hip import (
+    dcp_a2a_lse_reduce_or_fallback_hip,
+)
 from sglang.srt.layers.dcp import (
     all_gather_kv_cache_for_mla_extend,
     all_gather_q_for_mla_decode,
     cp_lse_ag_out_rs_mla,
-    dcp_a2a_lse_reduce,
+    dcp_push_combine_reduce,
 )
 from sglang.srt.layers.dcp.layout import (
     dcp_projects_before_merge,
@@ -40,7 +43,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     view_aiter_fused_rms_transposed_fp8_scale_tuple,
 )
 from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
-from sglang.srt.layers.quantization.unquant_hip import a16w16_linear
+from sglang.srt.layers.quantization.unquant_hip import a16w16_bmm, a16w16_linear
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.rope_variant import (
     DeepseekScalingRotaryEmbedding,
@@ -178,6 +181,7 @@ if _use_gfx1250_fused_mla_rope:
     )
 
 _GFX1250_FUSED_ROPE_BACKENDS = ("aiter", "triton")
+_GFX1250_ASM_MLA_Q_PAD = 768
 
 
 _ABSORB_BMM_DECODE_MAX_M = 256
@@ -503,6 +507,19 @@ def _fused_rope_cat_and_cache(
         out_cache_loc = kv_pool.translate_loc_to_hisparse_device(out_cache_loc)
     # AITER reads slot_mapping with stride 1, including on the resident path.
     out_cache_loc = out_cache_loc.contiguous()
+    seg_kwargs = {}
+    if getattr(kv_pool, "mla_seg_page_layout", False):
+        # gfx1250 asm MLA decode: seg-packed KV pages and fp8 Q rows padded to
+        # 768, written here so the backend consumes them without a copy.
+        b, qh, d_nope = q_nope_out.shape
+        q_pad = torch.empty(
+            (b, qh, _GFX1250_ASM_MLA_Q_PAD), dtype=fp8_dtype, device=q_nope_out.device
+        )
+        seg_kwargs = dict(
+            q_out=q_pad[..., : d_nope + q_pe.shape[-1]],
+            seg_page_size=kv_pool.page_size,
+        )
+        q_out_dtype = fp8_dtype
     return fused_qk_rope_cat_and_cache_mla(
         q_nope_out,
         q_pe,
@@ -516,6 +533,7 @@ def _fused_rope_cat_and_cache(
         attn.attn_mqa.k_scale,
         attn.rotary_emb.is_neox_style,
         q_out_dtype=q_out_dtype,
+        **seg_kwargs,
     )
 
 
@@ -906,14 +924,14 @@ class DeepseekMLARocmForwardMixin:
             q_nope_out = q_nope.new_empty(
                 q_nope.shape[0], q_nope.shape[1], self.kv_lora_rank
             )
-            torch.bmm(
+            a16w16_bmm(
                 q_nope.transpose(0, 1),
                 self.w_kc_qrep,
                 out=q_nope_out.transpose(0, 1),
             )
         elif q_replicate_active:
             q_nope_out = (
-                torch.bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
+                a16w16_bmm(q_nope.transpose(0, 1), self.w_kc_qrep)
                 .transpose(0, 1)
                 .contiguous()
             )
@@ -1280,13 +1298,26 @@ class DeepseekMLARocmForwardMixin:
                     # Project-before-merge: the LSE merge is linear in the
                     # partial output, so V-project every group head first and
                     # exchange v_head_dim instead of kv_lora_rank per head.
-                    attn_bmm_output = dcp_a2a_lse_reduce(
-                        self._dcp_project_partials(attn_output),
-                        lse.contiguous(),
-                        get_parallel().dcp_group,
-                        is_lse_base_on_e=is_lse_base_on_e,
-                        comm_backend=dcp_comm_backend,
-                    ).flatten(1, 2)
+                    projected = self._dcp_project_partials(attn_output)
+                    lse = lse.contiguous()
+                    # The push-combine kernel assumes wave32 and BF16.
+                    # Keep the existing A2A path on other architectures and dtypes.
+                    attn_bmm_output = None
+                    if _is_gfx1250_supported and projected.dtype == torch.bfloat16:
+                        attn_bmm_output = dcp_push_combine_reduce(
+                            projected,
+                            lse,
+                            get_parallel().dcp_group,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                        )
+                    if attn_bmm_output is None:
+                        attn_bmm_output = dcp_a2a_lse_reduce_or_fallback_hip(
+                            projected,
+                            lse,
+                            get_parallel().dcp_group,
+                            is_lse_base_on_e=is_lse_base_on_e,
+                            comm_backend=dcp_comm_backend,
+                        ).flatten(1, 2)
                     output, _ = self.o_proj(attn_bmm_output)
                     if self.next_skip_topk is None:
                         return output
@@ -1295,7 +1326,7 @@ class DeepseekMLARocmForwardMixin:
                     return output, topk_indices
                 if dcp_comm_backend in ("a2a", "fi_a2a"):
                     # A2A exchange of head partials + LSE, then local Triton combine.
-                    attn_output = dcp_a2a_lse_reduce(
+                    attn_output = dcp_a2a_lse_reduce_or_fallback_hip(
                         attn_output.contiguous(),
                         lse.contiguous(),
                         get_parallel().dcp_group,
@@ -1425,7 +1456,7 @@ class DeepseekMLARocmForwardMixin:
         projected = attn_output.new_empty(
             attn_output.shape[0], attn_output.shape[1], self.v_head_dim
         )
-        torch.bmm(
+        a16w16_bmm(
             attn_output.transpose(0, 1), self.w_vc_qrep, out=projected.transpose(0, 1)
         )
         return projected
@@ -1456,6 +1487,9 @@ class DeepseekMLARocmForwardMixin:
         # The platform term goes first: other platforms never look up the KV pool.
         return (
             _use_gfx1250_fused_mla_rope
+            # The asm decode takes the fused kernel's fp8 Q unscaled, so a
+            # dynamic Q scale keeps rope and the KV write on the pool path.
+            and not getattr(get_token_to_kv_pool(), "mla_asm_dynamic_q", False)
             and forward_batch.forward_mode.is_decode()
             and self.current_attention_backend in _GFX1250_FUSED_ROPE_BACKENDS
             and not self.use_dsa
