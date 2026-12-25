@@ -7,8 +7,12 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from diffusers.models.embeddings import PixArtAlphaTextProjection
 
+from sglang.kernels.arch import current_arch
+from sglang.kernels.numerics import round_bf16_to_fp32
 from sglang.kernels.ops.diffusion import (
     SANA_VIDEO_LINEAR_ATTENTION,
     BitExactFusionGate,
@@ -18,6 +22,7 @@ from sglang.kernels.ops.diffusion import (
     tensors_equal,
     try_sana_video_linear_attention,
 )
+from sglang.kernels.ops.diffusion.common.fast_launch import replay_launches
 from sglang.multimodal_gen.configs.models.dits.sana_video import SanaVideoConfig
 from sglang.multimodal_gen.runtime.layers.layernorm import RMSNorm
 from sglang.multimodal_gen.runtime.layers.linear import MergedColumnParallelLinear
@@ -48,6 +53,9 @@ _SANA_VIDEO_POSITIVE_ROPE = BitExactFusionGate(
 )
 _SANA_VIDEO_DEPTHWISE_GLU = BitExactFusionGate(
     "SANA-Video fused depthwise GLU", per_signature=True
+)
+_SANA_VIDEO_GLUMB_INVERTED = BitExactFusionGate(
+    "SANA-Video GLUMBConv inverted 1x1 GEMM epilogue", per_signature=True
 )
 
 
@@ -219,6 +227,172 @@ class SanaVideoRotaryPosEmbed(nn.Module):
         return cos, sin
 
 
+@triton.jit
+def _glumb_inverted_bias_silu_kernel(
+    x_ptr,
+    w_ptr,
+    bias_ptr,
+    out_ptr,
+    rows,
+    out_channels,
+    in_channels,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    GROUP_M: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(rows, BLOCK_M)
+    num_pid_n = tl.cdiv(out_channels, BLOCK_N)
+    num_pid_in_group = GROUP_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)
+    pid_m = first_pid_m + (pid % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    mask_m = offs_m < rows
+    mask_n = offs_n < out_channels
+    # 64-bit row offsets: the caller caps output elements below 2**31, but the
+    # row stride of a large video frame still needs the wider arithmetic.
+    x_ptrs = x_ptr + offs_m.to(tl.int64)[:, None] * in_channels + offs_k[None, :]
+    w_ptrs = w_ptr + offs_n.to(tl.int64)[:, None] * in_channels + offs_k[None, :]
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    for k in range(0, in_channels, BLOCK_K):
+        mask_k = (k + offs_k) < in_channels
+        x = tl.load(x_ptrs, mask=mask_m[:, None] & mask_k[None, :], other=0.0)
+        w = tl.load(w_ptrs, mask=mask_n[:, None] & mask_k[None, :], other=0.0)
+        # bf16 mma with an fp32 accumulator walks K in the same 16-wide groups
+        # as cuDNN's channels-last conv; the gate still verifies per signature.
+        acc = tl.dot(x, tl.trans(w), acc)
+        x_ptrs += BLOCK_K
+        w_ptrs += BLOCK_K
+    # Keep the two BF16 rounding boundaries of the reference chain: the
+    # bias-free 1x1 conv stores its fp32 accumulator as bf16 (raw), then
+    # fused_bias_silu adds the bias, rounds to bf16 again and applies SiLU.
+    raw = acc.to(tl.bfloat16).to(tl.float32)
+    bias = tl.load(bias_ptr + offs_n, mask=mask_n, other=0.0).to(tl.float32)
+    biased = round_bf16_to_fp32(raw + bias)
+    out = biased * tl.sigmoid(biased)
+    out_ptrs = out_ptr + offs_m.to(tl.int64)[:, None] * out_channels + offs_n[None, :]
+    tl.store(out_ptrs, out.to(tl.bfloat16), mask=mask_m[:, None] & mask_n[None, :])
+
+
+_GLUMB_INVERTED_BLOCK_M = 128
+_GLUMB_INVERTED_BLOCK_N = 64
+_GLUMB_INVERTED_BLOCK_K = 32
+_GLUMB_INVERTED_GROUP_M = 8
+_GLUMB_INVERTED_WARPS = 4
+
+
+@replay_launches
+def _glumb_inverted_bias_silu_gemm(
+    x_rows: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor
+) -> torch.Tensor:
+    rows, in_channels = x_rows.shape
+    out_channels = weight.shape[0]
+    out_rows = torch.empty(
+        (rows, out_channels), dtype=x_rows.dtype, device=x_rows.device
+    )
+    grid = (
+        triton.cdiv(rows, _GLUMB_INVERTED_BLOCK_M)
+        * triton.cdiv(out_channels, _GLUMB_INVERTED_BLOCK_N),
+    )
+    with torch.cuda.device(x_rows.device):
+        _glumb_inverted_bias_silu_kernel[grid](
+            x_rows,
+            weight,
+            bias,
+            out_rows,
+            rows,
+            out_channels,
+            in_channels,
+            BLOCK_M=_GLUMB_INVERTED_BLOCK_M,
+            BLOCK_N=_GLUMB_INVERTED_BLOCK_N,
+            BLOCK_K=_GLUMB_INVERTED_BLOCK_K,
+            GROUP_M=_GLUMB_INVERTED_GROUP_M,
+            num_warps=_GLUMB_INVERTED_WARPS,
+        )
+    return out_rows
+
+
+def _glumb_inverted_bias_silu(conv: nn.Conv2d, x: torch.Tensor) -> torch.Tensor:
+    """Fold the GLUMB 1x1 inversion into one BF16 GEMM with a bias-SiLU epilogue.
+
+    On SM120 cuDNN's channels-last 1x1 conv and cuBLAS's BF16 GEMM reduce in the
+    same K-chunk order, so the fused Triton GEMM reproduces the conv output
+    bit-for-bit; the epilogue keeps the rounded convolution output in registers
+    instead of writing the expanded tensor and reading it back for
+    ``fused_bias_silu``.  First sight for each signature verifies the whole
+    output with ``torch.equal`` and falls back permanently on any mismatch.
+    """
+
+    def reference():
+        return sana_conv_bias_silu(conv, x, allow_eager=True)
+
+    if (
+        torch.compiler.is_compiling()
+        or torch.is_grad_enabled()
+        or not x.is_cuda
+        or torch.version.hip is not None
+        or x.dtype is not torch.bfloat16
+        or x.ndim != 4
+        or x.numel() == 0
+        or not x.is_contiguous(memory_format=torch.channels_last)
+        or type(conv) is not nn.Conv2d
+        or conv.kernel_size != (1, 1)
+        or conv.stride != (1, 1)
+        or conv.padding != (0, 0)
+        or conv.dilation != (1, 1)
+        or conv.groups != 1
+        or conv.in_channels != x.shape[1]
+        or conv.padding_mode != "zeros"
+        or conv.bias is None
+        or conv.weight.dtype is not x.dtype
+        or conv.bias.dtype is not x.dtype
+        or conv.weight.device != x.device
+        or conv.bias.device != x.device
+        or not conv.weight.is_contiguous()
+        or not conv.bias.is_contiguous()
+        or not current_arch().is_sm_at_least(10)
+        or not torch.backends.cudnn.enabled
+    ):
+        return reference()
+    batch, channels, height, width = x.shape
+    out_channels = conv.out_channels
+    rows = batch * height * width
+    if rows * out_channels >= 2**31:
+        return reference()
+    sig = (
+        x.shape,
+        x.stride(),
+        x.device,
+        conv.weight.shape,
+        conv.weight.stride(),
+        torch.backends.cudnn.benchmark,
+        torch.backends.cudnn.deterministic,
+        torch.backends.cudnn.allow_tf32,
+        torch.are_deterministic_algorithms_enabled(),
+    )
+
+    def fused():
+        x_rows = x.permute(0, 2, 3, 1).reshape(rows, channels)
+        out_rows = _glumb_inverted_bias_silu_gemm(
+            x_rows, conv.weight.view(out_channels, channels), conv.bias
+        )
+        return out_rows.view(batch, height, width, out_channels).permute(0, 3, 1, 2)
+
+    return _SANA_VIDEO_GLUMB_INVERTED.run(
+        fused,
+        reference,
+        sig=sig,
+        equal=tensors_equal,
+        logger=logger,
+    )
+
+
 class GLUMBTempConv(nn.Module):
     """SANA-Video gated spatial MLP with temporal aggregation."""
 
@@ -293,9 +467,7 @@ class GLUMBTempConv(nn.Module):
         ).permute(0, 3, 1, 2)
         # Video's frame-batched activations are large enough to benefit from
         # the rounded post-processing fusions in eager execution as well.
-        hidden_states = sana_conv_bias_silu(
-            self.conv_inverted, hidden_states, allow_eager=True
-        )
+        hidden_states = _glumb_inverted_bias_silu(self.conv_inverted, hidden_states)
         hidden_states = self._depthwise_glu(hidden_states)
         hidden_states = self.conv_point(hidden_states)
 
