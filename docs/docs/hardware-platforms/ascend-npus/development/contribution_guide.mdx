@@ -72,17 +72,21 @@ npu/
 └── test_npu_memory_consumption.py
 ```
 
-Any NPU unit tests admitted under [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) live under `test/registered/unit/npu/` and register with `register_npu_ci(...)` -- never `base-a-test-cpu`.
+New NPU unit tests admitted under [`.claude/rules/unit-test-admission.md`](https://github.com/sgl-project/sglang/blob/main/.claude/rules/unit-test-admission.md) should prefer `test/registered/unit/npu/` (or a matching `unit/` subtree) and register with `register_npu_ci(...)` -- never `base-a-test-cpu`.
 
 ### Adding a test
 
+#### End-to-end tests
+
 See
 [`test_npu_sampling_backend.py`](https://github.com/sgl-project/sglang/tree/main/test/registered/npu/basic_function/backends/test_npu_sampling_backend.py)
-for a complete example. Key steps:
+for a complete E2E example. Key steps:
 
-1. Place your E2E test file in the appropriate directory under `test/registered/npu/`; place unit tests under `test/registered/unit/npu/` (or a matching `unit/` subtree).
+1. Place your E2E test file in the appropriate directory under `test/registered/npu/`.
 2. Extend `CustomTestCase` (from `sglang.test.test_utils`) for CI retry support.
-3. Launch server with `popen_launch_server()` in `setUpClass` and clean up with `terminate_and_kill_process_tree()` in `tearDownClass`.
+3. Launch the server with `popen_launch_server()` in `setUpClass`. In `tearDownClass`, use
+   `terminate_and_kill_process_tree(cls.process)` from `sglang.test.test_utils` rather than
+   `kill_process_tree(cls.process.pid)`; see `test_npu_hierarchical_cache.py` for an example.
 4. Register your test with `register_npu_ci()`:
 
    ```python
@@ -91,6 +95,19 @@ for a complete example. Key steps:
    register_npu_ci(est_time=400, suite="extra-b-test-1-npu-a3", nightly=True)
    register_npu_ci(est_time=400, suite="nightly-test-1-npu-a3", nightly=True)
    ```
+
+#### Unit tests
+
+Place new unit tests under `test/registered/unit/npu/` (or a matching `unit/` subtree). They do not launch a server,
+so they do not use the `popen_launch_server()` and teardown steps above. Register them with `register_npu_ci()` in the
+CPU-only `extra-a-test-npu` suite, or in the appropriate NPU suite when the test requires accelerator hardware. Tests
+in `extra-a-test-npu` must follow the import-stubbing guidance above:
+
+```python
+from sglang.test.ci.ci_register import register_npu_ci
+
+register_npu_ci(est_time=5, suite="extra-a-test-npu")
+```
 
 ### Running tests locally
 
@@ -205,7 +222,7 @@ Users listed in [CI_PERMISSIONS.json](https://github.com/sgl-project/sglang/blob
 - Keep tests run fast.
   - If a single test file run longer than 500 seconds, split it into multiple smaller files (e.g., `test_eagle_infer_a.py`, `test_eagle_infer_b.py`).
   - If a single job in a GitHub workflow runs longer than 30 min, split it into smaller jobs/steps.
-  - Reuse server launches in your unit tests to make tests run faster.
+  - Reuse server launches across test methods in E2E test files.
 - Never use `pickle.loads()`, `pickle.load()`, or `recv_pyobj()` to deserialize untrusted or network-received data. Python’s [pickle module is not secure](https://docs.python.org/3/library/pickle.html) — it can execute arbitrary code during deserialization. Use safe serialization formats such as [msgpack](https://github.com/jcrist/msgspec) or JSON instead.
 - When supporting new hardware or features, follow these guidelines:
   - Do not drastically change existing code.
