@@ -17,7 +17,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit, make_cpp_args
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-MAX_TOKENS = 256  # kMaxM: tokens per call
+MAX_TOKENS = 512  # max tokens per call (256-token and 512-token kernel tiers)
 # FC1 activation functions of the kernel source -> number of float template constants
 ACTIVATIONS = {"situ": 2, "swiglu": 1}
 # items a CTA may hold per phase (claimed, not yet released); see moe_kernel. FC2's 6 is the info ring's own bound.
@@ -27,12 +27,12 @@ FC1_PREFETCH, FC2_PREFETCH = 2, 6
 def is_supported_shape(num_experts: int, top_k: int, hidden: int, inter: int) -> bool:
     """Whether the kernels serve this per-rank shape (``inter`` after the 128 padding of the flashinfer_mxfp4
     weights); mirrors the static_asserts of the kernel source."""
-    # routing: one thread per expert, a [MAX_TOKENS / 32, E] bitmask + row table in 48 KB of static smem
     return (
         32 <= num_experts <= 1024
         and num_experts % 4 == 0
-        and num_experts * MAX_TOKENS // 32 * 6 + 128 <= 48 * 1024
-        and 1 <= top_k <= 4096 // MAX_TOKENS
+        and num_experts * (MAX_TOKENS // 32) * 6 + 1024 <= 227 * 1024
+        and 1 <= top_k <= 32
+        and MAX_TOKENS * top_k < (1 << 16)
         and hidden % 512 == 0
         and inter % 128 == 0
     )
@@ -53,6 +53,7 @@ def _jit_module(
     block_n: int,
     activation: str,
     activation_constants: tuple[float, ...],
+    max_tokens: int = 256,
     fc1_prefetch: int = FC1_PREFETCH,
     fc2_prefetch: int = FC2_PREFETCH,
 ) -> tuple[Module, int]:
@@ -66,7 +67,14 @@ def _jit_module(
     cpp_activation = f"{activation}<{', '.join(c + 'f' for c in constants)}>"
     tag = "_".join([activation] + constants).replace(".", "p").replace("-", "m")
     args = make_cpp_args(
-        num_experts, top_k, hidden, inter, block_n, fc1_prefetch, fc2_prefetch
+        num_experts,
+        top_k,
+        hidden,
+        inter,
+        block_n,
+        max_tokens,
+        fc1_prefetch,
+        fc2_prefetch,
     )
     cls = f"MXFP4DecodeMoE<{args}, {cpp_activation}>"
     module = load_jit(
@@ -106,8 +114,10 @@ def mxfp4_decode_moe(
     resets the counters), so it is allocated per call like the outputs."""
     num_experts, top_k = w13.shape[0], topk_ids.shape[1]
     hidden, inter = x.shape[1], w13.shape[1] // 2
+    num_tokens, device = x.shape[0], x.device
     if block_n is None:
-        block_n = default_block_n(x.shape[0])
+        block_n = default_block_n(num_tokens)
+    max_tokens_tier = 256 if num_tokens <= 256 else 512
     module, workspace_bytes = _jit_module(
         num_experts,
         top_k,
@@ -116,10 +126,10 @@ def mxfp4_decode_moe(
         block_n,
         activation,
         tuple(activation_constants),
+        max_tokens_tier,
         fc1_prefetch,
         fc2_prefetch,
     )
-    num_tokens, device = x.shape[0], x.device
     rows = num_tokens * top_k
     gemm2_out = torch.empty(rows, hidden, dtype=torch.bfloat16, device=device)
     expanded_idx = torch.empty(rows, dtype=torch.int32, device=device)

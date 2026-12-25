@@ -327,14 +327,25 @@ class Mxfp4FlashinferTrtllmMoEMethod:
 
         from sglang.srt.layers.moe.moe_runner.cuda_moe_sm100 import (
             cuda_mxfp4_decode_moe_supported,
+            cuda_mxfp4_prefill_moe_supported,
         )
 
         # apply() calls flashinfer with its default SwiGLU and the per-expert clamp
+        padded_inter = layer.w2_weight.shape[2] * 2  # after the 128 padding
+        hidden_size = routed_hidden_size(layer)
         layer.use_cuda_mxfp4_decode_moe = cuda_mxfp4_decode_moe_supported(
             layer,
             "swiglu",
-            layer.w2_weight.shape[2] * 2,  # after the 128 padding
-            routed_hidden_size(layer),
+            padded_inter,
+            hidden_size,
+            with_bias=False,
+            precision=self.flashinfer_mxfp4_moe_precision,
+        )
+        layer.use_cuda_mxfp4_prefill_moe = cuda_mxfp4_prefill_moe_supported(
+            layer,
+            "swiglu",
+            padded_inter,
+            hidden_size,
             with_bias=False,
             precision=self.flashinfer_mxfp4_moe_precision,
         )
@@ -460,7 +471,7 @@ class Mxfp4FlashinferTrtllmMoEMethod:
         else:
             raise NotImplementedError(f"Unsupported mxfp4 moe precision: {precision}")
 
-        from sglang.kernels.ops.moe import mxfp4_decode_moe
+        from sglang.kernels.ops.moe import mxfp4_decode_moe, mxfp4_prefill_moe
         from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
             _make_deferred_finalize_output,
             is_deferred_finalize_enabled,
@@ -477,10 +488,15 @@ class Mxfp4FlashinferTrtllmMoEMethod:
             deferred_output_shape = num_tokens > 32
         else:
             deferred_output_shape = 96 < num_tokens <= 384
-        use_cuda_moe = (
-            layer.use_cuda_mxfp4_decode_moe
-            and not bypassed
-            and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+        use_cuda_moe = (not bypassed) and (
+            (
+                layer.use_cuda_mxfp4_decode_moe
+                and num_tokens <= mxfp4_decode_moe.MAX_TOKENS
+            )
+            or (
+                layer.use_cuda_mxfp4_prefill_moe
+                and num_tokens <= mxfp4_prefill_moe.MAX_TOKENS
+            )
         )
         symm_output = None
         if not defer_finalize or (deferred_output_shape and not use_cuda_moe):
